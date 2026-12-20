@@ -4,7 +4,7 @@ Usage:
     python -m client.tui [--url http://localhost:8000]
 
 Implements the client-side of 51-api-contract and 52-realtime-ui-protocol:
-- intake-freeze countdown, pause-pending UI state
+- pause-pending UI state until the current tick commits
 - world_restarting/world_restarted lifecycle banner
 - server_shutdown notice with reconnect hint
 - expected vs unexpected stream-close handling
@@ -764,10 +764,9 @@ class MogulApp(App):
             )
         elif event_type == "pause_requested":
             status.run_mode = "pause_pending"
-            freeze = data.get("freeze_intake", False)
             self._log_line(
                 f"[yellow]pause_requested[/] T{data.get('tick_id')} "
-                f"{'(freeze_intake)' if freeze else '(pause_after_commit)'}"
+                f"(pause_after_commit)"
             )
         elif event_type == "command_ack":
             cid = data.get("command_id", "")[:8]

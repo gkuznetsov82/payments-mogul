@@ -35,12 +35,11 @@ For `prototype_vendor_pop_v1`, API inputs are treated as **control-state command
 
 ### Pause/resume semantics for long intake windows
 
-- If **Pause** is requested while tick `T` intake is still open, server enters **pause-pending** and **freezes intake countdown** at remaining duration.
-- While intake countdown is frozen, no intake-close transition occurs until **Resume**.
-- If **Resume** is requested during this frozen intake, server **unfreezes** intake countdown and continues tick `T` from remaining intake time.
-- If pause-pending remains active through intake close and tick processing, server pauses after `tick_T_committed`.
-- If **Pause** is requested after intake already closed for tick `T`, behavior remains "pause after `tick_T_committed`" (no countdown freeze because intake is already closed).
-- API responses should expose whether pause is immediate, pause-pending, or resumed-from-pause-pending so UI can reflect true control state.
+- If **Pause** is requested while tick `T` is still in progress, server enters **pause-pending**. Intake countdown continues; commands may still be submitted until intake closes.
+- Pause-pending remains active through intake close and tick processing; server pauses after `tick_T_committed`.
+- If **Resume** is requested during pause-pending, server cancels the pending pause and continuous play continues.
+- If **Pause** is requested after tick `T` has already committed (inter-tick wait), server pauses immediately and does not start tick `T+1`.
+- API responses should expose whether pause is immediate, pause-pending, or cancelled-pause-pending so UI can reflect true control state.
 
 ### Config reload + world restart command
 

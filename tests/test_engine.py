@@ -1,4 +1,4 @@
-"""Engine tests: determinism, intake timing, agent boundary, control-plane (pause freeze, reload, shutdown)."""
+"""Engine tests: determinism, intake timing, agent boundary, control-plane (pause, reload, shutdown)."""
 
 import asyncio
 import copy
@@ -329,7 +329,7 @@ async def test_manual_shutdown_sets_will_restart_false():
 # ------------------------------------------------------------------ run_mode property (51-api-contract)
 
 def test_run_mode_states():
-    """run_mode reflects engine state + pause-pending + intake-frozen flags."""
+    """run_mode reflects engine state + pause-pending flag."""
     engine = make_engine()
     assert engine.run_mode == "paused"  # state_from_idle moved IDLE → PAUSED
 
@@ -340,80 +340,122 @@ def test_run_mode_states():
     assert engine.run_mode == "pause_pending"
 
     engine._pause_requested = False
-    engine._intake_frozen = True
-    assert engine.run_mode == "pause_pending"
-
-    engine._intake_frozen = False
     engine.state = EngineState.RESTARTING
     assert engine.run_mode == "restarting"
 
 
-# ------------------------------------------------------------------ intake freeze on pause-during-intake (51, 52)
+# ------------------------------------------------------------------ pause during intake completes tick then pauses (30, 51)
 
 @pytest.mark.asyncio
-async def test_pause_during_intake_freezes_countdown():
-    """Pause while intake is open emits intake_countdown_paused; resume emits intake_countdown_resumed."""
+async def test_pause_during_intake_completes_tick_then_pauses():
+    """Pause while intake is open keeps intake running, then pauses after commit."""
     cfg, _ = load_config(VALID)
-    cfg.simulation.intake_window_ms = 500   # short but observable
+    cfg.simulation.intake_window_ms = 250
     cfg.simulation.tick_wall_clock_base_ms = 0
     engine = SimulationEngine(cfg, config_path=VALID)
     engine.state_from_idle()
     q = engine.subscribe()
 
-    # Drive a real continuous tick so _intake_wait runs
-    engine.state = EngineState.RUNNING
-    tick_task = asyncio.create_task(engine._run_one_tick(next_day_mode=False))
-
-    # Wait until intake is open
+    await engine.resume()
     deadline = asyncio.get_event_loop().time() + 1.0
     while not engine._intake_open and asyncio.get_event_loop().time() < deadline:
         await asyncio.sleep(0.01)
     assert engine._intake_open
 
-    # Pause while intake is open → freeze pending
     pause_result = await engine.pause()
-    assert pause_result["effect"] == "freeze_intake_pending"
+    assert pause_result["effect"] == "pause_after_tick_commit"
     assert pause_result["run_mode"] == "pause_pending"
+    assert engine._intake_open
+    assert not engine._intake_frozen
 
-    # Wait for the freeze to actually emit (poll cycle is 100ms)
-    await asyncio.sleep(0.25)
-    assert engine._intake_frozen
-
-    # Resume → unfreeze
-    resume_result = await engine.resume()
-    assert resume_result["effect"] == "resumed_from_pause_pending"
-    assert resume_result["run_mode"] == "running"
-
-    await asyncio.wait_for(tick_task, timeout=2.0)
+    deadline = asyncio.get_event_loop().time() + 2.0
+    while engine.state != EngineState.PAUSED and asyncio.get_event_loop().time() < deadline:
+        await asyncio.sleep(0.01)
+    assert engine.state == EngineState.PAUSED
+    assert engine.tick_id == 1
+    assert engine.run_mode == "paused"
 
     events = await drain_events(q)
     types = [e["event"] for e in events]
     assert "tick_intake_window_opened" in types
-    assert "intake_countdown_paused" in types
-    assert "intake_countdown_resumed" in types
+    assert "pause_requested" in types
     assert "tick_intake_window_closed" in types
     assert "tick_committed" in types
+    assert "intake_countdown_paused" not in types
 
-    # Ordering: opened → paused → resumed → closed → committed
     idx = {t: types.index(t) for t in (
         "tick_intake_window_opened",
-        "intake_countdown_paused",
-        "intake_countdown_resumed",
+        "pause_requested",
         "tick_intake_window_closed",
         "tick_committed",
     )}
     assert (
         idx["tick_intake_window_opened"]
-        < idx["intake_countdown_paused"]
-        < idx["intake_countdown_resumed"]
+        < idx["pause_requested"]
         < idx["tick_intake_window_closed"]
         < idx["tick_committed"]
     )
 
-    # intake_countdown_paused payload must include remaining_ms
-    paused_evt = next(e for e in events if e["event"] == "intake_countdown_paused")
-    assert isinstance(paused_evt["data"].get("remaining_ms"), int)
-    assert paused_evt["data"]["remaining_ms"] > 0
+
+@pytest.mark.asyncio
+async def test_resume_cancels_pause_pending_during_intake():
+    """Resume during pause-pending cancels the pause; continuous play continues."""
+    cfg, _ = load_config(VALID)
+    cfg.simulation.intake_window_ms = 250
+    cfg.simulation.tick_wall_clock_base_ms = 0
+    engine = SimulationEngine(cfg, config_path=VALID)
+    engine.state_from_idle()
+
+    await engine.resume()
+    deadline = asyncio.get_event_loop().time() + 1.0
+    while not engine._intake_open and asyncio.get_event_loop().time() < deadline:
+        await asyncio.sleep(0.01)
+    assert engine._intake_open
+
+    pause_result = await engine.pause()
+    assert pause_result["run_mode"] == "pause_pending"
+
+    resume_result = await engine.resume()
+    assert resume_result["effect"] == "cancelled_pause_pending"
+    assert resume_result["run_mode"] == "running"
+
+    deadline = asyncio.get_event_loop().time() + 2.0
+    while engine.tick_id < 1 and asyncio.get_event_loop().time() < deadline:
+        await asyncio.sleep(0.01)
+    assert engine.tick_id >= 1
+    assert engine.state == EngineState.RUNNING
+    await engine.pause()
+    deadline = asyncio.get_event_loop().time() + 2.0
+    while engine.state != EngineState.PAUSED and asyncio.get_event_loop().time() < deadline:
+        await asyncio.sleep(0.01)
+    await engine.shutdown(reason="test_done", grace_period_ms=10, reconnect_after_ms=50)
+
+
+@pytest.mark.asyncio
+async def test_pause_between_ticks_pauses_immediately():
+    """Pause after commit, during inter-tick wait, stops without starting the next tick."""
+    cfg, _ = load_config(VALID)
+    cfg.simulation.intake_window_ms = 40
+    cfg.simulation.tick_wall_clock_base_ms = 400
+    engine = SimulationEngine(cfg, config_path=VALID)
+    engine.state_from_idle()
+
+    await engine.resume()
+    deadline = asyncio.get_event_loop().time() + 2.0
+    while engine.tick_id < 1 and asyncio.get_event_loop().time() < deadline:
+        await asyncio.sleep(0.01)
+    assert engine.tick_id == 1
+    assert engine.state == EngineState.RUNNING
+    assert not engine._tick_in_progress
+
+    pause_result = await engine.pause()
+    assert pause_result["effect"] == "pause_immediate"
+    assert pause_result["run_mode"] == "paused"
+    assert engine.state == EngineState.PAUSED
+    tick_after_pause = engine.tick_id
+    await asyncio.sleep(0.2)
+    assert engine.tick_id == tick_after_pause
+    await engine.shutdown(reason="test_done", grace_period_ms=10, reconnect_after_ms=50)
 
 
 # ------------------------------------------------------------------ pause-after-intake-close (51)
@@ -423,8 +465,8 @@ async def test_pause_after_intake_close_pauses_after_commit():
     """Pause requested after intake closed pauses after current tick commits, not mid-tick."""
     engine = make_engine()
     engine.state = EngineState.RUNNING
-    # Intake is closed (tick not started yet)
-    assert not engine._intake_open
+    engine._tick_in_progress = True
+    engine._intake_open = False
 
     pause_result = await engine.pause()
     assert pause_result["effect"] == "pause_after_tick_commit"
