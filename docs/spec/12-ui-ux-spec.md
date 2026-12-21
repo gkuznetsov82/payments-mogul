@@ -19,6 +19,7 @@ Information architecture and interaction design for the industrial / command-cen
 - **Debug rolling window** — Runtime control is **deferred** until transaction pipeline provides compactable per-bucket history; current prototype keeps `debug_history_*` as reserved config only (**`33-transaction-pipeline.md`**, **`40-yaml-config.md`**).
 - **Reload config + restart world** — Provide explicit control to request server config re-read and world restart; UI should show in-progress restart state and replace displayed world state only after confirmed restart completion event/snapshot.
 - **Shutdown server** — Provide explicit control to request graceful server shutdown; UI should show shutdown-pending/offline state after `server_shutdown` event and follow reconnect policy when `will_restart=true`.
+- **Exit client** — Provide an explicit control to leave the TUI and return the operator to the terminal prompt. **Exit** is a client-session action: it disconnects this TUI from the simulation server and restores the terminal. It must not request config reload or server shutdown. The simulation process may keep running so a later TUI session can reconnect. **Exit** remains required when the server is already restarting, shut down, or offline. `Ctrl+C` stays reserved for log copy (**`60-screen-specs.md`**) and must not be the only documented way to leave the client. A hidden framework default that is not labeled in the TUI does not satisfy this requirement.
 
 ---
 
@@ -44,7 +45,7 @@ Information architecture and interaction design for the industrial / command-cen
   - scrollable control pane, or
   - responsive reflow (for example, two-column controls -> single-column groups), or
   - paged sections with explicit next/prev focusable controls.
-- No primary run control (**Resume / Pause / Next Day / Reload / Shutdown**) may render outside visible bounds with no keyboard-accessible path.
+- No primary run or session control (**Resume / Pause / Next Day / Reload / Shutdown / Exit**) may render outside visible bounds with no keyboard-accessible path.
 - Layout must reserve the largest flexible area for **Recent Events**; this panel should expand with available height and never stay fixed to a tiny static height when vertical space exists.
 - When space is constrained, reduce/stack secondary informational blocks before shrinking event log below usable size.
 
@@ -54,12 +55,13 @@ Information architecture and interaction design for the industrial / command-cen
 - Visible focus indicator is required for focused button/list/input and for the active scrollable region.
 - Scrolling must support keyboard affordances (arrow keys / page keys or documented equivalents).
 - Provide a quick-focus shortcut for event log and for control pane.
+- Provide a documented **Exit** shortcut that is shown in the TUI shortcut help or footer. The shortcut must leave the client without closing the terminal window.
 
 ### Minimum compact-mode requirements
 
 - At or above `100x28`: full controls and event log available with at most one scrollable panel.
 - Below `100x28`: switch to compact layout with grouped sections and explicit scrolling/paging hints.
-- Below `80x24`: show unsupported-size warning plus fallback navigation that still exposes run controls and server lifecycle controls.
+- Below `80x24`: show unsupported-size warning plus fallback navigation that still exposes run controls, server lifecycle controls, and client **Exit**.
 
 ### Tick countdown interpretation (required)
 
