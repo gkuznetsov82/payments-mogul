@@ -39,7 +39,17 @@ For `prototype_vendor_pop_v1`, API inputs are treated as **control-state command
 - Pause-pending remains active through intake close and tick processing; server pauses after `tick_T_committed`.
 - If **Resume** is requested during pause-pending, server cancels the pending pause and continuous play continues.
 - If **Pause** is requested after tick `T` has already committed (inter-tick wait), server pauses immediately and does not start tick `T+1`.
-- API responses should expose whether pause is immediate, pause-pending, or cancelled-pause-pending so UI can reflect true control state.
+- **Pause** never freezes the intake window (**`72-adr/0004-pause-completes-current-tick-no-intake-freeze.md`**).
+- Pause and Resume responses must carry `accepted`, `effect`, `run_mode`, and `command_scope = world` so UI can reflect true control state.
+- Pause `effect` values:
+  - `pause_after_tick_commit` — a tick is in progress; `run_mode = pause_pending`.
+  - `pause_immediate` — no tick is in progress; `run_mode = paused`.
+  - `noop` — run is already paused or idle, or a pause is already pending; `run_mode` reports the unchanged mode.
+- Resume `effect` values:
+  - `immediate` — run was paused or idle; continuous play starts; `run_mode = running`.
+  - `cancelled_pause_pending` — a pending pause was cancelled; `run_mode = running`.
+  - `noop` — run is already running with no pending pause.
+- `GET /snapshot` must not expose intake-freeze fields (`intake_frozen`, `intake_remaining_ms`); they are retired by ADR 0004.
 
 ### Config reload + world restart command
 

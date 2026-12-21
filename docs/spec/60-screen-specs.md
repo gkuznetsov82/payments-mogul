@@ -17,6 +17,7 @@ Per-screen UI blueprint: components, data bindings, states.
 - **Text intake status line** — show lifecycle phase in text:
   - `intake_window_opened`
   - `pause_requested` (pause pending until current tick commits)
+  - `pause_cancelled` (pending pause cancelled by Resume; run state returns to running)
   - `intake_window_closed`
   - `user_inputs_processed`
   - `tick_committed`
