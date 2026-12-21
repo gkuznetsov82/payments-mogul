@@ -31,6 +31,7 @@ Phase 1 is complete when all items below are true for `prototype_vendor_pop_v1`:
 - A control command submitted after intake close for tick `T` applies in tick `T+1`.
 - Realtime emits `tick_user_inputs_processed` before `tick_committed` for each tick.
 - Text UI can display lifecycle phases, command acknowledgements, and resulting action outcomes without charts.
+- Text UI provides a discoverable **Exit** control so the operator can leave the TUI without closing the terminal window (**`12-ui-ux-spec.md`**, **`60-screen-specs.md`**).
 - Determinism holds for same seed and same ordered command stream.
 
 Future authority tightening (Person/PiC command scoping) is planned but not required to pass this phase gate.

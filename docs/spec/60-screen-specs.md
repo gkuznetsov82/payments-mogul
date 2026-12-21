@@ -12,7 +12,7 @@ Per-screen UI blueprint: components, data bindings, states.
 
 ## Contents (to complete)
 
-- **Text simulation shell** — **Pause**, **Resume**, **Next Day**, speed controls; current tick id and run state in text.
+- **Text simulation shell** — **Pause**, **Resume**, **Next Day**, speed controls, **Shutdown**, and **Exit**; current tick id and run state in text.
 - **Text simulation shell** — must also show current `simulation_date` and active currency context (at minimum `default_currency`).
 - **Text intake status line** — show lifecycle phase in text:
   - `intake_window_opened`
@@ -23,7 +23,9 @@ Per-screen UI blueprint: components, data bindings, states.
   - `tick_committed`
 - **Text command input panel** — split controls into:
   - world controls: `ReloadConfigAndRestartWorld`, `ShutdownServer`,
+  - client session control: `ExitClient`,
   - agent controls: onboarding/transacting commands with explicit agent/product target selection.
+- **Text client exit** — `ExitClient` leaves the TUI, restores the terminal, and does not call reload or shutdown APIs. After exit, the operator is back at the shell in the same terminal window. `ExitClient` is available in every run mode, including `shutting_down` and `offline`.
 - **Text command log** — append `command_ack` events with accepted/rejected and target tick fields.
 - **Text outcome log** — append `action_outcome` lines for onboarding/transact request/decision results.
 - **Text log copyability requirement** — operator-visible logs (command, lifecycle, pipeline, books/accounts movement logs) must be selectable and copyable with standard keyboard flow (including Ctrl+C) so errors can be extracted verbatim.
@@ -169,7 +171,7 @@ This prototype UI remains text-first and does not require graphical chart render
 - **Baseline target size:** `120x36` (columns x rows).
 - **Status/header row:** fixed top row; must always remain visible.
 - **Main area split (baseline):**
-  - top run-controls strip remains visible (Pause/Resume/Next Day/speed + tick/date),
+  - top run-controls strip remains visible (Pause/Resume/Next Day/speed + Reload + Shutdown + Exit + tick/date),
   - active section content consumes remaining viewport,
   - logs are hosted in dedicated `Logs` section/tab.
 - **Logs section sizing:**
@@ -184,7 +186,7 @@ This prototype UI remains text-first and does not require graphical chart render
 - `>=120x36`: tabbed/sectioned layout with always-visible run-controls strip and full section content.
 - `100x28` to `119x35`: keep sectioned layout; collapse low-priority blocks and allow content scrolling.
 - `80x24` to `99x27`: compact sectioned layout; prioritize run controls and current section data with explicit paging hints.
-- `<80x24`: compact fallback mode with explicit warning; run controls remain visible and sections become paged.
+- `<80x24`: compact fallback mode with explicit warning; run controls and **Exit** remain visible and sections become paged.
 
 ### Accessibility and operability constraints
 
@@ -192,6 +194,9 @@ This prototype UI remains text-first and does not require graphical chart render
 - If any control group overflows, render visible scroll hints (`more above/below` or equivalent indicator).
 - Tab order priority: run controls -> section switcher -> active section controls -> active section content.
 - `ShutdownServer` must be keyboard reachable in all viewport classes.
+- `ExitClient` must be keyboard reachable in all viewport classes.
+- `ExitClient` must be discoverable without prior knowledge of framework defaults: the TUI must show a labeled **Exit** control and a visible shortcut hint.
+- Activating `ExitClient` must not require closing the terminal window.
 
 ### Tick timing display contract
 
