@@ -358,7 +358,8 @@ A product draws friction at most once per incoming intent.
 Not in Stage 1:
 
 - Authorization and clearing as separate messages (Stage 2).
-- Pop balances, `Load`, `Withdraw`, `Offboard`, lifecycle intents in the pipeline (Stage 3).
+- Pop own funds, instrument balances, `Load`, `Withdraw`, `Offboard`, lifecycle intents in the pipeline (Stage 3).
+- `MAL`, the terminal sink (not staged yet).
 - Interchange, merchant discount and settlement between Rest-of-World sinks (**`21-fee-economics.md`**, not yet specified).
 
 ### Planned stages (direction only, non-binding)
@@ -374,8 +375,14 @@ Not in Stage 1:
 
 - `Load`, `Withdraw` and `Offboard` join `Onboard` as Pop intents addressed to the instrument product. `Load` and `Withdraw` route a leg to a funding-rail product.
 - `Onboard` and `Offboard` enter the pipeline as intents, so the issuer can forward card lifecycle to its processor.
-- The Pop keeps an aggregate balance per instrument; `Spend` and `Withdraw` cannot exceed it.
+- Two separate stocks (**`32-variables-stocks-flows.md`**):
+  - the Pop's **own funds**, a macroeconomic stock that no instrument can spend from,
+  - the **instrument balance**, held at the issuer as customer funds and seen by the Pop as its available balance.
+- `Load` moves money from the Pop's own funds to the instrument balance; `Withdraw` moves it back.
+- `Spend` and `Withdraw` cannot exceed the instrument balance.
 - Seeded customer-funds balances are removed from fixtures.
+
+**Not staged yet — `MAL`.** The terminal sink defined in **`11-scenarios.md`** absorbs the `Transact` intents of pops onboarded to it and draws on their own funds. It is not a channel and is never a routing destination.
 
 ---
 

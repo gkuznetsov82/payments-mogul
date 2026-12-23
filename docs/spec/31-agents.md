@@ -223,7 +223,9 @@ Routing, acceptance ratio and context roles are defined in **`33-transaction-pip
 | Issuer | Processor | card lifecycle | 3 |
 | Issuer | Funding rail | funding leg of `Load` / `Withdraw` | 3 |
 
-Merchants and acquirers are Rest-of-World sinks (**`01-principles.md`**). The scheme and processor remain sinks as in the current prototype.
+Merchants and acquirers are Rest-of-World sinks (**`01-principles.md`**). The scheme and processor remain sinks as in the current prototype. All four are **path sinks**: they sit on a route and plug into resolved agents.
+
+`MAL` (**`11-scenarios.md`**) is a different kind of sink. It is terminal: it absorbs the `Transact` intents of pops onboarded to it and connects to nothing. It is not a channel, does not appear in this table, and is not part of Stages 1–3.
 
 ### Pop-emitted root intents
 

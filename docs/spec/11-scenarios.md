@@ -66,7 +66,19 @@ All richer scenario variety (multiple vendors/pops, competitive structures, regu
 - **One Pop segment** that holds the instrument (`product_links[]`) and spends at the merchant channel (`channel_links[]`).
 - Initial state and completion condition are as above. A successful `Transact` outcome now means a `Spend` accepted along the whole route channel → acquirer → scheme → processor → issuer.
 
-Open point (**ADR-0005**, question 1): the `MAL` entry in the world shape above is not defined in any spec. It is assumed to be superseded by `channel_links[]` and is left in place until the owner confirms.
+`MAL` is not part of this world shape yet and is **not** replaced by `channel_links[]`; see below.
+
+### `MAL` — the terminal sink (definition; not in config or runtime yet)
+
+Recorded from the project owner, 2026-12-23 (**ADR-0005**, decision 6).
+
+- `MAL` stands in for everything on the transacting side that the scenario does not simulate.
+- It competes with resolved providers for pops. Per the world shape above, all pops start onboarded to it.
+- A pop onboarded to `MAL` has its `Transact` intents absorbed by `MAL` with no further simulation. `MAL` takes market share and takes funds out of the pop's own funds, so neither is available to resolved providers.
+- `MAL` connects to nothing else. It is the ultimate sink.
+- It is different in kind from the merchant, acquirer, scheme and processor sinks. Those are **path sinks**: they sit on a route and plug into resolved agents.
+
+Open (**ADR-0005**, open questions 3–5): whether onboarding is exclusive between `MAL` and resolved instruments, the stage in which `MAL` arrives, and what the name abbreviates.
 
 ---
 

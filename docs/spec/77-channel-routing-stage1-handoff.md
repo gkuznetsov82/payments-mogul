@@ -116,7 +116,8 @@ Observations from reading `engine/`, offered as orientation. They are not requir
 ## Out of scope
 
 - Authorization and clearing as separate messages (Stage 2).
-- `Load`, `Withdraw`, `Offboard`, Pop balances, lifecycle intents in the pipeline, removal of seeded balances (Stage 3).
+- `Load`, `Withdraw`, `Offboard`, pop own funds and instrument balances, lifecycle intents in the pipeline, removal of seeded balances (Stage 3).
+- `MAL`, the terminal sink (not staged yet).
 - Interchange, merchant discount, and settlement between Rest-of-World sinks.
 - Acceptance by scheme brand.
 - World Builder graph support for channel links and context roles. It must still load `v5_runtime` configs through the shared validators.

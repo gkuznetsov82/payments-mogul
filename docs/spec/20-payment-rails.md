@@ -31,8 +31,12 @@ Domain model of the 4-party (and extended) payment network as implemented in the
 | Processor | Operates the issuer's connection to the scheme; sits in the transaction path | Sink (today) |
 | Issuer | Owns the instrument and the customer funds; approves or declines | Resolved institution |
 | Funding rail | Carries money into and out of the instrument (bank transfer, card top-up, cash agent) | Rest-of-World sink (Stage 3) |
+| `MAL` | Everything on the transacting side that is not simulated; competes with resolved providers for pops and their funds | Terminal sink (not staged yet) |
 
-Any sink can later be promoted to a resolved institution without changing how the others are wired (**`01-principles.md`**, Rest-of-World).
+Two kinds of sink:
+
+- **Path sinks** (merchant, acquirer, scheme, processor, funding rail) are unresolved parties on a route. They plug into resolved agents, and any of them can later be promoted to a resolved institution without changing how the others are wired (**`01-principles.md`**, Rest-of-World).
+- **The terminal sink** (`MAL`, **`11-scenarios.md`**) plugs into nothing. It absorbs the spend of pops onboarded to it, with no route behind it.
 
 ### What the consumer knows
 
@@ -59,7 +63,17 @@ Pop ──Load / Withdraw─────▶ Issuer ──funding leg────
 
 ### Money flow
 
-Money moves against the information flow:
+The consumer's money sits in two separate stocks (**`32-variables-stocks-flows.md`**):
+
+```text
+Pop own funds ──Load──▶ Instrument balance (customer funds at the issuer)
+Pop own funds ◀─Withdraw── Instrument balance
+```
+
+- **Pop own funds** is macroeconomic: it follows what people earn. No instrument spends from it.
+- **Instrument balance** is what a spend through that instrument can draw on. The pop sees it as its available balance, but it is held by the issuer.
+
+From the instrument balance, money moves against the information flow:
 
 ```text
 Customer funds (issuer) ──▶ Issuer settlement ──▶ Scheme ──▶ Acquirer ──▶ Merchant
