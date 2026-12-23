@@ -4,10 +4,12 @@ Usage:
     python -m client.tui [--url http://localhost:8000]
 
 Implements the client-side of 51-api-contract and 52-realtime-ui-protocol:
-- intake-freeze countdown, pause-pending UI state
+- pause-pending UI state until the current tick commits; pause_cancelled clears it
 - world_restarting/world_restarted lifecycle banner
 - server_shutdown notice with reconnect hint
 - expected vs unexpected stream-close handling
+- Exit (spec 12 §Exit client / 60 §Text client exit): labeled run-strip button
+  + shown ctrl+q shortcut; client-local, never calls reload/shutdown
 """
 
 from __future__ import annotations
@@ -43,7 +45,6 @@ class StatusBar(Static):
     tick_id: reactive[int] = reactive(0)
     run_mode: reactive[str] = reactive("idle")
     intake_open: reactive[bool] = reactive(False)
-    intake_frozen: reactive[bool] = reactive(False)
     countdown: reactive[str] = reactive("")
     world_generation: reactive[int] = reactive(0)
     # v2 foundations (spec 40 §scenario.start_date, §money): scenario date + currency context.
@@ -51,9 +52,7 @@ class StatusBar(Static):
     default_currency: reactive[str] = reactive("")
 
     def render(self) -> str:
-        if self.intake_frozen:
-            intake_str = "[yellow]FROZEN[/]"
-        elif self.intake_open or self.run_mode in ("paused", "pause_pending"):
+        if self.intake_open or self.run_mode in ("paused", "pause_pending"):
             # When paused, intake is conceptually open — commands queue for next tick
             intake_str = "[green]OPEN[/]"
         else:
@@ -119,15 +118,21 @@ class MogulApp(App):
         height: 1fr;
     }
     #run-strip {
-        height: 5;
+        height: auto;
         border: solid $accent;
         padding: 0 1;
         align-vertical: middle;
+        /* Spec 12 §TUI scaling: when the strip is wider than the terminal the
+           controls stay reachable by scrolling (focus scrolls them into view)
+           instead of silently clipping Shutdown / Exit. */
+        overflow-x: auto;
     }
     #run-strip Button {
-        width: 18;
+        /* Size to label so Resume / Pause / Next Day / Speed / Reload /
+           Shutdown / Exit all fit the 120x36 baseline (spec 60 §TUI layout). */
+        width: auto;
         height: 3;
-        min-width: 14;
+        min-width: 8;
         margin: 0 1 0 0;
     }
     #ack-label {
@@ -171,13 +176,6 @@ class MogulApp(App):
     #agent-target-select {
         margin: 0 0 1 0;
     }
-    #btn-speed {
-        width: 14;
-        min-width: 12;
-    }
-    #run-strip .world-btn {
-        width: 22;
-    }
     .obligations-controls-row, .obligations-actions-row,
     .messages-filters-row, .messages-actions-row {
         height: auto;
@@ -212,6 +210,12 @@ class MogulApp(App):
     # Keyboard shortcuts per spec 60 §Accessibility: quick-focus shortcuts for
     # event log and control pane; primary lifecycle controls keyboard-reachable.
     BINDINGS = [
+        # Spec 12 §Exit client / 60 §Text client exit: a labeled, documented
+        # way to leave the client. Textual's hidden ctrl+q default does not
+        # satisfy the spec, so this binding is shown in the footer; it is
+        # listed first so the hint survives narrow terminals. Client-local:
+        # never calls reload/shutdown (spec 51 §Client session exit).
+        ("ctrl+q", "exit_client", "Exit"),
         ("ctrl+l", "focus_log", "Focus event log"),
         ("ctrl+k", "focus_controls", "Focus control pane"),
         ("ctrl+r", "resume", "Resume"),
@@ -243,7 +247,6 @@ class MogulApp(App):
         # Intake countdown tracking
         self._intake_countdown_start: float | None = None
         self._intake_countdown_ms: int = 0
-        self._frozen_remaining_ms: int = 0
         self._tick_committed_at: float | None = None
         # Remaining inter-tick wait in ms, as told to us by the server in
         # tick_committed. This already accounts for time consumed by intake +
@@ -329,6 +332,12 @@ class MogulApp(App):
                          variant="primary", classes="world-btn")
             yield Button("⛔  Shutdown", id="btn-shutdown",
                          variant="error", classes="world-btn")
+            # Spec 60 §Text client exit: `ExitClient` is a client-session
+            # control, not a world control. It leaves the TUI and restores the
+            # terminal; the server keeps running. Never disabled, so it works
+            # in every run mode including shutting_down / offline.
+            yield Button("⏏  Exit", id="btn-exit", variant="default",
+                         classes="session-btn")
             yield Static("", id="ack-label")
         # Spec 60 §Minimum navigation contract: baseline required sections are
         # Run/World/Pipeline/Books/Accounts/Logs.
@@ -673,10 +682,6 @@ class MogulApp(App):
             status.countdown = f"Reconnect in: {self._format_ms(remaining_s * 1000)}"
             return
 
-        if status.intake_frozen:
-            status.countdown = f"Intake frozen: {self._format_ms(self._frozen_remaining_ms)}"
-            return
-
         if status.run_mode == "paused":
             status.countdown = ""
             return
@@ -732,7 +737,6 @@ class MogulApp(App):
             if "intake_window_ms" in data:
                 self._intake_countdown_ms = data["intake_window_ms"]
             status.intake_open = True
-            status.intake_frozen = False
             # If a snapshot hasn't landed yet after a fresh resume, the run_mode could still be stale.
             # The engine is clearly running if it is opening intake windows.
             if status.run_mode in ("paused", "idle"):
@@ -741,33 +745,20 @@ class MogulApp(App):
         elif event_type == "tick_intake_window_closed":
             self._in_intake = False
             status.intake_open = False
-            status.intake_frozen = False
             self._log_line(f"[dim]intake_closed[/] T{data.get('tick_id')}")
-        elif event_type == "intake_countdown_paused":
-            status.intake_frozen = True
-            status.run_mode = "pause_pending"
-            self._frozen_remaining_ms = int(data.get("remaining_ms", 0))
-            self._log_line(
-                f"[yellow]intake_countdown_paused[/] T{data.get('tick_id')} "
-                f"remaining={self._format_ms(self._frozen_remaining_ms)}"
-            )
-        elif event_type == "intake_countdown_resumed":
-            status.intake_frozen = False
-            status.run_mode = "running"
-            remaining_ms = int(data.get("remaining_ms", 0))
-            # Re-base the countdown so the TUI counts from the remaining time
-            self._intake_countdown_start = time.monotonic()
-            self._intake_countdown_ms = remaining_ms
-            self._log_line(
-                f"[green]intake_countdown_resumed[/] T{data.get('tick_id')} "
-                f"remaining={self._format_ms(remaining_ms)}"
-            )
         elif event_type == "pause_requested":
             status.run_mode = "pause_pending"
-            freeze = data.get("freeze_intake", False)
             self._log_line(
                 f"[yellow]pause_requested[/] T{data.get('tick_id')} "
-                f"{'(freeze_intake)' if freeze else '(pause_after_commit)'}"
+                f"(pause_after_commit)"
+            )
+        elif event_type == "pause_cancelled":
+            # ADR 0004 §5: leave the pause-pending presentation on the event
+            # rather than waiting for the next post-commit snapshot.
+            status.run_mode = "running"
+            self._log_line(
+                f"[green]pause_cancelled[/] T{data.get('tick_id')} "
+                f"(resumed continuous play)"
             )
         elif event_type == "command_ack":
             cid = data.get("command_id", "")[:8]
@@ -1013,15 +1004,10 @@ class MogulApp(App):
         status.tick_id = new_tick
         status.run_mode = snap.get("run_mode", snap.get("engine_state", "idle"))
         status.intake_open = snap.get("intake_open", False)
-        status.intake_frozen = snap.get("intake_frozen", False)
         status.world_generation = new_gen
         # v2 foundations (spec 40): scenario time + currency context.
         status.simulation_date = snap.get("simulation_date") or ""
         status.default_currency = snap.get("default_currency") or ""
-
-        if status.intake_frozen:
-            rem = snap.get("intake_remaining_ms") or 0
-            self._frozen_remaining_ms = int(rem)
 
         cfg = snap.get("config", {})
         if "intake_window_ms" in cfg:
@@ -1748,6 +1734,11 @@ class MogulApp(App):
 
     async def on_button_pressed(self, event: Button.Pressed) -> None:
         bid = event.button.id
+        if bid == "btn-exit":
+            # Client-local session action: no HTTP call of any kind
+            # (spec 51 §Client session exit).
+            self.action_exit_client()
+            return
         try:
             if bid == "btn-resume":
                 r = await self._http.post("/control/resume")
@@ -1955,6 +1946,23 @@ class MogulApp(App):
             self._log_control_response("shutdown", r)
         except httpx.RequestError as exc:
             self._log_line(f"[red]HTTP error: {exc}[/]")
+
+    def action_exit_client(self) -> None:
+        """Leave the TUI and return the operator to the terminal prompt.
+
+        Spec 12 §Exit client / 60 §Text client exit / 51 §Client session exit:
+        this is a client-session action, not a control-plane command. It must
+        not request reload or shutdown; the simulation keeps running so a later
+        TUI session can reconnect. It must work in every run mode, including
+        `shutting_down` and `offline`, which is why it never touches HTTP and
+        never checks server state.
+        """
+        # Stop the SSE worker from scheduling another reconnect while the app
+        # tears down. App.exit() cancels the workers and the interval timer;
+        # on_unmount closes the HTTP client. Textual restores the terminal.
+        self._offline = True
+        self._log_line("[dim]exit_client[/] leaving TUI; server left running")
+        self.exit(return_code=0)
 
     def _pick_copy_target(self) -> "RichLog | None":
         """Pick which RichLog to copy from (focused log, else active-tab log)."""

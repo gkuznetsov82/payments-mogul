@@ -6,6 +6,9 @@ Covers the v3 final-touch contract for the Textual client:
 - Required baseline sections are keyboard-reachable: World / Pipeline / Books /
   Accounts / Logs (spec 60).
 - World-scoped controls (Reload, Shutdown) live in the always-visible run strip.
+- Client-session Exit is labeled, keyboard-reachable with a shown shortcut, and
+  never calls reload/shutdown (spec 12 §Exit client, 51 §Client session exit,
+  60 §Text client exit).
 - Agent-scoped controls live in the World tab behind an explicit target selector
   (spec 51 §Agent controls).
 - SSE close after `server_shutdown` is treated as expected lifecycle transition —
@@ -49,6 +52,121 @@ async def test_tui_run_strip_has_world_controls():
         assert "btn-resume" in button_ids
         assert "btn-pause" in button_ids
         assert "btn-next-day" in button_ids
+
+
+# ------------------------------------------------------------------ Exit client (12 / 51 / 60)
+
+RUN_STRIP_BUTTON_IDS = (
+    "btn-resume", "btn-pause", "btn-next-day", "btn-speed",
+    "btn-reload", "btn-shutdown", "btn-exit",
+)
+
+
+@pytest.mark.asyncio
+async def test_tui_exit_is_labeled_in_run_strip_with_shown_shortcut():
+    """Spec 60 §Text client exit / 12 §Exit client: `ExitClient` is a labeled
+    control in the run strip with a visible shortcut hint, not a hidden
+    framework default."""
+    from textual.widgets import Button
+    app = MogulApp(base_url="http://127.0.0.1:0")
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        btn = app.query_one("#btn-exit", Button)
+        assert "Exit" in str(btn.label)
+        assert not btn.disabled
+        assert btn.parent is not None and btn.parent.id == "run-strip"
+
+        # Shortcut is declared, bound to the exit action, and shown.
+        active = app.active_bindings["ctrl+q"].binding
+        assert active.action == "exit_client"
+        assert active.description == "Exit"
+        assert active.show is True
+
+        # Footer renders the hint inside the viewport.
+        hints = [k for k in app.query("FooterKey") if getattr(k, "action", None) == "exit_client"]
+        assert hints, "footer must show the Exit shortcut"
+        assert hints[0].region.width > 0
+        assert hints[0].region.right <= app.size.width
+
+
+@pytest.mark.asyncio
+async def test_tui_run_strip_controls_fit_baseline_and_mid_viewports():
+    """Spec 12 §TUI scaling / 60 §TUI layout: no run or session control
+    (Resume / Pause / Next Day / Speed / Reload / Shutdown / Exit) may render
+    outside visible bounds at the 120x36 baseline or the 100x28 class."""
+    for size in ((120, 36), (100, 28)):
+        app = MogulApp(base_url="http://127.0.0.1:0")
+        async with app.run_test(size=size) as pilot:
+            await pilot.pause()
+            strip = app.query_one("#run-strip")
+            assert strip.max_scroll_x == 0, f"run strip must not overflow at {size}"
+            for bid in RUN_STRIP_BUTTON_IDS:
+                region = app.query_one(f"#{bid}").region
+                assert region.width > 0, f"{bid} collapsed at {size}"
+                assert region.right <= size[0], f"{bid} clipped at {size}: {region}"
+
+
+@pytest.mark.asyncio
+async def test_tui_exit_reachable_by_keyboard_in_compact_viewport():
+    """Spec 60 §Accessibility: `ExitClient` keyboard reachable in all viewport
+    classes. Below the baseline the strip scrolls, so focusing Exit must bring
+    it into view, and the footer hint must still be visible."""
+    from textual.widgets import Button
+    app = MogulApp(base_url="http://127.0.0.1:0")
+    async with app.run_test(size=(80, 24)) as pilot:
+        await pilot.pause()
+        strip = app.query_one("#run-strip")
+        btn = app.query_one("#btn-exit", Button)
+        btn.focus()
+        await pilot.pause()
+        assert app.focused is btn
+        assert btn.region.width > 0
+        assert btn.region.right <= strip.region.right
+        hints = [k for k in app.query("FooterKey") if getattr(k, "action", None) == "exit_client"]
+        assert hints and hints[0].region.right <= app.size.width
+
+
+@pytest.mark.asyncio
+async def test_tui_exit_button_leaves_app_without_calling_server():
+    """Spec 51 §Client session exit: Exit is client-local. Pressing it must
+    exit the app and must not POST reload, shutdown, or anything else."""
+    app = MogulApp(base_url="http://127.0.0.1:0")
+    calls: list[str] = []
+
+    async def fake_post(path, *args, **kwargs):
+        calls.append(path)
+        raise AssertionError(f"Exit must not call the server (got POST {path})")
+
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        app._http.post = fake_post  # type: ignore[method-assign]
+        await pilot.click("#btn-exit")
+        await pilot.pause()
+
+    assert calls == []
+    assert app.return_code == 0
+    # The SSE worker must not schedule another reconnect during teardown.
+    assert app._offline is True
+
+
+@pytest.mark.asyncio
+async def test_tui_exit_shortcut_works_when_server_offline():
+    """Spec 60 §Text client exit: `ExitClient` is available in every run mode,
+    including `shutting_down` and `offline`."""
+    from textual.widgets import Button
+    from client.tui import StatusBar
+    for mode in ("shutting_down", "offline"):
+        app = MogulApp(base_url="http://127.0.0.1:0")
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            app._offline = True
+            app._server_shutdown_received = True
+            app.query_one("#status", StatusBar).run_mode = mode
+            await pilot.pause()
+            assert not app.query_one("#btn-exit", Button).disabled
+            await pilot.press("ctrl+q")
+            await pilot.pause()
+        assert app.return_code == 0, f"ctrl+q must exit while {mode}"
 
 
 @pytest.mark.asyncio
@@ -250,6 +368,41 @@ async def test_tui_copy_focused_log_handles_deferred_content():
         assert "tick_committed" in copied or "T42" in copied, (
             f"deferred-content copy failed; got: {copied!r}"
         )
+
+
+@pytest.mark.asyncio
+async def test_pause_requested_then_cancelled_updates_status_line():
+    """ADR 0004 §5: pause_cancelled returns the status line to RUNNING.
+
+    The client must not wait for the next post-commit state_snapshot, which can
+    be a full tick budget away.
+    """
+    from textual.widgets import TabbedContent
+    from client.tui import StatusBar
+    from client.widgets import SelectableRichLog
+    app = MogulApp(base_url="http://127.0.0.1:0")
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        # Activate the Logs tab so the event log has a concrete size to render into.
+        app.query_one("#tabs", TabbedContent).active = "tab-logs"
+        await pilot.pause()
+        status = app.query_one("#status", StatusBar)
+
+        app.on_server_event({"event": "pause_requested", "data": {"tick_id": 7}})
+        await pilot.pause()
+        assert status.run_mode == "pause_pending"
+
+        app.on_server_event({"event": "pause_cancelled", "data": {"tick_id": 7}})
+        await pilot.pause()
+        assert status.run_mode == "running"
+
+        # The cancellation is also logged for the operator.
+        log = app.query_one("#event-log", SelectableRichLog)
+        log.focus()
+        await pilot.pause()
+        app.action_copy_focused_log()
+        await pilot.pause()
+        assert "pause_cancelled" in str(app.clipboard)
 
 
 @pytest.mark.asyncio
@@ -501,7 +654,6 @@ async def test_tui_speed_button_label_updates_from_snapshot():
             "run_mode": "paused",
             "engine_state": "paused",
             "intake_open": False,
-            "intake_frozen": False,
             "speed_multiplier": 3.0,
             "effective_intake_window_ms": 167,
             "effective_tick_wall_clock_base_ms": 333,
@@ -597,7 +749,7 @@ async def test_tui_obligations_populates_from_invoice_event():
         # Simulate a snapshot so the agent selector is populated.
         app._apply_snapshot({
             "tick_id": 1, "run_mode": "paused", "engine_state": "paused",
-            "intake_open": False, "intake_frozen": False,
+            "intake_open": False,
             "speed_multiplier": 1.0,
             "config": {"intake_window_ms": 500, "tick_wall_clock_base_ms": 1000,
                        "amount_scale_dp": 2, "amount_rounding_mode": "half_up",
@@ -882,7 +1034,7 @@ async def test_tui_obligations_uses_listview_with_status_color_tags():
         # Inject vendors so the agent selector populates.
         app._apply_snapshot({
             "tick_id": 1, "run_mode": "paused", "engine_state": "paused",
-            "intake_open": False, "intake_frozen": False,
+            "intake_open": False,
             "speed_multiplier": 1.0,
             "config": {"intake_window_ms": 500, "tick_wall_clock_base_ms": 1000,
                        "amount_scale_dp": 2, "amount_rounding_mode": "half_up",
@@ -993,7 +1145,7 @@ async def test_tui_world_restarted_event_clears_all_accumulated_state():
                 "world_generation": 1, "tick_id": 0,
                 "snapshot": {
                     "tick_id": 0, "run_mode": "paused", "engine_state": "paused",
-                    "intake_open": False, "intake_frozen": False,
+                    "intake_open": False,
                     "world_generation": 1,
                     "speed_multiplier": 1.0,
                     "config": {"intake_window_ms": 500, "tick_wall_clock_base_ms": 1000,
@@ -1028,7 +1180,7 @@ async def test_tui_snapshot_world_generation_change_triggers_reset():
         # Establish baseline generation = 0.
         app._apply_snapshot({
             "tick_id": 5, "run_mode": "running", "engine_state": "running",
-            "intake_open": False, "intake_frozen": False,
+            "intake_open": False,
             "world_generation": 0,
             "speed_multiplier": 1.0,
             "config": {"intake_window_ms": 500, "tick_wall_clock_base_ms": 1000,
@@ -1056,7 +1208,7 @@ async def test_tui_snapshot_world_generation_change_triggers_reset():
         # New snapshot at generation=1 (in-process reload). Triggers reset.
         app._apply_snapshot({
             "tick_id": 0, "run_mode": "paused", "engine_state": "paused",
-            "intake_open": False, "intake_frozen": False,
+            "intake_open": False,
             "world_generation": 1,
             "speed_multiplier": 1.0,
             "config": {"intake_window_ms": 500, "tick_wall_clock_base_ms": 1000,
@@ -1080,7 +1232,7 @@ async def test_tui_tick_regression_triggers_reset_on_process_restart():
         # Baseline at gen=0 / tick=42.
         app._apply_snapshot({
             "tick_id": 42, "run_mode": "running", "engine_state": "running",
-            "intake_open": False, "intake_frozen": False,
+            "intake_open": False,
             "world_generation": 0,
             "speed_multiplier": 1.0,
             "config": {"intake_window_ms": 500, "tick_wall_clock_base_ms": 1000,
@@ -1107,7 +1259,7 @@ async def test_tui_tick_regression_triggers_reset_on_process_restart():
         # New process: gen=0, tick=0 (BACKWARDS from 42).
         app._apply_snapshot({
             "tick_id": 0, "run_mode": "paused", "engine_state": "paused",
-            "intake_open": False, "intake_frozen": False,
+            "intake_open": False,
             "world_generation": 0,
             "speed_multiplier": 1.0,
             "config": {"intake_window_ms": 500, "tick_wall_clock_base_ms": 1000,
@@ -1133,7 +1285,7 @@ async def test_tui_demand_row_selection_enables_action_buttons():
         await pilot.pause()
         app._apply_snapshot({
             "tick_id": 1, "run_mode": "paused", "engine_state": "paused",
-            "intake_open": False, "intake_frozen": False,
+            "intake_open": False,
             "speed_multiplier": 1.0,
             "config": {"intake_window_ms": 500, "tick_wall_clock_base_ms": 1000,
                        "amount_scale_dp": 2, "amount_rounding_mode": "half_up",
@@ -1362,7 +1514,7 @@ async def test_tui_accounts_renders_authoritative_current_balance():
         # Ingest a snapshot with a containers[] block.
         app._apply_snapshot({
             "tick_id": 1, "run_mode": "paused", "engine_state": "paused",
-            "intake_open": False, "intake_frozen": False,
+            "intake_open": False,
             "speed_multiplier": 1.0,
             "config": {"intake_window_ms": 500, "tick_wall_clock_base_ms": 1000,
                        "amount_scale_dp": 2, "amount_rounding_mode": "half_up",
@@ -1501,7 +1653,7 @@ async def test_tui_obligations_status_color_per_resolution():
         # Seed an agent so the selector resolves.
         app._apply_snapshot({
             "tick_id": 1, "run_mode": "paused", "engine_state": "paused",
-            "intake_open": False, "intake_frozen": False,
+            "intake_open": False,
             "speed_multiplier": 1.0,
             "config": {"intake_window_ms": 500, "tick_wall_clock_base_ms": 1000,
                        "amount_scale_dp": 2, "amount_rounding_mode": "half_up",

@@ -1,8 +1,8 @@
 """SimulationEngine — async orchestrator wrapping PaymentsMogulModel.
 
 Responsibilities (51-api-contract, 52-realtime-ui-protocol):
-- intake window with freeze/unfreeze on pause-during-intake
-- pause-after-commit semantics for pause-after-intake-close
+- intake window for command capture at the start of each continuous tick
+- pause-after-commit semantics: Pause finishes the current tick, then stops
 - config reload + world restart with world_restarting/world_restarted events
 - server_shutdown emit before SSE stream termination
 - SSE event broadcast to subscribers
@@ -68,13 +68,15 @@ class SimulationEngine:
         self.model = PaymentsMogulModel(cfg)
         self.state: EngineState = EngineState.IDLE
         self._intake_open: bool = False
-        self._intake_frozen: bool = False
-        self._intake_remaining_ms: int = 0
+        self._tick_in_progress: bool = False
+        # Tick currently being executed, or None between ticks. Pause/resume
+        # report this on the stream so `tick_id` is the in-progress tick no
+        # matter where inside the tick body the request lands (spec 52).
+        self._in_progress_tick_id: int | None = None
         self._pending: list[ControlCommand] = []
         self._current: list[ControlCommand] = []
         self._intake_lock = asyncio.Lock()
         self._pause_requested: bool = False
-        self._resume_event: asyncio.Event = asyncio.Event()
         self._next_day_event: asyncio.Event = asyncio.Event()
         self._subscribers: list[asyncio.Queue] = []
         self._recent_outcomes: list[dict] = []
@@ -205,7 +207,7 @@ class SimulationEngine:
         if self.state == EngineState.PAUSED:
             return "paused"
         if self.state == EngineState.RUNNING:
-            if self._pause_requested or self._intake_frozen:
+            if self._pause_requested:
                 return "pause_pending"
             return "running"
         return "idle"
@@ -230,28 +232,45 @@ class SimulationEngine:
 
     # ------------------------------------------------------------------ control API
 
+    @property
+    def _pause_boundary_tick_id(self) -> int:
+        """Tick at whose commit boundary a pause lands (spec 52 §pause_requested)."""
+        if self._in_progress_tick_id is not None:
+            return self._in_progress_tick_id
+        return self.tick_id + 1
+
     def state_from_idle(self) -> None:
         if self.state == EngineState.IDLE:
             self.state = EngineState.PAUSED
 
     async def resume(self) -> dict:
-        """Resume continuous play, or unfreeze intake countdown if currently frozen.
+        """Resume continuous play, or cancel a pause that is still pending.
 
         Returns control-plane status dict per 51-api-contract:
-        accepted, effect (immediate | resumed_from_pause_pending | cancelled_pause_pending | noop),
+        accepted, effect (immediate | cancelled_pause_pending | noop),
         run_mode.
         """
-        if self._intake_frozen:
-            self._pause_requested = False
-            self._resume_event.set()
-            return {"accepted": True, "effect": "resumed_from_pause_pending",
-                    "run_mode": "running", "command_scope": "world"}
         if self.state == EngineState.RUNNING and self._pause_requested:
             self._pause_requested = False
+            # Spec 52 §Control messages: clients must be able to leave the
+            # pause-pending presentation without waiting for the post-commit
+            # snapshot, which is up to a full tick budget away.
+            await self._emit("pause_cancelled", {
+                "tick_id": self._pause_boundary_tick_id,
+            })
             return {"accepted": True, "effect": "cancelled_pause_pending",
                     "run_mode": "running", "command_scope": "world"}
         if self.state in (EngineState.IDLE, EngineState.PAUSED):
             self._pause_requested = False
+            if self._continuous_task is not None and not self._continuous_task.done():
+                try:
+                    await asyncio.wait_for(self._continuous_task, timeout=1.0)
+                except (asyncio.TimeoutError, asyncio.CancelledError):
+                    self._continuous_task.cancel()
+                    try:
+                        await self._continuous_task
+                    except (asyncio.CancelledError, Exception):
+                        pass
             self.state = EngineState.RUNNING
             self._continuous_task = asyncio.get_event_loop().create_task(self._run_continuous())
             return {"accepted": True, "effect": "immediate",
@@ -260,28 +279,32 @@ class SimulationEngine:
                 "run_mode": self.run_mode, "command_scope": "world"}
 
     async def pause(self) -> dict:
-        """Request pause. Freezes intake countdown if intake is open;
-        otherwise pauses after current tick commits.
+        """Request pause. Current tick always finishes, then the run stops.
 
         Returns control-plane status dict per 51-api-contract:
-        accepted, effect (freeze_intake_pending | pause_after_tick_commit | noop), run_mode.
+        accepted, effect (pause_after_tick_commit | pause_immediate | noop), run_mode.
         """
         if self.state in (EngineState.PAUSED, EngineState.IDLE):
             return {"accepted": True, "effect": "noop",
                     "run_mode": self.run_mode, "command_scope": "world"}
-        if self._intake_frozen:
+        if self._pause_requested:
             return {"accepted": True, "effect": "noop",
                     "run_mode": self.run_mode, "command_scope": "world"}
 
-        self._pause_requested = True
+        if not self._tick_in_progress:
+            # Current tick already committed; stop before the next tick starts.
+            self._pause_requested = False
+            self.state = EngineState.PAUSED
+            await self._emit("pause_requested", {
+                "tick_id": self.tick_id,
+            })
+            await self._emit("state_snapshot", self.build_snapshot())
+            return {"accepted": True, "effect": "pause_immediate",
+                    "run_mode": "paused", "command_scope": "world"}
 
-        if self._intake_open:
-            # _intake_wait poll will detect this and emit intake_countdown_paused
-            return {"accepted": True, "effect": "freeze_intake_pending",
-                    "run_mode": "pause_pending", "command_scope": "world"}
+        self._pause_requested = True
         await self._emit("pause_requested", {
-            "tick_id": self.tick_id + 1,
-            "freeze_intake": False,
+            "tick_id": self._pause_boundary_tick_id,
         })
         return {"accepted": True, "effect": "pause_after_tick_commit",
                 "run_mode": "pause_pending", "command_scope": "world"}
@@ -480,8 +503,8 @@ class SimulationEngine:
                              reconnect_after_ms: int = 2000) -> dict:
         """Re-read YAML, validate, and replace world (51-api-contract).
 
-        Works from any state: cancels any in-flight continuous tick loop, drains
-        a frozen intake, then re-initializes the world and resets to PAUSED at tick 0.
+        Works from any state: cancels any in-flight continuous tick loop,
+        then re-initializes the world and resets to PAUSED at tick 0.
 
         Per spec 51 §Config reload + spec 52 §Shutdown: reload acceptance implies
         a graceful-restart intent. Emit `server_shutdown(reason=config_reload_restart,
@@ -514,10 +537,6 @@ class SimulationEngine:
             "reason": "reload_requested",
             "prev_run_mode": prev_state.value,
         })
-
-        # Release any frozen intake waiter so the continuous loop can unwind
-        if self._intake_frozen:
-            self._resume_event.set()
 
         # Cancel an in-flight continuous tick loop if one is running
         if self._continuous_task is not None and not self._continuous_task.done():
@@ -553,8 +572,8 @@ class SimulationEngine:
         self.cfg = cfg
         self.model = PaymentsMogulModel(cfg)
         self._intake_open = False
-        self._intake_frozen = False
-        self._intake_remaining_ms = 0
+        self._tick_in_progress = False
+        self._in_progress_tick_id = None
         self._pause_requested = False
         self._pending.clear()
         self._current.clear()
@@ -619,8 +638,6 @@ class SimulationEngine:
         report run_mode="shutting_down" until the process exits.
         """
         # Cancel in-flight loops so they don't keep emitting after shutdown notice
-        if self._intake_frozen:
-            self._resume_event.set()
         if self._continuous_task is not None and not self._continuous_task.done():
             self._continuous_task.cancel()
             try:
@@ -641,14 +658,26 @@ class SimulationEngine:
 
     # ------------------------------------------------------------------ tick loops
 
+    async def _enter_paused(self) -> None:
+        self.state = EngineState.PAUSED
+        self._pause_requested = False
+        await self._emit("state_snapshot", self.build_snapshot())
+
+    async def _wait_interruptible(self, wait_ms: float, poll_ms: int = 50) -> None:
+        """Sleep up to wait_ms, returning early if pause is requested or run stops."""
+        remaining = float(wait_ms)
+        while remaining > 0 and self.state == EngineState.RUNNING and not self._pause_requested:
+            chunk = min(remaining, poll_ms)
+            await asyncio.sleep(chunk / 1000.0)
+            remaining -= chunk
+
     async def _run_continuous(self) -> None:
         while self.state == EngineState.RUNNING:
             tick_start = time.monotonic()
             await self._run_one_tick(next_day_mode=False, tick_start_monotonic=tick_start)
-            if self._pause_requested:
-                self.state = EngineState.PAUSED
-                self._pause_requested = False
-                await self._emit("state_snapshot", self.build_snapshot())
+            if self._pause_requested or self.state != EngineState.RUNNING:
+                if self.state == EngineState.RUNNING:
+                    await self._enter_paused()
                 return
             # tick_wall_clock_base_ms is the TOTAL tick duration (40-yaml-config).
             # Speed-adjusted per spec 51/52/60: effective budget shrinks at
@@ -660,7 +689,11 @@ class SimulationEngine:
                 elapsed_ms = (time.monotonic() - tick_start) * 1000
                 wait_ms = max(0.0, effective_base_ms - elapsed_ms)
                 if wait_ms > 0:
-                    await asyncio.sleep(wait_ms / 1000)
+                    await self._wait_interruptible(wait_ms)
+            if self._pause_requested or self.state != EngineState.RUNNING:
+                if self.state == EngineState.RUNNING:
+                    await self._enter_paused()
+                return
 
     async def _run_next_day_loop(self) -> None:
         while True:
@@ -676,29 +709,9 @@ class SimulationEngine:
     # ------------------------------------------------------------------ core tick
 
     async def _intake_wait(self, intake_ms: int) -> None:
-        """Wait `intake_ms` ms with freeze/unfreeze support (51, 52)."""
-        remaining_ms = float(intake_ms)
-        poll_ms = 100  # max latency from pause-press to freeze emission
-        while remaining_ms > 0:
-            if self._pause_requested and self._intake_open:
-                self._intake_frozen = True
-                self._intake_remaining_ms = int(remaining_ms)
-                await self._emit("intake_countdown_paused", {
-                    "tick_id": self.tick_id + 1,
-                    "remaining_ms": int(remaining_ms),
-                })
-                self._resume_event.clear()
-                await self._resume_event.wait()
-                # resume() cleared _pause_requested before setting the event
-                self._intake_frozen = False
-                await self._emit("intake_countdown_resumed", {
-                    "tick_id": self.tick_id + 1,
-                    "remaining_ms": int(remaining_ms),
-                })
-                continue
-            chunk_ms = min(remaining_ms, poll_ms)
-            await asyncio.sleep(chunk_ms / 1000)
-            remaining_ms -= chunk_ms
+        """Wait `intake_ms` ms for command intake. Pause does not freeze this window."""
+        if intake_ms > 0:
+            await asyncio.sleep(intake_ms / 1000)
 
     async def _run_one_tick(self, next_day_mode: bool,
                             tick_start_monotonic: float | None = None) -> None:
@@ -707,6 +720,17 @@ class SimulationEngine:
         if tick_start_monotonic is None:
             tick_start_monotonic = time.monotonic()
 
+        self._tick_in_progress = True
+        self._in_progress_tick_id = self.tick_id + 1
+        try:
+            await self._run_one_tick_body(next_day_mode, tick_start_monotonic)
+        finally:
+            self._tick_in_progress = False
+            self._in_progress_tick_id = None
+            self._intake_open = False
+
+    async def _run_one_tick_body(self, next_day_mode: bool,
+                                tick_start_monotonic: float) -> None:
         # Phase 1: open intake window — move pending commands into current
         async with self._intake_lock:
             self._current.extend(self._pending)
@@ -898,8 +922,6 @@ class SimulationEngine:
             "engine_state": self.state.value,
             "run_mode": self.run_mode,
             "intake_open": self._intake_open,
-            "intake_frozen": self._intake_frozen,
-            "intake_remaining_ms": self._intake_remaining_ms if self._intake_frozen else None,
             "world_generation": self._world_generation,
             # v2 foundations: scenario time + currency context (spec 40, 51 §Numeric, 52).
             "simulation_date": self.simulation_date.isoformat(),
