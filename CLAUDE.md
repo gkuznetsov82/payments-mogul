@@ -267,3 +267,6 @@ Architecture Decision Records live in `docs/spec/72-adr/`.
 Any costly-to-reverse choice that deviates from or extends the specs must be recorded there before implementation.
 Current ADRs:
 - `0001` — SSE chosen as realtime transport for prototype v1 (WebSocket deferred)
+- `0002` — Transaction pipeline promoted to `v3_runtime`
+- `0003` — Agent-owned transaction-intent generation; release audit gate
+- `0004` — Pause completes the current tick; intake freeze removed

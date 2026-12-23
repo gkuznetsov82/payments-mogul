@@ -12,8 +12,8 @@ Streaming contract between engine and dashboard: snapshots, deltas, throttling, 
 
 ## Control messages (outline)
 
-- **Pause requested** — If intake is still open for tick `T`, server enters **pause_pending** and freezes intake countdown; otherwise server pauses after current tick commit.
-- **Resume** — If intake countdown is frozen by pause-pending, resume unfreezes that countdown from remaining time; otherwise it resumes continuous play between ticks.
+- **Pause requested** — If tick `T` is still in progress, server enters **pause_pending** and pauses after current tick commit. If the current tick has already committed, server pauses immediately.
+- **Resume** — From **paused**, resumes continuous play. From **pause_pending**, cancels the pending pause and continuous play continues.
 - **Next day** — Client requests **single** tick while **paused**; server runs **one** tick, emits **paused** again with updated tick id (**no** inter-tick speed wait after the step—**`30-architecture.md`**).
 - **Set speed** — **1×**, **2×**, **3×** (or multiplier); affects **wait only** between ticks in **continuous** mode, not simulation math.
 - **Set debug rolling window** — **Deferred for prototype runtime** until transaction-pipeline detailed bucket history exists; current scope keeps config keys and does not require runtime control messages for this yet (**`33-transaction-pipeline.md`**).
@@ -35,7 +35,7 @@ For `prototype_vendor_pop_v1`, realtime stream should expose the control/simulat
 ### Event semantics (minimum)
 
 - `tick_intake_window_opened`: server begins accepting control commands for tick `T`.
-- `tick_intake_window_closed`: intake for tick `T` is frozen.
+- `tick_intake_window_closed`: intake for tick `T` has ended; the command set for tick `T` is locked.
 - `tick_user_inputs_processed`: accepted commands for tick `T` were applied; simulation run for `T` has not yet committed.
 - `tick_committed`: simulation for tick `T` has completed and state changes are committed.
 
@@ -60,11 +60,21 @@ Date and currency visibility fields are required for TUI/operator readability:
 - `command_ack` (accepted/rejected + target tick metadata)
 - `action_outcome` (request/decision outcomes for onboard/transact)
 - `state_snapshot` (post-commit state for text UI and tests)
-- `intake_countdown_paused` (pause requested while intake is open; includes remaining ms)
-- `intake_countdown_resumed` (resume during frozen intake; includes remaining ms at resume)
 - `world_restarting` (reload requested and accepted; old world draining)
 - `world_restarted` (new world initialized; includes new baseline tick/snapshot generation id)
 - `server_shutdown` (server is intentionally going down; includes reason, reconnect hint, and restart intent)
+- `pause_requested` (a pause was accepted)
+  - `tick_id` is the tick at whose commit boundary the run stops: the in-progress tick when the run is pause-pending, the last committed tick when the pause is immediate.
+  - An immediate pause must be followed by a `state_snapshot` with `run_mode = paused`.
+- `pause_cancelled` (**Resume** cancelled a pending pause)
+  - `tick_id` is the in-progress tick.
+  - Clients must return to the `running` presentation on receipt, without waiting for the next snapshot.
+
+Retired by **`72-adr/0004-pause-completes-current-tick-no-intake-freeze.md`** — servers must not emit these and clients must not depend on them:
+
+- events `intake_countdown_paused` and `intake_countdown_resumed`
+- `state_snapshot.intake_frozen` and `state_snapshot.intake_remaining_ms`
+- `pause_requested.freeze_intake`
 
 ### Pipeline observability event family (required for TUI operator views)
 
@@ -175,14 +185,28 @@ For asynchronous routed legs, cross-tick ordering should follow:
 When pause is requested during intake-open for tick `T`:
 
 1. `tick_intake_window_opened`
-2. `intake_countdown_paused`
-3. (optional idle interval while frozen)
-4. `intake_countdown_resumed` (after resume)
-5. `tick_intake_window_closed`
-6. `tick_user_inputs_processed`
-7. `tick_committed`
+2. `pause_requested`
+3. `tick_intake_window_closed`
+4. `tick_user_inputs_processed`
+5. `tick_committed`
 
-If pause-pending is still active at step 7, next state snapshot must indicate `paused`.
+If pause-pending is still active at step 5, next state snapshot must indicate `paused`.
+
+`pause_requested` may equally arrive between steps 3 and 5 (after intake close); the remaining order is unchanged.
+
+When a pending pause is cancelled by **Resume** during tick `T`:
+
+1. `pause_requested`
+2. `pause_cancelled`
+3. remaining lifecycle events for tick `T` in normal order; the post-commit state snapshot must indicate `running` and tick `T+1` starts as usual.
+
+When pause is requested after tick `T` has committed (inter-tick wait):
+
+1. `tick_committed` for tick `T`
+2. `pause_requested` with `tick_id = T`
+3. `state_snapshot` indicating `paused`
+
+`tick_intake_window_opened` for tick `T+1` must not be emitted until the run is resumed or **Next Day** is requested.
 
 ---
 

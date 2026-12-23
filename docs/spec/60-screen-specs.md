@@ -16,8 +16,8 @@ Per-screen UI blueprint: components, data bindings, states.
 - **Text simulation shell** — must also show current `simulation_date` and active currency context (at minimum `default_currency`).
 - **Text intake status line** — show lifecycle phase in text:
   - `intake_window_opened`
-  - `intake_countdown_paused` (with remaining time)
-  - `intake_countdown_resumed` (countdown restarts from remaining time)
+  - `pause_requested` (pause pending until current tick commits)
+  - `pause_cancelled` (pending pause cancelled by Resume; run state returns to running)
   - `intake_window_closed`
   - `user_inputs_processed`
   - `tick_committed`

@@ -37,12 +37,21 @@ For `prototype_vendor_pop_v1`, API inputs are treated as **control-state command
 
 ### Pause/resume semantics for long intake windows
 
-- If **Pause** is requested while tick `T` intake is still open, server enters **pause-pending** and **freezes intake countdown** at remaining duration.
-- While intake countdown is frozen, no intake-close transition occurs until **Resume**.
-- If **Resume** is requested during this frozen intake, server **unfreezes** intake countdown and continues tick `T` from remaining intake time.
-- If pause-pending remains active through intake close and tick processing, server pauses after `tick_T_committed`.
-- If **Pause** is requested after intake already closed for tick `T`, behavior remains "pause after `tick_T_committed`" (no countdown freeze because intake is already closed).
-- API responses should expose whether pause is immediate, pause-pending, or resumed-from-pause-pending so UI can reflect true control state.
+- If **Pause** is requested while tick `T` is still in progress, server enters **pause-pending**. Intake countdown continues; commands may still be submitted until intake closes.
+- Pause-pending remains active through intake close and tick processing; server pauses after `tick_T_committed`.
+- If **Resume** is requested during pause-pending, server cancels the pending pause and continuous play continues.
+- If **Pause** is requested after tick `T` has already committed (inter-tick wait), server pauses immediately and does not start tick `T+1`.
+- **Pause** never freezes the intake window (**`72-adr/0004-pause-completes-current-tick-no-intake-freeze.md`**).
+- Pause and Resume responses must carry `accepted`, `effect`, `run_mode`, and `command_scope = world` so UI can reflect true control state.
+- Pause `effect` values:
+  - `pause_after_tick_commit` — a tick is in progress; `run_mode = pause_pending`.
+  - `pause_immediate` — no tick is in progress; `run_mode = paused`.
+  - `noop` — run is already paused or idle, or a pause is already pending; `run_mode` reports the unchanged mode.
+- Resume `effect` values:
+  - `immediate` — run was paused or idle; continuous play starts; `run_mode = running`.
+  - `cancelled_pause_pending` — a pending pause was cancelled; `run_mode = running`.
+  - `noop` — run is already running with no pending pause.
+- `GET /snapshot` must not expose intake-freeze fields (`intake_frozen`, `intake_remaining_ms`); they are retired by ADR 0004.
 
 ### Config reload + world restart command
 
