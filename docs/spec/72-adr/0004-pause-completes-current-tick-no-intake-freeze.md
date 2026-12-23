@@ -53,30 +53,29 @@ Normative wording lives in `12-ui-ux-spec.md`, `51-api-contract.md`, `52-realtim
 
 ## Implementation status and provenance
 
-- The engine, TUI, and test changes for decisions 1–3 landed in commit `b45bc29`.
-- That commit was authored by the architect/analyst agent, outside the role boundary in `CLAUDE.md`. It has not been through Claude's implementation review.
-- Verification at merge time: full `tests/` suite, 263 passed.
-- Decision 4 is only partly implemented and decision 5 is partly unmet; see follow-ups.
+*Updated 2026-12-22.*
 
-## Required follow-ups (Claude handoff)
+- Decisions 1–5 are implemented and covered by the tests listed below.
+- Decisions 1–3 landed in commit `b45bc29` (engine, TUI, tests).
+  - That commit was authored by the architect/analyst agent, outside the role boundary in `CLAUDE.md`.
+- Decisions 4–5 were completed in commit `b1b2b87`, which builds on the `b45bc29` engine control flow and adds the follow-up work below.
+- The two lines of work were reconciled in merge `58544bc`. Verification on that merge: full `tests/` suite, 278 passed.
 
-Each item is runtime work owned by Claude. Acceptance criteria are stated per item.
+## Follow-ups
 
-1. **Review commit `b45bc29` as implementation owner.**
-   - Accept: Claude confirms the engine pause/resume control flow against decisions 1–3, or raises discrepancies back to spec.
+| # | Follow-up | Status | Evidence |
+|---|---|---|---|
+| 1 | Review commit `b45bc29` as implementation owner | **Open** | No record of an implementation-owner review exists. See below. |
+| 2 | Remove the retired intake-freeze surface from the engine | Closed in `b1b2b87` | No retired name remains under `engine/`. Absence is asserted in `test_pause_during_intake_completes_tick_then_pauses` and `test_snapshot_includes_run_mode_and_world_generation`. |
+| 3 | Remove the retired intake-freeze surface from the TUI | Closed in `b1b2b87` | No retired name remains under `client/` or in `tests/test_tui.py`. |
+| 4 | Emit `pause_cancelled` and reflect it in the TUI | Closed in `b1b2b87` | Engine: `test_resume_during_pause_pending_emits_pause_cancelled` (asserts the in-progress `tick_id`). TUI: `test_pause_requested_then_cancelled_updates_status_line`. |
+| 5 | Integration-level test for pause requested after intake close | Closed in `b1b2b87` | `test_pause_after_intake_close_during_real_tick_pauses_after_commit` drives a real tick and holds it between `tick_intake_window_closed` and `tick_committed` with a gating subscriber queue. |
 
-2. **Remove the retired intake-freeze surface from the engine.**
-   - Scope: internal `_intake_frozen` / `_intake_remaining_ms` state; `intake_frozen` and `intake_remaining_ms` in `state_snapshot`; `freeze_intake` in `pause_requested`.
-   - Accept: none of those names appear in any emitted payload or in `GET /snapshot`; full test suite passes.
+### Open item: implementation-owner review (follow-up 1)
 
-3. **Remove the retired intake-freeze surface from the TUI.**
-   - Scope: handlers for `intake_countdown_paused` / `intake_countdown_resumed`; `FROZEN` intake status and `Intake frozen:` countdown; `intake_frozen` handling in snapshot application; tests that feed those names.
-   - Accept: the TUI neither reads nor renders any retired name; TUI tests pass.
-
-4. **Emit `pause_cancelled` and reflect it in the TUI.**
-   - Defect today: when **Resume** cancels a pending pause the server emits nothing, so the TUI status line keeps showing `PAUSE PENDING` until the next post-commit snapshot (up to one tick budget).
-   - Accept: cancelling a pending pause emits `pause_cancelled` with the in-progress `tick_id`; the TUI status line returns to `RUNNING` on receipt without waiting for a snapshot; covered by an engine test and a TUI test.
-
-5. **Add an integration-level test for pause requested after intake close.**
-   - Today this case is covered only by a unit-style test that sets engine flags directly, because the post-intake slice has no observable yield point.
-   - Accept: a test drives a real tick, requests pause after `tick_intake_window_closed` and before `tick_committed`, and asserts `pause_after_tick_commit` followed by `paused`; or Claude documents why this cannot be made deterministic.
+- Accept: Claude confirms the engine pause/resume control flow against decisions 1–3, or raises discrepancies back to spec.
+- Scope is now the merged engine code, not `b45bc29` alone, since `b1b2b87` builds on it.
+- Existing test coverage of decisions 1–3, for the reviewer's reference:
+  - Decision 1 and decision 2 (tick in progress): `test_pause_during_intake_completes_tick_then_pauses`.
+  - Decision 2 (no tick in progress): `test_pause_between_ticks_pauses_immediately`.
+  - Decision 3: `test_resume_cancels_pause_pending_during_intake`.
