@@ -908,6 +908,8 @@ A channel profile routes Pop traffic by declaring `transaction_intents[]` entrie
 - `Spend`
 - `Return`
 
+Later stages add channel message ids (Stage 2) and issuer-directed root ids (Stage 3); see "Later stages of ADR-0005: config surface" below.
+
 All other intent ids in a config are chosen by the author and connect profiles through `outgoing_intent_id`.
 
 #### Stage 1 example (illustrative)
@@ -1195,7 +1197,235 @@ What the example deliberately leaves out:
 
 - Fees, settlement demands and balances on the merchant and acquirer profiles. Money movement between Rest-of-World sinks is not modeled in Stage 1.
 - Interchange and merchant discount (**`21-fee-economics.md`**, not yet specified).
-- Authorization as a separate message (Stage 2) and funding intents (Stage 3).
+- Authorization as a separate message (Stage 2) and funding intents (Stage 3). Their config surface follows below.
+
+### Later stages of ADR-0005: config surface
+
+- Stages 2–5 are **specified, not yet delivered**. Each becomes part of the one config contract when its handoff is delivered: **`78`** (Stage 2), **`79`** (Stage 3), **`80`** (Stage 4), **`81`** (Stage 5).
+- Each stage changes the shipped configs in place. No stage adds a schema version or a switch.
+- Behavior: **`33-transaction-pipeline.md`**, **`31-agents.md`**. Validation: **`50-validation-rules.md`**.
+
+#### Stage 2 — message patterns
+
+`world.vendor_agents[].products[]`, for `SinkChannelProduct` only:
+
+- `message_pattern` (`string`, required) - `single_message` or `dual_message`.
+- `capture_delay_days` (`integer`, `>= 1`) - required for `dual_message`; not allowed for `single_message`.
+- `capture_rate` (`float`, `0..1`, default `1.0`) - allowed for `dual_message` only.
+
+Reserved channel message ids (**`33-transaction-pipeline.md`** §Channel messages):
+
+- `Spend-Authorization`
+- `Spend-Clearing`
+
+Rules for an author:
+
+- A channel profile is matched against message ids. A `dual_message` channel needs `transaction_intents[]` entries for `Spend-Authorization`, `Spend-Clearing` and `Return`. A `single_message` channel needs `Spend` and `Return`.
+- One profile may carry all four entries and be shared by channels of both patterns.
+- Message patterns and capture parameters are never authored in `pipeline.pipeline_profiles[]`.
+- An `outgoing_intent_id` must not equal a reserved message id or a Pop-emitted root id.
+- Rules that should run when money moves are triggered by clearing intent ids. Rules that should run at approval are triggered by authorization intent ids.
+
+Illustrative fragment (card merchant, dual message):
+
+```yaml
+pipeline:
+  pipeline_profiles:
+    - pipeline_profile_id: "card_acceptance_pipeline"
+      transaction_intents:
+        - intent_id: "Spend-Authorization"
+          destinations:
+            - destination_role: "acquirer_product"
+              outgoing_intent_id: "Purchase-Authorization-Acquirer"
+              routing_completion_mode: "synchronous"
+              # date, amount and currency fields as for any synchronous leg
+        - intent_id: "Spend-Clearing"
+          destinations:
+            - destination_role: "acquirer_product"
+              outgoing_intent_id: "Purchase-Presentment"
+              routing_completion_mode: "synchronous"
+        - intent_id: "Return"
+          destinations:
+            - destination_role: "acquirer_product"
+              outgoing_intent_id: "Refund-Presentment"
+              routing_completion_mode: "synchronous"
+
+    # Acquirer, scheme and processor each gain one entry that forwards the
+    # authorization, next to their existing clearing and refund entries:
+    #   Purchase-Authorization-Acquirer  -> ctx.instrument.scheme_access_product
+    #   Purchase-Authorization-Scheme    -> ctx.instrument.processor_services_product
+    #   Purchase-Authorization-Processor -> ctx.instrument
+    # The issuer receives Purchase-Authorization-Issuer and is terminal for it.
+
+world:
+  vendor_agents:
+    - vendor_id: "vendor_merchants_row"
+      products:
+        - product_id: "prod_card_acceptance"
+          product_class: "SinkChannelProduct"
+          accepted_instrument_classes: ["RetailPayment-Card-Prepaid"]
+          message_pattern: "dual_message"
+          capture_delay_days: 1
+          capture_rate: 1.0
+          pipeline_profile_id: "card_acceptance_pipeline"
+```
+
+#### Stage 3 — issuer-directed intents and balances
+
+`world.pops[]` additions:
+
+- `own_funds` (`object`, required):
+  - `opening_amount` (`number` or money object, `>= 0`) - per unit of `pop_count`.
+  - `daily_income` (`number` or money object, `>= 0`) - per unit of `pop_count`, per tick.
+- `daily_offboard` (`float`, `0..1`, default `0`).
+- `product_links[]` additions:
+  - `load_target_amount` (`number` or money object, `>= 0`, default `0`) - per onboarded unit.
+  - `daily_load` (`float`, `0..1`, default `0`).
+  - `daily_withdraw` (`float`, `0..1`, default `0`).
+  - `opening_balance` (`number` or money object, `>= 0`, default `0`) - total for the link.
+
+Money-typed Pop fields follow the rule of `daily_transact_amount`: a scalar is in `money.default_currency`; a money object must name that currency.
+
+`world.vendor_agents[].products[]` additions:
+
+- `balance_container_ref` (`string`, optional) - for instrument classes only. Must name a context-scoped container of the product's profile.
+
+`pipeline.pipeline_profiles[]` changes:
+
+- `value_container_construction[].path_pattern` may contain the placeholder `{ctx.pop}`. Such a container is **context-scoped**: one balance per Pop.
+- A context-scoped container:
+  - cannot appear in `value_container_balances`,
+  - cannot be the `source_container_ref` of a `settlement_payment_policies[]` entry,
+  - can be used only by rules whose triggers carry a Pop context, which is every rule triggered along a Pop-emitted root.
+- `asset_transfer_rules[].source_container_ref` and `destination_container_ref` additionally accept the reserved reference `ctx.pop.own_funds`. A rule that names it must be `same_day`. A rule cannot name it on both sides.
+- Pop-emitted root ids now also include `Onboard`, `Offboard`, `Load` and `Withdraw`. An instrument profile declares `transaction_intents[]` entries for those it forwards; rules may be triggered by any of the four whether or not it is forwarded.
+
+Removed from the shipped configs:
+
+- The opening balance of the issuer's customer-funds container. Customer funds now come only from `Load` and from `opening_balance` on Pop links.
+- The issuer's settlement-funds opening balance stays: it is the issuer's own money.
+
+Illustrative fragment:
+
+```yaml
+pipeline:
+  pipeline_profiles:
+    - pipeline_profile_id: "prepaid_card_pipeline"
+      transaction_intents:
+        - intent_id: "Load"
+          destinations:
+            - destination_role: "funding_rail_product"
+              outgoing_intent_id: "Load-Funding"
+              routing_completion_mode: "synchronous"
+        - intent_id: "Withdraw"
+          destinations:
+            - destination_role: "funding_rail_product"
+              outgoing_intent_id: "Withdraw-Payout"
+              routing_completion_mode: "synchronous"
+        - intent_id: "Onboard"
+          destinations:
+            - destination_role: "processor_services_product"
+              outgoing_intent_id: "Card-Issue"
+              routing_completion_mode: "synchronous"
+        - intent_id: "Offboard"
+          destinations:
+            - destination_role: "processor_services_product"
+              outgoing_intent_id: "Card-Close"
+              routing_completion_mode: "synchronous"
+      value_container_construction:
+        - container_ref: "customer_funds_container"
+          path_pattern: "[Customer-Funds][{self_product}][{ctx.pop}]"
+        - container_ref: "settlement_funds_container"
+          path_pattern: "[Settlement-Funds][{self_product}]"
+      asset_transfer_rules:
+        - trigger_id: "Load"
+          source_container_ref: "ctx.pop.own_funds"
+          destination_container_ref: "customer_funds_container"
+          amount_basis: "transaction_intent_amount"
+          value_date_policy: "same_day"
+        - trigger_id: "Withdraw"
+          source_container_ref: "customer_funds_container"
+          destination_container_ref: "ctx.pop.own_funds"
+          amount_basis: "transaction_intent_amount"
+          value_date_policy: "same_day"
+        - trigger_id: "Offboard"
+          source_container_ref: "customer_funds_container"
+          destination_container_ref: "ctx.pop.own_funds"
+          amount_basis: "transaction_intent_amount"
+          value_date_policy: "same_day"
+        - trigger_id: "Purchase-Clearing-Issuer"
+          source_container_ref: "customer_funds_container"
+          destination_container_ref: "settlement_funds_container"
+          amount_basis: "transaction_intent_amount"
+          value_date_policy: "same_day"
+        - trigger_id: "Refund-Clearing-Issuer"
+          source_container_ref: "settlement_funds_container"
+          destination_container_ref: "customer_funds_container"
+          amount_basis: "transaction_intent_amount"
+          value_date_policy: "same_day"
+
+world:
+  vendor_agents:
+    - vendor_id: "vendor_alpha"
+      products:
+        - product_id: "prod_prepaid_alpha"
+          product_class: "RetailPayment-Card-Prepaid"
+          balance_container_ref: "customer_funds_container"
+          pipeline_role_bindings:
+            entity_roles:
+              funding_rail_product: { product_id: "prod_bank_transfer" }
+              # other roles as in Stage 1
+            value_container_balances:
+              - container_ref: "settlement_funds_container"
+                opening_amount: 10000000.00
+                currency: "USD"
+
+    - vendor_id: "vendor_funding_row"
+      vendor_label: "Bank Transfer Rail (RoTW)"
+      operational: true
+      products:
+        - product_id: "prod_bank_transfer"
+          product_label: "Bank Transfer"
+          product_class: "SinkProduct"
+          pipeline_profile_id: "funding_rail_pipeline"   # may bill ctx.instrument per Load-Funding
+
+  pops:
+    - pop_id: "pop_main"
+      pop_count: 10000
+      own_funds:
+        opening_amount: 200.00
+        daily_income: 30.00
+      daily_offboard: 0.001
+      product_links:
+        - vendor_id: "vendor_alpha"
+          product_id: "prod_prepaid_alpha"
+          known: true
+          onboarded_count: 0
+          load_target_amount: 100.00
+          daily_load: 0.25
+          daily_withdraw: 0.0
+          opening_balance: 0.0
+```
+
+All amounts in this fragment are placeholders. Calibration notes are in **`41-balance-knobs.md`**.
+
+#### Stage 4 — `MAL`
+
+- `world.mal` (`object`, optional):
+  - `mal_id` (`string`, default `"MAL"`) - must differ from every `vendor_id`.
+  - `mal_label` (`string`, default `"Market At Large"`).
+- `MAL` (Market At Large) exists in every world, with the defaults when the section is absent.
+- `MAL` has no products, no pipeline profile and no control defaults. It is never a target of `product_links[]` or `channel_links[]`.
+- `product_links[].onboarded_count`: the sum over one Pop's links must not exceed `pop_count`. The rest of the Pop starts on `MAL`.
+- No new Pop parameter. `MAL` absorbs spend at the Pop's own `daily_active`, `daily_transact_count` and `daily_transact_amount`.
+
+#### Stage 5 — share of wallet
+
+- No new config key.
+- The Stage 4 rule on the sum of `onboarded_count` is removed. Each link's `onboarded_count` is again limited by `pop_count` on its own.
+- Meaning changes, not shape:
+  - `daily_active`, `daily_transact_count` and `daily_transact_amount` define the Pop's **total** spend demand, not demand per instrument link.
+  - `load_target_amount` and `daily_load` decide how much of that demand each instrument can win.
 
 ### Spec-level acceptance checklist for this phase
 

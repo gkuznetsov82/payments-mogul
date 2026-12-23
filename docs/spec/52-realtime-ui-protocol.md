@@ -144,6 +144,54 @@ For async fan-out paths, `transaction_intent_event` resolution emissions should 
 - `state_snapshot` Pop entries must include `channel_links` (`vendor_id`, `product_id`, `known`, `spend_share`) next to `product_links`.
 - Fee, settlement-demand, posting and transfer events need no new fields: parties named through context references appear as resolved agent and product ids.
 
+### Later stages of ADR-0005: event and snapshot fields
+
+Stages 2–5 are **specified, not yet delivered**. Each set becomes required when its handoff is delivered: **`78`** (Stage 2), **`79`** (Stage 3), **`80`** (Stage 4), **`81`** (Stage 5). Semantics: **`33-transaction-pipeline.md`**, **`31-agents.md`**. The numeric typing contract applies to every new count and amount.
+
+#### Stage 2 — message patterns
+
+- `transaction_intent_event` must additionally carry:
+  - `message_kind` (`financial` | `authorization` | `clearing` | `refund`),
+  - `root_tick_id`,
+  - on `clearing` events: `authorized_txn_count`, `authorized_amount` (the authorization being closed).
+- `root_intent_id` is unique per root instance. A clearing emitted in a later tick repeats the `root_intent_id` of its authorization.
+- A clearing chain emits the channel's event as `original_incoming` with `intent_id = Spend-Clearing`, then `routed_outgoing` events per hop.
+- `action_outcome` for a `Spend` additionally carries `message_pattern` of the channel. Its counts and amounts are the authorized quantity under `dual_message`.
+- No `action_outcome` is emitted for a clearing.
+- `state_snapshot` product entries must include:
+  - every product: `authorized_transact_count`, `authorized_transact_amount`,
+  - channel products: `message_pattern`, `open_authorization_count`, `open_authorization_amount`,
+  - instrument products: `held_amount`.
+- `tick_committed` summary must report authorized and cleared totals separately.
+
+#### Stage 3 — issuer-directed intents and balances
+
+- `action_outcome`:
+  - `intent_kind` is one of `Onboard`, `Offboard`, `Load`, `Spend`, `Return`, `Withdraw`,
+  - for the four issuer-directed kinds, `vendor_id` / `product_id` and `instrument_vendor_id` / `instrument_product_id` all identify the instrument,
+  - `Onboard` and `Offboard` outcomes report population in the count fields; `Offboard` reports the redeemed balance in the amount fields.
+- `transaction_intent_event` is emitted for the four issuer-directed roots and their legs, with `message_kind` absent.
+- `state_snapshot` Pop entries must include:
+  - `own_funds` (money object),
+  - per `product_links[]` entry: `instrument_balance`, `available_balance`, `held_amount`, and the link parameters `load_target_amount`, `daily_load`, `daily_withdraw`.
+- `state_snapshot` instrument product entries must include `customer_balance_amount`.
+- Container balance payloads for a context-scoped container carry `pop_id`, one row per Pop.
+- `tick_committed` summary must report, per tick: income, loaded amount, withdrawn amount, redeemed amount.
+
+#### Stage 4 — `MAL`
+
+- `state_snapshot` must include a top-level `mal` object: `mal_id`, `mal_label`, cumulative `absorbed_txn_count` and `absorbed_amount`, and the same two for the committed tick.
+- `state_snapshot` Pop entries must include `mal_count` (population on `MAL`).
+- `action_outcome` for absorbed spend: `action_type = Transact`, `intent_kind = Absorb`, `vendor_id = mal_id`, `product_id` null, no instrument fields, reason `OK_MAL_ABSORBED`.
+- No `transaction_intent_event` or other pipeline event is emitted for absorbed spend.
+- `tick_committed` summary must report absorbed totals separately from transact totals of resolved products.
+
+#### Stage 5 — share of wallet
+
+- `state_snapshot` Pop entries:
+  - `mal_count` is removed,
+  - add `wallet_funds_total` (`W`), `mal_wallet_share` (`F / W`), and per `product_links[]` entry `wallet_share` (`B_i / W`), as used for the committed tick's allocation. Shares are emitted as floats in `[0, 1]`; all are `0` when `W` is zero.
+
 ### Message and action acknowledgement contract
 
 - Message events (`operator_message_event`) are informational and should include:

@@ -31,7 +31,7 @@ Domain model of the 4-party (and extended) payment network as implemented in the
 | Processor | Operates the issuer's connection to the scheme; sits in the transaction path | Sink (today) |
 | Issuer | Owns the instrument and the customer funds; approves or declines | Resolved institution |
 | Funding rail | Carries money into and out of the instrument (bank transfer, card top-up, cash agent) | Rest-of-World sink (Stage 3) |
-| `MAL` | Everything on the transacting side that is not simulated; competes with resolved providers for pops and their funds | Terminal sink (Stage 4) |
+| `MAL` (Market At Large) | Everything on the transacting side that is not simulated; competes with resolved providers for pops and their funds | Terminal sink (Stage 4) |
 
 Two kinds of sink:
 
@@ -96,14 +96,40 @@ The channel decides how a spend becomes network messages.
 
 In Stage 1 every channel uses one clearing message, synchronous and same-day.
 
+From Stage 2 the pattern is a property of the channel product (`message_pattern`, **`31-agents.md`**):
+
+- **Dual message.** The authorization is answered the same day and reserves the money at the issuer. The clearing follows after the channel's capture delay and moves the money. Some authorizations are never cleared (`capture_rate`).
+- **Single message.** One financial message both approves and moves the money.
+- A refund is one message under every pattern.
+
+Not modeled: authorization expiry, reversals, partial and multiple captures, offline approval.
+
+### Funding rail (Stage 3)
+
+Money enters and leaves an instrument over a practical rail: bank transfer, card top-up, cash agent.
+
+- The rail is a Rest-of-World path sink. The issuer hands it one leg of every `Load` and every `Withdraw`.
+- If the rail is closed, the load or withdrawal fails and the money stays where it was.
+- The rail may charge the issuer per load or per withdrawal.
+- Simplification: the money moves between the pop's own funds and the instrument balance on the same day. It does not rest on the rail, and the rail's own settlement is not modeled.
+- Not modeled: ATM cash-out as a withdrawal route (**ADR-0005**, open question 3), reloads at merchants, value-dated funding.
+
+### Terminal sink: `MAL` (Stages 4 and 5)
+
+- `MAL` (Market At Large) is not a rail. Nothing is routed to it or from it.
+- Spend that goes to `MAL` leaves the pop's own funds and leaves the simulated world.
+- Stage 4: a unit of pop is on `MAL` or on one resolved instrument. Stage 5: pops hold several providers and `MAL` wins spend in proportion to the funds the pop keeps outside instruments.
+
 ### Staging
+
+Stage 1 is runtime-binding. Stages 2–5 are specified and become binding as their handoffs (**`78`**–**`81`**) are delivered.
 
 | Stage | Rail content |
 |---|---|
 | 1 | Spend and return over channel → acquirer → scheme → processor → issuer, one clearing message |
 | 2 | Authorization and clearing as separate messages, chosen by the channel |
 | 3 | Load, withdraw, offboard; pop own funds and instrument balances that limit spending; funding rail |
-| 4 | `MAL` as the terminal sink; a unit of pop is on `MAL` or on a resolved instrument |
+| 4 | `MAL` (Market At Large) as the terminal sink; a unit of pop is on `MAL` or on a resolved instrument |
 | 5 | Pops onboard with many providers; spend follows what was loaded; `MAL` takes share of wallet like any provider |
 
 ---

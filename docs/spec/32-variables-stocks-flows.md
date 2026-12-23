@@ -8,9 +8,9 @@ System dynamics layer explicitly: feedback loops named and linked to ABM outputs
 
 ---
 
-## Consumer funds: two stocks, not one (direction only)
+## Consumer funds: two stocks, not one
 
-**Binding:** direction recorded from the project owner on 2026-12-23 (**ADR-0005**, decisions 4, 6 and 7). Not runtime-binding yet. Own funds and instrument balances arrive in Stage 3, `MAL` in Stage 4, share of wallet in Stage 5; exact variables and parameters are specified with each stage.
+**Binding:** recorded from the project owner on 2026-12-23 (**ADR-0005**, decisions 4, 6 and 7). Specified; becomes runtime-binding stage by stage: holds with Stage 2 (handoff **`78`**), own funds and instrument balances with Stage 3 (**`79`**), `MAL` — Market At Large — with Stage 4 (**`80`**), share of wallet with Stage 5 (**`81`**). Agent contracts: **`31-agents.md`**. Pipeline mechanics: **`33-transaction-pipeline.md`**.
 
 ### Stocks
 
@@ -19,21 +19,63 @@ System dynamics layer explicitly: feedback loops named and linked to ABM outputs
 | **Pop own funds** | Pop (macroeconomic) | What the pop has, linked to what people earn. It cannot be spent through any instrument. Cash on hand would be the exception; cash is not modeled. Bounded; fed by a simple exogenous income per pop. |
 | **Instrument balance** | Held at the issuer as customer funds, on the pop's behalf | What a spend through that instrument can draw on. The pop can reach it and tracks it as its available balance, but for the simulation it is a different stock from the pop's own funds. The issuer keeps it split per pop segment and is the authority; the pop observes it. |
 
+### Variables
+
+| Variable | Kind | Owner | Unit | From stage |
+|---|---|---|---|---|
+| `own_funds` | stock | Pop | amount | 3 |
+| `daily_income` | parameter | Pop | amount per pop unit per tick | 3 |
+| Instrument balance | stock | Issuer product, per Pop | amount | 3 |
+| Holds (open authorizations) | stock | Issuer product, per Pop | amount | 2 |
+| Available balance | derived | Issuer product, per Pop | amount | 3 |
+| `onboarded_count` | stock | Pop, per instrument link | population | 1 |
+| `MAL` mass | derived | Pop | population | 4 (retired in 5) |
+| Open authorizations | stock | Channel product | count, amount | 2 |
+| `load_target_amount`, `daily_load`, `daily_withdraw` | parameters | Pop, per instrument link | amount per onboarded unit; share per tick | 3 |
+| `daily_offboard` | parameter | Pop | share per tick | 3 |
+
+Identities:
+
+- Available balance = instrument balance − holds.
+- `MAL` mass = `pop_count − Σ onboarded_count` (Stage 4).
+- Instrument balance `>= 0`, holds `>= 0`, `own_funds >= 0`, at every tick boundary.
+
 ### Flows
 
-| Flow | From | To | Pop intent |
-|---|---|---|---|
-| Income | outside the model | Pop own funds | none (macroeconomic) |
-| Load | Pop own funds | Instrument balance | `Load` |
-| Withdraw | Instrument balance | Pop own funds | `Withdraw` |
-| Spend through an instrument | Instrument balance | issuer settlement, then the route | `Spend` |
-| Refund | the route, issuer settlement | Instrument balance | `Return` |
-| Absorbed by `MAL` | Pop own funds | `MAL` (terminal sink) | `Transact` of pops onboarded to `MAL` |
+| Flow | From | To | Pop intent | From stage |
+|---|---|---|---|---|
+| Income | outside the model | Pop own funds | none (macroeconomic) | 3 |
+| Load | Pop own funds | Instrument balance | `Load` | 3 |
+| Withdraw | Instrument balance | Pop own funds | `Withdraw` | 3 |
+| Redemption on leaving | Instrument balance | Pop own funds | `Offboard` | 3 |
+| Authorization | Available balance | Holds | `Spend` at a dual-message channel | 2 |
+| Spend through an instrument | Instrument balance | issuer settlement, then the route | `Spend` | 1 (balance-limited from 3) |
+| Refund | the route, issuer settlement | Instrument balance | `Return` | 1 |
+| Absorbed by `MAL` | Pop own funds | `MAL` (terminal sink) | none; the Pop hands the spend to `MAL` directly | 4 |
+
+Flow equations (per tick, per Pop; accepted quantities are what the path returns):
+
+- Income = `pop_count × daily_income`.
+- Load requested, per instrument = `max(0, onboarded_count × load_target_amount − available balance) × daily_load`.
+- Withdraw requested, per instrument = `available balance × daily_withdraw`.
+- Redemption requested, per instrument = `available balance × offboard count / onboarded_count`.
+- Spend approved at the issuer = `requested × (1 − friction) × min(1, available balance / requested)`.
+- Absorbed by `MAL` (Stage 4) = `min(MAL mass × daily_active × daily_transact_amount, own_funds × MAL mass / pop_count)`.
 
 ### Limits
 
 - `Load` cannot exceed the pop's own funds.
-- `Spend` and `Withdraw` through an instrument cannot exceed that instrument's balance.
+  - Stage 4 narrows this to the share of own funds that belongs to pop mass on resolved instruments: `own_funds × Σ onboarded_count / pop_count`.
+  - Stage 5 returns to the plain limit.
+- `Spend` and `Withdraw` through an instrument cannot exceed that instrument's available balance.
+- Absorption by `MAL` cannot exceed the pop's own funds (Stage 4: the share that belongs to `MAL` mass).
+
+### Conservation
+
+Within the simulated world, money is created only by income and destroyed only by absorption into `MAL`. Every other flow is a transfer between two stocks.
+
+- Path sinks may hold negative balances; the identity still holds.
+- The identity is checked over: Pop own funds, every value container, and the cumulative `MAL` absorbed amount.
 
 ### Why the distinction matters
 
@@ -42,8 +84,9 @@ System dynamics layer explicitly: feedback loops named and linked to ABM outputs
 
 ### Onboarding and share of wallet
 
-- **Stage 4:** exclusive. Pop mass is partitioned across `MAL` and resolved instruments; onboarding to a resolved instrument moves mass out of `MAL`.
+- **Stage 4:** exclusive. Pop mass is partitioned across `MAL` and resolved instruments; onboarding to a resolved instrument moves mass out of `MAL`; offboarding returns it.
 - **Stage 5:** pops hold several providers at once. `Load` decides where spend follows: a pop spends through an instrument what it has loaded onto it. `MAL` competes for that share like any other provider.
+  - The Pop's total spend demand `D` is allocated in proportion to funds: instrument `i` receives `D × B_i / W`, `MAL` receives `D × F / W`, where `B_i` is the available balance at instrument `i`, `F` is own funds and `W = Σ B_i + F`.
 
 ---
 

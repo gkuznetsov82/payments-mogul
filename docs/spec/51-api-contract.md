@@ -121,6 +121,15 @@ For v2 foundations spec, legacy scalar amount compatibility is intentionally not
 
 When returning aggregates/outcomes with amounts, include money objects so TUI can label units explicitly.
 
+Snapshot fields added by **ADR-0005** are listed in **`52-realtime-ui-protocol.md`** (§Channel-directed spend fields and §Later stages of ADR-0005). `GET /snapshot` returns the same fields as the `state_snapshot` event.
+
+Control commands and **ADR-0005**:
+
+- No stage adds a command.
+- `CloseTransacting` on a channel product stops new spend at that channel. From Stage 2 it also stops that channel's clearing submissions until reopened.
+- `CloseOnboarding` on an instrument stops `Onboard`. From Stage 3 it does not stop `Offboard`.
+- `MAL` (Stage 4) is not addressable by any command.
+
 ### Minimum command acknowledgement envelope
 
 - `command_id`

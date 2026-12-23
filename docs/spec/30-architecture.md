@@ -45,7 +45,17 @@ Engine boundaries: Mesa scheduling, **tick semantics** (one tick = one simulated
 - The tick lifecycle and the agent method order `["Onboard", "Transact"]` are unchanged.
 - A Pop's `Spend` or `Return` is resolved along its whole synchronous route **inside** the `Transact` phase, so the Pop receives the final accepted quantity in the same call and can update its own state from it.
 - The stage order intents -> fees -> postings -> asset transfers -> retention is unchanged. Order across the products of one route, and the order of pseudo-random draws, are fixed in **`33-transaction-pipeline.md`** §Channel-directed spend and chained routing.
-- When later stages of **ADR-0005** add funding and lifecycle intents, lifecycle intents run in `Onboard()` and money intents run in `Transact()` in the order `Load`, `Spend`, `Return`, `Withdraw`. No third agent method is introduced.
+- No later stage of **ADR-0005** adds an agent method or a tick phase. Each row below applies once its stage is delivered:
+
+| Stage | Phase | What runs, in order |
+|---|---|---|
+| 2 | `Transact` | Vendors first: each channel product submits the clearings that are due. Then Pops. A clearing therefore settles before the same tick's new authorizations. |
+| 3 | `Onboard` | Per Pop and instrument link: `Offboard`, then `Onboard`. Both are resolved along their routes inside the call. |
+| 3 | `Transact` | Per Pop: income; `Load` for every instrument; `Spend` and `Return`; `Withdraw` for every instrument. |
+| 4 | `Onboard`, `Transact` | `MAL` (Market At Large) is iterated after vendors and before Pops and does nothing in its own turn. Each Pop hands its absorbed spend to `MAL` at the end of its own `Transact()`. |
+| 5 | `Transact` | Per Pop: income; `Load`; allocation of spend demand across instruments and `MAL`; `Spend` and `Return`; `Withdraw`; absorption by `MAL`. |
+
+- A clearing that is due on a tick is submitted on that tick regardless of calendars. Working-day rules for clearing are not modeled.
 
 ### Start date and calendar boundary (v2 foundations spec)
 

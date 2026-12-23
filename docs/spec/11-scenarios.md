@@ -40,7 +40,7 @@ For the bare-bones server/client/API prototype, define one canonical scenario pr
 - **World shape:**
   - Exactly **one** `VendorAgent` who has **one** `Product` of type `RetailPayment-Card-Prepaid`
   - Exactly **one** `Pop` segment
-  - `MAL` instance with which all `Pop` starts as onboarded 
+  - `MAL` (Market At Large) instance with which all `Pop` starts as onboarded
   - No additional institutions required beyond optional placeholder environment defaults
 - **Deterministic initialization:**
   - Fixed scenario seed (single default seed value for test fixtures)
@@ -68,22 +68,41 @@ All richer scenario variety (multiple vendors/pops, competitive structures, regu
 
 `MAL` is not part of this world shape yet and is **not** replaced by `channel_links[]`; see below.
 
-### `MAL` — the terminal sink (definition; Stage 4 of ADR-0005, not in config or runtime yet)
+### World shape by stage of ADR-0005
+
+Each stage changes the one prototype world in place. `scenario.id` stays `prototype_vendor_pop_v1`. Stages 2–5 apply when their handoffs (**`78`**–**`81`**) are delivered.
+
+| Stage | Change to the world |
+|---|---|
+| 1 | As in "World shape after ADR-0005". |
+| 2 | The merchant channel becomes a dual-message channel: authorization on the day of the spend, clearing one day later. |
+| 3 | A fifth Rest-of-World sink is added: the funding rail (`SinkProduct`). The Pop gets own funds and income, and loads the instrument. The issuer's seeded customer-funds balance is removed. |
+| 4 | `MAL` is present. The whole Pop starts on `MAL`; the issuer wins population from it by onboarding. |
+| 5 | A second resolved issuer with its own instrument is added, so that share of wallet between providers is exercised. Both issuers appoint the same scheme, processor and funding rail. |
+
+Completion condition by stage (scenario-local, in committed ticks):
+
+- Stage 2: at least one `Spend` is authorized in one tick and cleared in a later tick.
+- Stage 3: at least one `Load` succeeds, and at least one `Spend` is reduced or rejected because of the balance.
+- Stage 4: `MAL` absorbs spend in the first tick, and its population share falls over time.
+- Stage 5: both instruments and `MAL` receive spend in the same tick, in proportion to funds.
+
+### `MAL` — Market At Large, the terminal sink (Stage 4 of ADR-0005; not in config or runtime yet)
 
 Recorded from the project owner, 2026-12-23 (**ADR-0005**, decisions 6 and 7).
 
-- `MAL` stands in for everything on the transacting side that the scenario does not simulate.
-- It competes with resolved providers for pops. Per the world shape above, all pops start onboarded to it.
-- A pop onboarded to `MAL` has its `Transact` intents absorbed by `MAL` with no further simulation. `MAL` takes market share and takes funds out of the pop's own funds, so neither is available to resolved providers.
+- `MAL` stands for **Market At Large**. It stands in for everything on the transacting side that the scenario does not simulate.
+- It competes with resolved providers for pops. All pops start on it.
+- Pop mass on `MAL` has its spend absorbed by `MAL` with no further simulation. `MAL` takes market share and takes funds out of the pop's own funds, so neither is available to resolved providers.
 - `MAL` connects to nothing else. It is the ultimate sink.
-- It is different in kind from the merchant, acquirer, scheme and processor sinks. Those are **path sinks**: they sit on a route and plug into resolved agents.
+- It is different in kind from the merchant, acquirer, scheme, processor and funding-rail sinks. Those are **path sinks**: they sit on a route and plug into resolved agents.
 
 Staging:
 
-- **Stage 4:** `MAL` arrives with exclusive onboarding. A unit of pop is on `MAL` or on a resolved instrument; onboarding to a resolved instrument moves pop mass out of `MAL`.
+- **Stage 4:** `MAL` arrives with exclusive onboarding. A unit of pop is on `MAL` or on a resolved instrument; onboarding to a resolved instrument moves pop mass out of `MAL`, and offboarding returns it.
 - **Stage 5:** pops can onboard with many providers at once. Spend follows `Load`, and `MAL` takes its share of wallet on the same terms as every other provider.
 
-Open (**ADR-0005**, open question 1): what the name abbreviates.
+Contracts: **`31-agents.md`** (Stage 4 and Stage 5 contracts), **`32-variables-stocks-flows.md`**, **`40-yaml-config.md`** (`world.mal`).
 
 ---
 

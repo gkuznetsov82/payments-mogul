@@ -219,13 +219,15 @@ Routing, acceptance ratio and context roles are defined in **`33-transaction-pip
 | Scheme | Processor of the instrument's issuer | forwarded purchase / refund | 1 |
 | Processor | Issuer (instrument product) | forwarded purchase / refund | 1 |
 | Pop | Instrument product (issuer) | `Onboard` | 1 (as in v1, outside the pipeline) |
-| Pop | Instrument product (issuer) | `Offboard`, `Load`, `Withdraw` | 3 |
-| Issuer | Processor | card lifecycle | 3 |
+| Channel | Acquirer | authorization, then clearing (dual-message channels) | 2 |
+| Pop | Instrument product (issuer) | `Onboard` (as a pipeline intent), `Offboard`, `Load`, `Withdraw` | 3 |
+| Issuer | Processor | card lifecycle legs of `Onboard` / `Offboard` | 3 |
 | Issuer | Funding rail | funding leg of `Load` / `Withdraw` | 3 |
+| Pop | `MAL` | absorbed spend (no intent, no route) | 4 |
 
 Merchants and acquirers are Rest-of-World sinks (**`01-principles.md`**). The scheme and processor remain sinks as in the current prototype. All four are **path sinks**: they sit on a route and plug into resolved agents.
 
-`MAL` (**`11-scenarios.md`**) is a different kind of sink. It is terminal: it absorbs the `Transact` intents of pops onboarded to it and connects to nothing. It is not a channel and does not appear in this table. It arrives in Stage 4 with exclusive onboarding; Stage 5 lets pops onboard with many providers, with spend following `Load` (**ADR-0005**, decisions 6 and 7).
+`MAL` — Market At Large (**`11-scenarios.md`**) — is a different kind of sink. It is terminal: it absorbs the spend of pop mass that is on it and connects to nothing. It is not a channel and does not appear in this table. It arrives in Stage 4 with exclusive onboarding; Stage 5 lets pops onboard with many providers, with spend following `Load` (**ADR-0005**, decisions 6 and 7). Contracts: "Stage 4 contracts" and "Stage 5 contracts" below.
 
 ### Pop-emitted root intents
 
@@ -240,7 +242,7 @@ The ids below are fixed. A Pop emits no other root intent.
 | `Onboard` | instrument product | `Onboard()` | 3 (as a pipeline intent) |
 | `Offboard` | instrument product | `Onboard()` | 3 |
 
-Order inside `Transact()` once all stages exist: `Load`, `Spend`, `Return`, `Withdraw`.
+Order inside `Transact()` once all stages exist: income, `Load`, `Spend` and `Return`, `Withdraw`, absorption by `MAL`.
 
 ### `GenericPop` (channel-directed)
 
@@ -326,9 +328,206 @@ A Rest-of-World acceptance channel that Pops can spend at.
 
 `CloseTransacting` / `OpenTransacting` and vendor `operational` keep their meaning and are honored at every hop. Closing any product on the path makes the path ratio zero: the spend fails at the channel, and the Pop sees the failure in the same tick.
 
-### Message pattern ownership (Stage 2, direction only)
+### Later stages: how to read them
 
-The channel product class decides how a `Spend` becomes network messages. Parameters of that decision are product-class behavior and live in the channel's product config, not in pipeline profiles.
+- Stages 2–5 below are **specified, not yet delivered**. Each becomes runtime-binding when its handoff is delivered: **`78`** (Stage 2), **`79`** (Stage 3), **`80`** (Stage 4), **`81`** (Stage 5).
+- Each stage replaces the rules it names, in place. No earlier behavior is kept behind a switch.
+- Pipeline mechanics for each stage are in **`33-transaction-pipeline.md`**.
+
+### Stage 2 contracts — message patterns (handoff `78`)
+
+The channel product class decides how a `Spend` becomes network messages. The parameters of that decision live in the channel's product config, never in pipeline profiles.
+
+#### `SinkChannelProduct`
+
+Additional properties:
+
+- `message_pattern` (`single_message` | `dual_message`) - Required. How a `Spend` becomes messages (**`33-transaction-pipeline.md`** §Channel messages).
+- `capture_delay_days` (`integer`, `>= 1`) - Required for `dual_message`. Ticks between authorization and clearing.
+- `capture_rate` (`float`, `0..1`, default `1.0`) - For `dual_message`. Share of the authorized quantity that is cleared.
+- Open authorizations (state) - One record per authorized root: intent context, authorized count and amount, `capture_due_tick`.
+
+Additional behavior:
+
+- On a Pop-origin `Spend` or `Return`, produces the channel messages of its pattern and forwards each according to its profile.
+- `SubmitDueClearings()` - For each open authorization with `capture_due_tick <= current tick`, in the order of **`33-transaction-pipeline.md`** §Stage 2 Determinism, submits one `Spend-Clearing` chain. Closes the record when the chain is accepted; keeps it open otherwise.
+- Reports `open_authorization_count` and `open_authorization_amount` in its snapshot.
+
+#### `VendorAgent`
+
+- `Transact()` - For each owned channel product, in sorted `product_id` order, calls `SubmitDueClearings()`.
+  - Vendor `Transact()` runs before any Pop's `Transact()` (**`30-architecture.md`**). A clearing therefore settles before the same tick's new authorizations.
+  - This is not intent generation in the sense of **ADR-0003**. The clearing is a derivative of a root that a Pop emitted.
+- `HandleTransactFromPop(...)` - Unchanged signature. Under `dual_message` the quantity it returns is the **authorized** quantity.
+
+#### All product classes
+
+- New cumulative counters: `authorized_transact_count`, `authorized_transact_amount`.
+- `successful_transact_count` and `successful_transact_amount` count money-moving messages only: `financial` and `clearing`.
+- Own ratio by `message_kind` follows **`33-transaction-pipeline.md`** §What applies to each message kind.
+
+#### `RetailPayment-Card-Prepaid`
+
+- `transaction_friction` is drawn and applied on `authorization` and `financial` messages. It is not applied on `clearing` or `refund`.
+- Holds (state) - Per Pop, the total amount of open authorizations on this product.
+  - An accepted authorization adds its authorized amount.
+  - An accepted clearing subtracts the authorized amount it closes.
+  - The product reports `held_amount` (total over Pops) in its snapshot.
+- Holds are product state. They are not a value container and have no ledger postings.
+
+#### `GenericPop`
+
+- `Transact()` is unchanged. The outcome recorded for a `Spend` is the quantity the channel returned: authorized under `dual_message`, cleared under `single_message`.
+- A `Return` is still generated in the same tick, for `accepted Spend × refund_to_purchase_ratio`. Under `dual_message` that basis is the authorized quantity. This is a known simplification.
+
+### Stage 3 contracts — issuer-directed intents and balances (handoff `79`)
+
+#### `GenericPop`
+
+Additional properties:
+
+- `own_funds` (`amount`) - The Pop's own money, in `money.default_currency`. A macroeconomic stock (**`32-variables-stocks-flows.md`**). Never negative.
+- `own_funds_opening_amount` (`amount` per unit of `pop_count`) - `own_funds` at world start is `pop_count ×` this value.
+- `daily_income` (`amount` per unit of `pop_count`) - Exogenous income added every tick.
+- `daily_offboard` (`float`, `0..1`, default `0`) - Share of the onboarded population of each instrument that leaves per tick.
+- Per instrument link (`ProductLinkState`):
+  - `load_target_amount` (`amount` per onboarded unit) - Available balance the Pop aims to keep at the instrument.
+  - `daily_load` (`float`, `0..1`) - Share of the gap to the target that the Pop loads per tick.
+  - `daily_withdraw` (`float`, `0..1`, default `0`) - Share of the available balance that the Pop withdraws per tick.
+  - `opening_balance` (`amount`, default `0`) - The Pop's balance at the instrument at world start.
+
+The Pop does not store instrument balances. It reads balance and available balance from the issuer (**`33-transaction-pipeline.md`** §Instrument balance).
+
+`Onboard()`, for each instrument link in sorted order. Both requests are computed from the stocks at the start of the call:
+
+1. `Offboard`: count `onboarded_count × daily_offboard`; amount `available balance × offboard count / onboarded_count`. The amount is the balance that leaves with that population.
+   - The accepted count reduces `onboarded_count`.
+2. `Onboard`: count as in the v1 contract; amount zero.
+   - The accepted count increases `onboarded_count`.
+3. A request with zero count is not emitted.
+
+Both go through `VendorAgent.HandleOnboardFromPop(...)` on the instrument's vendor.
+
+`Transact()`, in this order:
+
+1. **Income.** `own_funds += pop_count × daily_income`.
+2. **Load pass.** For each instrument link with onboarded stock:
+   - gap = `max(0, onboarded_count × load_target_amount − available balance)`,
+   - requested amount = `gap × daily_load`; requested count = `onboarded_count × daily_load`.
+   - If the requested amounts of all links together exceed `own_funds`, every request (amount and count) is scaled by the same factor so that they add up to `own_funds`.
+   - A `Load` with zero amount is not emitted.
+3. **Spend pass.** `Spend` and `Return` exactly as in Stage 2. The Pop does not cap its demand by the balance; the issuer does.
+4. **Withdraw pass.** For each instrument link with onboarded stock and `daily_withdraw > 0`:
+   - requested amount = `available balance × daily_withdraw`; requested count = `onboarded_count × daily_withdraw`.
+   - A `Withdraw` with zero amount is not emitted.
+
+`Load` and `Withdraw` go through `VendorAgent.HandleTransactFromPop(...)` on the instrument's vendor, with the instrument as both `product_id` and `instrument`.
+
+#### `VendorAgent`
+
+- `HandleOnboardFromPop(pop_id, product_id, intent_id, requested_pop_count, requested_total_amount)`
+  - `intent_id` is `Onboard` or `Offboard`.
+  - Returns the accepted quantity for the whole synchronous path, like `HandleTransactFromPop`.
+- `HandleTransactFromPop(...)` additionally accepts `Load` and `Withdraw` for an instrument product.
+
+#### `RetailPayment-Card-Prepaid`
+
+- `balance_container_ref` (`string`, optional) - The context-scoped container in its pipeline profile that holds Pop balances.
+- Accepts Pop-origin `Onboard`, `Offboard`, `Load` and `Withdraw`. Still receives no Pop-origin `Spend`.
+- Own ratios follow **`33-transaction-pipeline.md`** §Issuer-directed roots and §Available balance and the approval rule.
+- `onboarding_friction` is drawn on `Onboard`, as before.
+- Reports `customer_balance_amount` (total over Pops) next to `held_amount` in its snapshot.
+
+#### `SinkChannelProduct` and `SinkProduct`
+
+- Both reject Pop-origin `Onboard`, `Offboard`, `Load` and `Withdraw`.
+- A `SinkProduct` bound as a funding rail adjudicates the funding leg by gates only.
+
+#### Outcome reporting
+
+- `ActionOutcome.action_type` stays the agent method: `Onboard` or `Transact`.
+- `ActionOutcome.intent_kind` is the root id: `Onboard`, `Offboard`, `Load`, `Spend`, `Return`, `Withdraw`.
+
+### Stage 4 contracts — `MAL` (handoff `80`)
+
+`MAL` (Market At Large) is the terminal sink (**`11-scenarios.md`**). Population and funds that go to `MAL` are outside the reach of resolved providers.
+
+#### `MarketAtLarge` (agent)
+
+- Exactly one per world. It exists in every world, whether or not the config mentions it.
+- A Mesa agent. It is not a vendor, owns no products and has no pipeline profile.
+- Properties:
+  - `mal_id` (`string`, default `MAL`) - Stable identifier. Must differ from every `vendor_id`.
+  - `mal_label` (`string`, default `Market At Large`).
+  - Cumulative `absorbed_txn_count` and `absorbed_amount`, in total and per Pop.
+- Methods:
+  - `Onboard()`, `Transact()` - Do nothing. Iterated after vendors and before Pops.
+  - `AbsorbFromPop(pop_id, pop_count, txn_count, amount)` - Accepts the full quantity and adds it to the counters. It has no gates, no friction and draws no random number.
+- No control command addresses `MAL`. It cannot be closed or made non-operational.
+
+#### `GenericPop`
+
+- **`MAL` mass** of a Pop = `pop_count − Σ onboarded_count` over its instrument links. It is derived, not stored.
+- **Exclusive onboarding:** a unit of population is on `MAL` or on exactly one resolved instrument. `Σ onboarded_count <= pop_count` always holds.
+
+`Onboard()` changes:
+
+- `Offboard` runs as in Stage 3. Offboarded mass returns to `MAL` by definition of `MAL` mass.
+- `Onboard` requests are computed per link as before, then limited by the `MAL` mass at the start of the call.
+  - If the requests of all links together exceed that mass, each is scaled by the same factor.
+  - Mass offboarded in this call is not available to onboard in the same call.
+- There is no `Onboard` or `Offboard` intent addressed to `MAL`.
+
+`Transact()` changes:
+
+- After income, the Pop fixes two limits for the tick, from `own_funds` at that moment:
+  - resolved share `r = Σ onboarded_count / pop_count`,
+  - **load limit** = `own_funds × r`,
+  - **`MAL` limit** = `own_funds × (1 − r)`.
+- Load pass: requests are scaled to the load limit instead of to `own_funds`.
+- After the Withdraw pass, a **`MAL` pass**:
+  - demand count = `MAL mass × daily_active × daily_transact_count`,
+  - demand amount = `MAL mass × daily_active × daily_transact_amount`,
+  - absorbed amount = `min(demand amount, MAL limit)`; absorbed count is scaled by the same factor,
+  - the Pop calls `MarketAtLarge.AbsorbFromPop(...)` and reduces `own_funds` by the absorbed amount,
+  - the Pop records one outcome: `action_type = Transact`, `intent_kind = Absorb`, `vendor_id = mal_id`, no `product_id`.
+- No `Return` is generated for absorbed spend.
+- A pass with zero demand records nothing.
+
+### Stage 5 contracts — share of wallet (handoff `81`)
+
+**Replaces:** exclusive onboarding, the load limit and the `MAL` limit of Stage 4, and the per-instrument spend demand of Stage 1.
+
+#### `GenericPop`
+
+- A Pop may be onboarded to several instruments at once. Each link's `onboarded_count` is limited by `pop_count` on its own.
+- `Onboard` requests are limited per link, as in Stage 3. The Stage 4 limit by `MAL` mass is retired.
+- Every unit of population can also spend through `MAL`. `MAL` mass is no longer a quantity; `MAL` competes through funds only.
+- Load pass: requests are scaled to `own_funds`, as in Stage 3.
+
+Spend demand is computed once per Pop and then allocated by funds:
+
+1. Demand: count `pop_count × daily_active × daily_transact_count`; amount `pop_count × daily_active × daily_transact_amount`.
+2. Funds, read after the Load pass:
+   - `B_i` = available balance at instrument `i`,
+   - `F` = `own_funds`,
+   - `W` = `Σ B_i + F`.
+3. If `W` is zero, nothing is spent in this tick.
+4. Allocation, for count and amount alike:
+   - instrument `i` receives `demand × B_i / W`,
+   - `MAL` receives `demand × F / W`.
+5. Instrument `i`'s allocation is split over channels by `spend_share` and emitted as `Spend` roots, as in Stage 1. `Return` follows as before.
+6. `MAL` absorbs `min(its allocation, F)`; the count is scaled by the same factor.
+
+Consequences:
+
+- Spend follows `Load`. An instrument with no loaded balance receives no spend, whatever its `onboarded_count`.
+- `onboarded_count` still matters: it sizes the `Load` target and the `Withdraw` and `Offboard` flows.
+- When demand exceeds `W`, each instrument's issuer approves what its balance covers and `MAL` absorbs what own funds cover.
+
+#### `MarketAtLarge`
+
+- Unchanged, except that it no longer holds a share of population.
 
 ---
 

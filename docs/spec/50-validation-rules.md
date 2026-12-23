@@ -116,6 +116,98 @@ These are outcome reason codes, not load-time errors.
 - `CHANNEL_INSTRUMENT_NOT_ACCEPTED` - a channel received Pop traffic for an instrument class it does not accept.
 - `SYNC_SUBDEP_FAILED:<reason>` - unchanged form; now produced at any depth of the path.
 
+## Later stages of ADR-0005: validation
+
+- Stages 2–5 are **specified, not yet delivered**. Each set below becomes required when its handoff is delivered: **`78`** (Stage 2), **`79`** (Stage 3), **`80`** (Stage 4), **`81`** (Stage 5).
+- Codes are stable and must be returned exactly as written.
+- A code listed as "extended" keeps its earlier conditions and gains the one stated.
+
+### Stage 2 — message patterns
+
+Static route walk, changed:
+
+- For `Spend`, the walk starts from the channel messages of the channel's `message_pattern` instead of the root id: `Spend` for `single_message`; `Spend-Authorization` and `Spend-Clearing`, each walked separately, for `dual_message`.
+- `Return` is walked as before.
+
+Hard errors:
+
+| Code | Condition |
+|---|---|
+| `E_CHANNEL_MESSAGE_PATTERN_INVALID` | `message_pattern` missing on a `SinkChannelProduct`, not one of `single_message` / `dual_message`, or present on any other class. |
+| `E_CHANNEL_CAPTURE_PARAM_INVALID` | `dual_message` without `capture_delay_days`; `capture_delay_days` not an integer `>= 1`; `capture_rate` outside `[0, 1]`; or either key present on a `single_message` channel or on another class. |
+| `E_PIPELINE_INTENT_ID_RESERVED` | An `outgoing_intent_id` equals a reserved channel message id (`Spend-Authorization`, `Spend-Clearing`) or a Pop-emitted root id (`Spend`, `Return`). |
+
+Warnings:
+
+| Code | Condition |
+|---|---|
+| `W_SPEND_ROUTE_MISSES_INSTRUMENT` | Extended: evaluated on the `Spend-Authorization` walk for a `dual_message` channel. |
+| `W_CLEARING_ROUTE_MISSES_INSTRUMENT` | The `Spend-Clearing` walk of a `dual_message` channel does not reach the instrument product. Its holds would never be released and no money would move. |
+
+Runtime reason codes: none new. A clearing that cannot complete reports the gate reason of the product that stopped it.
+
+### Stage 3 — issuer-directed intents and balances
+
+Static route walk, extended:
+
+- For every Pop and every `product_links[]` entry with `known: true`, each of `Onboard`, `Offboard`, `Load` and `Withdraw` is walked, starting at the instrument product.
+- The reference checks of the walk apply to these walks as well.
+
+Hard errors:
+
+| Code | Condition |
+|---|---|
+| `E_POP_OWN_FUNDS_INVALID` | `own_funds` missing on a Pop, or `opening_amount` or `daily_income` negative. |
+| `E_POP_LINK_AMOUNT_INVALID` | `load_target_amount` or `opening_balance` negative. |
+| `E_RATE_OUT_OF_RANGE` | Extended: `daily_offboard`, `daily_load` or `daily_withdraw` outside `[0, 1]`. |
+| `E_AMOUNT_CURRENCY_WITHOUT_MONEY` | Extended: any money-typed Pop field authored as a money object while `money.default_currency` is not set. |
+| `E_AMOUNT_CURRENCY_MISMATCH` | Extended: the currency of any money-typed Pop field differs from `money.default_currency`. |
+| `E_BALANCE_CONTAINER_INVALID` | `balance_container_ref` on a product that is not an instrument class; or naming a container not defined in the product's profile; or naming a container that is not context-scoped. |
+| `E_CONTEXT_CONTAINER_MISUSE` | A context-scoped container appears in `value_container_balances`, or as `source_container_ref` of a `settlement_payment_policies[]` entry. |
+| `E_POP_FUNDS_REF_INVALID` | `ctx.pop.own_funds` on both sides of one asset-transfer rule; in a rule that is not `same_day`; or anywhere other than an asset-transfer rule's container references. |
+| `E_OPENING_BALANCE_WITHOUT_CONTAINER` | `opening_balance > 0` on a link whose instrument has no `balance_container_ref`. |
+| `E_PIPELINE_INTENT_ID_RESERVED` | Extended: an `outgoing_intent_id` equals `Onboard`, `Offboard`, `Load` or `Withdraw`. |
+
+`E_CONTAINER_REF_NOT_FOUND` keeps its condition; `ctx.pop.own_funds` is exempt from it.
+
+Warnings:
+
+| Code | Condition |
+|---|---|
+| `W_INSTRUMENT_NO_BALANCE_CONTAINER` | An instrument product has no `balance_container_ref`. Pops can onboard to it but can neither load nor spend. |
+| `W_BALANCE_NOT_FUNDED` | An instrument has a balance container, but no asset-transfer rule triggered by `Load` credits it. |
+| `W_POP_NEVER_LOADS` | A known instrument link has `opening_balance` of zero and either `daily_load` or `load_target_amount` of zero. The Pop will never spend through it. |
+| `W_SPEND_ROUTE_MISSES_INSTRUMENT` | Meaning strengthened: every `Spend` on that route is rejected at run time (`INSTRUMENT_NOT_ON_ROUTE`). |
+
+Runtime reason codes introduced:
+
+- `INSUFFICIENT_BALANCE` - the Pop's available balance at the instrument is zero for a spend or a withdrawal.
+- `INSTRUMENT_NOT_ON_ROUTE` - an `authorization` or `financial` message whose synchronous route does not include the instrument.
+- `NO_BALANCE_CONTAINER` - a `Load` to an instrument that has no balance container.
+
+### Stage 4 — `MAL`
+
+Hard errors:
+
+| Code | Condition |
+|---|---|
+| `E_MAL_ID_INVALID` | `world.mal.mal_id` is empty or equals a `vendor_id`. |
+| `E_ONBOARDED_TOTAL_INVALID` | The sum of `onboarded_count` over one Pop's `product_links[]` is greater than `pop_count`. |
+
+- A `product_links[]` or `channel_links[]` entry that names `mal_id` as its `vendor_id` fails with the existing target-missing codes.
+- A control command addressed to `mal_id` is rejected like a command for an unknown vendor.
+
+Runtime reason codes introduced:
+
+- `OK_MAL_ABSORBED` - outcome reason of spend absorbed by `MAL`.
+
+### Stage 5 — share of wallet
+
+- `E_ONBOARDED_TOTAL_INVALID` is retired with exclusive onboarding. The per-link rule `0 <= onboarded_count <= pop_count` remains.
+- No new code.
+
+---
+
 ## Contents (to complete)
 
 - Constraint catalog (e.g., interchange vs MDR)

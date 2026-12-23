@@ -257,6 +257,7 @@ These artifacts formalize the unstructured transaction-pipeline notes and are no
 - A Pop emits root intents from a fixed vocabulary defined in **`31-agents.md`**.
   - Stage 1: `Spend` and `Return`, addressed to a **channel** product.
   - Stage 3: `Onboard`, `Offboard`, `Load`, `Withdraw`, addressed to an **instrument** product.
+  - Stage 4: pop mass on `MAL` has its spend absorbed by `MAL`. That is not a pipeline intent.
 - A Pop never emits authorization, capture or clearing intents. Those are network messages and exist only downstream of a channel.
 
 ### Intent context
@@ -355,38 +356,208 @@ A product draws friction at most once per incoming intent.
 - Each hop relabels the intent through its `outgoing_intent_id`. No authorization message exists yet.
 - The issuer's customer-funds movement, the scheme's fee and settlement demand, and the processor's fee are triggered by the intent id that arrives at each of them.
 
-Not in Stage 1:
+Not in Stage 1 (specified below as later stages):
 
 - Authorization and clearing as separate messages (Stage 2).
 - Pop own funds, instrument balances, `Load`, `Withdraw`, `Offboard`, lifecycle intents in the pipeline (Stage 3).
-- `MAL`, the terminal sink (Stage 4), and multi-provider share of wallet (Stage 5).
-- Interchange, merchant discount and settlement between Rest-of-World sinks (**`21-fee-economics.md`**, not yet specified).
+- `MAL` (Market At Large), the terminal sink (Stage 4), and multi-provider share of wallet (Stage 5).
 
-### Planned stages (direction only, non-binding)
+Not specified in any stage yet:
 
-**Stage 2 — message pattern at the channel.**
+- Interchange, merchant discount and settlement between Rest-of-World sinks (**`21-fee-economics.md`**).
 
-- The channel product class chooses the message pattern for a `Spend`: dual message (authorization, then clearing) or single message.
-- Authorization is the synchronous chain. It alone determines the path ratio.
-- Clearing is an asynchronous, value-dated chain for the authorized quantity. It moves the money.
-- Behavior parameters of the pattern (capture rate, capture delay) belong to the channel product class and its product config, never to `pipeline.pipeline_profiles[]` (**ADR-0003**, **ADR-0005**).
+### Later stages: how to read them
 
-**Stage 3 — issuer-directed intents and balances.**
+- Stages 2–5 below are **specified, not yet delivered**. Each becomes runtime-binding when its handoff is delivered, in this order: **`78`** (Stage 2), **`79`** (Stage 3), **`80`** (Stage 4), **`81`** (Stage 5).
+- Until a stage is delivered, the rules of the stages before it apply.
+- Each stage **replaces** the rules it names. Nothing older stays reachable (**`CLAUDE.md`**, no backward compatibility).
+- Agent and product contracts for each stage are in **`31-agents.md`**; stocks and flows in **`32-variables-stocks-flows.md`**; config in **`40-yaml-config.md`**; validation in **`50-validation-rules.md`**; events in **`52-realtime-ui-protocol.md`**.
 
-- `Load`, `Withdraw` and `Offboard` join `Onboard` as Pop intents addressed to the instrument product. `Load` and `Withdraw` route a leg to a funding-rail product.
-- `Onboard` and `Offboard` enter the pipeline as intents, so the issuer can forward card lifecycle to its processor.
-- Two separate stocks (**`32-variables-stocks-flows.md`**):
-  - the Pop's **own funds**, a macroeconomic stock that no instrument can spend from,
-  - the **instrument balance**, held at the issuer as customer funds and seen by the Pop as its available balance.
-- The issuer keeps the instrument balance split per Pop segment and is the authority for it; the Pop observes it.
-- The Pop's own funds are bounded and fed by a simple exogenous income.
-- `Load` moves money from the Pop's own funds to the instrument balance; `Withdraw` moves it back.
-- `Load` cannot exceed own funds. `Spend` and `Withdraw` cannot exceed the instrument balance.
-- Seeded customer-funds balances are removed from fixtures.
+### Stage 2 — message patterns (handoff `78`)
 
-**Stage 4 — `MAL`.** The terminal sink defined in **`11-scenarios.md`** absorbs the `Transact` intents of pops onboarded to it and draws on their own funds. It is not a channel and is never a routing destination. Pop mass is partitioned: a unit of pop is on `MAL` or on a resolved instrument.
+**Replaces:** "Stage 1 scope: single clearing message" above, and the rule that issuer friction is keyed on `root_kind`.
 
-**Stage 5 — share of wallet.** Pops may onboard with many providers at once. Spend through an instrument follows what the Pop has loaded onto it; `MAL` takes its share on the same terms.
+#### Channel messages
+
+- A channel does not look up the Pop's root id in its profile. It first turns the root into one or more **channel messages**. Each message is then matched and forwarded like any incoming intent (see "Incoming intent matching").
+- Which messages a channel produces, and when, is decided by the channel product's `message_pattern` (**`31-agents.md`**). This is product behavior. It never appears in `pipeline.pipeline_profiles[]`.
+
+| Root | Channel `message_pattern` | Message id (matched in the channel's profile) | `message_kind` | Produced |
+|---|---|---|---|---|
+| `Spend` | `single_message` | `Spend` | `financial` | in the tick of the `Spend` |
+| `Spend` | `dual_message` | `Spend-Authorization` | `authorization` | in the tick of the `Spend` |
+| `Spend` | `dual_message` | `Spend-Clearing` | `clearing` | `capture_delay_days` ticks later |
+| `Return` | any | `Return` | `refund` | in the tick of the `Return` |
+
+- Message ids are fixed and reserved. No `outgoing_intent_id` may equal a message id or a Pop-emitted root id.
+- A message is a derivative of its root: same `root_intent_id`, same context. It is transport, not a new economic intent (**ADR-0003**, **ADR-0005**).
+- The root is still emitted once, as `original_incoming` with the root id. Legs forwarded from a message carry the message id as `parent_intent_id`.
+
+#### Context additions
+
+| Field | Meaning |
+|---|---|
+| `message_kind` | `financial`, `authorization`, `clearing` or `refund`. Set by the channel, copied unchanged by every hop. Absent on intents of roots that no channel handles. |
+| `root_tick_id` | The tick in which the Pop emitted the root. |
+
+- `root_intent_id` now identifies **one root instance**. It is deterministic and unique per root tick, Pop, instrument, origin product and root kind.
+- A clearing submitted in a later tick carries the `root_intent_id` and `root_tick_id` of its authorization.
+
+#### Authorization chain
+
+- Runs synchronously in the tick of the `Spend`.
+- It alone decides the `Spend`. Path ratio and accepted quantity are computed as in "Acceptance ratio", over the authorization chain. The accepted quantity is the **authorized quantity** and is what the Pop receives.
+- Every product on the chain records the authorized quantity in its authorized counters, not in its successful counters (**`31-agents.md`**).
+- An authorization moves no money by itself. A profile rule moves money or accrues a fee at authorization time only if it is triggered by an authorization intent id.
+- The instrument product opens a hold for the authorized amount (**`31-agents.md`**).
+- The channel records an **open authorization**: the context, the authorized quantity and `capture_due_tick = root_tick_id + capture_delay_days`.
+
+#### Clearing chain
+
+- The channel submits the clearing in the first tick `>= capture_due_tick`, in the `Transact` phase, before any Pop transacts in that tick (**`30-architecture.md`**).
+- Quantity: authorized count and authorized amount, each multiplied by the channel's `capture_rate`.
+- The clearing also carries the authorization quantity it closes (`authorized_txn_count`, `authorized_amount`), so the instrument product can release the hold in full.
+- It is a synchronous chain inside its own tick. It does not use `routing_completion_mode: asynchronous`; that mechanism is unchanged and unused here.
+- Own ratio of every product for a `clearing` message is `1` when its gates are open and `0` otherwise. No friction and no balance check apply. The path ratio is therefore `0` or `1`.
+- **Path ratio 1:** every product commits the cleared quantity to its successful counters and runs its stages; the channel closes the open authorization.
+- **Path ratio 0:** nothing is committed anywhere. The clearing stays open and is submitted again in the next tick. Each attempt emits `rejected` events with the reason.
+- **Zero cleared quantity** (`capture_rate` of `0`): the clearing is still submitted. If its path ratio is `1`, the hold is released and the open authorization is closed; no counter changes and no stage runs.
+- A clearing produces no `action_outcome`. The Pop already has its answer.
+
+#### Single message and returns
+
+- Under `single_message`, a `Spend` is one `financial` message. One synchronous chain both decides the spend and moves the money. This is the Stage 1 behavior.
+- A `Return` is one `refund` message under every pattern. It is stopped only by gates.
+
+#### What applies to each message kind
+
+| `message_kind` | Friction (classes that have it) | Counters | Hold at the instrument |
+|---|---|---|---|
+| `financial` | applied | successful | none |
+| `authorization` | applied | authorized | opened for the authorized amount |
+| `clearing` | not applied | successful | released for the authorization it closes |
+| `refund` | not applied | none | none |
+
+- This table replaces the Stage 1 rule "friction is applied when `root_kind` is `Spend`".
+- A product draws friction at most once per root: on its `authorization` or on its `financial` message.
+
+#### Stage execution
+
+- The trigger pool of a chain holds the intent ids of that chain only.
+- Rules triggered by authorization ids run in the authorization tick with the authorized quantity. Rules triggered by clearing ids run in the clearing tick with the cleared quantity.
+- Accrual dates of fees and settlement demands follow the tick of the chain that triggered them.
+
+#### Determinism
+
+- Clearing submissions are ordered by channel `vendor_id`, channel `product_id`, `root_tick_id`, `pop_id`, instrument `vendor_id`, instrument `product_id`.
+- A clearing chain makes no pseudo-random draw.
+- The draw order in "Determinism" above is otherwise unchanged.
+
+#### Not in Stage 2
+
+- Authorization expiry, reversals as separate messages, partial or multiple captures, capture above the authorized amount.
+- Authorization of refunds.
+- Spend limited by balance. The hold is recorded from Stage 2 and starts to limit spending in Stage 3.
+
+### Stage 3 — issuer-directed intents and balances (handoff `79`)
+
+**Replaces:** onboarding outside the pipeline; seeded customer-funds balances; spend that no balance limits; and the Stage 1 rule that accepts a `Spend` at a channel whose route does not reach the instrument.
+
+#### Issuer-directed roots
+
+- A Pop emits `Load` and `Withdraw` in `Transact()`, and `Onboard` and `Offboard` in `Onboard()`. All four are addressed to an **instrument** product.
+- Context: `instrument` and `origin` are both that product. `message_kind` is absent.
+- They are processed like any root: exact match in the instrument's profile, legs forwarded, acceptance ratio along the synchronous path, stages in post-order.
+- Quantity:
+  - `Load`, `Withdraw`: count is the number of loads or withdrawals; amount is the money.
+  - `Onboard`: count is **population**; amount is zero.
+  - `Offboard`: count is **population**; amount is the balance that leaves with that population (**`31-agents.md`**).
+  - Count-based drivers (`count_cost`) apply to both. Amount-based drivers yield zero on `Onboard`.
+
+Own ratio at the instrument product:
+
+| Root | Own ratio |
+|---|---|
+| `Onboard` | `0` when `accepting_onboard` is false; otherwise `1 − onboarding friction` for classes that have it, `1` for others |
+| `Offboard` | `1`. Product gates do not stop a customer from leaving. |
+| `Load` | `0` when `accepting_transact` is false or the product has no balance container; otherwise `1` |
+| `Withdraw` | `0` when `accepting_transact` is false; otherwise `min(1, available balance / requested amount)` |
+
+- Vendor `operational` applies to all four.
+- Products downstream of the instrument apply gates only (`operational`, `accepting_transact`), as for any routed intent.
+
+#### Instrument balance: a context-scoped container
+
+- A value container whose `path_pattern` contains the placeholder `{ctx.pop}` is **context-scoped**. It holds one balance per Pop.
+- A rule that references a context-scoped container uses the balance of the Pop in the triggering intent's context.
+- An instrument product names its balance container with `balance_container_ref`. That container **is** the instrument balance. No second copy exists in product state or in Pop state.
+- The non-negative rule for non-sink products applies to each Pop's balance separately.
+- A context-scoped container cannot be seeded through `value_container_balances` and cannot be a settlement-payment source, because neither has a Pop context.
+- A Pop's opening balance at an instrument is authored on the Pop's link (`product_links[].opening_balance`).
+
+#### Pop own funds as a transfer endpoint
+
+- `ctx.pop.own_funds` is a reserved container reference. It may be the source or the destination of an asset-transfer rule, and resolves to the own funds of the Pop in the intent's context.
+- Own funds change in two ways only: income (**`31-agents.md`**) and executed transfers that name this endpoint. Stage 4 adds a third, absorption by `MAL`.
+- Transfers that name it are `same_day`, all-or-nothing, and cannot take own funds below zero.
+
+#### Money movements at the issuer
+
+A complete issuer profile authors these asset-transfer rules:
+
+| Trigger at the issuer | From | To |
+|---|---|---|
+| `Load` | `ctx.pop.own_funds` | balance container |
+| `Withdraw` | balance container | `ctx.pop.own_funds` |
+| `Offboard` | balance container | `ctx.pop.own_funds` |
+| purchase intent of kind `financial` or `clearing` | balance container | issuer settlement container |
+| refund intent | issuer settlement container | balance container |
+
+- These are ordinary profile rules. Nothing moves unless a rule says so.
+- Validation warns when an instrument has a balance container but no `Load` rule that funds it (**`50-validation-rules.md`**).
+
+#### Available balance and the approval rule
+
+- **Available balance** of a Pop at an instrument = its balance in the balance container − the amount of its open authorizations.
+- For `authorization` and `financial` messages, the instrument's own ratio is `(1 − friction) × min(1, available balance / requested amount)`. When the requested amount is zero the second factor is `1`.
+- When the balance alone makes the ratio zero, the reason code is `INSUFFICIENT_BALANCE`.
+- `clearing` is not checked against the balance; its authorization already reserved the money. `refund` is not checked.
+- **Approval needs the instrument.** An `authorization` or `financial` message whose synchronous route does not include the instrument product has path ratio `0`, reason `INSTRUMENT_NOT_ON_ROUTE`.
+  - This replaces the bullet under "Chained routing" about configs with no executable pipeline. Such a config still loads; its Pops onboard but cannot load or spend.
+- An instrument with no balance container has a balance of zero for every Pop: every `Load` is rejected with `NO_BALANCE_CONTAINER` and every spend with `INSUFFICIENT_BALANCE`.
+
+#### Funding rail
+
+- The funding rail is a path sink (`SinkProduct`). The issuer forwards one synchronous leg of `Load` and of `Withdraw` to it.
+- Its gates can stop a `Load` or a `Withdraw`. It can bill the issuer through `ctx.instrument`.
+- In Stage 3 the money itself moves directly between Pop own funds and the balance container, same day. It does not rest in a rail container.
+
+#### Determinism
+
+- `Onboard` phase: Pops in sorted order; instrument links in sorted order; `Offboard` before `Onboard`.
+- `Transact` phase, per Pop: income; `Load` for every instrument link; `Spend` and `Return` per instrument and channel; `Withdraw` for every instrument link.
+- No new pseudo-random draw is introduced. Onboarding friction is drawn at `Onboard`, as before.
+- The instrument draws transaction friction for an `authorization` or `financial` message whenever its gates are open, whatever the balance. The balance never changes how many draws are made.
+
+#### Not in Stage 3
+
+- `MAL` (Stage 4) and share of wallet (Stage 5).
+- Value-dated funding (a load that lands the next day), interest, overdraft.
+- Fair apportioning of a short balance across several channels in one tick. Intents are adjudicated in order, so earlier ones are served first.
+
+### Stage 4 — `MAL` (handoff `80`)
+
+`MAL` (Market At Large) is outside the pipeline.
+
+- It never appears in a profile, a route, a role binding or an intent context.
+- Absorption by `MAL` produces no `transaction_intent_event`, fee, settlement demand, posting or transfer.
+- Its only effect on pipeline-visible state: the Pop's own funds decrease by the absorbed amount.
+- The cap on `Load` changes from "own funds" to "the share of own funds that belongs to pop mass on resolved instruments" (**`31-agents.md`**).
+
+### Stage 5 — share of wallet (handoff `81`)
+
+- The allocation of a Pop's spend demand across instruments and `MAL` happens inside the Pop, before any root is emitted (**`31-agents.md`**).
+- The pipeline is unchanged: it receives `Spend` roots whose requested quantity already reflects the allocation.
 
 ---
 
