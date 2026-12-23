@@ -203,6 +203,133 @@ For this slice, command authority is limited to accepting valid control commands
 
 ---
 
+## Channel-directed spend contracts (`v5_runtime`)
+
+**Binding:** spec-only until **ADR-0005** is accepted; runtime-binding from then on for configs that declare `pipeline_schema_version: v5_runtime`. Under `v3_runtime` the prototype contracts above apply unchanged.
+
+Routing, acceptance ratio and context roles are defined in **`33-transaction-pipeline.md`**. This section defines who does what.
+
+### Who talks to whom
+
+| From | To | Intent | Stage |
+|---|---|---|---|
+| Pop | Channel product (merchant, ATM, QR merchant) | `Spend`, `Return` | 1 |
+| Channel | Acquirer | forwarded purchase / refund | 1 |
+| Acquirer | Scheme of the instrument | forwarded purchase / refund | 1 |
+| Scheme | Processor of the instrument's issuer | forwarded purchase / refund | 1 |
+| Processor | Issuer (instrument product) | forwarded purchase / refund | 1 |
+| Pop | Instrument product (issuer) | `Onboard` | 1 (as in v1, outside the pipeline) |
+| Pop | Instrument product (issuer) | `Offboard`, `Load`, `Withdraw` | 3 |
+| Issuer | Processor | card lifecycle | 3 |
+| Issuer | Funding rail | funding leg of `Load` / `Withdraw` | 3 |
+
+Merchants and acquirers are Rest-of-World sinks (**`01-principles.md`**). The scheme and processor remain sinks as in the current prototype.
+
+### Pop-emitted root intents
+
+The ids below are fixed. A Pop emits no other root intent under `v5_runtime`.
+
+| `intent_id` | Addressed to | Generated in | Stage |
+|---|---|---|---|
+| `Spend` | channel product | `Transact()` | 1 |
+| `Return` | channel product | `Transact()` | 1 |
+| `Load` | instrument product | `Transact()` | 3 |
+| `Withdraw` | instrument product | `Transact()` | 3 |
+| `Onboard` | instrument product | `Onboard()` | 3 (as a pipeline intent) |
+| `Offboard` | instrument product | `Onboard()` | 3 |
+
+Order inside `Transact()` once all stages exist: `Load`, `Spend`, `Return`, `Withdraw`.
+
+### `GenericPop` under `v5_runtime`
+
+#### Additional properties
+
+- `channels` (`map<vendor_id, map<product_id, ChannelLinkState>>`) - Channels this Pop spends at.
+  - `ChannelLinkState.known` (`bool`) - Whether the Pop uses the channel.
+  - `ChannelLinkState.spend_share` (`float`, `0..1`) - Share of the Pop's spend demand that occurs at this channel.
+- `products` keeps its shape and now means **instruments held**.
+
+#### `Onboard()`
+
+Unchanged in Stage 1: onboarding requests go to instrument products only. A Pop does not onboard to a channel.
+
+#### `Transact()`
+
+For each instrument link with onboarded stock, in sorted order:
+
+1. Compute spend demand exactly as the v1 contract computes transact demand: active population, transaction count and total amount from `daily_active`, `daily_transact_count` and `daily_transact_amount`.
+2. For each known channel link, in sorted order, whose channel accepts the instrument:
+   - generate a `Spend` root intent for `demand × spend_share`, with the intent context of **`33-transaction-pipeline.md`**,
+   - call `VendorAgent.HandleTransactFromPop(...)` on the **channel's** vendor,
+   - record the outcome returned, which is the accepted quantity for the whole path.
+3. If `refund_to_purchase_ratio > 0` and the `Spend` was accepted in part or in full:
+   - generate a `Return` root intent for `accepted Spend × refund_to_purchase_ratio`, same instrument and same channel, same tick,
+   - hand it to the channel's vendor like a `Spend` and record its outcome.
+
+Rules:
+
+- Share that falls on a channel which does not accept the instrument generates no intent. It is not redistributed to other channels.
+- The sum of `spend_share` over a Pop's channel links may be below `1`; the remainder is spend outside the modeled channels.
+- A Pop does not call `HandleTransactFromPop` on an instrument product for spend.
+
+#### Intent-generation authority
+
+Unchanged from **ADR-0003**, extended by **ADR-0005**: the Pop decides that a spend exists, its count and amount, the instrument used and the channel addressed. No product and no pipeline profile may originate a `Spend` or a `Return`.
+
+### `VendorAgent` under `v5_runtime`
+
+- `HandleTransactFromPop(pop_id, product_id, intent_id, instrument, requested_pop_count, requested_txn_count, requested_total_amount)`
+  - `intent_id` is the Pop-emitted root id.
+  - `instrument` is the `(vendor_id, product_id)` the Pop pays with.
+  - Returns a `TransactDecisionResult` whose successful count and amount are the accepted quantity for the whole synchronous path.
+- `HandleTransactFromVendor(client_id, product_id, transaction_details)`
+  - `transaction_details` additionally carries the intent context.
+  - Returns a `TransactDecisionResult` that reflects the path ratio of the intent at this product.
+- Vendor gate checks (`operational`, product ownership) are unchanged and apply at every hop.
+
+### Product classes under `v5_runtime`
+
+#### `SinkChannelProduct` (extends `SinkProduct`)
+
+A Rest-of-World acceptance channel that Pops can spend at.
+
+- `accepted_instrument_classes` (`array[string]`) - Product classes of instruments this channel accepts.
+- Accepts Pop-origin `Spend` and `Return` when the instrument's product class is listed.
+- Rejects Pop-origin traffic for an instrument it does not accept with reason `CHANNEL_INSTRUMENT_NOT_ACCEPTED`. A conforming Pop never sends such traffic.
+- Rejects onboarding: a Pop does not hold a relationship stock with a channel.
+- Own ratio is `1` when its gates are open. Optional `transaction_friction` may be configured to model acceptance failures at the channel.
+- Forwards according to its pipeline profile.
+- Sink balance rules apply: its containers may go negative.
+
+#### `SinkProduct`
+
+- Pop-origin traffic stays rejected.
+- Upstream traffic is adjudicated by gates only (own ratio `0` or `1`) and forwarded according to the product's profile.
+
+#### `RetailPayment-Card-Prepaid`
+
+- Is an **instrument**: Pops onboard to it and pay with it.
+- Adjudicates intents that reach it from upstream:
+  - gates apply to every intent,
+  - `transaction_friction` is drawn and applied when `root_kind` is `Spend`,
+  - no friction is applied when `root_kind` is `Return`.
+- Receives no Pop-origin spend under `v5_runtime`.
+- `onboarding_friction` is unchanged.
+
+#### Sink semantics
+
+"Sink" balance rules (negative balances allowed, payments always succeed) apply to `SinkProduct` and every class that extends it.
+
+### Control gates
+
+`CloseTransacting` / `OpenTransacting` and vendor `operational` keep their meaning and are honored at every hop. Closing any product on the path makes the path ratio zero: the spend fails at the channel, and the Pop sees the failure in the same tick.
+
+### Message pattern ownership (Stage 2, direction only)
+
+The channel product class decides how a `Spend` becomes network messages. Parameters of that decision are product-class behavior and live in the channel's product config, not in pipeline profiles.
+
+---
+
 ## Person agents (player and NPCs)
 
 **Person agents** are **finite**, named actors (the **player character**, **VCs**, **shareholders**, **prominent executives**, board figures). They are **not** pops: they interact through **events, agreements, and governance**, not as millions of identical units.
@@ -327,6 +454,8 @@ Each M&A pattern should emit **events** and **ledger adjustments** per **`34-eve
 ---
 
 ## Interaction matrix (who touches whom)
+
+For the consumer card flow, see "Who talks to whom" under **Channel-directed spend contracts (`v5_runtime`)** above.
 
 _To complete as a compact table or list:_ scheme ↔ issuer ↔ acquirer ↔ sponsor ↔ regulator ↔ program manager; **agreements** and **diplomacy** channels between institutions; **person agents** (player, execs, investors) attached to governance and hiring; pop-facing volume as **aggregate** into acquirer/issuer path; **employee** labor pool (mid-term) affecting capacity and cost.
 

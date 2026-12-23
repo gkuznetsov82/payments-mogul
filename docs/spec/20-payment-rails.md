@@ -16,10 +16,85 @@ Domain model of the 4-party (and extended) payment network as implemented in the
 
 ---
 
+## Consumer card rail (target model, ADR-0005)
+
+**Binding:** domain description. Runtime obligations are in **`31-agents.md`** and **`33-transaction-pipeline.md`** under the `v5_runtime` gate, which is spec-only until **ADR-0005** is accepted.
+
+### Parties
+
+| Party | Role | Modeled as |
+|---|---|---|
+| Consumer | Holds an instrument; decides to spend, return, load, withdraw | Pop |
+| Merchant / ATM / QR merchant | **Channel**: where spending happens; decides the message pattern | Rest-of-World sink, Pop-facing |
+| Acquirer | Takes the channel's transactions into a scheme | Rest-of-World sink |
+| Scheme | Switches between acquirers and issuers; runs settlement; bills both sides | Sink (today) |
+| Processor | Operates the issuer's connection to the scheme; sits in the transaction path | Sink (today) |
+| Issuer | Owns the instrument and the customer funds; approves or declines | Resolved institution |
+| Funding rail | Carries money into and out of the instrument (bank transfer, card top-up, cash agent) | Rest-of-World sink (Stage 3) |
+
+Any sink can later be promoted to a resolved institution without changing how the others are wired (**`01-principles.md`**, Rest-of-World).
+
+### What the consumer knows
+
+A consumer deals with two kinds of counterparty and nothing else:
+
+- **The issuer**, about the instrument itself: open it (`Onboard`), close it (`Offboard`), put money in (`Load`), take money out (`Withdraw`).
+- **A channel**, to spend (`Spend`) or to return a purchase (`Return`), paying with an instrument the channel accepts.
+
+The consumer knows nothing of authorization, capture, clearing or settlement. Those exist only between channel, acquirer, scheme, processor and issuer.
+
+### Information flow
+
+```text
+Pop ──Spend / Return──▶ Channel ──▶ Acquirer ──▶ Scheme ──▶ Processor ──▶ Issuer
+
+Pop ──Onboard / Offboard──▶ Issuer ──card lifecycle──▶ Processor
+Pop ──Load / Withdraw─────▶ Issuer ──funding leg─────▶ Funding rail
+```
+
+- The acquirer reaches the scheme the instrument belongs to.
+- The scheme reaches the processor the issuer has appointed; the processor reaches the issuer.
+- A decline or outage anywhere on the spend route fails the spend at the channel.
+- The processor sees transactions from the scheme and card lifecycle from the issuer.
+
+### Money flow
+
+Money moves against the information flow:
+
+```text
+Customer funds (issuer) ──▶ Issuer settlement ──▶ Scheme ──▶ Acquirer ──▶ Merchant
+```
+
+- The scheme claims settlement from the issuer (settlement demand) and, for refunds, owes it back. Opposite directions net.
+- Scheme and processor bill the issuer for their services.
+- Interchange (acquirer to issuer through the scheme) and merchant discount (merchant to acquirer) are fee contracts and belong to **`21-fee-economics.md`**. They are not yet specified.
+- Settlement between Rest-of-World sinks (scheme to acquirer, acquirer to merchant) is not modeled until one of those parties is promoted to a resolved institution.
+
+### Message pattern by channel
+
+The channel decides how a spend becomes network messages.
+
+| Channel | Typical pattern | Modeled from |
+|---|---|---|
+| Card-accepting merchant | Dual message: authorization, then clearing | Stage 2 |
+| ATM | Single message: authorization is the financial message | Stage 2 |
+| QR merchant | Depends on the QR scheme; often single message or account-to-account | Later |
+
+In Stage 1 every channel uses one clearing message, synchronous and same-day.
+
+### Staging
+
+| Stage | Rail content |
+|---|---|
+| 1 | Spend and return over channel → acquirer → scheme → processor → issuer, one clearing message |
+| 2 | Authorization and clearing as separate messages, chosen by the channel |
+| 3 | Load, withdraw, offboard; balances that limit spending; funding rail |
+
+---
+
 ## Contents (to complete)
 
-- Parties: consumer, merchant, acquirer, issuer, scheme, optional agents
-- Money and information flows (simplified timeline)
-- Settlement and timing assumptions
+- Non-card rails (account-to-account, QR schemes, cash)
+- Settlement and timing assumptions beyond Stage 1
 - Chargebacks, reserves, fraud: in/out of scope for v1
 - **Commercial vs control relationship** — Rails describe **who settles with whom** (e.g. **BIN sponsor**, processing agreements). That is **not** the same as **corporate control** (same economic group). Sponsor fees may be **intercompany** or **third-party** depending on the **institution graph**; see **`31-agents.md`** (consolidation and BIN sponsor example) and **`21-fee-economics.md`** for how fees post and net in group reporting.

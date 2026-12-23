@@ -124,6 +124,26 @@ Event payloads should include consistent correlation keys for cross-view drill-d
 
 For async fan-out paths, `transaction_intent_event` resolution emissions should reuse the same `intent_id` + `root_intent_id` as the original pending routed emission.
 
+### Channel-directed spend fields (`v5_runtime`)
+
+**Binding:** spec-only until **ADR-0005** is accepted; required from then on when the loaded config declares `pipeline_schema_version: v5_runtime`. Semantics: **`33-transaction-pipeline.md`** §Intent context.
+
+- `transaction_intent_event` must additionally carry the intent context:
+  - `root_kind`
+  - `pop_id`
+  - `instrument_vendor_id`, `instrument_product_id`
+  - `origin_vendor_id`, `origin_product_id`
+  - `upstream_vendor_id`, `upstream_product_id` (absent on the root)
+- `transaction_intent_event` count and amount are the **accepted** quantity. A rejected intent carries the requested quantity with `status = rejected` and its reason code.
+- The root is emitted once (`original_incoming`, at the origin product). Each forwarded intent is emitted once (`routed_outgoing`, by the forwarding product).
+- `action_outcome` for `Transact`:
+  - `vendor_id` / `product_id` identify the **channel**,
+  - `instrument_vendor_id` / `instrument_product_id` identify the instrument,
+  - `intent_kind` is the Pop-emitted root id (`Spend` or `Return`),
+  - successful and failed counts and amounts reflect the whole synchronous path and agree with the root `transaction_intent_event`.
+- `state_snapshot` Pop entries must include `channel_links` (`vendor_id`, `product_id`, `known`, `spend_share`) next to `product_links`.
+- Fee, settlement-demand, posting and transfer events need no new fields: parties named through context references appear as resolved agent and product ids.
+
 ### Message and action acknowledgement contract
 
 - Message events (`operator_message_event`) are informational and should include:

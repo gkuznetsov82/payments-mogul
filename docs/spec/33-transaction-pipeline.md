@@ -26,6 +26,7 @@ Prototype sequencing note: Money/Calendar/FX schema work in v2 is documented in 
   - explicit acceptance criteria in a handoff backlog for implementation.
 - Promotion note: transaction pipeline runtime promotion is approved in **ADR-0002** for profiles/configs that declare `pipeline_schema_version: v3_runtime`.
 - Agency boundary note: economic intent generation authority is locked by **ADR-0003**.
+- Topology note: **ADR-0005** (Proposed) redirects consumer spend from the issuer to acceptance channels and introduces the `v5_runtime` gate. Until it is accepted, its sections in this chapter are spec-only.
 
 ### Version gates
 
@@ -34,6 +35,7 @@ Prototype sequencing note: Money/Calendar/FX schema work in v2 is documented in 
 | `v1` | Runtime-binding | Agent-owned onboarding/transact adjudication and minimal outputs |
 | `v2_foundations` | Spec-only | Canonical pipeline objects, routing/posting/transfer/fee schema contracts |
 | `v3_runtime` | Runtime-binding | Full transaction-intent -> fees -> postings -> asset transfers execution + invoice-triggered deferred fee collection |
+| `v5_runtime` | Spec-only until **ADR-0005** is accepted, then runtime-binding | Channel-directed spend, chained routing, acceptance ratio, context-resolved roles (see "Channel-directed spend and chained routing") |
 
 ---
 
@@ -242,6 +244,138 @@ These artifacts formalize the unstructured transaction-pipeline notes and are no
 - Settlement requirement for both fee contracts:
   - `settlement_value_date_policy = next_month_day_plus_x`
   - `settlement_value_date_offset_days = 5`
+
+---
+
+## Channel-directed spend and chained routing (`v5_runtime`)
+
+**Binding:** spec-only until **ADR-0005** is accepted; runtime-binding from then on for configs that declare `pipeline_schema_version: v5_runtime`. Configs that declare `v3_runtime` keep every behavior described above, unchanged.
+
+**Where the rest lives:** agent and product contracts **`31-agents.md`**; config surface **`40-yaml-config.md`**; validation **`50-validation-rules.md`**; event fields **`52-realtime-ui-protocol.md`**; party model **`20-payment-rails.md`**.
+
+### Root intents
+
+- A Pop emits root intents from a fixed vocabulary defined in **`31-agents.md`**.
+  - Stage 1: `Spend` and `Return`, addressed to a **channel** product.
+  - Stage 3: `Onboard`, `Offboard`, `Load`, `Withdraw`, addressed to an **instrument** product.
+- A Pop never emits authorization, capture or clearing intents. Those are network messages and exist only downstream of a channel.
+
+### Intent context
+
+Every root intent and every derivative carries a context. The Pop sets it on the root; each hop copies it and replaces only `upstream`. Pipeline configuration cannot modify it.
+
+| Field | Meaning |
+|---|---|
+| `root_intent_id` | Correlation key shared by the root and all derivatives (unchanged). |
+| `root_kind` | The Pop-emitted intent id of the root (`Spend`, `Return`, ...). |
+| `pop_id` | The Pop that generated the root. |
+| `instrument` | `(vendor_id, product_id)` of the instrument the Pop pays with. |
+| `origin` | `(vendor_id, product_id)` of the product that received the root from the Pop. |
+| `upstream` | `(vendor_id, product_id)` of the product that handed this intent to the current product. Absent on the root. |
+
+### Incoming intent matching
+
+- A product that receives intent `X`, from a Pop or from another product, looks in its own profile for `transaction_intents[].intent_id == X`.
+- The match is exact. The `v3_runtime` convention that treats any `intent_id` containing `refund` as the refund contract does not apply.
+- **Match found:** every `destinations[]` leg of that entry is materialized as an outgoing intent and handed to its resolved destination.
+- **No match:** the product is the terminal for that intent. Nothing is forwarded.
+- In both cases the product's own stages run for `X` (see "Stage execution along the path").
+
+### Chained routing
+
+- Forwarding applies at every hop, to any depth. A routed intent arriving at a product is processed exactly as a root intent arriving from a Pop.
+- Destination legs are evaluated in the authoring order of `destinations[]`.
+- `routing_completion_mode` keeps its meaning per leg. A synchronous chain completes within the tick; an asynchronous leg is emitted as pending and resolved on or after its value date.
+- Routes must be acyclic. This is checked at config load (**`50-validation-rules.md`**, static route walk).
+
+### Acceptance ratio
+
+Under `v3_runtime`, a synchronous leg either passes or fails as a whole. Under `v5_runtime`, acceptance is a ratio.
+
+- Each product that receives an intent returns an **own ratio** in `[0, 1]`:
+  - `0` with a reason code when a gate fails (`VENDOR_NOT_OPERATIONAL`, `PRODUCT_NOT_FOUND`, `TRANSACT_CLOSED`),
+  - `1 − friction` for product classes that apply transaction friction to that intent (**`31-agents.md`**),
+  - `1` otherwise.
+- The **path ratio** of an intent at a product is its own ratio multiplied by the path ratio of each of its synchronous legs, computed recursively. Asynchronous legs do not contribute.
+- The **accepted quantity** of a root intent is its requested count and requested amount, each multiplied by the root's path ratio.
+- **One quantity on the whole path.** Every product on the synchronous path commits the root's accepted quantity. No product records more than that.
+  - Consequence for implementation: evaluation of the path and commitment of its result are separate steps. How they are separated is an implementation choice.
+- **The Pop sees the path result.** The result returned to the Pop for a root intent is the accepted quantity. The Pop's `action_outcome` and the root `transaction_intent_event` must agree in count, amount and status.
+- **Path ratio of zero:** the root is `rejected` and nothing is committed anywhere on the path.
+  - The reason code is that of the first failing product in evaluation order.
+  - A failure below the product that received the root keeps the existing `SYNC_SUBDEP_FAILED:<reason>` form.
+- **Asynchronous legs** carry their parent's accepted quantity. Their later resolution follows the existing asynchronous semantics and never changes an already-resolved root.
+
+### Stage execution along the path
+
+- For each product on the path with a non-zero accepted quantity `Q`, the product's profile stages run once, with this trigger pool:
+  - the incoming `intent_id` → `Q`,
+  - each synchronous outgoing `intent_id` it forwarded → `Q`.
+- Stage order inside a profile is unchanged: fees, settlement demands, postings, asset transfers.
+- Order across products is fixed: a product's stages run **after** the stages of the products it routed to, legs in authoring order.
+
+### Context-resolved role references
+
+Wherever a profile references a role, it may reference the intent context instead. This applies to `destination_role`, `beneficiary_role`, `beneficiary_product_role`, `payer_role`, `creditor_role`, `debtor_role` and placeholders in `path_pattern`.
+
+| Reference | Resolves to |
+|---|---|
+| `ctx.instrument` | The instrument product and its owning vendor. |
+| `ctx.instrument.<role>` | `<role>` as bound in the **instrument product's** `pipeline_role_bindings.entity_roles`. |
+| `ctx.upstream` | The product that handed the intent to this product, and its owning vendor. |
+| `ctx.origin` | The product that received the root intent from the Pop, and its owning vendor. |
+
+- A context reference is resolved per intent, at execution time, before any fee, demand, posting or transfer artifact is produced for that intent.
+- A context reference resolves to both a product and an agent identity, so directional events carry both.
+- In a `path_pattern`, a context placeholder expands to the resolved product id, for example `[Receivables][{self_product}][From-{ctx.instrument}]`.
+- Role names that begin with `ctx.` are reserved and cannot be bound in `entity_roles`.
+- Bound roles remain available and are preferred where the counterparty is fixed by contract, for example a merchant and its acquirer.
+
+### Determinism
+
+Pseudo-random draws under `v5_runtime` occur in this order and no other:
+
+1. Pops in stable sorted `pop_id` order.
+2. For each Pop, instrument links in sorted `(vendor_id, product_id)` order.
+3. For each instrument link, channel links in sorted `(vendor_id, product_id)` order.
+4. For each instrument and channel pair, `Spend` before `Return`.
+5. Within one root intent, products depth-first along the route, legs in authoring order.
+
+A product draws friction at most once per incoming intent.
+
+### Observability
+
+- Every hop emits a `transaction_intent_event` carrying the intent context (**`52-realtime-ui-protocol.md`**).
+- The root is emitted once with `intent_stage = original_incoming` at the origin product.
+- Each forwarded intent is emitted once with `intent_stage = routed_outgoing` by the product that forwards it. It is not emitted again as `original_incoming` by the product that receives it.
+
+### Stage 1 scope: single clearing message
+
+- `Spend` and `Return` each travel as one synchronous, same-day chain: channel → acquirer → scheme → processor → issuer.
+- Each hop relabels the intent through its `outgoing_intent_id`. No authorization message exists yet.
+- The issuer's customer-funds movement, the scheme's fee and settlement demand, and the processor's fee are triggered by the intent id that arrives at each of them.
+
+Not in Stage 1:
+
+- Authorization and clearing as separate messages (Stage 2).
+- Pop balances, `Load`, `Withdraw`, `Offboard`, lifecycle intents in the pipeline (Stage 3).
+- Interchange, merchant discount and settlement between Rest-of-World sinks (**`21-fee-economics.md`**, not yet specified).
+
+### Planned stages (direction only, non-binding)
+
+**Stage 2 — message pattern at the channel.**
+
+- The channel product class chooses the message pattern for a `Spend`: dual message (authorization, then clearing) or single message.
+- Authorization is the synchronous chain. It alone determines the path ratio.
+- Clearing is an asynchronous, value-dated chain for the authorized quantity. It moves the money.
+- Behavior parameters of the pattern (capture rate, capture delay) belong to the channel product class and its product config, never to `pipeline.pipeline_profiles[]` (**ADR-0003**, **ADR-0005**).
+
+**Stage 3 — issuer-directed intents and balances.**
+
+- `Load`, `Withdraw` and `Offboard` join `Onboard` as Pop intents addressed to the instrument product. `Load` and `Withdraw` route a leg to a funding-rail product.
+- `Onboard` and `Offboard` enter the pipeline as intents, so the issuer can forward card lifecycle to its processor.
+- The Pop keeps an aggregate balance per instrument; `Spend` and `Withdraw` cannot exceed it.
+- Seeded customer-funds balances are removed from fixtures.
 
 ---
 

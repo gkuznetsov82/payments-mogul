@@ -53,6 +53,21 @@ For the bare-bones server/client/API prototype, define one canonical scenario pr
 
 All richer scenario variety (multiple vendors/pops, competitive structures, regulation depth) is deferred to later phases.
 
+### World shape under `v5_runtime` (spec-only until ADR-0005 is accepted)
+
+`scenario.id` stays `prototype_vendor_pop_v1`. When the config declares `pipeline_schema_version: v5_runtime`, the world shape is:
+
+- **One resolved institution:** the issuer `VendorAgent` with one `RetailPayment-Card-Prepaid` product (the instrument).
+- **Four Rest-of-World sinks**, each a `VendorAgent` with one product:
+  - card-accepting merchants (`SinkChannelProduct`, the channel Pops spend at),
+  - acquirers (`SinkProduct`),
+  - payment scheme (`SinkProduct`),
+  - payment processor (`SinkProduct`).
+- **One Pop segment** that holds the instrument (`product_links[]`) and spends at the merchant channel (`channel_links[]`).
+- Initial state and completion condition are as above. A successful `Transact` outcome now means a `Spend` accepted along the whole route channel → acquirer → scheme → processor → issuer.
+
+Open point (**ADR-0005**, question 1): the `MAL` entry in the world shape above is not defined in any spec. It is assumed to be superseded by `channel_links[]` and is left in place until the owner confirms.
+
 ---
 
 ## Contents (to complete)

@@ -20,6 +20,7 @@ This chapter also defines the **Prototype v2 foundations schema surface** for Mo
 - Allowed pipeline schema values:
   - `v2_foundations` (spec-only, non-runtime-binding)
   - `v3_runtime` (runtime-binding)
+  - `v5_runtime` (spec-only until **ADR-0005** is accepted, then runtime-binding; see "v5 runtime extension")
 - For prototype v4 scope, routed completion + settlement lifecycle semantics are executed under `v3_runtime` configs until a separate schema-version gate is introduced by ADR.
 - Promotion of pipeline fields from reserved/spec-only to runtime-binding requires aligned updates in:
   - **`33-transaction-pipeline.md`** (behavior contract),
@@ -322,7 +323,7 @@ These fields reference `regions[].region_id`.
 
 This section formalizes transaction-pipeline config contracts. Binding depends on `pipeline_schema_version`.
 
-- `pipeline_schema_version` (`string`) - `v2_foundations` or `v3_runtime`.
+- `pipeline_schema_version` (`string`) - `v2_foundations`, `v3_runtime` or `v5_runtime`.
 - `pipeline_profiles` (`array[object]`) - reusable per-product pipeline definitions:
   - `pipeline_profile_id` (`string`, unique)
   - `transaction_intents` (`array[object]`) - incoming intent contract definitions:
@@ -537,6 +538,7 @@ When a transaction intent routes from Product A to Product B:
 |---|---|---|
 | `v2_foundations` | Spec-only | Authoring, review, and fixture documentation |
 | `v3_runtime` | Runtime-binding | Executable behavior |
+| `v5_runtime` | Spec-only until ADR-0005 is accepted, then runtime-binding | Channel-directed spend and chained routing; superset of `v3_runtime` config surface |
 
 #### V3 final-touch scope note (prepaid config only)
 
@@ -847,6 +849,347 @@ pipeline:
               payment_due_date_offset_days: 0
               formula_ref: "net_settlement_purchase_minus_refund"
 ```
+
+### v5 runtime extension (channel-directed spend, ADR-0005)
+
+**Binding:** spec-only until **ADR-0005** is accepted; runtime-binding from then on for configs that declare `pipeline_schema_version: v5_runtime`.
+
+Behavior is defined in **`33-transaction-pipeline.md`** (routing) and **`31-agents.md`** (agents and product classes). This section defines the config surface only.
+
+#### What `v5_runtime` changes for an author
+
+- Every `v3_runtime` field remains valid with the same meaning, except as listed here.
+- The surfaces below are valid **only** under `v5_runtime`. Using any of them under another schema version is a hard error.
+- `transaction_intents[].intent_id` is matched exactly against the incoming intent id at every product, including for Pop-emitted roots.
+
+#### `world.pops[]` additions
+
+- `product_links[]` - unchanged shape. Under `v5_runtime` these are the **instruments** the Pop holds.
+- `channel_links` (`array[object]`) - the channels the Pop spends at:
+  - `vendor_id` (`string`)
+  - `product_id` (`string`) - must reference a channel product (`SinkChannelProduct`)
+  - `known` (`boolean`)
+  - `spend_share` (`float`, `0..1`) - share of the Pop's spend demand that occurs at this channel
+- The sum of `spend_share` over a Pop's `channel_links[]` must be `<= 1`.
+- `daily_active`, `daily_transact_count` and `daily_transact_amount` define spend demand per instrument link.
+- `refund_to_purchase_ratio` defines `Return` volume as a share of accepted `Spend`, per instrument and channel pair.
+
+#### `world.vendor_agents[].products[]` additions
+
+- `product_class` additionally allows `SinkChannelProduct`.
+- `accepted_instrument_classes` (`array[string]`, min length 1) - required for `SinkChannelProduct`, not allowed for other classes. Each value must be an allowed `product_class`.
+- `transaction_friction` - optional for `SinkChannelProduct`.
+
+#### Context role references
+
+A role reference may be a context reference instead of a key of `entity_roles`:
+
+- `ctx.instrument`
+- `ctx.instrument.<role>` - `<role>` is a key of the **instrument product's** `entity_roles`
+- `ctx.upstream`
+- `ctx.origin`
+
+Allowed in: `destinations[].destination_role`, fee `beneficiary_role` / `beneficiary_product_role` / `payer_role`, settlement-demand `creditor_role` / `debtor_role`, and `{...}` placeholders of `path_pattern`.
+
+- Keys of `entity_roles` must not begin with `ctx.`.
+- Context references are not declared in `pipeline_role_bindings`; they resolve from the intent.
+- Counterparties fixed by contract are still bound as ordinary roles.
+
+#### Pop-emitted root intent ids
+
+A channel profile routes Pop traffic by declaring `transaction_intents[]` entries with these ids:
+
+- `Spend`
+- `Return`
+
+All other intent ids in a config are chosen by the author and connect profiles through `outgoing_intent_id`.
+
+#### v5 Stage 1 example (illustrative)
+
+Top-level sections not shown (`scenario`, `simulation`, `money`, `control_defaults`) are as in `configs/prototype_v3_runtime_example.yaml`. Fee, demand, posting and transfer fields not shown keep the values of that file; only routing and party references change.
+
+```yaml
+pipeline:
+  pipeline_schema_version: "v5_runtime"
+  pipeline_profiles:
+
+    # Merchant channel (Rest-of-World). Receives Spend / Return from Pops.
+    - pipeline_profile_id: "card_acceptance_pipeline"
+      transaction_intents:
+        - intent_id: "Spend"
+          destinations:
+            - destination_role: "acquirer_product"
+              outgoing_intent_id: "Purchase-Presentment"
+              value_date_policy: "same_day"
+              value_date_offset_days: 0
+              amount_basis: "transaction_intent_amount"
+              currency_mode: "inherit"
+              routing_completion_mode: "synchronous"
+        - intent_id: "Return"
+          destinations:
+            - destination_role: "acquirer_product"
+              outgoing_intent_id: "Refund-Presentment"
+              value_date_policy: "same_day"
+              value_date_offset_days: 0
+              amount_basis: "transaction_intent_amount"
+              currency_mode: "inherit"
+              routing_completion_mode: "synchronous"
+
+    # Acquirer (Rest-of-World). Routes to the scheme of the instrument.
+    - pipeline_profile_id: "acquiring_pipeline"
+      transaction_intents:
+        - intent_id: "Purchase-Presentment"
+          destinations:
+            - destination_role: "ctx.instrument.scheme_access_product"
+              outgoing_intent_id: "Purchase-Clearing-Scheme"
+              value_date_policy: "same_day"
+              value_date_offset_days: 0
+              amount_basis: "transaction_intent_amount"
+              currency_mode: "inherit"
+              routing_completion_mode: "synchronous"
+        - intent_id: "Refund-Presentment"
+          destinations:
+            - destination_role: "ctx.instrument.scheme_access_product"
+              outgoing_intent_id: "Refund-Clearing-Scheme"
+              value_date_policy: "same_day"
+              value_date_offset_days: 0
+              amount_basis: "transaction_intent_amount"
+              currency_mode: "inherit"
+              routing_completion_mode: "synchronous"
+
+    # Scheme. Routes to the processor of the instrument's issuer; bills the issuer.
+    - pipeline_profile_id: "scheme_access_pipeline"
+      transaction_intents:
+        - intent_id: "Purchase-Clearing-Scheme"
+          destinations:
+            - destination_role: "ctx.instrument.processor_services_product"
+              outgoing_intent_id: "Purchase-Clearing-Processor"
+              value_date_policy: "same_day"
+              value_date_offset_days: 0
+              amount_basis: "transaction_intent_amount"
+              currency_mode: "inherit"
+              routing_completion_mode: "synchronous"
+        - intent_id: "Refund-Clearing-Scheme"
+          destinations:
+            - destination_role: "ctx.instrument.processor_services_product"
+              outgoing_intent_id: "Refund-Clearing-Processor"
+              value_date_policy: "same_day"
+              value_date_offset_days: 0
+              amount_basis: "transaction_intent_amount"
+              currency_mode: "inherit"
+              routing_completion_mode: "synchronous"
+      ledger_construction:
+        - ledger_ref: "scheme_fee_receivable"
+          path_pattern: "[Receivables][{self_product}][From-{ctx.instrument}]"
+      fee_sequences:
+        - sequence_id: "scheme_fee_sequence"
+          fees:
+            - fee_id: "fee_scheme_access"
+              trigger_ids: ["Purchase-Clearing-Scheme"]
+              beneficiary_role: "self_agent"
+              beneficiary_product_role: "self_product"
+              payer_role: "ctx.instrument"
+              # drivers and date policies as in the v3 example
+            - fee_id: "fee_scheme_access_refund"
+              trigger_ids: ["Refund-Clearing-Scheme"]
+              beneficiary_role: "self_agent"
+              beneficiary_product_role: "self_product"
+              payer_role: "ctx.instrument"
+      settlement_demand_sequences:
+        - sequence_id: "scheme_settlement_demand_sequence"
+          settlement_demands:
+            - settlement_demand_id: "sd_scheme_purchase_clearing"
+              trigger_ids: ["Purchase-Clearing-Scheme"]
+              creditor_role: "self_agent"
+              debtor_role: "ctx.instrument"
+              # category, date policies and amount_percentage as in the v3 example
+            - settlement_demand_id: "sd_scheme_refund_clearing"
+              trigger_ids: ["Refund-Clearing-Scheme"]
+              creditor_role: "ctx.instrument"
+              debtor_role: "self_agent"
+
+    # Processor. In the path: hands the intent to the issuer; bills the issuer.
+    - pipeline_profile_id: "processor_services_pipeline"
+      transaction_intents:
+        - intent_id: "Purchase-Clearing-Processor"
+          destinations:
+            - destination_role: "ctx.instrument"
+              outgoing_intent_id: "Purchase-Clearing-Issuer"
+              value_date_policy: "same_day"
+              value_date_offset_days: 0
+              amount_basis: "transaction_intent_amount"
+              currency_mode: "inherit"
+              routing_completion_mode: "synchronous"
+        - intent_id: "Refund-Clearing-Processor"
+          destinations:
+            - destination_role: "ctx.instrument"
+              outgoing_intent_id: "Refund-Clearing-Issuer"
+              value_date_policy: "same_day"
+              value_date_offset_days: 0
+              amount_basis: "transaction_intent_amount"
+              currency_mode: "inherit"
+              routing_completion_mode: "synchronous"
+      ledger_construction:
+        - ledger_ref: "processor_fee_receivable"
+          path_pattern: "[Receivables][{self_product}][From-{ctx.instrument}]"
+      fee_sequences:
+        - sequence_id: "processor_fee_sequence"
+          fees:
+            - fee_id: "fee_processor_services"
+              trigger_ids: ["Purchase-Clearing-Processor", "Refund-Clearing-Processor"]
+              beneficiary_role: "self_agent"
+              beneficiary_product_role: "self_product"
+              payer_role: "ctx.instrument"
+
+    # Issuer. Terminal for both clearing intents: no transaction_intents entries.
+    - pipeline_profile_id: "prepaid_card_pipeline"
+      transaction_intents: []
+      posting_rules:
+        - trigger_id: "Purchase-Clearing-Issuer"
+          source_ledger_ref: "customer_funds"
+          destination_ledger_ref: "settlement_funds"
+          amount_basis: "transaction_intent_amount"
+          value_date_policy: "same_day"
+        - trigger_id: "Refund-Clearing-Issuer"
+          source_ledger_ref: "settlement_funds"
+          destination_ledger_ref: "customer_funds"
+          amount_basis: "transaction_intent_amount"
+          value_date_policy: "same_day"
+      asset_transfer_rules:
+        - trigger_id: "Purchase-Clearing-Issuer"
+          source_container_ref: "customer_funds_container"
+          destination_container_ref: "settlement_funds_container"
+          amount_basis: "transaction_intent_amount"
+          value_date_policy: "same_day"
+        - trigger_id: "Refund-Clearing-Issuer"
+          source_container_ref: "settlement_funds_container"
+          destination_container_ref: "customer_funds_container"
+          amount_basis: "transaction_intent_amount"
+          value_date_policy: "same_day"
+      fee_sequences:
+        - sequence_id: "issuer_cardholder_fee_sequence"
+          fees:
+            - fee_id: "fee_issuer_cardholder_2pct"
+              trigger_ids: ["Purchase-Clearing-Issuer"]
+              # remaining fields as in the v3 example
+
+world:
+  vendor_agents:
+    - vendor_id: "vendor_alpha"
+      vendor_label: "Vendor Alpha"
+      operational: true
+      products:
+        - product_id: "prod_prepaid_alpha"
+          product_label: "Alpha Prepaid Card"
+          product_class: "RetailPayment-Card-Prepaid"
+          onboarding_friction: { min: 0.1, max: 0.25 }
+          transaction_friction: { min: 0.05, max: 0.15 }
+          pipeline_profile_id: "prepaid_card_pipeline"
+          pipeline_role_bindings:
+            entity_roles:
+              product_role: { product_id: "prod_prepaid_alpha" }
+              self_agent: { agent_id: "vendor_alpha" }
+              # Read by other profiles through ctx.instrument.<role>:
+              scheme_access_product: { product_id: "prod_scheme_access" }
+              processor_services_product: { product_id: "prod_processor_services" }
+              cardholder_counterparty: { agent_id: "vendor_alpha" }
+            default_product_role: "product_role"
+            # Stage 1 keeps the seeded balances; Stage 3 replaces them with Load.
+            value_container_balances:
+              - container_ref: "settlement_funds_container"
+                opening_amount: 10000000.00
+                currency: "USD"
+              - container_ref: "customer_funds_container"
+                opening_amount: 100000000.00
+                currency: "USD"
+
+    - vendor_id: "vendor_merchants_row"
+      vendor_label: "Card-Accepting Merchants (RoTW)"
+      operational: true
+      products:
+        - product_id: "prod_card_acceptance"
+          product_label: "Card Acceptance"
+          product_class: "SinkChannelProduct"
+          accepted_instrument_classes: ["RetailPayment-Card-Prepaid"]
+          pipeline_profile_id: "card_acceptance_pipeline"
+          pipeline_role_bindings:
+            entity_roles:
+              self_agent: { agent_id: "vendor_merchants_row" }
+              self_product: { product_id: "prod_card_acceptance" }
+              acquirer_product: { product_id: "prod_acquiring" }
+            default_product_role: "self_product"
+
+    - vendor_id: "vendor_acquirer_row"
+      vendor_label: "Acquirers (RoTW)"
+      operational: true
+      products:
+        - product_id: "prod_acquiring"
+          product_label: "Merchant Acquiring"
+          product_class: "SinkProduct"
+          pipeline_profile_id: "acquiring_pipeline"
+          pipeline_role_bindings:
+            entity_roles:
+              self_agent: { agent_id: "vendor_acquirer_row" }
+              self_product: { product_id: "prod_acquiring" }
+            default_product_role: "self_product"
+
+    - vendor_id: "vendor_scheme"
+      vendor_label: "Global Payment Scheme (Sink)"
+      operational: true
+      products:
+        - product_id: "prod_scheme_access"
+          product_label: "Scheme-Access Product"
+          product_class: "SinkProduct"
+          pipeline_profile_id: "scheme_access_pipeline"
+          pipeline_role_bindings:
+            entity_roles:
+              self_agent: { agent_id: "vendor_scheme" }
+              self_product: { product_id: "prod_scheme_access" }
+              # payer_role binding removed: the payer is ctx.instrument
+            default_product_role: "self_product"
+
+    - vendor_id: "vendor_processor"
+      vendor_label: "Payment Processor (Sink)"
+      operational: true
+      products:
+        - product_id: "prod_processor_services"
+          product_label: "Processor-Services Product"
+          product_class: "SinkProduct"
+          pipeline_profile_id: "processor_services_pipeline"
+          pipeline_role_bindings:
+            entity_roles:
+              self_agent: { agent_id: "vendor_processor" }
+              self_product: { product_id: "prod_processor_services" }
+            default_product_role: "self_product"
+
+  pops:
+    - pop_id: "pop_main"
+      pop_label: "Main Pop Segment"
+      pop_count: 10000
+      daily_onboard: 0.05
+      daily_active: 0.40
+      daily_transact_count: 1.2
+      daily_transact_amount:
+        amount: 22.5
+        currency: "USD"
+      refund_to_purchase_ratio: 0.01
+      product_links:            # instruments held
+        - vendor_id: "vendor_alpha"
+          product_id: "prod_prepaid_alpha"
+          known: true
+          onboarded_count: 0
+      channel_links:            # channels used
+        - vendor_id: "vendor_merchants_row"
+          product_id: "prod_card_acceptance"
+          known: true
+          spend_share: 1.0
+```
+
+What the example deliberately leaves out:
+
+- Fees, settlement demands and balances on the merchant and acquirer profiles. Money movement between Rest-of-World sinks is not modeled in Stage 1.
+- Interchange and merchant discount (**`21-fee-economics.md`**, not yet specified).
+- Authorization as a separate message (Stage 2) and funding intents (Stage 3).
 
 ### Spec-level acceptance checklist for this phase
 
