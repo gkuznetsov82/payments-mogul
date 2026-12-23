@@ -21,6 +21,7 @@ The API must support at minimum:
 - **Debug window** — **Deferred for prototype runtime** until transaction pipeline emits compactable debug data; for now, keep `debug_history_*` as validated config/reserved controls only (**`33-transaction-pipeline.md`**, **`40-yaml-config.md`**).
 - **Decisions / controls** — Submit intake-window control commands for entities (scoped by auth/control graph policy—**`31-agents.md`**); processing tick depends on intake-close timing (**`30-architecture.md`**).
 - **World controls** — Run-level controls (`reload_config`, `shutdown`) are world-scoped and not tied to selected agent context.
+- **Client session reconnect** — TUI **Reconnect** is a client-local action. It only re-opens `/events` and re-reads `/snapshot`; it sends no control command (**`52-realtime-ui-protocol.md`**).
 - **Client session exit** — TUI **Exit** is a client-local action. It is not a control-plane command and must not be implemented by calling `reload_config` or `shutdown` (**`12-ui-ux-spec.md`**, **`60-screen-specs.md`**).
 - **Agent controls** — Product/agent controls (for example `CloseOnboarding`, `OpenOnboarding`) require explicit agent/product target context.
 - **Config reload + world restart** — Command to re-read server config and restart world state from tick 0 (details below).

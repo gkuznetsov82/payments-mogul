@@ -10,6 +10,8 @@ Implements the client-side of 51-api-contract and 52-realtime-ui-protocol:
 - expected vs unexpected stream-close handling
 - Exit (spec 12 §Exit client / 60 §Text client exit): labeled run-strip button
   + shown ctrl+q shortcut; client-local, never calls reload/shutdown
+- Reconnect (spec 52 §Manual reconnect / 60 §Text client reconnect): banner-row
+  button + ctrl+o; re-opens /events and re-reads /snapshot, sends no command
 """
 
 from __future__ import annotations
@@ -108,11 +110,25 @@ class MogulApp(App):
         background: $panel;
         padding: 0 1;
     }
+    /* Spec 60 §Text client reconnect: the lifecycle banner row hosts the
+       Reconnect button (not the run strip). Row collapses when the banner is
+       empty and the button hidden. */
+    #banner-row {
+        height: auto;
+    }
     Banner {
+        width: 1fr;
         height: auto;
         background: $warning;
         color: $text;
         padding: 0 1;
+    }
+    #btn-reconnect {
+        width: auto;
+        min-width: 8;
+        height: 3;
+        margin: 0 1 0 1;
+        display: none;
     }
     #main {
         height: 1fr;
@@ -216,6 +232,9 @@ class MogulApp(App):
         # listed first so the hint survives narrow terminals. Client-local:
         # never calls reload/shutdown (spec 51 §Client session exit).
         ("ctrl+q", "exit_client", "Exit"),
+        # Spec 52 §Manual reconnect / 60 §Text client reconnect: works from
+        # any section and focus position; no-op while the stream is live.
+        ("ctrl+o", "reconnect_client", "Reconnect"),
         ("ctrl+l", "focus_log", "Focus event log"),
         ("ctrl+k", "focus_controls", "Focus control pane"),
         ("ctrl+r", "resume", "Resume"),
@@ -265,6 +284,20 @@ class MogulApp(App):
         self._reconnect_attempts_since_shutdown: int = 0
         self._max_reconnect_attempts_no_restart: int = 5  # bounded retries when will_restart=false
         self._offline: bool = False
+        # Spec 52 §Manual reconnect state. Exactly one SSE worker may exist;
+        # `_sse_worker_handle` is how we know whether one is alive.
+        self._stream_live: bool = False       # /events stream currently open
+        self._connecting: bool = False        # a connect attempt is in flight
+        self._exiting: bool = False           # action_exit_client ran
+        self._manual_attempt: bool = False    # next attempt was operator-requested
+        self._backoff_s: float = 1.0          # unexpected-close backoff (resets on manual)
+        self._reconnect_wake: asyncio.Event = asyncio.Event()
+        self._sse_worker_handle = None
+        # Bounded connect phase (spec 52: at most 10 s); the open stream itself
+        # keeps no read timeout. Factory is a seam so tests can stand in a fake
+        # server without a socket.
+        self._connect_timeout_s: float = 10.0
+        self._stream_client_factory = httpx.AsyncClient
         # Agent-controls target (spec 51 §Agent controls: explicit target required).
         # Populated from snapshot as (vendor_id, product_id) pairs become known.
         self._agent_targets: list[tuple[str, str, str]] = []  # (vendor_id, product_id, label)
@@ -316,7 +349,13 @@ class MogulApp(App):
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
         yield StatusBar(id="status")
-        yield Banner(id="banner")
+        # Spec 60 §Text client reconnect: `ReconnectClient` lives in the
+        # lifecycle banner row. Hidden while the event stream is live;
+        # disabled while a connection attempt is in progress.
+        with Horizontal(id="banner-row"):
+            yield Banner(id="banner")
+            yield Button("⟲  Reconnect", id="btn-reconnect", variant="primary",
+                         classes="session-btn")
         # Spec 60 §TUI layout: run strip is the always-visible section for timing
         # controls + world-scoped controls (reload, shutdown). Agent-scoped controls
         # live in the World tab alongside the target selector so users can see
@@ -496,26 +535,78 @@ class MogulApp(App):
         yield Footer()
 
     def on_mount(self) -> None:
-        self.run_worker(self._sse_worker(), exclusive=False)
+        self._start_sse_worker()
         self.run_worker(self._poll_snapshot(), exclusive=False)
         self.set_interval(0.1, self._update_countdown)
 
     # ------------------------------------------------------------------ SSE worker with reconnect
 
+    RECONNECT_HINT = "Press Ctrl+O or Reconnect."
+
+    def _start_sse_worker(self) -> None:
+        """Start the SSE worker unless one is already alive.
+
+        Spec 52 §Manual reconnect: a client never holds more than one event
+        stream or retry loop. The worker exits only into the offline state
+        (or on Exit), so a finished handle means it is safe to start again.
+        """
+        handle = self._sse_worker_handle
+        if handle is not None and not handle.is_finished:
+            return
+        self._offline = False
+        self._sse_worker_handle = self.run_worker(
+            self._sse_worker(), exclusive=False, name="sse-stream",
+        )
+
+    def _set_reconnect_button(self, visible: bool, disabled: bool = False) -> None:
+        try:
+            btn = self.query_one("#btn-reconnect", Button)
+        except Exception:
+            return
+        btn.display = visible
+        btn.disabled = disabled
+
     async def _sse_worker(self) -> None:
-        backoff = 1.0
-        while not self._offline:
+        while not self._offline and not self._exiting:
             self._reconnect_deadline = None
+            # Attempt starts: button visible but disabled, status shows
+            # "Connecting…" (spec 60 §Text client reconnect).
+            self._connecting = True
+            manual = self._manual_attempt
+            self._manual_attempt = False
+            had_shutdown = self._server_shutdown_received
+            self._set_reconnect_button(visible=True, disabled=True)
+            # Banner is shown whenever the button is (spec 60).
+            self._set_banner(f"⟲  Connecting to {self.base_url} …")
             try:
-                async with httpx.AsyncClient(timeout=None) as client:
+                # Bounded connect phase; the open stream has no read timeout.
+                timeout = httpx.Timeout(None, connect=self._connect_timeout_s)
+                async with self._stream_client_factory(timeout=timeout) as client:
                     async with client.stream("GET", f"{self.base_url}/events") as resp:
-                        # Successful connect — reset transient counters
-                        backoff = 1.0
+                        # Successful connect — leave offline/connecting state and
+                        # reset transient counters.
+                        self._connecting = False
+                        self._stream_live = True
+                        self._backoff_s = 1.0
                         self._reconnect_attempts_since_shutdown = 0
                         self._server_shutdown_received = False
                         self._server_will_restart = False
+                        self._set_reconnect_button(visible=False)
                         self._set_banner("")
-                        self._log_line(f"[green]SSE connected[/] ({self.base_url}/events)")
+                        if had_shutdown:
+                            # Spec 52 §Manual reconnect §Success: after a
+                            # server_shutdown the server is a new session —
+                            # clear accumulated state even if tick id and
+                            # world generation look unchanged. Forget the
+                            # restart trackers so the snapshot does not reset
+                            # a second time.
+                            self._last_world_generation = None
+                            self._last_tick_id = None
+                            self._reset_world_state("reconnected_after_server_shutdown")
+                        self._log_line(
+                            f"[green]SSE connected[/] ({self.base_url}/events)"
+                            + (" after manual reconnect" if manual else "")
+                        )
                         # Refresh run_mode/tick_id/etc from the new server — otherwise
                         # a stale SHUTTING_DOWN mode from pre-reconnect sticks until
                         # the new server happens to emit a state_snapshot.
@@ -533,11 +624,20 @@ class MogulApp(App):
                                         except json.JSONDecodeError:
                                             pass
             except Exception as exc:
-                # Spec 52 §Shutdown: close after a received `server_shutdown` is
-                # an expected lifecycle transition — do NOT render a transport
-                # error. Banner already reflects the shutdown state.
-                if not self._server_shutdown_received:
+                if manual:
+                    # Spec 52 §Manual reconnect: each manual request and its
+                    # outcome, including the failure reason, is logged.
+                    self._log_line(f"[red]reconnect failed[/]: {exc!r}")
+                elif not self._server_shutdown_received:
                     self._log_line(f"[red]SSE error: {exc}[/]")
+                # else — spec 52 §Shutdown: close after a received
+                # `server_shutdown` is an expected lifecycle transition; do NOT
+                # render a transport error. Banner already reflects shutdown.
+            finally:
+                self._stream_live = False
+                self._connecting = False
+            if self._exiting:
+                break
 
             # Stream closed — decide reconnect strategy (52-realtime-ui-protocol §Shutdown)
             if self._server_shutdown_received:
@@ -547,13 +647,16 @@ class MogulApp(App):
                         > self._max_reconnect_attempts_no_restart):
                     self._offline = True
                     self._set_status_run_mode("offline")
+                    # Spec 60 §Text client reconnect: offline is not terminal;
+                    # the banner names both ways to act.
                     self._set_banner(
-                        "⚠  Server offline (will not restart). "
-                        "Reconnect halted after bounded retries."
+                        f"⚠  Server offline (will not restart). {self.RECONNECT_HINT}"
                     )
+                    self._set_reconnect_button(visible=True, disabled=False)
                     self._log_line(
                         "[red]Reconnect halted: will_restart=false and bounded "
-                        f"retry limit ({self._max_reconnect_attempts_no_restart}) reached[/]"
+                        f"retry limit ({self._max_reconnect_attempts_no_restart}) reached; "
+                        "press Ctrl+O or Reconnect to try again[/]"
                     )
                     break
                 delay = self._reconnect_after_ms / 1000
@@ -561,12 +664,27 @@ class MogulApp(App):
                     f"[yellow]Reconnect attempt {self._reconnect_attempts_since_shutdown} "
                     f"in {delay:.1f}s (will_restart={self._server_will_restart})[/]"
                 )
+                self._set_banner(
+                    f"⚠  Server shut down (will_restart={self._server_will_restart}). "
+                    f"Retrying in {delay:.1f}s. {self.RECONNECT_HINT}"
+                )
             else:
-                delay = backoff
+                delay = self._backoff_s
                 self._log_line(f"[red]Unexpected stream close; retry in {delay:.1f}s[/]")
-                backoff = min(backoff * 2, 30.0)
+                self._backoff_s = min(self._backoff_s * 2, 30.0)
+                # Spec 60: banner shown whenever the button is, including
+                # after an unexpected stream loss.
+                self._set_banner(
+                    f"⚠  Event stream unavailable. Retrying in {delay:.1f}s. {self.RECONNECT_HINT}"
+                )
+            self._set_reconnect_button(visible=True, disabled=False)
             self._reconnect_deadline = time.monotonic() + delay
-            await asyncio.sleep(delay)
+            # Wait out the delay, or wake early on a manual request / exit.
+            self._reconnect_wake.clear()
+            try:
+                await asyncio.wait_for(self._reconnect_wake.wait(), timeout=delay)
+            except asyncio.TimeoutError:
+                pass
 
     def _set_status_run_mode(self, mode: str) -> None:
         try:
@@ -670,6 +788,12 @@ class MogulApp(App):
         try:
             status = self.query_one("#status", StatusBar)
         except Exception:
+            return
+
+        # Spec 60 §Text client reconnect: status shows that an attempt is
+        # in progress while the Reconnect button is disabled.
+        if self._connecting:
+            status.countdown = "Connecting…"
             return
 
         if self._offline:
@@ -1739,6 +1863,11 @@ class MogulApp(App):
             # (spec 51 §Client session exit).
             self.action_exit_client()
             return
+        if bid == "btn-reconnect":
+            # Client-local: only re-opens /events + re-reads /snapshot
+            # (spec 51 §Client session reconnect).
+            self.action_reconnect_client()
+            return
         try:
             if bid == "btn-resume":
                 r = await self._http.post("/control/resume")
@@ -1958,11 +2087,47 @@ class MogulApp(App):
         never checks server state.
         """
         # Stop the SSE worker from scheduling another reconnect while the app
-        # tears down. App.exit() cancels the workers and the interval timer;
-        # on_unmount closes the HTTP client. Textual restores the terminal.
+        # tears down (also wakes it out of a retry wait). App.exit() cancels
+        # the workers and the interval timer; on_unmount closes the HTTP
+        # client. Textual restores the terminal.
+        self._exiting = True
         self._offline = True
+        self._reconnect_wake.set()
         self._log_line("[dim]exit_client[/] leaving TUI; server left running")
         self.exit(return_code=0)
+
+    def action_reconnect_client(self) -> None:
+        """Operator-requested connection attempt (spec 52 §Manual reconnect).
+
+        Client-local (spec 51 §Client session reconnect): only re-opens
+        `/events` and re-reads `/snapshot`; sends no control command.
+
+        - Available while offline (retries halted) and while waiting between
+          automatic retries, where it skips the remaining wait.
+        - No-op while the stream is live or an attempt is already in flight,
+          so the client never holds more than one stream or retry loop.
+        - Resets the retry count and backoff; if the attempt fails the
+          automatic policy resumes with that fresh budget.
+        """
+        if self._exiting:
+            return
+        if self._stream_live:
+            self._log_line("[dim]reconnect[/] ignored: event stream already live")
+            return
+        if self._connecting:
+            self._log_line("[dim]reconnect[/] ignored: connection attempt already in progress")
+            return
+        self._log_line(f"[cyan]reconnect[/] requested by operator ({self.base_url}/events); retry budget reset")
+        self._reconnect_attempts_since_shutdown = 0
+        self._backoff_s = 1.0
+        self._manual_attempt = True
+        handle = self._sse_worker_handle
+        if handle is not None and not handle.is_finished:
+            # Worker is waiting out a retry delay: skip the remaining wait.
+            self._reconnect_wake.set()
+        else:
+            # Worker exited into the offline state: start the single worker again.
+            self._start_sse_worker()
 
     def _pick_copy_target(self) -> "RichLog | None":
         """Pick which RichLog to copy from (focused log, else active-tab log)."""

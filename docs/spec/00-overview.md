@@ -79,6 +79,7 @@ _To complete._ (e.g. MDR, interchange, acquirer, issuer, scheme, etc.)
 - **`73-transaction-pipeline-handoff.md`** — RACI boundaries and prioritized implementation handoff backlog for transaction pipeline delivery.
 - **`74-world-builder-config-designer.md`** — Standalone World Builder (`v0_viewer`) product and contract spec for YAML validate/normalize/visualize/export flow.
 - **`75-world-builder-handoff.md`** — RACI boundaries and prioritized implementation handoff backlog for World Builder delivery.
+- **`76-tui-reconnect-handoff.md`** — Implementation handoff for the TUI manual reconnect action.
 
 ### Ideation notes (non-authoritative)
 

@@ -201,6 +201,18 @@ If pause-pending is still active at step 7, next state snapshot must indicate `p
 - `server_shutdown.will_restart == true` is required for reload-driven restarts (`reason=config_reload_restart`).
 - When `server_shutdown.will_restart == false`, clients may switch from reconnect loop to explicit "server offline" state after bounded retries.
 
+### Manual reconnect (required)
+
+The "server offline" state must not be terminal for the client session. The operator must be able to request a connection attempt whenever no event stream is live.
+
+- **Available:** while offline (retries halted) and while waiting between automatic retries. In the second case it skips the remaining wait.
+- **No-op:** while the stream is live or an attempt is already in progress. A client must never hold more than one event stream or retry loop.
+- **Attempt:** starts immediately, with a bounded connect timeout (at most 10 seconds). The open stream itself has no read timeout.
+- **Retry budget:** a manual request resets the retry count and backoff delay. If the attempt fails, the automatic policy above resumes with that fresh budget, so a `will_restart=false` client may return to "server offline", where manual reconnect is available again.
+- **Success:** leave the offline state, clear the lifecycle banner, and rebuild displayed state from a new `/snapshot`. If the client had received `server_shutdown`, treat the server as a new session and clear accumulated world state (logs, books, accounts, obligations, messages) first, even if tick id and world generation do not show a change.
+- **Failure:** keep the previously displayed state and logs.
+- Each manual request and its outcome, including the failure reason, is logged.
+
 ---
 
 ## Contents (to complete)

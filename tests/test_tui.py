@@ -9,6 +9,9 @@ Covers the v3 final-touch contract for the Textual client:
 - Client-session Exit is labeled, keyboard-reachable with a shown shortcut, and
   never calls reload/shutdown (spec 12 §Exit client, 51 §Client session exit,
   60 §Text client exit).
+- Client-session Reconnect (spec 52 §Manual reconnect, 60 §Text client
+  reconnect, handoff 76): offline is not terminal; one stream/retry loop at
+  most; new-session reset after `server_shutdown`.
 - Agent-scoped controls live in the World tab behind an explicit target selector
   (spec 51 §Agent controls).
 - SSE close after `server_shutdown` is treated as expected lifecycle transition —
@@ -60,6 +63,374 @@ RUN_STRIP_BUTTON_IDS = (
     "btn-resume", "btn-pause", "btn-next-day", "btn-speed",
     "btn-reload", "btn-shutdown", "btn-exit",
 )
+
+
+# ------------------------------------------------------------------ Reconnect client (52 / 60 / 76)
+
+import asyncio
+import json
+import time
+
+import httpx
+
+
+class _FakeSseServer:
+    """In-process stand-in for the engine's `/events` + `/snapshot` endpoints.
+
+    Installed through the TUI's `_stream_client_factory` seam (and as `_http`),
+    so reconnect behaviour can be driven without sockets: flip `up`, push
+    envelopes, close streams. Counts connects and concurrently open streams
+    so tests can prove the client never holds two streams (spec 52).
+    """
+
+    def __init__(self, snapshot: dict) -> None:
+        self.up = False
+        self.snapshot = snapshot
+        self.connects = 0
+        self.open_streams = 0
+        self.max_open_streams = 0
+        self.posts: list[str] = []
+        self._feeds: list[asyncio.Queue] = []
+
+    # httpx.AsyncClient(**kwargs) stand-in
+    def __call__(self, **kwargs) -> "_FakeClient":
+        return _FakeClient(self)
+
+    def http_client(self) -> "_FakeClient":
+        return _FakeClient(self)
+
+    async def push(self, envelope: dict) -> None:
+        for q in list(self._feeds):
+            await q.put(json.dumps(envelope))
+
+    async def close_streams(self) -> None:
+        for q in list(self._feeds):
+            await q.put(None)
+
+    def _register(self, q: asyncio.Queue) -> None:
+        self._feeds.append(q)
+        self.open_streams += 1
+        self.max_open_streams = max(self.max_open_streams, self.open_streams)
+
+    def _unregister(self, q: asyncio.Queue) -> None:
+        if q in self._feeds:
+            self._feeds.remove(q)
+            self.open_streams -= 1
+
+
+class _FakeResponse:
+    def __init__(self, status_code: int, payload: dict | None = None,
+                 feed: asyncio.Queue | None = None) -> None:
+        self.status_code = status_code
+        self._payload = payload
+        self._feed = feed
+
+    def json(self) -> dict:
+        return dict(self._payload or {})
+
+    async def aiter_text(self):
+        assert self._feed is not None
+        while True:
+            item = await self._feed.get()
+            if item is None:
+                return
+            yield f"data: {item}\n\n"
+
+
+class _FakeStream:
+    def __init__(self, server: _FakeSseServer) -> None:
+        self._server = server
+        self._q: asyncio.Queue | None = None
+
+    async def __aenter__(self) -> _FakeResponse:
+        self._server.connects += 1
+        if not self._server.up:
+            raise httpx.ConnectError("All connection attempts failed")
+        self._q = asyncio.Queue()
+        self._server._register(self._q)
+        return _FakeResponse(200, feed=self._q)
+
+    async def __aexit__(self, *exc) -> None:
+        if self._q is not None:
+            self._server._unregister(self._q)
+
+
+class _FakeClient:
+    def __init__(self, server: _FakeSseServer) -> None:
+        self._server = server
+
+    async def __aenter__(self) -> "_FakeClient":
+        return self
+
+    async def __aexit__(self, *exc) -> None:
+        return None
+
+    def stream(self, method: str, url: str) -> _FakeStream:
+        assert method == "GET" and url.endswith("/events")
+        return _FakeStream(self._server)
+
+    async def get(self, path: str, **kwargs) -> _FakeResponse:
+        if not self._server.up:
+            raise httpx.ConnectError("All connection attempts failed")
+        assert path == "/snapshot"
+        return _FakeResponse(200, payload=self._server.snapshot)
+
+    async def post(self, path: str, **kwargs) -> _FakeResponse:
+        # Reconnect must send no control command (spec 51 §Client session reconnect).
+        self._server.posts.append(path)
+        return _FakeResponse(200, payload={})
+
+    async def aclose(self) -> None:
+        return None
+
+
+_FAKE_SNAPSHOT = {
+    "tick_id": 0, "run_mode": "paused", "engine_state": "paused",
+    "intake_open": False, "world_generation": 0, "speed_multiplier": 1.0,
+    "config": {"intake_window_ms": 500, "tick_wall_clock_base_ms": 1000,
+               "amount_scale_dp": 2, "amount_rounding_mode": "half_up",
+               "count_rounding_mode": "half_up"},
+    "vendors": [], "pops": [],
+}
+
+
+async def _make_reconnect_app(server: _FakeSseServer) -> MogulApp:
+    app = MogulApp(base_url="http://fake-engine")
+    await app._http.aclose()
+    app._http = server.http_client()  # type: ignore[assignment]
+    app._stream_client_factory = server  # type: ignore[assignment]
+    return app
+
+
+async def _wait_until_async(pred, pilot, timeout: float = 3.0, what: str = "condition") -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if pred():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError(f"timed out waiting for {what}")
+
+
+def _event_log_text(app: MogulApp) -> str:
+    from textual.widgets import RichLog
+    return app._log_to_plain_text(app.query_one("#event-log", RichLog))
+
+
+async def _drive_to_offline(app: MogulApp, server: _FakeSseServer, pilot,
+                            reconnect_after_ms: int = 10) -> None:
+    """Connected → server_shutdown(will_restart=false) → server down → offline."""
+    await _wait_until_async(lambda: app._stream_live, pilot, what="initial connect")
+    server.up = False
+    await server.push({"event": "server_shutdown", "data": {
+        "reason": "manual_shutdown", "grace_period_ms": 0,
+        "reconnect_after_ms": reconnect_after_ms, "will_restart": False,
+    }})
+    await server.close_streams()
+    await _wait_until_async(lambda: app._offline, pilot, what="offline after bounded retries")
+    await pilot.pause()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["button", "ctrl+o"])
+async def test_tui_reconnect_from_offline_connects_to_restarted_server(how):
+    """Handoff 76 AC1 / spec 52 §Manual reconnect: from the offline state, both
+    the button and Ctrl+O connect to a restarted server without relaunching."""
+    from textual.widgets import Button
+    from client.tui import Banner, StatusBar
+    server = _FakeSseServer(_FAKE_SNAPSHOT)
+    server.up = True
+    app = await _make_reconnect_app(server)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await _drive_to_offline(app, server, pilot)
+        btn = app.query_one("#btn-reconnect", Button)
+        banner = str(app.query_one("#banner", Banner).message)
+        assert app.query_one("#status", StatusBar).run_mode == "offline"
+        assert "Server offline (will not restart)" in banner
+        assert "Press Ctrl+O or Reconnect" in banner
+        assert btn.display is True and not btn.disabled
+        connects_before = server.connects
+
+        server.up = True  # "restarted" server
+        if how == "button":
+            await pilot.click("#btn-reconnect")
+        else:
+            await pilot.press("ctrl+o")
+        await _wait_until_async(lambda: app._stream_live, pilot, what="manual reconnect")
+        await pilot.pause()
+        assert app._offline is False
+        assert server.connects == connects_before + 1
+        assert btn.display is False
+        assert str(app.query_one("#banner", Banner).message) == ""
+        assert app.query_one("#status", StatusBar).run_mode != "offline"
+        assert server.posts == [], "reconnect must send no control command"
+        assert "SSE connected" in _event_log_text(app)
+
+
+@pytest.mark.asyncio
+async def test_tui_manual_reconnect_with_server_down_logs_failure_and_returns_offline():
+    """Handoff 76 AC2: a failed manual attempt is logged with its reason, keeps
+    existing logs, and the automatic policy resumes with a fresh budget until
+    the client is offline again."""
+    from client.tui import Banner
+    server = _FakeSseServer(_FAKE_SNAPSHOT)
+    server.up = True
+    app = await _make_reconnect_app(server)
+    app._max_reconnect_attempts_no_restart = 2
+    async with app.run_test(size=(120, 36)) as pilot:
+        await _drive_to_offline(app, server, pilot)
+        app._log_line("marker-before-manual-reconnect")
+        connects_before = server.connects
+
+        await pilot.press("ctrl+o")
+        await _wait_until_async(lambda: app._connecting or server.connects > connects_before,
+                                pilot, what="manual attempt start")
+        await _wait_until_async(lambda: app._offline, pilot, what="offline again")
+        await pilot.pause()
+        # manual attempt + 2 automatic retries (fresh budget) + the one that trips the limit
+        assert server.connects == connects_before + 1 + app._max_reconnect_attempts_no_restart
+        text = _event_log_text(app)
+        assert "marker-before-manual-reconnect" in text, "existing logs must be kept"
+        assert "reconnect" in text and "requested by operator" in text
+        assert "reconnect failed" in text and "ConnectError" in text
+        assert "Press Ctrl+O or Reconnect" in str(app.query_one("#banner", Banner).message)
+
+
+@pytest.mark.asyncio
+async def test_tui_manual_reconnect_skips_remaining_retry_wait():
+    """Handoff 76 AC3: during a retry countdown a manual request connects now."""
+    server = _FakeSseServer(_FAKE_SNAPSHOT)
+    server.up = True
+    app = await _make_reconnect_app(server)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await _wait_until_async(lambda: app._stream_live, pilot, what="initial connect")
+        await server.push({"event": "server_shutdown", "data": {
+            "reason": "config_reload_restart", "grace_period_ms": 0,
+            "reconnect_after_ms": 30_000, "will_restart": True,
+        }})
+        await server.close_streams()
+        await _wait_until_async(lambda: app._reconnect_deadline is not None and not app._stream_live,
+                                pilot, what="retry countdown")
+        assert app.query_one("#btn-reconnect").display is True
+        t0 = time.monotonic()
+        await pilot.press("ctrl+o")
+        await _wait_until_async(lambda: app._stream_live, pilot, timeout=2.0, what="immediate reconnect")
+        assert time.monotonic() - t0 < 2.0
+        assert app._reconnect_deadline is None
+
+
+@pytest.mark.asyncio
+async def test_tui_reconnect_never_creates_second_stream_or_loop():
+    """Handoff 76 AC4: repeated presses, or presses while connected, never
+    create a second stream or retry loop."""
+    server = _FakeSseServer(_FAKE_SNAPSHOT)
+    server.up = True
+    app = await _make_reconnect_app(server)
+
+    def live_sse_workers() -> int:
+        return len([w for w in app.workers if w.name == "sse-stream" and not w.is_finished])
+
+    async with app.run_test(size=(120, 36)) as pilot:
+        await _wait_until_async(lambda: app._stream_live, pilot, what="initial connect")
+        connects_before = server.connects
+        for _ in range(3):
+            await pilot.press("ctrl+o")
+        await pilot.pause()
+        assert server.connects == connects_before
+        assert server.open_streams == 1
+        assert live_sse_workers() == 1
+        assert "ignored: event stream already live" in _event_log_text(app)
+
+        # Slow the automatic policy down so the retry loop is observable.
+        app._max_reconnect_attempts_no_restart = 1
+        await _drive_to_offline(app, server, pilot, reconnect_after_ms=300)
+        assert live_sse_workers() == 0
+        connects_before = server.connects
+        # Burst of presses while offline + server still down: one worker only.
+        # A press that lands during the retry wait is itself a manual request
+        # that skips the wait (spec 52), so attempts are serialized through the
+        # single loop — at most one per press, never concurrent.
+        for _ in range(3):
+            await pilot.press("ctrl+o")
+        await pilot.pause()
+        assert live_sse_workers() == 1
+        assert 1 <= server.connects - connects_before <= 3
+        assert server.max_open_streams == 1
+        await _wait_until_async(lambda: app._offline and live_sse_workers() == 0, pilot,
+                                what="offline again")
+        # Burst again, then the server comes back mid-burst.
+        server.up = True
+        for _ in range(3):
+            await pilot.press("ctrl+o")
+        await _wait_until_async(lambda: app._stream_live, pilot, what="reconnect")
+        await pilot.pause()
+        assert live_sse_workers() == 1
+        assert server.open_streams == 1
+        assert server.max_open_streams == 1
+
+
+@pytest.mark.asyncio
+async def test_tui_reconnect_after_server_shutdown_clears_previous_session_state():
+    """Handoff 76 AC5 / spec 52 §Success: after `server_shutdown` the server is a
+    new session — accumulated state is cleared even though tick id and world
+    generation are unchanged in the new snapshot."""
+    server = _FakeSseServer(_FAKE_SNAPSHOT)
+    server.up = True
+    app = await _make_reconnect_app(server)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await _wait_until_async(lambda: app._stream_live, pilot, what="initial connect")
+        await _wait_until_async(lambda: app._last_tick_id is not None, pilot, what="first snapshot")
+        app._invoices["inv-old"] = {"invoice_id": "inv-old"}
+        app._messages.append({"message_id": "m-old"})
+        app._log_line("old-session-line")
+        assert "old-session-line" in _event_log_text(app)
+
+        await _drive_to_offline(app, server, pilot)
+        server.up = True  # same tick_id / world_generation as before
+        await pilot.press("ctrl+o")
+        await _wait_until_async(lambda: app._stream_live, pilot, what="reconnect")
+        await _wait_until_async(lambda: app._last_tick_id is not None, pilot, what="new snapshot")
+        await pilot.pause()
+        assert app._invoices == {}
+        assert app._messages == []
+        text = _event_log_text(app)
+        assert "old-session-line" not in text
+        assert "world_state_reset" in text and "reconnected_after_server_shutdown" in text
+
+
+@pytest.mark.asyncio
+async def test_tui_reconnect_button_hidden_while_connected_and_run_strip_unchanged():
+    """Handoff 76 AC6 / spec 60: the Reconnect button lives in the banner row,
+    is hidden while connected, and the run-controls strip is unchanged at 120x36.
+    Ctrl+O is listed in the footer."""
+    from textual.widgets import Button
+    server = _FakeSseServer(_FAKE_SNAPSHOT)
+    server.up = True
+    app = await _make_reconnect_app(server)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await _wait_until_async(lambda: app._stream_live, pilot, what="initial connect")
+        await pilot.pause()
+        btn = app.query_one("#btn-reconnect", Button)
+        assert btn.display is False
+        assert btn.parent is not None and btn.parent.id == "banner-row"
+        strip = app.query_one("#run-strip")
+        assert {b.id for b in strip.query(Button)} == set(RUN_STRIP_BUTTON_IDS)
+        assert strip.max_scroll_x == 0
+        for bid in RUN_STRIP_BUTTON_IDS:
+            assert app.query_one(f"#{bid}").region.right <= 120
+        binding = app.active_bindings["ctrl+o"].binding
+        assert binding.action == "reconnect_client" and binding.show is True
+        hints = [k for k in app.query("FooterKey") if getattr(k, "action", None) == "reconnect_client"]
+        assert hints and hints[0].region.right <= app.size.width
+
+        # Once the stream drops unexpectedly the button and banner appear together.
+        server.up = False
+        await server.close_streams()
+        await _wait_until_async(lambda: not app._stream_live and btn.display, pilot,
+                                what="button after stream loss")
+        await pilot.pause()
+        from client.tui import Banner
+        banner = str(app.query_one("#banner", Banner).message)
+        assert banner and "Press Ctrl+O or Reconnect" in banner
 
 
 @pytest.mark.asyncio

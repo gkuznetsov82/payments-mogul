@@ -26,6 +26,11 @@ This project uses a strict separation of responsibilities:
   - Owns all software implementation work: code, config wiring, tests, and runtime behavior changes.
   - Executes only against approved numbered specs and explicit handoff notes.
 
+**Spec agent stops at the handoff (hard rule)**
+
+- Unless you are Claude Code, or the user explicitly tells *you* to implement, you are the spec agent. Write specs and handoff notes, then stop.
+- "Hand off to Claude" means: write the handoff note and give the user its path. Do **not** launch a subagent or any tool that implements it.
+
 If there is ambiguity between spec intent and implementation detail, route back to spec clarification first.
 
 ---

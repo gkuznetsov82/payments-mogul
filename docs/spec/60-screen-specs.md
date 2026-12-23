@@ -23,9 +23,14 @@ Per-screen UI blueprint: components, data bindings, states.
   - `tick_committed`
 - **Text command input panel** — split controls into:
   - world controls: `ReloadConfigAndRestartWorld`, `ShutdownServer`,
-  - client session control: `ExitClient`,
+  - client session controls: `ReconnectClient`, `ExitClient`,
   - agent controls: onboarding/transacting commands with explicit agent/product target selection.
 - **Text client exit** — `ExitClient` leaves the TUI, restores the terminal, and does not call reload or shutdown APIs. After exit, the operator is back at the shell in the same terminal window. `ExitClient` is available in every run mode, including `shutting_down` and `offline`.
+- **Text client reconnect** — `ReconnectClient` follows **`52-realtime-ui-protocol.md`** §Manual reconnect.
+  - Control: a button labeled **Reconnect** in the lifecycle banner row, not the run-controls strip. It is visible only while no event stream is live, and disabled while an attempt is in progress (status shows that it is connecting).
+  - Shortcut: **`Ctrl+O`**, listed in the footer. It works from any section and focus position.
+  - The banner is shown whenever the button is, including after an unexpected stream loss. The offline message names both ways to act, for example: `Server offline (will not restart). Press Ctrl+O or Reconnect.`
+  - The button is keyboard reachable in all viewport classes.
 - **Text command log** — append `command_ack` events with accepted/rejected and target tick fields.
 - **Text outcome log** — append `action_outcome` lines for onboarding/transact request/decision results.
 - **Text log copyability requirement** — operator-visible logs (command, lifecycle, pipeline, books/accounts movement logs) must be selectable and copyable with standard keyboard flow (including Ctrl+C) so errors can be extracted verbatim.
