@@ -47,6 +47,19 @@ Set by the project owner on 2026-12-22. Applies to every agent and session.
 
 ---
 
+## No backward compatibility — retire, do not gate (until first release)
+
+Set by the project owner on 2026-12-23. Applies to every agent and session, specs and code alike.
+
+- When a spec or ADR changes a contract, the new contract **replaces** the old one in place. Retire the old schema and behavior.
+- Do **not** add schema-version gates, feature flags, fallback branches or shims whose purpose is to keep an older config or behavior working.
+- Do **not** keep old configs, fixtures or tests alive unchanged. Migrate them to the new contract, or delete them.
+- Existing `pipeline_schema_version` values (`v2_foundations`, `v3_runtime`) stay as they are. Do not add a new value to mark a change of semantics.
+- Reason: the project has no users and no releases yet, so carrying old schemas forward wastes effort and complicates the engine.
+- This is held back until at least the first release, when backward compatibility starts to matter. Only the project owner lifts this rule, by explicit instruction.
+
+---
+
 ## Read the specs before touching code
 
 Specs live in `docs/spec/` (flat numbered files). Read them in this order for any implementation work:
@@ -282,4 +295,4 @@ Current ADRs:
 - `0002` — Transaction pipeline promoted to `v3_runtime`
 - `0003` — Agent-owned transaction-intent generation; release audit gate
 - `0004` — Pause completes the current tick; intake freeze removed
-- `0005` — **Proposed, not yet accepted.** Channel-directed spend and scheme-mediated routing (`v5_runtime`). Do not implement `v5_runtime` sections of the specs or `77-channel-routing-stage1-handoff.md` until its status is Accepted.
+- `0005` — Channel-directed spend and scheme-mediated routing. Pops spend at channels; spend reaches the issuer via acquirer, scheme and processor. Replaces the pop→issuer transact path in place, with no schema gate. Stage 1 handoff: `docs/spec/77-channel-routing-stage1-handoff.md`.
