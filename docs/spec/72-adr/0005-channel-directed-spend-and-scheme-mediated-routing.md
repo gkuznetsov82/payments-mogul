@@ -1,9 +1,9 @@
 # ADR 0005: Channel-Directed Spend and Scheme-Mediated Routing
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-23
 - **Builds on:** ADR-0002 (pipeline runtime), ADR-0003 (agent-owned intent generation)
-- **Acceptance:** Decisions 1–7 were stated by the project owner on 2026-12-23. Decisions 8–14 are derived by the architect to make 1–7 expressible and await owner review. The ADR becomes **Accepted** when the owner confirms 8–14. No implementation starts before that.
+- **Acceptance:** Decisions 1–9 were stated by the project owner on 2026-12-23. Decisions 10–15 were derived by the architect to make them expressible and were accepted by the owner the same day. An earlier draft proposed a `v5_runtime` schema gate; the owner rejected it (decision 8).
 
 ## Context
 
@@ -46,7 +46,9 @@ Runtime observations that constrain the change (read from `engine/`, not require
 
 4. **Spend is limited by loaded balances; pop funds and instrument balances are different stocks.**
    - **Pop own funds** is a macroeconomic stock of the pop, linked to what people earn. It is not a balance that can be spent through an instrument. (Cash on hand would be; cash is not modeled.)
+     - It is a bounded stock, fed by a simple exogenous income per pop, from Stage 3.
    - **Instrument balance** is money held at the issuer on the pop's behalf, as customer funds. The pop can still reach it and tracks it as its available balance, but for the simulation it is a separate stock from the pop's own funds.
+     - The issuer keeps it, split per pop segment, and is the authority for it. The pop observes it and keeps no balance stock of its own for the instrument.
    - `Load` reduces the pop's own funds and moves that money to the issuer. `Withdraw` moves it back.
    - `Spend` through an instrument drains that instrument's balance and cannot exceed it.
    - The seeded customer-funds balance goes away.
@@ -58,40 +60,57 @@ Runtime observations that constrain the change (read from `engine/`, not require
    - A pop onboarded to `MAL` has its `Transact` intents absorbed by `MAL` with no further simulation. `MAL` takes market share and funds out of the pop's own funds, which makes both unavailable to resolved providers.
    - `MAL` plugs into nothing: no channel, no acquirer, no scheme, no issuer.
    - Merchant, acquirer, scheme and processor sinks are **path sinks**: unresolved parties that sit on a route and plug into resolved agents. `MAL` is not one of them and is not a channel.
-   - `MAL` is not part of Stages 1–3 as written. Its stage is open (see Open questions).
+   - `MAL` arrives in Stage 4.
 
-7. **Delivery is staged.**
+7. **Exclusive onboarding is a staged simplification, not the end state.**
+   - First cut (Stage 4): a unit of pop is either on `MAL` or on a resolved instrument. Onboarding to a resolved instrument moves pop mass out of `MAL`.
+   - End state (Stage 5): pops can onboard with many providers at once. Where spend follows is determined by `Load`: a pop spends through an instrument what it has loaded onto it. `MAL` gets its share of wallet on the same terms as every other provider.
+
+8. **No schema gate and no backward compatibility.**
+   - There are no users and no releases, so the old model is not carried forward. Preserving it would cost effort and complicate the engine for nothing.
+   - The channel-directed model **replaces** the pop→issuer transact path in place, for every config. No `v5_runtime` value is introduced, and no flag selects the old behavior.
+   - Shipped configs, fixtures and tests are migrated to the new model or deleted. None may depend on retired behavior.
+   - Schema gating is held back until at least the first release, when backward compatibility starts to matter. The standing rule is recorded in `CLAUDE.md`.
+
+9. **Delivery is staged.**
    - **Stage 1:** flip the topology with a single clearing message.
    - **Stage 2:** split authorization and clearing at the merchant.
    - **Stage 3:** `Load`, `Withdraw`, `Offboard`, pop own funds and instrument balances, lifecycle intents in the pipeline.
+   - **Stage 4:** `MAL`, with exclusive onboarding.
+   - **Stage 5:** multi-provider onboarding with share of wallet driven by `Load`.
 
-### Architect-derived decisions (await owner review)
+### Architect-derived decisions (accepted by the owner 2026-12-23)
 
-8. **Schema gate `v5_runtime`.**
-   - A new `pipeline_schema_version` value gates everything in this ADR.
-   - `v3_runtime` configs, fixtures and tests keep their current behavior unchanged.
-   - `scenario.id` stays `prototype_vendor_pop_v1`. Multi-scenario support remains deferred.
+10. **Pop links are two lists.**
+    - `product_links[]` keeps its shape and means *instruments held*.
+    - New `channel_links[]` means *channels used*, each with a `spend_share`.
+    - Spend demand is computed per instrument, as today, and split across the channels that accept that instrument. Share that falls on a channel that does not accept the instrument produces no intent; it is not redistributed.
 
-9. **Pop links are two lists.**
-   - `product_links[]` keeps its shape and means *instruments held*.
-   - New `channel_links[]` means *channels used*, each with a `spend_share`.
-   - Spend demand is computed per instrument, as today, and split across the channels that accept that instrument. Share that falls on a channel that does not accept the instrument produces no intent; it is not redistributed.
+11. **Intent context.** Every root intent and every derivative carries the pop, the instrument, the origin channel and the immediate upstream product. Context is set by the pop and copied hop by hop; pipeline config cannot alter it.
 
-10. **Intent context.** Every root intent and every derivative carries the pop, the instrument, the origin channel and the immediate upstream product. Context is set by the pop and copied hop by hop; pipeline config cannot alter it.
+12. **Context-resolved roles.** A profile may reference `ctx.instrument`, `ctx.instrument.<role>`, `ctx.upstream` and `ctx.origin` wherever it references a bound role. The scheme reaches the issuer's processor with `ctx.instrument.processor_services_product`; the processor bills `ctx.instrument`.
 
-11. **Context-resolved roles.** A profile may reference `ctx.instrument`, `ctx.instrument.<role>`, `ctx.upstream` and `ctx.origin` wherever it references a bound role. The scheme reaches the issuer's processor with `ctx.instrument.processor_services_product`; the processor bills `ctx.instrument`.
-
-12. **Chained routing with exact intent matching.**
+13. **Chained routing with exact intent matching.**
     - A routed intent arriving at a product is processed like a root intent: if the product's profile declares that `intent_id`, its destinations are forwarded, to any depth.
-    - Matching is by exact `intent_id`. The `refund` substring convention does not apply under `v5_runtime`.
+    - Matching is by exact `intent_id`. The `refund` substring convention is retired.
     - The root intents a pop emits have fixed ids: `Spend`, `Return` (Stage 1); `Onboard`, `Offboard`, `Load`, `Withdraw` (Stage 3).
 
-13. **Acceptance ratio through the synchronous path.**
+14. **Acceptance ratio through the synchronous path.**
     - Each product on the path returns a ratio in `[0, 1]`: `0` for a closed gate, `1 − friction` for friction classes, `1` otherwise.
     - The root's ratio is the product of all ratios on its synchronous path.
     - Every product on the path commits the same accepted quantity, and the pop receives that quantity as its result. Pop outcome and root intent status always agree.
 
-14. **Pop-facing sink class `SinkChannelProduct`.** A Rest-of-World product that accepts `Spend` and `Return` from pops and declares which instrument classes it accepts. Acceptance by instrument class is a Stage 1 simplification.
+15. **Pop-facing sink class `SinkChannelProduct`.** A Rest-of-World product that accepts `Spend` and `Return` from pops and declares which instrument classes it accepts. Acceptance by instrument class is a Stage 1 simplification.
+
+### What is retired (decision 8)
+
+- A Pop's `Transact` addressed to an instrument product for spend.
+- The issuer as the origin of routing toward scheme and processor.
+- Matching purchase and refund contracts by the substring `refund`.
+- All-or-nothing synchronous gating, replaced by the acceptance ratio.
+- Sink bindings that name one fixed payer for all traffic. Bound roles remain valid; the example world no longer uses them for payers.
+
+`pipeline_schema_version` keeps its existing values. `v3_runtime` remains the only runtime value; it is a historical label and carries no compatibility promise. Renaming it is deferred to the first release, together with gating.
 
 ### Reading of ADR-0003
 
@@ -104,46 +123,43 @@ Runtime observations that constrain the change (read from `engine/`, not require
 
 | Stage | Adds | Binding |
 |---|---|---|
-| 1 | `v5_runtime` gate, channel links, intent context, context roles, chained routing, acceptance ratio, `SinkChannelProduct`; `Spend` and `Return` as one synchronous same-day chain | Specified in `31`, `33`, `40`, `50`, `52`; handoff in `77` |
+| 1 | Channel links, intent context, context roles, chained routing, acceptance ratio, `SinkChannelProduct`; `Spend` and `Return` as one synchronous same-day chain; old path retired; configs and fixtures migrated | Specified in `31`, `33`, `40`, `50`, `52`; handoff in `77` |
 | 2 | Message pattern owned by the channel class: authorization as the synchronous chain, clearing as an asynchronous value-dated chain | Direction only; specified when Stage 1 is delivered |
-| 3 | `Load`, `Withdraw`, `Offboard`; pop own funds and instrument balance as separate stocks; `Onboard`/`Offboard` as pipeline intents; funding-rail sink; seeded customer funds removed | Direction only; specified when Stage 2 is delivered |
-| Not staged yet | `MAL` terminal sink competing for pops and pop funds | Direction only; stage to be decided |
+| 3 | `Load`, `Withdraw`, `Offboard`; pop own funds with exogenous income; instrument balance at the issuer per pop segment; `Onboard`/`Offboard` as pipeline intents; funding-rail sink; seeded customer funds removed | Direction only; specified when Stage 2 is delivered |
+| 4 | `MAL` terminal sink; exclusive partition of pop mass across `MAL` and resolved instruments | Direction only |
+| 5 | Multi-provider onboarding; spend follows `Load`; `MAL` takes share of wallet like any provider | Direction only |
 
 Tick method order stays `["Onboard", "Transact"]` through all stages. Lifecycle intents run in `Onboard()`. Money intents run in `Transact()` in the fixed order `Load`, `Spend`, `Return`, `Withdraw`.
 
 ## Consequences
 
-- **Positive:** The world matches the four-party model. Acquirers, merchants, a second issuer or a second scheme can be added as config, and any Rest-of-World sink can later be promoted to a resolved agent without rewiring the others.
+- **Positive:** The world matches the four-party model. Acquirers, merchants, a second issuer or a second scheme can be added as config, and any path sink can later be promoted to a resolved agent without rewiring the others.
 - **Positive:** Scheme and processor products serve any number of issuers from one profile.
 - **Positive:** Declines happen where they do in reality, and a failure anywhere on the path is visible to the pop in the same tick.
 - **Positive:** Closes the inconsistency between pop outcome and root intent status.
+- **Positive:** One model in the engine. No dual code paths, no gate logic in the loader.
 - **Tradeoff:** Stage 1 is a larger runtime change than a config edit: chained routing, acceptance ratio and context resolution all land together, because the flipped topology cannot run without them.
-- **Tradeoff:** Intermediate stages carry known simplifications: seeded customer funds until Stage 3, no authorization hold until Stage 2.
-- **Tradeoff:** `v3_runtime` and `v5_runtime` semantics coexist until the older fixtures are retired.
-- **Not addressed here:** interchange, merchant discount and settlement between Rest-of-World sinks. These belong to `21-fee-economics.md`. Until they exist the issuer earns no interchange.
+- **Tradeoff:** Existing configs, fixtures and the tests that assert the old path are rewritten in Stage 1. Trajectories recorded before Stage 1 are not reproducible afterwards.
+- **Tradeoff:** Intermediate stages carry known simplifications: seeded customer funds until Stage 3, no authorization hold until Stage 2, exclusive onboarding until Stage 5.
+- **Not addressed here:** interchange, merchant discount and settlement between path sinks. These belong to `21-fee-economics.md`. Until they exist the issuer earns no interchange.
 
 ## Open questions
 
 | # | Question | Current assumption |
 |---|---|---|
-| 1 | Where is the instrument balance kept per pop segment? The issuer's customer-funds container is one aggregate across all pops. | The issuer keeps it, split per pop segment, and is the authority. The pop observes it as available balance and does not keep a stock of its own. Issuer-side debits (for example a cardholder fee) then reduce what the pop sees without extra bookkeeping. |
-| 2 | What feeds the pop's own funds, and from which stage is it bounded? | A simple exogenous income inflow per pop, introduced with Stage 3 so that `Load` has a stock to draw from. |
-| 3 | Is onboarding exclusive between `MAL` and resolved instruments? | Yes for a first cut: pop mass is partitioned across instruments including `MAL`, and onboarding to a resolved instrument moves mass out of `MAL`. Multi-homing and share of wallet come later. |
-| 4 | In which stage does `MAL` arrive? | After Stage 3, because it draws on the pop's own funds. |
-| 5 | What does `MAL` abbreviate? | Unknown; needed for the glossary in `00-overview.md`. |
-| 6 | Should acceptance be by scheme brand rather than instrument class? | Class for Stage 1; revisit when a second scheme exists. |
-| 7 | ATM cash-out and `Withdraw` overlap. | ATM cash-out is channel-directed (`Spend` at an ATM channel). `Withdraw` is issuer-directed redemption over a payout rail. |
-| 8 | Refund volume basis: `31-agents.md` says share of the **prior** tick's purchases; the runtime uses the **same** tick's realised purchases. | `Return` keeps runtime parity: same tick, realised `Spend`. |
-| 9 | World Builder (`74`) has no notion of channel links or context roles. | It must load `v5_runtime` configs through the shared validators; graph support is a separate follow-up. |
+| 1 | What does `MAL` abbreviate? | Unknown; needed for the glossary in `00-overview.md`. |
+| 2 | Should acceptance be by scheme brand rather than instrument class? | Class for Stage 1; revisit when a second scheme exists. |
+| 3 | ATM cash-out and `Withdraw` overlap. | ATM cash-out is channel-directed (`Spend` at an ATM channel). `Withdraw` is issuer-directed redemption over a payout rail. |
+| 4 | Refund volume basis: `31-agents.md` says share of the **prior** tick's purchases; the runtime uses the **same** tick's realised purchases. | `Return` keeps runtime parity: same tick, realised `Spend`. |
 
 ## Follow-ups
 
 | # | Follow-up | Owner | Status |
 |---|---|---|---|
-| 1 | Owner review of decisions 8–14; set Status to Accepted | Project owner | Open |
-| 2 | Stage 1 implementation against `77-channel-routing-stage1-handoff.md` | Claude | Blocked on 1 |
+| 1 | Owner review of the architect-derived decisions | Project owner | Closed 2026-12-23: accepted, with the schema gate replaced by decision 8 |
+| 2 | Stage 1 implementation against `77-channel-routing-stage1-handoff.md` | Claude | Open |
 | 3 | Stage 2 spec (message patterns, authorization hold) | Architect | After 2 |
-| 4 | Stage 3 spec (funding intents, balances, lifecycle intents) | Architect | After 3 |
-| 5 | Interchange and merchant discount in `21-fee-economics.md` | Architect | Open |
-| 6 | World Builder support for channel links and context roles in `74` | Architect | Open |
-| 7 | Spec for pop own funds, instrument balances and `MAL` (stocks in `32`, agents in `31`, scenario shape in `11`) once open questions 1–5 are answered | Architect | Open |
+| 4 | Stage 3 spec (funding intents, own funds, instrument balances, lifecycle intents) | Architect | After 3 |
+| 5 | Stage 4 and Stage 5 specs (`MAL`; share of wallet) | Architect | After 4 |
+| 6 | Interchange and merchant discount in `21-fee-economics.md` | Architect | Open |
+| 7 | Rewrite the pre-ADR narrative in `31`, `33` and `40` that still describes the retired path (currently marked superseded) | Architect | After 2 |
