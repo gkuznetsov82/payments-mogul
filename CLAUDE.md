@@ -295,4 +295,4 @@ Current ADRs:
 - `0002` — Transaction pipeline promoted to `v3_runtime`
 - `0003` — Agent-owned transaction-intent generation; release audit gate
 - `0004` — Pause completes the current tick; intake freeze removed
-- `0005` — Channel-directed spend and scheme-mediated routing. Pops spend at channels; spend reaches the issuer via acquirer, scheme and processor. Replaces the pop→issuer transact path in place, with no schema gate. Stage 1 handoff: `docs/spec/77-channel-routing-stage1-handoff.md`.
+- `0005` — Channel-directed spend and scheme-mediated routing. Pops spend at channels; spend reaches the issuer via acquirer, scheme and processor. Replaces the pop→issuer transact path in place, with no schema gate. Delivered in five stages, strictly in order, one handoff each under `docs/spec/`: `77-channel-routing-stage1-handoff.md`, `78-message-patterns-stage2-handoff.md`, `79-funding-and-balances-stage3-handoff.md`, `80-market-at-large-stage4-handoff.md` (`MAL` = Market At Large), `81-share-of-wallet-stage5-handoff.md`. Implement a stage only after the one before it is delivered.

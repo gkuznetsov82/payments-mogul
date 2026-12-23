@@ -35,3 +35,31 @@ Phase 1 is complete when all items below are true for `prototype_vendor_pop_v1`:
 - Determinism holds for same seed and same ordered command stream.
 
 Future authority tightening (Person/PiC command scoping) is planned but not required to pass this phase gate.
+
+---
+
+## Consumer payment flow track (ADR-0005)
+
+This track reshapes the consumer flow of `prototype_vendor_pop_v1` in five stages. Stages are delivered strictly in order. Each replaces earlier behavior in place; none is gated (**`CLAUDE.md`**, "No backward compatibility").
+
+| Stage | Delivers | Handoff | Starts when |
+|---|---|---|---|
+| 1 | Pop spends at a channel; spend reaches the issuer through acquirer, scheme and processor | `77-channel-routing-stage1-handoff.md` | Now |
+| 2 | Authorization and clearing as channel message patterns; holds at the issuer | `78-message-patterns-stage2-handoff.md` | Stage 1 delivered |
+| 3 | Pop own funds and income; instrument balances that limit spend; `Load`, `Withdraw`, `Offboard`; lifecycle intents in the pipeline | `79-funding-and-balances-stage3-handoff.md` | Stage 2 delivered |
+| 4 | `MAL` (Market At Large) with exclusive onboarding | `80-market-at-large-stage4-handoff.md` | Stage 3 delivered |
+| 5 | Multi-provider onboarding; share of wallet follows `Load` | `81-share-of-wallet-stage5-handoff.md` | Stage 4 delivered |
+
+Done, for each stage:
+
+- Every acceptance criterion of its handoff is met and covered by tests.
+- The default config and the pipeline fixture are migrated in place, and the full test suite passes.
+- No engine path, config or test depends on behavior the stage retires.
+- `CLAUDE.md` reflects the new codes and layout.
+
+Before a stage starts:
+
+- The stage before it is delivered.
+- The owner has reviewed the architect-derived decisions that stage rests on (**ADR-0005**, decisions 16–31), or has said to proceed without review.
+
+Not on this track: interchange and merchant discount (**`21-fee-economics.md`**), a second scheme or processor, provider attractiveness.

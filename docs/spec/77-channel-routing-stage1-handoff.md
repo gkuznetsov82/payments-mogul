@@ -7,7 +7,7 @@
 
 The running world sends consumer spend from the Pop to the issuer, and the issuer pushes it outward to the scheme and processor. There is no acceptance side. **ADR-0005** reverses the direction: the Pop spends at a channel, and the spend reaches the issuer through acquirer, scheme and processor.
 
-Stage 1 delivers that topology with a single clearing message. Authorization (Stage 2), funding intents with balances (Stage 3), `MAL` (Stage 4) and share of wallet (Stage 5) are separate handoffs.
+Stage 1 delivers that topology with a single clearing message. Authorization (Stage 2, handoff `78`), funding intents with balances (Stage 3, `79`), `MAL` — Market At Large (Stage 4, `80`) and share of wallet (Stage 5, `81`) are separate handoffs, delivered in that order after this one.
 
 **The old path is retired, not preserved** (ADR-0005 decision 8; `CLAUDE.md` "No backward compatibility"). There is no schema gate, no flag and no second code path. A Pop no longer transacts with an instrument product under any config.
 
