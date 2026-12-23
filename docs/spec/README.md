@@ -59,3 +59,4 @@ Specs in this folder define *what* to build; implementation should match these d
 | `74-world-builder-config-designer.md` | World Builder product and API/UX contract |
 | `75-world-builder-handoff.md` | World Builder delivery handoff contract |
 | `76-tui-reconnect-handoff.md` | TUI manual reconnect handoff |
+| `77-channel-routing-stage1-handoff.md` | Channel-directed spend Stage 1 handoff (blocked on ADR-0005) |

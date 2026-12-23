@@ -80,6 +80,7 @@ _To complete._ (e.g. MDR, interchange, acquirer, issuer, scheme, etc.)
 - **`74-world-builder-config-designer.md`** — Standalone World Builder (`v0_viewer`) product and contract spec for YAML validate/normalize/visualize/export flow.
 - **`75-world-builder-handoff.md`** — RACI boundaries and prioritized implementation handoff backlog for World Builder delivery.
 - **`76-tui-reconnect-handoff.md`** — Implementation handoff for the TUI manual reconnect action.
+- **`77-channel-routing-stage1-handoff.md`** — Implementation handoff for channel-directed spend, Stage 1 (blocked until ADR-0005 is accepted).
 
 ### Ideation notes (non-authoritative)
 
