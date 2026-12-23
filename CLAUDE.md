@@ -35,6 +35,18 @@ If there is ambiguity between spec intent and implementation detail, route back 
 
 ---
 
+## No branching — everything goes to `main` (until further notice)
+
+Set by the project owner on 2026-12-22. Applies to every agent and session.
+
+- Commit all work directly to `main` and push to `origin/main`.
+- Do **not** create feature branches, pull requests, or side branches of any kind.
+- If a session starts on another branch, or a tool creates one automatically, switch to `main` before making changes. If you cannot, stop and tell the user.
+- Reason: the project has no users and no stable releases yet, so branch reconciliation costs more than it protects.
+- Only the project owner lifts this rule, by explicit instruction.
+
+---
+
 ## Read the specs before touching code
 
 Specs live in `docs/spec/` (flat numbered files). Read them in this order for any implementation work:

@@ -65,17 +65,16 @@ Normative wording lives in `12-ui-ux-spec.md`, `51-api-contract.md`, `52-realtim
 
 | # | Follow-up | Status | Evidence |
 |---|---|---|---|
-| 1 | Review commit `b45bc29` as implementation owner | **Open** | No record of an implementation-owner review exists. See below. |
+| 1 | Review commit `b45bc29` as implementation owner | Closed 2026-12-22 | The project owner reported the review of the merged pause control flow as done. |
 | 2 | Remove the retired intake-freeze surface from the engine | Closed in `b1b2b87` | No retired name remains under `engine/`. Absence is asserted in `test_pause_during_intake_completes_tick_then_pauses` and `test_snapshot_includes_run_mode_and_world_generation`. |
 | 3 | Remove the retired intake-freeze surface from the TUI | Closed in `b1b2b87` | No retired name remains under `client/` or in `tests/test_tui.py`. |
 | 4 | Emit `pause_cancelled` and reflect it in the TUI | Closed in `b1b2b87` | Engine: `test_resume_during_pause_pending_emits_pause_cancelled` (asserts the in-progress `tick_id`). TUI: `test_pause_requested_then_cancelled_updates_status_line`. |
 | 5 | Integration-level test for pause requested after intake close | Closed in `b1b2b87` | `test_pause_after_intake_close_during_real_tick_pauses_after_commit` drives a real tick and holds it between `tick_intake_window_closed` and `tick_committed` with a gating subscriber queue. |
 
-### Open item: implementation-owner review (follow-up 1)
+No follow-ups remain open.
 
-- Accept: Claude confirms the engine pause/resume control flow against decisions 1–3, or raises discrepancies back to spec.
-- Scope is now the merged engine code, not `b45bc29` alone, since `b1b2b87` builds on it.
-- Existing test coverage of decisions 1–3, for the reviewer's reference:
-  - Decision 1 and decision 2 (tick in progress): `test_pause_during_intake_completes_tick_then_pauses`.
-  - Decision 2 (no tick in progress): `test_pause_between_ticks_pauses_immediately`.
-  - Decision 3: `test_resume_cancels_pause_pending_during_intake`.
+### Test coverage of decisions 1–3
+
+- Decision 1 and decision 2 (tick in progress): `test_pause_during_intake_completes_tick_then_pauses`.
+- Decision 2 (no tick in progress): `test_pause_between_ticks_pauses_immediately`.
+- Decision 3: `test_resume_cancels_pause_pending_during_intake`.
