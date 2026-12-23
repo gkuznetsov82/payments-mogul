@@ -124,9 +124,9 @@ Event payloads should include consistent correlation keys for cross-view drill-d
 
 For async fan-out paths, `transaction_intent_event` resolution emissions should reuse the same `intent_id` + `root_intent_id` as the original pending routed emission.
 
-### Channel-directed spend fields (`v5_runtime`)
+### Channel-directed spend fields (ADR-0005)
 
-**Binding:** spec-only until **ADR-0005** is accepted; required from then on when the loaded config declares `pipeline_schema_version: v5_runtime`. Semantics: **`33-transaction-pipeline.md`** §Intent context.
+**Binding:** required (**ADR-0005**, Accepted 2026-12-23). Not gated by schema version. Semantics: **`33-transaction-pipeline.md`** §Intent context.
 
 - `transaction_intent_event` must additionally carry the intent context:
   - `root_kind`

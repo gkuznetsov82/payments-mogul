@@ -20,8 +20,8 @@ This chapter also defines the **Prototype v2 foundations schema surface** for Mo
 - Allowed pipeline schema values:
   - `v2_foundations` (spec-only, non-runtime-binding)
   - `v3_runtime` (runtime-binding)
-  - `v5_runtime` (spec-only until **ADR-0005** is accepted, then runtime-binding; see "v5 runtime extension")
 - For prototype v4 scope, routed completion + settlement lifecycle semantics are executed under `v3_runtime` configs until a separate schema-version gate is introduced by ADR.
+- Channel-directed spend (**ADR-0005**) also executes under `v3_runtime` and replaces the earlier pop→issuer contract in place. No new schema value or compatibility gate is introduced before the first release (**`CLAUDE.md`**, no backward compatibility).
 - Promotion of pipeline fields from reserved/spec-only to runtime-binding requires aligned updates in:
   - **`33-transaction-pipeline.md`** (behavior contract),
   - **`30-architecture.md`** (determinism/ordering contract),
@@ -124,6 +124,8 @@ This section locks a **minimal YAML contract** for the first runnable vertical s
 These gates seed initial product control state before runtime control commands (`Open/CloseOnboarding`, `Open/CloseTransacting`) are applied in `tick_user_inputs_processed` (**`30-architecture.md`**, **`51-api-contract.md`**).
 
 ### v0 example file
+
+**Superseded (ADR-0005).** This minimal example has no channel, so its Pop would never spend. Shipped configs are migrated in Stage 1 (**`77-channel-routing-stage1-handoff.md`**).
 
 ```yaml
 config_version: "v0"
@@ -323,7 +325,7 @@ These fields reference `regions[].region_id`.
 
 This section formalizes transaction-pipeline config contracts. Binding depends on `pipeline_schema_version`.
 
-- `pipeline_schema_version` (`string`) - `v2_foundations`, `v3_runtime` or `v5_runtime`.
+- `pipeline_schema_version` (`string`) - `v2_foundations` or `v3_runtime`.
 - `pipeline_profiles` (`array[object]`) - reusable per-product pipeline definitions:
   - `pipeline_profile_id` (`string`, unique)
   - `transaction_intents` (`array[object]`) - incoming intent contract definitions:
@@ -538,7 +540,6 @@ When a transaction intent routes from Product A to Product B:
 |---|---|---|
 | `v2_foundations` | Spec-only | Authoring, review, and fixture documentation |
 | `v3_runtime` | Runtime-binding | Executable behavior |
-| `v5_runtime` | Spec-only until ADR-0005 is accepted, then runtime-binding | Channel-directed spend and chained routing; superset of `v3_runtime` config surface |
 
 #### V3 final-touch scope note (prepaid config only)
 
@@ -547,6 +548,8 @@ When a transaction intent routes from Product A to Product B:
 - V4 runtime semantics are additive on top of this contract: routing completion mode and full invoice/settlement lifecycle behavior are now implementation-targeted.
 
 ### v3 runtime schema example (illustrative)
+
+**Superseded topology (ADR-0005).** This example still shows the retired path: the Pop linked only to the issuer product, the issuer routing to scheme and processor, and sinks binding a fixed `payer_role`. It remains a valid reference for the shape of fees, demands, postings, transfers and payment policies. For routing, pop links and party references, use "Channel-directed spend extension" → "Stage 1 example".
 
 ```yaml
 config_version: "v0"
@@ -788,6 +791,8 @@ world:
 
 ### Illustrative v4 extension snippet (Vendor Alpha issuer fee + Scheme-issued settlement demand)
 
+**Superseded trigger ids and payer (ADR-0005).** The trigger ids and `payer_role` below belong to the retired path; the Stage 1 example shows their replacements.
+
 This snippet is additive to the v3 example and demonstrates:
 - Vendor Alpha accrues a 2% issuer fee on `Transact-Purchase-Clearing` (from cardholder flow),
 - cardholder statement is emitted as non-payable/netted informational advisement,
@@ -850,21 +855,22 @@ pipeline:
               formula_ref: "net_settlement_purchase_minus_refund"
 ```
 
-### v5 runtime extension (channel-directed spend, ADR-0005)
+### Channel-directed spend extension (ADR-0005)
 
-**Binding:** spec-only until **ADR-0005** is accepted; runtime-binding from then on for configs that declare `pipeline_schema_version: v5_runtime`.
+**Binding:** runtime-binding (**ADR-0005**, Accepted 2026-12-23). This extension is part of the one config contract. It is not gated by a schema version, and it supersedes the older examples in this chapter wherever they show a Pop transacting with the issuer product.
 
 Behavior is defined in **`33-transaction-pipeline.md`** (routing) and **`31-agents.md`** (agents and product classes). This section defines the config surface only.
 
-#### What `v5_runtime` changes for an author
+#### What changes for an author
 
-- Every `v3_runtime` field remains valid with the same meaning, except as listed here.
-- The surfaces below are valid **only** under `v5_runtime`. Using any of them under another schema version is a hard error.
-- `transaction_intents[].intent_id` is matched exactly against the incoming intent id at every product, including for Pop-emitted roots.
+- Existing pipeline fields keep their meaning, except as listed here.
+- A Pop spends only through `channel_links[]`. A config without them loads, but its Pops never spend (warning).
+- `transaction_intents[].intent_id` is matched exactly against the incoming intent id at every product, including for Pop-emitted roots. The `refund` substring convention is retired.
+- Payers and debtors that vary by instrument are named with context references instead of a fixed bound role.
 
 #### `world.pops[]` additions
 
-- `product_links[]` - unchanged shape. Under `v5_runtime` these are the **instruments** the Pop holds.
+- `product_links[]` - unchanged shape. These are the **instruments** the Pop holds.
 - `channel_links` (`array[object]`) - the channels the Pop spends at:
   - `vendor_id` (`string`)
   - `product_id` (`string`) - must reference a channel product (`SinkChannelProduct`)
@@ -904,13 +910,13 @@ A channel profile routes Pop traffic by declaring `transaction_intents[]` entrie
 
 All other intent ids in a config are chosen by the author and connect profiles through `outgoing_intent_id`.
 
-#### v5 Stage 1 example (illustrative)
+#### Stage 1 example (illustrative)
 
-Top-level sections not shown (`scenario`, `simulation`, `money`, `control_defaults`) are as in `configs/prototype_v3_runtime_example.yaml`. Fee, demand, posting and transfer fields not shown keep the values of that file; only routing and party references change.
+This is the target content of `configs/prototype_v3_runtime_example.yaml` after Stage 1. Top-level sections not shown (`scenario`, `simulation`, `money`, `control_defaults`) are as in that file today. Fee, demand, posting and transfer fields not shown keep today's values; only routing and party references change.
 
 ```yaml
 pipeline:
-  pipeline_schema_version: "v5_runtime"
+  pipeline_schema_version: "v3_runtime"
   pipeline_profiles:
 
     # Merchant channel (Rest-of-World). Receives Spend / Return from Pops.
@@ -989,7 +995,7 @@ pipeline:
               beneficiary_role: "self_agent"
               beneficiary_product_role: "self_product"
               payer_role: "ctx.instrument"
-              # drivers and date policies as in the v3 example
+              # drivers and date policies as in the file today
             - fee_id: "fee_scheme_access_refund"
               trigger_ids: ["Refund-Clearing-Scheme"]
               beneficiary_role: "self_agent"
@@ -1002,7 +1008,7 @@ pipeline:
               trigger_ids: ["Purchase-Clearing-Scheme"]
               creditor_role: "self_agent"
               debtor_role: "ctx.instrument"
-              # category, date policies and amount_percentage as in the v3 example
+              # category, date policies and amount_percentage as in the file today
             - settlement_demand_id: "sd_scheme_refund_clearing"
               trigger_ids: ["Refund-Clearing-Scheme"]
               creditor_role: "ctx.instrument"
@@ -1071,7 +1077,7 @@ pipeline:
           fees:
             - fee_id: "fee_issuer_cardholder_2pct"
               trigger_ids: ["Purchase-Clearing-Issuer"]
-              # remaining fields as in the v3 example
+              # remaining fields as in the file today
 
 world:
   vendor_agents:

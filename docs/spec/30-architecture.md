@@ -17,7 +17,7 @@ Engine boundaries: Mesa scheduling, **tick semantics** (one tick = one simulated
 - `v2_foundations` additions are architecture/spec contracts that may reserve fields and sequencing language but do not require runtime behavior change.
 - `v3_runtime` is the target where promoted pipeline stages become execution requirements.
 - Promotion note: transaction pipeline runtime promotion is approved in **ADR-0002** when `pipeline_schema_version == v3_runtime`.
-- `v5_runtime` (channel-directed spend, **ADR-0005**) is spec-only until that ADR is accepted.
+- Channel-directed spend (**ADR-0005**) replaces the earlier pop→issuer path in place and executes under `v3_runtime`. No new gate is introduced before the first release.
 - Promotion criteria for any pipeline stage:
   - stage semantics are specified in **`33-transaction-pipeline.md`**,
   - config surface is locked in **`40-yaml-config.md`**,
@@ -40,7 +40,7 @@ Engine boundaries: Mesa scheduling, **tick semantics** (one tick = one simulated
 - **Process order (conceptual):** world state at start of day → agent steps and exogenous inputs → aggregate transaction intents and pipeline stages (**`33-transaction-pipeline.md`**) → fee calculations (**`21-fee-economics.md`**) → fund movement per rails (**`20-payment-rails.md`**) → ledger postings → events/shocks (**`34-events-scheduler.md`**) → end-of-day snapshots and optional detailed logging (mode-dependent). Exact ordering for determinism must be **fixed and documented** in implementation; any parallelization must preserve bitwise or documented equivalence to a serial reference order.
 - Deterministic stage order for `v3_runtime` is fixed as: intents -> fees -> postings -> asset transfers -> retention.
 
-### Tick order under `v5_runtime` (spec-only until ADR-0005 is accepted)
+### Tick order for channel-directed spend (ADR-0005)
 
 - The tick lifecycle and the agent method order `["Onboard", "Transact"]` are unchanged.
 - A Pop's `Spend` or `Return` is resolved along its whole synchronous route **inside** the `Transact` phase, so the Pop receives the final accepted quantity in the same call and can update its own state from it.

@@ -53,9 +53,9 @@ For the bare-bones server/client/API prototype, define one canonical scenario pr
 
 All richer scenario variety (multiple vendors/pops, competitive structures, regulation depth) is deferred to later phases.
 
-### World shape under `v5_runtime` (spec-only until ADR-0005 is accepted)
+### World shape after ADR-0005
 
-`scenario.id` stays `prototype_vendor_pop_v1`. When the config declares `pipeline_schema_version: v5_runtime`, the world shape is:
+**Binding:** runtime-binding (**ADR-0005**, Accepted 2026-12-23). This replaces the world shape bullets above; the old shape is retired, not kept as an alternative. `scenario.id` stays `prototype_vendor_pop_v1`. The world shape is:
 
 - **One resolved institution:** the issuer `VendorAgent` with one `RetailPayment-Card-Prepaid` product (the instrument).
 - **Four Rest-of-World sinks**, each a `VendorAgent` with one product:
@@ -68,9 +68,9 @@ All richer scenario variety (multiple vendors/pops, competitive structures, regu
 
 `MAL` is not part of this world shape yet and is **not** replaced by `channel_links[]`; see below.
 
-### `MAL` — the terminal sink (definition; not in config or runtime yet)
+### `MAL` — the terminal sink (definition; Stage 4 of ADR-0005, not in config or runtime yet)
 
-Recorded from the project owner, 2026-12-23 (**ADR-0005**, decision 6).
+Recorded from the project owner, 2026-12-23 (**ADR-0005**, decisions 6 and 7).
 
 - `MAL` stands in for everything on the transacting side that the scenario does not simulate.
 - It competes with resolved providers for pops. Per the world shape above, all pops start onboarded to it.
@@ -78,7 +78,12 @@ Recorded from the project owner, 2026-12-23 (**ADR-0005**, decision 6).
 - `MAL` connects to nothing else. It is the ultimate sink.
 - It is different in kind from the merchant, acquirer, scheme and processor sinks. Those are **path sinks**: they sit on a route and plug into resolved agents.
 
-Open (**ADR-0005**, open questions 3–5): whether onboarding is exclusive between `MAL` and resolved instruments, the stage in which `MAL` arrives, and what the name abbreviates.
+Staging:
+
+- **Stage 4:** `MAL` arrives with exclusive onboarding. A unit of pop is on `MAL` or on a resolved instrument; onboarding to a resolved instrument moves pop mass out of `MAL`.
+- **Stage 5:** pops can onboard with many providers at once. Spend follows `Load`, and `MAL` takes its share of wallet on the same terms as every other provider.
+
+Open (**ADR-0005**, open question 1): what the name abbreviates.
 
 ---
 

@@ -18,7 +18,7 @@ Domain model of the 4-party (and extended) payment network as implemented in the
 
 ## Consumer card rail (target model, ADR-0005)
 
-**Binding:** domain description. Runtime obligations are in **`31-agents.md`** and **`33-transaction-pipeline.md`** under the `v5_runtime` gate, which is spec-only until **ADR-0005** is accepted.
+**Binding:** domain description (**ADR-0005**, Accepted 2026-12-23). Runtime obligations are in **`31-agents.md`** and **`33-transaction-pipeline.md`**.
 
 ### Parties
 
@@ -31,7 +31,7 @@ Domain model of the 4-party (and extended) payment network as implemented in the
 | Processor | Operates the issuer's connection to the scheme; sits in the transaction path | Sink (today) |
 | Issuer | Owns the instrument and the customer funds; approves or declines | Resolved institution |
 | Funding rail | Carries money into and out of the instrument (bank transfer, card top-up, cash agent) | Rest-of-World sink (Stage 3) |
-| `MAL` | Everything on the transacting side that is not simulated; competes with resolved providers for pops and their funds | Terminal sink (not staged yet) |
+| `MAL` | Everything on the transacting side that is not simulated; competes with resolved providers for pops and their funds | Terminal sink (Stage 4) |
 
 Two kinds of sink:
 
@@ -102,7 +102,9 @@ In Stage 1 every channel uses one clearing message, synchronous and same-day.
 |---|---|
 | 1 | Spend and return over channel → acquirer → scheme → processor → issuer, one clearing message |
 | 2 | Authorization and clearing as separate messages, chosen by the channel |
-| 3 | Load, withdraw, offboard; balances that limit spending; funding rail |
+| 3 | Load, withdraw, offboard; pop own funds and instrument balances that limit spending; funding rail |
+| 4 | `MAL` as the terminal sink; a unit of pop is on `MAL` or on a resolved instrument |
+| 5 | Pops onboard with many providers; spend follows what was loaded; `MAL` takes share of wallet like any provider |
 
 ---
 

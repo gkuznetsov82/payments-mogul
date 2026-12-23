@@ -171,7 +171,7 @@ Pops are stock-flow objects representing aggregated segment mass, not individual
   - Computes requested onboarding mass from `daily_onboard`.
   - Calls `VendorAgent.HandleOnboardFromPop(...)`.
   - Updates `ProductLinkState.onboarded_count` with accepted result.
-- `Transact()` - Pop-owned transact request generation.
+- `Transact()` - Pop-owned transact request generation. **Superseded by ADR-0005:** requests go to channel products, not to the instrument's vendor; see "Channel-directed spend contracts" below. The demand computation in this list still applies.
   - Iterates known links with non-zero onboarded stock.
   - Computes requested transacting population and transaction flow from `daily_active`, `daily_transact_count`, `daily_transact_amount`.
   - Generates root transaction intents (including purchase/refund mixes) and assigns intent payload details before handing off to vendor/product handlers.
@@ -203,9 +203,9 @@ For this slice, command authority is limited to accepting valid control commands
 
 ---
 
-## Channel-directed spend contracts (`v5_runtime`)
+## Channel-directed spend contracts (ADR-0005)
 
-**Binding:** spec-only until **ADR-0005** is accepted; runtime-binding from then on for configs that declare `pipeline_schema_version: v5_runtime`. Under `v3_runtime` the prototype contracts above apply unchanged.
+**Binding:** runtime-binding (**ADR-0005**, Accepted 2026-12-23). This section **replaces** the parts of the prototype contracts above in which a Pop's `Transact` is addressed to the instrument product. There is no compatibility gate; the earlier path is retired. Where the prototype section disagrees with this section, this section wins.
 
 Routing, acceptance ratio and context roles are defined in **`33-transaction-pipeline.md`**. This section defines who does what.
 
@@ -225,11 +225,11 @@ Routing, acceptance ratio and context roles are defined in **`33-transaction-pip
 
 Merchants and acquirers are Rest-of-World sinks (**`01-principles.md`**). The scheme and processor remain sinks as in the current prototype. All four are **path sinks**: they sit on a route and plug into resolved agents.
 
-`MAL` (**`11-scenarios.md`**) is a different kind of sink. It is terminal: it absorbs the `Transact` intents of pops onboarded to it and connects to nothing. It is not a channel, does not appear in this table, and is not part of Stages 1–3.
+`MAL` (**`11-scenarios.md`**) is a different kind of sink. It is terminal: it absorbs the `Transact` intents of pops onboarded to it and connects to nothing. It is not a channel and does not appear in this table. It arrives in Stage 4 with exclusive onboarding; Stage 5 lets pops onboard with many providers, with spend following `Load` (**ADR-0005**, decisions 6 and 7).
 
 ### Pop-emitted root intents
 
-The ids below are fixed. A Pop emits no other root intent under `v5_runtime`.
+The ids below are fixed. A Pop emits no other root intent.
 
 | `intent_id` | Addressed to | Generated in | Stage |
 |---|---|---|---|
@@ -242,7 +242,7 @@ The ids below are fixed. A Pop emits no other root intent under `v5_runtime`.
 
 Order inside `Transact()` once all stages exist: `Load`, `Spend`, `Return`, `Withdraw`.
 
-### `GenericPop` under `v5_runtime`
+### `GenericPop` (channel-directed)
 
 #### Additional properties
 
@@ -278,7 +278,7 @@ Rules:
 
 Unchanged from **ADR-0003**, extended by **ADR-0005**: the Pop decides that a spend exists, its count and amount, the instrument used and the channel addressed. No product and no pipeline profile may originate a `Spend` or a `Return`.
 
-### `VendorAgent` under `v5_runtime`
+### `VendorAgent` (channel-directed)
 
 - `HandleTransactFromPop(pop_id, product_id, intent_id, instrument, requested_pop_count, requested_txn_count, requested_total_amount)`
   - `intent_id` is the Pop-emitted root id.
@@ -289,7 +289,7 @@ Unchanged from **ADR-0003**, extended by **ADR-0005**: the Pop decides that a sp
   - Returns a `TransactDecisionResult` that reflects the path ratio of the intent at this product.
 - Vendor gate checks (`operational`, product ownership) are unchanged and apply at every hop.
 
-### Product classes under `v5_runtime`
+### Product classes (channel-directed)
 
 #### `SinkChannelProduct` (extends `SinkProduct`)
 
@@ -315,7 +315,7 @@ A Rest-of-World acceptance channel that Pops can spend at.
   - gates apply to every intent,
   - `transaction_friction` is drawn and applied when `root_kind` is `Spend`,
   - no friction is applied when `root_kind` is `Return`.
-- Receives no Pop-origin spend under `v5_runtime`.
+- Receives no Pop-origin spend.
 - `onboarding_friction` is unchanged.
 
 #### Sink semantics
@@ -457,7 +457,7 @@ Each M&A pattern should emit **events** and **ledger adjustments** per **`34-eve
 
 ## Interaction matrix (who touches whom)
 
-For the consumer card flow, see "Who talks to whom" under **Channel-directed spend contracts (`v5_runtime`)** above.
+For the consumer card flow, see "Who talks to whom" under **Channel-directed spend contracts (ADR-0005)** above.
 
 _To complete as a compact table or list:_ scheme ↔ issuer ↔ acquirer ↔ sponsor ↔ regulator ↔ program manager; **agreements** and **diplomacy** channels between institutions; **person agents** (player, execs, investors) attached to governance and hiring; pop-facing volume as **aggregate** into acquirer/issuer path; **employee** labor pool (mid-term) affecting capacity and cost.
 

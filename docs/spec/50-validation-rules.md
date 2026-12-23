@@ -67,9 +67,9 @@ These validations are the minimum required to load and run `prototype_vendor_pop
 
 ---
 
-## `v5_runtime` validation set (channel-directed spend)
+## Channel-directed spend validation set (ADR-0005)
 
-**Binding:** spec-only until **ADR-0005** is accepted; required from then on for configs that declare `pipeline_schema_version: v5_runtime`. Config surface: **`40-yaml-config.md`** §v5 runtime extension. Behavior: **`33-transaction-pipeline.md`**, **`31-agents.md`**.
+**Binding:** required for every config (**ADR-0005**, Accepted 2026-12-23). Not gated by schema version. Config surface: **`40-yaml-config.md`** §Channel-directed spend extension. Behavior: **`33-transaction-pipeline.md`**, **`31-agents.md`**.
 
 All validations of the earlier sets still apply. Codes are stable and must be returned exactly as written.
 
@@ -88,9 +88,7 @@ Several rules below depend on one load-time procedure.
 
 | Code | Condition |
 |---|---|
-| `E_PIPELINE_SCHEMA_VERSION_INVALID` | `pipeline.pipeline_schema_version` not in `{v2_foundations, v3_runtime, v5_runtime}` (allowed set extended). |
 | `E_INVALID_PRODUCT_CLASS` | `product_class` not in `{GenericProduct, RetailPayment-Card-Prepaid, SinkProduct, SinkChannelProduct}` (allowed set extended), or a value of `accepted_instrument_classes` not in that set. |
-| `E_SCHEMA_VERSION_FEATURE_MISMATCH` | A `v5_runtime`-only surface is used under another schema version: `channel_links`, `SinkChannelProduct`, `accepted_instrument_classes`, or any `ctx.` reference. |
 | `E_CHANNEL_ACCEPTANCE_INVALID` | `accepted_instrument_classes` missing or empty on a `SinkChannelProduct`, or present on any other class. |
 | `E_CHANNEL_LINK_TARGET_MISSING` | `channel_links[]` references an unknown `(vendor_id, product_id)`. |
 | `E_CHANNEL_LINK_CLASS_INVALID` | `channel_links[]` target is not a `SinkChannelProduct`. |
@@ -101,7 +99,7 @@ Several rules below depend on one load-time procedure.
 | `E_PIPELINE_CONTEXT_REF_UNRESOLVED` | The static route walk meets a context reference that cannot resolve: `ctx.instrument.<role>` where the instrument product does not bind `<role>`; `ctx.upstream` in a rule triggered at the origin product by the root intent; or a destination that resolves to no existing product. |
 | `E_PIPELINE_ROUTE_CYCLE` | The static route walk visits the same `(product, incoming intent id)` twice on one path. |
 
-Existing codes keep their conditions under `v5_runtime`, including `E_PIPELINE_ROLE_UNRESOLVED` for bound roles and the rule that a synchronous leg must be `same_day`.
+Existing codes keep their conditions, including `E_PIPELINE_SCHEMA_VERSION_INVALID` (allowed set unchanged), `E_PIPELINE_ROLE_UNRESOLVED` for bound roles, and the rule that a synchronous leg must be `same_day`.
 
 ### Warnings (allow run start)
 

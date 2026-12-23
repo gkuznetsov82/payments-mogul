@@ -26,7 +26,7 @@ Prototype sequencing note: Money/Calendar/FX schema work in v2 is documented in 
   - explicit acceptance criteria in a handoff backlog for implementation.
 - Promotion note: transaction pipeline runtime promotion is approved in **ADR-0002** for profiles/configs that declare `pipeline_schema_version: v3_runtime`.
 - Agency boundary note: economic intent generation authority is locked by **ADR-0003**.
-- Topology note: **ADR-0005** (Proposed) redirects consumer spend from the issuer to acceptance channels and introduces the `v5_runtime` gate. Until it is accepted, its sections in this chapter are spec-only.
+- Topology note: **ADR-0005** (Accepted) redirects consumer spend from the issuer to acceptance channels. It replaces the earlier path in place: there is no separate schema gate, and the new semantics execute under `v3_runtime` like the v4 scope before them.
 
 ### Version gates
 
@@ -34,8 +34,7 @@ Prototype sequencing note: Money/Calendar/FX schema work in v2 is documented in 
 |---|---|---|
 | `v1` | Runtime-binding | Agent-owned onboarding/transact adjudication and minimal outputs |
 | `v2_foundations` | Spec-only | Canonical pipeline objects, routing/posting/transfer/fee schema contracts |
-| `v3_runtime` | Runtime-binding | Full transaction-intent -> fees -> postings -> asset transfers execution + invoice-triggered deferred fee collection |
-| `v5_runtime` | Spec-only until **ADR-0005** is accepted, then runtime-binding | Channel-directed spend, chained routing, acceptance ratio, context-resolved roles (see "Channel-directed spend and chained routing") |
+| `v3_runtime` | Runtime-binding | Full transaction-intent -> fees -> postings -> asset transfers execution + invoice-triggered deferred fee collection; since **ADR-0005** also channel-directed spend, chained routing, acceptance ratio and context-resolved roles |
 
 ---
 
@@ -247,9 +246,9 @@ These artifacts formalize the unstructured transaction-pipeline notes and are no
 
 ---
 
-## Channel-directed spend and chained routing (`v5_runtime`)
+## Channel-directed spend and chained routing (ADR-0005)
 
-**Binding:** spec-only until **ADR-0005** is accepted; runtime-binding from then on for configs that declare `pipeline_schema_version: v5_runtime`. Configs that declare `v3_runtime` keep every behavior described above, unchanged.
+**Binding:** runtime-binding (**ADR-0005**, Accepted 2026-12-23). This section **replaces**, for every config, the path in which a Pop transacts with the issuer product and the issuer routes outward. There is no compatibility gate and the earlier behavior is not preserved. Where older text in this chapter disagrees with this section, this section wins.
 
 **Where the rest lives:** agent and product contracts **`31-agents.md`**; config surface **`40-yaml-config.md`**; validation **`50-validation-rules.md`**; event fields **`52-realtime-ui-protocol.md`**; party model **`20-payment-rails.md`**.
 
@@ -276,7 +275,7 @@ Every root intent and every derivative carries a context. The Pop sets it on the
 ### Incoming intent matching
 
 - A product that receives intent `X`, from a Pop or from another product, looks in its own profile for `transaction_intents[].intent_id == X`.
-- The match is exact. The `v3_runtime` convention that treats any `intent_id` containing `refund` as the refund contract does not apply.
+- The match is exact. The earlier convention that treats any `intent_id` containing `refund` as the refund contract is retired.
 - **Match found:** every `destinations[]` leg of that entry is materialized as an outgoing intent and handed to its resolved destination.
 - **No match:** the product is the terminal for that intent. Nothing is forwarded.
 - In both cases the product's own stages run for `X` (see "Stage execution along the path").
@@ -287,10 +286,11 @@ Every root intent and every derivative carries a context. The Pop sets it on the
 - Destination legs are evaluated in the authoring order of `destinations[]`.
 - `routing_completion_mode` keeps its meaning per leg. A synchronous chain completes within the tick; an asynchronous leg is emitted as pending and resolved on or after its value date.
 - Routes must be acyclic. This is checked at config load (**`50-validation-rules.md`**, static route walk).
+- Forwarding needs an executable pipeline. In a config with no `pipeline` section, or with `pipeline_schema_version: v2_foundations`, the channel is the terminal for every `Spend` and `Return`: the channel records the accepted quantity and the instrument product records nothing. Such a config loads with `W_SPEND_ROUTE_MISSES_INSTRUMENT`.
 
 ### Acceptance ratio
 
-Under `v3_runtime`, a synchronous leg either passes or fails as a whole. Under `v5_runtime`, acceptance is a ratio.
+A synchronous leg used to pass or fail as a whole. Acceptance is now a ratio; this refines "Fan-out completion semantics" above.
 
 - Each product that receives an intent returns an **own ratio** in `[0, 1]`:
   - `0` with a reason code when a gate fails (`VENDOR_NOT_OPERATIONAL`, `PRODUCT_NOT_FOUND`, `TRANSACT_CLOSED`),
@@ -333,7 +333,7 @@ Wherever a profile references a role, it may reference the intent context instea
 
 ### Determinism
 
-Pseudo-random draws under `v5_runtime` occur in this order and no other:
+Pseudo-random draws occur in this order and no other:
 
 1. Pops in stable sorted `pop_id` order.
 2. For each Pop, instrument links in sorted `(vendor_id, product_id)` order.
@@ -359,7 +359,7 @@ Not in Stage 1:
 
 - Authorization and clearing as separate messages (Stage 2).
 - Pop own funds, instrument balances, `Load`, `Withdraw`, `Offboard`, lifecycle intents in the pipeline (Stage 3).
-- `MAL`, the terminal sink (not staged yet).
+- `MAL`, the terminal sink (Stage 4), and multi-provider share of wallet (Stage 5).
 - Interchange, merchant discount and settlement between Rest-of-World sinks (**`21-fee-economics.md`**, not yet specified).
 
 ### Planned stages (direction only, non-binding)
@@ -378,15 +378,21 @@ Not in Stage 1:
 - Two separate stocks (**`32-variables-stocks-flows.md`**):
   - the Pop's **own funds**, a macroeconomic stock that no instrument can spend from,
   - the **instrument balance**, held at the issuer as customer funds and seen by the Pop as its available balance.
+- The issuer keeps the instrument balance split per Pop segment and is the authority for it; the Pop observes it.
+- The Pop's own funds are bounded and fed by a simple exogenous income.
 - `Load` moves money from the Pop's own funds to the instrument balance; `Withdraw` moves it back.
-- `Spend` and `Withdraw` cannot exceed the instrument balance.
+- `Load` cannot exceed own funds. `Spend` and `Withdraw` cannot exceed the instrument balance.
 - Seeded customer-funds balances are removed from fixtures.
 
-**Not staged yet — `MAL`.** The terminal sink defined in **`11-scenarios.md`** absorbs the `Transact` intents of pops onboarded to it and draws on their own funds. It is not a channel and is never a routing destination.
+**Stage 4 — `MAL`.** The terminal sink defined in **`11-scenarios.md`** absorbs the `Transact` intents of pops onboarded to it and draws on their own funds. It is not a channel and is never a routing destination. Pop mass is partitioned: a unit of pop is on `MAL` or on a resolved instrument.
+
+**Stage 5 — share of wallet.** Pops may onboard with many providers at once. Spend through an instrument follows what the Pop has loaded onto it; `MAL` takes its share on the same terms.
 
 ---
 
 ## Prototype v1 pipeline subset (agent-owned flow)
+
+**Superseded in part by ADR-0005.** Stages 3 and 4 below describe a Pop transacting with the issuer product. That path is retired: Pop transact requests go to a channel product and reach the issuer along the route (see "Channel-directed spend and chained routing"). Onboarding stages 1 and 2 are unchanged until Stage 3 of ADR-0005.
 
 For `prototype_vendor_pop_v1`, pipeline execution starts only **after** `tick_user_inputs_processed` is complete for tick `T` (**`30-architecture.md`**).
 
