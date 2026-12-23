@@ -282,3 +282,4 @@ Current ADRs:
 - `0002` — Transaction pipeline promoted to `v3_runtime`
 - `0003` — Agent-owned transaction-intent generation; release audit gate
 - `0004` — Pause completes the current tick; intake freeze removed
+- `0005` — **Proposed, not yet accepted.** Channel-directed spend and scheme-mediated routing (`v5_runtime`). Do not implement `v5_runtime` sections of the specs or `77-channel-routing-stage1-handoff.md` until its status is Accepted.
