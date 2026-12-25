@@ -5,6 +5,7 @@
 - **Builds on:** ADR-0002 (pipeline runtime), ADR-0003 (agent-owned intent generation)
 - **Acceptance:** Decisions 1–9 were stated by the project owner on 2026-12-23. Decisions 10–15 were derived by the architect to make them expressible and were accepted by the owner the same day. An earlier draft proposed a `v5_runtime` schema gate; the owner rejected it (decision 8).
 - **Amended 2026-12-23:** `MAL` is Market At Large (owner). Stages 2–5 are specified; decisions 16–31 were derived by the architect for them and await owner review.
+- **Amended 2026-12-24:** owner review of decisions 24, 27 and 31. `Offboard` is an issuer decision, not a pop intent (decisions 1, 13 and 27 changed). Declines for insufficient balance come from the issuer (24 confirmed, with a known limit). Unloaded funds are `MAL`'s share of wallet (31 confirmed).
 
 ## Context
 
@@ -35,7 +36,8 @@ Runtime observations that constrain the change (read from `engine/`, not require
 ### Owner decisions (2026-12-23)
 
 1. **Pop intents are split by counterparty.**
-   - Issuer-directed: `Onboard`, `Offboard`, `Load`, `Withdraw`. `Load` and `Withdraw` also ride a practical rail (bank transfer, acquirer and similar).
+   - Issuer-directed: `Onboard`, `Load`, `Withdraw`. `Load` and `Withdraw` also ride a practical rail (bank transfer, acquirer and similar).
+   - `Offboard` is not a pop intent (owner, 2026-12-24; it was listed here before). Customers leave quietly: they redistribute their spend and withdraw their funds, and rarely bother to offboard. `Offboard` is an issuer policy decision, taken when the issuer sheds clients.
    - Channel-directed: `Spend`. The pop addresses a channel (card-accepting merchant, ATM, QR merchant) and pays with an instrument it holds. A pop can spend at a channel only if it holds an instrument that channel accepts.
    - The pop never emits authorization, capture or clearing.
 
@@ -94,7 +96,7 @@ Runtime observations that constrain the change (read from `engine/`, not require
 13. **Chained routing with exact intent matching.**
     - A routed intent arriving at a product is processed like a root intent: if the product's profile declares that `intent_id`, its destinations are forwarded, to any depth.
     - Matching is by exact `intent_id`. The `refund` substring convention is retired.
-    - The root intents a pop emits have fixed ids: `Spend`, `Return` (Stage 1); `Onboard`, `Offboard`, `Load`, `Withdraw` (Stage 3).
+    - The root intents a pop emits have fixed ids: `Spend`, `Return` (Stage 1); `Onboard`, `Load`, `Withdraw` (Stage 3). `Offboard` (Stage 3) is a root emitted by the issuer (decision 27).
 
 14. **Acceptance ratio through the synchronous path.**
     - Each product on the path returns a ratio in `[0, 1]`: `0` for a closed gate, `1 − friction` for friction classes, `1` otherwise.
@@ -103,9 +105,11 @@ Runtime observations that constrain the change (read from `engine/`, not require
 
 15. **Pop-facing sink class `SinkChannelProduct`.** A Rest-of-World product that accepts `Spend` and `Return` from pops and declares which instrument classes it accepts. Acceptance by instrument class is a Stage 1 simplification.
 
-### Architect-derived decisions for Stages 2–5 (2026-12-23, awaiting owner review)
+### Architect-derived decisions for Stages 2–5 (2026-12-23, owner review in progress)
 
 These make owner decisions 2–7 and 9 implementable. Full contracts are in the numbered chapters; each line here records the choice and why.
+
+Reviewed by the owner on 2026-12-24: 24 (confirmed), 27 (changed), 31 (confirmed). The others await review.
 
 Stage 2 — message patterns:
 
@@ -123,19 +127,27 @@ Stage 3 — issuer-directed intents and balances:
 22. **Instrument balance is a context-scoped value container** at the issuer: a container whose path contains `{ctx.pop}` holds one balance per Pop. Why: decision 4 asks for the issuer to hold the balance per pop segment, and the existing container store, transfer rules and Accounts view then apply unchanged.
 23. **Pop own funds is a transfer endpoint**, `ctx.pop.own_funds`. `Load`, `Withdraw` and redemption on `Offboard` are ordinary asset-transfer rules in the issuer's profile. Why: every money movement stays an authored, visible rule.
 24. **The issuer approves against available balance.** Own ratio for an approval message is `(1 − friction) × min(1, available / requested)`, where available = balance − holds. The Pop does not cap its own demand; declines for insufficient balance are therefore visible as such.
+    - **Confirmed by the owner 2026-12-24:** declines come from the issuer.
+    - Known limit, raised by the owner: the balance is one stock per pop segment, so the whole segment balance must fall short of a tick's demand before any decline appears. The signal is later and sharper than in reality (open question 7).
 25. **Approval needs the instrument.** A spend whose synchronous route does not reach the instrument is rejected. The Stage 1 tolerance for that case is retired.
-26. **Pop funding behavior is a target balance.** Per instrument link: `load_target_amount`, `daily_load`, `daily_withdraw`; per Pop: `own_funds.opening_amount`, `own_funds.daily_income`, `daily_offboard`. Loads together never exceed own funds.
-27. **`Onboard` and `Offboard` are pipeline intents with population as their count.** `Offboard` carries, as its amount, the balance that leaves with that population. Why: card lifecycle legs and per-customer fees become expressible (decision 3), and leaving customers take their money with them.
+26. **Pop funding behavior is a target balance.** Per instrument link: `load_target_amount`, `daily_load`, `daily_withdraw`; per Pop: `own_funds.opening_amount`, `own_funds.daily_income`. Loads together never exceed own funds.
+27. **`Onboard` and `Offboard` are pipeline intents with population as their count. `Offboard` is emitted by the issuer** (changed by the owner 2026-12-24; the first version had the pop emit it at a `daily_offboard` rate).
+    - `Onboard` is emitted by the pop.
+    - `Offboard` is emitted by the issuer's vendor agent for its own instrument, in the vendor's `Onboard()` turn, before any pop onboards.
+    - `Offboard` carries, as its amount, the balance of the customers being offboarded. The issuer's profile returns it to the pop's own funds.
+    - A pop leaves quietly instead: it loads less and withdraws, and from Stage 5 its spend follows its loads elsewhere. Its `onboarded_count` does not fall; those customers stay on the issuer's books, dormant, until the issuer offboards them.
+    - Why: card lifecycle legs and per-customer fees become expressible (decision 3), and shedding customers is the issuer's lever.
+    - Architect-derived part, awaiting review: the policy is a flat rate on the instrument product (`daily_offboard`, default `0`). Choosing which customers to shed, and changing the rate by command, are not specified (open question 8).
 28. **The funding rail is a path sink on a synchronous leg** of `Load` and `Withdraw`. The money itself moves same-day between own funds and the balance; it does not rest on the rail.
 
 Stage 4 — `MAL`:
 
-29. **`MAL` is a built-in singleton agent outside the pipeline.** Population on `MAL` is derived: `pop_count − Σ onboarded_count`. Onboarding draws from it; offboarding returns to it.
+29. **`MAL` is a built-in singleton agent outside the pipeline.** Population on `MAL` is derived: `pop_count − Σ onboarded_count`. Onboarding draws from it; offboarding by an issuer returns to it.
 30. **Own funds are shared per capita between `MAL` mass and resolved mass.** Loads are limited to the resolved share; `MAL` absorbs at most the `MAL` share, at the Pop's own activity and ticket parameters. Why: with exclusive onboarding, a unit of population and its money go together.
 
 Stage 5 — share of wallet:
 
-31. **Spend demand is computed once per Pop and allocated in proportion to funds.** Instrument `i` receives `D × B_i / W`; `MAL` receives `D × F / W`, with `B_i` the available balance, `F` own funds and `W` their sum. Why: this is decision 7 stated as a formula; money the Pop has not loaded anywhere is `MAL`'s share of wallet.
+31. **Spend demand is computed once per Pop and allocated in proportion to funds.** Instrument `i` receives `D × B_i / W`; `MAL` receives `D × F / W`, with `B_i` the available balance, `F` own funds and `W` their sum. Why: this is decision 7 stated as a formula; money the Pop has not loaded anywhere is `MAL`'s share of wallet. **Confirmed by the owner 2026-12-24.**
 
 ### What is retired (decision 8)
 
@@ -149,7 +161,8 @@ Stage 5 — share of wallet:
 
 ### Reading of ADR-0003
 
-- The pop remains the sole generator of root intents. It decides that a spend exists, how much, with which instrument and at which channel.
+- The pop remains the sole generator of consumer root intents. It decides that a spend exists, how much, with which instrument and at which channel.
+- `Offboard` is generated by the issuer's `VendorAgent`, from a rate in product config. ADR-0003 requires root intents to originate in agent classes and keeps behavior coefficients out of pipeline profiles. Both hold.
 - Turning a `Spend` into network messages is **transport**. Under Stage 1 that is a one-to-one relabelling done by routing config.
 - From Stage 2, the choice of message pattern and any behavior parameter attached to it (capture rate, capture delay) belong to the **channel product class** and its product config. They must not appear as coefficients in `pipeline.pipeline_profiles[]`.
 - No exception to ADR-0003 is taken.
@@ -160,13 +173,13 @@ Stage 5 — share of wallet:
 |---|---|---|
 | 1 | Channel links, intent context, context roles, chained routing, acceptance ratio, `SinkChannelProduct`; `Spend` and `Return` as one synchronous same-day chain; old path retired; configs and fixtures migrated | Specified in `31`, `33`, `40`, `50`, `52`; handoff in `77` |
 | 2 | Message pattern owned by the channel class: authorization as the synchronous chain on the day of the spend, clearing as a later chain submitted by the channel; holds at the issuer | Specified in `20`, `30`, `31`, `33`, `40`, `50`, `52`; handoff in `78` |
-| 3 | `Load`, `Withdraw`, `Offboard`; pop own funds with exogenous income; instrument balance at the issuer per pop segment; `Onboard`/`Offboard` as pipeline intents; funding-rail sink; seeded customer funds removed | Specified in `20`, `30`, `31`, `32`, `33`, `40`, `41`, `50`, `52`; handoff in `79` |
+| 3 | `Load`, `Withdraw`; issuer-emitted `Offboard`; pop own funds with exogenous income; instrument balance at the issuer per pop segment; `Onboard`/`Offboard` as pipeline intents; funding-rail sink; seeded customer funds removed | Specified in `20`, `30`, `31`, `32`, `33`, `40`, `41`, `50`, `52`; handoff in `79` |
 | 4 | `MAL` terminal sink; exclusive partition of pop mass across `MAL` and resolved instruments | Specified in `11`, `31`, `32`, `40`, `50`, `52`; handoff in `80` |
 | 5 | Multi-provider onboarding; spend follows `Load`; `MAL` takes share of wallet like any provider | Specified in `11`, `31`, `32`, `40`, `50`, `52`; handoff in `81` |
 
 Stages are delivered in order. A stage is implemented only after the one before it is delivered, and each replaces earlier contracts in place (decision 8).
 
-Tick method order stays `["Onboard", "Transact"]` through all stages. Lifecycle intents run in `Onboard()`, `Offboard` before `Onboard`. In `Transact()`, vendors submit due clearings first; then each Pop runs, in fixed order: income, `Load`, `Spend` and `Return`, `Withdraw`, absorption by `MAL`.
+Tick method order stays `["Onboard", "Transact"]` through all stages. Lifecycle intents run in `Onboard()`: issuers emit `Offboard` in the vendor turn, then Pops emit `Onboard`. In `Transact()`, vendors submit due clearings first; then each Pop runs, in fixed order: income, `Load`, `Spend` and `Return`, `Withdraw`, absorption by `MAL`.
 
 ## Consequences
 
@@ -179,7 +192,7 @@ Tick method order stays `["Onboard", "Transact"]` through all stages. Lifecycle 
 - **Tradeoff:** Existing configs, fixtures and the tests that assert the old path are rewritten in Stage 1. Trajectories recorded before Stage 1 are not reproducible afterwards.
 - **Tradeoff:** Intermediate stages carry known simplifications: seeded customer funds until Stage 3, no authorization hold until Stage 2, exclusive onboarding until Stage 5.
 - **Tradeoff:** Each stage rewrites the shipped configs and the trajectories recorded before it. Stage 3 in particular changes every spend number, because balances start to limit spending.
-- **Known simplifications that remain after Stage 5:** no authorization expiry or reversal; refunds are generated in the tick of the spend, on the authorized quantity; funding is same-day; a short balance is served in channel order, not apportioned; `MAL` has no attractiveness model of its own.
+- **Known simplifications that remain after Stage 5:** no authorization expiry or reversal; refunds are generated in the tick of the spend, on the authorized quantity; funding is same-day; a short balance is served in channel order, not apportioned; `MAL` has no attractiveness model of its own; the instrument balance is one stock per pop segment, so declines for insufficient balance appear late; offboarding is a flat rate; under exclusive onboarding (Stage 4 only) a pop cannot leave an instrument quietly for `MAL`.
 - **Not addressed here:** interchange, merchant discount and settlement between path sinks. These belong to `21-fee-economics.md`. Until they exist the issuer earns no interchange.
 
 ## Open questions
@@ -190,8 +203,10 @@ Tick method order stays `["Onboard", "Transact"]` through all stages. Lifecycle 
 | 2 | Should acceptance be by scheme brand rather than instrument class? | Class for Stage 1; revisit when a second scheme exists. |
 | 3 | ATM cash-out and `Withdraw` overlap. | ATM cash-out is channel-directed (`Spend` at an ATM channel). `Withdraw` is issuer-directed redemption over a payout rail. |
 | 4 | Refund volume basis: `31-agents.md` says share of the **prior** tick's purchases; the runtime uses the **same** tick's realised purchases. | `Return` keeps runtime parity: same tick, realised `Spend`. |
-| 5 | Should a Pop limit its own spend attempts to the balance it sees, instead of being declined by the issuer? | No (decision 24): declines for insufficient balance are a real signal for the issuer. |
-| 6 | In Stage 5, is unloaded money `MAL`'s share of wallet, or should `MAL` have its own attractiveness parameter? | Unloaded money is `MAL`'s share (decision 31). A parameter can be added when provider attractiveness is modeled. |
+| 5 | Should a Pop limit its own spend attempts to the balance it sees, instead of being declined by the issuer? | **Closed 2026-12-24:** no. Declines come from the issuer (owner). |
+| 6 | In Stage 5, is unloaded money `MAL`'s share of wallet, or should `MAL` have its own attractiveness parameter? | **Closed 2026-12-24:** unloaded money is `MAL`'s share (owner). A parameter can be added when provider attractiveness is modeled. |
+| 7 | With one balance per pop segment, declines for insufficient balance appear only when the whole segment balance is nearly drained. Should balances be spread within a segment? | Not modeled. Direction if wanted: a dispersion parameter on the pop's instrument link, so that the approved share falls smoothly as the average balance per customer falls toward the average ticket. |
+| 8 | How does an issuer choose whom and when to offboard? | A flat `daily_offboard` rate in product config. Later: selection by dormancy or profitability, and a player command. |
 
 ## Follow-ups
 
@@ -204,5 +219,5 @@ Tick method order stays `["Onboard", "Transact"]` through all stages. Lifecycle 
 | 5 | Stage 4 and Stage 5 specs (`MAL`; share of wallet) | Architect | Closed 2026-12-23: specified; handoffs `80-market-at-large-stage4-handoff.md`, `81-share-of-wallet-stage5-handoff.md` |
 | 6 | Interchange and merchant discount in `21-fee-economics.md` | Architect | Open |
 | 7 | Rewrite the pre-ADR narrative in `31`, `33` and `40` that still describes the retired path (currently marked superseded) | Architect | After 2 |
-| 8 | Owner review of decisions 16–31 | Project owner | Open |
+| 8 | Owner review of decisions 16–31 | Project owner | Reviewed 2026-12-24: 24, 27, 31. Open: 16–23, 25, 26, 28–30 |
 | 9 | Implementation of Stages 2–5 against handoffs `78`–`81`, in order | Claude | Open; each after the stage before it |
