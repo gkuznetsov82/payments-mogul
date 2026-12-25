@@ -17,7 +17,7 @@ Stage 4 uses exclusive onboarding: a unit of population is on `MAL` or on exactl
 
 - A built-in `MarketAtLarge` agent, one per world, with optional `world.mal` naming.
 - `MAL` mass as a derived quantity of each Pop.
-- Exclusive onboarding: onboard requests limited by `MAL` mass; offboarded mass returns to `MAL`.
+- Exclusive onboarding: onboard requests limited by `MAL` mass; population offboarded by an issuer returns to `MAL`.
 - Per-capita split of own funds into a load limit and a `MAL` limit.
 - The `MAL` pass at the end of each Pop's `Transact()`.
 - Validation, event and snapshot fields, View A additions.
@@ -76,7 +76,7 @@ Observations from reading `engine/` before Stage 1 was implemented. Earlier stag
 
 4. For every Pop and every committed tick, `mal_count = pop_count − Σ onboarded_count`, and `Σ onboarded_count <= pop_count`.
 5. Onboard requests of one `Onboard()` call never exceed the `MAL` mass at the start of that call. With two instruments whose requests together exceed it, both are scaled by the same factor.
-6. Offboarded population appears in `mal_count` in the same tick. It cannot onboard elsewhere in the same call.
+6. Population that an issuer offboards appears in `mal_count` in the same tick, and is part of the `MAL` mass that limits that tick's onboard requests. A Pop that only stops loading stays on its instrument.
 
 ### Funds
 

@@ -1,22 +1,24 @@
 # Funding and Balances Stage 3 Handoff
 
-**Status:** Ready for implementation once Stage 2 (`78-message-patterns-stage2-handoff.md`) is delivered. Rests on **ADR-0005** decisions 22–28, which the architect derived and the owner has not yet reviewed; if the owner amends them, this note is updated before work starts.
+**Status:** Ready for implementation once Stage 2 (`78-message-patterns-stage2-handoff.md`) is delivered. Rests on **ADR-0005** decisions 22–28, derived by the architect. The owner reviewed 24 and 27 on 2026-12-24 and this note reflects that review; 22, 23, 25, 26 and 28 await review, and if the owner amends them this note is updated before work starts.
 **Binding level:** Process-binding handoff; behavior is governed by chapters `20`, `30`, `31`, `32`, `33`, `40`, `41`, `50`, `51`, `52` and `60`.
 
 ## Problem
 
-After Stage 2 the issuer's customer funds are a seeded 100,000,000.00 that nothing replenishes, and spending is limited by nothing. Pops have no money of their own. Onboarding never enters the pipeline, so nothing can be charged on it, and customers never leave.
+After Stage 2 the issuer's customer funds are a seeded 100,000,000.00 that nothing replenishes, and spending is limited by nothing. Pops have no money of their own. Onboarding never enters the pipeline, so nothing can be charged on it, and an issuer cannot shed customers.
 
-Stage 3 gives the Pop its own funds and an income, lets it load and withdraw, and makes the instrument balance held at the issuer the limit on spending. It also turns `Onboard` and a new `Offboard` into pipeline intents.
+Stage 3 gives the Pop its own funds and an income, lets it load and withdraw, and makes the instrument balance held at the issuer the limit on spending. It also turns `Onboard` into a pipeline intent and adds `Offboard`, the issuer's decision to shed customers.
 
 The owner's rule (ADR-0005 decision 4): the Pop's own funds and the instrument balance are **different stocks**. The issuer holds the balance, per Pop, and is the authority for it. The Pop only observes it.
+
+The owner's rule on leaving (2026-12-24): customers leave quietly, by moving their spend and withdrawing their funds. They do not offboard. `Offboard` is an issuer policy decision.
 
 **Stage 3 replaces Stage 1 and Stage 2 rules in place** (ADR-0005 decision 8; `CLAUDE.md` "No backward compatibility").
 
 ## Scope
 
 - Pop own funds with exogenous income.
-- Issuer-directed roots `Load`, `Withdraw`, `Onboard`, `Offboard` through the pipeline.
+- Pop-emitted roots `Load`, `Withdraw` and `Onboard`, and the issuer-emitted root `Offboard`, through the pipeline.
 - Context-scoped value containers (one balance per Pop) and the instrument's `balance_container_ref`.
 - `ctx.pop.own_funds` as an asset-transfer endpoint.
 - Available balance (balance − holds) as a factor of the issuer's approval ratio.
@@ -46,7 +48,7 @@ Read first:
 - The opening balance of the issuer's customer-funds container, in every shipped config and fixture.
 - Spend that no balance limits.
 - Acceptance of a `Spend` whose synchronous route does not reach the instrument (Stage 1 handoff, criterion 4). Such a spend is rejected.
-- `ActionOutcome.intent_kind` values other than the six root ids.
+- `ActionOutcome.intent_kind` values other than the five Pop-emitted root ids.
 - Any test that asserts one of the above. Rewrite it, or delete it when the behavior it covered no longer exists.
 
 Do not add a schema value, a config flag, a fallback branch or a shim that keeps any of this reachable. In particular, a Pop without `own_funds` is a config error, not a Pop with unlimited money.
@@ -60,7 +62,7 @@ Do not add a schema value, a config flag, a fallback branch or a shim that keeps
 - Fee, settlement-demand, invoice and posting semantics.
 - Tick lifecycle, agent method order, command and pause semantics. No third agent method is added.
 - Determinism contract. Stage 3 adds no pseudo-random draw, and the balance never changes how many draws are made.
-- ADR-0003: only the Pop originates `Load`, `Withdraw`, `Onboard` and `Offboard`. Pop behavior parameters live on the Pop, not in profiles.
+- ADR-0003: only the Pop originates `Load`, `Withdraw` and `Onboard`; only the issuer's vendor agent originates `Offboard`. Behavior parameters live on the Pop or on the product that owns the behavior, never in profiles.
 
 ## Notes on the current engine
 
@@ -70,6 +72,7 @@ Observations from reading `engine/` before Stage 1 was implemented. Earlier stag
 - `try_debit` is all-or-nothing and returns `INSUFFICIENT_FUNDS`, `INSUFFICIENT_FUNDS_PROJECTED` or `CONTAINER_NOT_REGISTERED`.
 - `PipelineExecutor._maybe_transfer` supports transfers between two containers of one product only. Cross-product movement exists only in the settlement-payment path.
 - Opening balances are read from `pipeline_role_bindings.value_container_balances`.
+- `VendorAgent.Onboard()` does nothing today. It runs before any Pop's `Onboard()`.
 - `GenericPop.Onboard()` calls the vendor handler directly. Onboarding outcomes are not routed, and the executor runs after `model.step()`.
 - Onboarding attempts are `pop_count × daily_onboard`, capped by `pop_count − onboarded_count` per link.
 - `PopConfig.daily_transact_amount` already accepts a scalar or a money object `{amount, currency}`.
@@ -106,16 +109,16 @@ Observations from reading `engine/` before Stage 1 was implemented. Earlier stag
 
 ### Withdraw
 
-18. A `Withdraw` is requested for `available balance × daily_withdraw`. An accepted `Withdraw` moves its amount from the Pop's balance to its own funds.
+18. A `Withdraw` is requested for `available balance × daily_withdraw`. An accepted `Withdraw` moves its amount from the Pop's balance to its own funds. A Pop with `daily_load` of zero and `daily_withdraw` above zero empties its balance and stops spending through the instrument, while its `onboarded_count` stays unchanged.
 
 ### Lifecycle intents
 
 19. `Onboard` is a root intent: a root event at the instrument and one event per forwarded leg. Its count is population and its amount is zero. Onboarding friction draws are made in the same order as in Stage 2.
 20. With the processor's transacting closed and an `Onboard` leg to the processor, onboarding fails with `SYNC_SUBDEP_FAILED:` and the processor's reason.
 21. A `count_cost` fee at the processor, triggered by the card-issue leg, bills the issuer once per onboarded unit.
-22. `Offboard` is requested for `onboarded_count × daily_offboard`, before `Onboard`, both from the stocks at the start of the call. The accepted count lowers `onboarded_count`.
-23. An accepted `Offboard` moves `available balance × offboard count / onboarded_count` from the Pop's balance to its own funds.
-24. `CloseOnboarding` on the instrument stops `Onboard` and does not stop `Offboard`.
+22. An instrument with `daily_offboard` of `d` emits, in its vendor's `Onboard()` and before any Pop onboards, one `Offboard` root per Pop with onboarded stock, for `onboarded_count × d`. The accepted count lowers that Pop's `onboarded_count` and the product's onboarded counter. No Pop ever emits `Offboard`, and no `action_outcome` is produced for it.
+23. An accepted `Offboard` moves `available balance × offboard count / onboarded_count` from that Pop's balance to its own funds.
+24. `CloseOnboarding` on the instrument stops `Onboard` and does not stop `Offboard`. A vendor that is not operational offboards nobody. With `daily_offboard` of zero, no `Offboard` is ever emitted.
 
 ### Conservation
 
@@ -125,7 +128,7 @@ Observations from reading `engine/` before Stage 1 was implemented. Earlier stag
 ### Determinism and observability
 
 27. Same seed, same config, same command stream gives an identical trajectory, including with two Pops and two instruments that compete for one Pop's own funds.
-28. `action_outcome.intent_kind` is one of the six root ids; `action_type` stays `Onboard` or `Transact`.
+28. `action_outcome.intent_kind` is one of the five Pop-emitted root ids; `action_type` stays `Onboard` or `Transact`.
 29. Events and snapshots carry the fields in `52` §Stage 3.
 30. Counts are integers and amounts are at `amount_scale_dp` on every new field. Own funds and balances keep float precision internally.
 
@@ -144,7 +147,10 @@ Observations from reading `engine/` before Stage 1 was implemented. Earlier stag
 
 - `MAL` (Stage 4, handoff `80`) and share of wallet (Stage 5, handoff `81`). In Stage 3 nothing outside resolved instruments absorbs own funds.
 - Value-dated funding, money resting on the funding rail, settlement of the rail.
-- Interest, overdraft, balance limits, dormancy.
+- Interest, overdraft, balance limits, dormancy rules.
+- Closure of an instrument by the customer. Customers leave quietly.
+- Selection of which customers the issuer offboards, and a run-time command that changes `daily_offboard` (ADR-0005 open question 8).
+- A spread of balances within a Pop segment. Declines for insufficient balance appear only when the segment's whole available balance is short (ADR-0005 open question 7).
 - Fair apportioning of a short balance across several channels in one tick.
 - ATM cash-out as a route for `Withdraw`.
 - Ledger postings for `Load` and `Withdraw`. A profile may author them; none is required.

@@ -1,6 +1,6 @@
 # Share of Wallet Stage 5 Handoff
 
-**Status:** Ready for implementation once Stage 4 (`80-market-at-large-stage4-handoff.md`) is delivered. Rests on **ADR-0005** decision 31, which the architect derived and the owner has not yet reviewed; if the owner amends it, this note is updated before work starts.
+**Status:** Ready for implementation once Stage 4 (`80-market-at-large-stage4-handoff.md`) is delivered. Rests on **ADR-0005** decision 31, which the owner confirmed on 2026-12-24.
 **Binding level:** Process-binding handoff; behavior is governed by chapters `11`, `20`, `30`, `31`, `32`, `40`, `41`, `50`, `52` and `60`.
 
 ## Problem
@@ -76,6 +76,7 @@ Orientation only. By the time this stage starts, Stages 1–4 will have rewritte
 7. With `W` of zero, no `Spend` is emitted and `MAL` absorbs nothing.
 8. Raising one instrument's `load_target_amount`, all else equal, raises its share of the Pop's spend in the following ticks and lowers the shares of the other instrument and of `MAL`.
 9. Each instrument's allocation is split over channels by `spend_share` as before, and `Return` follows accepted `Spend` as before.
+   - A Pop that stops loading one instrument and withdraws from it sends that spend to its other instrument and to `MAL` in the following ticks, with `onboarded_count` unchanged.
 
 ### Conservation, determinism and observability
 
@@ -98,7 +99,7 @@ Orientation only. By the time this stage starts, Stages 1–4 will have rewritte
 ## Out of scope
 
 - A model of why a Pop prefers one provider: pricing, rewards, marketing, perceived cost. Share of wallet is driven only by the authored load parameters.
-- An attractiveness parameter for `MAL`. Unloaded own funds are `MAL`'s share of wallet (ADR-0005 open question 6).
+- An attractiveness parameter for `MAL`. Unloaded own funds are `MAL`'s share of wallet (ADR-0005 decision 31, confirmed by the owner).
 - A second scheme or a second processor; acceptance by scheme brand.
 - Interchange, merchant discount, and settlement between Rest-of-World sinks.
 - Player control of the second issuer. It runs on its config.
