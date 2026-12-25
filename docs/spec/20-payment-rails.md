@@ -102,7 +102,8 @@ From Stage 2 the pattern is a property of the channel product (`message_pattern`
 
 - **Dual message.** The authorization is answered the same day and reserves the money at the issuer. The clearing follows after the channel's capture delay and moves the money. Some authorizations are never cleared (`capture_rate`).
 - **Single message.** One financial message both approves and moves the money.
-- A refund is one message under every pattern.
+- A refund follows the channel's pattern. At a dual-message channel it is authorized and then cleared, like a purchase. Its authorization can be declined, for example when the card is closed.
+- Capture is the channel's decision, not the consumer's.
 
 Not modeled: authorization expiry, reversals, partial and multiple captures, offline approval.
 
@@ -114,6 +115,7 @@ Money enters and leaves an instrument over a practical rail: bank transfer, card
 - If the rail is closed, the load or withdrawal fails and the money stays where it was.
 - The rail may charge the issuer per load or per withdrawal.
 - Simplification: the money moves between the pop's own funds and the instrument balance on the same day. It does not rest on the rail, and the rail's own settlement is not modeled.
+- One sink stands in for all rails for now. Actual rails are planned for later releases (ideation: `unstructured-notes/Funding-Rails-2026-12-24.md`, non-authoritative).
 - Not modeled: ATM cash-out as a withdrawal route (**ADR-0005**, open question 3), reloads at merchants, value-dated funding.
 
 ### Terminal sink: `MAL` (Stages 4 and 5)

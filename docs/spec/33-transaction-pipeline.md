@@ -375,20 +375,25 @@ Not specified in any stage yet:
 
 ### Stage 2 — message patterns (handoff `78`)
 
-**Replaces:** "Stage 1 scope: single clearing message" above, and the rule that issuer friction is keyed on `root_kind`.
+**Replaces:** "Stage 1 scope: single clearing message" above, and the rule that issuer friction is keyed on `root_kind` alone.
 
 #### Channel messages
 
 - A channel does not look up the Pop's root id in its profile. It first turns the root into one or more **channel messages**. Each message is then matched and forwarded like any incoming intent (see "Incoming intent matching").
 - Which messages a channel produces, and when, is decided by the channel product's `message_pattern` (**`31-agents.md`**). This is product behavior. It never appears in `pipeline.pipeline_profiles[]`.
+- The pattern applies to **both** roots. At a dual-message channel a `Return` is authorized and then cleared, exactly like a `Spend`.
+  - Owner, 2026-12-24: in the card schemes a refund is dual message. It needs an authorization and a clearing, and the authorization can be declined, for example when the card is closed.
 
 | Root | Channel `message_pattern` | Message id (matched in the channel's profile) | `message_kind` | Produced |
 |---|---|---|---|---|
 | `Spend` | `single_message` | `Spend` | `financial` | in the tick of the `Spend` |
 | `Spend` | `dual_message` | `Spend-Authorization` | `authorization` | in the tick of the `Spend` |
 | `Spend` | `dual_message` | `Spend-Clearing` | `clearing` | `capture_delay_days` ticks later |
-| `Return` | any | `Return` | `refund` | in the tick of the `Return` |
+| `Return` | `single_message` | `Return` | `financial` | in the tick of the `Return` |
+| `Return` | `dual_message` | `Return-Authorization` | `authorization` | in the tick of the `Return` |
+| `Return` | `dual_message` | `Return-Clearing` | `clearing` | `capture_delay_days` ticks later |
 
+- `message_kind` names the step. `root_kind` (`Spend` or `Return`) names the direction. Rules below that depend on both say so.
 - Message ids are fixed and reserved. No `outgoing_intent_id` may equal a message id or a root id.
 - A message is a derivative of its root: same `root_intent_id`, same context. It is transport, not a new economic intent (**ADR-0003**, **ADR-0005**).
 - The root is still emitted once, as `original_incoming` with the root id. Legs forwarded from a message carry the message id as `parent_intent_id`.
@@ -397,7 +402,7 @@ Not specified in any stage yet:
 
 | Field | Meaning |
 |---|---|
-| `message_kind` | `financial`, `authorization`, `clearing` or `refund`. Set by the channel, copied unchanged by every hop. Absent on intents of roots that no channel handles. |
+| `message_kind` | `financial`, `authorization` or `clearing`. Set by the channel, copied unchanged by every hop. Absent on intents of roots that no channel handles. |
 | `root_tick_id` | The tick in which the Pop emitted the root. |
 
 - `root_intent_id` now identifies **one root instance**. It is deterministic and unique per root tick, Pop, instrument, origin product and root kind.
@@ -405,58 +410,67 @@ Not specified in any stage yet:
 
 #### Authorization chain
 
-- Runs synchronously in the tick of the `Spend`.
-- It alone decides the `Spend`. Path ratio and accepted quantity are computed as in "Acceptance ratio", over the authorization chain. The accepted quantity is the **authorized quantity** and is what the Pop receives.
-- Every product on the chain records the authorized quantity in its authorized counters, not in its successful counters (**`31-agents.md`**).
+- Runs synchronously in the tick of the root, for a `Spend` and for a `Return` alike.
+- It alone decides the root. Path ratio and accepted quantity are computed as in "Acceptance ratio", over the authorization chain. The accepted quantity is the **authorized quantity** and is what the Pop receives.
 - An authorization moves no money by itself. A profile rule moves money or accrues a fee at authorization time only if it is triggered by an authorization intent id.
-- The instrument product opens a hold for the authorized amount (**`31-agents.md`**).
+- For a `Spend`:
+  - every product on the chain records the authorized quantity in its authorized counters, not in its successful counters (**`31-agents.md`**),
+  - the instrument product opens a hold for the authorized amount.
+- For a `Return`: no transact counter changes and no hold is opened. Nothing is reserved for a refund.
 - The channel records an **open authorization**: the context, the authorized quantity and `capture_due_tick = root_tick_id + capture_delay_days`.
 
 #### Clearing chain
 
-- The channel submits the clearing in the first tick `>= capture_due_tick`, in the `Transact` phase, before any Pop transacts in that tick (**`30-architecture.md`**).
-- Quantity: authorized count and authorized amount, each multiplied by the channel's `capture_rate`.
-- The clearing also carries the authorization quantity it closes (`authorized_txn_count`, `authorized_amount`), so the instrument product can release the hold in full.
+- The channel, not the Pop, decides to capture. It submits the clearing in the first tick `>= capture_due_tick`, in the `Transact` phase, before any Pop transacts in that tick (**`30-architecture.md`**).
+- Quantity:
+  - `Spend`: authorized count and authorized amount, each multiplied by the channel's `capture_rate`.
+  - `Return`: the authorized quantity in full. `capture_rate` does not apply to refunds.
+- The clearing also carries the authorization quantity it closes (`authorized_txn_count`, `authorized_amount`), so the instrument product can release a `Spend` hold in full.
 - It is a synchronous chain inside its own tick. It does not use `routing_completion_mode: asynchronous`; that mechanism is unchanged and unused here.
 - Own ratio of every product for a `clearing` message is `1` when its gates are open and `0` otherwise. No friction and no balance check apply. The path ratio is therefore `0` or `1`.
-- **Path ratio 1:** every product commits the cleared quantity to its successful counters and runs its stages; the channel closes the open authorization.
+- **Path ratio 1:** every product runs its stages with the cleared quantity; for a `Spend`, every product also commits that quantity to its successful counters. The channel closes the open authorization.
 - **Path ratio 0:** nothing is committed anywhere. The clearing stays open and is submitted again in the next tick. Each attempt emits `rejected` events with the reason.
 - **Zero cleared quantity** (`capture_rate` of `0`): the clearing is still submitted. If its path ratio is `1`, the hold is released and the open authorization is closed; no counter changes and no stage runs.
 - A clearing produces no `action_outcome`. The Pop already has its answer.
 
-#### Single message and returns
+#### Single message
 
-- Under `single_message`, a `Spend` is one `financial` message. One synchronous chain both decides the spend and moves the money. This is the Stage 1 behavior.
-- A `Return` is one `refund` message under every pattern. It is stopped only by gates.
+- Under `single_message`, a `Spend` or a `Return` is one `financial` message. One synchronous chain both decides the root and moves the money. This is the Stage 1 behavior.
 
-#### What applies to each message kind
+#### What applies to each message
 
-| `message_kind` | Friction (classes that have it) | Counters | Hold at the instrument |
-|---|---|---|---|
-| `financial` | applied | successful | none |
-| `authorization` | applied | authorized | opened for the authorized amount |
-| `clearing` | not applied | successful | released for the authorization it closes |
-| `refund` | not applied | none | none |
+| `root_kind` | `message_kind` | Friction (classes that have it) | Transact counters | Hold at the instrument |
+|---|---|---|---|---|
+| `Spend` | `financial` | applied | successful | none |
+| `Spend` | `authorization` | applied | authorized | opened for the authorized amount |
+| `Spend` | `clearing` | not applied | successful | released for the authorization it closes |
+| `Return` | `financial` | not applied | none | none |
+| `Return` | `authorization` | not applied | none | none |
+| `Return` | `clearing` | not applied | none | none |
 
 - This table replaces the Stage 1 rule "friction is applied when `root_kind` is `Spend`".
-- A product draws friction at most once per root: on its `authorization` or on its `financial` message.
+- A product draws friction at most once per `Spend` root: on its `authorization` or on its `financial` message.
+- A `Return` is never reduced by friction. Its approval message (`authorization` or `financial`) is declined only by gates.
+  - A product on its route that is closed or not operational, the instrument included, rejects the refund. This is how "the card is closed" is expressed.
+  - The Pop sees the rejection in the tick of the `Return`, and no clearing follows.
 
 #### Stage execution
 
 - The trigger pool of a chain holds the intent ids of that chain only.
 - Rules triggered by authorization ids run in the authorization tick with the authorized quantity. Rules triggered by clearing ids run in the clearing tick with the cleared quantity.
 - Accrual dates of fees and settlement demands follow the tick of the chain that triggered them.
+- At a dual-message channel a refund therefore reaches the cardholder, and reverses scheme settlement, when it clears, not when it is authorized.
 
 #### Determinism
 
-- Clearing submissions are ordered by channel `vendor_id`, channel `product_id`, `root_tick_id`, `pop_id`, instrument `vendor_id`, instrument `product_id`.
-- A clearing chain makes no pseudo-random draw.
+- Clearing submissions are ordered by channel `vendor_id`, channel `product_id`, `root_tick_id`, `pop_id`, instrument `vendor_id`, instrument `product_id`, then `Spend` before `Return`.
+- A clearing chain makes no pseudo-random draw. No message of a `Return` makes one.
 - The draw order in "Determinism" above is otherwise unchanged.
 
 #### Not in Stage 2
 
 - Authorization expiry, reversals as separate messages, partial or multiple captures, capture above the authorized amount.
-- Authorization of refunds.
+- Friction on refund authorizations, and pending credits shown to the cardholder before a refund clears.
 - Spend limited by balance. The hold is recorded from Stage 2 and starts to limit spending in Stage 3.
 
 ### Stage 3 — issuer-directed intents and balances (handoff `79`)
@@ -508,7 +522,7 @@ A complete issuer profile authors these asset-transfer rules:
 | `Load` | `ctx.pop.own_funds` | balance container |
 | `Withdraw` | balance container | `ctx.pop.own_funds` |
 | purchase intent of kind `financial` or `clearing` | balance container | issuer settlement container |
-| refund intent | issuer settlement container | balance container |
+| refund intent of kind `financial` or `clearing` | issuer settlement container | balance container |
 
 - These are ordinary profile rules. Nothing moves unless a rule says so.
 - Validation warns when an instrument has a balance container but no `Load` rule that funds it (**`50-validation-rules.md`**).
@@ -516,11 +530,11 @@ A complete issuer profile authors these asset-transfer rules:
 #### Available balance and the approval rule
 
 - **Available balance** of a Pop at an instrument = its balance in the balance container − the amount of its open authorizations.
-- For `authorization` and `financial` messages, the instrument's own ratio is `(1 − friction) × min(1, available balance / requested amount)`. When the requested amount is zero the second factor is `1`.
+- For `authorization` and `financial` messages of a `Spend`, the instrument's own ratio is `(1 − friction) × min(1, available balance / requested amount)`. When the requested amount is zero the second factor is `1`.
 - When the balance alone makes the ratio zero, the reason code is `INSUFFICIENT_BALANCE`.
 - Known limit (**ADR-0005**, open question 7): the balance is one stock per Pop segment. A decline for insufficient balance therefore appears only when the segment's whole available balance falls short of one tick's demand. In reality some customers run dry while others do not, so the real signal is earlier and smoother. A spread of balances within a segment is not modeled.
-- `clearing` is not checked against the balance; its authorization already reserved the money. `refund` is not checked.
-- **Approval needs the instrument.** An `authorization` or `financial` message whose synchronous route does not include the instrument product has path ratio `0`, reason `INSTRUMENT_NOT_ON_ROUTE`.
+- `clearing` is not checked against the balance; its authorization already reserved the money. No message of a `Return` is checked.
+- **Approval needs the instrument.** An `authorization` or `financial` message of a `Spend` whose synchronous route does not include the instrument product has path ratio `0`, reason `INSTRUMENT_NOT_ON_ROUTE`.
   - This replaces the bullet under "Chained routing" about configs with no executable pipeline. Such a config still loads; its Pops onboard but cannot load or spend.
 - An instrument with no balance container has a balance of zero for every Pop: every `Load` is rejected with `NO_BALANCE_CONTAINER` and every spend with `INSUFFICIENT_BALANCE`.
 
@@ -535,12 +549,13 @@ A complete issuer profile authors these asset-transfer rules:
 - `Onboard` phase: Pops in sorted order; instrument links in sorted order; one `Onboard` each.
 - `Transact` phase, per Pop: income; `Load` for every instrument link; `Spend` and `Return` per instrument and channel; `Withdraw` for every instrument link.
 - No new pseudo-random draw is introduced. Onboarding friction is drawn at `Onboard`, as before.
-- The instrument draws transaction friction for an `authorization` or `financial` message whenever its gates are open, whatever the balance. The balance never changes how many draws are made.
+- The instrument draws transaction friction for an `authorization` or `financial` message of a `Spend` whenever its gates are open, whatever the balance. The balance never changes how many draws are made.
 
 #### Not in Stage 3
 
 - `MAL` (Stage 4) and share of wallet (Stage 5).
 - Value-dated funding (a load that lands the next day), interest, overdraft.
+- Actual funding rails. One sink stands in for all of them (ideation: `unstructured-notes/Funding-Rails-2026-12-24.md`, non-authoritative).
 - A spread of balances within a Pop segment.
 - `Offboard`. Customers leave quietly, and issuer offboarding is not specified yet (**ADR-0005**, open question 8). Nothing lowers `onboarded_count`.
 - Fair apportioning of a short balance across several channels in one tick. Intents are adjudicated in order, so earlier ones are served first.

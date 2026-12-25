@@ -1211,20 +1211,22 @@ What the example deliberately leaves out:
 
 - `message_pattern` (`string`, required) - `single_message` or `dual_message`.
 - `capture_delay_days` (`integer`, `>= 1`) - required for `dual_message`; not allowed for `single_message`.
-- `capture_rate` (`float`, `0..1`, default `1.0`) - allowed for `dual_message` only.
+- `capture_rate` (`float`, `0..1`, default `1.0`) - allowed for `dual_message` only. Applies to `Spend`; refunds are cleared in full.
 
 Reserved channel message ids (**`33-transaction-pipeline.md`** §Channel messages):
 
 - `Spend-Authorization`
 - `Spend-Clearing`
+- `Return-Authorization`
+- `Return-Clearing`
 
 Rules for an author:
 
-- A channel profile is matched against message ids. A `dual_message` channel needs `transaction_intents[]` entries for `Spend-Authorization`, `Spend-Clearing` and `Return`. A `single_message` channel needs `Spend` and `Return`.
-- One profile may carry all four entries and be shared by channels of both patterns.
+- A channel profile is matched against message ids. A `dual_message` channel needs `transaction_intents[]` entries for `Spend-Authorization`, `Spend-Clearing`, `Return-Authorization` and `Return-Clearing`. A `single_message` channel needs `Spend` and `Return`.
+- One profile may carry all six entries and be shared by channels of both patterns.
 - Message patterns and capture parameters are never authored in `pipeline.pipeline_profiles[]`.
 - An `outgoing_intent_id` must not equal a reserved message id or a Pop-emitted root id.
-- Rules that should run when money moves are triggered by clearing intent ids. Rules that should run at approval are triggered by authorization intent ids.
+- Rules that should run when money moves are triggered by clearing intent ids. Rules that should run at approval are triggered by authorization intent ids. This holds for purchases and for refunds.
 
 Illustrative fragment (card merchant, dual message):
 
@@ -1244,18 +1246,27 @@ pipeline:
             - destination_role: "acquirer_product"
               outgoing_intent_id: "Purchase-Presentment"
               routing_completion_mode: "synchronous"
-        - intent_id: "Return"
+        - intent_id: "Return-Authorization"
+          destinations:
+            - destination_role: "acquirer_product"
+              outgoing_intent_id: "Refund-Authorization-Acquirer"
+              routing_completion_mode: "synchronous"
+        - intent_id: "Return-Clearing"
           destinations:
             - destination_role: "acquirer_product"
               outgoing_intent_id: "Refund-Presentment"
               routing_completion_mode: "synchronous"
 
-    # Acquirer, scheme and processor each gain one entry that forwards the
-    # authorization, next to their existing clearing and refund entries:
+    # Acquirer, scheme and processor each gain two entries that forward the
+    # authorizations, next to their existing clearing entries:
     #   Purchase-Authorization-Acquirer  -> ctx.instrument.scheme_access_product
     #   Purchase-Authorization-Scheme    -> ctx.instrument.processor_services_product
     #   Purchase-Authorization-Processor -> ctx.instrument
-    # The issuer receives Purchase-Authorization-Issuer and is terminal for it.
+    #   Refund-Authorization-Acquirer    -> ctx.instrument.scheme_access_product
+    #   Refund-Authorization-Scheme      -> ctx.instrument.processor_services_product
+    #   Refund-Authorization-Processor   -> ctx.instrument
+    # The issuer receives Purchase-Authorization-Issuer and
+    # Refund-Authorization-Issuer and is terminal for both.
 
 world:
   vendor_agents:

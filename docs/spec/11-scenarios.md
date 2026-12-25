@@ -75,7 +75,7 @@ Each stage changes the one prototype world in place. `scenario.id` stays `protot
 | Stage | Change to the world |
 |---|---|
 | 1 | As in "World shape after ADR-0005". |
-| 2 | The merchant channel becomes a dual-message channel: authorization on the day of the spend, clearing one day later. |
+| 2 | The merchant channel becomes a dual-message channel: authorization on the day of the spend, clearing one day later. Refunds follow the same pattern. |
 | 3 | A fifth Rest-of-World sink is added: the funding rail (`SinkProduct`). The Pop gets own funds and income, and loads the instrument. The issuer's seeded customer-funds balance is removed. |
 | 4 | `MAL` is present. The whole Pop starts on `MAL`; the issuer wins population from it by onboarding. |
 | 5 | A second resolved issuer with its own instrument is added, so that share of wallet between providers is exercised. Both issuers appoint the same scheme, processor and funding rail. |

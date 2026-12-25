@@ -219,7 +219,7 @@ Routing, acceptance ratio and context roles are defined in **`33-transaction-pip
 | Scheme | Processor of the instrument's issuer | forwarded purchase / refund | 1 |
 | Processor | Issuer (instrument product) | forwarded purchase / refund | 1 |
 | Pop | Instrument product (issuer) | `Onboard` | 1 (as in v1, outside the pipeline) |
-| Channel | Acquirer | authorization, then clearing (dual-message channels) | 2 |
+| Channel | Acquirer | authorization, then clearing, for purchases and refunds (dual-message channels) | 2 |
 | Pop | Instrument product (issuer) | `Onboard` (as a pipeline intent), `Load`, `Withdraw` | 3 |
 | Issuer | Processor | card lifecycle leg of `Onboard` | 3 |
 | Issuer | Funding rail | funding leg of `Load` / `Withdraw` | 3 |
@@ -337,22 +337,23 @@ A Rest-of-World acceptance channel that Pops can spend at.
 
 ### Stage 2 contracts — message patterns (handoff `78`)
 
-The channel product class decides how a `Spend` becomes network messages. The parameters of that decision live in the channel's product config, never in pipeline profiles.
+The channel product class decides how a `Spend` or a `Return` becomes network messages. The parameters of that decision live in the channel's product config, never in pipeline profiles.
 
 #### `SinkChannelProduct`
 
 Additional properties:
 
-- `message_pattern` (`single_message` | `dual_message`) - Required. How a `Spend` becomes messages (**`33-transaction-pipeline.md`** §Channel messages).
-- `capture_delay_days` (`integer`, `>= 1`) - Required for `dual_message`. Ticks between authorization and clearing.
-- `capture_rate` (`float`, `0..1`, default `1.0`) - For `dual_message`. Share of the authorized quantity that is cleared.
+- `message_pattern` (`single_message` | `dual_message`) - Required. How a `Spend` or a `Return` becomes messages (**`33-transaction-pipeline.md`** §Channel messages).
+- `capture_delay_days` (`integer`, `>= 1`) - Required for `dual_message`. Ticks between authorization and clearing, for purchases and refunds.
+- `capture_rate` (`float`, `0..1`, default `1.0`) - For `dual_message`. Share of an authorized `Spend` that is cleared. A refund is cleared in full.
 - Open authorizations (state) - One record per authorized root: intent context, authorized count and amount, `capture_due_tick`.
 
 Additional behavior:
 
 - On a Pop-origin `Spend` or `Return`, produces the channel messages of its pattern and forwards each according to its profile.
-- `SubmitDueClearings()` - For each open authorization with `capture_due_tick <= current tick`, in the order of **`33-transaction-pipeline.md`** §Stage 2 Determinism, submits one `Spend-Clearing` chain. Closes the record when the chain is accepted; keeps it open otherwise.
-- Reports `open_authorization_count` and `open_authorization_amount` in its snapshot.
+- `SubmitDueClearings()` - For each open authorization with `capture_due_tick <= current tick`, in the order of **`33-transaction-pipeline.md`** §Stage 2 Determinism, submits one clearing chain (`Spend-Clearing` or `Return-Clearing`). Closes the record when the chain is accepted; keeps it open otherwise.
+- Capture is the channel's decision. A Pop never asks for it.
+- Reports `open_authorization_count` and `open_authorization_amount` for purchases, and `open_refund_authorization_count` and `open_refund_authorization_amount` for refunds, in its snapshot.
 
 #### `VendorAgent`
 
@@ -363,23 +364,27 @@ Additional behavior:
 
 #### All product classes
 
-- New cumulative counters: `authorized_transact_count`, `authorized_transact_amount`.
-- `successful_transact_count` and `successful_transact_amount` count money-moving messages only: `financial` and `clearing`.
-- Own ratio by `message_kind` follows **`33-transaction-pipeline.md`** §What applies to each message kind.
+- New cumulative counters: `authorized_transact_count`, `authorized_transact_amount`. They count authorized `Spend`.
+- `successful_transact_count` and `successful_transact_amount` count money-moving messages of a `Spend` only: `financial` and `clearing`.
+- No message of a `Return` changes a transact counter.
+- Own ratio by `root_kind` and `message_kind` follows **`33-transaction-pipeline.md`** §What applies to each message.
 
 #### `RetailPayment-Card-Prepaid`
 
-- `transaction_friction` is drawn and applied on `authorization` and `financial` messages. It is not applied on `clearing` or `refund`.
+- `transaction_friction` is drawn and applied on `authorization` and `financial` messages of a `Spend`. It is not applied on `clearing`, nor on any message of a `Return`.
+- A refund authorization is declined only by gates. A closed instrument, or a vendor that is not operational, rejects it.
 - Holds (state) - Per Pop, the total amount of open authorizations on this product.
-  - An accepted authorization adds its authorized amount.
-  - An accepted clearing subtracts the authorized amount it closes.
+  - An accepted `Spend` authorization adds its authorized amount.
+  - An accepted `Spend` clearing subtracts the authorized amount it closes.
+  - A `Return` opens no hold.
   - The product reports `held_amount` (total over Pops) in its snapshot.
 - Holds are product state. They are not a value container and have no ledger postings.
 
 #### `GenericPop`
 
-- `Transact()` is unchanged. The outcome recorded for a `Spend` is the quantity the channel returned: authorized under `dual_message`, cleared under `single_message`.
+- `Transact()` is unchanged. The outcome recorded for a `Spend` or a `Return` is the quantity the channel returned: authorized under `dual_message`, cleared under `single_message`.
 - A `Return` is still generated in the same tick, for `accepted Spend × refund_to_purchase_ratio`. Under `dual_message` that basis is the authorized quantity. This is a known simplification.
+- At a dual-message channel the refund is approved in that tick and reaches the cardholder when it clears.
 
 ### Stage 3 contracts — issuer-directed intents and balances (handoff `79`)
 

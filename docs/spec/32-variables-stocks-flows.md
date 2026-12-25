@@ -48,7 +48,7 @@ Identities:
 | Withdraw | Instrument balance | Pop own funds | `Withdraw` | 3 |
 | Authorization | Available balance | Holds | `Spend` at a dual-message channel | 2 |
 | Spend through an instrument | Instrument balance | issuer settlement, then the route | `Spend` | 1 (balance-limited from 3) |
-| Refund | the route, issuer settlement | Instrument balance | `Return` | 1 |
+| Refund | the route, issuer settlement | Instrument balance | `Return` (at a dual-message channel, when the refund clears) | 1 |
 | Absorbed by `MAL` | Pop own funds | `MAL` (terminal sink) | none; the Pop hands the spend to `MAL` directly | 4 |
 
 Flow equations (per tick, per Pop; accepted quantities are what the path returns):

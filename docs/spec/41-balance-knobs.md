@@ -26,7 +26,7 @@ Keys: **`40-yaml-config.md`**. Formulas: **`32-variables-stocks-flows.md`**. Val
 
 | Knob | Where | Unit | Range | Design intent | What happens at the extremes |
 |---|---|---|---|---|---|
-| `capture_delay_days` | channel product | ticks | `>= 1` | How long money stays reserved before it moves | Large values grow holds and shrink available balance |
+| `capture_delay_days` | channel product | ticks | `>= 1` | How long money stays reserved before it moves, and how long a refund takes to arrive | Large values grow holds and shrink available balance |
 | `capture_rate` | channel product | share | `0..1` | Share of approvals that become sales | `0`: nothing ever clears; holds are released without money moving |
 | `own_funds.opening_amount` | Pop | amount per pop unit | `>= 0` | Starting wealth | `0`: the first loads wait for income |
 | `own_funds.daily_income` | Pop | amount per pop unit per tick | `>= 0` | The macroeconomic ceiling on everything a Pop can load or spend | `0`: own funds only fall; spend dies out |

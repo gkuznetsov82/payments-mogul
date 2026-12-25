@@ -126,8 +126,7 @@ These are outcome reason codes, not load-time errors.
 
 Static route walk, changed:
 
-- For `Spend`, the walk starts from the channel messages of the channel's `message_pattern` instead of the root id: `Spend` for `single_message`; `Spend-Authorization` and `Spend-Clearing`, each walked separately, for `dual_message`.
-- `Return` is walked as before.
+- For each root (`Spend`, `Return`), the walk starts from the channel messages of the channel's `message_pattern` instead of the root id: the root id itself for `single_message`; `<root>-Authorization` and `<root>-Clearing`, each walked separately, for `dual_message`.
 
 Hard errors:
 
@@ -135,14 +134,14 @@ Hard errors:
 |---|---|
 | `E_CHANNEL_MESSAGE_PATTERN_INVALID` | `message_pattern` missing on a `SinkChannelProduct`, not one of `single_message` / `dual_message`, or present on any other class. |
 | `E_CHANNEL_CAPTURE_PARAM_INVALID` | `dual_message` without `capture_delay_days`; `capture_delay_days` not an integer `>= 1`; `capture_rate` outside `[0, 1]`; or either key present on a `single_message` channel or on another class. |
-| `E_PIPELINE_INTENT_ID_RESERVED` | An `outgoing_intent_id` equals a reserved channel message id (`Spend-Authorization`, `Spend-Clearing`) or a Pop-emitted root id (`Spend`, `Return`). |
+| `E_PIPELINE_INTENT_ID_RESERVED` | An `outgoing_intent_id` equals a reserved channel message id (`Spend-Authorization`, `Spend-Clearing`, `Return-Authorization`, `Return-Clearing`) or a Pop-emitted root id (`Spend`, `Return`). |
 
 Warnings:
 
 | Code | Condition |
 |---|---|
 | `W_SPEND_ROUTE_MISSES_INSTRUMENT` | Extended: evaluated on the `Spend-Authorization` walk for a `dual_message` channel. |
-| `W_CLEARING_ROUTE_MISSES_INSTRUMENT` | The `Spend-Clearing` walk of a `dual_message` channel does not reach the instrument product. Its holds would never be released and no money would move. |
+| `W_CLEARING_ROUTE_MISSES_INSTRUMENT` | The `Spend-Clearing` or `Return-Clearing` walk of a `dual_message` channel does not reach the instrument product. Holds would never be released, and no money would move at the issuer. |
 
 Runtime reason codes: none new. A clearing that cannot complete reports the gate reason of the product that stopped it.
 

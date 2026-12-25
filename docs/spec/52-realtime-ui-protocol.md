@@ -151,18 +151,18 @@ Stages 2–5 are **specified, not yet delivered**. Each set becomes required whe
 #### Stage 2 — message patterns
 
 - `transaction_intent_event` must additionally carry:
-  - `message_kind` (`financial` | `authorization` | `clearing` | `refund`),
+  - `message_kind` (`financial` | `authorization` | `clearing`); together with `root_kind` it tells a purchase authorization from a refund authorization,
   - `root_tick_id`,
   - on `clearing` events: `authorized_txn_count`, `authorized_amount` (the authorization being closed).
 - `root_intent_id` is unique per root instance. A clearing emitted in a later tick repeats the `root_intent_id` of its authorization.
-- A clearing chain emits the channel's event as `original_incoming` with `intent_id = Spend-Clearing`, then `routed_outgoing` events per hop.
-- `action_outcome` for a `Spend` additionally carries `message_pattern` of the channel. Its counts and amounts are the authorized quantity under `dual_message`.
+- A clearing chain emits the channel's event as `original_incoming` with `intent_id = Spend-Clearing` or `Return-Clearing`, then `routed_outgoing` events per hop.
+- `action_outcome` for a `Spend` or a `Return` additionally carries `message_pattern` of the channel. Its counts and amounts are the authorized quantity under `dual_message`.
 - No `action_outcome` is emitted for a clearing.
 - `state_snapshot` product entries must include:
   - every product: `authorized_transact_count`, `authorized_transact_amount`,
-  - channel products: `message_pattern`, `open_authorization_count`, `open_authorization_amount`,
+  - channel products: `message_pattern`, `open_authorization_count`, `open_authorization_amount`, `open_refund_authorization_count`, `open_refund_authorization_amount`,
   - instrument products: `held_amount`.
-- `tick_committed` summary must report authorized and cleared totals separately.
+- `tick_committed` summary must report authorized and cleared totals separately, for purchases and for refunds.
 
 #### Stage 3 — issuer-directed intents and balances
 

@@ -36,9 +36,9 @@ Terms fixed by **ADR-0005**. Contracts live in the chapters named; this list onl
 | **Path sink** | A Rest-of-World party that sits on a route and plugs into resolved agents: merchant, acquirer, scheme, processor, funding rail. | `31` |
 | **`MAL` — Market At Large** | The terminal sink. Everything on the transacting side that the scenario does not simulate. It competes with resolved providers for pops and their funds, absorbs spend with no further simulation, and plugs into nothing. | `11`, `31` |
 | **Root intent** | An economic intent that starts a flow. A Pop emits `Spend`, `Return`, `Load`, `Withdraw` and `Onboard`. | `31`, `33` |
-| **Channel message** | What a channel turns a spend into: a single financial message, or an authorization followed by a clearing. | `33` |
-| **Authorization** | The request to approve a spend. The issuer answers the same day and reserves the money. | `20`, `33` |
-| **Clearing** | The message that completes an authorized spend and moves the money. | `20`, `33` |
+| **Channel message** | What a channel turns a spend or a refund into: a single financial message, or an authorization followed by a clearing. | `33` |
+| **Authorization** | The request to approve a spend or a refund. The issuer answers the same day; for a spend it reserves the money. | `20`, `33` |
+| **Clearing** | The message that completes an authorized spend or refund and moves the money. The channel decides when to send it. | `20`, `33` |
 | **Hold** | Money reserved at the issuer by an authorization until its clearing. | `31`, `32` |
 | **Pop own funds** | The Pop's own money, linked to what people earn. Not spendable through an instrument. | `32` |
 | **Instrument balance** | Money held at the issuer on the Pop's behalf. What a spend through that instrument draws on. | `32` |
