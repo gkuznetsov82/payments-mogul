@@ -1,13 +1,13 @@
 # Message Patterns Stage 2 Handoff
 
-**Status:** Ready for implementation once Stage 1 (`77-channel-routing-stage1-handoff.md`) is delivered. Rests on **ADR-0005** decisions 16–21, which the architect derived and the owner has not yet reviewed; if the owner amends them, this note is updated before work starts.
+**Status:** Ready for implementation once Stage 1 (`77-channel-routing-stage1-handoff.md`) is delivered. Rests on **ADR-0005** decisions 16–21, reviewed by the owner on 2026-12-24 (16 changed: refunds follow the channel's pattern).
 **Binding level:** Process-binding handoff; behavior is governed by chapters `20`, `30`, `31`, `33`, `40`, `50`, `51`, `52` and `60`.
 
 ## Problem
 
-After Stage 1 a spend is one clearing message that both decides the spend and moves the money, on the same day. Real card acceptance is different: the merchant asks for an authorization, the issuer approves and reserves the money, and the merchant clears later. Which pattern applies is decided by the channel, not by the consumer and not by the issuer.
+After Stage 1 a spend is one clearing message that both decides the spend and moves the money, on the same day. Real card acceptance is different: the merchant asks for an authorization, the issuer approves and reserves the money, and the merchant clears later. Which pattern applies is decided by the channel, not by the consumer and not by the issuer. Refunds follow the same pattern: at a dual-message channel a refund is authorized, can be declined, and is cleared later.
 
-Stage 2 gives channels a message pattern. A dual-message channel authorizes on the day of the spend and clears after a delay. A single-message channel keeps the Stage 1 behavior.
+Stage 2 gives channels a message pattern. A dual-message channel authorizes on the day of the spend or refund and clears after a delay. Capture is the channel's decision. A single-message channel keeps the Stage 1 behavior.
 
 **Stage 2 replaces Stage 1 rules in place** (ADR-0005 decision 8; `CLAUDE.md` "No backward compatibility"). There is no flag that keeps every channel on a single message.
 
@@ -15,7 +15,7 @@ Stage 2 gives channels a message pattern. A dual-message channel authorizes on t
 
 - Channel message patterns: `single_message` and `dual_message`, as channel product config.
 - Channel messages with reserved ids, and `message_kind` and `root_tick_id` in the intent context.
-- Authorization chain: synchronous, decides the spend, moves no money by itself.
+- Authorization chain, for `Spend` and for `Return`: synchronous, decides the root, moves no money by itself.
 - Clearing chain: submitted by the channel in a later tick, from the vendor's `Transact()`.
 - Holds at the instrument product; open authorizations at the channel product.
 - Authorized counters next to successful counters on every product.
@@ -40,6 +40,7 @@ Read first:
 - Issuer friction keyed on `root_kind`. It is keyed on `message_kind`.
 - A `root_intent_id` that is the same for every instance of a root.
 - A channel without a `message_pattern`. The key is required; there is no default pattern.
+- A `Return` that travels as one message at a dual-message channel.
 - In the default world, money movement and scheme and processor charges on the day of the spend. They move to the clearing.
 - Any test that asserts one of the above. Rewrite it, or delete it when the behavior it covered no longer exists.
 
@@ -110,31 +111,38 @@ Observations from reading `engine/` before Stage 1 was implemented. Stage 1 will
 
 ### Returns and correlation
 
-16. A `Return` is generated in the tick of the `Spend`, for authorized `Spend` × `refund_to_purchase_ratio`. It travels as one chain with `message_kind = refund` and is stopped only by gates.
-17. Two `Spend`s of the same Pop, instrument and channel in different ticks have different `root_intent_id`s. An authorization and its clearing share one.
+16. At a `dual_message` channel, a `Return` is generated in the tick of the `Spend`, for authorized `Spend` × `refund_to_purchase_ratio`. In that tick it travels as `Return-Authorization`:
+    - five `transaction_intent_event`s with `root_kind = Return` and `message_kind = authorization`,
+    - the Pop receives the authorized refund quantity,
+    - no hold is opened, no transact counter changes, and no rule triggered by a refund clearing id runs.
+17. In tick `T + capture_delay_days` the channel submits `Return-Clearing` for the full authorized refund quantity, whatever the `capture_rate`. Rules triggered by refund clearing ids run then, and the open authorization is closed. A closed gate defers it as in criterion 13.
+18. A refund authorization is never reduced by friction. With transacting closed on any product of its route, the instrument included, it is rejected in the tick of the `Return`, the Pop sees the failure, and no clearing follows.
+19. At a `single_message` channel a `Return` is one `financial` chain in its own tick, stopped only by gates.
+20. Two `Spend`s of the same Pop, instrument and channel in different ticks have different `root_intent_id`s. An authorization and its clearing share one.
 
 ### Determinism and observability
 
-18. Same seed, same config, same command stream gives an identical trajectory, including with two Pops, one `single_message` and one `dual_message` channel, and a capture delay above one tick.
-19. Open authorizations and holds survive pause, resume and next-day. A config reload with world restart clears them.
-20. Events and snapshots carry the fields in `52` §Stage 2.
-21. Counts are integers and amounts are at `amount_scale_dp` on every new field.
+21. Same seed, same config, same command stream gives an identical trajectory, including with two Pops, one `single_message` and one `dual_message` channel, and a capture delay above one tick.
+22. Open authorizations and holds survive pause, resume and next-day. A config reload with world restart clears them.
+23. Events and snapshots carry the fields in `52` §Stage 2.
+24. Counts are integers and amounts are at `amount_scale_dp` on every new field.
 
 ### Delivery
 
-22. `configs/prototype_v3_runtime_example.yaml` is changed in place to match criterion 1. In it, the issuer's customer-funds debit and cardholder fee, the scheme's fee and settlement demand, and the processor's fee are triggered by clearing intent ids.
-23. `tests/fixtures/v3_pipeline_full.yaml` is changed in place and covers both patterns.
-24. No shipped file, test or engine path depends on retired behavior (see "Must be retired"). The full test suite passes.
-25. The TUI renders the migrated world without errors and shows the Stage 2 additions of `60` §View A additions.
-26. World Builder `validate`, `normalize` and `analyze` succeed on the migrated default config and fixture.
-27. Tests cover criteria 1–21.
-28. `CLAUDE.md` is updated: the new codes in the error table and any change to the module layout.
-29. Release notes include the Agency Boundary Audit entry required by ADR-0003.
+25. `configs/prototype_v3_runtime_example.yaml` is changed in place to match criterion 1. In it, the issuer's customer-funds debit and cardholder fee, the scheme's fee and settlement demand, and the processor's fee are triggered by clearing intent ids; the refund-side rules are triggered by refund clearing intent ids.
+26. `tests/fixtures/v3_pipeline_full.yaml` is changed in place and covers both patterns.
+27. No shipped file, test or engine path depends on retired behavior (see "Must be retired"). The full test suite passes.
+28. The TUI renders the migrated world without errors and shows the Stage 2 additions of `60` §View A additions.
+29. World Builder `validate`, `normalize` and `analyze` succeed on the migrated default config and fixture.
+30. Tests cover criteria 1–24.
+31. `CLAUDE.md` is updated: the new codes in the error table and any change to the module layout.
+32. Release notes include the Agency Boundary Audit entry required by ADR-0003.
 
 ## Out of scope
 
 - Authorization expiry, reversals, partial or multiple captures, capture above the authorized amount.
-- Authorization of refunds; refunds based on cleared rather than authorized spend.
+- Refunds based on cleared rather than authorized spend.
+- Friction on refund authorizations; holds or pending credits for refunds; a capture rate for refunds.
 - Spend limited by balance. Holds are recorded in Stage 2 and start to limit spending in Stage 3.
 - `Load`, `Withdraw`, own funds and balances (Stage 3, handoff `79`).
 - `MAL` (Stage 4, handoff `80`) and share of wallet (Stage 5, handoff `81`).

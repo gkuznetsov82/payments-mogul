@@ -1,6 +1,6 @@
 # Market At Large Stage 4 Handoff
 
-**Status:** Ready for implementation once Stage 3 (`79-funding-and-balances-stage3-handoff.md`) is delivered. Rests on **ADR-0005** decisions 29–30, which the architect derived and the owner has not yet reviewed; if the owner amends them, this note is updated before work starts.
+**Status:** Ready for implementation once Stage 3 (`79-funding-and-balances-stage3-handoff.md`) is delivered. Rests on **ADR-0005** decisions 29–30, accepted by the owner on 2026-12-24.
 **Binding level:** Process-binding handoff; behavior is governed by chapters `11`, `20`, `30`, `31`, `32`, `33`, `40`, `50`, `51`, `52` and `60`.
 
 ## Problem

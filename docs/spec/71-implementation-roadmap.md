@@ -60,6 +60,6 @@ Done, for each stage:
 Before a stage starts:
 
 - The stage before it is delivered.
-- The owner has reviewed the architect-derived decisions that stage rests on (**ADR-0005**, decisions 16–31), or has said to proceed without review.
+- The owner has reviewed the architect-derived decisions that stage rests on (**ADR-0005**, decisions 16–31). All were reviewed on 2026-12-24.
 
 Not on this track: interchange and merchant discount (**`21-fee-economics.md`**), a second scheme or processor, provider attractiveness.

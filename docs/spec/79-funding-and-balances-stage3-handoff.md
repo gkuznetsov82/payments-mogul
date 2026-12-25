@@ -1,6 +1,6 @@
 # Funding and Balances Stage 3 Handoff
 
-**Status:** Ready for implementation once Stage 2 (`78-message-patterns-stage2-handoff.md`) is delivered. Rests on **ADR-0005** decisions 22–28, derived by the architect. The owner reviewed 24 and 27 on 2026-12-24 and this note reflects that review; 22, 23, 25, 26 and 28 await review, and if the owner amends them this note is updated before work starts.
+**Status:** Ready for implementation once Stage 2 (`78-message-patterns-stage2-handoff.md`) is delivered. Rests on **ADR-0005** decisions 22–28, all reviewed by the owner on 2026-12-24 (27 changed: no offboarding).
 **Binding level:** Process-binding handoff; behavior is governed by chapters `20`, `30`, `31`, `32`, `33`, `40`, `41`, `50`, `51`, `52` and `60`.
 
 ## Problem
@@ -102,7 +102,7 @@ Observations from reading `engine/` before Stage 1 was implemented. Earlier stag
 12. With available balance of zero, the spend is rejected with `INSUFFICIENT_BALANCE`. The friction draw is still made.
 13. An authorization of amount `X` lowers the available balance by `X` until its clearing. A `Withdraw` in between cannot take that money.
 14. The clearing moves the cleared amount from the Pop's balance to the issuer's settlement container. A `single_message` spend does so in its own tick.
-15. A `Return` credits the Pop's balance.
+15. A `Return` credits the Pop's balance when its money-moving message arrives: in its own tick at a `single_message` channel, at its clearing at a `dual_message` channel. No message of a `Return` is checked against the balance.
 16. Two Pops on one instrument have separate balances. One Pop's spend, hold or withdrawal never draws on the other's.
 17. A `Spend` whose synchronous route does not reach the instrument is rejected with `INSTRUMENT_NOT_ON_ROUTE`. In a config with no `pipeline` section, Pops onboard and never spend.
 
@@ -144,6 +144,7 @@ Observations from reading `engine/` before Stage 1 was implemented. Earlier stag
 
 - `MAL` (Stage 4, handoff `80`) and share of wallet (Stage 5, handoff `81`). In Stage 3 nothing outside resolved instruments absorbs own funds.
 - Value-dated funding, money resting on the funding rail, settlement of the rail.
+- Actual funding rails. One sink stands in for all of them; rails come in a later release (ideation: `unstructured-notes/Funding-Rails-2026-12-24.md`, non-authoritative).
 - Interest, overdraft, balance limits, dormancy rules.
 - Offboarding. Customers leave quietly, and the issuer's `Offboard` is deferred to a later spec with dormancy and profitability rules (ADR-0005 open question 8).
 - A spread of balances within a Pop segment. Declines for insufficient balance appear only when the segment's whole available balance is short (ADR-0005 open question 7).
