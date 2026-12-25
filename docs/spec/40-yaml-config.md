@@ -1277,7 +1277,6 @@ world:
 - `own_funds` (`object`, required):
   - `opening_amount` (`number` or money object, `>= 0`) - per unit of `pop_count`.
   - `daily_income` (`number` or money object, `>= 0`) - per unit of `pop_count`, per tick.
-- `daily_offboard` (`float`, `0..1`, default `0`).
 - `product_links[]` additions:
   - `load_target_amount` (`number` or money object, `>= 0`, default `0`) - per onboarded unit.
   - `daily_load` (`float`, `0..1`, default `0`).
@@ -1289,6 +1288,9 @@ Money-typed Pop fields follow the rule of `daily_transact_amount`: a scalar is i
 `world.vendor_agents[].products[]` additions:
 
 - `balance_container_ref` (`string`, optional) - for instrument classes only. Must name a context-scoped container of the product's profile.
+- `daily_offboard` (`float`, `0..1`, default `0`) - for instrument classes only. Issuer policy: share of each Pop's onboarded customers that the issuer offboards per tick.
+
+There is no Pop key for leaving an instrument. A Pop leaves quietly through `daily_load` and `daily_withdraw`.
 
 `pipeline.pipeline_profiles[]` changes:
 
@@ -1298,7 +1300,7 @@ Money-typed Pop fields follow the rule of `daily_transact_amount`: a scalar is i
   - cannot be the `source_container_ref` of a `settlement_payment_policies[]` entry,
   - can be used only by rules whose triggers carry a Pop context, which is every rule triggered along a Pop-emitted root.
 - `asset_transfer_rules[].source_container_ref` and `destination_container_ref` additionally accept the reserved reference `ctx.pop.own_funds`. A rule that names it must be `same_day`. A rule cannot name it on both sides.
-- Pop-emitted root ids now also include `Onboard`, `Offboard`, `Load` and `Withdraw`. An instrument profile declares `transaction_intents[]` entries for those it forwards; rules may be triggered by any of the four whether or not it is forwarded.
+- Root ids now also include `Onboard`, `Load` and `Withdraw`, emitted by the Pop, and `Offboard`, emitted by the issuer. An instrument profile declares `transaction_intents[]` entries for those it forwards; rules may be triggered by any of the four whether or not it is forwarded.
 
 Removed from the shipped configs:
 
@@ -1371,6 +1373,7 @@ world:
         - product_id: "prod_prepaid_alpha"
           product_class: "RetailPayment-Card-Prepaid"
           balance_container_ref: "customer_funds_container"
+          daily_offboard: 0.001          # issuer policy
           pipeline_role_bindings:
             entity_roles:
               funding_rail_product: { product_id: "prod_bank_transfer" }
@@ -1395,7 +1398,6 @@ world:
       own_funds:
         opening_amount: 200.00
         daily_income: 30.00
-      daily_offboard: 0.001
       product_links:
         - vendor_id: "vendor_alpha"
           product_id: "prod_prepaid_alpha"

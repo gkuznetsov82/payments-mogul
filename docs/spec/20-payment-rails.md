@@ -42,7 +42,9 @@ Two kinds of sink:
 
 A consumer deals with two kinds of counterparty and nothing else:
 
-- **The issuer**, about the instrument itself: open it (`Onboard`), close it (`Offboard`), put money in (`Load`), take money out (`Withdraw`).
+- **The issuer**, about the instrument itself: open it (`Onboard`), put money in (`Load`), take money out (`Withdraw`).
+  - Consumers rarely close an instrument. They leave quietly: they move their spend elsewhere and withdraw their funds.
+  - Closing (`Offboard`) is the issuer's decision, taken when it sheds customers.
 - **A channel**, to spend (`Spend`) or to return a purchase (`Return`), paying with an instrument the channel accepts.
 
 The consumer knows nothing of authorization, capture, clearing or settlement. Those exist only between channel, acquirer, scheme, processor and issuer.
@@ -52,8 +54,10 @@ The consumer knows nothing of authorization, capture, clearing or settlement. Th
 ```text
 Pop ──Spend / Return──▶ Channel ──▶ Acquirer ──▶ Scheme ──▶ Processor ──▶ Issuer
 
-Pop ──Onboard / Offboard──▶ Issuer ──card lifecycle──▶ Processor
+Pop ──Onboard─────────────▶ Issuer ──card lifecycle──▶ Processor
 Pop ──Load / Withdraw─────▶ Issuer ──funding leg─────▶ Funding rail
+
+Issuer ──Offboard (its own decision)──▶ card lifecycle──▶ Processor
 ```
 
 - The acquirer reaches the scheme the instrument belongs to.

@@ -32,7 +32,7 @@ System dynamics layer explicitly: feedback loops named and linked to ABM outputs
 | `MAL` mass | derived | Pop | population | 4 (retired in 5) |
 | Open authorizations | stock | Channel product | count, amount | 2 |
 | `load_target_amount`, `daily_load`, `daily_withdraw` | parameters | Pop, per instrument link | amount per onboarded unit; share per tick | 3 |
-| `daily_offboard` | parameter | Pop | share per tick | 3 |
+| `daily_offboard` | parameter | Issuer product (instrument) | share of each Pop's customers per tick | 3 |
 
 Identities:
 
@@ -47,7 +47,7 @@ Identities:
 | Income | outside the model | Pop own funds | none (macroeconomic) | 3 |
 | Load | Pop own funds | Instrument balance | `Load` | 3 |
 | Withdraw | Instrument balance | Pop own funds | `Withdraw` | 3 |
-| Redemption on leaving | Instrument balance | Pop own funds | `Offboard` | 3 |
+| Balance returned on offboarding | Instrument balance | Pop own funds | none; `Offboard` is the issuer's decision | 3 |
 | Authorization | Available balance | Holds | `Spend` at a dual-message channel | 2 |
 | Spend through an instrument | Instrument balance | issuer settlement, then the route | `Spend` | 1 (balance-limited from 3) |
 | Refund | the route, issuer settlement | Instrument balance | `Return` | 1 |
@@ -58,7 +58,7 @@ Flow equations (per tick, per Pop; accepted quantities are what the path returns
 - Income = `pop_count × daily_income`.
 - Load requested, per instrument = `max(0, onboarded_count × load_target_amount − available balance) × daily_load`.
 - Withdraw requested, per instrument = `available balance × daily_withdraw`.
-- Redemption requested, per instrument = `available balance × offboard count / onboarded_count`.
+- Balance returned on offboarding, per Pop and instrument = `available balance × offboard count / onboarded_count`, with offboard count = `onboarded_count × daily_offboard` of that instrument.
 - Spend approved at the issuer = `requested × (1 − friction) × min(1, available balance / requested)`.
 - Absorbed by `MAL` (Stage 4) = `min(MAL mass × daily_active × daily_transact_amount, own_funds × MAL mass / pop_count)`.
 
@@ -69,6 +69,17 @@ Flow equations (per tick, per Pop; accepted quantities are what the path returns
   - Stage 5 returns to the plain limit.
 - `Spend` and `Withdraw` through an instrument cannot exceed that instrument's available balance.
 - Absorption by `MAL` cannot exceed the pop's own funds (Stage 4: the share that belongs to `MAL` mass).
+
+### Leaving an instrument
+
+- **Customers leave quietly.** They load less and withdraw, and their spend moves elsewhere. No intent says "I am leaving", and `onboarded_count` does not fall.
+- **Issuers offboard.** `Offboard` is the issuer's policy decision to shed customers. It lowers `onboarded_count` and returns the balance of those customers.
+- An instrument can therefore carry dormant customers: onboarded population with little or no balance and no spend.
+
+### Limit of a segment-level balance
+
+- The instrument balance is one stock per Pop segment, not per customer.
+- Declines for insufficient balance come from the issuer, but appear only when the segment's whole available balance falls short of a tick's demand. Individual customers running dry earlier is not modeled (**ADR-0005**, open question 7).
 
 ### Conservation
 

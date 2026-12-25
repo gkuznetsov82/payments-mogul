@@ -35,7 +35,7 @@ Terms fixed by **ADR-0005**. Contracts live in the chapters named; this list onl
 | **Rest-of-World (RoTW)** | Parties that exist in the world but are not resolved as institutions. | `01`, `11` |
 | **Path sink** | A Rest-of-World party that sits on a route and plugs into resolved agents: merchant, acquirer, scheme, processor, funding rail. | `31` |
 | **`MAL` — Market At Large** | The terminal sink. Everything on the transacting side that the scenario does not simulate. It competes with resolved providers for pops and their funds, absorbs spend with no further simulation, and plugs into nothing. | `11`, `31` |
-| **Root intent** | An economic intent a Pop emits: `Spend`, `Return`, `Load`, `Withdraw`, `Onboard`, `Offboard`. | `31`, `33` |
+| **Root intent** | An economic intent that starts a flow. A Pop emits `Spend`, `Return`, `Load`, `Withdraw` and `Onboard`. An issuer emits `Offboard` when it sheds customers. | `31`, `33` |
 | **Channel message** | What a channel turns a spend into: a single financial message, or an authorization followed by a clearing. | `33` |
 | **Authorization** | The request to approve a spend. The issuer answers the same day and reserves the money. | `20`, `33` |
 | **Clearing** | The message that completes an authorized spend and moves the money. | `20`, `33` |

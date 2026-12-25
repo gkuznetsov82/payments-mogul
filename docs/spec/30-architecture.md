@@ -50,7 +50,7 @@ Engine boundaries: Mesa scheduling, **tick semantics** (one tick = one simulated
 | Stage | Phase | What runs, in order |
 |---|---|---|
 | 2 | `Transact` | Vendors first: each channel product submits the clearings that are due. Then Pops. A clearing therefore settles before the same tick's new authorizations. |
-| 3 | `Onboard` | Per Pop and instrument link: `Offboard`, then `Onboard`. Both are resolved along their routes inside the call. |
+| 3 | `Onboard` | Vendors first: each instrument product offboards customers at its `daily_offboard` rate (`Offboard`). Then Pops: `Onboard` per instrument link. Each is resolved along its route inside the call. |
 | 3 | `Transact` | Per Pop: income; `Load` for every instrument; `Spend` and `Return`; `Withdraw` for every instrument. |
 | 4 | `Onboard`, `Transact` | `MAL` (Market At Large) is iterated after vendors and before Pops and does nothing in its own turn. Each Pop hands its absorbed spend to `MAL` at the end of its own `Transact()`. |
 | 5 | `Transact` | Per Pop: income; `Load`; allocation of spend demand across instruments and `MAL`; `Spend` and `Return`; `Withdraw`; absorption by `MAL`. |

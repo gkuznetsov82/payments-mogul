@@ -127,7 +127,8 @@ Control commands and **ADR-0005**:
 
 - No stage adds a command.
 - `CloseTransacting` on a channel product stops new spend at that channel. From Stage 2 it also stops that channel's clearing submissions until reopened.
-- `CloseOnboarding` on an instrument stops `Onboard`. From Stage 3 it does not stop `Offboard`.
+- `CloseOnboarding` on an instrument stops `Onboard`. From Stage 3 it does not stop `Offboard`, which is the issuer's own action.
+- The offboarding rate (`daily_offboard`) is config in Stage 3. No command changes it at run time.
 - `MAL` (Stage 4) is not addressable by any command.
 
 ### Minimum command acknowledgement envelope

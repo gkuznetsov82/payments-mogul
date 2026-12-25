@@ -167,16 +167,17 @@ Stages 2–5 are **specified, not yet delivered**. Each set becomes required whe
 #### Stage 3 — issuer-directed intents and balances
 
 - `action_outcome`:
-  - `intent_kind` is one of `Onboard`, `Offboard`, `Load`, `Spend`, `Return`, `Withdraw`,
-  - for the four issuer-directed kinds, `vendor_id` / `product_id` and `instrument_vendor_id` / `instrument_product_id` all identify the instrument,
-  - `Onboard` and `Offboard` outcomes report population in the count fields; `Offboard` reports the redeemed balance in the amount fields.
-- `transaction_intent_event` is emitted for the four issuer-directed roots and their legs, with `message_kind` absent.
+  - `intent_kind` is one of `Onboard`, `Load`, `Spend`, `Return`, `Withdraw`,
+  - for `Onboard`, `Load` and `Withdraw`, `vendor_id` / `product_id` and `instrument_vendor_id` / `instrument_product_id` all identify the instrument,
+  - `Onboard` outcomes report population in the count fields.
+- `Offboard` is the issuer's action and produces no `action_outcome`. Its root `transaction_intent_event` carries the `pop_id` of the customers offboarded, population in the count field and the returned balance in the amount field.
+- `transaction_intent_event` is emitted for `Onboard`, `Offboard`, `Load` and `Withdraw` and their legs, with `message_kind` absent.
 - `state_snapshot` Pop entries must include:
   - `own_funds` (money object),
   - per `product_links[]` entry: `instrument_balance`, `available_balance`, `held_amount`, and the link parameters `load_target_amount`, `daily_load`, `daily_withdraw`.
-- `state_snapshot` instrument product entries must include `customer_balance_amount`.
+- `state_snapshot` instrument product entries must include `customer_balance_amount`, `daily_offboard` and cumulative `offboarded_pop_count`.
 - Container balance payloads for a context-scoped container carry `pop_id`, one row per Pop.
-- `tick_committed` summary must report, per tick: income, loaded amount, withdrawn amount, redeemed amount.
+- `tick_committed` summary must report, per tick: income, loaded amount, withdrawn amount, offboarded population and the balance returned with it.
 
 #### Stage 4 — `MAL`
 

@@ -159,7 +159,8 @@ Hard errors:
 |---|---|
 | `E_POP_OWN_FUNDS_INVALID` | `own_funds` missing on a Pop, or `opening_amount` or `daily_income` negative. |
 | `E_POP_LINK_AMOUNT_INVALID` | `load_target_amount` or `opening_balance` negative. |
-| `E_RATE_OUT_OF_RANGE` | Extended: `daily_offboard`, `daily_load` or `daily_withdraw` outside `[0, 1]`. |
+| `E_RATE_OUT_OF_RANGE` | Extended: `daily_load` or `daily_withdraw` on a Pop link, or `daily_offboard` on a product, outside `[0, 1]`. |
+| `E_OFFBOARD_RATE_CLASS_INVALID` | `daily_offboard` on a product that is not an instrument class. |
 | `E_AMOUNT_CURRENCY_WITHOUT_MONEY` | Extended: any money-typed Pop field authored as a money object while `money.default_currency` is not set. |
 | `E_AMOUNT_CURRENCY_MISMATCH` | Extended: the currency of any money-typed Pop field differs from `money.default_currency`. |
 | `E_BALANCE_CONTAINER_INVALID` | `balance_container_ref` on a product that is not an instrument class; or naming a container not defined in the product's profile; or naming a container that is not context-scoped. |
@@ -176,6 +177,7 @@ Warnings:
 |---|---|
 | `W_INSTRUMENT_NO_BALANCE_CONTAINER` | An instrument product has no `balance_container_ref`. Pops can onboard to it but can neither load nor spend. |
 | `W_BALANCE_NOT_FUNDED` | An instrument has a balance container, but no asset-transfer rule triggered by `Load` credits it. |
+| `W_OFFBOARD_BALANCE_NOT_RETURNED` | An instrument has `daily_offboard > 0` and a balance container, but no asset-transfer rule triggered by `Offboard` debits it. The balance of offboarded customers would stay with the remaining ones. |
 | `W_POP_NEVER_LOADS` | A known instrument link has `opening_balance` of zero and either `daily_load` or `load_target_amount` of zero. The Pop will never spend through it. |
 | `W_SPEND_ROUTE_MISSES_INSTRUMENT` | Meaning strengthened: every `Spend` on that route is rejected at run time (`INSTRUMENT_NOT_ON_ROUTE`). |
 
