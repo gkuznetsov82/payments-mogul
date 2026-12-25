@@ -1288,9 +1288,8 @@ Money-typed Pop fields follow the rule of `daily_transact_amount`: a scalar is i
 `world.vendor_agents[].products[]` additions:
 
 - `balance_container_ref` (`string`, optional) - for instrument classes only. Must name a context-scoped container of the product's profile.
-- `daily_offboard` (`float`, `0..1`, default `0`) - for instrument classes only. Issuer policy: share of each Pop's onboarded customers that the issuer offboards per tick.
 
-There is no Pop key for leaving an instrument. A Pop leaves quietly through `daily_load` and `daily_withdraw`.
+There is no key for leaving an instrument. A Pop leaves quietly through `daily_load` and `daily_withdraw`. Offboarding by the issuer is not specified yet (**ADR-0005**, open question 8).
 
 `pipeline.pipeline_profiles[]` changes:
 
@@ -1300,7 +1299,7 @@ There is no Pop key for leaving an instrument. A Pop leaves quietly through `dai
   - cannot be the `source_container_ref` of a `settlement_payment_policies[]` entry,
   - can be used only by rules whose triggers carry a Pop context, which is every rule triggered along a Pop-emitted root.
 - `asset_transfer_rules[].source_container_ref` and `destination_container_ref` additionally accept the reserved reference `ctx.pop.own_funds`. A rule that names it must be `same_day`. A rule cannot name it on both sides.
-- Root ids now also include `Onboard`, `Load` and `Withdraw`, emitted by the Pop, and `Offboard`, emitted by the issuer. An instrument profile declares `transaction_intents[]` entries for those it forwards; rules may be triggered by any of the four whether or not it is forwarded.
+- Pop-emitted root ids now also include `Onboard`, `Load` and `Withdraw`. An instrument profile declares `transaction_intents[]` entries for those it forwards; rules may be triggered by any of the three whether or not it is forwarded.
 
 Removed from the shipped configs:
 
@@ -1329,11 +1328,6 @@ pipeline:
             - destination_role: "processor_services_product"
               outgoing_intent_id: "Card-Issue"
               routing_completion_mode: "synchronous"
-        - intent_id: "Offboard"
-          destinations:
-            - destination_role: "processor_services_product"
-              outgoing_intent_id: "Card-Close"
-              routing_completion_mode: "synchronous"
       value_container_construction:
         - container_ref: "customer_funds_container"
           path_pattern: "[Customer-Funds][{self_product}][{ctx.pop}]"
@@ -1346,11 +1340,6 @@ pipeline:
           amount_basis: "transaction_intent_amount"
           value_date_policy: "same_day"
         - trigger_id: "Withdraw"
-          source_container_ref: "customer_funds_container"
-          destination_container_ref: "ctx.pop.own_funds"
-          amount_basis: "transaction_intent_amount"
-          value_date_policy: "same_day"
-        - trigger_id: "Offboard"
           source_container_ref: "customer_funds_container"
           destination_container_ref: "ctx.pop.own_funds"
           amount_basis: "transaction_intent_amount"
@@ -1373,7 +1362,6 @@ world:
         - product_id: "prod_prepaid_alpha"
           product_class: "RetailPayment-Card-Prepaid"
           balance_container_ref: "customer_funds_container"
-          daily_offboard: 0.001          # issuer policy
           pipeline_role_bindings:
             entity_roles:
               funding_rail_product: { product_id: "prod_bank_transfer" }

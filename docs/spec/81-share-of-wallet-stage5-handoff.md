@@ -46,7 +46,7 @@ Do not keep exclusive onboarding behind a switch.
 
 - `MAL` as an agent outside the pipeline; how absorbed spend is reported.
 - The pipeline, message patterns, balance check, holds and clearing.
-- `Load`, `Withdraw`, `Offboard` and `Onboard` mechanics of Stage 3. Loads are limited by own funds.
+- `Load`, `Withdraw` and `Onboard` mechanics of Stage 3. Loads are limited by own funds.
 - Channel split by `spend_share`, and `Return` generation.
 - Tick lifecycle, agent method order, determinism contract.
 

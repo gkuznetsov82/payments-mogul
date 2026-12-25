@@ -257,7 +257,6 @@ These artifacts formalize the unstructured transaction-pipeline notes and are no
 - A Pop emits root intents from a fixed vocabulary defined in **`31-agents.md`**.
   - Stage 1: `Spend` and `Return`, addressed to a **channel** product.
   - Stage 3: `Onboard`, `Load`, `Withdraw`, addressed to an **instrument** product.
-  - Stage 3 also adds one root that no Pop emits: `Offboard`, emitted by the issuer for its own instrument product.
   - Stage 4: pop mass on `MAL` has its spend absorbed by `MAL`. That is not a pipeline intent.
 - A Pop never emits authorization, capture or clearing intents. Those are network messages and exist only downstream of a channel.
 
@@ -360,7 +359,7 @@ A product draws friction at most once per incoming intent.
 Not in Stage 1 (specified below as later stages):
 
 - Authorization and clearing as separate messages (Stage 2).
-- Pop own funds, instrument balances, `Load`, `Withdraw`, `Offboard`, lifecycle intents in the pipeline (Stage 3).
+- Pop own funds, instrument balances, `Load`, `Withdraw`, onboarding in the pipeline (Stage 3).
 - `MAL` (Market At Large), the terminal sink (Stage 4), and multi-provider share of wallet (Stage 5).
 
 Not specified in any stage yet:
@@ -467,27 +466,22 @@ Not specified in any stage yet:
 #### Issuer-directed roots
 
 - A Pop emits `Load` and `Withdraw` in `Transact()` and `Onboard` in `Onboard()`, each addressed to an **instrument** product.
-- The issuer emits `Offboard` for its own instrument product, from the vendor's `Onboard()`, one root per Pop it offboards customers from (**`31-agents.md`**).
-  - `Offboard` is an issuer decision. A Pop never emits it.
-  - Its context names, as `pop_id`, the Pop whose customers are offboarded.
-- Context of all four: `instrument` and `origin` are both that product. `message_kind` is absent.
+- Context of all three: `instrument` and `origin` are both that product. `message_kind` is absent.
 - They are processed like any root: exact match in the instrument's profile, legs forwarded, acceptance ratio along the synchronous path, stages in post-order.
 - Quantity:
   - `Load`, `Withdraw`: count is the number of loads or withdrawals; amount is the money.
   - `Onboard`: count is **population**; amount is zero.
-  - `Offboard`: count is **population**; amount is the balance of the customers being offboarded (**`31-agents.md`**).
-  - Count-based drivers (`count_cost`) apply to both. Amount-based drivers yield zero on `Onboard`.
+  - Count-based drivers (`count_cost`) apply to `Onboard`. Amount-based drivers yield zero on it.
 
 Own ratio at the instrument product:
 
 | Root | Own ratio |
 |---|---|
 | `Onboard` | `0` when `accepting_onboard` is false; otherwise `1 − onboarding friction` for classes that have it, `1` for others |
-| `Offboard` | `1`. It is the issuer's own decision; product gates do not stop it. |
 | `Load` | `0` when `accepting_transact` is false or the product has no balance container; otherwise `1` |
 | `Withdraw` | `0` when `accepting_transact` is false; otherwise `min(1, available balance / requested amount)` |
 
-- Vendor `operational` applies to all four.
+- Vendor `operational` applies to all three.
 - Products downstream of the instrument apply gates only (`operational`, `accepting_transact`), as for any routed intent.
 
 #### Instrument balance: a context-scoped container
@@ -513,7 +507,6 @@ A complete issuer profile authors these asset-transfer rules:
 |---|---|---|
 | `Load` | `ctx.pop.own_funds` | balance container |
 | `Withdraw` | balance container | `ctx.pop.own_funds` |
-| `Offboard` | balance container | `ctx.pop.own_funds` |
 | purchase intent of kind `financial` or `clearing` | balance container | issuer settlement container |
 | refund intent | issuer settlement container | balance container |
 
@@ -539,8 +532,7 @@ A complete issuer profile authors these asset-transfer rules:
 
 #### Determinism
 
-- `Onboard` phase, vendor turn: vendors in sorted order; instrument products in sorted order; Pops in sorted order; one `Offboard` each.
-- `Onboard` phase, Pop turn: Pops in sorted order; instrument links in sorted order; one `Onboard` each.
+- `Onboard` phase: Pops in sorted order; instrument links in sorted order; one `Onboard` each.
 - `Transact` phase, per Pop: income; `Load` for every instrument link; `Spend` and `Return` per instrument and channel; `Withdraw` for every instrument link.
 - No new pseudo-random draw is introduced. Onboarding friction is drawn at `Onboard`, as before.
 - The instrument draws transaction friction for an `authorization` or `financial` message whenever its gates are open, whatever the balance. The balance never changes how many draws are made.
@@ -550,7 +542,7 @@ A complete issuer profile authors these asset-transfer rules:
 - `MAL` (Stage 4) and share of wallet (Stage 5).
 - Value-dated funding (a load that lands the next day), interest, overdraft.
 - A spread of balances within a Pop segment.
-- Closure of an instrument by the customer. Selection of which customers the issuer offboards.
+- `Offboard`. Customers leave quietly, and issuer offboarding is not specified yet (**ADR-0005**, open question 8). Nothing lowers `onboarded_count`.
 - Fair apportioning of a short balance across several channels in one tick. Intents are adjudicated in order, so earlier ones are served first.
 
 ### Stage 4 — `MAL` (handoff `80`)

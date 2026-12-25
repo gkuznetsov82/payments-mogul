@@ -137,7 +137,7 @@ Observations from reading `engine/`, offered as orientation. They are not requir
 ## Out of scope
 
 - Authorization and clearing as separate messages (Stage 2).
-- `Load`, `Withdraw`, `Offboard`, pop own funds and instrument balances, lifecycle intents in the pipeline, removal of seeded balances (Stage 3).
+- `Load`, `Withdraw`, pop own funds and instrument balances, lifecycle intents in the pipeline, removal of seeded balances (Stage 3).
 - `MAL`, the terminal sink (Stage 4), and multi-provider share of wallet (Stage 5).
 - Interchange, merchant discount, and settlement between Rest-of-World sinks.
 - Acceptance by scheme brand.

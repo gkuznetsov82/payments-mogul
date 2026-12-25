@@ -17,7 +17,7 @@ Stage 4 uses exclusive onboarding: a unit of population is on `MAL` or on exactl
 
 - A built-in `MarketAtLarge` agent, one per world, with optional `world.mal` naming.
 - `MAL` mass as a derived quantity of each Pop.
-- Exclusive onboarding: onboard requests limited by `MAL` mass; population offboarded by an issuer returns to `MAL`.
+- Exclusive onboarding: onboard requests limited by `MAL` mass.
 - Per-capita split of own funds into a load limit and a `MAL` limit.
 - The `MAL` pass at the end of each Pop's `Transact()`.
 - Validation, event and snapshot fields, View A additions.
@@ -49,7 +49,7 @@ Do not add a config switch that turns `MAL` off. `MAL` exists in every world.
 
 - The pipeline. `MAL` appears in no profile, route, role binding or intent context, and absorbed spend emits no pipeline event.
 - Spend through resolved instruments: demand per instrument link, channel split, message patterns, balance check.
-- `Load`, `Withdraw`, `Offboard` and `Onboard` mechanics of Stage 3, other than the two limits named above.
+- `Load`, `Withdraw` and `Onboard` mechanics of Stage 3, other than the two limits named above.
 - The vendor roster, control commands and gates. `MAL` is not a vendor and has no gates.
 - Tick lifecycle and agent method order.
 - Determinism contract. `MAL` makes no pseudo-random draw.
@@ -76,7 +76,7 @@ Observations from reading `engine/` before Stage 1 was implemented. Earlier stag
 
 4. For every Pop and every committed tick, `mal_count = pop_count − Σ onboarded_count`, and `Σ onboarded_count <= pop_count`.
 5. Onboard requests of one `Onboard()` call never exceed the `MAL` mass at the start of that call. With two instruments whose requests together exceed it, both are scaled by the same factor.
-6. Population that an issuer offboards appears in `mal_count` in the same tick, and is part of the `MAL` mass that limits that tick's onboard requests. A Pop that only stops loading stays on its instrument.
+6. Population leaves `MAL` only by onboarding. Nothing returns it: a Pop that stops loading stays on its instrument, and no offboarding exists.
 
 ### Funds
 
@@ -115,6 +115,7 @@ Observations from reading `engine/` before Stage 1 was implemented. Earlier stag
 - Any attractiveness, pricing or marketing model for `MAL`.
 - `MAL` as a counterparty in fees, settlement or ledgers.
 - Refunds of absorbed spend.
+- Population returning to `MAL`. It needs issuer offboarding, which is not specified yet (ADR-0005 open question 8).
 - More than one `MAL`, or `MAL` per region or market.
 - Renaming `v3_runtime` or introducing any schema gate.
 

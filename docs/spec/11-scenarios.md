@@ -99,7 +99,7 @@ Recorded from the project owner, 2026-12-23 (**ADR-0005**, decisions 6 and 7).
 
 Staging:
 
-- **Stage 4:** `MAL` arrives with exclusive onboarding. A unit of pop is on `MAL` or on a resolved instrument; onboarding to a resolved instrument moves pop mass out of `MAL`, and offboarding returns it.
+- **Stage 4:** `MAL` arrives with exclusive onboarding. A unit of pop is on `MAL` or on a resolved instrument; onboarding to a resolved instrument moves pop mass out of `MAL`. Nothing moves it back until issuer offboarding is specified (**ADR-0005**, open question 8).
 - **Stage 5:** pops can onboard with many providers at once. Spend follows `Load`, and `MAL` takes its share of wallet on the same terms as every other provider.
 
 Contracts: **`31-agents.md`** (Stage 4 and Stage 5 contracts), **`32-variables-stocks-flows.md`**, **`40-yaml-config.md`** (`world.mal`).

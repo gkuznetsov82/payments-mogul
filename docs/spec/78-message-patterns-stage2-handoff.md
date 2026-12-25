@@ -136,7 +136,7 @@ Observations from reading `engine/` before Stage 1 was implemented. Stage 1 will
 - Authorization expiry, reversals, partial or multiple captures, capture above the authorized amount.
 - Authorization of refunds; refunds based on cleared rather than authorized spend.
 - Spend limited by balance. Holds are recorded in Stage 2 and start to limit spending in Stage 3.
-- `Load`, `Withdraw`, `Offboard`, own funds and balances (Stage 3, handoff `79`).
+- `Load`, `Withdraw`, own funds and balances (Stage 3, handoff `79`).
 - `MAL` (Stage 4, handoff `80`) and share of wallet (Stage 5, handoff `81`).
 - ATM and QR channels in the default world. The classes and patterns support them; the prototype world keeps one merchant channel.
 - Working-day rules for clearing.

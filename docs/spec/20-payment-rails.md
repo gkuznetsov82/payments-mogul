@@ -44,7 +44,7 @@ A consumer deals with two kinds of counterparty and nothing else:
 
 - **The issuer**, about the instrument itself: open it (`Onboard`), put money in (`Load`), take money out (`Withdraw`).
   - Consumers rarely close an instrument. They leave quietly: they move their spend elsewhere and withdraw their funds.
-  - Closing (`Offboard`) is the issuer's decision, taken when it sheds customers.
+  - Closing (`Offboard`) is the issuer's decision, taken when it sheds customers. It is not modeled yet.
 - **A channel**, to spend (`Spend`) or to return a purchase (`Return`), paying with an instrument the channel accepts.
 
 The consumer knows nothing of authorization, capture, clearing or settlement. Those exist only between channel, acquirer, scheme, processor and issuer.
@@ -56,8 +56,6 @@ Pop ──Spend / Return──▶ Channel ──▶ Acquirer ──▶ Scheme �
 
 Pop ──Onboard─────────────▶ Issuer ──card lifecycle──▶ Processor
 Pop ──Load / Withdraw─────▶ Issuer ──funding leg─────▶ Funding rail
-
-Issuer ──Offboard (its own decision)──▶ card lifecycle──▶ Processor
 ```
 
 - The acquirer reaches the scheme the instrument belongs to.
@@ -132,7 +130,7 @@ Stage 1 is runtime-binding. Stages 2–5 are specified and become binding as the
 |---|---|
 | 1 | Spend and return over channel → acquirer → scheme → processor → issuer, one clearing message |
 | 2 | Authorization and clearing as separate messages, chosen by the channel |
-| 3 | Load, withdraw, offboard; pop own funds and instrument balances that limit spending; funding rail |
+| 3 | Load and withdraw; pop own funds and instrument balances that limit spending; funding rail |
 | 4 | `MAL` (Market At Large) as the terminal sink; a unit of pop is on `MAL` or on a resolved instrument |
 | 5 | Pops onboard with many providers; spend follows what was loaded; `MAL` takes share of wallet like any provider |
 

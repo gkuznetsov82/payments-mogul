@@ -35,7 +35,7 @@ Terms fixed by **ADR-0005**. Contracts live in the chapters named; this list onl
 | **Rest-of-World (RoTW)** | Parties that exist in the world but are not resolved as institutions. | `01`, `11` |
 | **Path sink** | A Rest-of-World party that sits on a route and plugs into resolved agents: merchant, acquirer, scheme, processor, funding rail. | `31` |
 | **`MAL` — Market At Large** | The terminal sink. Everything on the transacting side that the scenario does not simulate. It competes with resolved providers for pops and their funds, absorbs spend with no further simulation, and plugs into nothing. | `11`, `31` |
-| **Root intent** | An economic intent that starts a flow. A Pop emits `Spend`, `Return`, `Load`, `Withdraw` and `Onboard`. An issuer emits `Offboard` when it sheds customers. | `31`, `33` |
+| **Root intent** | An economic intent that starts a flow. A Pop emits `Spend`, `Return`, `Load`, `Withdraw` and `Onboard`. | `31`, `33` |
 | **Channel message** | What a channel turns a spend into: a single financial message, or an authorization followed by a clearing. | `33` |
 | **Authorization** | The request to approve a spend. The issuer answers the same day and reserves the money. | `20`, `33` |
 | **Clearing** | The message that completes an authorized spend and moves the money. | `20`, `33` |
@@ -109,7 +109,7 @@ _Still to add: MDR, interchange and other fee terms, with **`21-fee-economics.md
 - **`76-tui-reconnect-handoff.md`** — Implementation handoff for the TUI manual reconnect action.
 - **`77-channel-routing-stage1-handoff.md`** — Implementation handoff for channel-directed spend, Stage 1 (ADR-0005; ready for implementation).
 - **`78-message-patterns-stage2-handoff.md`** — Implementation handoff for Stage 2 of ADR-0005: authorization and clearing as channel message patterns (after `77`).
-- **`79-funding-and-balances-stage3-handoff.md`** — Implementation handoff for Stage 3 of ADR-0005: pop own funds, instrument balances, `Load` / `Withdraw` / `Offboard`, lifecycle intents in the pipeline (after `78`).
+- **`79-funding-and-balances-stage3-handoff.md`** — Implementation handoff for Stage 3 of ADR-0005: pop own funds, instrument balances, `Load` / `Withdraw`, onboarding in the pipeline (after `78`).
 - **`80-market-at-large-stage4-handoff.md`** — Implementation handoff for Stage 4 of ADR-0005: `MAL` (Market At Large) with exclusive onboarding (after `79`).
 - **`81-share-of-wallet-stage5-handoff.md`** — Implementation handoff for Stage 5 of ADR-0005: multi-provider onboarding, spend follows `Load` (after `80`).
 

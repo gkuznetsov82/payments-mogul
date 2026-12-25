@@ -33,13 +33,12 @@ Keys: **`40-yaml-config.md`**. Formulas: **`32-variables-stocks-flows.md`**. Val
 | `load_target_amount` | Pop instrument link | amount per onboarded unit | `>= 0` | How much a customer keeps on the instrument | `0`: never loads. Very high: own funds drain into the instrument |
 | `daily_load` | Pop instrument link | share per tick | `0..1` | How fast the gap to the target closes | `1`: tops up fully every tick |
 | `daily_withdraw` | Pop instrument link | share per tick | `0..1` | Leakage of balance back to own funds | High values fight `daily_load` and churn the funding rail |
-| `daily_offboard` | instrument product | share of each Pop's customers per tick | `0..1` | Issuer policy: how fast it sheds customers | `0`: dormant customers stay on the books forever. High values return balances and shrink the base faster than onboarding rebuilds it |
 
 Calibration notes:
 
 - Income against demand. Per pop unit, spend demand per tick is `daily_active × daily_transact_amount`. If `daily_income` is above it, own funds grow without bound. If below, spend is income-limited and issuers see declines for insufficient balance.
 - Target against demand. `load_target_amount` below one tick's demand per onboarded unit makes balance the binding limit on spend.
-- Leaving quietly. A Pop leaves an instrument through `daily_load` of zero and `daily_withdraw` above zero. `daily_offboard` is the issuer's knob, not the customer's.
+- Leaving quietly. A Pop leaves an instrument through `daily_load` of zero and `daily_withdraw` above zero. There is no offboarding knob: issuer offboarding is not specified yet, so `onboarded_count` never falls.
 - Decline signal. Declines for insufficient balance start only when a segment's whole available balance is below one tick's demand. With a target of several ticks of demand, they appear late and abruptly.
 - Stage 4. `MAL` can absorb at most its per-capita share of own funds per tick. With income above demand, own funds accumulate on the `MAL` side as well.
 - Stage 5. Share of wallet is the ratio of loaded balance to all funds. `load_target_amount` and `daily_load` are the levers a provider's attractiveness will act on later.

@@ -150,7 +150,7 @@ Runtime reason codes: none new. A clearing that cannot complete reports the gate
 
 Static route walk, extended:
 
-- For every Pop and every `product_links[]` entry with `known: true`, each of `Onboard`, `Offboard`, `Load` and `Withdraw` is walked, starting at the instrument product.
+- For every Pop and every `product_links[]` entry with `known: true`, each of `Onboard`, `Load` and `Withdraw` is walked, starting at the instrument product.
 - The reference checks of the walk apply to these walks as well.
 
 Hard errors:
@@ -159,15 +159,14 @@ Hard errors:
 |---|---|
 | `E_POP_OWN_FUNDS_INVALID` | `own_funds` missing on a Pop, or `opening_amount` or `daily_income` negative. |
 | `E_POP_LINK_AMOUNT_INVALID` | `load_target_amount` or `opening_balance` negative. |
-| `E_RATE_OUT_OF_RANGE` | Extended: `daily_load` or `daily_withdraw` on a Pop link, or `daily_offboard` on a product, outside `[0, 1]`. |
-| `E_OFFBOARD_RATE_CLASS_INVALID` | `daily_offboard` on a product that is not an instrument class. |
+| `E_RATE_OUT_OF_RANGE` | Extended: `daily_load` or `daily_withdraw` outside `[0, 1]`. |
 | `E_AMOUNT_CURRENCY_WITHOUT_MONEY` | Extended: any money-typed Pop field authored as a money object while `money.default_currency` is not set. |
 | `E_AMOUNT_CURRENCY_MISMATCH` | Extended: the currency of any money-typed Pop field differs from `money.default_currency`. |
 | `E_BALANCE_CONTAINER_INVALID` | `balance_container_ref` on a product that is not an instrument class; or naming a container not defined in the product's profile; or naming a container that is not context-scoped. |
 | `E_CONTEXT_CONTAINER_MISUSE` | A context-scoped container appears in `value_container_balances`, or as `source_container_ref` of a `settlement_payment_policies[]` entry. |
 | `E_POP_FUNDS_REF_INVALID` | `ctx.pop.own_funds` on both sides of one asset-transfer rule; in a rule that is not `same_day`; or anywhere other than an asset-transfer rule's container references. |
 | `E_OPENING_BALANCE_WITHOUT_CONTAINER` | `opening_balance > 0` on a link whose instrument has no `balance_container_ref`. |
-| `E_PIPELINE_INTENT_ID_RESERVED` | Extended: an `outgoing_intent_id` equals `Onboard`, `Offboard`, `Load` or `Withdraw`. |
+| `E_PIPELINE_INTENT_ID_RESERVED` | Extended: an `outgoing_intent_id` equals `Onboard`, `Load` or `Withdraw`. |
 
 `E_CONTAINER_REF_NOT_FOUND` keeps its condition; `ctx.pop.own_funds` is exempt from it.
 
@@ -177,7 +176,6 @@ Warnings:
 |---|---|
 | `W_INSTRUMENT_NO_BALANCE_CONTAINER` | An instrument product has no `balance_container_ref`. Pops can onboard to it but can neither load nor spend. |
 | `W_BALANCE_NOT_FUNDED` | An instrument has a balance container, but no asset-transfer rule triggered by `Load` credits it. |
-| `W_OFFBOARD_BALANCE_NOT_RETURNED` | An instrument has `daily_offboard > 0` and a balance container, but no asset-transfer rule triggered by `Offboard` debits it. The balance of offboarded customers would stay with the remaining ones. |
 | `W_POP_NEVER_LOADS` | A known instrument link has `opening_balance` of zero and either `daily_load` or `load_target_amount` of zero. The Pop will never spend through it. |
 | `W_SPEND_ROUTE_MISSES_INSTRUMENT` | Meaning strengthened: every `Spend` on that route is rejected at run time (`INSTRUMENT_NOT_ON_ROUTE`). |
 

@@ -61,6 +61,6 @@ Specs in this folder define *what* to build; implementation should match these d
 | `76-tui-reconnect-handoff.md` | TUI manual reconnect handoff |
 | `77-channel-routing-stage1-handoff.md` | Channel-directed spend Stage 1 handoff (ADR-0005; ready for implementation) |
 | `78-message-patterns-stage2-handoff.md` | Stage 2 handoff: authorization and clearing (ADR-0005; after `77`) |
-| `79-funding-and-balances-stage3-handoff.md` | Stage 3 handoff: own funds, balances, load / withdraw / offboard (ADR-0005; after `78`) |
+| `79-funding-and-balances-stage3-handoff.md` | Stage 3 handoff: own funds, balances, load / withdraw (ADR-0005; after `78`) |
 | `80-market-at-large-stage4-handoff.md` | Stage 4 handoff: `MAL`, Market At Large (ADR-0005; after `79`) |
 | `81-share-of-wallet-stage5-handoff.md` | Stage 5 handoff: share of wallet (ADR-0005; after `80`) |

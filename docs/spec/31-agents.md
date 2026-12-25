@@ -221,8 +221,7 @@ Routing, acceptance ratio and context roles are defined in **`33-transaction-pip
 | Pop | Instrument product (issuer) | `Onboard` | 1 (as in v1, outside the pipeline) |
 | Channel | Acquirer | authorization, then clearing (dual-message channels) | 2 |
 | Pop | Instrument product (issuer) | `Onboard` (as a pipeline intent), `Load`, `Withdraw` | 3 |
-| Issuer | Its own instrument product | `Offboard` (the issuer's decision to shed customers) | 3 |
-| Issuer | Processor | card lifecycle legs of `Onboard` / `Offboard` | 3 |
+| Issuer | Processor | card lifecycle leg of `Onboard` | 3 |
 | Issuer | Funding rail | funding leg of `Load` / `Withdraw` | 3 |
 | Pop | `MAL` | absorbed spend (no intent, no route) | 4 |
 
@@ -232,18 +231,17 @@ Merchants and acquirers are Rest-of-World sinks (**`01-principles.md`**). The sc
 
 ### Root intents
 
-The ids below are fixed. A Pop emits the first five and no other root intent.
+The ids below are fixed. A Pop emits no other root intent.
 
-| `intent_id` | Emitted by | Addressed to | Generated in | Stage |
-|---|---|---|---|---|
-| `Spend` | Pop | channel product | Pop `Transact()` | 1 |
-| `Return` | Pop | channel product | Pop `Transact()` | 1 |
-| `Load` | Pop | instrument product | Pop `Transact()` | 3 |
-| `Withdraw` | Pop | instrument product | Pop `Transact()` | 3 |
-| `Onboard` | Pop | instrument product | Pop `Onboard()` | 3 (as a pipeline intent) |
-| `Offboard` | Issuer (`VendorAgent`) | its own instrument product | Vendor `Onboard()` | 3 |
+| `intent_id` | Addressed to | Generated in | Stage |
+|---|---|---|---|
+| `Spend` | channel product | `Transact()` | 1 |
+| `Return` | channel product | `Transact()` | 1 |
+| `Load` | instrument product | `Transact()` | 3 |
+| `Withdraw` | instrument product | `Transact()` | 3 |
+| `Onboard` | instrument product | `Onboard()` | 3 (as a pipeline intent) |
 
-`Offboard` is not a consumer intent (owner, 2026-12-24). Customers rarely close an instrument; they leave quietly by moving their spend and withdrawing their funds. `Offboard` is the issuer's decision to shed customers.
+`Offboard` is not a consumer intent (owner, 2026-12-24). Customers rarely close an instrument; they leave quietly by moving their spend and withdrawing their funds. `Offboard` is the issuer's decision to shed customers. It is not specified in any stage yet and will come with dormancy and profitability rules (**ADR-0005**, open question 8).
 
 Order inside `Transact()` once all stages exist: income, `Load`, `Spend` and `Return`, `Withdraw`, absorption by `MAL`.
 
@@ -410,9 +408,7 @@ The Pop does not store instrument balances. It reads balance and available balan
 
 - it loads less (`daily_load`, `load_target_amount`) and withdraws its balance (`daily_withdraw`);
 - from Stage 5, its spend moves to wherever it loads;
-- its `onboarded_count` does not fall. Those customers stay on the issuer's books, dormant, until the issuer offboards them.
-
-`ApplyOffboard(vendor_id, product_id, pop_count)` - Called by the issuer after it has offboarded part of this Pop. Reduces `onboarded_count` of that link by `pop_count`.
+- its `onboarded_count` does not fall. Those customers stay on the issuer's books, dormant. Nothing removes them until issuer offboarding is specified.
 
 `Transact()`, in this order:
 
@@ -431,14 +427,6 @@ The Pop does not store instrument balances. It reads balance and available balan
 
 #### `VendorAgent`
 
-- `Onboard()` - Carries out the issuer's offboarding policy. For each owned instrument product with `daily_offboard > 0`, in sorted `product_id` order, and each Pop with onboarded stock on it, in sorted `pop_id` order, emits one `Offboard` root:
-  - count = that Pop's `onboarded_count × daily_offboard`,
-  - amount = that Pop's `available balance × count / onboarded_count`: the balance of the customers being offboarded,
-  - context: that Pop as `pop_id`; the product as both `instrument` and `origin`.
-  - The accepted count is passed to the Pop (`ApplyOffboard`) and subtracted from the product's onboarded counter.
-  - A root with zero count is not emitted. A vendor that is not operational offboards nobody.
-  - Vendor `Onboard()` runs before any Pop's `Onboard()` (**`30-architecture.md`**).
-  - This is intent generation by an agent class, as **ADR-0003** requires. The rate is product config and never appears in a pipeline profile.
 - `HandleOnboardFromPop(pop_id, product_id, intent_id, requested_pop_count)`
   - `intent_id` is `Onboard`.
   - Returns the accepted quantity for the whole synchronous path, like `HandleTransactFromPop`.
@@ -447,12 +435,10 @@ The Pop does not store instrument balances. It reads balance and available balan
 #### `RetailPayment-Card-Prepaid`
 
 - `balance_container_ref` (`string`, optional) - The context-scoped container in its pipeline profile that holds Pop balances.
-- `daily_offboard` (`float`, `0..1`, default `0`) - Issuer policy: share of each Pop's onboarded customers that the issuer offboards per tick.
 - Accepts Pop-origin `Onboard`, `Load` and `Withdraw`. Still receives no Pop-origin `Spend`.
-- Rejects a Pop-origin `Offboard`. A conforming Pop never sends one.
 - Own ratios follow **`33-transaction-pipeline.md`** §Issuer-directed roots and §Available balance and the approval rule.
 - `onboarding_friction` is drawn on `Onboard`, as before.
-- Reports `customer_balance_amount` (total over Pops) next to `held_amount`, and cumulative `offboarded_pop_count`, in its snapshot.
+- Reports `customer_balance_amount` (total over Pops) next to `held_amount` in its snapshot.
 
 #### `SinkChannelProduct` and `SinkProduct`
 
@@ -463,7 +449,6 @@ The Pop does not store instrument balances. It reads balance and available balan
 
 - `ActionOutcome.action_type` stays the agent method: `Onboard` or `Transact`.
 - `ActionOutcome.intent_kind` is the Pop's root id: `Onboard`, `Load`, `Spend`, `Return`, `Withdraw`.
-- An `Offboard` is not a Pop action and produces no `ActionOutcome`. Its record is its root `transaction_intent_event`.
 
 ### Stage 4 contracts — `MAL` (handoff `80`)
 
@@ -489,11 +474,10 @@ The Pop does not store instrument balances. It reads balance and available balan
 
 `Onboard()` changes:
 
-- Population that an issuer offboards returns to `MAL`, by definition of `MAL` mass. Issuers offboard before any Pop onboards in a tick, so that population is part of the `MAL` mass the Pop sees in the same tick.
+- Population leaves `MAL` only by onboarding. Nothing returns it: issuer offboarding is not specified yet, and under exclusive onboarding a Pop cannot leave an instrument quietly for `MAL`. Stage 5 removes the second limit.
 - `Onboard` requests are computed per link as before, then limited by the `MAL` mass at the start of the call.
   - If the requests of all links together exceed that mass, each is scaled by the same factor.
-- There is no `Onboard` or `Offboard` intent addressed to `MAL`.
-- Known limit of exclusive onboarding: a Pop cannot leave an instrument quietly for `MAL`. Its population stays on the instrument until the issuer offboards it. Stage 5 removes this limit.
+- There is no `Onboard` intent addressed to `MAL`.
 
 `Transact()` changes:
 
@@ -539,8 +523,8 @@ Spend demand is computed once per Pop and then allocated by funds:
 Consequences:
 
 - Spend follows `Load`. An instrument with no loaded balance receives no spend, whatever its `onboarded_count`.
-- `onboarded_count` still matters: it sizes the `Load` target and the `Withdraw` and `Offboard` flows.
-- Leaving quietly is now fully expressed: a Pop that stops loading an instrument stops spending through it, and that spend goes to its other instruments and to `MAL`, while its `onboarded_count` stays until the issuer offboards it.
+- `onboarded_count` still matters: it sizes the `Load` target and the `Withdraw` flow.
+- Leaving quietly is now fully expressed: a Pop that stops loading an instrument stops spending through it, and that spend goes to its other instruments and to `MAL`, while its `onboarded_count` stays.
 - When demand exceeds `W`, each instrument's issuer approves what its balance covers and `MAL` absorbs what own funds cover.
 
 #### `MarketAtLarge`
