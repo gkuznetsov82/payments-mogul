@@ -64,3 +64,6 @@ Specs in this folder define *what* to build; implementation should match these d
 | `79-funding-and-balances-stage3-handoff.md` | Stage 3 handoff: own funds, balances, load / withdraw (ADR-0005; after `78`) |
 | `80-market-at-large-stage4-handoff.md` | Stage 4 handoff: `MAL`, Market At Large (ADR-0005; after `79`) |
 | `81-share-of-wallet-stage5-handoff.md` | Stage 5 handoff: share of wallet (ADR-0005; after `80`) |
+| `82-tui-bounded-history-stage1-handoff.md` | Stage 1 handoff: bounded history in the TUI (ADR-0006) |
+| `83-event-history-store-stage2-handoff.md` | Stage 2 handoff: server event history store and endpoint (ADR-0006; after `82`) |
+| `84-tui-history-browse-stage3-handoff.md` | Stage 3 handoff: the TUI reads history from the server (ADR-0006; after `83`) |

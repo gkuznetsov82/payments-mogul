@@ -65,7 +65,7 @@ Prototype sequencing note: Money/Calendar/FX schema work in v2 is documented in 
 - The user configures a **rolling window** of **N ticks** (simulated days). For ticks inside the window, retain a **full per-aggregate / per-bucket log** for that day (Option A: complete bucket-level detail for the dimensions the engine uses—not a statistical sample). Ticks older than **N** **expire** from the detailed store as the simulation advances.
 - **N** is **capped** by configuration (**`40-yaml-config.md`**) to protect resources.
 - Detailed history should live in a **queryable persistence layer** (e.g. embedded relational store—**`30-architecture.md`**) so debug UIs can query by institution, bucket, time range, and fee line without scanning flat files.
-- **Prototype sequencing note:** runtime debug-window controls and retention enforcement are deferred until this pipeline emits compactable detailed data. Before that milestone, `debug_history_*` acts as reserved config only.
+- **Prototype sequencing note:** the pipeline now emits detailed data, and **ADR-0006** specifies its retention: an event history store that keeps `debug_history_max_ticks` ticks of stream events (**`30-architecture.md`** §Event history store). Until handoff **`83`** is delivered, `debug_history_*` acts as reserved config only. Interactive debug-window controls stay deferred.
 
 ---
 

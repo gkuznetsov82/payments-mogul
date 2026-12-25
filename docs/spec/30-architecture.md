@@ -95,6 +95,17 @@ Modes differ by **what is stored after each tick**, not by different economic ru
 - Detailed retention should use a **queryable store** (e.g. embedded **SQLite** or equivalent) so the UI and tools can **filter, aggregate, and drill down** without loading everything into memory. Schema and migration strategy are implementation details; the spec requires **effective querying** for debug workflows, not a specific SQL dialect.
 - Normal-mode EOD snapshots may use the same engine or lighter storage; **authoritative** long-run history for normal play remains **aggregate-level**, not full debug detail.
 
+### Event history store (ADR-0006)
+
+**Binding:** required when handoff **`83`** (Stage 2 of **ADR-0006**) is delivered.
+
+- The detailed store is an **event history store**: one record per event emitted on the realtime stream, with its whole payload (**`52-realtime-ui-protocol.md`** §Event history).
+- It keeps the in-progress tick and the last `simulation.debug_history_max_ticks` committed ticks. Older records are removed at tick commit.
+- It is embedded, in memory, and scoped to one world generation. It is emptied when a new world is initialized.
+- The prototype always runs with this window on. A switch between normal and debug play stays deferred.
+- The store is read through the API (**`51-api-contract.md`** §Event history query). Clients hold a bounded window of their own and read older ticks from it (**`60-screen-specs.md`** §TUI history window).
+- **Determinism:** the store is written from emitted events and read by the API. Nothing in the simulation reads it.
+
 ---
 
 ## Wall-clock pacing and speed multipliers
@@ -168,7 +179,7 @@ For the bare-bones prototype (`prototype_vendor_pop_v1`), define an explicit min
   - realtime `state_snapshot` updates (`52`)
   - deterministic integration-test assertions.
 
-Durable full-history storage is not required for this prototype beyond existing normal/debug chapter commitments.
+Durable full-history storage is not required for this prototype beyond existing normal/debug chapter commitments. The event history store of **ADR-0006** is in memory and bounded; it is not durable storage.
 
 ---
 

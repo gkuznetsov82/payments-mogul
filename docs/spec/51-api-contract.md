@@ -18,7 +18,7 @@ The API must support at minimum:
 - **Pause / resume** — Request pause (details below); **resume** advances ticks **continuously**, subject to **speed** pacing between ticks.
 - **Next day** (single step) — While **paused**, advances **one** tick then remains **paused**; no inter-tick speed wait applied after the step (**`30-architecture.md`**).
 - **Speed** — Set **1× / 2× / 3×** (or scalar multiplier) relative to configured base interval for **continuous** advance only.
-- **Debug window** — **Deferred for prototype runtime** until transaction pipeline emits compactable debug data; for now, keep `debug_history_*` as validated config/reserved controls only (**`33-transaction-pipeline.md`**, **`40-yaml-config.md`**).
+- **Debug window** — No control endpoint. The server retains `debug_history_max_ticks` ticks of events and serves them through the event history query below (**ADR-0006**, **`40-yaml-config.md`**).
 - **Decisions / controls** — Submit intake-window control commands for entities (scoped by auth/control graph policy—**`31-agents.md`**); processing tick depends on intake-close timing (**`30-architecture.md`**).
 - **World controls** — Run-level controls (`reload_config`, `shutdown`) are world-scoped and not tied to selected agent context.
 - **Client session reconnect** — TUI **Reconnect** is a client-local action. It only re-opens `/events` and re-reads `/snapshot`; it sends no control command (**`52-realtime-ui-protocol.md`**).
@@ -130,6 +130,40 @@ Control commands and **ADR-0005**:
 - `CloseOnboarding` on an instrument stops `Onboard`, as before.
 - `MAL` (Stage 4) is not addressable by any command.
 
+### Event history query (ADR-0006)
+
+**Binding:** required when handoff **`83`** (Stage 2 of **ADR-0006**) is delivered. What is recorded, and for how long: **`52-realtime-ui-protocol.md`** §Event history.
+
+`GET /history/events` returns recorded stream events of the current world generation.
+
+Query parameters, all optional:
+
+- `from_tick` (`integer`, `>= 0`) — first tick to return. Default: the oldest retained tick.
+- `to_tick` (`integer`, `>= from_tick`) — last tick to return. Default: no upper bound.
+- `event` (`string`, repeatable) — return only these event names. A name that matches nothing returns nothing.
+- `product_id` (`string`) — return only events whose payload `product_id` equals it.
+- `after_seq` (`integer`, `>= 0`) — return only records with a higher `seq`. Used for paging.
+- `limit` (`integer`, `1..5000`, default `500`) — most records in one response.
+
+Response:
+
+- `world_generation`
+- `retained_from_tick`, `retained_to_tick` — the lowest and highest tick that have a record. Both null when the store is empty.
+- `events` (`array`), ordered by `seq` ascending. Each entry carries `seq`, `tick_id`, `event` and `data`. `data` is the payload as it was sent on the stream.
+- `next_after_seq` — the `seq` to pass as `after_seq` for the next page, or null when no record is left for this query.
+
+Rules:
+
+- A tick range outside retention is not an error. The response holds what is retained, and the `retained_*` fields tell the client what exists.
+- An invalid parameter returns HTTP `400` with a `rejection_reason`:
+  - `invalid_tick_range` — a negative tick, or `to_tick < from_tick`,
+  - `invalid_limit` — `limit` outside `1..5000`,
+  - `invalid_cursor` — a negative `after_seq`.
+- The query is read-only. It is not a control command and is never queued for a tick.
+- One tick is one simulated day, so a client converts a date period to ticks with `scenario_start_date_resolved`. The query takes no date parameters.
+
+`GET /snapshot` returns the snapshot additions of **`52`** §Event history.
+
 ### Minimum command acknowledgement envelope
 
 - `command_id`
@@ -159,5 +193,5 @@ For control-plane actions (`pause`, `resume`, `reload_config`, `shutdown`), prov
 - Request/response shapes (reference or embed OpenAPI strategy)
 - Auth (if any) and versioning
 - Pagination and export formats
-- **Query** endpoints or export for **debug** bucket history (filter by time, institution, dimensions) once transaction-pipeline detailed history is implemented
+- Further **query** filters and export for event history (by date, institution, dimensions; download formats), beyond §Event history query
 - Lifecycle notification endpoint/event mapping for graceful server shutdown and reconnect behavior (see **`52-realtime-ui-protocol.md`**)

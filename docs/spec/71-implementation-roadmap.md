@@ -63,3 +63,27 @@ Before a stage starts:
 - The owner has reviewed the architect-derived decisions that stage rests on (**ADR-0005**, decisions 16–31). All were reviewed on 2026-12-24.
 
 Not on this track: interchange and merchant discount (**`21-fee-economics.md`**), a second scheme or processor, provider attractiveness.
+
+---
+
+## Client history track (ADR-0006)
+
+This track bounds what the TUI holds and moves recent history to the server. It is separate from the consumer payment flow track. Stages are delivered in order.
+
+| Stage | Delivers | Handoff | Starts when |
+|---|---|---|---|
+| 1 | TUI holds a window of recent ticks; display work no longer grows with the run | `82-tui-bounded-history-stage1-handoff.md` | Owner has reviewed decisions 6–9 |
+| 2 | Server event history store, `GET /history/events`, snapshot carries open obligations and totals | `83-event-history-store-stage2-handoff.md` | Stage 1 delivered, Stage 1 of ADR-0005 committed, owner has reviewed decisions 10–14 |
+| 3 | TUI fills its window on connect and steps back through older ticks | `84-tui-history-browse-stage3-handoff.md` | Stage 2 delivered, owner has reviewed decisions 15–16 |
+
+Done, for each stage:
+
+- Every acceptance criterion of its handoff is met and covered by tests.
+- The full test suite passes.
+- `CLAUDE.md` reflects the change.
+
+Relation to the consumer payment flow track:
+
+- Stage 1 and Stage 3 change the client only and do not wait for any stage of ADR-0005.
+- Stage 2 changes the engine and waits only for Stage 1 of ADR-0005 to be committed.
+- Later stages of ADR-0005 add event and snapshot fields. The history store keeps whole payloads and needs no change for them.

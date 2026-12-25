@@ -44,7 +44,7 @@ Per-screen UI blueprint: components, data bindings, states.
 - **Numeric presentation rule** — render population/transaction counts as whole numbers (no fractional display); render amounts with configured decimal scale.
 - **Text lifecycle banner** — show `world_restarting`, `world_restarted`, and `server_shutdown` transitions so stream disconnect is not surfaced as an unexplained error.
 - **Text reconnect status** — display countdown to reconnect using server hint when `server_shutdown.reconnect_after_ms` is provided.
-- **Debug window control (deferred)** — no interactive control required in current prototype UI until transaction-pipeline detailed history is implemented.
+- **History window** — the TUI holds a bounded window of recent events (**§TUI history window**, **ADR-0006**). The depth is set when the client starts; no control changes it during a session.
 
 ---
 
@@ -179,6 +179,62 @@ No stage adds a view or a key binding.
 - If viewport is constrained, section switching may become paged, but all required sections remain reachable.
 
 This prototype UI remains text-first and does not require graphical chart rendering for this phase gate.
+
+---
+
+## TUI history window (ADR-0006)
+
+**Binding:** required (**`72-adr/0006-bounded-client-history-and-server-event-history.md`**). Stage 1 rules apply now. Stage 2 and Stage 3 rules apply when their handoffs (**`83`**, **`84`**) are delivered. Protocol side: **`52-realtime-ui-protocol.md`** §Event history.
+
+### What the client holds
+
+| Kind | Examples | Rule |
+|---|---|---|
+| Current state | World blocks, gates, container `current_balance` | Replaced by each snapshot. Never accumulated. |
+| Running totals | Books net per ledger path, Accounts `movement_net` per container | One entry per path. Not subject to the window. |
+| Windowed history | Lines of the Logs, Pipeline, Books and Accounts lists and their detail payloads; closed obligations; read messages | Last `N` ticks. |
+| Exempt entries | Open obligations; unread messages | Kept until closed or read. |
+
+- **Window.** When tick `T` commits, the client drops every windowed entry of a tick `<= T - N`.
+  - An event belongs to its `tick_id`.
+  - A line with no tick (command acknowledgements, connection and client notices) belongs to the tick that was current when it was written.
+- **Line cap.** Each list holds at most `--history-max-lines` lines (default `2000`). When the cap is reached, the oldest lines go first, even inside the window.
+- **Open obligation.** An invoice that is payable and has no settlement with `final_status = paid`.
+  - It is never dropped by the window or by the cap.
+  - A closed obligation belongs to the tick that closed it: the tick of the `paid` settlement, or the issue tick when `payable = false`.
+- **Unread message.** Never dropped by the window; dropped by the cap only. A read message belongs to the tick in which it arrived.
+- **Detail payloads** are dropped together with their lines.
+- A world reset (restart, reload, reconnect after `server_shutdown`) still clears everything, as before.
+
+### Depth
+
+- `--history-ticks N` (`integer`, `>= 1`) sets the depth. An invalid value stops the client at startup with a usage error.
+- **Stage 1:** the default is `7`.
+- **Stage 2:** the default is `config.debug_history_default_ticks` from the snapshot. A depth above `config.debug_history_max_ticks` is clamped to it, and the client logs the clamp.
+- Each windowed list states the depth and that older entries are not held.
+
+### Display rules
+
+- **Bounded work.** The work to handle one event, to complete one tick and to show a section depends on the window. It must not grow with the number of ticks the client has received.
+- **Sections not on screen** may be rendered late. A section is complete and current when it is shown.
+- **Once per tick.** World blocks, the Books and Accounts summaries and the Obligations and Messages lists are refreshed once per tick, on the post-commit snapshot. A filter change, a selection and an operator action refresh the affected block at once.
+- **Stable lists.** A refresh does not change the selected row and does not move the scroll position, unless the selected row left the list.
+- **Selection follows the line.** When older lines are dropped, a selection or cursor in a log stays on the same line and its detail pane stays correct. If the selected line is dropped, the selection clears and the detail pane shows no selection.
+- **Literal text.** Identifiers, ledger and container paths and other payload text are shown exactly as received. Brackets and other characters in them are never treated as markup.
+- **Copy** covers what the client holds. It keeps working for a log in a section that was never shown.
+
+### Stage 3 — history from the server
+
+- **State from the snapshot.** The Obligations list takes open obligations from `obligations[]`. Books totals come from `ledgers[]`, and Accounts movement totals from `containers[]`. The client no longer accumulates these from events.
+- **Fill on connect.** After the first connect and after every reconnect, the client fills its window from `GET /history/events` before it shows live events. No event appears twice and none is missing between the fill and the live stream.
+- **Older / Live.** Each of the Logs, Pipeline, Books and Accounts sections has two controls.
+  - **Older** fetches the block of `N` ticks before the oldest tick held by that section and places it above. It is disabled, with a visible reason, when the server retains nothing older.
+  - **Live** drops what **Older** fetched and returns the section to the window.
+  - While a section holds fetched blocks, the tick window does not trim that section. The line cap still applies, oldest lines first.
+  - When the cap is reached, **Older** is disabled until **Live** is used.
+  - Both controls are keyboard reachable. Fetched lines are selectable and show their payload in the detail pane like live lines.
+- A failed fetch is logged with its reason. The section keeps what it showed.
+- The TUI has no control to jump to an arbitrary period.
 
 ---
 

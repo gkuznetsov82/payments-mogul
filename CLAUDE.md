@@ -277,7 +277,8 @@ tests/
 ## What is intentionally deferred (do not implement without a spec update)
 
 - Fee calculations and ledger postings (`21-fee-economics.md` later stages)
-- SQLite debug history store (spec `30` — normal mode is in-memory only for now)
+- Server event history store, history endpoint and TUI history browsing (ADR-0006 Stages 2–3 — implement only from handoffs `83` and `84`, in order)
+- Normal vs debug play-mode switch and interactive debug-window controls (spec `30`)
 - Speed multiplier UI (1×/2×/3× hook exists in engine; TUI buttons not wired)
 - Multi-scenario support beyond `prototype_vendor_pop_v1`
 - Full auth / control-authority graph (`31-agents.md` mid-term)
@@ -296,3 +297,4 @@ Current ADRs:
 - `0003` — Agent-owned transaction-intent generation; release audit gate
 - `0004` — Pause completes the current tick; intake freeze removed
 - `0005` — Channel-directed spend and scheme-mediated routing. Pops spend at channels; spend reaches the issuer via acquirer, scheme and processor. Replaces the pop→issuer transact path in place, with no schema gate. Delivered in five stages, strictly in order, one handoff each under `docs/spec/`: `77-channel-routing-stage1-handoff.md`, `78-message-patterns-stage2-handoff.md`, `79-funding-and-balances-stage3-handoff.md`, `80-market-at-large-stage4-handoff.md` (`MAL` = Market At Large), `81-share-of-wallet-stage5-handoff.md`. Implement a stage only after the one before it is delivered.
+- `0006` — Bounded client history and server event history. The TUI holds a window of recent ticks (default from `debug_history_default_ticks`, `--history-ticks` override) and keeps balances and totals whatever the depth; the server keeps `debug_history_max_ticks` ticks of stream events and serves them through `GET /history/events`. No client-side database. Delivered in three stages, in order, one handoff each under `docs/spec/`: `82-tui-bounded-history-stage1-handoff.md` (client only), `83-event-history-store-stage2-handoff.md` (after Stage 1 of ADR-0005 is committed), `84-tui-history-browse-stage3-handoff.md`. Decisions 6–16 await owner review; a stage starts only after the owner has reviewed the decisions it rests on.

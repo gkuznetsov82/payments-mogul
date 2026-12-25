@@ -16,7 +16,7 @@ Streaming contract between engine and dashboard: snapshots, deltas, throttling, 
 - **Resume** — From **paused**, resumes continuous play. From **pause_pending**, cancels the pending pause and continuous play continues.
 - **Next day** — Client requests **single** tick while **paused**; server runs **one** tick, emits **paused** again with updated tick id (**no** inter-tick speed wait after the step—**`30-architecture.md`**).
 - **Set speed** — **1×**, **2×**, **3×** (or multiplier); affects **wait only** between ticks in **continuous** mode, not simulation math.
-- **Set debug rolling window** — **Deferred for prototype runtime** until transaction-pipeline detailed bucket history exists; current scope keeps config keys and does not require runtime control messages for this yet (**`33-transaction-pipeline.md`**).
+- **Set debug rolling window** — No runtime control message. The server retains `debug_history_max_ticks` ticks of events, and a client chooses its own depth when it starts (**§Event history**, **ADR-0006**).
 - **Decision submitted** — Acknowledge with target/processing tick metadata; same-tick vs next-tick processing follows intake-close timing rules (**`30-architecture.md`**, **`31-agents.md`**).
 - **Config reload + world restart** — Client can request server config re-read and world restart; stream emits restart lifecycle events and fresh snapshot boundary.
 - **Server shutdown request** — Client can request graceful shutdown via control API; stream emits `server_shutdown` before close.
@@ -219,6 +219,50 @@ Stages 2–5 are **specified, not yet delivered**. Each set becomes required whe
   - optional `opening_balance`,
   - optional `scheduled_total` / pending-delta summary.
 
+### Event history (ADR-0006)
+
+**Binding:** required (**`72-adr/0006-bounded-client-history-and-server-event-history.md`**). The client rule applies now. The server rules apply when handoff **`83`** (Stage 2) is delivered. Endpoint: **`51-api-contract.md`** §Event history query. TUI behavior: **`60-screen-specs.md`** §TUI history window.
+
+#### Client rule (Stage 1)
+
+- The stream is not replayed. A client receives events from the moment it connects.
+- A client must bound what it keeps from the stream. It must not keep every event of a run.
+- Balances and other current state come from `state_snapshot`, not from kept events.
+
+#### Sequence numbers (Stage 2)
+
+- Every stream envelope carries `seq` beside `event` and `data`: `{ "event": ..., "data": ..., "seq": ... }`.
+- `seq` is an integer. It starts at `1` for each world generation and rises by one per emitted event, in emission order.
+- `state_snapshot` carries `last_event_seq`: the `seq` of the last event emitted before it.
+
+#### History store (Stage 2)
+
+- The server records every stream event except `state_snapshot`, `server_shutdown`, `world_restarting`, `world_restarted` and `world_restart_failed`.
+- A record holds `seq`, `tick_id`, `event` and the whole `data` payload, unchanged.
+- The record's `tick_id` is the payload's `tick_id` when it has one. Otherwise it is the in-progress tick, or the last committed tick when no tick is in progress.
+- **Retention:** the in-progress tick and the last `debug_history_max_ticks` committed ticks. When tick `T` commits, records of ticks `<= T - debug_history_max_ticks` are removed.
+- The store belongs to one world generation. It is emptied when a new world is initialized and is lost when the server exits.
+- Recording and reading history never change simulation outcomes.
+
+#### Snapshot additions (Stage 2)
+
+- `config.debug_history_default_ticks` and `config.debug_history_max_ticks`.
+- `last_event_seq`.
+- `obligations` (`array`): every open obligation, that is every invoice that is payable and has no settlement with `final_status = paid`. Each entry carries:
+  - the fields of its `invoice_transaction_event`,
+  - `on_hold` (`boolean`),
+  - `last_resolution`: the payload of its latest `settlement_resolution_event`, or null when there has been none.
+- `ledgers` (`array`): one entry per `(product_id, ledger_ref)` that has been posted to. Each entry carries `product_id`, `ledger_ref`, `path`, `currency`, `net_amount` and `posting_count`.
+  - `net_amount` is the sum of postings into the ledger minus the sum of postings out of it, over every `posting_entry_event` of the world generation.
+- `containers[]` entries additionally carry `movement_net` and `movement_count`, over every `value_transfer_event` of the world generation whose status is not `failed`.
+- The numeric typing contract applies to every new count and amount.
+
+#### Client use of history (Stage 3)
+
+- On connect, a client fills its window from the history endpoint and then continues with the live stream.
+- It uses `seq` to join the two: an event is applied once, and no event between the fill and the live stream is skipped.
+- A client that finds a different `world_generation` in a history response than in its snapshot discards the response and reads the snapshot again.
+
 ### Payload minimums for date/currency visibility
 
 - `tick_committed` minimum extension:
@@ -312,4 +356,4 @@ The "server offline" state must not be terminal for the client session. The oper
 - Channel(s): WebSocket vs SSE
 - Message types: full snapshot vs patch (including post-tick snapshots)
 - Throttling / coalescing rules
-- Client reconnection and resume (must recover tick id, paused state, speed, debug **N**)
+- Client reconnection and resume (must recover tick id, paused state, speed; recent history is covered by **§Event history**)
