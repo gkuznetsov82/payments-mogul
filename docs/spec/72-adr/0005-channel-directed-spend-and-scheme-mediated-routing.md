@@ -5,7 +5,7 @@
 - **Builds on:** ADR-0002 (pipeline runtime), ADR-0003 (agent-owned intent generation)
 - **Acceptance:** Decisions 1–9 were stated by the project owner on 2026-12-23. Decisions 10–15 were derived by the architect to make them expressible and were accepted by the owner the same day. An earlier draft proposed a `v5_runtime` schema gate; the owner rejected it (decision 8).
 - **Amended 2026-12-23:** `MAL` is Market At Large (owner). Stages 2–5 are specified; decisions 16–31 were derived by the architect for them.
-- **Amended 2026-12-25:** Stage 1 delivered (`0015cad`). Follow-ups 2 and 7 closed.
+- **Amended 2026-12-25:** Stage 1 delivered (`0015cad`). Follow-ups 2 and 7 closed. Stage 2 delivered (`3d5f639`).
 - **Amended 2026-12-24:** owner review of decisions 24, 27 and 31. `Offboard` is an issuer decision, not a pop intent (decisions 1, 13 and 27 changed). Declines for insufficient balance come from the issuer (24 confirmed, with a known limit). Unloaded funds are `MAL`'s share of wallet (31 confirmed).
 - **Amended 2026-12-24 (second review):** the owner deferred offboarding. No `Offboard` in Stage 3; it will be specified later, with dormancy and profitability rules (open question 8). The spread of balances within a segment stays out of Stage 3 (open question 7).
 - **Amended 2026-12-24 (third review):** the owner reviewed the remaining decisions. 16 changed: a refund follows the channel's pattern and is authorized and cleared at a dual-message channel. 17–23, 25, 26 and 28–30 accepted. Decisions 16–31 are now all owner-reviewed.
@@ -227,6 +227,6 @@ Tick method order stays `["Onboard", "Transact"]` through all stages. `Onboard` 
 | 6 | Interchange and merchant discount in `21-fee-economics.md` | Architect | Open |
 | 7 | Rewrite the pre-ADR narrative in `31`, `33` and `40` so those chapters describe the Stage 1 path | Architect | Closed 2026-12-25 |
 | 8 | Owner review of decisions 16–31 | Project owner | Closed 2026-12-24: all reviewed; 16 and 27 changed |
-| 9 | Implementation of Stages 2–5 against handoffs `78`–`81`, in order | Claude | Open; each after the stage before it |
+| 9 | Implementation of Stages 2–5 against handoffs `78`–`81`, in order | Claude | Stage 2 delivered 2026-12-25 (`3d5f639`). Stages 3–5 open; each after the stage before it |
 | 10 | Specify issuer offboarding (`Offboard`) with dormancy and profitability rules | Architect | Open; not scheduled |
 | 11 | Actual funding rails in place of the single stand-in sink; promote from the ideation note when scheduled | Architect | Open; future release |

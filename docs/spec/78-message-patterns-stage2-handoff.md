@@ -1,6 +1,6 @@
 # Message Patterns Stage 2 Handoff
 
-**Status:** Ready for implementation. Stage 1 (`77-channel-routing-stage1-handoff.md`) was delivered on 2026-12-25. Rests on **ADR-0005** decisions 16–21, reviewed by the owner on 2026-12-24 (16 changed: refunds follow the channel's pattern).
+**Status:** Delivered 2026-12-25 (`3d5f639`). Stage 1 (`77-channel-routing-stage1-handoff.md`) was delivered on 2026-12-25. Rests on **ADR-0005** decisions 16–21, reviewed by the owner on 2026-12-24 (16 changed: refunds follow the channel's pattern).
 **Binding level:** Process-binding handoff; behavior is governed by chapters `20`, `30`, `31`, `33`, `40`, `50`, `51`, `52` and `60`.
 
 ## Problem

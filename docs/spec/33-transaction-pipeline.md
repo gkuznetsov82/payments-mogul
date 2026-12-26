@@ -368,8 +368,8 @@ Not specified in any stage yet:
 
 ### Later stages: how to read them
 
-- Stages 2–5 below are **specified, not yet delivered**. Each becomes runtime-binding when its handoff is delivered, in this order: **`78`** (Stage 2), **`79`** (Stage 3), **`80`** (Stage 4), **`81`** (Stage 5).
-- Until a stage is delivered, the rules of the stages before it apply.
+- Stage 2 was delivered on 2026-12-25 and is runtime-binding. Stages 3–5 below are **specified, not yet delivered**. Each becomes runtime-binding when its handoff is delivered, in this order: **`79`** (Stage 3), **`80`** (Stage 4), **`81`** (Stage 5).
+- Until a stage is delivered, the rules of the stages before it apply. Stage 2 rules apply now.
 - Each stage **replaces** the rules it names. Nothing older stays reachable (**`CLAUDE.md`**, no backward compatibility).
 - Agent and product contracts for each stage are in **`31-agents.md`**; stocks and flows in **`32-variables-stocks-flows.md`**; config in **`40-yaml-config.md`**; validation in **`50-validation-rules.md`**; events in **`52-realtime-ui-protocol.md`**.
 

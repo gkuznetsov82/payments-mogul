@@ -45,8 +45,8 @@ This track reshapes the consumer flow of `prototype_vendor_pop_v1` in five stage
 | Stage | Delivers | Handoff | Starts when |
 |---|---|---|---|
 | 1 | Pop spends at a channel; spend reaches the issuer through acquirer, scheme and processor | `77-channel-routing-stage1-handoff.md` | Delivered 2026-12-25 |
-| 2 | Authorization and clearing as channel message patterns; holds at the issuer | `78-message-patterns-stage2-handoff.md` | Now |
-| 3 | Pop own funds and income; instrument balances that limit spend; `Load`, `Withdraw`; onboarding in the pipeline | `79-funding-and-balances-stage3-handoff.md` | Stage 2 delivered |
+| 2 | Authorization and clearing as channel message patterns; holds at the issuer | `78-message-patterns-stage2-handoff.md` | Delivered 2026-12-25 |
+| 3 | Pop own funds and income; instrument balances that limit spend; `Load`, `Withdraw`; onboarding in the pipeline | `79-funding-and-balances-stage3-handoff.md` | Now |
 | 4 | `MAL` (Market At Large) with exclusive onboarding | `80-market-at-large-stage4-handoff.md` | Stage 3 delivered |
 | 5 | Multi-provider onboarding; share of wallet follows `Load` | `81-share-of-wallet-stage5-handoff.md` | Stage 4 delivered |
 
