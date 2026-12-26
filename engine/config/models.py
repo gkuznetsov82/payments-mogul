@@ -61,6 +61,10 @@ INSTRUMENT_PRODUCT_CLASSES = ("GenericProduct", "RetailPayment-Card-Prepaid")
 # endpoint for the Pop's own funds.
 CTX_POP_PLACEHOLDER = "ctx.pop"
 CTX_POP_OWN_FUNDS = "ctx.pop.own_funds"
+# Spec 31 §Stage 4 §MarketAtLarge: defaults for the built-in `MAL` (Market At
+# Large) terminal sink when `world.mal` is absent.
+MAL_DEFAULT_ID = "MAL"
+MAL_DEFAULT_LABEL = "Market At Large"
 
 # Spec 33 §Channel messages (ADR-0005 Stage 2): the channel turns a root into
 # channel messages with fixed, reserved ids. `single_message` uses the root id
@@ -536,9 +540,37 @@ class PopConfig(BaseModel):
         return self
 
 
+class MalConfig(BaseModel):
+    """Spec 40 §Stage 4 §`world.mal` (ADR-0005 decisions 6 and 29): naming of
+    the built-in `MAL` (Market At Large) terminal sink. `MAL` exists in every
+    world; this section only renames it. It has no products, no profile and
+    no control defaults."""
+    mal_id: str = MAL_DEFAULT_ID
+    mal_label: str = MAL_DEFAULT_LABEL
+
+    @field_validator("mal_id")
+    @classmethod
+    def mal_id_not_empty(cls, v: str) -> str:
+        if not v or not v.strip():
+            raise ValueError("E_MAL_ID_INVALID: world.mal.mal_id must not be empty")
+        return v
+
+
 class WorldConfig(BaseModel):
     vendor_agents: list[VendorAgentConfig]
     pops: list[PopConfig]
+    # Spec 40 §Stage 4: optional naming of `MAL`; defaults when absent.
+    mal: MalConfig = MalConfig()
+
+    @model_validator(mode="after")
+    def mal_id_distinct_from_vendors(self) -> "WorldConfig":
+        """Spec 50 §Stage 4 §E_MAL_ID_INVALID: `mal_id` must differ from every
+        `vendor_id`, so that no link or command can address `MAL` as a vendor."""
+        if any(v.vendor_id == self.mal.mal_id for v in self.vendor_agents):
+            raise ValueError(
+                f"E_MAL_ID_INVALID: world.mal.mal_id '{self.mal.mal_id}' equals a vendor_id"
+            )
+        return self
 
 
 _ISO_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")

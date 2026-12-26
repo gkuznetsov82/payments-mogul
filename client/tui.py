@@ -857,6 +857,9 @@ class MogulApp(App):
                    f"loaded={self._fmt_amount(data.get('loaded_amount', 0))} "
                    f"withdrawn={self._fmt_amount(data.get('withdrawn_amount', 0))} "
                    if "income_amount" in data else "")
+                + (f"absorbed={self._fmt_count(data.get('absorbed_txn_count', 0))}/"
+                   f"{self._fmt_amount(data.get('absorbed_amount', 0))} "
+                   if "absorbed_amount" in data else "")
                 + f"proc_remaining={self._format_ms(self._inter_tick_wait_ms)}"
             )
         elif event_type == "tick_intake_window_opened":
@@ -1204,6 +1207,23 @@ class MogulApp(App):
                 if "held_amount" in pdata:
                     line += f"  held={self._fmt_amount(pdata['held_amount'])}"
                 vendor_lines.append(line)
+        # Spec 60 §View A additions, Stage 4: the MAL (Market At Large) row is
+        # shown apart from the vendor roster, with its population share and
+        # absorbed spend. It has no gates and no drill-down.
+        mal = snap.get("mal")
+        if mal:
+            share = float(mal.get("population_share", 0.0) or 0.0)
+            vendor_lines.append("")
+            vendor_lines.append(
+                f"[bold]{mal.get('mal_label', 'Market At Large')}[/] ({mal.get('mal_id', 'MAL')})  "
+                f"terminal sink, no gates  "
+                f"population={self._fmt_count(mal.get('mal_count', 0))}/"
+                f"{self._fmt_count(mal.get('pop_count', 0))} ({share * 100:.1f}%)  "
+                f"absorbed={self._fmt_count(mal.get('absorbed_txn_count', 0))}/"
+                f"{self._fmt_amount(mal.get('absorbed_amount', 0))}  "
+                f"tick={self._fmt_count(mal.get('tick_absorbed_txn_count', 0))}/"
+                f"{self._fmt_amount(mal.get('tick_absorbed_amount', 0))}"
+            )
         self.query_one("#vendor-info", Static).update("\n".join(vendor_lines) or "No vendors")
 
         # Agent-controls target list — rebuild from snapshot so reloads pick up
@@ -1220,6 +1240,8 @@ class MogulApp(App):
                     f"(count={self._fmt_count(pdata['pop_count'])})")
             if "own_funds" in pdata:
                 head += f"  own_funds={self._fmt_amount(pdata['own_funds'])}"
+            if "mal_count" in pdata:
+                head += f"  on_mal={self._fmt_count(pdata['mal_count'])}"
             pop_lines.append(head)
             for link in pdata.get("product_links", []):
                 if link["known"]:

@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 
+from engine.agents.mal import ABSORB_INTENT_KIND
 from engine.agents.pop import ActionOutcome
 from engine.calendars.registry import CalendarRegistry, RegionRegistry
 from engine.config.loader import ConfigValidationError, load_config
@@ -865,11 +866,17 @@ class SimulationEngine:
     def _build_summary(self, outcomes: list[ActionOutcome]) -> dict:
         onboard_req = onboard_acc = onboard_rej = 0.0
         transact_req = transact_ok = transact_fail = transact_amt = 0.0
+        absorbed_txn = absorbed_amt = 0.0
         for o in outcomes:
             if o.action_type == "Onboard":
                 onboard_req += o.accepted_pop_count + o.rejected_pop_count
                 onboard_acc += o.accepted_pop_count
                 onboard_rej += o.rejected_pop_count
+            elif o.intent_kind == ABSORB_INTENT_KIND:
+                # Spec 52 §Stage 4: absorbed totals are reported apart from
+                # the transact totals of resolved products.
+                absorbed_txn += o.successful_txn_count
+                absorbed_amt += o.successful_total_amount
             else:
                 transact_req += o.successful_txn_count + o.failed_txn_count
                 transact_ok += o.successful_txn_count
@@ -897,6 +904,8 @@ class SimulationEngine:
                 summary[key] = self._amount_payload(value)
         summary["income_amount"] = self._amount_payload(
             sum(p.last_income for p in self.model.pops.values()))
+        summary["absorbed_txn_count"] = round_count(absorbed_txn, cm)
+        summary["absorbed_amount"] = self._amount_payload(absorbed_amt)
         return summary
 
     def build_snapshot(self) -> dict:
@@ -924,6 +933,15 @@ class SimulationEngine:
                                 "load_target_amount"):
                         if isinstance(link.get(key), (int, float)):
                             link[key] = self._amount_payload(link[key])
+            # Spec 52 §Stage 4 `mal` object: absorbed amounts, in total, for
+            # the tick and per Pop.
+            mal = snap.get("mal", {})
+            for key in ("absorbed_amount", "tick_absorbed_amount"):
+                if isinstance(mal.get(key), (int, float)):
+                    mal[key] = self._amount_payload(mal[key])
+            for row in mal.get("pops", {}).values():
+                if isinstance(row.get("absorbed_amount"), (int, float)):
+                    row["absorbed_amount"] = self._amount_payload(row["absorbed_amount"])
         # Spec 52 §Container balance visibility contract: include authoritative
         # container balances in state_snapshot so Accounts/Obligations clients
         # can render `current_balance` separately from movement-derived net

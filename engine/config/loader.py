@@ -137,6 +137,17 @@ def load_config_from_string(raw: str) -> tuple[PrototypeConfig, list[ConfigWarni
                     f"onboarded_count ({link.onboarded_count}) > pop_count ({pop.pop_count})",
                     "world.pops[].product_links[].onboarded_count",
                 )
+        # Spec 50 §Stage 4 §E_ONBOARDED_TOTAL_INVALID (ADR-0005 decision 29,
+        # exclusive onboarding): the rest of the Pop starts on MAL, so the
+        # links together cannot hold more than the Pop.
+        onboarded_total = sum(link.onboarded_count for link in pop.product_links)
+        if onboarded_total > pop.pop_count:
+            raise ConfigValidationError(
+                "E_ONBOARDED_TOTAL_INVALID",
+                f"Pop '{pop.pop_id}': onboarded_count over its product_links sums to "
+                f"{onboarded_total} > pop_count ({pop.pop_count})",
+                "world.pops[].product_links[].onboarded_count",
+            )
 
     # Warnings
     if sim.intake_window_ms < 50:

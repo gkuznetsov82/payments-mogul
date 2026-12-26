@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import mesa
 
+from engine.agents.mal import MarketAtLarge
 from engine.agents.pop import ActionOutcome, GenericPop
 from engine.agents.vendor import VendorAgent
 from engine.config.models import PrototypeConfig
@@ -26,6 +27,10 @@ class PaymentsMogulModel(mesa.Model):
             agent = VendorAgent(self, vc, cfg.control_defaults)
             self.vendors[vc.vendor_id] = agent
 
+        # ADR-0005 Stage 4 (spec 31 §MarketAtLarge): exactly one `MAL` per
+        # world, in every world. It is not a vendor and is not in `vendors`.
+        self.mal: MarketAtLarge = MarketAtLarge(self, cfg.world.mal)
+
         for pc in sorted(cfg.world.pops, key=lambda p: p.pop_id):
             agent = GenericPop(self, pc)
             self.pops[pc.pop_id] = agent
@@ -41,21 +46,28 @@ class PaymentsMogulModel(mesa.Model):
           1. Onboard() on all agents in stable sorted order
           2. Transact() on all agents in stable sorted order
 
+        Within a phase the fixed position order is vendors, then `MAL`, then
+        Pops (spec 30 §Tick order, Stage 4 row). `MAL` does nothing in its own
+        turn; each Pop hands it absorbed spend at the end of its `Transact()`.
+
         Mesa's step() contract is void; outcomes accumulate in self._tick_outcomes
         and are read by the engine immediately after calling step().
         model.random (Python random.Random seeded at init) is the sole RNG source.
         """
         self._tick_outcomes = []
+        self.mal.begin_tick()
 
-        # Onboard phase — vendors are noop; pops generate requests
+        # Onboard phase — vendors are noop; MAL is noop; pops generate requests
         for vendor in sorted(self.vendors.values(), key=lambda a: a.vendor_id):
             vendor.Onboard()
+        self.mal.Onboard()
         for pop in sorted(self.pops.values(), key=lambda a: a.pop_id):
             pop.Onboard()
 
-        # Transact phase
+        # Transact phase — vendors submit due clearings; MAL is noop; pops run
         for vendor in sorted(self.vendors.values(), key=lambda a: a.vendor_id):
             vendor.Transact()
+        self.mal.Transact()
         for pop in sorted(self.pops.values(), key=lambda a: a.pop_id):
             pop.Transact()
 
@@ -69,4 +81,6 @@ class PaymentsMogulModel(mesa.Model):
         return {
             "vendors": {vid: v.snapshot(cm, adp, am) for vid, v in self.vendors.items()},
             "pops": {pid: p.snapshot(cm, adp, am) for pid, p in self.pops.items()},
+            # Spec 52 §Stage 4: top-level `mal` object.
+            "mal": self.mal.snapshot(cm, adp, am),
         }

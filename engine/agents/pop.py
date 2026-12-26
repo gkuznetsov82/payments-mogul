@@ -1,5 +1,6 @@
 """GenericPop — Mesa agent representing a stock-flow pop segment (spec 31,
-ADR-0003, ADR-0005 §GenericPop (channel-directed), §Stage 3 contracts).
+ADR-0003, ADR-0005 §GenericPop (channel-directed), §Stage 3 and §Stage 4
+contracts).
 
 The Pop is the sole generator of root intents (ADR-0003). Under Stage 3 it
 emits five roots: `Onboard` in `Onboard()`; `Load`, `Spend`, `Return` and
@@ -8,6 +9,12 @@ its **own funds** (macroeconomic, fed by exogenous income) and, observed at
 the issuer, its **instrument balance** per instrument link (spec 32 §Consumer
 funds: two stocks, not one). The Pop never stores an instrument balance; it
 reads balance and available balance from the instrument product.
+
+Stage 4 adds `MAL` (Market At Large): the population that is not on a
+resolved instrument (`mal_count = pop_count − Σ onboarded_count`, derived)
+has its spend absorbed by `MAL` straight out of own funds at the end of
+`Transact()`, with no intent and no route behind it. Onboarding is exclusive:
+a unit of population is on `MAL` or on exactly one instrument.
 """
 
 from __future__ import annotations
@@ -16,6 +23,7 @@ from dataclasses import dataclass
 
 import mesa
 
+from engine.agents.mal import ABSORB_INTENT_KIND, REASON_OK_MAL_ABSORBED
 from engine.agents.product import floor_amount
 from engine.config.models import PopConfig
 from engine.numeric import round_amount, round_count
@@ -48,8 +56,9 @@ class ActionOutcome:
     tick_id: int
     action_type: str      # "Onboard" or "Transact"
     pop_id: str
-    vendor_id: str        # for Spend / Return: the channel's vendor; else the instrument's (spec 52)
-    product_id: str       # for Spend / Return: the channel product; else the instrument
+    vendor_id: str        # for Spend / Return: the channel's vendor; else the instrument's (spec 52);
+                          # `mal_id` for absorbed spend (spec 52 §Stage 4)
+    product_id: str | None  # for Spend / Return: the channel product; else the instrument; None for MAL
     status: str           # "accepted", "rejected", "success", "failure"
     reason_code: str
     accepted_pop_count: float = 0.0
@@ -74,8 +83,9 @@ class ActionOutcome:
                 amount_scale_dp: int = 2,
                 amount_mode: str = "half_up") -> dict:
         """Emit outcome per spec 40/51/52 numeric typing: counts as integers,
-        amounts scaled to configured decimal places."""
-        return {
+        amounts scaled to configured decimal places. An absorbed-spend outcome
+        (spec 52 §Stage 4) carries `product_id` null and no instrument fields."""
+        out = {
             "tick_id": self.tick_id,
             "action_type": self.action_type,
             "pop_id": self.pop_id,
@@ -90,10 +100,12 @@ class ActionOutcome:
             "successful_total_amount": round_amount(self.successful_total_amount, amount_scale_dp, amount_mode),
             "failed_total_amount": round_amount(self.failed_total_amount, amount_scale_dp, amount_mode),
             "intent_kind": self.intent_kind,
-            "instrument_vendor_id": self.instrument_vendor_id,
-            "instrument_product_id": self.instrument_product_id,
-            "message_pattern": self.message_pattern,
         }
+        if self.intent_kind != ABSORB_INTENT_KIND:
+            out["instrument_vendor_id"] = self.instrument_vendor_id
+            out["instrument_product_id"] = self.instrument_product_id
+            out["message_pattern"] = self.message_pattern
+        return out
 
 
 class GenericPop(mesa.Agent):
@@ -179,57 +191,84 @@ class GenericPop(mesa.Agent):
                     out.append(link)
         return out
 
+    @property
+    def resolved_count(self) -> float:
+        """Population on resolved instruments: `Σ onboarded_count` over every
+        instrument link (spec 31 §Stage 4 §GenericPop)."""
+        return sum(link.onboarded_count
+                   for products in self.products.values()
+                   for link in products.values())
+
+    @property
+    def mal_count(self) -> float:
+        """Spec 32 §Stocks: `MAL` mass = `pop_count − Σ onboarded_count`.
+        Derived, never stored; never negative."""
+        return max(0.0, float(self.pop_count) - self.resolved_count)
+
+    @property
+    def resolved_share(self) -> float:
+        """`r = Σ onboarded_count / pop_count`, clamped to `[0, 1]`."""
+        return min(1.0, max(0.0, self.resolved_count / float(self.pop_count)))
+
     def _record(self, **kwargs) -> None:
         self.model.record_outcome(ActionOutcome(tick_id=self.model.steps, pop_id=self.pop_id, **kwargs))
 
     # ------------------------------------------------------------------ Onboard
 
     def Onboard(self) -> None:
-        """Mesa step entrypoint (spec 31 §Stage 3 §GenericPop `Onboard()`):
-        one `Onboard` root per known instrument link, addressed to the
-        instrument and resolved along its route inside the call.
+        """Mesa step entrypoint (spec 31 §Stage 3 and §Stage 4 §GenericPop
+        `Onboard()`): one `Onboard` root per known instrument link, addressed
+        to the instrument and resolved along its route inside the call.
 
         Stock-flow contract (spec 31-agents §pops, spec 40 §pops):
-        - `daily_onboard` is the share of `pop_count` attempting per tick.
-        - `onboarded_count` stays <= `pop_count` at runtime, not just at config load.
-        - Once a link is saturated (onboarded_count >= pop_count) the pop emits no
-          further requests for that link; a request with zero count is not emitted.
+        - `daily_onboard` is the share of `pop_count` attempting per tick, per link.
+        - **Exclusive onboarding** (ADR-0005 decision 29): the requests of one
+          call are limited by the `MAL` mass at the start of the call. If the
+          requests of all links together exceed it, each is scaled by the same
+          factor. `Σ onboarded_count <= pop_count` therefore holds at runtime.
+        - A request with zero count is not emitted; once `MAL` is empty the
+          Pop emits no onboarding traffic at all.
         - Nothing lowers `onboarded_count`: a Pop does not offboard (ADR-0005
-          decision 27).
+          decision 27), and nothing returns population to `MAL`.
         """
         vendors = self.model.vendors
+        mal_mass = self.mal_count
+        if mal_mass <= 0:
+            return
+        requests: list[tuple[ProductLinkState, float]] = []
         for vendor_id in sorted(self.products.keys()):
-            vendor = vendors.get(vendor_id)
-            if vendor is None:
+            if vendor_id not in vendors:
                 continue
             for product_id in sorted(self.products[vendor_id].keys()):
                 link = self.products[vendor_id][product_id]
                 if not link.known:
                     continue
-                remaining = max(0.0, float(self.pop_count) - link.onboarded_count)
-                if remaining <= 0:
-                    continue  # link saturated — no more onboarding traffic
-                requested = min(self.pop_count * self.daily_onboard, remaining)
+                requested = min(self.pop_count * self.daily_onboard, mal_mass)
                 if requested <= 0:
                     continue
-                result = vendor.handle_onboard_from_pop(self.pop_id, product_id, "Onboard", requested)
-                # Never let the running count exceed the cap.
-                link.onboarded_count = min(
-                    link.onboarded_count + result.accepted_pop_count,
-                    float(self.pop_count),
-                )
-                self._record(
-                    action_type="Onboard",
-                    vendor_id=vendor_id,
-                    product_id=product_id,
-                    status="accepted" if result.accepted_pop_count > 0 else "rejected",
-                    reason_code=result.reason_code,
-                    accepted_pop_count=result.accepted_pop_count,
-                    rejected_pop_count=result.rejected_pop_count,
-                    intent_kind="Onboard",
-                    instrument_vendor_id=vendor_id,
-                    instrument_product_id=product_id,
-                )
+                requests.append((link, requested))
+        total = sum(requested for _, requested in requests)
+        scale = (mal_mass / total) if total > mal_mass else 1.0
+        for link, requested in requests:
+            requested *= scale
+            vendor = vendors[link.vendor_id]
+            result = vendor.handle_onboard_from_pop(self.pop_id, link.product_id, "Onboard", requested)
+            # Never let the resolved population exceed `pop_count`: accepted
+            # <= requested <= the link's share of the MAL mass, so this only
+            # absorbs floating-point noise.
+            link.onboarded_count += min(result.accepted_pop_count, self.mal_count)
+            self._record(
+                action_type="Onboard",
+                vendor_id=link.vendor_id,
+                product_id=link.product_id,
+                status="accepted" if result.accepted_pop_count > 0 else "rejected",
+                reason_code=result.reason_code,
+                accepted_pop_count=result.accepted_pop_count,
+                rejected_pop_count=result.rejected_pop_count,
+                intent_kind="Onboard",
+                instrument_vendor_id=link.vendor_id,
+                instrument_product_id=link.product_id,
+            )
 
     # ------------------------------------------------------------------ Transact
 
@@ -245,15 +284,24 @@ class GenericPop(mesa.Agent):
         """Mesa step entrypoint (spec 31 §Stage 3 §GenericPop `Transact()`), in
         this fixed order (spec 30 §Tick order, spec 33 §Stage 3 Determinism):
 
-        1. **Income.** `own_funds += pop_count × daily_income`.
+        1. **Income.** `own_funds += pop_count × daily_income`. Then the two
+           limits of the tick are fixed from own funds at that moment (spec 31
+           §Stage 4, ADR-0005 decision 30): with `r = Σ onboarded_count /
+           pop_count`, the **load limit** is `own_funds × r` and the **MAL
+           limit** is `own_funds × (1 − r)`. Own funds are shared per capita
+           between resolved mass and `MAL` mass.
         2. **Load pass.** For each instrument link with onboarded stock, a `Load`
            for the gap to the target balance × `daily_load`; all loads of the
            tick are scaled by one factor so that together they never exceed
-           own funds.
+           the load limit.
         3. **Spend pass.** `Spend` and `Return` exactly as in Stage 2. The Pop
            does not cap its demand by the balance; the issuer does.
         4. **Withdraw pass.** For each instrument link with onboarded stock and
            `daily_withdraw > 0`, a `Withdraw` for available balance × `daily_withdraw`.
+        5. **MAL pass.** The spend of the population on `MAL`, at the Pop's own
+           activity and ticket parameters, capped by the MAL limit, is handed
+           to `MarketAtLarge.AbsorbFromPop` and leaves own funds. No intent,
+           no route, no `Return` (spec 33 §Stage 4).
 
         ADR-0003 + ADR-0005: the Pop is the SOLE generator of root intents. It
         decides that a spend exists, its count and amount, the instrument used
@@ -261,15 +309,52 @@ class GenericPop(mesa.Agent):
         spend, and never calls a channel for `Load` or `Withdraw`.
         """
         self._income()
-        self._load_pass()
+        r = self.resolved_share
+        load_limit = self.own_funds * r
+        mal_limit = self.own_funds * (1.0 - r)
+        self._load_pass(load_limit)
         self._spend_pass()
         self._withdraw_pass()
+        self._mal_pass(mal_limit)
 
     def _income(self) -> None:
         self.last_income = float(self.pop_count) * self.daily_income
         self.own_funds += self.last_income
 
-    def _load_pass(self) -> None:
+    def _mal_pass(self, mal_limit: float) -> None:
+        """Spec 31 §Stage 4 §GenericPop `Transact()` changes, the MAL pass:
+        demand = `MAL mass × daily_active × (daily_transact_count, daily_transact_amount)`;
+        absorbed amount = `min(demand amount, MAL limit)`, the count scaled by
+        the same factor. A pass with zero demand records nothing. `MAL` makes
+        no draw and never rejects, so the absorbed quantity is final here."""
+        mass = self.mal_count
+        active = mass * self.daily_active
+        demand_txn = active * self.daily_transact_count
+        demand_amt = active * self.daily_transact_amount
+        if demand_txn <= 0 and demand_amt <= 0:
+            return
+        limit = max(0.0, min(mal_limit, self.own_funds))
+        if demand_amt > 0:
+            factor = min(1.0, limit / demand_amt)
+        else:
+            factor = 1.0
+        absorbed_amt = demand_amt * factor
+        absorbed_txn = demand_txn * factor
+        mal = self.model.mal
+        mal.AbsorbFromPop(self.pop_id, mass, absorbed_txn, absorbed_amt)
+        self.own_funds -= absorbed_amt
+        self._record(
+            action_type="Transact",
+            vendor_id=mal.mal_id,
+            product_id=None,
+            status="success",
+            reason_code=REASON_OK_MAL_ABSORBED,
+            successful_txn_count=absorbed_txn,
+            successful_total_amount=absorbed_amt,
+            intent_kind=ABSORB_INTENT_KIND,
+        )
+
+    def _load_pass(self, load_limit: float) -> None:
         requests: list[tuple[ProductLinkState, float, float]] = []
         for link in self._active_links():
             if link.daily_load <= 0 or link.load_target_amount <= 0:
@@ -284,12 +369,15 @@ class GenericPop(mesa.Agent):
         if not requests:
             return
         total = sum(amount for _, _, amount in requests)
+        # Spec 31 §Stage 4: loads are limited to the resolved share of own
+        # funds (the load limit), not to the whole of own funds.
+        limit = max(0.0, min(load_limit, self.own_funds))
         scale = 1.0
-        if total > self.own_funds:
-            scale = (self.own_funds / total) if total > 0 else 0.0
+        if total > limit:
+            scale = (limit / total) if total > 0 else 0.0
         for link, count, amount in requests:
             # Floor to the amount scale so the loads of a tick, once rounded
-            # for emission, never add up to more than own funds.
+            # for emission, never add up to more than the load limit.
             amount = floor_amount(amount * scale, self._amount_scale_dp)
             count = count * scale
             if amount <= 0:
@@ -471,10 +559,15 @@ class GenericPop(mesa.Agent):
             for channels in self.channels.values()
             for clink in channels.values()
         ]
+        # Spec 52 §Stage 4: `mal_count` is emitted as the integer complement of
+        # the emitted `onboarded_count`s, so `mal_count + Σ onboarded_count ==
+        # pop_count` holds on the wire as well as internally.
+        mal_count = max(0, int(self.pop_count) - sum(l["onboarded_count"] for l in links))
         return {
             "pop_id": self.pop_id,
             "pop_label": self.pop_label,
             "pop_count": int(self.pop_count),
+            "mal_count": mal_count,
             "own_funds": round_amount(self.own_funds, amount_scale_dp, amount_mode),
             "daily_income": round_amount(self.daily_income, amount_scale_dp, amount_mode),
             "product_links": links,
