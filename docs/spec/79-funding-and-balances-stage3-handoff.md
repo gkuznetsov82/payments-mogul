@@ -1,6 +1,6 @@
 # Funding and Balances Stage 3 Handoff
 
-**Status:** Ready for implementation. Stage 2 (`78-message-patterns-stage2-handoff.md`) was delivered on 2026-12-25. Rests on **ADR-0005** decisions 22–28, all reviewed by the owner on 2026-12-24 (27 changed: no offboarding).
+**Status:** Delivered 2026-12-25 (`b26bbdd`). Stage 2 (`78-message-patterns-stage2-handoff.md`) was delivered on 2026-12-25. Rests on **ADR-0005** decisions 22–28, all reviewed by the owner on 2026-12-24 (27 changed: no offboarding).
 **Binding level:** Process-binding handoff; behavior is governed by chapters `20`, `30`, `31`, `32`, `33`, `40`, `41`, `50`, `51`, `52` and `60`.
 
 ## Problem
