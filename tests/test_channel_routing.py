@@ -45,6 +45,11 @@ RETURN_CHAIN = ["Return", "Refund-Presentment", "Refund-Clearing-Scheme",
                 "Refund-Clearing-Processor", "Refund-Clearing-Issuer"]
 STAGE_EVENTS = {"fee_accrual_event", "settlement_demand_event",
                 "posting_entry_event", "value_transfer_event"}
+# Stage 3 (handoff 79) added funding and onboarding traffic to every tick:
+# these triggers belong to Load / Withdraw / Onboard chains, not to a spend.
+FUNDING_TRIGGERS = {"Load", "Load-Funding", "Withdraw", "Withdraw-Payout", "Onboard", "Card-Issue",
+                    "fee_processor_card_issue", "fee_funding_rail_load"}
+SPEND_ROOTS = ("Spend", "Return")
 NEW_HARD_CODES = {
     "E_INVALID_PRODUCT_CLASS", "E_CHANNEL_ACCEPTANCE_INVALID",
     "E_CHANNEL_LINK_TARGET_MISSING", "E_CHANNEL_LINK_CLASS_INVALID",
@@ -136,11 +141,25 @@ def _intents(events: list[dict]) -> list[dict]:
 
 
 def _outcomes(events: list[dict], kind: str | None = None) -> list[dict]:
+    """Transact outcomes of the spend and refund roots (Stage 3's Load and
+    Withdraw outcomes excluded unless `kind` names them)."""
     out = [e["data"] for e in events if e["event"] == "action_outcome"
            and e["data"]["action_type"] == "Transact"]
     if kind is not None:
+        return [o for o in out if o["intent_kind"] == kind]
+    return [o for o in out if o["intent_kind"] in SPEND_ROOTS]
+
+
+def _outcomes_all(events: list[dict], kind: str | None = None) -> list[dict]:
+    out = [e["data"] for e in events if e["event"] == "action_outcome"]
+    if kind is not None:
         out = [o for o in out if o["intent_kind"] == kind]
     return out
+
+
+def _spend_stage_events(events: list[dict]) -> list[dict]:
+    return [e for e in events if e["event"] in STAGE_EVENTS
+            and e["data"].get("trigger_id") not in FUNDING_TRIGGERS]
 
 
 def _amount(v) -> float:
@@ -195,8 +214,9 @@ def _add_second_issuer(data: dict, pop_id: str = "pop_beta") -> None:
     pop["pop_id"] = pop_id
     pop["pop_label"] = "Beta Pop Segment"
     pop["pop_count"] = 4000
-    pop["product_links"] = [{"vendor_id": "vendor_beta", "product_id": "prod_prepaid_beta",
-                             "known": True, "onboarded_count": 0}]
+    link = copy.deepcopy(_pop(data)["product_links"][0])
+    link.update({"vendor_id": "vendor_beta", "product_id": "prod_prepaid_beta", "onboarded_count": 0})
+    pop["product_links"] = [link]
     data["world"]["pops"].append(pop)
 
 
@@ -282,7 +302,7 @@ def _case_route_cycle(d):
     # Issuer forwards the clearing back upstream to the processor under the
     # processor's own incoming id; the processor forwards it to the issuer
     # again: (issuer, Purchase-Clearing-Issuer) is visited twice on one path.
-    _profile(d, "prepaid_card_pipeline")["transaction_intents"] = [{
+    _profile(d, "prepaid_card_pipeline")["transaction_intents"].append({
         "intent_id": "Purchase-Clearing-Issuer",
         "destinations": [{
             "destination_role": "ctx.upstream",
@@ -293,7 +313,7 @@ def _case_route_cycle(d):
             "currency_mode": "inherit",
             "routing_completion_mode": "synchronous",
         }],
-    }]
+    })
 
 
 HARD_ERROR_CASES = [
@@ -347,30 +367,38 @@ def test_warning_channel_no_eligible_instrument(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_no_pipeline_section_channel_is_terminal(tmp_path):
-    """Criteria 3 + 4: a config with no `pipeline` section, one channel and one
-    channel link loads with W_SPEND_ROUTE_MISSES_INSTRUMENT. Its Spend is
-    accepted and recorded at the channel; the instrument records nothing."""
+async def test_no_pipeline_section_pops_onboard_and_never_spend(tmp_path):
+    """Criterion 3 (as strengthened by Stage 3, spec 33 §Approval needs the
+    instrument): a config with no `pipeline` section loads with
+    W_SPEND_ROUTE_MISSES_INSTRUMENT. Its Pops onboard; every Spend is rejected
+    at the channel with INSTRUMENT_NOT_ON_ROUTE; nothing is recorded anywhere
+    and no intent event is emitted."""
     data = _yaml_data()
     del data["pipeline"]
     for v in data["world"]["vendor_agents"]:
         for p in v["products"]:
             p.pop("pipeline_profile_id", None)
             p.pop("pipeline_role_bindings", None)
+            p.pop("balance_container_ref", None)
+    _pop(data)["product_links"][0]["daily_load"] = 0.0
     path = _write_tmp(tmp_path, data)
     cfg, warns = load_config(path)
     assert "W_SPEND_ROUTE_MISSES_INSTRUMENT" in {w.code for w in warns}
 
     eng = _engine_for(path)
     events = await _run_ticks(eng, 1)
+    assert any(o["status"] == "accepted" for o in _outcomes_all(events, "Onboard"))
     spends = _outcomes(events, "Spend")
-    assert spends and spends[0]["status"] == "success"
+    assert spends and spends[0]["status"] == "failure"
+    assert spends[0]["reason_code"] == "INSTRUMENT_NOT_ON_ROUTE"
     assert spends[0]["vendor_id"] == CHANNEL[0] and spends[0]["product_id"] == CHANNEL[1]
+    assert _outcomes(events, "Return") == []
     snap = eng.build_snapshot()
     channel = snap["vendors"][CHANNEL[0]]["products"][CHANNEL[1]]
     issuer = snap["vendors"][ISSUER[0]]["products"][ISSUER[1]]
-    assert channel["successful_transact_count"] == spends[0]["successful_txn_count"] > 0
+    assert channel["successful_transact_count"] == 0 and channel["authorized_transact_count"] == 0
     assert issuer["successful_transact_count"] == 0
+    assert issuer["onboarded_pop_count"] > 0
     assert _intents(events) == [], "no executable pipeline: no intent events"
 
 
@@ -558,11 +586,17 @@ async def test_pop_outcome_and_root_event_agree_every_tick(tmp_path):
     (ISSUER, "SYNC_SUBDEP_FAILED:TRANSACT_CLOSED"),
     (CHANNEL, "TRANSACT_CLOSED"),
 ], ids=["processor", "acquirer", "scheme", "issuer", "channel"])
-async def test_closing_any_product_on_the_route_fails_spend_at_channel(closed, expected_reason):
+async def test_closing_any_product_on_the_route_fails_spend_at_channel(tmp_path, closed, expected_reason):
     """Criteria 11 + 12: closing transacting on any product fails the Spend at
     the channel in the same tick with the right reason; nothing is committed
-    or emitted anywhere on the route."""
-    eng = _engine_for(STAGE1_FIXTURE)
+    or emitted anywhere on the route. The Pop starts onboarded and funded with
+    no onboarding or funding traffic (Stage 3 routes those through the
+    processor and the issuer too), so the closed gate meets the spend alone."""
+    data = _yaml_data()
+    _pop(data)["daily_onboard"] = 0.0
+    _pop(data)["product_links"][0].update({"onboarded_count": 1000, "daily_load": 0.0,
+                                           "opening_balance": 1_000_000.0})
+    eng = _engine_for(_write_tmp(tmp_path, data))
     eng.model.vendors[closed[0]].products[closed[1]].close_transacting()
     events = await _run_ticks(eng, 1)
     spends = _outcomes(events, "Spend")
@@ -573,11 +607,12 @@ async def test_closing_any_product_on_the_route_fails_spend_at_channel(closed, e
     snap = eng.build_snapshot()
     for vid, pid in ROUTE:
         assert snap["vendors"][vid]["products"][pid]["successful_transact_count"] == 0
-    assert [e for e in events if e["event"] in STAGE_EVENTS] == []
-    root = next(i for i in _intents(events) if i["intent_stage"] == "original_incoming")
+    assert _spend_stage_events(events) == []
+    root = next(i for i in _intents(events) if i["intent_stage"] == "original_incoming"
+                and i["root_kind"] == "Spend")
     assert root["status"] == "rejected" and root["reason_code"] == expected_reason
     assert root["txn_count"] == spends[0]["failed_txn_count"], "rejected root carries the requested quantity"
-    assert all(i["status"] == "rejected" for i in _intents(events))
+    assert all(i["status"] == "rejected" for i in _intents(events) if i["root_kind"] in SPEND_ROOTS)
 
 
 @pytest.mark.asyncio
@@ -603,10 +638,10 @@ async def test_return_is_never_reduced_by_friction_and_only_stopped_by_gates(tmp
     issuer = eng2.model.vendors[ISSUER[0]].products[ISSUER[1]]
     original_own_ratio = issuer.own_ratio
 
-    def gate_returns(ctx, rng):
+    def gate_returns(ctx, rng, requested_amount=0.0):
         if ctx.root_kind == "Return":
             return 0.0, "TRANSACT_CLOSED"
-        return original_own_ratio(ctx, rng)
+        return original_own_ratio(ctx, rng, requested_amount)
 
     issuer.own_ratio = gate_returns  # type: ignore[method-assign]
     events2 = await _run_ticks(eng2, 1)
@@ -678,7 +713,7 @@ async def test_issuer_funds_debit_and_cardholder_fee_triggered_by_processor_inte
     events = await _run_ticks(eng, 1)
     transfers = [e["data"] for e in events if e["event"] == "value_transfer_event"
                  and e["data"]["product_id"] == ISSUER[1]]
-    assert {t["trigger_id"] for t in transfers} == {"Purchase-Clearing-Issuer", "Refund-Clearing-Issuer"}
+    assert {t["trigger_id"] for t in transfers} >= {"Purchase-Clearing-Issuer", "Refund-Clearing-Issuer"}
     debit = next(t for t in transfers if t["trigger_id"] == "Purchase-Clearing-Issuer")
     assert debit["source_container_ref"] == "customer_funds_container"
     assert debit["status"] == "executed"
@@ -794,8 +829,10 @@ async def test_pop_never_addresses_an_instrument_for_spend_and_no_links_means_no
     finally:
         VendorAgent.handle_transact_from_pop = original  # type: ignore[method-assign]
     assert addressed, "the Pop spends through the channel"
-    assert all(v == CHANNEL[0] and p == CHANNEL[1] for v, p, _ in addressed)
-    assert {k for _, _, k in addressed} == {"Spend", "Return"}
+    assert all(v == CHANNEL[0] and p == CHANNEL[1] for v, p, k in addressed if k in SPEND_ROOTS)
+    assert {k for _, _, k in addressed} >= {"Spend", "Return"}
+    # Stage 3: Load / Withdraw are addressed to the instrument, never to a channel.
+    assert all((v, p) == ISSUER for v, p, k in addressed if k in ("Load", "Withdraw"))
 
     data = _yaml_data()
     _pop(data)["channel_links"] = []
@@ -805,10 +842,10 @@ async def test_pop_never_addresses_an_instrument_for_spend_and_no_links_means_no
     eng2 = _engine_for(path)
     events = await _run_ticks(eng2, 2)
     assert _outcomes(events) == []
-    assert _intents(events) == []
+    assert [i for i in _intents(events) if i["root_kind"] in SPEND_ROOTS] == []
     onboard = [e for e in events if e["event"] == "action_outcome"
                and e["data"]["action_type"] == "Onboard"]
-    assert onboard, "onboarding to the instrument is unchanged"
+    assert onboard, "onboarding to the instrument still happens"
 
 
 # ================================================================ determinism and observability (22-24)
@@ -855,7 +892,8 @@ async def test_events_and_snapshots_carry_channel_directed_fields():
     eng = _engine_for(STAGE1_FIXTURE)
     events = await _run_ticks(eng, 1)
     for i in _intents(events):
-        assert i["root_kind"] in ("Spend", "Return")
+        if i["root_kind"] not in SPEND_ROOTS:
+            continue
         assert i["pop_id"] == "pop_main"
         assert (i["instrument_vendor_id"], i["instrument_product_id"]) == ISSUER
         assert (i["origin_vendor_id"], i["origin_product_id"]) == CHANNEL

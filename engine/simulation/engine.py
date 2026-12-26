@@ -888,12 +888,15 @@ class SimulationEngine:
             "transact_amount": self._amount_payload(transact_amt),
         }
         # Spec 52 §Stage 2: authorized and cleared totals of the tick, for
-        # purchases and for refunds, as accepted at the origin channel.
+        # purchases and for refunds, as accepted at the origin channel. Spec 52
+        # §Stage 3: loaded and withdrawn totals, and the tick's income.
         for key, value in self._pipeline_executor.tick_totals.items():
             if key.endswith("_count"):
                 summary[key] = round_count(value, cm)
             else:
                 summary[key] = self._amount_payload(value)
+        summary["income_amount"] = self._amount_payload(
+            sum(p.last_income for p in self.model.pops.values()))
         return summary
 
     def build_snapshot(self) -> dict:
@@ -911,6 +914,16 @@ class SimulationEngine:
                     for key in list(p.keys()):
                         if key.endswith("_amount") and isinstance(p[key], (int, float)):
                             p[key] = self._amount_payload(p[key])
+            # Spec 52 §Stage 3 Pop fields: own funds and per-link balances.
+            for pid, pop in snap.get("pops", {}).items():
+                for key in ("own_funds", "daily_income"):
+                    if isinstance(pop.get(key), (int, float)):
+                        pop[key] = self._amount_payload(pop[key])
+                for link in pop.get("product_links", []):
+                    for key in ("instrument_balance", "available_balance", "held_amount",
+                                "load_target_amount"):
+                        if isinstance(link.get(key), (int, float)):
+                            link[key] = self._amount_payload(link[key])
         # Spec 52 §Container balance visibility contract: include authoritative
         # container balances in state_snapshot so Accounts/Obligations clients
         # can render `current_balance` separately from movement-derived net
@@ -929,6 +942,8 @@ class SimulationEngine:
                 "agent_id": agent_id,
                 "product_id": pid,
                 "container_ref": entry["container_ref"],
+                # Spec 52 §Stage 3: one row per Pop for a context-scoped container.
+                "pop_id": entry.get("pop_id"),
                 "path": entry["path"],
                 "currency": entry["currency"],
                 "is_sink": entry["is_sink"],

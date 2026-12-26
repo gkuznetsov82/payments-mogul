@@ -10,12 +10,15 @@ import yaml
 from pydantic import ValidationError
 
 from engine.config.models import (
+    CTX_POP_OWN_FUNDS,
+    ISSUER_ROOT_INTENT_IDS,
     POP_ROOT_INTENT_IDS,
     PipelineProfileConfig,
     PipelineRoleBindings,
     PrototypeConfig,
     ProductConfig,
     VendorAgentConfig,
+    is_pop_scoped_pattern,
 )
 from engine.pipeline.intents import (
     MESSAGE_KIND_AUTHORIZATION,
@@ -264,25 +267,28 @@ def _validate_v2_foundations(cfg: PrototypeConfig, collected: list[ConfigWarning
                 "fx.source_policy",
             )
 
-    # 5. Authoring currency (when pop daily_transact_amount uses money-object form)
-    # must match money.default_currency. Spec 40 §money + critical contract decision #1.
+    # 5. Authoring currency (when a money-typed Pop field uses money-object form)
+    # must match money.default_currency. Spec 40 §money + critical contract
+    # decision #1; extended to every money-typed Pop field by spec 50 §Stage 3.
     default_currency = cfg.money.default_currency if cfg.money else None
     for p in cfg.world.pops:
-        if p.daily_transact_amount_currency is not None:
+        for field_name, currency in p.money_field_currencies():
+            if currency is None:
+                continue
             if default_currency is None:
                 raise ConfigValidationError(
                     "E_AMOUNT_CURRENCY_WITHOUT_MONEY",
-                    f"Pop '{p.pop_id}' authored daily_transact_amount as money-object "
+                    f"Pop '{p.pop_id}' authored {field_name} as money-object "
                     "but `money.default_currency` is not set",
-                    "world.pops[].daily_transact_amount.currency",
+                    f"world.pops[].{field_name}.currency",
                 )
-            if p.daily_transact_amount_currency != default_currency:
+            if currency != default_currency:
                 raise ConfigValidationError(
                     "E_AMOUNT_CURRENCY_MISMATCH",
-                    f"Pop '{p.pop_id}' daily_transact_amount currency "
-                    f"'{p.daily_transact_amount_currency}' does not match "
+                    f"Pop '{p.pop_id}' {field_name} currency "
+                    f"'{currency}' does not match "
                     f"money.default_currency '{default_currency}'",
-                    "world.pops[].daily_transact_amount.currency",
+                    f"world.pops[].{field_name}.currency",
                 )
 
     # 6. Pipeline contract validation (spec 40 §pipeline, ADR-0002).
@@ -386,23 +392,52 @@ def _validate_pipeline_contracts(cfg: PrototypeConfig) -> None:
                         "pipeline.pipeline_profiles[].posting_rules[].destination_ledger_ref",
                     )
 
+            # Spec 50 §Stage 3 `E_POP_FUNDS_REF_INVALID`: `ctx.pop.own_funds` is
+            # allowed only as one side of a same_day asset-transfer rule.
+            for c in prof.value_container_construction:
+                if c.container_ref == CTX_POP_OWN_FUNDS:
+                    raise ConfigValidationError(
+                        "E_POP_FUNDS_REF_INVALID",
+                        f"Profile '{prof.pipeline_profile_id}': '{CTX_POP_OWN_FUNDS}' is a reserved "
+                        "asset-transfer endpoint and cannot be a container_ref",
+                        "pipeline.pipeline_profiles[].value_container_construction[].container_ref",
+                    )
             for r in prof.asset_transfer_rules:
-                if r.source_container_ref not in container_refs:
+                where = (f"Profile '{prof.pipeline_profile_id}' asset_transfer_rules[{r.trigger_id}]")
+                if r.source_container_ref == CTX_POP_OWN_FUNDS and r.destination_container_ref == CTX_POP_OWN_FUNDS:
                     raise ConfigValidationError(
-                        "E_CONTAINER_REF_NOT_FOUND",
-                        f"Profile '{prof.pipeline_profile_id}': asset_transfer_rules.source_container_ref "
-                        f"'{r.source_container_ref}' not defined",
-                        "pipeline.pipeline_profiles[].asset_transfer_rules[].source_container_ref",
+                        "E_POP_FUNDS_REF_INVALID",
+                        f"{where}: '{CTX_POP_OWN_FUNDS}' cannot be both source and destination",
+                        "pipeline.pipeline_profiles[].asset_transfer_rules[]",
                     )
-                if r.destination_container_ref not in container_refs:
+                names_own_funds = CTX_POP_OWN_FUNDS in (r.source_container_ref, r.destination_container_ref)
+                if names_own_funds and r.value_date_policy != "same_day":
                     raise ConfigValidationError(
-                        "E_CONTAINER_REF_NOT_FOUND",
-                        f"Profile '{prof.pipeline_profile_id}': asset_transfer_rules.destination_container_ref "
-                        f"'{r.destination_container_ref}' not defined",
-                        "pipeline.pipeline_profiles[].asset_transfer_rules[].destination_container_ref",
+                        "E_POP_FUNDS_REF_INVALID",
+                        f"{where}: a rule that names '{CTX_POP_OWN_FUNDS}' must be same_day "
+                        f"(got '{r.value_date_policy}')",
+                        "pipeline.pipeline_profiles[].asset_transfer_rules[].value_date_policy",
                     )
+                for side, ref in (("source_container_ref", r.source_container_ref),
+                                  ("destination_container_ref", r.destination_container_ref)):
+                    if ref == CTX_POP_OWN_FUNDS:
+                        continue  # exempt from E_CONTAINER_REF_NOT_FOUND (spec 50 §Stage 3)
+                    if ref not in container_refs:
+                        raise ConfigValidationError(
+                            "E_CONTAINER_REF_NOT_FOUND",
+                            f"Profile '{prof.pipeline_profile_id}': asset_transfer_rules.{side} "
+                            f"'{ref}' not defined",
+                            f"pipeline.pipeline_profiles[].asset_transfer_rules[].{side}",
+                        )
 
             for m in prof.ledger_value_container_map:
+                if m.container_ref == CTX_POP_OWN_FUNDS:
+                    raise ConfigValidationError(
+                        "E_POP_FUNDS_REF_INVALID",
+                        f"Profile '{prof.pipeline_profile_id}': ledger_value_container_map cannot "
+                        f"name '{CTX_POP_OWN_FUNDS}'",
+                        "pipeline.pipeline_profiles[].ledger_value_container_map[].container_ref",
+                    )
                 if m.ledger_ref not in ledger_refs:
                     raise ConfigValidationError(
                         "E_LEDGER_REF_NOT_FOUND",
@@ -463,13 +498,33 @@ def _validate_pipeline_contracts(cfg: PrototypeConfig) -> None:
                     seen_demand_ids.add(demand.settlement_demand_id)
 
             # Settlement payment policy source_container_ref must exist in the
-            # same profile's container construction (spec 40 §settlement_payment_policies).
+            # same profile's container construction (spec 40 §settlement_payment_policies)
+            # and cannot be context-scoped (spec 50 §Stage 3): a payment has no
+            # Pop context.
+            pop_scoped_refs = {c.container_ref for c in prof.value_container_construction
+                               if is_pop_scoped_pattern(c.path_pattern)}
             for policy in prof.settlement_payment_policies:
+                if policy.source_container_ref == CTX_POP_OWN_FUNDS:
+                    raise ConfigValidationError(
+                        "E_POP_FUNDS_REF_INVALID",
+                        f"Profile '{prof.pipeline_profile_id}': settlement_payment_policies cannot "
+                        f"name '{CTX_POP_OWN_FUNDS}'",
+                        "pipeline.pipeline_profiles[].settlement_payment_policies[].source_container_ref",
+                    )
                 if policy.source_container_ref not in container_refs:
                     raise ConfigValidationError(
                         "E_CONTAINER_REF_NOT_FOUND",
                         f"Profile '{prof.pipeline_profile_id}': settlement_payment_policies."
                         f"source_container_ref '{policy.source_container_ref}' not defined",
+                        "pipeline.pipeline_profiles[].settlement_payment_policies[]"
+                        ".source_container_ref",
+                    )
+                if policy.source_container_ref in pop_scoped_refs:
+                    raise ConfigValidationError(
+                        "E_CONTEXT_CONTAINER_MISUSE",
+                        f"Profile '{prof.pipeline_profile_id}': settlement_payment_policies."
+                        f"source_container_ref '{policy.source_container_ref}' is context-scoped "
+                        "(one balance per Pop); a settlement payment has no Pop context",
                         "pipeline.pipeline_profiles[].settlement_payment_policies[]"
                         ".source_container_ref",
                     )
@@ -480,7 +535,24 @@ def _validate_pipeline_contracts(cfg: PrototypeConfig) -> None:
     # bound; the static route walk validates them (spec 50 §Static route walk).
     for vendor in cfg.world.vendor_agents:
         for product in vendor.products:
+            # Spec 50 §Stage 3 `E_BALANCE_CONTAINER_INVALID`: instrument classes only.
+            if product.balance_container_ref is not None and not product.is_instrument:
+                raise ConfigValidationError(
+                    "E_BALANCE_CONTAINER_INVALID",
+                    f"Vendor '{vendor.vendor_id}' product '{product.product_id}' is a "
+                    f"'{product.product_class}'; balance_container_ref is allowed on "
+                    "instrument classes only",
+                    "world.vendor_agents[].products[].balance_container_ref",
+                )
             if product.pipeline_profile_id is None:
+                if product.balance_container_ref is not None:
+                    raise ConfigValidationError(
+                        "E_BALANCE_CONTAINER_INVALID",
+                        f"Vendor '{vendor.vendor_id}' product '{product.product_id}': "
+                        f"balance_container_ref '{product.balance_container_ref}' names a "
+                        "container but the product binds no pipeline profile",
+                        "world.vendor_agents[].products[].balance_container_ref",
+                    )
                 # Profile binding is optional; products without it just don't run a pipeline.
                 continue
             if pipeline is None or product.pipeline_profile_id not in profile_ids:
@@ -510,10 +582,34 @@ def _validate_pipeline_contracts(cfg: PrototypeConfig) -> None:
                     "world.vendor_agents[].products[].pipeline_role_bindings.entity_roles",
                 )
 
+            # Spec 50 §Stage 3 `E_BALANCE_CONTAINER_INVALID`: the balance
+            # container must be a context-scoped container of this profile.
+            pop_scoped = {c.container_ref for c in profile.value_container_construction
+                          if is_pop_scoped_pattern(c.path_pattern)}
+            if product.balance_container_ref is not None:
+                if product.balance_container_ref not in {
+                        c.container_ref for c in profile.value_container_construction}:
+                    raise ConfigValidationError(
+                        "E_BALANCE_CONTAINER_INVALID",
+                        f"Vendor '{vendor.vendor_id}' product '{product.product_id}': "
+                        f"balance_container_ref '{product.balance_container_ref}' is not a "
+                        f"container of profile '{product.pipeline_profile_id}'",
+                        "world.vendor_agents[].products[].balance_container_ref",
+                    )
+                if product.balance_container_ref not in pop_scoped:
+                    raise ConfigValidationError(
+                        "E_BALANCE_CONTAINER_INVALID",
+                        f"Vendor '{vendor.vendor_id}' product '{product.product_id}': "
+                        f"balance_container_ref '{product.balance_container_ref}' is not "
+                        "context-scoped (its path_pattern has no {ctx.pop})",
+                        "world.vendor_agents[].products[].balance_container_ref",
+                    )
+
             # Spec 40 §Container balance handling: opening balances must
             # reference containers defined in the same profile; non-sink
             # products cannot open negative. Sink classes may (spec 31 §Sink
-            # semantics: SinkProduct and every class that extends it).
+            # semantics: SinkProduct and every class that extends it). A
+            # context-scoped container cannot be seeded here (spec 50 §Stage 3).
             if bindings is not None and bindings.value_container_balances:
                 profile_container_refs = {
                     c.container_ref for c in profile.value_container_construction
@@ -527,6 +623,16 @@ def _validate_pipeline_contracts(cfg: PrototypeConfig) -> None:
                             f"value_container_balances.container_ref "
                             f"'{ob.container_ref}' not defined in profile "
                             f"'{product.pipeline_profile_id}'",
+                            "world.vendor_agents[].products[].pipeline_role_bindings"
+                            ".value_container_balances[].container_ref",
+                        )
+                    if ob.container_ref in pop_scoped:
+                        raise ConfigValidationError(
+                            "E_CONTEXT_CONTAINER_MISUSE",
+                            f"Vendor '{vendor.vendor_id}' product '{product.product_id}': "
+                            f"value_container_balances names context-scoped container "
+                            f"'{ob.container_ref}'; a Pop's opening balance is authored on "
+                            "the Pop's product_links[].opening_balance",
                             "world.vendor_agents[].products[].pipeline_role_bindings"
                             ".value_container_balances[].container_ref",
                         )
@@ -577,6 +683,63 @@ def _validate_channel_directed(cfg: PrototypeConfig, collected: list[ConfigWarni
 
     walker = _RouteWalker(cfg, products)
 
+    # Spec 50 §Stage 3: instruments, balances and funding behavior.
+    profiles = ({p.pipeline_profile_id: p for p in cfg.pipeline.pipeline_profiles}
+                if cfg.pipeline is not None else {})
+    for vendor in cfg.world.vendor_agents:
+        for product in vendor.products:
+            if not product.is_instrument:
+                continue
+            if product.balance_container_ref is None:
+                collected.append(ConfigWarning(
+                    "W_INSTRUMENT_NO_BALANCE_CONTAINER",
+                    f"Vendor '{vendor.vendor_id}' product '{product.product_id}' has no "
+                    "balance_container_ref; Pops can onboard to it but can neither load nor spend",
+                ))
+                continue
+            profile = profiles.get(product.pipeline_profile_id) if product.pipeline_profile_id else None
+            funded = profile is not None and any(
+                r.trigger_id == "Load" and r.destination_container_ref == product.balance_container_ref
+                for r in profile.asset_transfer_rules)
+            if not funded:
+                collected.append(ConfigWarning(
+                    "W_BALANCE_NOT_FUNDED",
+                    f"Vendor '{vendor.vendor_id}' product '{product.product_id}': no asset-transfer "
+                    f"rule triggered by Load credits balance container "
+                    f"'{product.balance_container_ref}'",
+                ))
+    for pop in cfg.world.pops:
+        for link in pop.product_links:
+            key = (link.vendor_id, link.product_id)
+            if key not in products:
+                continue  # E_LINK_TARGET_MISSING is raised earlier
+            instrument = products[key][1]
+            if link.opening_balance > 0 and instrument.balance_container_ref is None:
+                raise ConfigValidationError(
+                    "E_OPENING_BALANCE_WITHOUT_CONTAINER",
+                    f"Pop '{pop.pop_id}' link ({link.vendor_id}, {link.product_id}) has "
+                    f"opening_balance {link.opening_balance} but the instrument has no "
+                    "balance_container_ref",
+                    "world.pops[].product_links[].opening_balance",
+                )
+            if link.known and link.opening_balance <= 0 and (
+                    link.daily_load <= 0 or link.load_target_amount <= 0):
+                collected.append(ConfigWarning(
+                    "W_POP_NEVER_LOADS",
+                    f"Pop '{pop.pop_id}' link ({link.vendor_id}, {link.product_id}) has no "
+                    "opening_balance and never loads (daily_load or load_target_amount is zero); "
+                    "the Pop will never spend through it",
+                ))
+            if link.known:
+                # Spec 50 §Stage 3: Onboard, Load and Withdraw are walked from the instrument.
+                for root_id in ISSUER_ROOT_INTENT_IDS:
+                    walker.walk(
+                        pop_id=pop.pop_id,
+                        channel=key,
+                        instrument=key,
+                        root_id=root_id,
+                    )
+
     for pop in cfg.world.pops:
         known_channels = [l for l in pop.channel_links if l.known]
         if not known_channels:
@@ -623,8 +786,8 @@ def _validate_channel_directed(cfg: PrototypeConfig, collected: list[ConfigWarni
                                 "W_SPEND_ROUTE_MISSES_INSTRUMENT",
                                 f"Pop '{pop.pop_id}': the {message_id} route from channel "
                                 f"({clink.vendor_id}, {clink.product_id}) does not reach "
-                                f"instrument ({il.vendor_id}, {il.product_id}); the issuer "
-                                "will never see or fund that spend",
+                                f"instrument ({il.vendor_id}, {il.product_id}); every Spend on "
+                                "that route is rejected at run time (INSTRUMENT_NOT_ON_ROUTE)",
                             ))
                         elif message_kind == MESSAGE_KIND_CLEARING:
                             collected.append(ConfigWarning(

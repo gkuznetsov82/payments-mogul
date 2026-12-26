@@ -335,7 +335,8 @@ async def test_sink_product_rejects_pop_origin_traffic():
                                      product_class="SinkProduct"),
                        owner_vendor_id="v", accepting_onboard=True, accepting_transact=True)
     assert sink.pop_root_rejection("Spend", "RetailPayment-Card-Prepaid") == "SINK_PRODUCT_NO_POP_TRAFFIC"
-    assert sink.onboard_product("pop", 100, random.Random(0)).reason_code == "SINK_PRODUCT_NO_POP_TRAFFIC"
+    assert sink.pop_root_rejection("Onboard", "RetailPayment-Card-Prepaid") == "SINK_PRODUCT_NO_POP_TRAFFIC"
+    assert sink.pop_root_rejection("Load", "RetailPayment-Card-Prepaid") == "SINK_PRODUCT_NO_POP_TRAFFIC"
     assert sink.successful_transact_count == 0
 
     channel = SinkChannelProduct(
@@ -346,7 +347,8 @@ async def test_sink_product_rejects_pop_origin_traffic():
     assert channel.pop_root_rejection("Spend", "RetailPayment-Card-Prepaid") is None
     assert channel.pop_root_rejection("Return", "RetailPayment-Card-Prepaid") is None
     assert channel.pop_root_rejection("Spend", "GenericProduct") == "CHANNEL_INSTRUMENT_NOT_ACCEPTED"
-    assert channel.onboard_product("pop", 100, random.Random(0)).reason_code == "SINK_PRODUCT_NO_POP_TRAFFIC"
+    assert channel.pop_root_rejection("Onboard", "RetailPayment-Card-Prepaid") == "UNSUPPORTED_ROOT_INTENT"
+    assert channel.pop_root_rejection("Withdraw", "RetailPayment-Card-Prepaid") == "UNSUPPORTED_ROOT_INTENT"
 
 
 # ----------------------------------------------------------------
@@ -457,11 +459,14 @@ def test_v4_unknown_routing_completion_mode_rejected():
 def _async_fixture_yaml(tmp_path, *, value_date_policy: str,
                         value_date_offset_days: int) -> "Path":
     """Build a variant fixture: acquirer -> scheme is ASYNC with the given value
-    date policy for purchases; the channel -> acquirer leg stays SYNC same_day.
-    Used to test async non-blocking root + resolution behavior."""
+    date policy for refunds; the channel -> acquirer leg stays SYNC same_day.
+    Used to test async non-blocking root + resolution behavior. The refund
+    chain is used because, from Stage 3 (spec 33 §Approval needs the
+    instrument), a Spend approval must reach the instrument synchronously,
+    while a Return is stopped only by gates."""
     data = _yaml_data()
     _set_destination_mode(data, "acquiring_pipeline",
-                          "Purchase-Presentment", "ctx.instrument.scheme_access_product",
+                          "Refund-Presentment", "ctx.instrument.scheme_access_product",
                           routing_completion_mode="asynchronous",
                           value_date_policy=value_date_policy,
                           value_date_offset_days=value_date_offset_days)
@@ -481,13 +486,13 @@ async def test_v4_async_leg_emits_pending_then_executes_on_resolution_tick(tmp_p
     eng.state_from_idle()
     q = eng.subscribe()
 
-    # Origin tick 1: pop origination happens; async scheme leg → pending.
+    # Origin tick 1: pop origination happens; the single-message refund's async scheme leg → pending.
     await eng._run_one_tick(next_day_mode=True)
     origin_events = await _drain(q)
     async_intents_origin = [
         e["data"] for e in origin_events
         if e["event"] == "transaction_intent_event"
-        and e["data"].get("intent_id") == "Purchase-Clearing-Scheme"
+        and e["data"].get("intent_id") == "Refund-Clearing-Scheme"
     ]
     assert len(async_intents_origin) == 1, async_intents_origin
     assert async_intents_origin[0]["intent_stage"] == "routed_outgoing"
@@ -500,15 +505,15 @@ async def test_v4_async_leg_emits_pending_then_executes_on_resolution_tick(tmp_p
         e["data"] for e in origin_events
         if e["event"] == "transaction_intent_event"
         and e["data"]["intent_stage"] == "original_incoming"
-        and e["data"]["intent_id"] == "Spend"
+        and e["data"]["intent_id"] == "Return"
     ]
     assert originals and originals[0]["status"] == "executed", originals
 
-    # No scheme-side fees at origin — destination stages wait for resolution.
-    scheme_fees_origin = [e for e in origin_events
-                          if e["event"] == "fee_accrual_event"
-                          and e["data"].get("fee_id") == "fee_scheme_access"]
-    assert scheme_fees_origin == []
+    # No scheme-side refund demand at origin — destination stages wait for resolution.
+    scheme_demands_origin = [e for e in origin_events
+                             if e["event"] == "settlement_demand_event"
+                             and e["data"].get("settlement_demand_id") == "sd_scheme_refund_clearing"]
+    assert scheme_demands_origin == []
 
     # Resolution tick 2 (value date = origin + 1).
     await eng._run_one_tick(next_day_mode=True)
@@ -516,7 +521,7 @@ async def test_v4_async_leg_emits_pending_then_executes_on_resolution_tick(tmp_p
     resolved = [
         e["data"] for e in resolve_events
         if e["event"] == "transaction_intent_event"
-        and e["data"].get("intent_id") == "Purchase-Clearing-Scheme"
+        and e["data"].get("intent_id") == "Refund-Clearing-Scheme"
         and e["data"]["status"] in ("executed", "rejected")
     ]
     # At least one resolution emission for the async leg (there may be multiple
@@ -533,11 +538,11 @@ async def test_v4_async_leg_emits_pending_then_executes_on_resolution_tick(tmp_p
     )
     assert first_resolution["reason_code"] == "OK_UPSTREAM"
 
-    # Destination stages (scheme fee) fire in resolution tick.
-    resolve_fees = [e for e in resolve_events
-                    if e["event"] == "fee_accrual_event"
-                    and e["data"].get("fee_id") == "fee_scheme_access"]
-    assert resolve_fees, "destination fees must fire on async resolution"
+    # Destination stages (scheme refund demand) fire in resolution tick.
+    resolve_demands = [e for e in resolve_events
+                       if e["event"] == "settlement_demand_event"
+                       and e["data"].get("settlement_demand_id") == "sd_scheme_refund_clearing"]
+    assert resolve_demands, "destination stages must fire on async resolution"
 
 
 @pytest.mark.asyncio
@@ -567,7 +572,7 @@ async def test_v4_async_same_day_non_blocking_root_same_tick(tmp_path):
     scheme_intent_events = [
         (i, e["data"]["status"]) for i, e in enumerate(evs)
         if e["event"] == "transaction_intent_event"
-        and e["data"].get("intent_id") == "Purchase-Clearing-Scheme"
+        and e["data"].get("intent_id") == "Refund-Clearing-Scheme"
     ]
     # Exactly one emission at origin tick: pending.
     assert scheme_intent_events and scheme_intent_events[0][1] == "pending"
@@ -591,7 +596,7 @@ async def test_v4_async_failure_does_not_flip_root(tmp_path):
         e["data"] for e in origin_events
         if e["event"] == "transaction_intent_event"
         and e["data"]["intent_stage"] == "original_incoming"
-        and e["data"]["intent_id"] == "Spend"
+        and e["data"]["intent_id"] == "Return"
     ]
     assert origin_originals and origin_originals[0]["status"] == "executed"
 
@@ -602,7 +607,7 @@ async def test_v4_async_failure_does_not_flip_root(tmp_path):
     resolve_events = await _drain(q)
     resolved = [e["data"] for e in resolve_events
                 if e["event"] == "transaction_intent_event"
-                and e["data"]["intent_id"] == "Purchase-Clearing-Scheme"]
+                and e["data"]["intent_id"] == "Refund-Clearing-Scheme"]
     # The carry-over resolution must be rejected.
     carried = [r for r in resolved if r["status"] in ("executed", "rejected")]
     assert carried and carried[0]["status"] == "rejected"
@@ -651,10 +656,13 @@ async def test_v4_fee_invoice_aggregation_by_issue_date():
     invoice_by_fee = {i["fee_id"]: i for i in fee_invoices}
     assert "fee_scheme_access" in invoice_by_fee
     assert "fee_processor_services" in invoice_by_fee
-    # scheme + processor fees => exactly two payable fee invoices for this
-    # issue date. Non-payable cardholder advisements are filtered out above
+    # scheme + processor fees, plus the Stage 3 card-issue and funding-rail
+    # fees => exactly four payable fee invoices for this issue date.
+    # Non-payable cardholder advisements are filtered out above
     # (payable=false) and belong to a separate daily series.
-    assert len(fee_invoices) == 2
+    assert set(invoice_by_fee) == {"fee_scheme_access", "fee_processor_services",
+                                   "fee_processor_card_issue", "fee_funding_rail_load"}
+    assert len(fee_invoices) == 4
 
     # Both invoice_issue_date and payment_due_date are emitted and differ.
     scheme_inv = invoice_by_fee["fee_scheme_access"]
@@ -853,16 +861,28 @@ async def test_v4_insufficient_funds_all_or_nothing_and_operator_message():
     negative. If autopay finds insufficient funds, resolution = failed with
     full residual (all-or-nothing) and an operator_message_event fires."""
     # Build a variant fixture where Alpha's settlement container opens at
-    # $0 so the first payable demand will fail.
+    # $0 so the first payable demand will fail. From Stage 3 the cleared
+    # purchases themselves fund the settlement container, so the issuer is
+    # given a sweep rule that moves every cleared purchase on to its own
+    # funds at once, leaving the scheme's demand short.
     data = _yaml_data()
     # Clear opening balances so settlement_funds_container starts at 0.
     alpha = data["world"]["vendor_agents"][0]
     alpha["products"][0]["pipeline_role_bindings"]["value_container_balances"] = [
         {"container_ref": "settlement_funds_container", "opening_amount": 0,
          "currency": "USD"},
-        {"container_ref": "customer_funds_container", "opening_amount": 0,
-         "currency": "USD"},
     ]
+    issuer_profile = next(p for p in data["pipeline"]["pipeline_profiles"]
+                          if p["pipeline_profile_id"] == "prepaid_card_pipeline")
+    issuer_profile["value_container_construction"].append(
+        {"container_ref": "own_funds_container", "path_pattern": "[Container][Own-Funds][{self_agent}]"})
+    issuer_profile["asset_transfer_rules"].append({
+        "trigger_id": "Purchase-Clearing-Issuer",
+        "source_container_ref": "settlement_funds_container",
+        "destination_container_ref": "own_funds_container",
+        "amount_basis": "transaction_intent_amount",
+        "value_date_policy": "same_day",
+    })
     import pathlib
     path = pathlib.Path(_write_tmp.__defaults__[0] if _write_tmp.__defaults__ else ".")
     # Use the canonical tmp helper through pytest's tmp_path indirection via
@@ -993,22 +1013,25 @@ async def test_v4_opening_balances_respected_in_autopay():
     one paid resolution carries a transfer_id correlation (spec 33 + spec 40)."""
     eng = _engine()
     bs = eng._pipeline_executor.balance_store
-    # Initial balance per fixture.
+    # Initial balance per fixture: the issuer's own settlement funds are
+    # seeded; customer funds start at zero per Pop (Stage 3: no seed).
     start_settlement = bs.balance("prod_prepaid_alpha", "settlement_funds_container")
-    start_customer = bs.balance("prod_prepaid_alpha", "customer_funds_container")
     assert start_settlement > 0
-    assert start_customer > 0
-    # Track customer_funds debits (asset_transfer customer→settlement) — these
-    # are now balance-enforced (spec 73 §R2). Customer_funds must monotonically
-    # decrease over a run with daily purchase clearing.
+    assert bs.balance("prod_prepaid_alpha", "customer_funds_container", pop_id="pop_main") == 0.0
     q = eng.subscribe()
     for _ in range(10):
         await eng._run_one_tick(next_day_mode=True)
     events = await _drain(q)
-    end_customer = bs.balance("prod_prepaid_alpha", "customer_funds_container")
-    assert end_customer < start_customer, (
-        "customer_funds should decrease as purchase clearing debits it"
-    )
+    # Customer funds are balance-enforced (spec 73 §R2): the Pop's balance is
+    # exactly its loads less the purchase clearings plus the refund credits.
+    xfers = [e["data"] for e in events if e["event"] == "value_transfer_event"
+             and e["data"]["status"] == "executed" and e["data"].get("pop_id") == "pop_main"]
+    loaded = sum(float(t["amount"]["amount"]) for t in xfers if t["trigger_id"] == "Load")
+    debited = sum(float(t["amount"]["amount"]) for t in xfers if t["trigger_id"] == "Purchase-Clearing-Issuer")
+    credited = sum(float(t["amount"]["amount"]) for t in xfers if t["trigger_id"] == "Refund-Clearing-Issuer")
+    end_customer = bs.balance("prod_prepaid_alpha", "customer_funds_container", pop_id="pop_main")
+    assert loaded > 0 and debited > 0
+    assert abs(end_customer - (loaded - debited + credited)) < 0.02
     # At least one payable demand must have settled (proving autopay drew funds).
     paid = [e for e in events
             if e["event"] == "settlement_resolution_event"
@@ -1165,17 +1188,30 @@ async def test_v4_pop_refund_ratio_out_of_range_rejected(tmp_path):
 
 @pytest.mark.asyncio
 async def test_v4_non_payment_transfer_emits_failed_when_insufficient_funds(tmp_path):
-    """Spec 73 §R2 + spec 52 §value_transfer_event: non-payment asset_transfer
-    (customer→settlement) honors balance constraints. With customer_funds open
-    at $0 the transfer must fail with reason and not mutate balances."""
+    """Spec 73 §R2 + spec 52 §value_transfer_event: a non-payment
+    asset_transfer honors balance constraints. From Stage 3 a purchase clearing
+    cannot overdraw the Pop's balance (the issuer approves against it), so the
+    case is a fee sweep (settlement -> own funds, as in the default config)
+    out of a settlement container opened at $0: the transfer must fail with a
+    reason and not mutate balances."""
     data = _yaml_data()
     alpha = data["world"]["vendor_agents"][0]
     alpha["products"][0]["pipeline_role_bindings"]["value_container_balances"] = [
         {"container_ref": "settlement_funds_container", "opening_amount": 0,
          "currency": "USD"},
-        {"container_ref": "customer_funds_container", "opening_amount": 0,
-         "currency": "USD"},
     ]
+    issuer_profile = next(p for p in data["pipeline"]["pipeline_profiles"]
+                          if p["pipeline_profile_id"] == "prepaid_card_pipeline")
+    issuer_profile["value_container_construction"].append(
+        {"container_ref": "own_funds_container", "path_pattern": "[Container][Own-Funds][{self_agent}]"})
+    # First in rule order, so it runs before the purchase clearing credits settlement.
+    issuer_profile["asset_transfer_rules"].insert(0, {
+        "trigger_id": "fee_issuer_cardholder_2pct",
+        "source_container_ref": "settlement_funds_container",
+        "destination_container_ref": "own_funds_container",
+        "amount_basis": "fee_amount",
+        "value_date_policy": "same_day",
+    })
     import tempfile, os, pathlib
     with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as tf:
         pyyaml.safe_dump(data, tf)
@@ -1185,22 +1221,33 @@ async def test_v4_non_payment_transfer_emits_failed_when_insufficient_funds(tmp_
         eng = SimulationEngine(cfg, config_path=path)
         eng.state_from_idle()
         bs = eng._pipeline_executor.balance_store
-        opening_settlement = bs.balance("prod_prepaid_alpha", "settlement_funds_container")
-        opening_customer = bs.balance("prod_prepaid_alpha", "customer_funds_container")
+        assert bs.balance("prod_prepaid_alpha", "settlement_funds_container") == 0.0
         q = eng.subscribe()
         await eng._run_one_tick(next_day_mode=True)
         events = await _drain(q)
-        # Look for the asset-transfer (purchase clearing) — should be failed.
-        purchase_transfers = [e["data"] for e in events
-                              if e["event"] == "value_transfer_event"
-                              and e["data"]["trigger_id"] == "Purchase-Clearing-Issuer"]
-        assert purchase_transfers, "expected a transfer attempt for purchase clearing"
-        failed = [t for t in purchase_transfers if t["status"] == "failed"]
+        # The fee sweep runs against the empty settlement container — failed.
+        sweeps = [e["data"] for e in events
+                  if e["event"] == "value_transfer_event"
+                  and e["data"]["trigger_id"] == "fee_issuer_cardholder_2pct"]
+        assert sweeps, "expected a transfer attempt for the fee sweep"
+        failed = [t for t in sweeps if t["status"] == "failed"]
         assert failed, "expected at least one failed transfer (insufficient funds)"
         assert failed[0]["reason_code"] in ("INSUFFICIENT_FUNDS", "INSUFFICIENT_FUNDS_PROJECTED")
-        # Spec 73 §R2: failed attempt must not mutate balances.
-        assert bs.balance("prod_prepaid_alpha", "settlement_funds_container") == opening_settlement
-        assert bs.balance("prod_prepaid_alpha", "customer_funds_container") == opening_customer
+        # Spec 73 §R2: the failed attempt must not mutate balances: nothing
+        # reached own funds, and settlement holds exactly the purchase
+        # clearings that did execute.
+        assert bs.balance("prod_prepaid_alpha", "own_funds_container") == 0.0
+        executed = sum(float(t["amount"]["amount"]) for e in events
+                       if e["event"] == "value_transfer_event"
+                       for t in [e["data"]]
+                       if t["status"] == "executed" and t["product_id"] == "prod_prepaid_alpha"
+                       and t["destination_container_ref"] == "settlement_funds_container")
+        refunded = sum(float(t["amount"]["amount"]) for e in events
+                       if e["event"] == "value_transfer_event"
+                       for t in [e["data"]]
+                       if t["status"] == "executed" and t["product_id"] == "prod_prepaid_alpha"
+                       and t["source_container_ref"] == "settlement_funds_container")
+        assert abs(bs.balance("prod_prepaid_alpha", "settlement_funds_container") - (executed - refunded)) < 0.02
     finally:
         os.unlink(path)
 

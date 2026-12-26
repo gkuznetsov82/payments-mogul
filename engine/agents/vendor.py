@@ -11,7 +11,7 @@ from engine.agents.product import (
     TransactDecisionResult,
     build_product,
 )
-from engine.config.models import ControlDefaultsConfig, VendorAgentConfig
+from engine.config.models import ISSUER_ROOT_INTENT_IDS, ControlDefaultsConfig, VendorAgentConfig
 from engine.pipeline.intents import IntentContext
 
 
@@ -88,14 +88,24 @@ class VendorAgent(mesa.Agent):
         self,
         pop_id: str,
         product_id: str,
+        intent_id: str,
         requested_pop_count: float,
     ) -> OnboardDecisionResult:
-        if not self.operational:
-            return OnboardDecisionResult(0.0, requested_pop_count, REASON_VENDOR_NOT_OPERATIONAL)
+        """Spec 31 §Stage 3 §VendorAgent `HandleOnboardFromPop`: `Onboard` is
+        a Pop-emitted root addressed to the instrument. Its count is
+        population and its amount zero; the accepted count is the accepted
+        quantity for the whole synchronous path."""
         product = self.products.get(product_id)
         if product is None:
             return OnboardDecisionResult(0.0, requested_pop_count, REASON_PRODUCT_NOT_FOUND)
-        return product.onboard_product(pop_id, requested_pop_count, self.model.random)
+        rejection = product.pop_root_rejection(intent_id, product.product_class)
+        if rejection is not None:
+            return OnboardDecisionResult(0.0, requested_pop_count, rejection)
+        result = self._route_issuer_root(pop_id, product, intent_id,
+                                         requested_txn_count=requested_pop_count,
+                                         requested_total_amount=0.0)
+        return OnboardDecisionResult(
+            result.successful_txn_count, result.failed_txn_count, result.reason_code)
 
     def handle_transact_from_pop(
         self,
@@ -107,11 +117,11 @@ class VendorAgent(mesa.Agent):
         requested_txn_count: float,
         requested_total_amount: float,
     ) -> TransactDecisionResult:
-        """Spec 31 §VendorAgent (channel-directed), unchanged signature in
-        Stage 2.
+        """Spec 31 §VendorAgent (channel-directed), unchanged signature.
 
-        `product_id` is the channel the Pop addresses, `intent_id` the
-        Pop-emitted root id (`Spend` / `Return`), `instrument` the
+        `product_id` is the product the Pop addresses: a channel for `Spend`
+        / `Return`, the instrument itself for `Load` / `Withdraw` (Stage 3).
+        `intent_id` is the Pop-emitted root id, `instrument` the
         `(vendor_id, product_id)` the Pop pays with. Returns the accepted
         quantity for the whole synchronous path (spec 33 §Acceptance ratio):
         under `dual_message` that is the authorized quantity.
@@ -122,6 +132,14 @@ class VendorAgent(mesa.Agent):
                 requested_txn_count, requested_total_amount, REASON_PRODUCT_NOT_FOUND
             )
         pattern = getattr(product, "message_pattern", None)
+        if intent_id in ISSUER_ROOT_INTENT_IDS:
+            rejection = product.pop_root_rejection(intent_id, product.product_class)
+            if rejection is not None:
+                return TransactDecisionResult.rejected(
+                    requested_txn_count, requested_total_amount, rejection
+                )
+            return self._route_issuer_root(pop_id, product, intent_id,
+                                           requested_txn_count, requested_total_amount)
         inst_vendor_id, inst_product_id = instrument
         inst_vendor = self.model.vendors.get(inst_vendor_id)
         inst_product = inst_vendor.products.get(inst_product_id) if inst_vendor else None
@@ -147,6 +165,27 @@ class VendorAgent(mesa.Agent):
         # §Tick order for channel-directed spend). Without an executable
         # pipeline the executor treats the channel as the terminal for every
         # root (spec 33 §Chained routing) and emits no pipeline events.
+        return self._executor().route_root(
+            origin_vendor=self,
+            origin_product=product,
+            ctx=ctx,
+            requested_txn_count=requested_txn_count,
+            requested_total_amount=requested_total_amount,
+        )
+
+    def _route_issuer_root(self, pop_id: str, product: GenericProduct, intent_id: str,
+                           requested_txn_count: float,
+                           requested_total_amount: float) -> TransactDecisionResult:
+        """Spec 33 §Stage 3 §Issuer-directed roots: `instrument` and `origin`
+        are both the addressed instrument product; `message_kind` is absent."""
+        ctx = IntentContext(
+            root_kind=intent_id,
+            pop_id=pop_id,
+            instrument_vendor_id=self.vendor_id,
+            instrument_product_id=product.product_id,
+            origin_vendor_id=self.vendor_id,
+            origin_product_id=product.product_id,
+        )
         return self._executor().route_root(
             origin_vendor=self,
             origin_product=product,

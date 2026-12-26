@@ -311,7 +311,7 @@ class MogulApp(App):
         self._accounts_by_path: dict[str, dict] = {}
         # Spec 52 §Container balance visibility contract: keyed by
         # (product_id, container_ref) -> snapshot row dict.
-        self._container_balances: dict[tuple[str, str], dict] = {}
+        self._container_balances: dict[tuple[str, str, str], dict] = {}
         # Track world identity so we can detect a server restart (same process
         # reload OR new process via dev.py wrapper) and wipe stale state.
         # `world_generation` increments on in-process reloads; on a process
@@ -853,7 +853,11 @@ class MogulApp(App):
                 f"ob_acc={self._fmt_count(data.get('onboard_accepted', 0))} "
                 f"tx_ok={self._fmt_count(data.get('transact_succeeded', 0))} "
                 f"amt={self._fmt_amount(data.get('transact_amount', 0))} "
-                f"proc_remaining={self._format_ms(self._inter_tick_wait_ms)}"
+                + (f"income={self._fmt_amount(data.get('income_amount', 0))} "
+                   f"loaded={self._fmt_amount(data.get('loaded_amount', 0))} "
+                   f"withdrawn={self._fmt_amount(data.get('withdrawn_amount', 0))} "
+                   if "income_amount" in data else "")
+                + f"proc_remaining={self._format_ms(self._inter_tick_wait_ms)}"
             )
         elif event_type == "tick_intake_window_opened":
             self._in_intake = True
@@ -1158,9 +1162,9 @@ class MogulApp(App):
         # `current_balance` is presented separately from movement-derived net.
         containers = snap.get("containers", [])
         if containers:
-            new_balances: dict[tuple[str, str], dict] = {}
+            new_balances: dict[tuple[str, str, str], dict] = {}
             for c in containers:
-                key = (c.get("product_id", ""), c.get("container_ref", ""))
+                key = (c.get("product_id", ""), c.get("container_ref", ""), c.get("pop_id") or "")
                 new_balances[key] = c
             self._container_balances = new_balances
             self._render_accounts_tree()
@@ -1195,6 +1199,8 @@ class MogulApp(App):
                         f"open_refund={self._fmt_count(pdata.get('open_refund_authorization_count', 0))}/"
                         f"{self._fmt_amount(pdata.get('open_refund_authorization_amount', 0))}"
                     )
+                if "customer_balance_amount" in pdata:
+                    line += f"  customer_balance={self._fmt_amount(pdata['customer_balance_amount'])}"
                 if "held_amount" in pdata:
                     line += f"  held={self._fmt_amount(pdata['held_amount'])}"
                 vendor_lines.append(line)
@@ -1210,16 +1216,20 @@ class MogulApp(App):
         # Pop info
         pop_lines = []
         for pid, pdata in snap.get("pops", {}).items():
-            pop_lines.append(
-                f"[bold]{pdata['pop_label']}[/] "
-                f"(count={self._fmt_count(pdata['pop_count'])})"
-            )
+            head = (f"[bold]{pdata['pop_label']}[/] "
+                    f"(count={self._fmt_count(pdata['pop_count'])})")
+            if "own_funds" in pdata:
+                head += f"  own_funds={self._fmt_amount(pdata['own_funds'])}"
+            pop_lines.append(head)
             for link in pdata.get("product_links", []):
                 if link["known"]:
-                    pop_lines.append(
-                        f"  → {link['vendor_id']}/{link['product_id']}  "
-                        f"onboarded={self._fmt_count(link['onboarded_count'])}"
-                    )
+                    line = (f"  → {link['vendor_id']}/{link['product_id']}  "
+                            f"onboarded={self._fmt_count(link['onboarded_count'])}")
+                    if "instrument_balance" in link:
+                        line += (f"  balance={self._fmt_amount(link['instrument_balance'])}  "
+                                 f"available={self._fmt_amount(link['available_balance'])}  "
+                                 f"held={self._fmt_amount(link.get('held_amount', 0))}")
+                    pop_lines.append(line)
         self.query_one("#pop-info", Static).update("\n".join(pop_lines) or "No pops")
 
     # ------------------------------------------------------------------ Books / Accounts aggregation (spec 60 §Views C/D)
@@ -1348,35 +1358,39 @@ class MogulApp(App):
             return
         # Index movement-derived nets by (product_id, container_ref) so we can
         # join authoritative balance + movement on the same line.
+        # Movement is joined on (product, path): a context-scoped container
+        # has one path per Pop (spec 52 §Stage 3), so rows never collapse.
         by_pc: dict[tuple[str, str], dict] = {}
         for entry in self._accounts_by_path.values():
-            by_pc[(entry["product_id"], entry.get("container_ref") or "")] = entry
+            by_pc[(entry["product_id"], entry.get("path") or "")] = entry
         # Union of products: those with movement OR those with a known balance.
         product_ids: set[str] = set()
         for entry in self._accounts_by_path.values():
             product_ids.add(entry["product_id"])
-        for (pid, _cref) in self._container_balances.keys():
+        for (pid, _cref, _pop) in self._container_balances.keys():
             product_ids.add(pid)
         if not product_ids:
             widget.update("(no transfers yet)")
             return
         # Group containers per product for the tree.
         per_product: dict[str, list[dict]] = {}
-        for (pid, cref), bal in self._container_balances.items():
+        for (pid, cref, pop), bal in self._container_balances.items():
             per_product.setdefault(pid, []).append({
                 "product_id": pid,
                 "container_ref": cref,
+                "pop_id": pop or None,
                 "path": bal.get("path"),
                 "currency": bal.get("currency"),
                 "current_balance": bal.get("current_balance"),
                 "opening_balance": bal.get("opening_balance"),
                 "scheduled_total": bal.get("scheduled_total"),
                 "is_sink": bal.get("is_sink"),
-                "movement": by_pc.get((pid, cref)),
+                "movement": by_pc.get((pid, bal.get("path") or "")),
             })
         # Also surface movement-only entries (no authoritative balance row yet).
-        for (pid, cref), entry in by_pc.items():
-            if not any(c["container_ref"] == cref for c in per_product.get(pid, [])):
+        for (pid, path), entry in by_pc.items():
+            cref = entry.get("container_ref") or ""
+            if not any((c.get("path") or "") == path for c in per_product.get(pid, [])):
                 per_product.setdefault(pid, []).append({
                     "product_id": pid,
                     "container_ref": cref,
@@ -1403,9 +1417,10 @@ class MogulApp(App):
                                  f"n={movement['n']}[/]")
                 else:
                     move_str = "[dim]movement_net=0 n=0[/]"
+                pop_tag = f" pop={c['pop_id']}" if c.get("pop_id") else ""
                 lines.append(
                     f"  {c.get('path') or c['container_ref']}  "
-                    f"[dim]ref={c['container_ref']}[/]  "
+                    f"[dim]ref={c['container_ref']}{pop_tag}[/]  "
                     f"[bold]{bal_str}[/]  {move_str}".rstrip()
                 )
         widget.update("\n".join(lines))

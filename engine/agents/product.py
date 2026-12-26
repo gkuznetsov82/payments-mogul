@@ -2,12 +2,13 @@
 SinkChannelProduct (spec 31 §Product classes, ADR-0002, ADR-0005).
 
 Under ADR-0005 a Pop spends at a channel product; the spend reaches the
-instrument (issuer) product through the routed path. Products no longer
+instrument (issuer) product through the routed path. Products do not
 adjudicate Pop spend directly. Instead every product on a route answers two
 questions for the pipeline executor (spec 33 §Acceptance ratio):
 
-- `own_ratio(ctx, rng)`: `0` with a reason when a gate fails, `1 - friction` for
-  classes that apply transaction friction to that intent, `1` otherwise.
+- `own_ratio(ctx, rng, requested_amount)`: `0` with a reason when a gate
+  fails, `1 - friction` for classes that apply transaction friction to that
+  intent, the balance factor at the instrument (Stage 3), `1` otherwise.
 - `commit_transact(ctx, count, amount, ...)`: record the accepted quantity once
   the whole synchronous path has been evaluated.
 
@@ -21,16 +22,25 @@ Stage 2 (spec 31 §Stage 2 contracts, spec 33 §Stage 2 — message patterns):
 - The instrument product keeps holds per Pop: an accepted `Spend`
   authorization adds its amount, its clearing releases the authorized amount.
 
-Onboarding is unchanged: Pop -> instrument product, outside the pipeline.
+Stage 3 (spec 31 §Stage 3 contracts, spec 33 §Stage 3):
+
+- `Onboard`, `Load` and `Withdraw` are Pop-emitted roots addressed to an
+  instrument product and adjudicated along their route like any root. The
+  instrument's own ratio for them follows spec 33 §Issuer-directed roots.
+- The instrument balance is the Pop's balance in the product's
+  `balance_container_ref` (a context-scoped container of the balance store);
+  available balance = balance − holds. A `Spend` approval at the instrument
+  is `(1 − friction) × min(1, available / requested)`.
 """
 
 from __future__ import annotations
 
+import math
 import random
 from dataclasses import dataclass
 from typing import Optional
 
-from engine.config.models import ProductConfig
+from engine.config.models import ISSUER_ROOT_INTENT_IDS, POP_ROOT_INTENT_IDS, ProductConfig
 from engine.numeric import round_amount, round_count
 from engine.pipeline.intents import (
     MESSAGE_KIND_AUTHORIZATION,
@@ -49,9 +59,20 @@ REASON_CHANNEL_INSTRUMENT_NOT_ACCEPTED = "CHANNEL_INSTRUMENT_NOT_ACCEPTED"
 # under any config. Spend addressed to a non-channel product is refused.
 REASON_POP_SPEND_REQUIRES_CHANNEL = "POP_SPEND_REQUIRES_CHANNEL"
 REASON_UNSUPPORTED_ROOT_INTENT = "UNSUPPORTED_ROOT_INTENT"
+# Spec 50 §Stage 3 runtime reason codes.
+REASON_INSUFFICIENT_BALANCE = "INSUFFICIENT_BALANCE"
+REASON_NO_BALANCE_CONTAINER = "NO_BALANCE_CONTAINER"
 
 SINGLE_MESSAGE = "single_message"
 DUAL_MESSAGE = "dual_message"
+
+
+def floor_amount(value: float, scale_dp: int) -> float:
+    """Round an amount down to `scale_dp` decimals (a tiny epsilon absorbs
+    binary representation noise). Used where a request must never exceed the
+    stock it is drawn from after the emission rounding of the transfer."""
+    scale = 10 ** int(scale_dp)
+    return math.floor(float(value) * scale + 1e-9) / scale
 
 
 @dataclass
@@ -66,7 +87,8 @@ class TransactDecisionResult:
     """Spec 31 §VendorAgent (channel-directed): successful count/amount are the
     accepted quantity for the whole synchronous path. Under `dual_message`
     that is the authorized quantity (spec 31 §Stage 2 §VendorAgent).
-    `message_pattern` is the channel's pattern, for the Pop's outcome."""
+    `message_pattern` is the channel's pattern, for the Pop's outcome; None
+    for issuer-directed roots."""
     successful_txn_count: float
     failed_txn_count: float
     successful_total_amount: float
@@ -105,7 +127,8 @@ class OpenAuthorization:
 
 
 class GenericProduct:
-    """Accepts all valid requests under gate checks; no friction."""
+    """Instrument product without friction (spec 31 §GenericProduct). Pops
+    onboard to it, load it and pay with it; spend reaches it along the route."""
 
     def __init__(
         self,
@@ -132,6 +155,13 @@ class GenericProduct:
         self.cfg_profile_id: str | None = cfg.pipeline_profile_id
         self.cfg_role_bindings = cfg.pipeline_role_bindings
         self.is_sink: bool = cfg.is_sink
+        self.is_instrument: bool = cfg.is_instrument
+        # Spec 33 §Stage 3 §Instrument balance: the context-scoped container
+        # that IS the instrument balance. The executor binds its balance store
+        # here; the product reads balances through it and never copies them.
+        self.balance_container_ref: Optional[str] = cfg.balance_container_ref
+        self._balance_store = None
+        self._amount_scale_dp: int = 2
 
     # Control methods — applied during tick_user_inputs_processed
     def close_onboarding(self) -> None:
@@ -150,31 +180,48 @@ class GenericProduct:
     def key(self) -> tuple[str, str]:
         return (self.owner_vendor_id, self.product_id)
 
-    # ------------------------------------------------------------------ onboarding (unchanged)
+    # ------------------------------------------------------------------ balances (Stage 3)
 
-    def onboard_product(
-        self,
-        pop_id: str,
-        requested_pop_count: float,
-        rng: random.Random,
-    ) -> OnboardDecisionResult:
-        if not self.accepting_onboard:
-            return OnboardDecisionResult(0.0, requested_pop_count, REASON_ONBOARD_CLOSED)
-        accepted = self._apply_onboard_friction(requested_pop_count, rng)
-        self.onboarded_pop_count += accepted
-        return OnboardDecisionResult(accepted, requested_pop_count - accepted, "OK")
+    def bind_balance_store(self, store, amount_scale_dp: int) -> None:
+        self._balance_store = store
+        self._amount_scale_dp = int(amount_scale_dp)
 
-    def _apply_onboard_friction(self, requested: float, rng: random.Random) -> float:
-        return requested
+    @property
+    def has_balance_container(self) -> bool:
+        return self.balance_container_ref is not None and self._balance_store is not None
 
-    # ------------------------------------------------------------------ channel-directed spend
+    def instrument_balance(self, pop_id: str) -> float:
+        """The Pop's balance in the product's balance container (0 without one)."""
+        if not self.has_balance_container:
+            return 0.0
+        return self._balance_store.balance(self.product_id, self.balance_container_ref, pop_id=pop_id)
+
+    def held_for_pop(self, pop_id: str) -> float:
+        return 0.0
+
+    def available_balance(self, pop_id: str) -> float:
+        """Spec 33 §Available balance: balance − open authorizations of the Pop."""
+        return max(0.0, self.instrument_balance(pop_id) - self.held_for_pop(pop_id))
+
+    @property
+    def customer_balance_amount(self) -> float:
+        if not self.has_balance_container:
+            return 0.0
+        return self._balance_store.total_balance(self.product_id, self.balance_container_ref)
+
+    # ------------------------------------------------------------------ Pop-origin roots
 
     def pop_root_rejection(self, intent_id: str, instrument_class: str) -> Optional[str]:
         """Reason a Pop-emitted root must be refused at this product, or None.
 
-        Spec 31: only a SinkChannelProduct accepts Pop-origin `Spend`/`Return`.
+        Spec 31 §Stage 3: an instrument accepts Pop-origin `Onboard`, `Load`
+        and `Withdraw`; only a SinkChannelProduct accepts `Spend` / `Return`.
         """
-        return REASON_POP_SPEND_REQUIRES_CHANNEL
+        if intent_id in ISSUER_ROOT_INTENT_IDS:
+            return None
+        if intent_id in POP_ROOT_INTENT_IDS:
+            return REASON_POP_SPEND_REQUIRES_CHANNEL
+        return REASON_UNSUPPORTED_ROOT_INTENT
 
     def gate_reason(self) -> Optional[str]:
         """Product-level gate for transact intents (spec 31 §Control gates)."""
@@ -182,17 +229,67 @@ class GenericProduct:
             return REASON_TRANSACT_CLOSED
         return None
 
-    def own_ratio(self, ctx: IntentContext, rng: random.Random) -> tuple[float, str]:
-        """Spec 33 §Acceptance ratio: `0` + reason when a gate fails, else the
-        class's acceptance for this intent. Draws friction at most once per
-        call, and never for a clearing or a Return (spec 33 §What applies to
-        each message)."""
+    def own_ratio(self, ctx: IntentContext, rng: random.Random,
+                  requested_amount: float = 0.0) -> tuple[float, str]:
+        """Spec 33 §Acceptance ratio, §Stage 2 §What applies to each message and
+        §Stage 3 §Issuer-directed roots / §Available balance. `0` + reason when
+        a gate fails; friction is drawn at most once per call, and never for a
+        clearing or a Return. The balance factor applies only at the product
+        that is the intent's instrument."""
+        at_instrument = ctx.instrument == self.key
+        if ctx.root_kind in ISSUER_ROOT_INTENT_IDS and at_instrument:
+            return self._issuer_root_ratio(ctx, rng, requested_amount)
         reason = self.gate_reason()
         if reason is not None:
             return 0.0, reason
         if not ctx.applies_friction:
             return 1.0, "OK"
-        return self._acceptance(ctx, rng), "OK"
+        # Spec 33 §Stage 3 Determinism: the friction draw is made whenever the
+        # gates are open, whatever the balance.
+        acceptance = self._acceptance(ctx, rng)
+        if not at_instrument:
+            return acceptance, "OK"
+        factor = self._balance_factor(ctx.pop_id, requested_amount)
+        if factor <= 0.0:
+            return 0.0, REASON_INSUFFICIENT_BALANCE
+        return acceptance * factor, "OK"
+
+    def _issuer_root_ratio(self, ctx: IntentContext, rng: random.Random,
+                           requested_amount: float) -> tuple[float, str]:
+        """Spec 33 §Stage 3 §Issuer-directed roots: own ratio at the instrument."""
+        if ctx.root_kind == "Onboard":
+            if not self.accepting_onboard:
+                return 0.0, REASON_ONBOARD_CLOSED
+            return self._onboard_acceptance(rng), "OK"
+        reason = self.gate_reason()
+        if reason is not None:
+            return 0.0, reason
+        if ctx.root_kind == "Load":
+            if not self.has_balance_container:
+                return 0.0, REASON_NO_BALANCE_CONTAINER
+            return 1.0, "OK"
+        # Withdraw: min(1, available / requested).
+        factor = self._balance_factor(ctx.pop_id, requested_amount)
+        if factor <= 0.0:
+            return 0.0, REASON_INSUFFICIENT_BALANCE
+        return factor, "OK"
+
+    def _balance_factor(self, pop_id: str, requested_amount: float) -> float:
+        """`min(1, available / requested)`; `1` when nothing is requested; `0`
+        without a balance container. The available balance is floored to the
+        amount scale so the approved amount, once rounded for emission, never
+        exceeds the balance it is drawn from."""
+        if not self.has_balance_container:
+            return 0.0
+        if requested_amount <= 0.0:
+            return 1.0
+        available = floor_amount(self.available_balance(pop_id), self._amount_scale_dp)
+        if available <= 0.0:
+            return 0.0
+        return min(1.0, available / float(requested_amount))
+
+    def _onboard_acceptance(self, rng: random.Random) -> float:
+        return 1.0
 
     def _acceptance(self, ctx: IntentContext, rng: random.Random) -> float:
         """Acceptance for the approval message of a Spend. Classes with
@@ -204,7 +301,12 @@ class GenericProduct:
         """Record the path's accepted quantity (spec 33 §One quantity on the
         whole path) in the counter the message kind selects (spec 33 §What
         applies to each message). `authorized_amount` is set on a clearing: the
-        authorization it closes. No message of a Return changes a counter."""
+        authorization it closes. No message of a Return changes a counter. An
+        accepted `Onboard` at the instrument raises `onboarded_pop_count`."""
+        if ctx.root_kind == "Onboard":
+            if ctx.instrument == self.key:
+                self.onboarded_pop_count += float(count)
+            return
         if not ctx.is_purchase:
             return
         if ctx.message_kind == MESSAGE_KIND_AUTHORIZATION:
@@ -219,7 +321,7 @@ class GenericProduct:
                  amount_scale_dp: int = 2,
                  amount_mode: str = "half_up") -> dict:
         """Emit product snapshot per spec 40/52 numeric typing."""
-        return {
+        snap = {
             "product_id": self.product_id,
             "product_label": self.product_label,
             "product_class": self.product_class,
@@ -231,6 +333,12 @@ class GenericProduct:
             "authorized_transact_count": round_count(self.authorized_transact_count, count_mode),
             "authorized_transact_amount": round_amount(self.authorized_transact_amount, amount_scale_dp, amount_mode),
         }
+        if self.is_instrument:
+            # Spec 52 §Stage 3: total customer balance over Pops.
+            snap["balance_container_ref"] = self.balance_container_ref
+            snap["customer_balance_amount"] = round_amount(
+                self.customer_balance_amount, amount_scale_dp, amount_mode)
+        return snap
 
 
 class _FrictionMixin:
@@ -250,12 +358,14 @@ class _FrictionMixin:
 
 
 class RetailPaymentCardPrepaid(_FrictionMixin, GenericProduct):
-    """Instrument product (spec 31 §RetailPayment-Card-Prepaid, Stage 2).
+    """Instrument product (spec 31 §RetailPayment-Card-Prepaid, Stages 2–3).
 
-    - Pops onboard to it and pay with it; it receives no Pop-origin spend.
+    - Pops onboard to it, load it and pay with it; it receives no Pop-origin spend.
     - Adjudicates intents that reach it from upstream: gates apply to every
       intent; `transaction_friction` is drawn and applied on `authorization`
-      and `financial` messages of a `Spend`, never on a clearing or a Return.
+      and `financial` messages of a `Spend`, never on a clearing or a Return;
+      the approval is further limited by the Pop's available balance.
+    - `onboarding_friction` is drawn on `Onboard`.
     - Holds per Pop: an accepted Spend authorization adds its authorized
       amount; its clearing subtracts the authorized amount it closes. Holds
       are product state, not a value container (ADR-0005 decision 20).
@@ -272,9 +382,8 @@ class RetailPaymentCardPrepaid(_FrictionMixin, GenericProduct):
         self._init_friction(cfg)
         self._holds: dict[str, float] = {}
 
-    def _apply_onboard_friction(self, requested: float, rng: random.Random) -> float:
-        friction = rng.uniform(self._ob_min, self._ob_max)
-        return requested * (1.0 - friction)
+    def _onboard_acceptance(self, rng: random.Random) -> float:
+        return 1.0 - rng.uniform(self._ob_min, self._ob_max)
 
     def _acceptance(self, ctx: IntentContext, rng: random.Random) -> float:
         return 1.0 - self._draw_transaction_friction(rng)
@@ -317,14 +426,6 @@ class SinkProduct(GenericProduct):
     Sink balance rules: containers may go negative.
     """
 
-    def onboard_product(
-        self,
-        pop_id: str,
-        requested_pop_count: float,
-        rng: random.Random,
-    ) -> OnboardDecisionResult:
-        return OnboardDecisionResult(0.0, requested_pop_count, REASON_SINK_NO_POP_TRAFFIC)
-
     def pop_root_rejection(self, intent_id: str, instrument_class: str) -> Optional[str]:
         return REASON_SINK_NO_POP_TRAFFIC
 
@@ -334,8 +435,8 @@ class SinkChannelProduct(_FrictionMixin, SinkProduct):
     decision 15; Stage 2 contracts, decisions 16–18).
 
     - Accepts Pop-origin `Spend` and `Return` when the instrument's product
-      class is listed in `accepted_instrument_classes`.
-    - Rejects onboarding (a Pop holds no relationship stock with a channel).
+      class is listed in `accepted_instrument_classes`. Rejects `Onboard`,
+      `Load` and `Withdraw` (a Pop holds no relationship stock with a channel).
     - Own ratio is 1 when its gates are open; optional `transaction_friction`
       models acceptance failures at the channel on the approval message of a
       `Spend` only.
@@ -367,7 +468,7 @@ class SinkChannelProduct(_FrictionMixin, SinkProduct):
         return instrument_class in self.accepted_instrument_classes
 
     def pop_root_rejection(self, intent_id: str, instrument_class: str) -> Optional[str]:
-        if intent_id not in ("Spend", "Return"):
+        if intent_id not in POP_ROOT_INTENT_IDS:
             return REASON_UNSUPPORTED_ROOT_INTENT
         if not self.accepts_instrument_class(instrument_class):
             return REASON_CHANNEL_INSTRUMENT_NOT_ACCEPTED

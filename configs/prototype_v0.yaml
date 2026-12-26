@@ -59,6 +59,12 @@ world:
       daily_active: 0.40
       daily_transact_count: 1.2
       daily_transact_amount: 22.5
+      # Stage 3: own funds are required on every Pop. Without a pipeline the
+      # instrument has no balance container, so this Pop onboards but never
+      # loads or spends (W_INSTRUMENT_NO_BALANCE_CONTAINER, W_POP_NEVER_LOADS).
+      own_funds:
+        opening_amount: 200.0
+        daily_income: 30.0
       product_links:            # instruments held
         - vendor_id: "vendor_alpha"
           product_id: "prod_prepaid_alpha"

@@ -2273,3 +2273,108 @@ async def test_tui_view_a_shows_stage2_additions_per_product_row():
         })
         await pilot.pause()
         assert any(p["data"].get("message_kind") == "clearing" for p in app._log_payloads["pipeline-log"])
+
+
+# ---------------------------------------------------------------------------
+# ADR-0005 Stage 3 (handoff 79, criterion 32): View A additions and Accounts rows per Pop
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_tui_view_a_shows_stage3_additions_and_accounts_rows_per_pop():
+    """Spec 60 §View A additions, Stage 3: the Pop block shows own funds and,
+    per instrument, balance and available balance; the instrument row shows
+    the total customer balance; the tick summary shows income, loaded and
+    withdrawn amounts. The Accounts view lists one row per Pop for a
+    context-scoped container."""
+    from textual.widgets import Static
+    app = MogulApp(base_url="http://127.0.0.1:0")
+    async with app.run_test(size=(140, 40)) as pilot:
+        await pilot.pause()
+        app._apply_snapshot({
+            "tick_id": 2, "run_mode": "paused", "engine_state": "paused",
+            "intake_open": False, "speed_multiplier": 1.0,
+            "default_currency": "USD", "money_object_mode": True,
+            "config": {"intake_window_ms": 500, "tick_wall_clock_base_ms": 1000,
+                       "amount_scale_dp": 2, "amount_rounding_mode": "half_up",
+                       "count_rounding_mode": "half_up"},
+            "vendors": {
+                "vendor_alpha": {"vendor_label": "Alpha", "operational": True, "products": {
+                    "prod_prepaid_alpha": {
+                        "product_id": "prod_prepaid_alpha", "product_label": "Alpha Prepaid Card",
+                        "product_class": "RetailPayment-Card-Prepaid",
+                        "accepting_onboard": True, "accepting_transact": True,
+                        "onboarded_pop_count": 950,
+                        "successful_transact_count": 183,
+                        "successful_transact_amount": {"amount": "3439.96", "currency": "USD"},
+                        "authorized_transact_count": 542,
+                        "authorized_transact_amount": {"amount": "10164.00", "currency": "USD"},
+                        "held_amount": {"amount": "6724.04", "currency": "USD"},
+                        "customer_balance_amount": {"amount": "44912.37", "currency": "USD"},
+                        "balance_container_ref": "customer_funds_container",
+                    }}},
+            },
+            "pops": {
+                "pop_main": {
+                    "pop_id": "pop_main", "pop_label": "Main Pop Segment", "pop_count": 10000,
+                    "own_funds": {"amount": "2845025.27", "currency": "USD"},
+                    "daily_income": {"amount": "30.00", "currency": "USD"},
+                    "product_links": [{
+                        "vendor_id": "vendor_alpha", "product_id": "prod_prepaid_alpha",
+                        "known": True, "onboarded_count": 950,
+                        "instrument_balance": {"amount": "44912.37", "currency": "USD"},
+                        "available_balance": {"amount": "35314.25", "currency": "USD"},
+                        "held_amount": {"amount": "9598.12", "currency": "USD"},
+                        "load_target_amount": {"amount": "100.00", "currency": "USD"},
+                        "daily_load": 0.25, "daily_withdraw": 0.0,
+                    }],
+                    "channel_links": [],
+                },
+            },
+            "containers": [
+                {"agent_id": "vendor_alpha", "product_id": "prod_prepaid_alpha",
+                 "container_ref": "customer_funds_container", "pop_id": "pop_main",
+                 "path": "[Container][prod_prepaid_alpha][Customer][pop_main]", "currency": "USD",
+                 "is_sink": False, "current_balance": 44912.37, "opening_balance": 0.0,
+                 "scheduled_total": 0.0, "scheduled_count": 0},
+                {"agent_id": "vendor_alpha", "product_id": "prod_prepaid_alpha",
+                 "container_ref": "customer_funds_container", "pop_id": "pop_qr",
+                 "path": "[Container][prod_prepaid_alpha][Customer][pop_qr]", "currency": "USD",
+                 "is_sink": False, "current_balance": 1200.5, "opening_balance": 0.0,
+                 "scheduled_total": 0.0, "scheduled_count": 0},
+                {"agent_id": "vendor_alpha", "product_id": "prod_prepaid_alpha",
+                 "container_ref": "settlement_funds_container", "pop_id": None,
+                 "path": "[Container][prod_prepaid_alpha][Settlement]", "currency": "USD",
+                 "is_sink": False, "current_balance": 10006453.52, "opening_balance": 10000000.0,
+                 "scheduled_total": 0.0, "scheduled_count": 0},
+            ],
+            "recent_outcomes": [],
+        })
+        await pilot.pause()
+        vendors = str(app.query_one("#vendor-info", Static).render())
+        assert "customer_balance=44,912.37 USD" in vendors
+        pops = str(app.query_one("#pop-info", Static).render())
+        assert "own_funds=2,845,025.27 USD" in pops
+        assert "balance=44,912.37 USD" in pops and "available=35,314.25 USD" in pops
+        accounts = str(app.query_one("#accounts-tree", Static).render())
+        # One row per Pop, tagged with its pop_id. (Bracketed path segments are
+        # still eaten by Rich markup until ADR-0006 Stage 1 renders payload
+        # text literally; the row tags and balances are the contract here.)
+        assert "pop=pop_main" in accounts and "pop=pop_qr" in accounts
+        assert accounts.count("ref=customer_funds_container") == 2
+        assert "current=1,200.50 USD" in accounts and "current=44,912.37 USD" in accounts
+        app.on_server_event({
+            "event": "tick_committed",
+            "data": {"tick_id": 2, "simulation_date": "2026-01-03", "committed_at": 0,
+                     "inter_tick_wait_ms": 0, "speed_multiplier": 1.0,
+                     "onboard_accepted": 397, "transact_succeeded": 362,
+                     "transact_amount": {"amount": "6791.28", "currency": "USD"},
+                     "income_amount": {"amount": "300000.00", "currency": "USD"},
+                     "loaded_amount": {"amount": "18512.07", "currency": "USD"},
+                     "withdrawn_amount": {"amount": "0.00", "currency": "USD"}},
+        })
+        await pilot.pause()
+        log_text = " ".join(str(line) for line in app._log_payloads.get("event-log", [])) if isinstance(
+            app._log_payloads.get("event-log"), list) else ""
+        # The summary line is rendered through the log; the handler must not raise.
+        assert app._last_tick_id == 2

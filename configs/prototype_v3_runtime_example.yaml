@@ -318,17 +318,109 @@ pipeline:
               count_cost:
                 amount: 0.03
                 currency: "USD"
+            # Stage 3: the processor bills the issuer once per onboarded unit
+            # on the card-issue leg of Onboard (count-based driver; the
+            # Onboard amount is zero).
+            - fee_id: "fee_processor_card_issue"
+              trigger_ids: ["Card-Issue"]
+              beneficiary_role: "self_agent"
+              beneficiary_product_role: "self_product"
+              payer_role: "ctx.instrument"
+              invoice_issue_date_policy: "next_month_day_plus_x"
+              invoice_issue_date_offset_days: 0
+              payment_due_date_policy: "next_month_day_plus_x"
+              payment_due_date_offset_days: 5
+              settlement_value_date_policy: "next_month_day_plus_x"
+              settlement_value_date_offset_days: 5
+              settlement_trigger_event: "invoice_transaction_event"
+              count_cost:
+                amount: 0.50
+                currency: "USD"
+      settlement_demand_sequences: []
+      settlement_payment_policies: []
+      ledger_value_container_map: []
+
+    # Funding rail (Rest-of-World sink, Stage 3). Terminal for the funding and
+    # payout legs; bills the issuer per load through ctx.instrument. The money
+    # itself moves same-day between the Pop's own funds and its balance at the
+    # issuer and does not rest here (ADR-0005 decision 28).
+    - pipeline_profile_id: "funding_rail_pipeline"
+      transaction_intents: []
+      ledger_construction:
+        - ledger_ref: "rail_fee_receivable"
+          path_pattern: "[Receivables][{self_product}][From-{ctx.instrument}]"
+      posting_rules:
+        - trigger_id: "fee_funding_rail_load"
+          source_ledger_ref: "rail_fee_receivable"
+          destination_ledger_ref: "rail_fee_receivable"
+          amount_basis: "fee_amount"
+          value_date_policy: "next_month_day_plus_x"
+          value_date_offset_days: 5
+      value_container_construction:
+        - container_ref: "rail_settlement_container"
+          path_pattern: "[Container][{self_product}][Settlement]"
+      asset_transfer_rules: []
+      fee_sequences:
+        - sequence_id: "funding_rail_fee_sequence"
+          fees:
+            - fee_id: "fee_funding_rail_load"
+              trigger_ids: ["Load-Funding"]
+              beneficiary_role: "self_agent"
+              beneficiary_product_role: "self_product"
+              payer_role: "ctx.instrument"
+              invoice_issue_date_policy: "next_month_day_plus_x"
+              invoice_issue_date_offset_days: 0
+              payment_due_date_policy: "next_month_day_plus_x"
+              payment_due_date_offset_days: 5
+              settlement_value_date_policy: "next_month_day_plus_x"
+              settlement_value_date_offset_days: 5
+              settlement_trigger_event: "invoice_transaction_event"
+              count_cost:
+                amount: 0.10
+                currency: "USD"
       settlement_demand_sequences: []
       settlement_payment_policies: []
       ledger_value_container_map: []
 
     # Issuer (Vendor Alpha, prepaid card). Terminal for authorizations and
-    # clearings alike: it declares no transaction_intents. Customer-funds
-    # movement and the cardholder fee are triggered by the clearing intent
-    # that arrives from the processor (Purchase-Clearing-Issuer /
-    # Refund-Clearing-Issuer); an authorization only reserves (hold).
+    # clearings alike. Customer-funds movement and the cardholder fee are
+    # triggered by the clearing intent that arrives from the processor
+    # (Purchase-Clearing-Issuer / Refund-Clearing-Issuer); an authorization
+    # only reserves (hold). Stage 3: it routes the Pop's Load, Withdraw and
+    # Onboard roots and holds one customer-funds balance per Pop.
     - pipeline_profile_id: "prepaid_card_pipeline"
-      transaction_intents: []
+      transaction_intents:
+        # Stage 3 issuer-directed roots (spec 33 §Stage 3): Load and Withdraw
+        # hand one synchronous leg to the funding rail; Onboard hands the
+        # card-issue leg to the processor. Spend reaches this product from the
+        # processor and is terminal here.
+        - intent_id: "Load"
+          destinations:
+            - destination_role: "funding_rail_product"
+              outgoing_intent_id: "Load-Funding"
+              value_date_policy: "same_day"
+              value_date_offset_days: 0
+              amount_basis: "transaction_intent_amount"
+              currency_mode: "inherit"
+              routing_completion_mode: "synchronous"
+        - intent_id: "Withdraw"
+          destinations:
+            - destination_role: "funding_rail_product"
+              outgoing_intent_id: "Withdraw-Payout"
+              value_date_policy: "same_day"
+              value_date_offset_days: 0
+              amount_basis: "transaction_intent_amount"
+              currency_mode: "inherit"
+              routing_completion_mode: "synchronous"
+        - intent_id: "Onboard"
+          destinations:
+            - destination_role: "processor_services_product"
+              outgoing_intent_id: "Card-Issue"
+              value_date_policy: "same_day"
+              value_date_offset_days: 0
+              amount_basis: "transaction_intent_amount"
+              currency_mode: "inherit"
+              routing_completion_mode: "synchronous"
       ledger_construction:
         - ledger_ref: "customer_funds"
           path_pattern: "[Funds][{product_role}][Customer]"
@@ -354,12 +446,26 @@ pipeline:
           value_date_policy: "same_day"
       value_container_construction:
         - container_ref: "customer_funds_container"
-          path_pattern: "[Container][{product_role}][Customer]"
+          # Stage 3: context-scoped — one balance per Pop (spec 33 §Instrument balance).
+          path_pattern: "[Container][{product_role}][Customer][{ctx.pop}]"
         - container_ref: "settlement_funds_container"
           path_pattern: "[Container][{product_role}][Settlement]"
         - container_ref: "own_funds_container"
           path_pattern: "[Container][Own-Funds][{self_agent}]"
       asset_transfer_rules:
+        # Stage 3 (spec 33 §Money movements at the issuer): Load moves the
+        # Pop's own funds into its balance; Withdraw moves them back. Both are
+        # same-day and all-or-nothing; own funds never go below zero.
+        - trigger_id: "Load"
+          source_container_ref: "ctx.pop.own_funds"
+          destination_container_ref: "customer_funds_container"
+          amount_basis: "transaction_intent_amount"
+          value_date_policy: "same_day"
+        - trigger_id: "Withdraw"
+          source_container_ref: "customer_funds_container"
+          destination_container_ref: "ctx.pop.own_funds"
+          amount_basis: "transaction_intent_amount"
+          value_date_policy: "same_day"
         - trigger_id: "Purchase-Clearing-Issuer"
           source_container_ref: "customer_funds_container"
           destination_container_ref: "settlement_funds_container"
@@ -424,6 +530,9 @@ world:
           transaction_friction:
             min: 0.05
             max: 0.15
+          # Stage 3 (spec 33 §Instrument balance): the context-scoped container
+          # of the profile that IS the instrument balance, one row per Pop.
+          balance_container_ref: "customer_funds_container"
           pipeline_profile_id: "prepaid_card_pipeline"
           pipeline_role_bindings:
             entity_roles:
@@ -434,15 +543,14 @@ world:
               # issuer's processor.
               scheme_access_product: { product_id: "prod_scheme_access" }
               processor_services_product: { product_id: "prod_processor_services" }
+              funding_rail_product: { product_id: "prod_bank_transfer" }
               cardholder_counterparty: { agent_id: "vendor_alpha" }
             default_product_role: "product_role"
-            # Stage 1 keeps the seeded balances; Stage 3 replaces them with Load.
+            # Stage 3: the settlement funds stay (the issuer's own money). The
+            # customer-funds seed is gone: customer funds come only from Load.
             value_container_balances:
               - container_ref: "settlement_funds_container"
                 opening_amount: 10000000.00
-                currency: "USD"
-              - container_ref: "customer_funds_container"
-                opening_amount: 100000000.00
                 currency: "USD"
 
     - vendor_id: "vendor_merchants_row"
@@ -511,6 +619,20 @@ world:
               self_product: { product_id: "prod_processor_services" }
             default_product_role: "self_product"
 
+    - vendor_id: "vendor_funding_row"
+      vendor_label: "Bank Transfer Rail (RoTW)"
+      operational: true
+      products:
+        - product_id: "prod_bank_transfer"
+          product_label: "Bank Transfer"
+          product_class: "SinkProduct"
+          pipeline_profile_id: "funding_rail_pipeline"
+          pipeline_role_bindings:
+            entity_roles:
+              self_agent: { agent_id: "vendor_funding_row" }
+              self_product: { product_id: "prod_bank_transfer" }
+            default_product_role: "self_product"
+
   pops:
     - pop_id: "pop_main"
       pop_label: "Main Pop Segment"
@@ -523,11 +645,30 @@ world:
         currency: "USD"
       # Spec 31 §Pop config + ADR-0003 §3: Return generation is Pop-owned.
       refund_to_purchase_ratio: 0.01
+      # Stage 3 (spec 40 §Stage 3, spec 41): own funds per unit at start and
+      # exogenous income per unit per tick. Income (30) exceeds one tick's
+      # spend demand per unit (0.40 x 22.5 = 9), so own funds grow over time.
+      own_funds:
+        opening_amount:
+          amount: 200.00
+          currency: "USD"
+        daily_income:
+          amount: 30.00
+          currency: "USD"
       product_links:            # instruments held
         - vendor_id: "vendor_alpha"
           product_id: "prod_prepaid_alpha"
           known: true
           onboarded_count: 0
+          # Target balance per onboarded unit, share of the gap loaded per tick,
+          # leakage back to own funds. No opening balance: nothing can be
+          # spent before something has been loaded.
+          load_target_amount:
+            amount: 100.00
+            currency: "USD"
+          daily_load: 0.25
+          daily_withdraw: 0.0
+          opening_balance: 0.0
       channel_links:            # channels used
         - vendor_id: "vendor_merchants_row"
           product_id: "prod_card_acceptance"

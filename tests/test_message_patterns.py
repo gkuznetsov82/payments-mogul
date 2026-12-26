@@ -52,6 +52,11 @@ CLEARING_TRIGGERS = {"Purchase-Presentment", "Purchase-Clearing-Scheme",
                      "Purchase-Clearing-Processor", "Purchase-Clearing-Issuer",
                      "Refund-Presentment", "Refund-Clearing-Scheme",
                      "Refund-Clearing-Processor", "Refund-Clearing-Issuer"}
+# Stage 3 (handoff 79) added funding and onboarding traffic to every tick:
+# these triggers belong to Load / Withdraw / Onboard chains, not to a spend.
+FUNDING_TRIGGERS = {"Load", "Load-Funding", "Withdraw", "Withdraw-Payout", "Onboard", "Card-Issue",
+                    "fee_processor_card_issue", "fee_funding_rail_load"}
+SPEND_ROOTS = ("Spend", "Return")
 STAGE2_HARD_CODES = {"E_CHANNEL_MESSAGE_PATTERN_INVALID", "E_CHANNEL_CAPTURE_PARAM_INVALID",
                      "E_PIPELINE_INTENT_ID_RESERVED"}
 STAGE2_WARNING_CODES = {"W_SPEND_ROUTE_MISSES_INSTRUMENT", "W_CLEARING_ROUTE_MISSES_INSTRUMENT"}
@@ -148,10 +153,12 @@ def _outcomes(events: list[dict], kind: str | None = None, tick: int | None = No
 
 
 def _stage_events(events: list[dict], tick: int | None = None) -> list[dict]:
+    """Stage events of the spend and refund chains (funding and onboarding
+    chains of Stage 3 excluded)."""
     out = [e["data"] | {"_event": e["event"]} for e in events if e["event"] in STAGE_EVENTS]
     if tick is not None:
         out = [d for d in out if d["tick_id"] == tick]
-    return out
+    return [d for d in out if d.get("trigger_id") not in FUNDING_TRIGGERS]
 
 
 def _commits(events: list[dict]) -> dict[int, dict]:
@@ -389,8 +396,14 @@ async def test_authorization_chain_emits_five_events_with_one_root(tmp_path):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("closed", ROUTE, ids=[p for _, p in ROUTE])
 async def test_closed_gate_fails_authorization_at_channel_and_records_nothing(tmp_path, closed):
-    """Criterion 7."""
-    eng = _engine_for(_write(tmp_path, _dual_world()))
+    """Criterion 7. The Pop starts onboarded and funded with no onboarding or
+    funding traffic (Stage 3 routes those through the processor and the
+    issuer too), so the closed gate meets the authorization alone."""
+    data = _dual_world()
+    _pop(data)["daily_onboard"] = 0.0
+    _pop(data)["product_links"][0].update({"onboarded_count": 1000, "daily_load": 0.0,
+                                           "opening_balance": 1_000_000.0})
+    eng = _engine_for(_write(tmp_path, data))
     eng.model.vendors[closed[0]].products[closed[1]].close_transacting()
     events = await _run_ticks(eng, 1)
     spend = _outcomes(events, "Spend", tick=1)[0]
@@ -403,7 +416,7 @@ async def test_closed_gate_fails_authorization_at_channel_and_records_nothing(tm
         assert prod["authorized_transact_count"] == 0 and prod["successful_transact_count"] == 0
     assert _amount(_product_snap(eng, ISSUER)["held_amount"]) == 0.0
     assert _channel(eng).open_authorizations == []
-    assert all(i["status"] == "rejected" for i in _intents(events))
+    assert all(i["status"] == "rejected" for i in _intents(events) if i["root_kind"] in SPEND_ROOTS)
 
 
 @pytest.mark.asyncio
@@ -439,7 +452,7 @@ async def test_clearing_runs_next_tick_before_pops_and_moves_the_money(tmp_path)
     _pop(data)["refund_to_purchase_ratio"] = 0.0
     eng = _engine_for(_write(tmp_path, data))
     events = await _run_ticks(eng, 1)
-    auth = _intents(events, tick=1, intent_stage="original_incoming")[0]
+    auth = _intents(events, tick=1, root_kind="Spend", intent_stage="original_incoming")[0]
     held_before = _amount(_product_snap(eng, ISSUER)["held_amount"])
     assert held_before > 0
     events2 = await _run_ticks(eng, 1)
@@ -448,9 +461,9 @@ async def test_clearing_runs_next_tick_before_pops_and_moves_the_money(tmp_path)
                                                      "tick_user_inputs_processed")]
     # The clearing chain is on the stream before the tick's root events.
     first_root = next(k for k, e in enumerate(tick2) if e["event"] == "transaction_intent_event"
-                      and e["data"]["message_kind"] == "authorization")
+                      and e["data"].get("message_kind") == "authorization")
     clearing_idx = [k for k, e in enumerate(tick2) if e["event"] == "transaction_intent_event"
-                    and e["data"]["message_kind"] == "clearing"]
+                    and e["data"].get("message_kind") == "clearing"]
     assert clearing_idx and max(clearing_idx) < first_root
     clearing = _intents(events2, tick=2, message_kind="clearing")
     assert [i["intent_id"] for i in clearing] == CLEARING_CHAIN
@@ -492,7 +505,7 @@ async def test_clearing_events_correlate_with_their_authorization(tmp_path):
     assert all(i["root_tick_id"] == 1 and i["tick_id"] == 2 for i in clearing)
     assert all(i["authorized_txn_count"] == auth[0]["txn_count"] for i in clearing)
     assert all(i["authorized_amount"] == auth[0]["amount"] for i in clearing)
-    outcomes = _outcomes(events, tick=2)
+    outcomes = [o for o in _outcomes(events, tick=2) if o["intent_kind"] in SPEND_ROOTS]
     assert len(outcomes) == 2 and {o["intent_kind"] for o in outcomes} == {"Spend", "Return"}
 
 
@@ -503,7 +516,7 @@ async def test_capture_rate_scales_the_clearing_but_releases_the_whole_hold(tmp_
     _pop(data)["refund_to_purchase_ratio"] = 0.0
     eng = _engine_for(_write(tmp_path, data))
     events = await _run_ticks(eng, 1)
-    auth = _intents(events, tick=1, intent_stage="original_incoming")[0]
+    auth = _intents(events, tick=1, root_kind="Spend", intent_stage="original_incoming")[0]
     issuer = _issuer(eng)
     assert abs(issuer.held_amount - _amount(auth["amount"])) < 0.01
     events2 = await _run_ticks(eng, 1)
@@ -554,7 +567,7 @@ async def test_closed_gate_defers_the_clearing_until_reopened(tmp_path, closed):
     _pop(data)["product_links"][0]["onboarded_count"] = 1000
     eng = _engine_for(_write(tmp_path, data))
     events1 = await _run_ticks(eng, 1)
-    auth = _intents(events1, tick=1, intent_stage="original_incoming")[0]
+    auth = _intents(events1, tick=1, root_kind="Spend", intent_stage="original_incoming")[0]
     product = eng.model.vendors[closed[0]].products[closed[1]]
     product.close_transacting()
     events_closed = await _run_ticks(eng, 2)   # ticks 2 and 3
@@ -813,6 +826,8 @@ async def test_events_and_snapshots_carry_stage2_fields(tmp_path):
     eng = _engine_for(_write(tmp_path, _fixture_data()))
     events = await _run_ticks(eng, 2)
     for i in _intents(events):
+        if i["root_kind"] not in SPEND_ROOTS:
+            continue
         assert i["message_kind"] in ("financial", "authorization", "clearing")
         assert isinstance(i["root_tick_id"], int) and i["root_tick_id"] <= i["tick_id"]
         if i["message_kind"] == "clearing":
@@ -822,8 +837,10 @@ async def test_events_and_snapshots_carry_stage2_fields(tmp_path):
         else:
             assert "authorized_txn_count" not in i
     originals = {i["intent_id"] for i in _intents(events, tick=2, intent_stage="original_incoming")}
-    assert originals == {"Spend", "Return", "Spend-Clearing", "Return-Clearing"}
+    assert originals >= {"Spend", "Return", "Spend-Clearing", "Return-Clearing"}
     for o in _outcomes(events):
+        if o["intent_kind"] not in SPEND_ROOTS:
+            continue
         assert o["message_pattern"] in ("single_message", "dual_message")
         if o["product_id"] == CHANNEL[1]:
             assert o["message_pattern"] == "dual_message"

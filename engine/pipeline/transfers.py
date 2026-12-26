@@ -44,3 +44,6 @@ class AssetTransfer:
     # §value_transfer_event "must indicate failed execution status and include
     # failure reason"). None on successful execution.
     reason_code: Optional[str] = None
+    # Spec 52 §Stage 3: the Pop whose balance (context-scoped container) or
+    # own funds an endpoint belongs to; None for ordinary containers.
+    pop_id: Optional[str] = None

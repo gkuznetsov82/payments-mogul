@@ -26,6 +26,8 @@ from typing import Callable, Optional
 
 from engine.config.models import (
     CONTEXT_REF_PREFIX,
+    CTX_POP_OWN_FUNDS,
+    CTX_POP_PLACEHOLDER,
     PipelineRoleBindings,
     PipelineRoleSelector,
 )
@@ -39,6 +41,10 @@ _ROLE_NAME_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
 CTX_INSTRUMENT = "ctx.instrument"
 CTX_UPSTREAM = "ctx.upstream"
 CTX_ORIGIN = "ctx.origin"
+# Spec 33 §Stage 3: `{ctx.pop}` is a path placeholder (the Pop of the intent);
+# `ctx.pop.own_funds` is an asset-transfer endpoint. Neither is a party.
+CTX_POP = CTX_POP_PLACEHOLDER
+CTX_POP_FUNDS = CTX_POP_OWN_FUNDS
 
 # Resolves (vendor_id, product_id) of a product to its role bindings. Used for
 # `ctx.instrument.<role>`, which reads the instrument product's bindings.
@@ -62,7 +68,7 @@ def context_ref_error(ref: str) -> Optional[str]:
     begins with `ctx.` but is not an allowed context reference, else None."""
     if not is_context_ref(ref):
         return None
-    if ref in (CTX_INSTRUMENT, CTX_UPSTREAM, CTX_ORIGIN):
+    if ref in (CTX_INSTRUMENT, CTX_UPSTREAM, CTX_ORIGIN, CTX_POP, CTX_POP_FUNDS):
         return None
     prefix = CTX_INSTRUMENT + "."
     if ref.startswith(prefix):
@@ -71,7 +77,7 @@ def context_ref_error(ref: str) -> Optional[str]:
             return None
         return f"'{ref}' is not a valid ctx.instrument.<role> reference"
     return (f"'{ref}' is not one of ctx.instrument, ctx.instrument.<role>, "
-            f"ctx.upstream, ctx.origin")
+            f"ctx.upstream, ctx.origin, ctx.pop, ctx.pop.own_funds")
 
 
 def instrument_role_of(ref: str) -> Optional[str]:
@@ -129,6 +135,12 @@ class RoleResolver:
         """Substitute {role} / {ctx.*} placeholders with resolved ID strings."""
         def repl(match: re.Match) -> str:
             placeholder = match.group(1)
+            if placeholder == CTX_POP:
+                if self.ctx is None:
+                    raise ContextResolutionError(
+                        "path placeholder '{ctx.pop}' used where no intent context is available"
+                    )
+                return self.ctx.pop_id
             if is_context_ref(placeholder):
                 return self._resolve_context(placeholder).as_id_string()
             sel = self.bindings.entity_roles.get(placeholder)
@@ -149,6 +161,11 @@ class RoleResolver:
         err = context_ref_error(ref)
         if err is not None:
             raise ContextResolutionError(err)
+        if ref in (CTX_POP, CTX_POP_FUNDS):
+            raise ContextResolutionError(
+                f"{ref!r} is not a party reference: '{{ctx.pop}}' is a path placeholder and "
+                f"'ctx.pop.own_funds' an asset-transfer endpoint"
+            )
         ctx = self.ctx
         if ctx is None:
             raise ContextResolutionError(

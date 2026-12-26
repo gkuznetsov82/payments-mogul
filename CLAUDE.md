@@ -168,7 +168,7 @@ These codes must be returned exactly as written. Do not rename or add prefixes.
 | `E_WORLD_MISSING_POP` | no `pops` entries |
 | `E_LINK_TARGET_MISSING` | `product_links[]` references unknown `(vendor_id, product_id)` |
 | `E_POP_COUNT_INVALID` | `pop_count <= 0` |
-| `E_RATE_OUT_OF_RANGE` | `daily_onboard` or `daily_active` outside `[0, 1]` |
+| `E_RATE_OUT_OF_RANGE` | `daily_onboard`, `daily_active`, `product_links[].daily_load` or `daily_withdraw` outside `[0, 1]` |
 | `E_TXN_PARAM_INVALID` | `daily_transact_count` or `daily_transact_amount < 0` |
 | `E_ONBOARDED_COUNT_INVALID` | `onboarded_count < 0` or `> pop_count` |
 | `E_FRICTION_RANGE_INVALID` | friction `min > max` or either outside `[0, 1]` |
@@ -194,8 +194,8 @@ These codes must be returned exactly as written. Do not rename or add prefixes.
 | `E_CALENDAR_NOT_FOUND` | `regions[].calendar_id` references unknown calendar |
 | `E_REGION_DUPLICATE` | duplicate `regions[].region_id` |
 | `E_REGION_NOT_FOUND` | `world.vendor_agents[].region_id` / `world.pops[].region_id` references unknown region |
-| `E_AMOUNT_CURRENCY_WITHOUT_MONEY` | pop authored `daily_transact_amount` as money-object but `money.default_currency` not set |
-| `E_AMOUNT_CURRENCY_MISMATCH` | pop `daily_transact_amount.currency` ≠ `money.default_currency` |
+| `E_AMOUNT_CURRENCY_WITHOUT_MONEY` | any money-typed Pop field (`daily_transact_amount`, `own_funds.*`, `product_links[].load_target_amount` / `opening_balance`) authored as money-object but `money.default_currency` not set |
+| `E_AMOUNT_CURRENCY_MISMATCH` | the currency of any money-typed Pop field ≠ `money.default_currency` |
 | `E_INVALID_PRODUCT_CLASS` | `world.vendor_agents[].products[].product_class` not in `{GenericProduct, RetailPayment-Card-Prepaid, SinkProduct, SinkChannelProduct}`, or a value of `accepted_instrument_classes` not in that set |
 | `E_PIPELINE_SCHEMA_VERSION_INVALID` | `pipeline.pipeline_schema_version` not in `{v2_foundations, v3_runtime}` |
 | `E_PIPELINE_PROFILE_DUPLICATE` | duplicate `pipeline.pipeline_profiles[].pipeline_profile_id` |
@@ -223,22 +223,30 @@ These codes must be returned exactly as written. Do not rename or add prefixes.
 | `E_PIPELINE_ROUTE_CYCLE` | the static route walk visits the same `(product, incoming intent id)` twice on one path |
 | `E_CHANNEL_MESSAGE_PATTERN_INVALID` | `message_pattern` missing on a `SinkChannelProduct`, not `single_message`/`dual_message`, or present on any other class |
 | `E_CHANNEL_CAPTURE_PARAM_INVALID` | `dual_message` without `capture_delay_days`; `capture_delay_days` not an integer `>= 1`; `capture_rate` outside `[0, 1]`; or either key on a `single_message` channel or another class |
-| `E_PIPELINE_INTENT_ID_RESERVED` | an `outgoing_intent_id` equals a channel message id (`Spend-Authorization`, `Spend-Clearing`, `Return-Authorization`, `Return-Clearing`) or a root id (`Spend`, `Return`) |
+| `E_PIPELINE_INTENT_ID_RESERVED` | an `outgoing_intent_id` equals a channel message id (`Spend-Authorization`, `Spend-Clearing`, `Return-Authorization`, `Return-Clearing`) or a Pop-emitted root id (`Spend`, `Return`, `Onboard`, `Load`, `Withdraw`) |
+| `E_POP_OWN_FUNDS_INVALID` | `own_funds` missing on a Pop, or `opening_amount` / `daily_income` negative |
+| `E_POP_LINK_AMOUNT_INVALID` | `product_links[].load_target_amount` or `opening_balance` negative |
+| `E_BALANCE_CONTAINER_INVALID` | `balance_container_ref` on a non-instrument class, naming a container not in the product's profile, or naming a container whose path has no `{ctx.pop}` |
+| `E_CONTEXT_CONTAINER_MISUSE` | a context-scoped container in `value_container_balances` or as a `settlement_payment_policies[].source_container_ref` |
+| `E_POP_FUNDS_REF_INVALID` | `ctx.pop.own_funds` on both sides of a transfer rule, in a rule that is not `same_day`, or anywhere other than an asset-transfer rule's container references |
+| `E_OPENING_BALANCE_WITHOUT_CONTAINER` | `product_links[].opening_balance > 0` on a link whose instrument has no `balance_container_ref` |
 
 Warnings (`W_*`) are non-blocking. Hard errors (`E_*`) must prevent run start.
-ADR-0005 warnings: `W_POP_NO_CHANNEL_LINKS`, `W_CHANNEL_NO_ELIGIBLE_INSTRUMENT`, `W_SPEND_ROUTE_MISSES_INSTRUMENT` (evaluated on the `Spend` or `Spend-Authorization` walk), `W_CLEARING_ROUTE_MISSES_INSTRUMENT` (a `Spend-Clearing` or `Return-Clearing` walk of a `dual_message` channel misses the instrument).
+ADR-0005 warnings: `W_POP_NO_CHANNEL_LINKS`, `W_CHANNEL_NO_ELIGIBLE_INSTRUMENT`, `W_SPEND_ROUTE_MISSES_INSTRUMENT` (evaluated on the `Spend` or `Spend-Authorization` walk; every such `Spend` is rejected at run time with `INSTRUMENT_NOT_ON_ROUTE`), `W_CLEARING_ROUTE_MISSES_INSTRUMENT` (a `Spend-Clearing` or `Return-Clearing` walk of a `dual_message` channel misses the instrument), `W_INSTRUMENT_NO_BALANCE_CONTAINER`, `W_BALANCE_NOT_FUNDED`, `W_POP_NEVER_LOADS`.
+Runtime reason codes (Stage 3): `INSUFFICIENT_BALANCE`, `INSTRUMENT_NOT_ON_ROUTE`, `NO_BALANCE_CONTAINER`.
 
 ---
 
-## Channel-directed spend (ADR-0005, Stages 1 and 2 delivered)
+## Channel-directed spend (ADR-0005, Stages 1–3 delivered)
 
 - A Pop spends at a **channel** (`SinkChannelProduct`) with an instrument it holds (`product_links[]` = instruments held, `channel_links[]` = channels used). Root ids are fixed: `Spend`, `Return`. A Pop never calls an instrument product for spend.
 - Routing runs **inside** the Pop's `Transact()` call: `VendorAgent.handle_transact_from_pop` hands the root to `PipelineExecutor.route_root`, which turns it into the channel's approval message, evaluates the whole synchronous path (gates, friction draw once per product), then commits one accepted quantity on every product and runs stages in post-order. `model.pipeline_executor` is set by the engine **for every config** (without an executable pipeline the channel is terminal and no pipeline event is emitted); `begin_tick` runs before `model.step()`.
 - Every intent carries an `IntentContext` (`root_kind`, pop, instrument, origin, upstream, `message_kind`, `root_tick_id`); profiles may reference `ctx.instrument`, `ctx.instrument.<role>`, `ctx.upstream`, `ctx.origin`. Incoming intents match `transaction_intents[].intent_id` exactly; no substring conventions.
 - **Message patterns (Stage 2).** `message_pattern` is required channel product config. `single_message`: the root id (`Spend`/`Return`) is one `financial` chain that decides and moves money in the same tick. `dual_message`: `<root>-Authorization` (`authorization`) in the root tick decides the root, moves no money, records authorized counters, opens a hold at the instrument and an open authorization at the channel; `<root>-Clearing` (`clearing`) is submitted by the channel from `VendorAgent.Transact()` (before any Pop) in the first tick `>= root_tick_id + capture_delay_days`, stopped only by gates, makes no draw, commits `authorized × capture_rate` (a `Return` clears in full) to successful counters, runs the clearing-triggered rules and releases the hold. A rejected clearing stays open and is retried each tick. Reserved message ids are never `outgoing_intent_id`s.
 - Friction applies to the approval message of a `Spend` only (`financial`/`authorization`); never to a clearing, never to a `Return`. Successful counters count money-moving `Spend` messages; authorized counters count `Spend` authorizations; no `Return` message changes a counter. Holds live on `RetailPaymentCardPrepaid` per Pop (`held_amount`), not in a value container.
-- `root_intent_id` is unique per root instance; a clearing repeats the id and `root_tick_id` of its authorization. `tick_committed` carries `spend_/return_` × `authorized_/cleared_` × `count/amount`.
-- Stages 3–5 (handoffs `79`–`81`) are not delivered: no `Load`/`Withdraw`/balances, no `MAL`, no share of wallet. Spend is not limited by holds until Stage 3.
+- `root_intent_id` is unique per root instance; a clearing repeats the id and `root_tick_id` of its authorization. `tick_committed` carries `spend_/return_` × `authorized_/cleared_` × `count/amount`, plus `income_amount`, `loaded_count/amount`, `withdrawn_count/amount`, `onboarded_count`.
+- **Funding and balances (Stage 3).** Five Pop-emitted roots: `Onboard` (in `Onboard()`), then in `Transact()` per Pop in fixed order: income, `Load` for every instrument link, `Spend`/`Return`, `Withdraw`. `Onboard`, `Load`, `Withdraw` are addressed to the instrument (`instrument` = `origin` = the instrument, `message_kind` absent) and routed like any root; `Onboard` carries population as count and zero amount. Every Pop has `own_funds` (required config) fed by `pop_count × daily_income` each tick; loads of one tick are scaled by one factor so they never exceed own funds. The **instrument balance** is the Pop's row of the instrument's `balance_container_ref`, a context-scoped container (path has `{ctx.pop}`) in `ContainerBalanceStore` keyed `(product_id, container_ref, pop_id)`; `ctx.pop.own_funds` is the asset-transfer endpoint for the Pop's own funds. The instrument's approval ratio for a `Spend` is `(1 − friction) × min(1, available / requested)` with available = balance − holds; the friction draw is always made; a short balance gives `INSUFFICIENT_BALANCE`. A `Spend` approval whose route misses the instrument is rejected `INSTRUMENT_NOT_ON_ROUTE`. The seeded customer-funds balance is gone: money enters only through `Load` and `product_links[].opening_balance`. No `Offboard` exists; `onboarded_count` never falls.
+- Stages 4–5 (handoffs `80`–`81`) are not delivered: no `MAL`, no share of wallet.
 
 ---
 
@@ -246,7 +254,7 @@ ADR-0005 warnings: `W_POP_NO_CHANNEL_LINKS`, `W_CHANNEL_NO_ELIGIBLE_INSTRUMENT`,
 
 - **Counts** (persons, transactions) are emitted to all externally-visible channels (events, snapshots, API payloads) as **integers**, rounded from raw rate-derived floats using `simulation.count_rounding_mode` (v0 default `half_up`).
 - **Amounts** (money) are emitted as floats at `simulation.amount_scale_dp` decimal places using `simulation.amount_rounding_mode`.
-- Agents keep float precision **internally** for determinism and sub-unit accumulation; rounding is applied only at emission boundaries (`ActionOutcome.as_dict`, `GenericProduct.snapshot`, `GenericPop.snapshot`, `SimulationEngine._build_summary`).
+- Agents keep float precision **internally** for determinism and sub-unit accumulation (own funds, balances, holds included); rounding is applied only at emission boundaries (`ActionOutcome.as_dict`, `GenericProduct.snapshot`, `GenericPop.snapshot`, `SimulationEngine._build_summary`, `PipelineExecutor._emit_*`, `ContainerBalanceStore.snapshot`). Two deliberate exceptions keep transfers all-or-nothing: the Pop floors requested `Load` / `Withdraw` amounts to `amount_scale_dp`, and the instrument floors the available balance before computing the balance factor, so an approved amount never exceeds the stock it is drawn from once rounded for the transfer.
 - Rounding helpers: `engine.numeric.round_count(value, mode)` / `round_amount(value, scale_dp, mode)`.
 - `pop_count` and `onboarded_count` in config are typed as `int` in the Pydantic model and rejected if fractional.
 
@@ -275,17 +283,18 @@ Use `python dev.py [--port 8080]` instead. It watches `engine/` and `configs/`, 
 ```
 engine/
   config/
-    models.py       # Pydantic config schema (v0 + v2 foundations + pipeline + channel links + message patterns)
-    loader.py       # YAML load, cross-entity validation, ADR-0005 static route walk per channel message
+    models.py       # Pydantic config schema (v0 + v2 foundations + pipeline + channel links + message patterns + own funds / link funding / balance_container_ref)
+    loader.py       # YAML load, cross-entity validation, ADR-0005 static route walk per channel message and per issuer root
   agents/
-    product.py      # GenericProduct, RetailPaymentCardPrepaid (holds), SinkProduct, SinkChannelProduct (pattern, open authorizations)
-    vendor.py       # VendorAgent (mesa.Agent) — gates, hands Pop roots to the executor, Transact() submits due clearings
-    pop.py          # GenericPop (mesa.Agent), ActionOutcome — Spend/Return at channels
+    product.py      # GenericProduct (instrument: balance reads, issuer-root ratios), RetailPaymentCardPrepaid (holds, friction), SinkProduct, SinkChannelProduct (pattern, open authorizations)
+    vendor.py       # VendorAgent (mesa.Agent) — gates, hands Pop roots (channel- and issuer-directed) to the executor, Transact() submits due clearings
+    pop.py          # GenericPop (mesa.Agent), ActionOutcome — own funds, income, Onboard/Load/Spend/Return/Withdraw
   pipeline/
-    executor.py     # PipelineExecutor — route_root / route_clearing (ADR-0005), stages, invoices, autopay, tick totals
+    executor.py     # PipelineExecutor — route_root / route_clearing (ADR-0005), stages, transfer endpoints (containers, Pop rows, ctx.pop.own_funds), invoices, autopay, tick totals
     intents.py      # TransactionIntent, IntentContext (message_kind, root_tick_id)
-    role_resolver.py# bound roles + ctx.* context references, path expansion
-    balances.py, fees.py, invoices.py, postings.py, transfers.py, value_dates.py, store.py
+    role_resolver.py# bound roles + ctx.* context references ({ctx.pop} placeholder), path expansion
+    balances.py     # ContainerBalanceStore keyed (product_id, container_ref, pop_id)
+    fees.py, invoices.py, postings.py, transfers.py, value_dates.py, store.py
   simulation/
     model.py        # PaymentsMogulModel (mesa.Model) — simulation core
     engine.py       # SimulationEngine — async orchestrator, SSE, intake window
@@ -293,8 +302,8 @@ engine/
     server.py       # FastAPI app, REST routes, SSE /events endpoint
   world_builder/    # validate / normalize / analyze service + bundled UI
 configs/
-  prototype_v3_runtime_example.yaml   # server default; ADR-0005 Stage 2 topology (dual-message channel, 5 profiles)
-  prototype_v0.yaml                   # no pipeline; single-message channel is terminal (W_SPEND_ROUTE_MISSES_INSTRUMENT)
+  prototype_v3_runtime_example.yaml   # server default; ADR-0005 Stage 3 topology (dual-message channel, funding rail, 6 profiles, per-Pop customer funds)
+  prototype_v0.yaml                   # no pipeline; Pops onboard and never spend (INSTRUMENT_NOT_ON_ROUTE)
   prototype_v2_foundations_example.yaml  # money/fx/calendars/regions; minimal pipeline
   invalid_scenario_id.yaml            # triggers E_SCENARIO_ID_UNSUPPORTED
   invalid_method_order.yaml           # triggers E_METHOD_ORDER_INVALID
@@ -304,16 +313,19 @@ client/
 docs/
   RELEASE-NOTES.md  # per-stage notes incl. Agency Boundary Audit (ADR-0003)
 tests/
-  fixtures/v3_pipeline_full.yaml  # hermetic Stage 2 fixture: dual-message card channel + single-message QR channel (zero friction, no pacing)
+  fixtures/v3_pipeline_full.yaml  # hermetic Stage 3 fixture: dual-message card channel + single-message QR channel, two Pops on one card, funding rail (zero friction, no pacing)
   test_config.py, test_engine.py, test_v2_foundations.py, test_pipeline.py,
   test_channel_routing.py (handoff 77 criteria 1–24, single-message world),
-  test_message_patterns.py (handoff 78 criteria 1–24), test_world_builder.py, test_tui.py
+  test_message_patterns.py (handoff 78 criteria 1–24),
+  test_funding_and_balances.py (handoff 79 criteria 1–28), test_world_builder.py, test_tui.py
 ```
 
 ---
 
 ## What is intentionally deferred (do not implement without a spec update)
 
+- Issuer offboarding (`Offboard`), dormancy and profitability rules (ADR-0005 open question 8); nothing lowers `onboarded_count`
+- Actual funding rails, value-dated funding, interest, overdraft, a spread of balances within a Pop segment (ADR-0005 open question 7)
 - Fee calculations and ledger postings (`21-fee-economics.md` later stages)
 - Server event history store, history endpoint and TUI history browsing (ADR-0006 Stages 2–3 — implement only from handoffs `83` and `84`, in order)
 - Normal vs debug play-mode switch and interactive debug-window controls (spec `30`)
@@ -334,5 +346,5 @@ Current ADRs:
 - `0002` — Transaction pipeline promoted to `v3_runtime`
 - `0003` — Agent-owned transaction-intent generation; release audit gate
 - `0004` — Pause completes the current tick; intake freeze removed
-- `0005` — Channel-directed spend and scheme-mediated routing. Pops spend at channels; spend reaches the issuer via acquirer, scheme and processor. Replaces the pop→issuer transact path in place, with no schema gate. Delivered in five stages, strictly in order, one handoff each under `docs/spec/`: `77-channel-routing-stage1-handoff.md` (delivered), `78-message-patterns-stage2-handoff.md` (delivered), `79-funding-and-balances-stage3-handoff.md`, `80-market-at-large-stage4-handoff.md` (`MAL` = Market At Large), `81-share-of-wallet-stage5-handoff.md`. Implement a stage only after the one before it is delivered.
+- `0005` — Channel-directed spend and scheme-mediated routing. Pops spend at channels; spend reaches the issuer via acquirer, scheme and processor. Replaces the pop→issuer transact path in place, with no schema gate. Delivered in five stages, strictly in order, one handoff each under `docs/spec/`: `77-channel-routing-stage1-handoff.md` (delivered), `78-message-patterns-stage2-handoff.md` (delivered), `79-funding-and-balances-stage3-handoff.md` (delivered), `80-market-at-large-stage4-handoff.md` (`MAL` = Market At Large), `81-share-of-wallet-stage5-handoff.md`. Implement a stage only after the one before it is delivered.
 - `0006` — Bounded client history and server event history. The TUI holds a window of recent ticks (default from `debug_history_default_ticks`, `--history-ticks` override) and keeps balances and totals whatever the depth; the server keeps `debug_history_max_ticks` ticks of stream events and serves them through `GET /history/events`. No client-side database. Delivered in three stages, in order, one handoff each under `docs/spec/`: `82-tui-bounded-history-stage1-handoff.md` (client only), `83-event-history-store-stage2-handoff.md` (after Stage 1 of ADR-0005 is committed), `84-tui-history-browse-stage3-handoff.md`. Decisions 6–16 await owner review; a stage starts only after the owner has reviewed the decisions it rests on.

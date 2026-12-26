@@ -6,6 +6,129 @@ a stage is not delivered while any audit check fails.
 
 ---
 
+## ADR-0005 Stage 3 — Funding and balances
+
+**Handoff:** `docs/spec/79-funding-and-balances-stage3-handoff.md` (ADR-0005 decisions
+4 and 22–28, reviewed by the owner 2026-12-24; 27 changed: no offboarding).
+**Delivered:** 2026-12-25.
+
+### What changed
+
+- **Two stocks, not one** (spec 32). Every Pop has **own funds** (`own_funds`
+  is required config: `opening_amount` and `daily_income` per unit of
+  `pop_count`), fed by exogenous income at the start of every `Transact()`.
+  The **instrument balance** is held at the issuer, per Pop, as the Pop's row
+  of the instrument's `balance_container_ref`: a **context-scoped** value
+  container whose path contains `{ctx.pop}`. The Pop reads balance and
+  available balance from the issuer and stores no copy.
+- **Five Pop-emitted roots.** `Onboard` in `Onboard()`; then in `Transact()`,
+  per Pop and in fixed order: income, `Load` for every instrument link,
+  `Spend`/`Return`, `Withdraw`. `Onboard`, `Load` and `Withdraw` are addressed
+  to the instrument (`instrument` = `origin` = the instrument, `message_kind`
+  absent), matched in its profile, forwarded and adjudicated like any root.
+  `Onboard` carries population as its count and zero amount; count-based
+  drivers apply to it, amount-based drivers yield zero and emit nothing.
+- **Load and Withdraw** follow the Pop's link parameters (`load_target_amount`,
+  `daily_load`, `daily_withdraw`, `opening_balance`). The loads of one tick
+  are scaled by one factor so that together they never exceed own funds.
+  `ctx.pop.own_funds` is the asset-transfer endpoint for the Pop's own funds:
+  same-day, all-or-nothing, never below zero. The issuer's profile authors the
+  movements: `Load` own funds → balance, `Withdraw` balance → own funds, and
+  the purchase and refund clearings between the balance and the issuer's
+  settlement container.
+- **The issuer approves against the available balance** (balance − holds):
+  own ratio for a `Spend` approval is `(1 − friction) × min(1, available /
+  requested)`. The friction draw is made whenever the gates are open, whatever
+  the balance; a short balance gives `INSUFFICIENT_BALANCE`. A `Return` and a
+  clearing are never checked against the balance. `Withdraw` is limited to the
+  available balance; `Load` to an instrument without a balance container is
+  `NO_BALANCE_CONTAINER`.
+- **Approval needs the instrument.** A `Spend` approval whose synchronous
+  route does not include the instrument is rejected with
+  `INSTRUMENT_NOT_ON_ROUTE`. A config without a pipeline still loads; its
+  Pops onboard and never spend.
+- **Funding rail.** A fifth Rest-of-World sink (`vendor_funding_row` /
+  `prod_bank_transfer`) receives one synchronous leg of every `Load` and
+  `Withdraw`; its gates can stop them and it bills the issuer per load. The
+  money itself moves same-day between own funds and the balance.
+- **No offboarding.** Customers leave quietly through `daily_load` and
+  `daily_withdraw`; nothing lowers `onboarded_count` (ADR-0005 decision 27).
+- **Events and snapshots** (spec 52 §Stage 3): `action_outcome.intent_kind` is
+  one of the five root ids, with `vendor_id`/`product_id` naming the instrument
+  for issuer-directed roots; `transaction_intent_event` for `Onboard`, `Load`,
+  `Withdraw` and their legs; `value_transfer_event.pop_id` when an endpoint is
+  the Pop's balance or own funds; Pop snapshots carry `own_funds`,
+  `daily_income` and per link `instrument_balance`, `available_balance`,
+  `held_amount`, `load_target_amount`, `daily_load`, `daily_withdraw`;
+  instrument snapshots carry `customer_balance_amount`; container rows carry
+  `pop_id` (one row per Pop for a context-scoped container); `tick_committed`
+  carries `income_amount`, `loaded_count/amount`, `withdrawn_count/amount`,
+  `onboarded_count`.
+- **Validation** (spec 50 §Stage 3): `E_POP_OWN_FUNDS_INVALID`,
+  `E_POP_LINK_AMOUNT_INVALID`, `E_BALANCE_CONTAINER_INVALID`,
+  `E_CONTEXT_CONTAINER_MISUSE`, `E_POP_FUNDS_REF_INVALID`,
+  `E_OPENING_BALANCE_WITHOUT_CONTAINER`; `E_RATE_OUT_OF_RANGE`,
+  `E_AMOUNT_CURRENCY_*` and `E_PIPELINE_INTENT_ID_RESERVED` extended;
+  `W_INSTRUMENT_NO_BALANCE_CONTAINER`, `W_BALANCE_NOT_FUNDED`,
+  `W_POP_NEVER_LOADS`; `W_SPEND_ROUTE_MISSES_INSTRUMENT` now means every such
+  spend is rejected. The static route walk also walks `Onboard`, `Load` and
+  `Withdraw` from every known instrument link.
+- **Engine.** `ContainerBalanceStore` is keyed `(product_id, container_ref,
+  pop_id)`; products read balances through a bound store; asset transfers
+  resolve endpoints (ordinary container, Pop row, own funds); the executor
+  tallies loaded and withdrawn totals; zero-amount postings and transfers are
+  not emitted.
+- **Migrated in place:** `configs/prototype_v3_runtime_example.yaml` (own
+  funds 200 per unit and income 30 per unit per tick, target balance 100 per
+  onboarded unit loaded at 25% of the gap per tick, no customer-funds seed,
+  funding rail with a per-load fee, processor card-issue fee);
+  `tests/fixtures/v3_pipeline_full.yaml` (both Pops load fully each tick);
+  `configs/prototype_v0.yaml` and `configs/prototype_v2_foundations_example.yaml`
+  (own funds; their Pops onboard and never spend). The TUI shows own funds and
+  per-instrument balances in the Pop block, the customer balance on
+  instrument rows, income / loaded / withdrawn on the tick line, and one
+  Accounts row per Pop.
+
+### Implementation choices worth knowing
+
+- The Pop floors requested `Load` and `Withdraw` amounts to `amount_scale_dp`,
+  and the instrument floors the available balance before computing the
+  balance factor, so an approved amount never exceeds the stock it is drawn
+  from once the transfer rounds it. Everything else keeps float precision
+  internally.
+- `GenericProduct` is treated as an instrument class too (it may carry
+  `balance_container_ref`); sink classes never are.
+
+### Retired (no flag, no fallback)
+
+- Onboarding adjudicated outside the pipeline (`onboard_product`); the seeded
+  customer-funds balance in every shipped config and fixture; spend that no
+  balance limits; acceptance of a `Spend` whose route misses the instrument;
+  `intent_kind` values other than the five root ids.
+
+### Known Stage 3 simplifications (replaced by later stages or open)
+
+- The instrument balance is one stock per Pop segment, so declines for
+  insufficient balance appear only when the whole segment runs short
+  (ADR-0005 open question 7).
+- One sink stands in for every funding rail; funding is same-day and never
+  rests on the rail. No interest, overdraft, value-dated funding.
+- No `MAL` and no share of wallet (Stages 4 and 5). No offboarding.
+
+### Agency Boundary Audit (ADR-0003)
+
+| # | Check | Result | Evidence |
+|---|---|---|---|
+| 1 | **Static boundary**: no pipeline module contains intent-generation behavior rules (ratios, synthetic intent creation, behavior branching). | Pass | `engine/pipeline/executor.py` routes the roots it receives and the clearings of recorded authorizations; it reads no Pop knob (`tests/test_pipeline.py::test_adr0003_static_boundary_pipeline_executor_has_no_intent_synthesis`). `daily_load`, `load_target_amount`, `daily_withdraw`, `daily_income` are read only in `engine/agents/pop.py`. |
+| 2 | **Contract**: Pop contract sections remain the sole authority for intent generation. | Pass | `31-agents.md` §Stage 3 §GenericPop defines `Onboard`, `Load`, `Spend`, `Return` and `Withdraw` generation; the issuer only adjudicates (spec 33 §Issuer-directed roots). |
+| 3 | **Config**: behavior-generation knobs sit under Pop config; pipeline config carries no behavior coefficients. | Pass | `own_funds.*` and `product_links[].load_target_amount` / `daily_load` / `daily_withdraw` / `opening_balance` live on `world.pops[]`; profiles carry only routing and money-movement rules. `TransactionIntentConfig` keeps `extra="forbid"`. |
+| 4 | **Test**: tests demonstrate Pop-originated intent generation and pipeline non-generation. | Pass | `tests/test_funding_and_balances.py::test_load_request_follows_target_gap_and_zero_is_not_emitted`, `::test_withdraw_empties_the_balance_and_quietly_stops_the_spend`, `::test_onboard_is_a_root_intent_with_population_count_and_zero_amount`, `::test_no_offboard_exists_and_onboarded_count_never_falls`. |
+| 5 | **Regression**: no new event implies pipeline-authored economic intent creation. | Pass | Every `transaction_intent_event` of the five roots shares the `root_intent_id` and `root_tick_id` of a Pop-emitted root; every `value_transfer_event` is an authored profile rule triggered along such a root (`::test_events_and_snapshots_carry_stage3_fields`, `::test_money_is_conserved_every_tick`). |
+
+Full suite at delivery: 416 passed.
+
+---
+
 ## ADR-0005 Stage 2 — Message patterns
 
 **Handoff:** `docs/spec/78-message-patterns-stage2-handoff.md` (ADR-0005 decisions

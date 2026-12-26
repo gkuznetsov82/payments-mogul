@@ -41,6 +41,8 @@ from engine.agents.product import (
 )
 from engine.calendars.calendar import Calendar
 from engine.config.models import (
+    CTX_POP_OWN_FUNDS,
+    ISSUER_ROOT_INTENT_IDS,
     AssetTransferRuleConfig,
     FeeConfig,
     PipelineProfileConfig,
@@ -50,6 +52,7 @@ from engine.config.models import (
     SettlementDemandConfig,
     SettlementPaymentPolicyConfig,
     TransactionDestinationConfig,
+    is_pop_scoped_pattern,
 )
 from engine.numeric import round_amount, round_count
 from engine.pipeline.balances import ContainerBalanceStore
@@ -274,10 +277,16 @@ class PipelineExecutor:
         # `begin_tick`; summed at the origin channel on acceptance.
         self.tick_totals: dict[str, float] = self._empty_totals()
         # Spec 40 §Container balance handling: balance store with opening
-        # balances from pipeline_role_bindings.value_container_balances.
+        # balances from pipeline_role_bindings.value_container_balances and,
+        # for context-scoped containers, from product_links[].opening_balance.
         self.balance_store = ContainerBalanceStore()
         if self.is_runtime:
             self._register_opening_balances()
+        # Spec 33 §Stage 3 §Instrument balance: the instrument reads its Pop
+        # balances from the store; it keeps no copy.
+        for vendor in self.model.vendors.values():
+            for product in vendor.products.values():
+                product.bind_balance_store(self.balance_store, cfg.simulation.amount_scale_dp)
 
     @staticmethod
     def _empty_totals() -> dict[str, float]:
@@ -286,9 +295,23 @@ class PipelineExecutor:
             "spend_cleared_count": 0.0, "spend_cleared_amount": 0.0,
             "return_authorized_count": 0.0, "return_authorized_amount": 0.0,
             "return_cleared_count": 0.0, "return_cleared_amount": 0.0,
+            "loaded_count": 0.0, "loaded_amount": 0.0,
+            "withdrawn_count": 0.0, "withdrawn_amount": 0.0,
+            "onboarded_count": 0.0,
         }
 
     def _tally(self, ctx: IntentContext, count: float, amount: float) -> None:
+        if ctx.root_kind == "Load":
+            self.tick_totals["loaded_count"] += float(count)
+            self.tick_totals["loaded_amount"] += float(amount)
+            return
+        if ctx.root_kind == "Withdraw":
+            self.tick_totals["withdrawn_count"] += float(count)
+            self.tick_totals["withdrawn_amount"] += float(amount)
+            return
+        if ctx.root_kind == "Onboard":
+            self.tick_totals["onboarded_count"] += float(count)
+            return
         side = "spend" if ctx.is_purchase else "return"
         step = "authorized" if ctx.message_kind == MESSAGE_KIND_AUTHORIZATION else "cleared"
         self.tick_totals[f"{side}_{step}_count"] += float(count)
@@ -307,6 +330,7 @@ class PipelineExecutor:
         if self.cfg.pipeline is None:
             return
         profiles = {p.pipeline_profile_id: p for p in self.cfg.pipeline.pipeline_profiles}
+        sim = self.cfg.simulation
         for vendor in self.cfg.world.vendor_agents:
             for product in vendor.products:
                 if product.pipeline_profile_id is None:
@@ -324,8 +348,28 @@ class PipelineExecutor:
                 balances = bindings.value_container_balances if bindings else []
                 # Register every container defined in the profile at zero so
                 # transfers and payments can always look up the record; opening
-                # balances overlay onto that.
+                # balances overlay onto that. A context-scoped container (spec
+                # 33 §Stage 3) gets one row per Pop that holds the instrument,
+                # opened at the link's opening_balance.
                 for c_cfg in profile.value_container_construction:
+                    if is_pop_scoped_pattern(c_cfg.path_pattern):
+                        for pop_cfg in self.cfg.world.pops:
+                            for link in pop_cfg.product_links:
+                                if (link.vendor_id, link.product_id) != (vendor.vendor_id, product.product_id):
+                                    continue
+                                ctx = IntentContext(
+                                    root_kind="Load", pop_id=pop_cfg.pop_id,
+                                    instrument_vendor_id=vendor.vendor_id,
+                                    instrument_product_id=product.product_id,
+                                    origin_vendor_id=vendor.vendor_id,
+                                    origin_product_id=product.product_id,
+                                )
+                                opening = (round_amount(float(link.opening_balance),
+                                                        sim.amount_scale_dp, sim.amount_rounding_mode)
+                                           if c_cfg.container_ref == product.balance_container_ref else 0.0)
+                                self._register_pop_container(product.product_id, c_cfg.container_ref,
+                                                             c_cfg.path_pattern, is_sink, ctx, opening)
+                        continue
                     try:
                         path = resolver.expand_path(c_cfg.path_pattern)
                     except RoleResolutionError:
@@ -358,11 +402,32 @@ class PipelineExecutor:
                     # so spec 52 §Container balance visibility contract reports
                     # both authoritative current and original opening amounts.
                     if ob.opening_amount:
-                        c_obj = self.balance_store._containers[
-                            (product.product_id, ob.container_ref)
-                        ]
-                        c_obj.current_balance = float(ob.opening_amount)
-                        c_obj.opening_balance = float(ob.opening_amount)
+                        c_obj = self.balance_store.get(product.product_id, ob.container_ref)
+                        if c_obj is not None:
+                            c_obj.current_balance = float(ob.opening_amount)
+                            c_obj.opening_balance = float(ob.opening_amount)
+
+    def _register_pop_container(self, product_id: str, container_ref: str, path_pattern: str,
+                                is_sink: bool, ctx: IntentContext, opening_amount: float = 0.0) -> None:
+        """Register (idempotently) the row of a context-scoped container for
+        the Pop of `ctx`, with its path expanded for that Pop."""
+        if self.balance_store.exists(product_id, container_ref, pop_id=ctx.pop_id):
+            return
+        resolver = RoleResolver(self._bindings_index.get(_key_of_product(self.model, product_id)),
+                                ctx=ctx, bindings_lookup=self._bindings_lookup)
+        try:
+            path = resolver.expand_path(path_pattern)
+        except RoleResolutionError:
+            path = path_pattern.replace("{ctx.pop}", ctx.pop_id)
+        self.balance_store.register(
+            product_id=product_id,
+            container_ref=container_ref,
+            path=path,
+            currency=self.default_currency,
+            is_sink=is_sink,
+            opening_amount=opening_amount,
+            pop_id=ctx.pop_id,
+        )
 
     @staticmethod
     def _index_profiles(cfg: PrototypeConfig) -> dict[str, PipelineProfileConfig]:
@@ -466,8 +531,10 @@ class PipelineExecutor:
             message_id, message_kind = channel.approval_message(ctx.root_kind)
             pattern: Optional[str] = channel.message_pattern
         else:
-            message_id, message_kind, pattern = ctx.root_kind, "financial", None
-        ctx = ctx.with_message(message_kind, root_tick_id=tick_id)
+            # Spec 33 §Stage 3 §Issuer-directed roots: `Onboard`, `Load` and
+            # `Withdraw` at the instrument; message_kind is absent.
+            message_id, message_kind, pattern = ctx.root_kind, None, None
+        ctx = replace(ctx, message_kind=message_kind, root_tick_id=tick_id)
         root_intent_id = self._root_intent_id(ctx, tick_id)
 
         node = self._evaluate_path(
@@ -478,6 +545,7 @@ class PipelineExecutor:
             visited=frozenset(),
             tick_id=tick_id,
             simulation_date=simulation_date,
+            requested_amount=requested_total_amount,
         )
         # The root is still emitted once, as original_incoming with the root
         # id (spec 33 §Channel messages); legs carry the message id as parent.
@@ -488,11 +556,18 @@ class PipelineExecutor:
             amount=requested_total_amount,
         )
 
+        reason: Optional[str] = None
         if node.path_ratio <= 0.0:
             # Spec 33 §Path ratio of zero: root rejected, nothing committed
             # anywhere. Reason = first failing product; failures below the
             # origin keep the SYNC_SUBDEP_FAILED:<reason> form.
             reason = self._root_fail_reason(node)
+        elif ctx.is_purchase and ctx.applies_friction and not _path_reaches(node, ctx.instrument):
+            # Spec 33 §Stage 3 §Approval needs the instrument: an approval
+            # message whose synchronous route does not include the instrument
+            # has path ratio 0.
+            reason = "INSTRUMENT_NOT_ON_ROUTE"
+        if reason is not None:
             self._emit_intent(replace(original, status="rejected", reason_code=reason))
             self._emit_rejected_legs(node, root_intent_id)
             return TransactDecisionResult.rejected(requested_txn_count, requested_total_amount,
@@ -546,6 +621,7 @@ class PipelineExecutor:
             visited=frozenset(),
             tick_id=tick_id,
             simulation_date=simulation_date,
+            requested_amount=cleared_amount,
         )
         original = self._original_intent(
             intent_id=message_id, node=node, origin_product=channel, ctx=ctx,
@@ -613,6 +689,15 @@ class PipelineExecutor:
             return node.own_reason
         return f"SYNC_SUBDEP_FAILED:{node.fail_reason}"
 
+    def available_balance(self, vendor_id: str, product_id: str, pop_id: str) -> float:
+        """Spec 33 §Available balance of a Pop at an instrument, as the
+        instrument reports it (balance − holds)."""
+        vendor = self.model.vendors.get(vendor_id)
+        product = vendor.products.get(product_id) if vendor is not None else None
+        if product is None:
+            return 0.0
+        return float(product.available_balance(pop_id))
+
     def _evaluate_path(self,
                        vendor,
                        product: GenericProduct,
@@ -620,11 +705,14 @@ class PipelineExecutor:
                        ctx: IntentContext,
                        visited: frozenset,
                        tick_id: int,
-                       simulation_date: _date_t) -> _PathNode:
+                       simulation_date: _date_t,
+                       requested_amount: float = 0.0) -> _PathNode:
         """Depth-first evaluation of a product and its synchronous legs
         (spec 33 §Chained routing, §Acceptance ratio, §Determinism: products
         depth-first along the route, legs in authoring order; one friction
-        draw per product per incoming intent). Nothing is mutated here."""
+        draw per product per incoming intent). `requested_amount` is the
+        root's requested amount, which every leg carries, for the balance
+        factor at the instrument (spec 33 §Stage 3). Nothing is mutated here."""
         profile = (self._profile_index.get(product.cfg_profile_id)
                    if product.cfg_profile_id else None)
         key = (vendor.vendor_id, product.product_id, incoming_intent_id)
@@ -639,7 +727,7 @@ class PipelineExecutor:
         if own_reason is not None:
             own_ratio = 0.0
         else:
-            own_ratio, own_reason = product.own_ratio(ctx, self.model.random)
+            own_ratio, own_reason = product.own_ratio(ctx, self.model.random, requested_amount)
         node = _PathNode(vendor=vendor, product=product, profile=profile,
                          incoming_intent_id=incoming_intent_id, ctx=ctx,
                          own_ratio=own_ratio, own_reason=own_reason,
@@ -691,6 +779,7 @@ class PipelineExecutor:
                 vendor=dest_vendor, product=dest_product,
                 incoming_intent_id=dest.outgoing_intent_id, ctx=child_ctx,
                 visited=visited, tick_id=tick_id, simulation_date=simulation_date,
+                requested_amount=requested_amount,
             )
             node.legs.append(_LegPlan(intent=leg_intent, sync=True, child=child))
             node.path_ratio *= child.path_ratio
@@ -821,6 +910,7 @@ class PipelineExecutor:
                 vendor=dest_vendor, product=dest_product,
                 incoming_intent_id=p.intent.intent_id, ctx=p.intent.context,
                 visited=frozenset(), tick_id=tick_id, simulation_date=simulation_date,
+                requested_amount=float(p.intent.amount),
             )
             if node.path_ratio <= 0.0:
                 self._emit_intent(replace(p.intent, tick_id=tick_id,
@@ -1233,7 +1323,8 @@ class PipelineExecutor:
                     calendar: Optional[Calendar]) -> None:
         amt = self._amount_for_trigger(rule.trigger_id, rule.amount_basis,
                                        trigger_amounts, fee_amounts)
-        if amt is None:
+        if amt is None or amt <= 0.0:
+            # No posting for a zero amount (an `Onboard` carries no money).
             return
         ledger_paths = {l.ledger_ref: l.path_pattern for l in profile.ledger_construction}
         try:
@@ -1281,15 +1372,23 @@ class PipelineExecutor:
         transfer execution reads/writes source and destination container
         balances with non-sink >=0 enforcement. All-or-nothing: insufficient
         funds emits a failed value_transfer_event with reason code and
-        does NOT mutate balances."""
+        does NOT mutate balances.
+
+        Stage 3 (spec 33 §Stage 3): an endpoint may be a context-scoped
+        container (the balance of the Pop in the triggering intent's context)
+        or `ctx.pop.own_funds` (that Pop's own funds), which is same-day,
+        all-or-nothing and never goes below zero."""
         amt = self._amount_for_trigger(rule.trigger_id, rule.amount_basis,
                                        trigger_amounts, fee_amounts)
-        if amt is None:
+        if amt is None or amt <= 0.0:
+            # No transfer for a zero amount (an `Onboard` carries no money).
             return
-        container_paths = {c.container_ref: c.path_pattern for c in profile.value_container_construction}
+        ctx = resolver.ctx
         try:
-            src = resolver.expand_path(container_paths[rule.source_container_ref])
-            dst = resolver.expand_path(container_paths[rule.destination_container_ref])
+            source = self._transfer_endpoint(rule.source_container_ref, profile, resolver,
+                                             ctx, owning_product, owning_vendor_id)
+            destination = self._transfer_endpoint(rule.destination_container_ref, profile, resolver,
+                                                  ctx, owning_product, owning_vendor_id)
         except (KeyError, RoleResolutionError):
             return
         try:
@@ -1300,29 +1399,13 @@ class PipelineExecutor:
         sim = self.cfg.simulation
         rounded_amount = round_amount(amt, sim.amount_scale_dp, sim.amount_rounding_mode)
 
-        # For same-profile transfers both source and destination containers are
-        # owned by `owning_product`; spec 52 §value_transfer_event requires
-        # explicit source/destination ownership for Accounts attribution.
-        source_product_id = owning_product.product_id
-        source_agent_id = owning_vendor_id
-        destination_product_id = owning_product.product_id
-        destination_agent_id = owning_vendor_id
-
         transfer_id = f"xfer_{profile.pipeline_profile_id}_{rule.trigger_id}_{tick_id}"
+        if ctx is not None and (source.pop_id or destination.pop_id):
+            transfer_id = f"{transfer_id}_{ctx.pop_id}"
+        pop_id = ctx.pop_id if ctx is not None and (source.pop_id or destination.pop_id) else None
 
-        # Attempt debit against the source container (all-or-nothing; non-sink
-        # enforced by balance store).
-        accepted, reason = self.balance_store.try_debit(
-            product_id=source_product_id,
-            container_ref=rule.source_container_ref,
-            amount=rounded_amount,
-            value_date=v_date,
-            simulation_date=simulation_date,
-            reason=f"transfer_rule:{rule.trigger_id}",
-        )
-        if not accepted:
-            # Spec 52: failed transfer must carry explicit reason + failed status.
-            failed = AssetTransfer(
+        def event(status: str, reason_code: Optional[str] = None) -> AssetTransfer:
+            return AssetTransfer(
                 transfer_id=transfer_id,
                 tick_id=tick_id,
                 simulation_date=simulation_date,
@@ -1331,54 +1414,59 @@ class PipelineExecutor:
                 trigger_id=rule.trigger_id,
                 source_container_ref=rule.source_container_ref,
                 destination_container_ref=rule.destination_container_ref,
-                source_container_path=src,
-                destination_container_path=dst,
+                source_container_path=source.path,
+                destination_container_path=destination.path,
                 amount=rounded_amount,
                 currency=self.default_currency,
                 value_date_policy=rule.value_date_policy,
                 resolved_value_date=v_date,
-                status="failed",
-                source_product_id=source_product_id,
-                source_agent_id=source_agent_id,
-                destination_product_id=destination_product_id,
-                destination_agent_id=destination_agent_id,
-                reason_code=reason,
+                status=status,
+                source_product_id=source.product_id,
+                source_agent_id=source.agent_id,
+                destination_product_id=destination.product_id,
+                destination_agent_id=destination.agent_id,
+                reason_code=reason_code,
+                pop_id=pop_id,
             )
-            self._emit_transfer(failed)
+
+        # Attempt debit against the source (all-or-nothing; non-sink enforced
+        # by the balance store, own funds never below zero).
+        accepted, reason = source.debit(rounded_amount, v_date, simulation_date,
+                                        f"transfer_rule:{rule.trigger_id}")
+        if not accepted:
+            # Spec 52: failed transfer must carry explicit reason + failed status.
+            self._emit_transfer(event("failed", reason))
             return
-
         # Debit succeeded; symmetric credit to destination.
-        self.balance_store.credit(
-            product_id=destination_product_id,
-            container_ref=rule.destination_container_ref,
-            amount=rounded_amount,
-            value_date=v_date,
-            simulation_date=simulation_date,
-            reason=f"transfer_rule:{rule.trigger_id}",
-        )
+        destination.credit(rounded_amount, v_date, simulation_date, f"transfer_rule:{rule.trigger_id}")
+        self._emit_transfer(event("executed"))
 
-        transfer = AssetTransfer(
-            transfer_id=transfer_id,
-            tick_id=tick_id,
-            simulation_date=simulation_date,
-            pipeline_profile_id=profile.pipeline_profile_id,
-            product_id=owning_product.product_id,
-            trigger_id=rule.trigger_id,
-            source_container_ref=rule.source_container_ref,
-            destination_container_ref=rule.destination_container_ref,
-            source_container_path=src,
-            destination_container_path=dst,
-            amount=rounded_amount,
-            currency=self.default_currency,
-            value_date_policy=rule.value_date_policy,
-            resolved_value_date=v_date,
-            status="executed",
-            source_product_id=source_product_id,
-            source_agent_id=source_agent_id,
-            destination_product_id=destination_product_id,
-            destination_agent_id=destination_agent_id,
-        )
-        self._emit_transfer(transfer)
+    def _transfer_endpoint(self, ref: str, profile: PipelineProfileConfig, resolver: RoleResolver,
+                           ctx: Optional[IntentContext], owning_product: GenericProduct,
+                           owning_vendor_id: str) -> "_TransferEndpoint":
+        """Resolve an asset-transfer container reference to a debit/credit
+        endpoint: an ordinary container of the owning product, the Pop's row
+        of a context-scoped container, or the Pop's own funds."""
+        if ref == CTX_POP_OWN_FUNDS:
+            if ctx is None:
+                raise RoleResolutionError("ctx.pop.own_funds used without an intent context")
+            pop = self.model.pops.get(ctx.pop_id)
+            if pop is None:
+                raise RoleResolutionError(f"unknown Pop {ctx.pop_id!r} for ctx.pop.own_funds")
+            return _OwnFundsEndpoint(pop)
+        container_paths = {c.container_ref: c.path_pattern for c in profile.value_container_construction}
+        pattern = container_paths[ref]  # KeyError -> caller skips the rule
+        if is_pop_scoped_pattern(pattern):
+            if ctx is None:
+                raise RoleResolutionError(f"context-scoped container {ref!r} used without an intent context")
+            self._register_pop_container(owning_product.product_id, ref, pattern,
+                                         owning_product.is_sink, ctx)
+            path = resolver.expand_path(pattern)
+            return _ContainerEndpoint(self.balance_store, owning_product.product_id, ref,
+                                      path, owning_vendor_id, ctx.pop_id)
+        path = resolver.expand_path(pattern)
+        return _ContainerEndpoint(self.balance_store, owning_product.product_id, ref,
+                                  path, owning_vendor_id, None)
 
     @staticmethod
     def _amount_for_trigger(trigger_id: str,
@@ -1890,8 +1978,8 @@ class PipelineExecutor:
 
         transfer_id = f"xfer_pay_{payable.invoice_id}_{tick_id}"
         # Resolve the source container path via balance store (registered on init).
-        src_container = self.balance_store._containers.get(
-            (payable.payer_source_product_id, payable.payer_source_container_ref)
+        src_container = self.balance_store.get(
+            payable.payer_source_product_id, payable.payer_source_container_ref
         )
         src_path = src_container.path if src_container else payable.payer_source_container_ref
 
@@ -1975,18 +2063,14 @@ class PipelineExecutor:
                 continue
             for policy in profile.settlement_payment_policies:
                 if policy.applies_to_category == invoice_category:
-                    container = self.balance_store._containers.get(
-                        (product.product_id, policy.source_container_ref)
-                    )
+                    container = self.balance_store.get(product.product_id, policy.source_container_ref)
                     if container is not None:
                         return (product.product_id, policy.source_container_ref,
                                 container.path)
             # Fallback: any container with 'settlement' in the ref.
             for c_cfg in profile.value_container_construction:
                 if "settlement" in c_cfg.container_ref.lower():
-                    container = self.balance_store._containers.get(
-                        (product.product_id, c_cfg.container_ref)
-                    )
+                    container = self.balance_store.get(product.product_id, c_cfg.container_ref)
                     if container is not None:
                         return (product.product_id, c_cfg.container_ref,
                                 container.path)
@@ -2253,6 +2337,9 @@ class PipelineExecutor:
             "destination_agent_id": t.destination_agent_id,
             # Failure reason present iff status == "failed".
             "reason_code": t.reason_code,
+            # Spec 52 §Stage 3: the Pop whose balance or own funds moved, when
+            # an endpoint is context-scoped; None otherwise.
+            "pop_id": t.pop_id,
         })
 
     def _emit_invoice(self, i: InvoiceEvent) -> None:
@@ -2308,6 +2395,69 @@ class PipelineExecutor:
         })
 
 
+# --------------------------------------------------------------------------- transfer endpoints (Stage 3)
+
+
+@dataclass
+class _TransferEndpoint:
+    product_id: str
+    agent_id: str
+    path: str
+    pop_id: Optional[str] = None
+
+    def debit(self, amount: float, value_date: _date_t, simulation_date: _date_t,
+              reason: str) -> tuple[bool, str]:
+        raise NotImplementedError
+
+    def credit(self, amount: float, value_date: _date_t, simulation_date: _date_t,
+               reason: str) -> None:
+        raise NotImplementedError
+
+
+@dataclass
+class _ContainerEndpoint(_TransferEndpoint):
+    """An ordinary container, or the Pop's row of a context-scoped one."""
+    store: ContainerBalanceStore = None
+    container_ref: str = ""
+
+    def __init__(self, store: ContainerBalanceStore, product_id: str, container_ref: str,
+                 path: str, agent_id: str, pop_id: Optional[str]) -> None:
+        super().__init__(product_id=product_id, agent_id=agent_id, path=path, pop_id=pop_id)
+        self.store = store
+        self.container_ref = container_ref
+
+    def debit(self, amount, value_date, simulation_date, reason):
+        return self.store.try_debit(product_id=self.product_id, container_ref=self.container_ref,
+                                    amount=amount, value_date=value_date,
+                                    simulation_date=simulation_date, reason=reason,
+                                    pop_id=self.pop_id)
+
+    def credit(self, amount, value_date, simulation_date, reason):
+        self.store.credit(product_id=self.product_id, container_ref=self.container_ref,
+                          amount=amount, value_date=value_date,
+                          simulation_date=simulation_date, reason=reason, pop_id=self.pop_id)
+
+
+class _OwnFundsEndpoint(_TransferEndpoint):
+    """Spec 33 §Stage 3 §Pop own funds as a transfer endpoint: same-day,
+    all-or-nothing, never below zero. Attributed to the Pop (spec 52
+    §value_transfer_event ownership)."""
+
+    def __init__(self, pop) -> None:
+        super().__init__(product_id=pop.pop_id, agent_id=pop.pop_id,
+                         path=f"[Own-Funds][{pop.pop_id}]", pop_id=pop.pop_id)
+        self.pop = pop
+
+    def debit(self, amount, value_date, simulation_date, reason):
+        if self.pop.own_funds - amount < -1e-9:
+            return False, "INSUFFICIENT_FUNDS"
+        self.pop.own_funds = max(0.0, self.pop.own_funds - amount)
+        return True, "OK"
+
+    def credit(self, amount, value_date, simulation_date, reason):
+        self.pop.own_funds += amount
+
+
 # --------------------------------------------------------------------------- helpers
 
 def cfg_pipeline_runtime(cfg: PrototypeConfig) -> bool:
@@ -2319,3 +2469,15 @@ def _vendor_of_product(model, product_id: str) -> Optional[str]:
         if product_id in v.products:
             return vid
     return None
+
+
+def _key_of_product(model, product_id: str) -> tuple[str, str]:
+    return (_vendor_of_product(model, product_id) or "", product_id)
+
+
+def _path_reaches(node: "_PathNode", key: tuple[str, str]) -> bool:
+    """Whether the synchronous path under `node` includes product `key`."""
+    if node.product.key == key:
+        return True
+    return any(leg.sync and leg.child is not None and _path_reaches(leg.child, key)
+               for leg in node.legs)

@@ -48,6 +48,19 @@ SINK_PRODUCT_CLASSES = ("SinkProduct", "SinkChannelProduct")
 
 # Spec 31 §Root intents: the fixed ids a Pop emits to a channel.
 POP_ROOT_INTENT_IDS = ("Spend", "Return")
+# Spec 33 §Stage 3 §Issuer-directed roots: the fixed ids a Pop emits to an
+# instrument product.
+ISSUER_ROOT_INTENT_IDS = ("Onboard", "Load", "Withdraw")
+ALL_POP_ROOT_INTENT_IDS = POP_ROOT_INTENT_IDS + ISSUER_ROOT_INTENT_IDS
+# Spec 31 §Product classes: instrument classes (Pops onboard to and pay with
+# them; a channel lists them in accepted_instrument_classes). Sink classes are
+# path parties and never instruments.
+INSTRUMENT_PRODUCT_CLASSES = ("GenericProduct", "RetailPayment-Card-Prepaid")
+# Spec 33 §Stage 3: `{ctx.pop}` in a container path makes it context-scoped
+# (one balance per Pop); `ctx.pop.own_funds` is the reserved asset-transfer
+# endpoint for the Pop's own funds.
+CTX_POP_PLACEHOLDER = "ctx.pop"
+CTX_POP_OWN_FUNDS = "ctx.pop.own_funds"
 
 # Spec 33 §Channel messages (ADR-0005 Stage 2): the channel turns a root into
 # channel messages with fixed, reserved ids. `single_message` uses the root id
@@ -57,9 +70,29 @@ CHANNEL_MESSAGE_IDS = (
     "Spend-Authorization", "Spend-Clearing",
     "Return-Authorization", "Return-Clearing",
 )
-# Spec 50 §Stage 2 `E_PIPELINE_INTENT_ID_RESERVED`: no outgoing_intent_id may
-# equal a channel message id or a Pop-emitted root id.
-RESERVED_INTENT_IDS = CHANNEL_MESSAGE_IDS + POP_ROOT_INTENT_IDS
+# Spec 50 §Stage 2 / §Stage 3 `E_PIPELINE_INTENT_ID_RESERVED`: no
+# outgoing_intent_id may equal a channel message id or a Pop-emitted root id.
+RESERVED_INTENT_IDS = CHANNEL_MESSAGE_IDS + ALL_POP_ROOT_INTENT_IDS
+
+
+def is_pop_scoped_pattern(path_pattern: str) -> bool:
+    """Spec 33 §Stage 3 §Instrument balance: a container whose path contains
+    `{ctx.pop}` holds one balance per Pop."""
+    return "{" + CTX_POP_PLACEHOLDER + "}" in path_pattern
+
+
+def _coerce_money_field(data: dict, key: str, currency_key: str) -> dict:
+    """Accept a scalar or a money object `{amount, currency}` for a Pop money
+    field (spec 40 §Stage 3: the rule of `daily_transact_amount`). The scalar
+    is kept for arithmetic; the authored currency is captured for the
+    loader's cross-check against `money.default_currency`."""
+    amt = data.get(key)
+    if isinstance(amt, dict) and "amount" in amt:
+        data = dict(data)
+        data[key] = float(amt["amount"])
+        if "currency" in amt:
+            data[currency_key] = amt["currency"]
+    return data
 
 # Spec 40 §Context role references: prefix reserved for intent-context refs.
 CONTEXT_REF_PREFIX = "ctx."
@@ -149,6 +182,10 @@ class ProductConfig(BaseModel):
     message_pattern: Optional[str] = None
     capture_delay_days: Optional[int] = None
     capture_rate: Optional[float] = None
+    # ADR-0005 Stage 3 / spec 40 §Stage 3: the context-scoped container of the
+    # product's profile that holds Pop balances. Instrument classes only;
+    # cross-checked in the loader (E_BALANCE_CONTAINER_INVALID).
+    balance_container_ref: Optional[str] = None
 
     @field_validator("product_class")
     @classmethod
@@ -259,6 +296,10 @@ class ProductConfig(BaseModel):
         return 1.0 if self.capture_rate is None else float(self.capture_rate)
 
     @property
+    def is_instrument(self) -> bool:
+        return self.product_class in INSTRUMENT_PRODUCT_CLASSES
+
+    @property
     def is_sink(self) -> bool:
         return is_sink_class(self.product_class)
 
@@ -280,17 +321,86 @@ class VendorAgentConfig(BaseModel):
 
 
 class ProductLinkConfig(BaseModel):
+    """An instrument the Pop holds (spec 40 §world.pops[].product_links[] +
+    §Stage 3 additions: funding behavior per instrument link)."""
     vendor_id: str
     product_id: str
     known: bool
     # onboarded_count is a whole-person count per spec 40 (integer).
     onboarded_count: int
+    # Spec 40 §Stage 3 (ADR-0005 decision 26): target balance per onboarded
+    # unit, share of the gap loaded per tick, share of the available balance
+    # withdrawn per tick, and the Pop's opening balance at the instrument.
+    load_target_amount: float = 0.0
+    daily_load: float = 0.0
+    daily_withdraw: float = 0.0
+    opening_balance: float = 0.0
+    load_target_amount_currency: Optional[str] = None
+    opening_balance_currency: Optional[str] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def coerce_money_fields(cls, data):
+        if isinstance(data, dict):
+            data = _coerce_money_field(data, "load_target_amount", "load_target_amount_currency")
+            data = _coerce_money_field(data, "opening_balance", "opening_balance_currency")
+        return data
 
     @field_validator("onboarded_count")
     @classmethod
     def non_negative(cls, v: int) -> int:
         if v < 0:
             raise ValueError("E_ONBOARDED_COUNT_INVALID: onboarded_count must be >= 0")
+        return v
+
+    @field_validator("load_target_amount", "opening_balance")
+    @classmethod
+    def link_amounts_non_negative(cls, v: float, info) -> float:
+        if v < 0:
+            raise ValueError(
+                f"E_POP_LINK_AMOUNT_INVALID: product_links[].{info.field_name} must be >= 0, got {v}"
+            )
+        return v
+
+    @field_validator("daily_load", "daily_withdraw")
+    @classmethod
+    def link_rates_in_unit_interval(cls, v: float, info) -> float:
+        if not (0 <= v <= 1):
+            raise ValueError(
+                f"E_RATE_OUT_OF_RANGE: product_links[].{info.field_name} must be in [0, 1], got {v}"
+            )
+        return v
+
+
+class OwnFundsConfig(BaseModel):
+    """Spec 40 §Stage 3 `world.pops[].own_funds`: the Pop's own money per unit
+    of `pop_count` at world start, and the exogenous income per unit per tick
+    (spec 32 §Consumer funds: two stocks, not one)."""
+    opening_amount: float
+    daily_income: float
+    opening_amount_currency: Optional[str] = None
+    daily_income_currency: Optional[str] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def coerce_money_fields(cls, data):
+        if isinstance(data, dict):
+            for key in ("opening_amount", "daily_income"):
+                if key not in data:
+                    raise ValueError(
+                        f"E_POP_OWN_FUNDS_INVALID: own_funds.{key} is required"
+                    )
+            data = _coerce_money_field(data, "opening_amount", "opening_amount_currency")
+            data = _coerce_money_field(data, "daily_income", "daily_income_currency")
+        return data
+
+    @field_validator("opening_amount", "daily_income")
+    @classmethod
+    def non_negative(cls, v: float, info) -> float:
+        if v < 0:
+            raise ValueError(
+                f"E_POP_OWN_FUNDS_INVALID: own_funds.{info.field_name} must be >= 0, got {v}"
+            )
         return v
 
 
@@ -325,6 +435,9 @@ class PopConfig(BaseModel):
     # `Return` generation as a share of accepted `Spend` volume. 0 disables
     # returns. Validated 0..1.
     refund_to_purchase_ratio: float = 0.0
+    # Spec 40 §Stage 3: required. A Pop without own_funds is a config error,
+    # not a Pop with unlimited money (handoff 79 §Must be retired).
+    own_funds: OwnFundsConfig
     # Instruments held (spec 40: `product_links[]` keeps its shape).
     product_links: list[ProductLinkConfig]
     # Channels used (ADR-0005 decision 10). A Pop without known channel links
@@ -347,13 +460,27 @@ class PopConfig(BaseModel):
         is captured separately and cross-validated by the loader against
         money.default_currency."""
         if isinstance(data, dict):
-            amt = data.get("daily_transact_amount")
-            if isinstance(amt, dict) and "amount" in amt:
-                data = dict(data)
-                data["daily_transact_amount"] = float(amt["amount"])
-                if "currency" in amt:
-                    data["daily_transact_amount_currency"] = amt["currency"]
+            if "own_funds" not in data or data.get("own_funds") is None:
+                raise ValueError(
+                    f"E_POP_OWN_FUNDS_INVALID: Pop '{data.get('pop_id', '?')}' must declare "
+                    "own_funds (opening_amount, daily_income)"
+                )
+            data = _coerce_money_field(data, "daily_transact_amount", "daily_transact_amount_currency")
         return data
+
+    def money_field_currencies(self) -> list[tuple[str, Optional[str]]]:
+        """Every money-typed Pop field with the currency it was authored in
+        (None for a scalar), for the loader's cross-check (spec 50 §Stage 3)."""
+        out: list[tuple[str, Optional[str]]] = [
+            ("daily_transact_amount", self.daily_transact_amount_currency),
+            ("own_funds.opening_amount", self.own_funds.opening_amount_currency),
+            ("own_funds.daily_income", self.own_funds.daily_income_currency),
+        ]
+        for link in self.product_links:
+            prefix = f"product_links[{link.vendor_id}/{link.product_id}]"
+            out.append((f"{prefix}.load_target_amount", link.load_target_amount_currency))
+            out.append((f"{prefix}.opening_balance", link.opening_balance_currency))
+        return out
 
     @field_validator("pop_count")
     @classmethod

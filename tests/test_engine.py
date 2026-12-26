@@ -231,9 +231,11 @@ async def test_onboard_then_transact_ordering():
     """Onboard runs before Transact within the same tick.
 
     Proof: pop starts at 0 onboarded. In tick 1, Onboard runs first and
-    updates onboarded_count. Transact then sees that stock and produces
-    successful transactions. If the order were reversed, tick-1 transact
-    would be empty (no stock yet).
+    updates onboarded_count. Transact then sees that stock and emits a Spend
+    for it. If the order were reversed, tick-1 transact would be empty (no
+    stock yet). The v0 config has no route to the instrument, so from Stage 3
+    (ADR-0005) that Spend is rejected with INSTRUMENT_NOT_ON_ROUTE; the
+    requested quantity it carries is the proof of the ordering.
     """
     engine = make_engine()
 
@@ -241,15 +243,17 @@ async def test_onboard_then_transact_ordering():
     t1_outcomes = snap1["recent_outcomes"]
 
     t1_onboard = [o for o in t1_outcomes if o["action_type"] == "Onboard"]
-    t1_transact = [o for o in t1_outcomes if o["action_type"] == "Transact"]
+    t1_spend = [o for o in t1_outcomes if o["intent_kind"] == "Spend"]
 
     # Onboard must have run and accepted some stock
     assert any(o["accepted_pop_count"] > 0 for o in t1_onboard), "Expected onboard in tick 1"
 
-    # Because Onboard ran first, Transact in the same tick sees stock > 0
-    assert any(o["successful_txn_count"] > 0 for o in t1_transact), (
-        "Expected transact in tick 1 (Onboard runs first so stock is available)"
-    )
+    # Because Onboard ran first, Transact in the same tick sees stock > 0 and
+    # emits a Spend for it (rejected here: no route reaches the instrument).
+    assert t1_spend, "Expected a Spend in tick 1 (Onboard runs first so stock is available)"
+    assert all(o["successful_txn_count"] + o["failed_txn_count"] > 0 for o in t1_spend)
+    assert all(o["reason_code"] == "INSTRUMENT_NOT_ON_ROUTE" for o in t1_spend)
+    assert t1_outcomes.index(t1_onboard[0]) < t1_outcomes.index(t1_spend[0])
 
 
 # ------------------------------------------------------------------ command_ack envelope (51-api-contract)
