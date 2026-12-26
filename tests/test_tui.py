@@ -2167,3 +2167,109 @@ async def test_tui_messages_mark_read_flips_local_state():
             if m["message_id"] == "msg_read_1":
                 m["read"] = True
         assert next(m for m in app._messages if m["message_id"] == "msg_read_1")["read"] is True
+
+
+# ---------------------------------------------------------------------------
+# ADR-0005 Stage 2 (handoff 78, criterion 28): View A additions
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_tui_view_a_shows_stage2_additions_per_product_row():
+    """Spec 60 §View A additions, Stage 2: per-product rows show authorized and
+    cleared totals side by side; channel rows show the message pattern and the
+    open authorizations; instrument rows show the held amount. The Stage 2
+    event fields are accepted without error."""
+    app = MogulApp(base_url="http://127.0.0.1:0")
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        app._apply_snapshot({
+            "tick_id": 2, "run_mode": "paused", "engine_state": "paused",
+            "intake_open": False, "speed_multiplier": 1.0,
+            "default_currency": "USD", "money_object_mode": True,
+            "config": {"intake_window_ms": 500, "tick_wall_clock_base_ms": 1000,
+                       "amount_scale_dp": 2, "amount_rounding_mode": "half_up",
+                       "count_rounding_mode": "half_up"},
+            "vendors": {
+                "vendor_alpha": {"vendor_label": "Alpha", "operational": True, "products": {
+                    "prod_prepaid_alpha": {
+                        "product_id": "prod_prepaid_alpha", "product_label": "Alpha Prepaid Card",
+                        "product_class": "RetailPayment-Card-Prepaid",
+                        "accepting_onboard": True, "accepting_transact": True,
+                        "onboarded_pop_count": 950,
+                        "successful_transact_count": 183,
+                        "successful_transact_amount": {"amount": "3439.96", "currency": "USD"},
+                        "authorized_transact_count": 542,
+                        "authorized_transact_amount": {"amount": "10164.00", "currency": "USD"},
+                        "held_amount": {"amount": "6724.04", "currency": "USD"},
+                    }}},
+                "vendor_merchants_row": {"vendor_label": "Merchants", "operational": True, "products": {
+                    "prod_card_acceptance": {
+                        "product_id": "prod_card_acceptance", "product_label": "Card Acceptance",
+                        "product_class": "SinkChannelProduct",
+                        "accepting_onboard": True, "accepting_transact": True,
+                        "onboarded_pop_count": 0,
+                        "successful_transact_count": 183,
+                        "successful_transact_amount": {"amount": "3439.96", "currency": "USD"},
+                        "authorized_transact_count": 542,
+                        "authorized_transact_amount": {"amount": "10164.00", "currency": "USD"},
+                        "accepted_instrument_classes": ["RetailPayment-Card-Prepaid"],
+                        "message_pattern": "dual_message",
+                        "capture_delay_days": 1, "capture_rate": 1.0,
+                        "open_authorization_count": 359,
+                        "open_authorization_amount": {"amount": "6724.04", "currency": "USD"},
+                        "open_refund_authorization_count": 4,
+                        "open_refund_authorization_amount": {"amount": "67.24", "currency": "USD"},
+                    }}},
+            },
+            "pops": {},
+            "containers": [],
+            "recent_outcomes": [],
+        })
+        await pilot.pause()
+        from textual.widgets import Static
+        rendered = str(app.query_one("#vendor-info", Static).render())
+        assert "auth=542/10,164.00 USD" in rendered
+        assert "cleared=183/3,439.96 USD" in rendered
+        assert "pattern=dual_message" in rendered
+        assert "open_auth=359/6,724.04 USD" in rendered
+        assert "open_refund=4/67.24 USD" in rendered
+        assert "held=6,724.04 USD" in rendered
+        # Stage 2 event fields are accepted and the message kind is shown.
+        app.on_server_event({
+            "event": "transaction_intent_event",
+            "data": {
+                "tick_id": 2, "simulation_date": "2026-01-02",
+                "pipeline_profile_id": "card_acceptance_pipeline",
+                "product_id": "prod_card_acceptance",
+                "intent_id": "Spend-Clearing", "parent_intent_id": None,
+                "intent_stage": "original_incoming",
+                "root_intent_id": "Spend:t1:pop_main:vendor_alpha/prod_prepaid_alpha:vendor_merchants_row/prod_card_acceptance",
+                "destination_role": "", "destination_product_id": "", "destination_vendor_id": "",
+                "txn_count": 183, "amount": {"amount": "3439.96", "currency": "USD"},
+                "value_date_policy": "same_day", "resolved_value_date": "2026-01-02",
+                "status": "executed", "reason_code": "OK",
+                "root_kind": "Spend", "pop_id": "pop_main",
+                "instrument_vendor_id": "vendor_alpha", "instrument_product_id": "prod_prepaid_alpha",
+                "origin_vendor_id": "vendor_merchants_row", "origin_product_id": "prod_card_acceptance",
+                "message_kind": "clearing", "root_tick_id": 1,
+                "authorized_txn_count": 183, "authorized_amount": {"amount": "3439.96", "currency": "USD"},
+            },
+        })
+        app.on_server_event({
+            "event": "action_outcome",
+            "data": {
+                "tick_id": 2, "action_type": "Transact", "pop_id": "pop_main",
+                "vendor_id": "vendor_merchants_row", "product_id": "prod_card_acceptance",
+                "status": "success", "reason_code": "OK",
+                "accepted_pop_count": 0, "rejected_pop_count": 0,
+                "successful_txn_count": 359, "failed_txn_count": 0,
+                "successful_total_amount": {"amount": "6724.04", "currency": "USD"},
+                "failed_total_amount": {"amount": "0.00", "currency": "USD"},
+                "intent_kind": "Spend", "instrument_vendor_id": "vendor_alpha",
+                "instrument_product_id": "prod_prepaid_alpha", "message_pattern": "dual_message",
+                "simulation_date": "2026-01-02",
+            },
+        })
+        await pilot.pause()
+        assert any(p["data"].get("message_kind") == "clearing" for p in app._log_payloads["pipeline-log"])

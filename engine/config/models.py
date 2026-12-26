@@ -46,8 +46,20 @@ _ALLOWED_PRODUCT_CLASSES = (
 # payments always succeed) apply to SinkProduct and every class that extends it.
 SINK_PRODUCT_CLASSES = ("SinkProduct", "SinkChannelProduct")
 
-# Spec 31 §Root intents (Stage 1): the fixed ids a Pop emits to a channel.
+# Spec 31 §Root intents: the fixed ids a Pop emits to a channel.
 POP_ROOT_INTENT_IDS = ("Spend", "Return")
+
+# Spec 33 §Channel messages (ADR-0005 Stage 2): the channel turns a root into
+# channel messages with fixed, reserved ids. `single_message` uses the root id
+# itself; `dual_message` uses `<root>-Authorization` then `<root>-Clearing`.
+CHANNEL_MESSAGE_PATTERNS = ("single_message", "dual_message")
+CHANNEL_MESSAGE_IDS = (
+    "Spend-Authorization", "Spend-Clearing",
+    "Return-Authorization", "Return-Clearing",
+)
+# Spec 50 §Stage 2 `E_PIPELINE_INTENT_ID_RESERVED`: no outgoing_intent_id may
+# equal a channel message id or a Pop-emitted root id.
+RESERVED_INTENT_IDS = CHANNEL_MESSAGE_IDS + POP_ROOT_INTENT_IDS
 
 # Spec 40 §Context role references: prefix reserved for intent-context refs.
 CONTEXT_REF_PREFIX = "ctx."
@@ -130,6 +142,13 @@ class ProductConfig(BaseModel):
     # ADR-0005 / spec 40 §Channel-directed spend extension: instrument classes
     # a SinkChannelProduct accepts. Required there, forbidden elsewhere.
     accepted_instrument_classes: Optional[list[str]] = None
+    # ADR-0005 Stage 2 / spec 40 §Stage 2 — message patterns. Channel product
+    # config only: how a Spend / Return becomes network messages, and the
+    # capture parameters of a dual-message channel. Never authored in
+    # pipeline profiles (decision 17).
+    message_pattern: Optional[str] = None
+    capture_delay_days: Optional[int] = None
+    capture_rate: Optional[float] = None
 
     @field_validator("product_class")
     @classmethod
@@ -141,9 +160,37 @@ class ProductConfig(BaseModel):
             )
         return v
 
+    @model_validator(mode="before")
+    @classmethod
+    def capture_param_types(cls, data):
+        """Spec 50 §Stage 2 `E_CHANNEL_CAPTURE_PARAM_INVALID`: `capture_delay_days`
+        must be an integer `>= 1`, `capture_rate` a number in `[0, 1]`. Checked
+        before coercion so a fractional delay reports the stable code rather
+        than a generic type error."""
+        if not isinstance(data, dict):
+            return data
+        pid = data.get("product_id", "?")
+        delay = data.get("capture_delay_days")
+        if delay is not None:
+            if isinstance(delay, bool) or not isinstance(delay, int) or delay < 1:
+                raise ValueError(
+                    f"E_CHANNEL_CAPTURE_PARAM_INVALID: product '{pid}' capture_delay_days "
+                    f"must be an integer >= 1, got {delay!r}"
+                )
+        rate = data.get("capture_rate")
+        if rate is not None:
+            if isinstance(rate, bool) or not isinstance(rate, (int, float)) or not (0.0 <= float(rate) <= 1.0):
+                raise ValueError(
+                    f"E_CHANNEL_CAPTURE_PARAM_INVALID: product '{pid}' capture_rate "
+                    f"must be a number in [0, 1], got {rate!r}"
+                )
+        return data
+
     @model_validator(mode="after")
     def channel_acceptance_consistent(self) -> "ProductConfig":
-        """Spec 50 §E_CHANNEL_ACCEPTANCE_INVALID + extended E_INVALID_PRODUCT_CLASS."""
+        """Spec 50 §E_CHANNEL_ACCEPTANCE_INVALID + extended E_INVALID_PRODUCT_CLASS,
+        and spec 50 §Stage 2 §E_CHANNEL_MESSAGE_PATTERN_INVALID /
+        §E_CHANNEL_CAPTURE_PARAM_INVALID."""
         if self.product_class == "SinkChannelProduct":
             if not self.accepted_instrument_classes:
                 raise ValueError(
@@ -158,13 +205,58 @@ class ProductConfig(BaseModel):
                         f"'{c}' on product '{self.product_id}' is not one of "
                         f"{_ALLOWED_PRODUCT_CLASSES}"
                     )
-        elif self.accepted_instrument_classes is not None:
-            raise ValueError(
-                f"E_CHANNEL_ACCEPTANCE_INVALID: accepted_instrument_classes is only "
-                f"allowed on SinkChannelProduct (product '{self.product_id}' is "
-                f"'{self.product_class}')"
-            )
+            if self.message_pattern is None:
+                raise ValueError(
+                    f"E_CHANNEL_MESSAGE_PATTERN_INVALID: product '{self.product_id}' is a "
+                    f"SinkChannelProduct and must declare message_pattern "
+                    f"(one of {CHANNEL_MESSAGE_PATTERNS}); there is no default pattern"
+                )
+            if self.message_pattern not in CHANNEL_MESSAGE_PATTERNS:
+                raise ValueError(
+                    f"E_CHANNEL_MESSAGE_PATTERN_INVALID: product '{self.product_id}' "
+                    f"message_pattern must be one of {CHANNEL_MESSAGE_PATTERNS}, "
+                    f"got '{self.message_pattern}'"
+                )
+            if self.message_pattern == "dual_message":
+                if self.capture_delay_days is None:
+                    raise ValueError(
+                        f"E_CHANNEL_CAPTURE_PARAM_INVALID: product '{self.product_id}' is "
+                        "dual_message and must declare capture_delay_days (integer >= 1)"
+                    )
+            else:
+                for key in ("capture_delay_days", "capture_rate"):
+                    if getattr(self, key) is not None:
+                        raise ValueError(
+                            f"E_CHANNEL_CAPTURE_PARAM_INVALID: {key} is only allowed on a "
+                            f"dual_message channel (product '{self.product_id}' is "
+                            f"'{self.message_pattern}')"
+                        )
+        else:
+            if self.accepted_instrument_classes is not None:
+                raise ValueError(
+                    f"E_CHANNEL_ACCEPTANCE_INVALID: accepted_instrument_classes is only "
+                    f"allowed on SinkChannelProduct (product '{self.product_id}' is "
+                    f"'{self.product_class}')"
+                )
+            if self.message_pattern is not None:
+                raise ValueError(
+                    f"E_CHANNEL_MESSAGE_PATTERN_INVALID: message_pattern is only allowed "
+                    f"on SinkChannelProduct (product '{self.product_id}' is "
+                    f"'{self.product_class}')"
+                )
+            for key in ("capture_delay_days", "capture_rate"):
+                if getattr(self, key) is not None:
+                    raise ValueError(
+                        f"E_CHANNEL_CAPTURE_PARAM_INVALID: {key} is only allowed on a "
+                        f"dual_message SinkChannelProduct (product '{self.product_id}' "
+                        f"is '{self.product_class}')"
+                    )
         return self
+
+    @property
+    def effective_capture_rate(self) -> float:
+        """Spec 40 §Stage 2: `capture_rate` defaults to `1.0` for `dual_message`."""
+        return 1.0 if self.capture_rate is None else float(self.capture_rate)
 
     @property
     def is_sink(self) -> bool:
@@ -709,6 +801,19 @@ class TransactionDestinationConfig(BaseModel):
         if v not in _VALUE_DATE_POLICIES:
             raise ValueError(
                 f"E_VALUE_DATE_POLICY_INVALID: must be one of {_VALUE_DATE_POLICIES}, got '{v}'"
+            )
+        return v
+
+    @field_validator("outgoing_intent_id")
+    @classmethod
+    def outgoing_id_not_reserved(cls, v: str) -> str:
+        """Spec 50 §Stage 2 `E_PIPELINE_INTENT_ID_RESERVED`: channel message ids
+        and Pop-emitted root ids are produced by the channel, never relabeled
+        into by a profile."""
+        if v in RESERVED_INTENT_IDS:
+            raise ValueError(
+                f"E_PIPELINE_INTENT_ID_RESERVED: outgoing_intent_id '{v}' is a reserved "
+                f"channel message id or Pop-emitted root id ({RESERVED_INTENT_IDS})"
             )
         return v
 

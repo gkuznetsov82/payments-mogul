@@ -109,19 +109,20 @@ class SimulationEngine:
             self._calendar_registry = CalendarRegistry.from_config(cfg)
             self._region_registry = RegionRegistry.from_config(cfg, self._calendar_registry)
         self._pending_pipeline_events: list[dict] = []
-        self._pipeline_executor: PipelineExecutor | None = None
         self._pipeline_store: PipelineStore | None = None
         if cfg_pipeline_runtime(cfg):
             self._pipeline_store = PipelineStore(":memory:")
-            self._pipeline_executor = PipelineExecutor(
-                cfg=cfg,
-                model=self.model,
-                default_currency=self.default_currency or "USD",
-                calendar_lookup=self._calendar_for_vendor,
-                emit=self._buffer_pipeline_event,
-            )
         # ADR-0005: routing runs inside the Pops' Transact() calls, so the
-        # agents reach the executor through the model.
+        # agents reach the executor through the model. The executor exists for
+        # every config; without an executable pipeline it treats the channel
+        # as the terminal for every root and emits no pipeline event.
+        self._pipeline_executor: PipelineExecutor = PipelineExecutor(
+            cfg=cfg,
+            model=self.model,
+            default_currency=self.default_currency or "USD",
+            calendar_lookup=self._calendar_for_vendor,
+            emit=self._buffer_pipeline_event,
+        )
         self.model.pipeline_executor = self._pipeline_executor
 
     def _calendar_for_vendor(self, vendor_id: str):
@@ -361,7 +362,7 @@ class SimulationEngine:
                 "rejection_reason": "invalid_action",
                 "command_scope": "world",
             }
-        if self._pipeline_executor is None:
+        if not self._pipeline_executor.is_runtime:
             return {
                 "accepted": False,
                 "action": action,
@@ -598,19 +599,20 @@ class SimulationEngine:
         if cfg.calendars:
             self._calendar_registry = CalendarRegistry.from_config(cfg)
             self._region_registry = RegionRegistry.from_config(cfg, self._calendar_registry)
-        self._pipeline_executor = None
         if self._pipeline_store is not None:
             self._pipeline_store.close()
             self._pipeline_store = None
         if cfg_pipeline_runtime(cfg):
             self._pipeline_store = PipelineStore(":memory:")
-            self._pipeline_executor = PipelineExecutor(
-                cfg=cfg,
-                model=self.model,
-                default_currency=self.default_currency or "USD",
-                calendar_lookup=self._calendar_for_vendor,
-                emit=self._buffer_pipeline_event,
-            )
+        # A world restart clears open authorizations and holds with the
+        # agents, and every executor state with the executor (criterion 22).
+        self._pipeline_executor = PipelineExecutor(
+            cfg=cfg,
+            model=self.model,
+            default_currency=self.default_currency or "USD",
+            calendar_lookup=self._calendar_for_vendor,
+            emit=self._buffer_pipeline_event,
+        )
         self.model.pipeline_executor = self._pipeline_executor
 
         await self._emit("world_restarted", {
@@ -782,12 +784,11 @@ class SimulationEngine:
         # ADR-0005: Spend / Return routing, fees, postings and transfers run
         # inside the Pops' Transact() calls; the executor needs the tick
         # context first (and resolves earlier async legs at the top of the tick).
-        if self._pipeline_executor is not None:
-            self._pending_pipeline_events.clear()
-            self._pipeline_executor.begin_tick(
-                tick_id=self.tick_id + 1,
-                simulation_date=self._scenario_dates.date_for_tick(self.tick_id + 1),
-            )
+        self._pending_pipeline_events.clear()
+        self._pipeline_executor.begin_tick(
+            tick_id=self.tick_id + 1,
+            simulation_date=self._scenario_dates.date_for_tick(self.tick_id + 1),
+        )
         self.model.step()
         outcomes: list[ActionOutcome] = self.model._tick_outcomes
 
@@ -811,14 +812,13 @@ class SimulationEngine:
         # resolution, invoice emission, autopay. Routing events buffered during
         # the step are flushed here too. tick_id and simulation_date already
         # reflect the day just simulated by Mesa's model.step().
-        if self._pipeline_executor is not None:
-            self._pipeline_executor.run_post_adjudication(
-                tick_id=self.tick_id,
-                simulation_date=self.simulation_date,
-            )
-            for evt in self._pending_pipeline_events:
-                await self._emit(evt["event"], evt["data"])
-            self._pending_pipeline_events.clear()
+        self._pipeline_executor.run_post_adjudication(
+            tick_id=self.tick_id,
+            simulation_date=self.simulation_date,
+        )
+        for evt in self._pending_pipeline_events:
+            await self._emit(evt["event"], evt["data"])
+        self._pending_pipeline_events.clear()
 
         if len(self._recent_outcomes) > self._max_recent:
             self._recent_outcomes = self._recent_outcomes[-self._max_recent:]
@@ -877,7 +877,7 @@ class SimulationEngine:
                 transact_amt += o.successful_total_amount
         sim = self.cfg.simulation
         cm = sim.count_rounding_mode
-        return {
+        summary = {
             "onboard_requested": round_count(onboard_req, cm),
             "onboard_accepted": round_count(onboard_acc, cm),
             "onboard_rejected": round_count(onboard_rej, cm),
@@ -887,6 +887,14 @@ class SimulationEngine:
             # Amount routes through _amount_payload so v2 mode emits money objects.
             "transact_amount": self._amount_payload(transact_amt),
         }
+        # Spec 52 §Stage 2: authorized and cleared totals of the tick, for
+        # purchases and for refunds, as accepted at the origin channel.
+        for key, value in self._pipeline_executor.tick_totals.items():
+            if key.endswith("_count"):
+                summary[key] = round_count(value, cm)
+            else:
+                summary[key] = self._amount_payload(value)
+        return summary
 
     def build_snapshot(self) -> dict:
         snap = self.model.snapshot()
@@ -894,40 +902,41 @@ class SimulationEngine:
         # In v2 money mode, rewrite product successful_transact_amount as money
         # objects (spec 40 §money + critical contract decision #1: no scalar
         # fallback in v2).
+        # Product amount fields (successful / authorized totals, held and
+        # open-authorization amounts — spec 52 §Stage 2) are emitted as money
+        # objects in v2 mode; scalars in v0.
         if self.money_object_mode:
             for vid, v in snap.get("vendors", {}).items():
                 for pid, p in v.get("products", {}).items():
-                    if "successful_transact_amount" in p:
-                        p["successful_transact_amount"] = self._amount_payload(
-                            p["successful_transact_amount"]
-                        )
+                    for key in list(p.keys()):
+                        if key.endswith("_amount") and isinstance(p[key], (int, float)):
+                            p[key] = self._amount_payload(p[key])
         # Spec 52 §Container balance visibility contract: include authoritative
         # container balances in state_snapshot so Accounts/Obligations clients
         # can render `current_balance` separately from movement-derived net
         # diagnostics (spec 60 §View D).
         containers_payload: list[dict] = []
-        if self._pipeline_executor is not None:
-            for entry in self._pipeline_executor.balance_store.snapshot():
-                # Resolve `agent_id` from product_id ownership for Accounts
-                # attribution (spec 52: "owner identity (agent_id where applicable)").
-                pid = entry.get("product_id", "")
-                agent_id = None
-                for vid, vendor in self.model.vendors.items():
-                    if pid in vendor.products:
-                        agent_id = vid
-                        break
-                containers_payload.append({
-                    "agent_id": agent_id,
-                    "product_id": pid,
-                    "container_ref": entry["container_ref"],
-                    "path": entry["path"],
-                    "currency": entry["currency"],
-                    "is_sink": entry["is_sink"],
-                    "current_balance": entry["current_balance"],
-                    "opening_balance": entry["opening_balance"],
-                    "scheduled_total": entry["scheduled_total"],
-                    "scheduled_count": entry["scheduled_count"],
-                })
+        for entry in self._pipeline_executor.balance_store.snapshot():
+            # Resolve `agent_id` from product_id ownership for Accounts
+            # attribution (spec 52: "owner identity (agent_id where applicable)").
+            pid = entry.get("product_id", "")
+            agent_id = None
+            for vid, vendor in self.model.vendors.items():
+                if pid in vendor.products:
+                    agent_id = vid
+                    break
+            containers_payload.append({
+                "agent_id": agent_id,
+                "product_id": pid,
+                "container_ref": entry["container_ref"],
+                "path": entry["path"],
+                "currency": entry["currency"],
+                "is_sink": entry["is_sink"],
+                "current_balance": entry["current_balance"],
+                "opening_balance": entry["opening_balance"],
+                "scheduled_total": entry["scheduled_total"],
+                "scheduled_count": entry["scheduled_count"],
+            })
         return {
             "tick_id": self.tick_id,
             "engine_state": self.state.value,

@@ -340,7 +340,8 @@ async def test_sink_product_rejects_pop_origin_traffic():
 
     channel = SinkChannelProduct(
         ProductConfig(product_id="ch", product_label="Channel", product_class="SinkChannelProduct",
-                      accepted_instrument_classes=["RetailPayment-Card-Prepaid"]),
+                      accepted_instrument_classes=["RetailPayment-Card-Prepaid"],
+                      message_pattern="single_message"),
         owner_vendor_id="v", accepting_onboard=True, accepting_transact=True)
     assert channel.pop_root_rejection("Spend", "RetailPayment-Card-Prepaid") is None
     assert channel.pop_root_rejection("Return", "RetailPayment-Card-Prepaid") is None
@@ -389,12 +390,14 @@ async def test_v4_sync_same_day_success_emits_executed_root_and_legs():
     await eng._run_one_tick(next_day_mode=True)
     events = await _drain(q)
     intents = [e["data"] for e in events if e["event"] == "transaction_intent_event"]
-    # Original_incoming for the Spend root.
+    # Original_incoming for the Spend root: one per Pop (the fixture has a
+    # Pop at a dual-message channel and one at a single-message channel).
     originals = [i for i in intents if i["intent_stage"] == "original_incoming"
                  and i["intent_id"] == "Spend"]
-    assert len(originals) == 1, originals
-    assert originals[0]["status"] == "executed"
-    assert originals[0]["reason_code"] == "OK"
+    assert len(originals) == 2, originals
+    for original in originals:
+        assert original["status"] == "executed"
+        assert original["reason_code"] == "OK"
     # Routed legs all executed.
     routed = [i for i in intents if i["intent_stage"] == "routed_outgoing"]
     assert routed
@@ -1114,7 +1117,8 @@ async def test_v4_pop_zero_refund_ratio_emits_no_refund_intents(tmp_path):
     emit refund-kind outcomes; the pipeline therefore has no refund intent
     to route. Pipeline never synthesizes refunds on its own."""
     data = _yaml_data()
-    data["world"]["pops"][0]["refund_to_purchase_ratio"] = 0
+    for pop in data["world"]["pops"]:
+        pop["refund_to_purchase_ratio"] = 0
     cfg, _ = load_config(_write_tmp(tmp_path, data))
     eng = SimulationEngine(cfg, config_path=FIXTURE)
     eng.state_from_idle()
@@ -1416,7 +1420,8 @@ async def test_adr0003_pop_emits_two_outcomes_per_active_link_when_ratio_positiv
 async def test_adr0003_pop_emits_only_purchase_when_ratio_zero(tmp_path):
     """Pop ratio=0 → no refund outcome emitted; pipeline cannot fabricate one."""
     data = _yaml_data()
-    data["world"]["pops"][0]["refund_to_purchase_ratio"] = 0.0
+    for pop in data["world"]["pops"]:
+        pop["refund_to_purchase_ratio"] = 0.0
     cfg, _ = load_config(_write_tmp(tmp_path, data))
     eng = SimulationEngine(cfg, config_path=FIXTURE)
     eng.state_from_idle()

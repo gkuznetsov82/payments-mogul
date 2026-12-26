@@ -24,9 +24,20 @@ from datetime import date as _date_t
 from typing import Optional
 
 
+MESSAGE_KIND_FINANCIAL = "financial"
+MESSAGE_KIND_AUTHORIZATION = "authorization"
+MESSAGE_KIND_CLEARING = "clearing"
+
+
 @dataclass(frozen=True)
 class IntentContext:
-    """Spec 33 §Intent context. `upstream_*` is None on the root."""
+    """Spec 33 §Intent context (+ §Stage 2 Context additions).
+
+    `upstream_*` is None on the root. `message_kind` is set by the channel
+    (`financial` | `authorization` | `clearing`) and copied unchanged by every
+    hop; `root_tick_id` is the tick in which the Pop emitted the root, so a
+    clearing submitted in a later tick still carries it.
+    """
     root_kind: str
     pop_id: str
     instrument_vendor_id: str
@@ -35,10 +46,34 @@ class IntentContext:
     origin_product_id: str
     upstream_vendor_id: Optional[str] = None
     upstream_product_id: Optional[str] = None
+    message_kind: Optional[str] = None
+    root_tick_id: Optional[int] = None
 
     def with_upstream(self, vendor_id: str, product_id: str) -> "IntentContext":
         """Context for the next hop: everything copied, only upstream replaced."""
         return replace(self, upstream_vendor_id=vendor_id, upstream_product_id=product_id)
+
+    def with_message(self, message_kind: str, root_tick_id: Optional[int] = None) -> "IntentContext":
+        """Context for a channel message of this root (spec 33 §Channel messages)."""
+        return replace(self, message_kind=message_kind,
+                       root_tick_id=self.root_tick_id if root_tick_id is None else root_tick_id)
+
+    @property
+    def is_purchase(self) -> bool:
+        return self.root_kind == "Spend"
+
+    @property
+    def applies_friction(self) -> bool:
+        """Spec 33 §What applies to each message: friction applies to the
+        approval message of a `Spend` only (`financial` or `authorization`);
+        never to a clearing, never to any message of a `Return`."""
+        return self.is_purchase and self.message_kind != MESSAGE_KIND_CLEARING
+
+    @property
+    def moves_money(self) -> bool:
+        """`financial` and `clearing` messages move money; an authorization
+        does not. Absent kind (no channel) behaves as `financial`."""
+        return self.message_kind != MESSAGE_KIND_AUTHORIZATION
 
     @property
     def instrument(self) -> tuple[str, str]:
@@ -68,6 +103,11 @@ class IntentContext:
         if self.upstream is not None:
             fields["upstream_vendor_id"] = self.upstream_vendor_id
             fields["upstream_product_id"] = self.upstream_product_id
+        # Spec 52 §Stage 2: present on every intent of a root a channel handles.
+        if self.message_kind is not None:
+            fields["message_kind"] = self.message_kind
+        if self.root_tick_id is not None:
+            fields["root_tick_id"] = self.root_tick_id
         return fields
 
 
@@ -99,3 +139,8 @@ class TransactionIntent:
     reason_code: str = "OK"                    # OK / OK_UPSTREAM / TRANSACT_CLOSED / ...
     # Spec 33 §Intent context (ADR-0005).
     context: Optional[IntentContext] = None
+    # Spec 33 §Clearing chain / spec 52 §Stage 2: on `clearing` intents, the
+    # authorization quantity being closed (so the instrument releases a Spend
+    # hold in full even when `capture_rate < 1`). None on other messages.
+    authorized_txn_count: Optional[float] = None
+    authorized_amount: Optional[float] = None

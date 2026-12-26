@@ -8,8 +8,18 @@ questions for the pipeline executor (spec 33 §Acceptance ratio):
 
 - `own_ratio(ctx, rng)`: `0` with a reason when a gate fails, `1 - friction` for
   classes that apply transaction friction to that intent, `1` otherwise.
-- `commit_transact(count, amount)`: record the accepted quantity once the whole
-  synchronous path has been evaluated.
+- `commit_transact(ctx, count, amount, ...)`: record the accepted quantity once
+  the whole synchronous path has been evaluated.
+
+Stage 2 (spec 31 §Stage 2 contracts, spec 33 §Stage 2 — message patterns):
+
+- The channel product turns a root into channel messages according to its
+  `message_pattern`; a dual-message channel keeps open authorizations and
+  submits their clearings in a later tick (`submit_due_clearings`).
+- Counters split into authorized and successful. Friction applies to the
+  approval message of a `Spend` only; a clearing is stopped only by gates.
+- The instrument product keeps holds per Pop: an accepted `Spend`
+  authorization adds its amount, its clearing releases the authorized amount.
 
 Onboarding is unchanged: Pop -> instrument product, outside the pipeline.
 """
@@ -22,7 +32,12 @@ from typing import Optional
 
 from engine.config.models import ProductConfig
 from engine.numeric import round_amount, round_count
-from engine.pipeline.intents import IntentContext
+from engine.pipeline.intents import (
+    MESSAGE_KIND_AUTHORIZATION,
+    MESSAGE_KIND_CLEARING,
+    MESSAGE_KIND_FINANCIAL,
+    IntentContext,
+)
 
 
 # Reason codes (spec 50 §Runtime reason codes introduced + existing gate codes).
@@ -35,6 +50,9 @@ REASON_CHANNEL_INSTRUMENT_NOT_ACCEPTED = "CHANNEL_INSTRUMENT_NOT_ACCEPTED"
 REASON_POP_SPEND_REQUIRES_CHANNEL = "POP_SPEND_REQUIRES_CHANNEL"
 REASON_UNSUPPORTED_ROOT_INTENT = "UNSUPPORTED_ROOT_INTENT"
 
+SINGLE_MESSAGE = "single_message"
+DUAL_MESSAGE = "dual_message"
+
 
 @dataclass
 class OnboardDecisionResult:
@@ -46,17 +64,44 @@ class OnboardDecisionResult:
 @dataclass
 class TransactDecisionResult:
     """Spec 31 §VendorAgent (channel-directed): successful count/amount are the
-    accepted quantity for the whole synchronous path."""
+    accepted quantity for the whole synchronous path. Under `dual_message`
+    that is the authorized quantity (spec 31 §Stage 2 §VendorAgent).
+    `message_pattern` is the channel's pattern, for the Pop's outcome."""
     successful_txn_count: float
     failed_txn_count: float
     successful_total_amount: float
     failed_total_amount: float
     reason_code: str
+    message_pattern: Optional[str] = None
 
     @classmethod
     def rejected(cls, requested_txn_count: float, requested_total_amount: float,
-                 reason_code: str) -> "TransactDecisionResult":
-        return cls(0.0, float(requested_txn_count), 0.0, float(requested_total_amount), reason_code)
+                 reason_code: str, message_pattern: Optional[str] = None) -> "TransactDecisionResult":
+        return cls(0.0, float(requested_txn_count), 0.0, float(requested_total_amount),
+                   reason_code, message_pattern)
+
+
+@dataclass
+class OpenAuthorization:
+    """Spec 31 §SinkChannelProduct (Stage 2) — open authorization state: one
+    record per authorized root: context, authorized quantity, due tick."""
+    root_intent_id: str
+    ctx: IntentContext                 # message_kind=authorization, root_tick_id set
+    authorized_txn_count: float
+    authorized_amount: float
+    capture_due_tick: int
+
+    @property
+    def is_purchase(self) -> bool:
+        return self.ctx.root_kind == "Spend"
+
+    def submission_key(self) -> tuple:
+        """Spec 33 §Stage 2 Determinism: clearing submissions within one
+        channel are ordered by root_tick_id, pop_id, instrument vendor_id,
+        instrument product_id, then Spend before Return."""
+        return (self.ctx.root_tick_id or 0, self.ctx.pop_id,
+                self.ctx.instrument_vendor_id, self.ctx.instrument_product_id,
+                0 if self.is_purchase else 1)
 
 
 class GenericProduct:
@@ -76,8 +121,13 @@ class GenericProduct:
         self.accepting_onboard = accepting_onboard
         self.accepting_transact = accepting_transact
         self.onboarded_pop_count: float = 0.0
+        # Spec 31 §Stage 2 §All product classes: successful counters count
+        # money-moving messages of a Spend (financial, clearing); authorized
+        # counters count Spend authorizations. No message of a Return counts.
         self.successful_transact_count: float = 0.0
         self.successful_transact_amount: float = 0.0
+        self.authorized_transact_count: float = 0.0
+        self.authorized_transact_amount: float = 0.0
         # v3_runtime pipeline binding (spec 40 §pipeline + product_class).
         self.cfg_profile_id: str | None = cfg.pipeline_profile_id
         self.cfg_role_bindings = cfg.pipeline_role_bindings
@@ -95,6 +145,10 @@ class GenericProduct:
 
     def open_transacting(self) -> None:
         self.accepting_transact = True
+
+    @property
+    def key(self) -> tuple[str, str]:
+        return (self.owner_vendor_id, self.product_id)
 
     # ------------------------------------------------------------------ onboarding (unchanged)
 
@@ -130,24 +184,35 @@ class GenericProduct:
 
     def own_ratio(self, ctx: IntentContext, rng: random.Random) -> tuple[float, str]:
         """Spec 33 §Acceptance ratio: `0` + reason when a gate fails, else the
-        class's acceptance for this intent. Draws friction at most once per call."""
+        class's acceptance for this intent. Draws friction at most once per
+        call, and never for a clearing or a Return (spec 33 §What applies to
+        each message)."""
         reason = self.gate_reason()
         if reason is not None:
             return 0.0, reason
+        if not ctx.applies_friction:
+            return 1.0, "OK"
         return self._acceptance(ctx, rng), "OK"
 
     def _acceptance(self, ctx: IntentContext, rng: random.Random) -> float:
+        """Acceptance for the approval message of a Spend. Classes with
+        transaction friction draw it here."""
         return 1.0
 
-    def commit_transact(self, ctx: IntentContext, count: float, amount: float) -> None:
+    def commit_transact(self, ctx: IntentContext, count: float, amount: float,
+                        authorized_amount: float = 0.0) -> None:
         """Record the path's accepted quantity (spec 33 §One quantity on the
-        whole path). Transact counters count `Spend`; a `Return` moves money
-        through the profile stages but is not a purchase (spec 31 Stage 2
-        confirms: no message of a Return changes a transact counter)."""
-        if ctx.root_kind != "Spend":
+        whole path) in the counter the message kind selects (spec 33 §What
+        applies to each message). `authorized_amount` is set on a clearing: the
+        authorization it closes. No message of a Return changes a counter."""
+        if not ctx.is_purchase:
             return
-        self.successful_transact_count += float(count)
-        self.successful_transact_amount += float(amount)
+        if ctx.message_kind == MESSAGE_KIND_AUTHORIZATION:
+            self.authorized_transact_count += float(count)
+            self.authorized_transact_amount += float(amount)
+        else:
+            self.successful_transact_count += float(count)
+            self.successful_transact_amount += float(amount)
 
     def snapshot(self,
                  count_mode: str = "half_up",
@@ -163,6 +228,8 @@ class GenericProduct:
             "onboarded_pop_count": round_count(self.onboarded_pop_count, count_mode),
             "successful_transact_count": round_count(self.successful_transact_count, count_mode),
             "successful_transact_amount": round_amount(self.successful_transact_amount, amount_scale_dp, amount_mode),
+            "authorized_transact_count": round_count(self.authorized_transact_count, count_mode),
+            "authorized_transact_amount": round_amount(self.authorized_transact_amount, amount_scale_dp, amount_mode),
         }
 
 
@@ -183,12 +250,15 @@ class _FrictionMixin:
 
 
 class RetailPaymentCardPrepaid(_FrictionMixin, GenericProduct):
-    """Instrument product (spec 31 §RetailPayment-Card-Prepaid, channel-directed).
+    """Instrument product (spec 31 §RetailPayment-Card-Prepaid, Stage 2).
 
     - Pops onboard to it and pay with it; it receives no Pop-origin spend.
     - Adjudicates intents that reach it from upstream: gates apply to every
-      intent, `transaction_friction` is drawn and applied when `root_kind` is
-      `Spend`, no friction on `Return`.
+      intent; `transaction_friction` is drawn and applied on `authorization`
+      and `financial` messages of a `Spend`, never on a clearing or a Return.
+    - Holds per Pop: an accepted Spend authorization adds its authorized
+      amount; its clearing subtracts the authorized amount it closes. Holds
+      are product state, not a value container (ADR-0005 decision 20).
     """
 
     def __init__(
@@ -200,15 +270,43 @@ class RetailPaymentCardPrepaid(_FrictionMixin, GenericProduct):
     ) -> None:
         super().__init__(cfg, owner_vendor_id, accepting_onboard, accepting_transact)
         self._init_friction(cfg)
+        self._holds: dict[str, float] = {}
 
     def _apply_onboard_friction(self, requested: float, rng: random.Random) -> float:
         friction = rng.uniform(self._ob_min, self._ob_max)
         return requested * (1.0 - friction)
 
     def _acceptance(self, ctx: IntentContext, rng: random.Random) -> float:
-        if ctx.root_kind == "Spend":
-            return 1.0 - self._draw_transaction_friction(rng)
-        return 1.0
+        return 1.0 - self._draw_transaction_friction(rng)
+
+    @property
+    def held_amount(self) -> float:
+        return sum(self._holds.values())
+
+    def held_for_pop(self, pop_id: str) -> float:
+        return self._holds.get(pop_id, 0.0)
+
+    def commit_transact(self, ctx: IntentContext, count: float, amount: float,
+                        authorized_amount: float = 0.0) -> None:
+        super().commit_transact(ctx, count, amount, authorized_amount)
+        if not ctx.is_purchase or ctx.instrument != self.key:
+            return
+        if ctx.message_kind == MESSAGE_KIND_AUTHORIZATION:
+            self._holds[ctx.pop_id] = self._holds.get(ctx.pop_id, 0.0) + float(amount)
+        elif ctx.message_kind == MESSAGE_KIND_CLEARING:
+            remaining = self._holds.get(ctx.pop_id, 0.0) - float(authorized_amount)
+            if remaining <= 1e-9:
+                self._holds.pop(ctx.pop_id, None)
+            else:
+                self._holds[ctx.pop_id] = remaining
+
+    def snapshot(self,
+                 count_mode: str = "half_up",
+                 amount_scale_dp: int = 2,
+                 amount_mode: str = "half_up") -> dict:
+        snap = super().snapshot(count_mode, amount_scale_dp, amount_mode)
+        snap["held_amount"] = round_amount(self.held_amount, amount_scale_dp, amount_mode)
+        return snap
 
 
 class SinkProduct(GenericProduct):
@@ -233,13 +331,18 @@ class SinkProduct(GenericProduct):
 
 class SinkChannelProduct(_FrictionMixin, SinkProduct):
     """Pop-facing acceptance channel (spec 31 §SinkChannelProduct, ADR-0005
-    decision 15).
+    decision 15; Stage 2 contracts, decisions 16–18).
 
     - Accepts Pop-origin `Spend` and `Return` when the instrument's product
       class is listed in `accepted_instrument_classes`.
     - Rejects onboarding (a Pop holds no relationship stock with a channel).
     - Own ratio is 1 when its gates are open; optional `transaction_friction`
-      models acceptance failures at the channel and applies to `Spend` only.
+      models acceptance failures at the channel on the approval message of a
+      `Spend` only.
+    - `message_pattern` decides how a root becomes channel messages. Under
+      `dual_message` the channel records an open authorization per accepted
+      root and submits its clearing `capture_delay_days` ticks later. Capture
+      is the channel's decision; a Pop never asks for it.
     """
 
     def __init__(
@@ -254,6 +357,11 @@ class SinkChannelProduct(_FrictionMixin, SinkProduct):
         self.accepted_instrument_classes: tuple[str, ...] = tuple(
             cfg.accepted_instrument_classes or ()
         )
+        self.message_pattern: str = cfg.message_pattern or SINGLE_MESSAGE
+        self.capture_delay_days: int = int(cfg.capture_delay_days or 0)
+        self.capture_rate: float = cfg.effective_capture_rate
+        # root_intent_id -> OpenAuthorization (spec 31 §SinkChannelProduct state).
+        self._open_authorizations: dict[str, OpenAuthorization] = {}
 
     def accepts_instrument_class(self, instrument_class: str) -> bool:
         return instrument_class in self.accepted_instrument_classes
@@ -266,9 +374,71 @@ class SinkChannelProduct(_FrictionMixin, SinkProduct):
         return None
 
     def _acceptance(self, ctx: IntentContext, rng: random.Random) -> float:
-        if ctx.root_kind == "Spend" and self._has_tx_friction:
+        if self._has_tx_friction:
             return 1.0 - self._draw_transaction_friction(rng)
         return 1.0
+
+    # ------------------------------------------------------------------ channel messages (Stage 2)
+
+    @property
+    def is_dual_message(self) -> bool:
+        return self.message_pattern == DUAL_MESSAGE
+
+    def approval_message(self, root_kind: str) -> tuple[str, str]:
+        """Spec 33 §Channel messages: the `(message id, message kind)` the
+        channel produces for a root in the tick of the root."""
+        if self.is_dual_message:
+            return f"{root_kind}-Authorization", MESSAGE_KIND_AUTHORIZATION
+        return root_kind, MESSAGE_KIND_FINANCIAL
+
+    @staticmethod
+    def clearing_message(root_kind: str) -> tuple[str, str]:
+        return f"{root_kind}-Clearing", MESSAGE_KIND_CLEARING
+
+    def record_authorization(self, root_intent_id: str, ctx: IntentContext,
+                             authorized_txn_count: float, authorized_amount: float) -> OpenAuthorization:
+        """Spec 33 §Authorization chain: the channel records an open
+        authorization with `capture_due_tick = root_tick_id + capture_delay_days`."""
+        auth = OpenAuthorization(
+            root_intent_id=root_intent_id,
+            ctx=ctx,
+            authorized_txn_count=float(authorized_txn_count),
+            authorized_amount=float(authorized_amount),
+            capture_due_tick=int(ctx.root_tick_id or 0) + self.capture_delay_days,
+        )
+        self._open_authorizations[root_intent_id] = auth
+        return auth
+
+    def close_authorization(self, root_intent_id: str) -> None:
+        self._open_authorizations.pop(root_intent_id, None)
+
+    def due_authorizations(self, tick_id: int) -> list[OpenAuthorization]:
+        """Open authorizations whose clearing is due, in submission order
+        (spec 33 §Stage 2 Determinism)."""
+        return sorted((a for a in self._open_authorizations.values()
+                       if a.capture_due_tick <= tick_id),
+                      key=OpenAuthorization.submission_key)
+
+    def cleared_quantity(self, auth: OpenAuthorization) -> tuple[float, float]:
+        """Spec 33 §Clearing chain quantity: a Spend clears authorized ×
+        `capture_rate`; a Return clears the authorized quantity in full."""
+        if auth.is_purchase:
+            return (auth.authorized_txn_count * self.capture_rate,
+                    auth.authorized_amount * self.capture_rate)
+        return auth.authorized_txn_count, auth.authorized_amount
+
+    def submit_due_clearings(self, tick_id: int, submit) -> None:
+        """Spec 31 §SinkChannelProduct `SubmitDueClearings()`: for each open
+        authorization with `capture_due_tick <= tick_id`, submit one clearing
+        chain through `submit(auth) -> bool`; close the record when the chain
+        is accepted, keep it open otherwise (retried next tick)."""
+        for auth in self.due_authorizations(tick_id):
+            if submit(auth):
+                self.close_authorization(auth.root_intent_id)
+
+    @property
+    def open_authorizations(self) -> list[OpenAuthorization]:
+        return list(self._open_authorizations.values())
 
     def snapshot(self,
                  count_mode: str = "half_up",
@@ -276,6 +446,20 @@ class SinkChannelProduct(_FrictionMixin, SinkProduct):
                  amount_mode: str = "half_up") -> dict:
         snap = super().snapshot(count_mode, amount_scale_dp, amount_mode)
         snap["accepted_instrument_classes"] = list(self.accepted_instrument_classes)
+        # Spec 52 §Stage 2 channel product fields.
+        purchases = [a for a in self._open_authorizations.values() if a.is_purchase]
+        refunds = [a for a in self._open_authorizations.values() if not a.is_purchase]
+        snap["message_pattern"] = self.message_pattern
+        snap["capture_delay_days"] = self.capture_delay_days if self.is_dual_message else None
+        snap["capture_rate"] = self.capture_rate if self.is_dual_message else None
+        snap["open_authorization_count"] = round_count(
+            sum(a.authorized_txn_count for a in purchases), count_mode)
+        snap["open_authorization_amount"] = round_amount(
+            sum(a.authorized_amount for a in purchases), amount_scale_dp, amount_mode)
+        snap["open_refund_authorization_count"] = round_count(
+            sum(a.authorized_txn_count for a in refunds), count_mode)
+        snap["open_refund_authorization_amount"] = round_amount(
+            sum(a.authorized_amount for a in refunds), amount_scale_dp, amount_mode)
         return snap
 
 

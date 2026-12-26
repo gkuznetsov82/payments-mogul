@@ -1,11 +1,13 @@
 config_version: "v0"
 
-# Default server config (engine/api/server.py). ADR-0005 Stage 1 topology:
+# Default server config (engine/api/server.py). ADR-0005 Stage 2 topology:
 #   Pop --Spend / Return--> Channel --> Acquirer --> Scheme --> Processor --> Issuer
-# The Pop spends at a Rest-of-World merchant channel with the prepaid card it
-# holds; the spend reaches the issuer through acquirer, scheme and processor
-# as one synchronous same-day clearing chain (spec 33 §Channel-directed spend
-# and chained routing, spec 40 §Stage 1 example).
+# The Pop spends at a Rest-of-World dual-message merchant channel with the
+# prepaid card it holds. In the tick of the spend an authorization chain
+# reaches the issuer through acquirer, scheme and processor, decides the
+# spend and reserves the money (hold); one tick later the channel submits the
+# clearing chain, which moves the money and accrues the scheme and processor
+# charges (spec 33 §Stage 2 — message patterns, spec 40 §Stage 2).
 
 scenario:
   id: "prototype_vendor_pop_v1"
@@ -35,11 +37,23 @@ pipeline:
   pipeline_schema_version: "v3_runtime"
   pipeline_profiles:
 
-    # Merchant channel (Rest-of-World). Receives Spend / Return from Pops and
-    # forwards them to its acquirer (bound role: fixed by contract).
+    # Merchant channel (Rest-of-World). A dual-message channel (Stage 2): the
+    # Pop's Spend / Return become Spend-Authorization / Return-Authorization in
+    # the tick of the root and Spend-Clearing / Return-Clearing
+    # capture_delay_days later. The profile is matched against those message
+    # ids and forwards each to the acquirer (bound role: fixed by contract).
     - pipeline_profile_id: "card_acceptance_pipeline"
       transaction_intents:
-        - intent_id: "Spend"
+        - intent_id: "Spend-Authorization"
+          destinations:
+            - destination_role: "acquirer_product"
+              outgoing_intent_id: "Purchase-Authorization-Acquirer"
+              value_date_policy: "same_day"
+              value_date_offset_days: 0
+              amount_basis: "transaction_intent_amount"
+              currency_mode: "inherit"
+              routing_completion_mode: "synchronous"
+        - intent_id: "Spend-Clearing"
           destinations:
             - destination_role: "acquirer_product"
               outgoing_intent_id: "Purchase-Presentment"
@@ -48,7 +62,16 @@ pipeline:
               amount_basis: "transaction_intent_amount"
               currency_mode: "inherit"
               routing_completion_mode: "synchronous"
-        - intent_id: "Return"
+        - intent_id: "Return-Authorization"
+          destinations:
+            - destination_role: "acquirer_product"
+              outgoing_intent_id: "Refund-Authorization-Acquirer"
+              value_date_policy: "same_day"
+              value_date_offset_days: 0
+              amount_basis: "transaction_intent_amount"
+              currency_mode: "inherit"
+              routing_completion_mode: "synchronous"
+        - intent_id: "Return-Clearing"
           destinations:
             - destination_role: "acquirer_product"
               outgoing_intent_id: "Refund-Presentment"
@@ -61,6 +84,24 @@ pipeline:
     # Acquirer (Rest-of-World). Routes to the scheme of the instrument.
     - pipeline_profile_id: "acquiring_pipeline"
       transaction_intents:
+        - intent_id: "Purchase-Authorization-Acquirer"
+          destinations:
+            - destination_role: "ctx.instrument.scheme_access_product"
+              outgoing_intent_id: "Purchase-Authorization-Scheme"
+              value_date_policy: "same_day"
+              value_date_offset_days: 0
+              amount_basis: "transaction_intent_amount"
+              currency_mode: "inherit"
+              routing_completion_mode: "synchronous"
+        - intent_id: "Refund-Authorization-Acquirer"
+          destinations:
+            - destination_role: "ctx.instrument.scheme_access_product"
+              outgoing_intent_id: "Refund-Authorization-Scheme"
+              value_date_policy: "same_day"
+              value_date_offset_days: 0
+              amount_basis: "transaction_intent_amount"
+              currency_mode: "inherit"
+              routing_completion_mode: "synchronous"
         - intent_id: "Purchase-Presentment"
           destinations:
             - destination_role: "ctx.instrument.scheme_access_product"
@@ -84,6 +125,24 @@ pipeline:
     # the issuer through ctx.instrument (one profile serves any issuer).
     - pipeline_profile_id: "scheme_access_pipeline"
       transaction_intents:
+        - intent_id: "Purchase-Authorization-Scheme"
+          destinations:
+            - destination_role: "ctx.instrument.processor_services_product"
+              outgoing_intent_id: "Purchase-Authorization-Processor"
+              value_date_policy: "same_day"
+              value_date_offset_days: 0
+              amount_basis: "transaction_intent_amount"
+              currency_mode: "inherit"
+              routing_completion_mode: "synchronous"
+        - intent_id: "Refund-Authorization-Scheme"
+          destinations:
+            - destination_role: "ctx.instrument.processor_services_product"
+              outgoing_intent_id: "Refund-Authorization-Processor"
+              value_date_policy: "same_day"
+              value_date_offset_days: 0
+              amount_basis: "transaction_intent_amount"
+              currency_mode: "inherit"
+              routing_completion_mode: "synchronous"
         - intent_id: "Purchase-Clearing-Scheme"
           destinations:
             - destination_role: "ctx.instrument.processor_services_product"
@@ -191,6 +250,24 @@ pipeline:
     # Processor (sink). In the path: hands the intent to the issuer; bills the issuer.
     - pipeline_profile_id: "processor_services_pipeline"
       transaction_intents:
+        - intent_id: "Purchase-Authorization-Processor"
+          destinations:
+            - destination_role: "ctx.instrument"
+              outgoing_intent_id: "Purchase-Authorization-Issuer"
+              value_date_policy: "same_day"
+              value_date_offset_days: 0
+              amount_basis: "transaction_intent_amount"
+              currency_mode: "inherit"
+              routing_completion_mode: "synchronous"
+        - intent_id: "Refund-Authorization-Processor"
+          destinations:
+            - destination_role: "ctx.instrument"
+              outgoing_intent_id: "Refund-Authorization-Issuer"
+              value_date_policy: "same_day"
+              value_date_offset_days: 0
+              amount_basis: "transaction_intent_amount"
+              currency_mode: "inherit"
+              routing_completion_mode: "synchronous"
         - intent_id: "Purchase-Clearing-Processor"
           destinations:
             - destination_role: "ctx.instrument"
@@ -245,9 +322,11 @@ pipeline:
       settlement_payment_policies: []
       ledger_value_container_map: []
 
-    # Issuer (Vendor Alpha, prepaid card). Terminal for both clearing intents:
-    # it declares no transaction_intents. Customer-funds movement and the
-    # cardholder fee are triggered by the intent that arrives from the processor.
+    # Issuer (Vendor Alpha, prepaid card). Terminal for authorizations and
+    # clearings alike: it declares no transaction_intents. Customer-funds
+    # movement and the cardholder fee are triggered by the clearing intent
+    # that arrives from the processor (Purchase-Clearing-Issuer /
+    # Refund-Clearing-Issuer); an authorization only reserves (hold).
     - pipeline_profile_id: "prepaid_card_pipeline"
       transaction_intents: []
       ledger_construction:
@@ -374,6 +453,13 @@ world:
           product_label: "Card Acceptance"
           product_class: "SinkChannelProduct"
           accepted_instrument_classes: ["RetailPayment-Card-Prepaid"]
+          # Stage 2 (spec 40 §Stage 2): card acceptance is dual message. The
+          # authorization is answered the day of the spend; the clearing
+          # follows one tick later and moves the money. Capture is the
+          # channel's decision (ADR-0005 decision 18).
+          message_pattern: "dual_message"
+          capture_delay_days: 1
+          capture_rate: 1.0
           pipeline_profile_id: "card_acceptance_pipeline"
           pipeline_role_bindings:
             entity_roles:

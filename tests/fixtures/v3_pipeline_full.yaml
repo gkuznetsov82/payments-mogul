@@ -1,8 +1,11 @@
 config_version: "v0"
 
-# Hermetic pipeline test fixture: ADR-0005 Stage 1 topology with no pacing,
-# zero friction and distinct invoice issue vs payment due dates.
-#   Pop --Spend / Return--> Channel --> Acquirer --> Scheme --> Processor --> Issuer
+# Hermetic pipeline test fixture: ADR-0005 Stage 2 topology with no pacing,
+# zero friction and distinct invoice issue vs payment due dates. Two channels
+# share one profile that carries all six channel message entries:
+#   pop_main --Spend / Return--> card channel (dual_message, capture_delay_days 1)
+#   pop_qr   --Spend / Return--> QR channel   (single_message)
+# Both route Channel --> Acquirer --> Scheme --> Processor --> Issuer.
 
 scenario:
   id: "prototype_vendor_pop_v1"
@@ -30,7 +33,9 @@ pipeline:
   pipeline_schema_version: "v3_runtime"
   pipeline_profiles:
 
-    # Merchant channel (Rest-of-World).
+    # Merchant channels (Rest-of-World). One profile for both patterns: the
+    # single-message channel matches Spend / Return, the dual-message channel
+    # matches the four reserved message ids (spec 40 §Stage 2).
     - pipeline_profile_id: "card_acceptance_pipeline"
       transaction_intents:
         - intent_id: "Spend"
@@ -51,10 +56,64 @@ pipeline:
               amount_basis: "transaction_intent_amount"
               currency_mode: "inherit"
               routing_completion_mode: "synchronous"
+        - intent_id: "Spend-Authorization"
+          destinations:
+            - destination_role: "acquirer_product"
+              outgoing_intent_id: "Purchase-Authorization-Acquirer"
+              value_date_policy: "same_day"
+              value_date_offset_days: 0
+              amount_basis: "transaction_intent_amount"
+              currency_mode: "inherit"
+              routing_completion_mode: "synchronous"
+        - intent_id: "Spend-Clearing"
+          destinations:
+            - destination_role: "acquirer_product"
+              outgoing_intent_id: "Purchase-Presentment"
+              value_date_policy: "same_day"
+              value_date_offset_days: 0
+              amount_basis: "transaction_intent_amount"
+              currency_mode: "inherit"
+              routing_completion_mode: "synchronous"
+        - intent_id: "Return-Authorization"
+          destinations:
+            - destination_role: "acquirer_product"
+              outgoing_intent_id: "Refund-Authorization-Acquirer"
+              value_date_policy: "same_day"
+              value_date_offset_days: 0
+              amount_basis: "transaction_intent_amount"
+              currency_mode: "inherit"
+              routing_completion_mode: "synchronous"
+        - intent_id: "Return-Clearing"
+          destinations:
+            - destination_role: "acquirer_product"
+              outgoing_intent_id: "Refund-Presentment"
+              value_date_policy: "same_day"
+              value_date_offset_days: 0
+              amount_basis: "transaction_intent_amount"
+              currency_mode: "inherit"
+              routing_completion_mode: "synchronous"
 
     # Acquirer (Rest-of-World).
     - pipeline_profile_id: "acquiring_pipeline"
       transaction_intents:
+        - intent_id: "Purchase-Authorization-Acquirer"
+          destinations:
+            - destination_role: "ctx.instrument.scheme_access_product"
+              outgoing_intent_id: "Purchase-Authorization-Scheme"
+              value_date_policy: "same_day"
+              value_date_offset_days: 0
+              amount_basis: "transaction_intent_amount"
+              currency_mode: "inherit"
+              routing_completion_mode: "synchronous"
+        - intent_id: "Refund-Authorization-Acquirer"
+          destinations:
+            - destination_role: "ctx.instrument.scheme_access_product"
+              outgoing_intent_id: "Refund-Authorization-Scheme"
+              value_date_policy: "same_day"
+              value_date_offset_days: 0
+              amount_basis: "transaction_intent_amount"
+              currency_mode: "inherit"
+              routing_completion_mode: "synchronous"
         - intent_id: "Purchase-Presentment"
           destinations:
             - destination_role: "ctx.instrument.scheme_access_product"
@@ -79,6 +138,24 @@ pipeline:
     # invoice_issue_date (next working day) differs from payment_due_date (+2).
     - pipeline_profile_id: "scheme_access_pipeline"
       transaction_intents:
+        - intent_id: "Purchase-Authorization-Scheme"
+          destinations:
+            - destination_role: "ctx.instrument.processor_services_product"
+              outgoing_intent_id: "Purchase-Authorization-Processor"
+              value_date_policy: "same_day"
+              value_date_offset_days: 0
+              amount_basis: "transaction_intent_amount"
+              currency_mode: "inherit"
+              routing_completion_mode: "synchronous"
+        - intent_id: "Refund-Authorization-Scheme"
+          destinations:
+            - destination_role: "ctx.instrument.processor_services_product"
+              outgoing_intent_id: "Refund-Authorization-Processor"
+              value_date_policy: "same_day"
+              value_date_offset_days: 0
+              amount_basis: "transaction_intent_amount"
+              currency_mode: "inherit"
+              routing_completion_mode: "synchronous"
         - intent_id: "Purchase-Clearing-Scheme"
           destinations:
             - destination_role: "ctx.instrument.processor_services_product"
@@ -163,6 +240,24 @@ pipeline:
     # Processor (sink).
     - pipeline_profile_id: "processor_services_pipeline"
       transaction_intents:
+        - intent_id: "Purchase-Authorization-Processor"
+          destinations:
+            - destination_role: "ctx.instrument"
+              outgoing_intent_id: "Purchase-Authorization-Issuer"
+              value_date_policy: "same_day"
+              value_date_offset_days: 0
+              amount_basis: "transaction_intent_amount"
+              currency_mode: "inherit"
+              routing_completion_mode: "synchronous"
+        - intent_id: "Refund-Authorization-Processor"
+          destinations:
+            - destination_role: "ctx.instrument"
+              outgoing_intent_id: "Refund-Authorization-Issuer"
+              value_date_policy: "same_day"
+              value_date_offset_days: 0
+              amount_basis: "transaction_intent_amount"
+              currency_mode: "inherit"
+              routing_completion_mode: "synchronous"
         - intent_id: "Purchase-Clearing-Processor"
           destinations:
             - destination_role: "ctx.instrument"
@@ -325,11 +420,30 @@ world:
           product_label: "Card Acceptance"
           product_class: "SinkChannelProduct"
           accepted_instrument_classes: ["RetailPayment-Card-Prepaid"]
+          message_pattern: "dual_message"
+          capture_delay_days: 1
+          capture_rate: 1.0
           pipeline_profile_id: "card_acceptance_pipeline"
           pipeline_role_bindings:
             entity_roles:
               self_agent: { agent_id: "vendor_merchants_row" }
               self_product: { product_id: "prod_card_acceptance" }
+              acquirer_product: { product_id: "prod_acquiring" }
+            default_product_role: "self_product"
+    - vendor_id: "vendor_qr_row"
+      vendor_label: "QR Merchants (RoTW)"
+      operational: true
+      products:
+        - product_id: "prod_qr_acceptance"
+          product_label: "QR Acceptance"
+          product_class: "SinkChannelProduct"
+          accepted_instrument_classes: ["RetailPayment-Card-Prepaid"]
+          message_pattern: "single_message"
+          pipeline_profile_id: "card_acceptance_pipeline"
+          pipeline_role_bindings:
+            entity_roles:
+              self_agent: { agent_id: "vendor_qr_row" }
+              self_product: { product_id: "prod_qr_acceptance" }
               acquirer_product: { product_id: "prod_acquiring" }
             default_product_role: "self_product"
     - vendor_id: "vendor_acquirer_row"
@@ -391,6 +505,28 @@ world:
       channel_links:
         - vendor_id: "vendor_merchants_row"
           product_id: "prod_card_acceptance"
+          known: true
+          spend_share: 1.0
+    # A second, smaller Pop that spends with the same card at the
+    # single-message QR channel, so the fixture covers both patterns.
+    - pop_id: "pop_qr"
+      pop_label: "QR Pop Segment"
+      pop_count: 2000
+      daily_onboard: 0.05
+      daily_active: 0.40
+      daily_transact_count: 1.0
+      daily_transact_amount:
+        amount: 10.0
+        currency: "USD"
+      refund_to_purchase_ratio: 0.01
+      product_links:
+        - vendor_id: "vendor_alpha"
+          product_id: "prod_prepaid_alpha"
+          known: true
+          onboarded_count: 0
+      channel_links:
+        - vendor_id: "vendor_qr_row"
+          product_id: "prod_qr_acceptance"
           known: true
           spend_share: 1.0
 

@@ -1,17 +1,29 @@
-"""Pipeline executor — v3_runtime semantics under ADR-0005.
+"""Pipeline executor — v3_runtime semantics under ADR-0005 (Stages 1 and 2).
 
 Routing (spec 33 §Channel-directed spend and chained routing) runs
-synchronously inside the Pop's `Transact()` call: `route_root` evaluates the
-whole synchronous path of a Pop-emitted root (`Spend` / `Return`) depth-first,
-computes the acceptance ratio, then commits one accepted quantity on every
-product of the path and runs each product's stages in post-order. Fees,
-settlement demands, postings and transfers keep their v4 semantics
-(aggregated invoices by issue date, transfer-backed settlement, operator
-holds and pay-now).
+synchronously inside the Pop's `Transact()` call: `route_root` turns a
+Pop-emitted root (`Spend` / `Return`) into the channel's approval message
+(spec 33 §Channel messages), evaluates the whole synchronous path of that
+message depth-first, computes the acceptance ratio, then commits one accepted
+quantity on every product of the path and runs each product's stages in
+post-order. Fees, settlement demands, postings and transfers keep their v4
+semantics (aggregated invoices by issue date, transfer-backed settlement,
+operator holds and pay-now).
+
+Stage 2 (spec 33 §Stage 2 — message patterns): at a `dual_message` channel the
+approval message is an authorization that decides the root and moves no money;
+the channel keeps an open authorization and `route_clearing` submits its
+clearing chain `capture_delay_days` ticks later, from the vendor's
+`Transact()`, before any Pop transacts. A clearing is stopped only by gates
+and makes no pseudo-random draw.
 
 Asynchronous legs carry their parent's accepted quantity, are emitted as
 `pending` on the origin tick and resolve on or after their value date without
 ever changing the already-resolved root.
+
+Without an executable pipeline (`pipeline_schema_version != v3_runtime`, or no
+`pipeline` section) the executor still runs: every product is the terminal for
+every intent (spec 33 §Chained routing), and no pipeline event is emitted.
 """
 
 from __future__ import annotations
@@ -21,7 +33,12 @@ from dataclasses import dataclass, field, replace
 from datetime import date as _date_t
 from typing import Callable, Optional
 
-from engine.agents.product import GenericProduct, TransactDecisionResult
+from engine.agents.product import (
+    GenericProduct,
+    OpenAuthorization,
+    SinkChannelProduct,
+    TransactDecisionResult,
+)
 from engine.calendars.calendar import Calendar
 from engine.config.models import (
     AssetTransferRuleConfig,
@@ -37,7 +54,12 @@ from engine.config.models import (
 from engine.numeric import round_amount, round_count
 from engine.pipeline.balances import ContainerBalanceStore
 from engine.pipeline.fees import FeeAccrual
-from engine.pipeline.intents import IntentContext, TransactionIntent
+from engine.pipeline.intents import (
+    MESSAGE_KIND_AUTHORIZATION,
+    MESSAGE_KIND_CLEARING,
+    IntentContext,
+    TransactionIntent,
+)
 from engine.pipeline.invoices import (
     InvoiceEvent,
     SettlementDemandAccrual,
@@ -247,10 +269,30 @@ class PipelineExecutor:
         # `begin_tick`; falls back to the model's step counter.
         self._tick_id: Optional[int] = None
         self._simulation_date: Optional[_date_t] = None
+        # Spec 52 §Stage 2 `tick_committed` summary: authorized and cleared
+        # totals of the tick, for purchases and for refunds. Reset by
+        # `begin_tick`; summed at the origin channel on acceptance.
+        self.tick_totals: dict[str, float] = self._empty_totals()
         # Spec 40 §Container balance handling: balance store with opening
         # balances from pipeline_role_bindings.value_container_balances.
         self.balance_store = ContainerBalanceStore()
-        self._register_opening_balances()
+        if self.is_runtime:
+            self._register_opening_balances()
+
+    @staticmethod
+    def _empty_totals() -> dict[str, float]:
+        return {
+            "spend_authorized_count": 0.0, "spend_authorized_amount": 0.0,
+            "spend_cleared_count": 0.0, "spend_cleared_amount": 0.0,
+            "return_authorized_count": 0.0, "return_authorized_amount": 0.0,
+            "return_cleared_count": 0.0, "return_cleared_amount": 0.0,
+        }
+
+    def _tally(self, ctx: IntentContext, count: float, amount: float) -> None:
+        side = "spend" if ctx.is_purchase else "return"
+        step = "authorized" if ctx.message_kind == MESSAGE_KIND_AUTHORIZATION else "cleared"
+        self.tick_totals[f"{side}_{step}_count"] += float(count)
+        self.tick_totals[f"{side}_{step}_amount"] += float(amount)
 
     # ------------------------------------------------------------------ opening balances
 
@@ -324,7 +366,9 @@ class PipelineExecutor:
 
     @staticmethod
     def _index_profiles(cfg: PrototypeConfig) -> dict[str, PipelineProfileConfig]:
-        if cfg.pipeline is None:
+        """Profiles are executable only under `v3_runtime` (ADR-0002 gating);
+        otherwise every product is terminal and no stage runs."""
+        if not cfg_pipeline_runtime(cfg):
             return {}
         return {p.pipeline_profile_id: p for p in cfg.pipeline.pipeline_profiles}
 
@@ -338,16 +382,21 @@ class PipelineExecutor:
         """Called by the engine before `model.step()` for the tick about to run.
 
         Fixes the tick context for routing performed inside `Transact()`,
-        promotes due balance deltas, and resolves async legs from earlier
-        ticks before any new root is processed (spec 52 §Ordering requirement:
-        cross-tick resolution is observable at the top of the tick stream).
+        resets the tick totals, promotes due balance deltas, and resolves
+        async legs from earlier ticks before any new root is processed (spec
+        52 §Ordering requirement: cross-tick resolution is observable at the
+        top of the tick stream).
         """
         self._tick_id = tick_id
         self._simulation_date = simulation_date
+        self.tick_totals = self._empty_totals()
         if not self.is_runtime:
             return
         self.balance_store.apply_due_deltas(simulation_date)
         self._resolve_pending_async(tick_id, simulation_date)
+
+    def current_tick_id(self) -> int:
+        return self._current_tick()[0]
 
     def _current_tick(self) -> tuple[int, _date_t]:
         if self._tick_id is not None and self._simulation_date is not None:
@@ -399,43 +448,44 @@ class PipelineExecutor:
         commit one accepted quantity on every product of the path (spec 33
         §Acceptance ratio, §Stage execution along the path).
 
+        Stage 2 (spec 33 §Channel messages): the channel first turns the root
+        into its approval message — the root id itself (`financial`) under
+        `single_message`, `<root>-Authorization` under `dual_message` — and
+        that message is matched in the channel's profile. The approval chain
+        alone decides the root; what the Pop receives is the accepted
+        quantity (the authorized quantity under `dual_message`).
+
         Called from `VendorAgent.handle_transact_from_pop` inside the Pop's
         `Transact()` so the Pop receives the path result in the same call.
         """
         tick_id, simulation_date = self._current_tick()
-        root_intent_id = self._root_intent_id(ctx, tick_id)
         requested_txn_count = float(requested_txn_count)
         requested_total_amount = float(requested_total_amount)
+        channel = origin_product if isinstance(origin_product, SinkChannelProduct) else None
+        if channel is not None:
+            message_id, message_kind = channel.approval_message(ctx.root_kind)
+            pattern: Optional[str] = channel.message_pattern
+        else:
+            message_id, message_kind, pattern = ctx.root_kind, "financial", None
+        ctx = ctx.with_message(message_kind, root_tick_id=tick_id)
+        root_intent_id = self._root_intent_id(ctx, tick_id)
 
         node = self._evaluate_path(
             vendor=origin_vendor,
             product=origin_product,
-            incoming_intent_id=ctx.root_kind,
+            incoming_intent_id=message_id,
             ctx=ctx,
             visited=frozenset(),
             tick_id=tick_id,
             simulation_date=simulation_date,
         )
-        original = TransactionIntent(
-            intent_id=ctx.root_kind,
-            parent_intent_id=None,
-            tick_id=tick_id,
-            simulation_date=simulation_date,
-            pipeline_profile_id=node.profile.pipeline_profile_id if node.profile else "",
-            source_product_id=origin_product.product_id,
-            destination_role="",
-            destination_product_id="",
-            destination_vendor_id="",
-            txn_count=requested_txn_count,
+        # The root is still emitted once, as original_incoming with the root
+        # id (spec 33 §Channel messages); legs carry the message id as parent.
+        original = self._original_intent(
+            intent_id=ctx.root_kind, node=node, origin_product=origin_product,
+            ctx=ctx, root_intent_id=root_intent_id, tick_id=tick_id,
+            simulation_date=simulation_date, txn_count=requested_txn_count,
             amount=requested_total_amount,
-            currency=self.default_currency,
-            value_date_policy="same_day",
-            value_date_offset_days=0,
-            resolved_value_date=simulation_date,
-            intent_stage="original_incoming",
-            root_intent_id=root_intent_id,
-            routing_completion_mode="",
-            context=ctx,
         )
 
         if node.path_ratio <= 0.0:
@@ -445,7 +495,8 @@ class PipelineExecutor:
             reason = self._root_fail_reason(node)
             self._emit_intent(replace(original, status="rejected", reason_code=reason))
             self._emit_rejected_legs(node, root_intent_id)
-            return TransactDecisionResult.rejected(requested_txn_count, requested_total_amount, reason)
+            return TransactDecisionResult.rejected(requested_txn_count, requested_total_amount,
+                                                   reason, pattern)
 
         accepted_count = requested_txn_count * node.path_ratio
         accepted_amount = requested_total_amount * node.path_ratio
@@ -453,18 +504,105 @@ class PipelineExecutor:
                                   status="executed", reason_code="OK"))
         self._commit_path(node, accepted_count, accepted_amount, root_intent_id,
                           tick_id, simulation_date)
+        self._tally(ctx, accepted_count, accepted_amount)
+        if channel is not None and message_kind == MESSAGE_KIND_AUTHORIZATION:
+            # Spec 33 §Authorization chain: the channel records an open
+            # authorization; its clearing follows capture_delay_days later.
+            channel.record_authorization(root_intent_id, ctx, accepted_count, accepted_amount)
         return TransactDecisionResult(
             accepted_count,
             requested_txn_count - accepted_count,
             accepted_amount,
             requested_total_amount - accepted_amount,
             "OK",
+            pattern,
+        )
+
+    def route_clearing(self, origin_vendor, channel: SinkChannelProduct,
+                       auth: OpenAuthorization) -> bool:
+        """Submit the clearing chain of an open authorization (spec 33
+        §Clearing chain; spec 31 §SinkChannelProduct `SubmitDueClearings()`).
+
+        The chain is synchronous inside the current tick, matched from
+        `<root>-Clearing` at the channel, and stopped only by gates: own ratio
+        of every product is 1 or 0, so the path ratio is 0 or 1 and no draw is
+        made. With path ratio 1 every product runs its stages with the cleared
+        quantity and, for a Spend, commits it to its successful counters; the
+        instrument releases the hold of the authorization being closed. With
+        path ratio 0 nothing is committed, `rejected` events carry the reason
+        and the authorization stays open (retried next tick). A clearing
+        produces no `action_outcome`. Returns True when the chain was accepted.
+        """
+        tick_id, simulation_date = self._current_tick()
+        message_id, message_kind = channel.clearing_message(auth.ctx.root_kind)
+        ctx = auth.ctx.with_message(message_kind)
+        cleared_count, cleared_amount = channel.cleared_quantity(auth)
+
+        node = self._evaluate_path(
+            vendor=origin_vendor,
+            product=channel,
+            incoming_intent_id=message_id,
+            ctx=ctx,
+            visited=frozenset(),
+            tick_id=tick_id,
+            simulation_date=simulation_date,
+        )
+        original = self._original_intent(
+            intent_id=message_id, node=node, origin_product=channel, ctx=ctx,
+            root_intent_id=auth.root_intent_id, tick_id=tick_id,
+            simulation_date=simulation_date, txn_count=cleared_count,
+            amount=cleared_amount, authorized=(auth.authorized_txn_count, auth.authorized_amount),
+        )
+        if node.path_ratio <= 0.0:
+            reason = self._root_fail_reason(node)
+            self._emit_intent(replace(original, status="rejected", reason_code=reason))
+            self._emit_rejected_legs(node, auth.root_intent_id,
+                                     authorized=(auth.authorized_txn_count, auth.authorized_amount))
+            return False
+
+        self._emit_intent(replace(original, status="executed", reason_code="OK"))
+        self._commit_path(node, cleared_count, cleared_amount, auth.root_intent_id,
+                          tick_id, simulation_date,
+                          authorized=(auth.authorized_txn_count, auth.authorized_amount))
+        self._tally(ctx, cleared_count, cleared_amount)
+        return True
+
+    def _original_intent(self, *, intent_id: str, node: "_PathNode",
+                         origin_product: GenericProduct, ctx: IntentContext,
+                         root_intent_id: str, tick_id: int, simulation_date: _date_t,
+                         txn_count: float, amount: float,
+                         authorized: Optional[tuple[float, float]] = None) -> TransactionIntent:
+        """The `original_incoming` event of a chain at the channel."""
+        return TransactionIntent(
+            intent_id=intent_id,
+            parent_intent_id=None,
+            tick_id=tick_id,
+            simulation_date=simulation_date,
+            pipeline_profile_id=node.profile.pipeline_profile_id if node.profile else "",
+            source_product_id=origin_product.product_id,
+            destination_role="",
+            destination_product_id="",
+            destination_vendor_id="",
+            txn_count=txn_count,
+            amount=amount,
+            currency=self.default_currency,
+            value_date_policy="same_day",
+            value_date_offset_days=0,
+            resolved_value_date=simulation_date,
+            intent_stage="original_incoming",
+            root_intent_id=root_intent_id,
+            routing_completion_mode="",
+            context=ctx,
+            authorized_txn_count=authorized[0] if authorized else None,
+            authorized_amount=authorized[1] if authorized else None,
         )
 
     @staticmethod
     def _root_intent_id(ctx: IntentContext, tick_id: int) -> str:
         """Deterministic key shared by a root and all its derivatives, unique
-        per root instance (tick, Pop, instrument, origin, root kind)."""
+        per root instance (tick, Pop, instrument, origin, root kind). A
+        clearing in a later tick repeats the id of its authorization (ADR-0005
+        decision 21)."""
         return (f"{ctx.root_kind}:t{tick_id}:{ctx.pop_id}:"
                 f"{ctx.instrument_vendor_id}/{ctx.instrument_product_id}:"
                 f"{ctx.origin_vendor_id}/{ctx.origin_product_id}")
@@ -566,25 +704,33 @@ class PipelineExecutor:
                      accepted_amount: float,
                      root_intent_id: str,
                      tick_id: int,
-                     simulation_date: _date_t) -> None:
+                     simulation_date: _date_t,
+                     authorized: Optional[tuple[float, float]] = None) -> None:
         """Commit one accepted quantity on every product of the path.
 
         Events for forwarded intents are emitted in forwarding order; the
         products' stages run in post-order: a product's stages run after the
         stages of the products it routed to, legs in authoring order (spec 33
-        §Stage execution along the path).
+        §Stage execution along the path). `authorized` is set on a clearing
+        chain: the authorization quantity it closes, carried on every event
+        and handed to the instrument so it releases the hold in full. A
+        clearing of zero quantity (`capture_rate` 0) still releases the hold
+        but runs no stage (spec 33 §Zero cleared quantity).
         """
         triggers: dict[str, tuple[float, float]] = {
             node.incoming_intent_id: (accepted_count, accepted_amount),
         }
+        auth_count = authorized[0] if authorized else None
+        auth_amount = authorized[1] if authorized else None
         for leg in node.legs:
             intent = replace(leg.intent, txn_count=accepted_count, amount=accepted_amount,
-                             root_intent_id=root_intent_id)
+                             root_intent_id=root_intent_id,
+                             authorized_txn_count=auth_count, authorized_amount=auth_amount)
             if leg.sync:
                 self._emit_intent(replace(intent, status="executed", reason_code="OK_UPSTREAM"))
                 if leg.child is not None:
                     self._commit_path(leg.child, accepted_count, accepted_amount,
-                                      root_intent_id, tick_id, simulation_date)
+                                      root_intent_id, tick_id, simulation_date, authorized)
                 triggers[intent.intent_id] = (accepted_count, accepted_amount)
             else:
                 # Spec 33 §Asynchronous legs: carry the parent's accepted
@@ -596,8 +742,10 @@ class PipelineExecutor:
                     source_vendor_id=node.vendor_id,
                     source_product_id=node.product.product_id,
                 ))
-        node.product.commit_transact(node.ctx, accepted_count, accepted_amount)
-        if node.profile is not None:
+        node.product.commit_transact(node.ctx, accepted_count, accepted_amount,
+                                     authorized_amount=auth_amount or 0.0)
+        zero_quantity = accepted_count <= 0.0 and accepted_amount <= 0.0
+        if node.profile is not None and not zero_quantity:
             self._run_profile_stages(
                 profile=node.profile,
                 owning_product=node.product,
@@ -608,9 +756,12 @@ class PipelineExecutor:
                 trigger_amounts=triggers,
             )
 
-    def _emit_rejected_legs(self, node: _PathNode, root_intent_id: str) -> None:
+    def _emit_rejected_legs(self, node: _PathNode, root_intent_id: str,
+                            authorized: Optional[tuple[float, float]] = None) -> None:
         """Observability for a rejected path: every planned forwarded intent is
         emitted once as `rejected` with the requested quantity."""
+        auth_count = authorized[0] if authorized else None
+        auth_amount = authorized[1] if authorized else None
         for leg in node.legs:
             child = leg.child
             if child is None:
@@ -622,9 +773,11 @@ class PipelineExecutor:
             else:
                 reason = "ROOT_REJECTED"
             self._emit_intent(replace(leg.intent, status="rejected", reason_code=reason,
-                                      root_intent_id=root_intent_id))
+                                      root_intent_id=root_intent_id,
+                                      authorized_txn_count=auth_count,
+                                      authorized_amount=auth_amount))
             if child is not None:
-                self._emit_rejected_legs(child, root_intent_id)
+                self._emit_rejected_legs(child, root_intent_id, authorized)
 
     # ------------------------------------------------------------------ async resolution
 
@@ -1979,9 +2132,12 @@ class PipelineExecutor:
     # ------------------------------------------------------------------ emit shims
 
     def _emit_intent(self, i: TransactionIntent) -> None:
-        """Spec 52 §transaction_intent_event + §Channel-directed spend fields.
-        Count and amount are the accepted quantity (requested on a rejected
-        intent); counts are integers, amounts at amount_scale_dp."""
+        """Spec 52 §transaction_intent_event + §Channel-directed spend fields +
+        §Stage 2 fields. Count and amount are the accepted quantity (requested
+        on a rejected intent); counts are integers, amounts at amount_scale_dp.
+        Nothing is emitted without an executable pipeline."""
+        if not self.is_runtime:
+            return
         sim = self.cfg.simulation
         payload = {
             "tick_id": i.tick_id,
@@ -2007,6 +2163,11 @@ class PipelineExecutor:
             payload["routing_completion_mode"] = i.routing_completion_mode
         if i.context is not None:
             payload.update(i.context.as_event_fields())
+        # Spec 52 §Stage 2: a clearing carries the authorization it closes.
+        if i.context is not None and i.context.message_kind == MESSAGE_KIND_CLEARING:
+            payload["authorized_txn_count"] = round_count(i.authorized_txn_count or 0.0,
+                                                          sim.count_rounding_mode)
+            payload["authorized_amount"] = self._money(i.authorized_amount or 0.0, i.currency)
         self.emit("transaction_intent_event", payload)
 
     def _money(self, amount: float, currency: str) -> dict:

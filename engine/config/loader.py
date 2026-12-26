@@ -17,7 +17,12 @@ from engine.config.models import (
     ProductConfig,
     VendorAgentConfig,
 )
-from engine.pipeline.intents import IntentContext
+from engine.pipeline.intents import (
+    MESSAGE_KIND_AUTHORIZATION,
+    MESSAGE_KIND_CLEARING,
+    MESSAGE_KIND_FINANCIAL,
+    IntentContext,
+)
 from engine.pipeline.role_resolver import (
     ContextResolutionError,
     RoleResolutionError,
@@ -598,20 +603,46 @@ def _validate_channel_directed(cfg: PrototypeConfig, collected: list[ConfigWarni
                 continue
             for il in eligible:
                 for root_id in POP_ROOT_INTENT_IDS:
-                    reached = walker.walk(
-                        pop_id=pop.pop_id,
-                        channel=(channel_vendor.vendor_id, channel.product_id),
-                        instrument=(il.vendor_id, il.product_id),
-                        root_id=root_id,
-                    )
-                    if root_id == "Spend" and not reached:
-                        collected.append(ConfigWarning(
-                            "W_SPEND_ROUTE_MISSES_INSTRUMENT",
-                            f"Pop '{pop.pop_id}': the Spend route from channel "
-                            f"({clink.vendor_id}, {clink.product_id}) does not reach "
-                            f"instrument ({il.vendor_id}, {il.product_id}); the issuer "
-                            "will never see or fund that spend",
-                        ))
+                    # Spec 50 §Stage 2: the walk starts from the channel
+                    # messages of the channel's message_pattern, each walked
+                    # separately, instead of the root id.
+                    for message_id, message_kind in _channel_messages(channel, root_id):
+                        reached = walker.walk(
+                            pop_id=pop.pop_id,
+                            channel=(channel_vendor.vendor_id, channel.product_id),
+                            instrument=(il.vendor_id, il.product_id),
+                            root_id=root_id,
+                            message_id=message_id,
+                            message_kind=message_kind,
+                        )
+                        if reached:
+                            continue
+                        if root_id == "Spend" and message_kind in (MESSAGE_KIND_FINANCIAL,
+                                                                    MESSAGE_KIND_AUTHORIZATION):
+                            collected.append(ConfigWarning(
+                                "W_SPEND_ROUTE_MISSES_INSTRUMENT",
+                                f"Pop '{pop.pop_id}': the {message_id} route from channel "
+                                f"({clink.vendor_id}, {clink.product_id}) does not reach "
+                                f"instrument ({il.vendor_id}, {il.product_id}); the issuer "
+                                "will never see or fund that spend",
+                            ))
+                        elif message_kind == MESSAGE_KIND_CLEARING:
+                            collected.append(ConfigWarning(
+                                "W_CLEARING_ROUTE_MISSES_INSTRUMENT",
+                                f"Pop '{pop.pop_id}': the {message_id} route from channel "
+                                f"({clink.vendor_id}, {clink.product_id}) does not reach "
+                                f"instrument ({il.vendor_id}, {il.product_id}); holds would "
+                                "never be released and no money would move at the issuer",
+                            ))
+
+
+def _channel_messages(channel: ProductConfig, root_id: str) -> list[tuple[str, str]]:
+    """Spec 33 §Channel messages: the `(message id, message kind)` pairs a
+    channel produces for a root under its `message_pattern`."""
+    if channel.message_pattern == "dual_message":
+        return [(f"{root_id}-Authorization", MESSAGE_KIND_AUTHORIZATION),
+                (f"{root_id}-Clearing", MESSAGE_KIND_CLEARING)]
+    return [(root_id, MESSAGE_KIND_FINANCIAL)]
 
 
 class _RouteWalker:
@@ -643,8 +674,11 @@ class _RouteWalker:
         return entry[1].pipeline_role_bindings if entry else None
 
     def walk(self, pop_id: str, channel: tuple[str, str], instrument: tuple[str, str],
-             root_id: str) -> bool:
-        """Return True when the walk reaches the instrument product."""
+             root_id: str, message_id: Optional[str] = None,
+             message_kind: Optional[str] = None) -> bool:
+        """Return True when the walk reaches the instrument product. The walk
+        starts at the channel with `message_id` (spec 50 §Stage 2; the root id
+        itself when omitted) as the incoming intent."""
         ctx = IntentContext(
             root_kind=root_id,
             pop_id=pop_id,
@@ -652,8 +686,9 @@ class _RouteWalker:
             instrument_product_id=instrument[1],
             origin_vendor_id=channel[0],
             origin_product_id=channel[1],
+            message_kind=message_kind,
         )
-        return self._visit(channel, root_id, ctx, path=())
+        return self._visit(channel, message_id or root_id, ctx, path=())
 
     def _visit(self, product_key: tuple[str, str], incoming: str, ctx: IntentContext,
                path: tuple) -> bool:

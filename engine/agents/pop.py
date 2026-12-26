@@ -50,6 +50,10 @@ class ActionOutcome:
     intent_kind: str = ""
     instrument_vendor_id: str = ""
     instrument_product_id: str = ""
+    # Spec 52 §Stage 2: the channel's message pattern on Spend / Return
+    # outcomes; counts and amounts are the authorized quantity under
+    # `dual_message`. None on onboarding outcomes.
+    message_pattern: str | None = None
 
     def as_dict(self,
                 count_mode: str = "half_up",
@@ -74,6 +78,7 @@ class ActionOutcome:
             "intent_kind": self.intent_kind,
             "instrument_vendor_id": self.instrument_vendor_id,
             "instrument_product_id": self.instrument_product_id,
+            "message_pattern": self.message_pattern,
         }
 
 
@@ -264,9 +269,12 @@ class GenericPop(mesa.Agent):
             intent_kind="Spend",
             instrument_vendor_id=inst_vendor_id,
             instrument_product_id=inst_product_id,
+            message_pattern=spend.message_pattern,
         ))
         if refund_ratio <= 0 or spend.successful_txn_count <= 0:
             return
+        # Spec 31 §Stage 2 §GenericPop: the Return basis is the quantity the
+        # channel returned — authorized under dual_message (known simplification).
         ret_txn = float(spend.successful_txn_count) * refund_ratio
         ret_amt = float(spend.successful_total_amount) * refund_ratio
         ret = ch_vendor.handle_transact_from_pop(
@@ -288,6 +296,7 @@ class GenericPop(mesa.Agent):
             intent_kind="Return",
             instrument_vendor_id=inst_vendor_id,
             instrument_product_id=inst_product_id,
+            message_pattern=ret.message_pattern,
         ))
 
     # ------------------------------------------------------------------ snapshot

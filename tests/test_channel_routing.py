@@ -4,6 +4,13 @@ Specs: 33 §Channel-directed spend and chained routing, 31 §Channel-directed
 spend contracts, 40 §Channel-directed spend extension, 50 §Channel-directed
 spend validation set, 52 §Channel-directed spend fields.
 
+Stage 2 (handoff 78) replaced the Stage 1 "single clearing message" rule with
+channel message patterns; `single_message` keeps the Stage 1 behavior (spec 33
+§Stage 2 §Single message). These tests therefore run against a single-message
+world derived from the shipped fixture: the card channel set to
+`single_message`, and the fixture's second (QR) channel and Pop removed.
+Dual-message behavior is covered by tests/test_message_patterns.py.
+
 Fixture: tests/fixtures/v3_pipeline_full.yaml (zero friction, no pacing):
     Pop --Spend / Return--> channel --> acquirer --> scheme --> processor --> issuer
 """
@@ -12,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -50,8 +58,31 @@ NEW_WARNING_CODES = {"W_POP_NO_CHANNEL_LINKS", "W_CHANNEL_NO_ELIGIBLE_INSTRUMENT
 
 # ---------------------------------------------------------------- helpers
 
-def _yaml_data() -> dict:
+def _shipped_fixture_data() -> dict:
     return pyyaml.safe_load(FIXTURE.read_text(encoding="utf-8"))
+
+
+def _single_message_world(data: dict) -> dict:
+    """Reduce the shipped Stage 2 fixture to its Stage 1 shape: one Pop, one
+    `single_message` card channel, same route."""
+    channel = next(p for v in data["world"]["vendor_agents"] for p in v["products"]
+                   if p["product_id"] == CHANNEL[1])
+    channel["message_pattern"] = "single_message"
+    channel.pop("capture_delay_days", None)
+    channel.pop("capture_rate", None)
+    data["world"]["vendor_agents"] = [v for v in data["world"]["vendor_agents"]
+                                      if v["vendor_id"] != "vendor_qr_row"]
+    data["world"]["pops"] = [p for p in data["world"]["pops"] if p["pop_id"] == "pop_main"]
+    return data
+
+
+def _yaml_data() -> dict:
+    return _single_message_world(_shipped_fixture_data())
+
+
+_STAGE1_DIR = Path(tempfile.mkdtemp(prefix="pm_stage1_"))
+STAGE1_FIXTURE = _STAGE1_DIR / "v3_single_message.yaml"
+STAGE1_FIXTURE.write_text(pyyaml.dump(_yaml_data()), encoding="utf-8")
 
 
 def _write_tmp(tmp_path, data: dict, name: str = "cfg.yaml") -> Path:
@@ -128,6 +159,7 @@ def _add_second_channel(data: dict, product_id: str = "prod_qr_acceptance",
             "product_label": "QR Acceptance",
             "product_class": "SinkChannelProduct",
             "accepted_instrument_classes": list(accepted),
+            "message_pattern": "single_message",
             "pipeline_profile_id": "card_acceptance_pipeline",
             "pipeline_role_bindings": {
                 "entity_roles": {
@@ -247,13 +279,14 @@ def _case_context_ref_unresolved_upstream_at_origin(d):
 
 
 def _case_route_cycle(d):
-    # Issuer forwards the clearing back to the origin channel as a new Spend:
-    # (channel, Spend) is visited twice on one path.
+    # Issuer forwards the clearing back upstream to the processor under the
+    # processor's own incoming id; the processor forwards it to the issuer
+    # again: (issuer, Purchase-Clearing-Issuer) is visited twice on one path.
     _profile(d, "prepaid_card_pipeline")["transaction_intents"] = [{
         "intent_id": "Purchase-Clearing-Issuer",
         "destinations": [{
-            "destination_role": "ctx.origin",
-            "outgoing_intent_id": "Spend",
+            "destination_role": "ctx.upstream",
+            "outgoing_intent_id": "Purchase-Clearing-Processor",
             "value_date_policy": "same_day",
             "value_date_offset_days": 0,
             "amount_basis": "transaction_intent_amount",
@@ -347,7 +380,7 @@ async def test_no_pipeline_section_channel_is_terminal(tmp_path):
 async def test_one_spend_produces_five_intent_events_sharing_one_root():
     """Criterion 5: the root at the channel plus one forwarded intent each to
     acquirer, scheme, processor and issuer, all executed, one root_intent_id."""
-    eng = _engine_for(FIXTURE)
+    eng = _engine_for(STAGE1_FIXTURE)
     events = await _run_ticks(eng, 1)
     spend_intents = [i for i in _intents(events) if i["root_kind"] == "Spend"]
     assert len(spend_intents) == 5
@@ -363,7 +396,7 @@ async def test_one_spend_produces_five_intent_events_sharing_one_root():
 @pytest.mark.asyncio
 async def test_return_produces_equivalent_five_events_over_refund_ids():
     """Criterion 6."""
-    eng = _engine_for(FIXTURE)
+    eng = _engine_for(STAGE1_FIXTURE)
     events = await _run_ticks(eng, 1)
     ret_intents = [i for i in _intents(events) if i["root_kind"] == "Return"]
     assert len(ret_intents) == 5
@@ -418,6 +451,8 @@ async def test_deeper_route_with_extra_sink_hop_is_forwarded_end_to_end(tmp_path
     })
     acq = _profile(data, "acquiring_pipeline")
     for intent in acq["transaction_intents"]:
+        if intent["intent_id"] not in ("Purchase-Presentment", "Refund-Presentment"):
+            continue
         dest = intent["destinations"][0]
         dest["destination_role"] = "gateway_product"
         dest["outgoing_intent_id"] = ("Purchase-Gateway" if intent["intent_id"] == "Purchase-Presentment"
@@ -527,7 +562,7 @@ async def test_closing_any_product_on_the_route_fails_spend_at_channel(closed, e
     """Criteria 11 + 12: closing transacting on any product fails the Spend at
     the channel in the same tick with the right reason; nothing is committed
     or emitted anywhere on the route."""
-    eng = _engine_for(FIXTURE)
+    eng = _engine_for(STAGE1_FIXTURE)
     eng.model.vendors[closed[0]].products[closed[1]].close_transacting()
     events = await _run_ticks(eng, 1)
     spends = _outcomes(events, "Spend")
@@ -588,12 +623,12 @@ async def test_context_roles_name_the_issuer_as_payer_and_debtor():
     """Criterion 14: scheme fee, scheme settlement demand and processor fee
     name the issuer through ctx.instrument with both identities; neither sink
     binds a payer role."""
-    cfg, _ = load_config(FIXTURE)
+    cfg, _ = load_config(STAGE1_FIXTURE)
     for vid, pid in (SCHEME, PROCESSOR):
         product = next(p for v in cfg.world.vendor_agents if v.vendor_id == vid
                        for p in v.products if p.product_id == pid)
         assert "payer_role" not in product.pipeline_role_bindings.entity_roles
-    eng = _engine_for(FIXTURE)
+    eng = _engine_for(STAGE1_FIXTURE)
     events = await _run_ticks(eng, 1)
     fees = {e["data"]["fee_id"]: e["data"] for e in events if e["event"] == "fee_accrual_event"}
     for fid in ("fee_scheme_access", "fee_processor_services"):
@@ -639,7 +674,7 @@ async def test_two_issuers_on_one_scheme_and_processor_are_billed_separately(tmp
 @pytest.mark.asyncio
 async def test_issuer_funds_debit_and_cardholder_fee_triggered_by_processor_intent():
     """Criterion 16."""
-    eng = _engine_for(FIXTURE)
+    eng = _engine_for(STAGE1_FIXTURE)
     events = await _run_ticks(eng, 1)
     transfers = [e["data"] for e in events if e["event"] == "value_transfer_event"
                  and e["data"]["product_id"] == ISSUER[1]]
@@ -658,7 +693,7 @@ async def test_issuer_funds_debit_and_cardholder_fee_triggered_by_processor_inte
 async def test_stages_run_after_the_stages_of_routed_to_products():
     """Criterion 17: issuer stages before processor stages before scheme
     stages for the same root (post-order along the route)."""
-    eng = _engine_for(FIXTURE)
+    eng = _engine_for(STAGE1_FIXTURE)
     events = await _run_ticks(eng, 1)
     spend_root = next(i for i in _intents(events) if i["root_kind"] == "Spend")["root_intent_id"]
 
@@ -745,7 +780,7 @@ async def test_return_volume_equals_accepted_spend_times_ratio_same_tick_same_ch
 async def test_pop_never_addresses_an_instrument_for_spend_and_no_links_means_no_spend(tmp_path):
     """Criterion 21."""
     from engine.agents.vendor import VendorAgent
-    eng = _engine_for(FIXTURE)
+    eng = _engine_for(STAGE1_FIXTURE)
     addressed: list[tuple[str, str, str]] = []
     original = VendorAgent.handle_transact_from_pop
 
@@ -817,7 +852,7 @@ async def test_determinism_with_two_pops_two_instruments_two_channels(tmp_path):
 @pytest.mark.asyncio
 async def test_events_and_snapshots_carry_channel_directed_fields():
     """Criterion 23 (spec 52 §Channel-directed spend fields)."""
-    eng = _engine_for(FIXTURE)
+    eng = _engine_for(STAGE1_FIXTURE)
     events = await _run_ticks(eng, 1)
     for i in _intents(events):
         assert i["root_kind"] in ("Spend", "Return")

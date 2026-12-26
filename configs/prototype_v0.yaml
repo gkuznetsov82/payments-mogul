@@ -48,6 +48,8 @@ world:
           product_label: "Card Acceptance"
           product_class: "SinkChannelProduct"
           accepted_instrument_classes: ["RetailPayment-Card-Prepaid"]
+          # Stage 2: message_pattern is required on every channel (no default).
+          message_pattern: "single_message"
 
   pops:
     - pop_id: "pop_main"

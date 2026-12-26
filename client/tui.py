@@ -926,13 +926,17 @@ class MogulApp(App):
             self._log_payloads["pipeline-log"].append({"event": event_type, "data": data})
             stage = data.get("intent_stage", "routed_outgoing")
             root = data.get("root_intent_id", data.get("intent_id"))
+            # Spec 52 §Stage 2: message kind (financial / authorization /
+            # clearing) tells a purchase authorization from its clearing.
+            kind = data.get("message_kind")
+            kind_tag = f" kind={kind}" if kind else ""
             # Spec 33 §Transaction-intent log visibility: show original_incoming
             # and routed_outgoing distinctly, with shared root_intent_id column.
             if stage == "original_incoming":
                 self._log_pipeline(
                     f"[bold cyan]intent[original][/] T{data.get('tick_id')} "
                     f"prof={data.get('pipeline_profile_id')} "
-                    f"id={data.get('intent_id')} root={root} "
+                    f"id={data.get('intent_id')}{kind_tag} root={root} "
                     f"src={data.get('product_id')} "
                     f"n={data.get('txn_count')} amt={self._fmt_amount(data.get('amount'))}"
                 )
@@ -943,7 +947,7 @@ class MogulApp(App):
                 self._log_pipeline(
                     f"[{color}]intent[routed/{status}][/] T{data.get('tick_id')} "
                     f"prof={data.get('pipeline_profile_id')} "
-                    f"id={data.get('intent_id')} root={root} "
+                    f"id={data.get('intent_id')}{kind_tag} root={root} "
                     f"src={data.get('product_id')} -> {data.get('destination_role')} "
                     f"({data.get('destination_product_id')}) "
                     f"n={data.get('txn_count')} amt={self._fmt_amount(data.get('amount'))} "
@@ -1171,13 +1175,29 @@ class MogulApp(App):
             for pid, pdata in vdata.get("products", {}).items():
                 ob_flag = "[green]Y[/]" if pdata["accepting_onboard"] else "[red]N[/]"
                 tx_flag = "[green]Y[/]" if pdata["accepting_transact"] else "[red]N[/]"
-                vendor_lines.append(
+                # Spec 60 §View A additions, Stage 2: authorized and cleared
+                # totals side by side; channel rows show the message pattern
+                # and open authorizations; instrument rows show the held amount.
+                line = (
                     f"  {pdata['product_label']}  "
                     f"ob={ob_flag} tx={tx_flag}  "
                     f"onboarded={self._fmt_count(pdata['onboarded_pop_count'])}  "
-                    f"txns={self._fmt_count(pdata['successful_transact_count'])}  "
-                    f"amt={self._fmt_amount(pdata['successful_transact_amount'])}"
+                    f"auth={self._fmt_count(pdata.get('authorized_transact_count', 0))}/"
+                    f"{self._fmt_amount(pdata.get('authorized_transact_amount', 0))}  "
+                    f"cleared={self._fmt_count(pdata['successful_transact_count'])}/"
+                    f"{self._fmt_amount(pdata['successful_transact_amount'])}"
                 )
+                if pdata.get("message_pattern"):
+                    line += (
+                        f"  pattern={pdata['message_pattern']}  "
+                        f"open_auth={self._fmt_count(pdata.get('open_authorization_count', 0))}/"
+                        f"{self._fmt_amount(pdata.get('open_authorization_amount', 0))}  "
+                        f"open_refund={self._fmt_count(pdata.get('open_refund_authorization_count', 0))}/"
+                        f"{self._fmt_amount(pdata.get('open_refund_authorization_amount', 0))}"
+                    )
+                if "held_amount" in pdata:
+                    line += f"  held={self._fmt_amount(pdata['held_amount'])}"
+                vendor_lines.append(line)
         self.query_one("#vendor-info", Static).update("\n".join(vendor_lines) or "No vendors")
 
         # Agent-controls target list — rebuild from snapshot so reloads pick up
