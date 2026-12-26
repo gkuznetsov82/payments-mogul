@@ -1,6 +1,6 @@
 # Share of Wallet Stage 5 Handoff
 
-**Status:** Specified. Not ready for implementation until Stage 4 (`80-market-at-large-stage4-handoff.md`) is delivered and the owner has reviewed ADR-0005 decisions 34–36. Decisions 32 and 33 were stated by the owner on 2026-12-26.
+**Status:** Ready for implementation once Stage 4 (`80-market-at-large-stage4-handoff.md`) is delivered. Decisions 32, 33 and 36 were stated by the owner on 2026-12-26. Decisions 34 and 35 were accepted the same day.
 **Binding level:** Process-binding handoff; behavior is governed by chapters `11`, `20`, `30`, `31`, `32`, `33`, `40`, `41`, `50`, `52` and `60`.
 
 ## Problem
@@ -12,7 +12,7 @@ The owner's rules:
 - Pops can onboard with many providers. Loaded funds decide which instrument pays (ADR-0005 decisions 7 and 31).
 - Spending needs decide what people pay for. They do not depend on the instrument. If funds stand 30/70 across two instruments, each need is pro-rated 30/70 and keeps its category mix (owner, 2026-12-26).
 - A need that no channel serves is absorbed by `MAL` (owner, 2026-12-26).
-- The 2026-12-25 ideation note is in scope for Stage 5 in full: spending needs, merchant coding, and the Active, Dormant and Offboarded stocks.
+- The 2026-12-25 ideation note is in scope for Stage 5: spending needs, merchant coding, and the Active and Dormant stocks. Offboarded is not introduced. Denied onboarding returns to the mass that has not applied (owner, 2026-12-26).
 
 Stage 5 removes exclusive onboarding, replaces the single spend amount with spending needs, and has the merchant code each spend.
 
@@ -24,7 +24,8 @@ Stage 5 removes exclusive onboarding, replaces the single spend amount with spen
 - Funds split applied inside each need.
 - Channel `served_needs[]` and `coding_table`; `mcc` and `threeds_rate` on the intent from the channel onward.
 - Unmatched needs absorbed by `MAL`.
-- Per link: `active_count`, `dormant_count`, `offboarded_count`, and `daily_attrition`.
+- Per link: `active_count`, `dormant_count`, and `daily_attrition`.
+- Denied `Onboard` mass returns to those who have not onboarded on that link and may apply again.
 - Snapshot and event fields; View A additions.
 - A second resolved issuer in the default world, and a need that `MAL` absorbs.
 - Migration of shipped configs, fixtures and tests.
@@ -57,7 +58,8 @@ Do not keep exclusive onboarding behind a switch.
 
 - `MAL` as an agent outside the pipeline.
 - Message patterns, holds and clearing.
-- `Load` and `Withdraw` mechanics of Stage 3, other than that dormant and offboarded mass do not use them. Loads stay limited by own funds.
+- `Load` and `Withdraw` mechanics of Stage 3, other than that dormant mass does not use them. Loads stay limited by own funds.
+- Onboarding denial. Rejected mass stays eligible to apply again.
 - Tick lifecycle, agent method order, determinism contract. Stage 5 adds no pseudo-random draw. `threeds_rate` is a carried field, not a draw.
 - Fee amounts. MCC and 3DS are carried and are not yet fee drivers.
 
@@ -69,7 +71,7 @@ Do not keep exclusive onboarding behind a switch.
 2. Onboard requests are limited per link only. A Pop can be fully onboarded to two instruments at once.
 3. The tick's loads together are limited by own funds, not by a resolved share.
 4. With `daily_attrition` fixed, active mass falls and dormant mass rises by the same amount each tick. `onboarded_count` does not change. Dormant mass emits no `Load`, `Spend` or `Withdraw` on that link.
-5. Rejected `Onboard` mass becomes `offboarded_count` on that link. A later request cannot include that mass. Offboarded mass does not transact.
+5. Rejected `Onboard` mass does not become offboarded. It remains outside `onboarded_count` and a later tick may request it again. No `offboarded_count` is stored or emitted.
 
 ### Needs and allocation
 
@@ -111,8 +113,8 @@ Do not keep exclusive onboarding behind a switch.
 
 - Pricing fees from MCC or 3DS. Interchange and scheme-fee schedules stay in `21-fee-economics.md`.
 - A simulated 3DS challenge, tokenization, or acquirer miscoding.
-- Resurrection of dormant customers, and sub-status of dormant or offboarded mass.
-- Issuer shedding of customers who already onboarded (ADR-0005 open question 8).
+- Resurrection of dormant customers, and sub-status of dormant mass.
+- Offboarding, including issuer shedding of customers already on the books (ADR-0005 open question 8). Denied onboarding is not offboarding.
 - An attractiveness parameter for `MAL`.
 - A second scheme or a second processor.
 - Player control of the second issuer.

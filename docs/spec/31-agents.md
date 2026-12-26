@@ -541,13 +541,12 @@ Owner, 2026-12-26: spending needs decide what people pay for. They do not depend
 - Load pass: requests are scaled to `own_funds`, as in Stage 3.
 - `daily_transact_amount` remains the Pop's spend amount per active person per tick. `daily_transact_count` is retired; the count of a need is its amount divided by `avg_ticket`.
 
-Per instrument link, three stocks:
+Per instrument link, two stocks:
 
 - `active_count` - onboarded mass that still transacts. Starts equal to `onboarded_count`.
 - `dormant_count` - onboarded mass that no longer transacts, by the Pop's own attrition.
-- `offboarded_count` - mass the issuer denied. It is not onboarded, and it cannot apply again on that link.
 
-`onboarded_count` = `active_count` + `dormant_count`. Offboarded mass is outside `onboarded_count`.
+`onboarded_count` = `active_count` + `dormant_count`.
 
 Attrition, once per tick, after `Withdraw`, for each link with `daily_attrition > 0`:
 
@@ -559,9 +558,9 @@ Attrition, once per tick, after `Withdraw`, for each link with `daily_attrition 
 
 Onboarding denial:
 
-- Rejected `Onboard` mass on a link is added to `offboarded_count`.
-- A later `Onboard` request on that link cannot exceed `pop_count − onboarded_count − offboarded_count`.
-- Offboarded mass does not transact and cannot reapply on that link. A later release may add a sub-status that restores eligibility.
+- Rejected `Onboard` mass is not offboarded. It returns to the mass that has not onboarded on that link.
+- A later `Onboard` request on that link may include that mass again, within `pop_count − onboarded_count`.
+- Owner, 2026-12-26: denied onboarding is not offboarding. Offboarding stays unspecified (ADR-0005, open question 8).
 
 Spend, after the Load pass:
 

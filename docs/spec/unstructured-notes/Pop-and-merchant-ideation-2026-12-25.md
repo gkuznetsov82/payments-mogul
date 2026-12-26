@@ -1,6 +1,6 @@
 # Ideation Note 2026-12-25
 
-**Status:** Promoted into ADR-0005 Stage 5 on 2026-12-26, at the owner's request. The numbered specs and handoff `81` are authoritative. This note remains ideation.
+**Status:** Promoted into ADR-0005 Stage 5 on 2026-12-26, at the owner's request. The numbered specs and handoff `81` are authoritative. This note remains ideation. Owner correction the same day: denied onboarding is not offboarding. Rejected applicants return to those who have not applied and may apply again.
 
 Pops segments begin as starting user distribution, that determines their base behavior. Eventually it will cover selection of their preferences, etc, but now we would focus on their spend patterns and further splicing of pops.
 
