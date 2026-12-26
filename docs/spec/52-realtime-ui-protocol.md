@@ -146,7 +146,7 @@ For async fan-out paths, `transaction_intent_event` resolution emissions should 
 
 ### Later stages of ADR-0005: event and snapshot fields
 
-Stage 2 was delivered on 2026-12-25 and its fields are required. Stages 3–5 are **specified, not yet delivered**. Each set becomes required when its handoff is delivered: **`79`** (Stage 3), **`80`** (Stage 4), **`81`** (Stage 5). Semantics: **`33-transaction-pipeline.md`**, **`31-agents.md`**. The numeric typing contract applies to every new count and amount.
+Stages 2 and 3 were delivered on 2026-12-25 and their fields are required. Stages 4–5 are **specified, not yet delivered**. Each set becomes required when its handoff is delivered: **`80`** (Stage 4), **`81`** (Stage 5). Semantics: **`33-transaction-pipeline.md`**, **`31-agents.md`**. The numeric typing contract applies to every new count and amount.
 
 #### Stage 2 — message patterns
 

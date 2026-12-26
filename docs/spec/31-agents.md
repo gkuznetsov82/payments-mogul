@@ -346,7 +346,7 @@ A Rest-of-World acceptance channel that Pops can spend at.
 
 ### Later stages: how to read them
 
-- Stage 2 was delivered on 2026-12-25 and is runtime-binding. Stages 3–5 below are **specified, not yet delivered**. Each becomes runtime-binding when its handoff is delivered: **`79`** (Stage 3), **`80`** (Stage 4), **`81`** (Stage 5).
+- Stages 2 and 3 were delivered on 2026-12-25 and are runtime-binding. Stages 4–5 below are **specified, not yet delivered**. Each becomes runtime-binding when its handoff is delivered: **`80`** (Stage 4), **`81`** (Stage 5).
 - Each stage replaces the rules it names, in place. No earlier behavior is kept behind a switch.
 - Pipeline mechanics for each stage are in **`33-transaction-pipeline.md`**.
 

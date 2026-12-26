@@ -118,7 +118,7 @@ These are outcome reason codes, not load-time errors.
 
 ## Later stages of ADR-0005: validation
 
-- Stage 2 was delivered on 2026-12-25 and its codes are required. Stages 3–5 are **specified, not yet delivered**. Each set below becomes required when its handoff is delivered: **`79`** (Stage 3), **`80`** (Stage 4), **`81`** (Stage 5).
+- Stages 2 and 3 were delivered on 2026-12-25 and their codes are required. Stages 4–5 are **specified, not yet delivered**. Each set below becomes required when its handoff is delivered: **`80`** (Stage 4), **`81`** (Stage 5).
 - Codes are stable and must be returned exactly as written.
 - A code listed as "extended" keeps its earlier conditions and gains the one stated.
 
