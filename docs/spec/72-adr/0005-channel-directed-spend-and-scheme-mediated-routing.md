@@ -9,6 +9,7 @@
 - **Amended 2026-12-24:** owner review of decisions 24, 27 and 31. `Offboard` is an issuer decision, not a pop intent (decisions 1, 13 and 27 changed). Declines for insufficient balance come from the issuer (24 confirmed, with a known limit). Unloaded funds are `MAL`'s share of wallet (31 confirmed).
 - **Amended 2026-12-24 (second review):** the owner deferred offboarding. No `Offboard` in Stage 3; it will be specified later, with dormancy and profitability rules (open question 8). The spread of balances within a segment stays out of Stage 3 (open question 7).
 - **Amended 2026-12-24 (third review):** the owner reviewed the remaining decisions. 16 changed: a refund follows the channel's pattern and is authorized and cleared at a dual-message channel. 17–23, 25, 26 and 28–30 accepted. Decisions 16–31 are now all owner-reviewed.
+- **Amended 2026-12-26:** the owner factored `unstructured-notes/Pop-and-merchant-ideation-2026-12-25.md` into Stage 5. Spending needs decide what is paid for; loaded funds still decide which instrument pays; a need with no channel goes to `MAL`. Decisions 32–36 were derived by the architect and await owner review.
 
 ## Context
 
@@ -155,7 +156,15 @@ Stage 4 — `MAL`:
 
 Stage 5 — share of wallet:
 
-31. **Spend demand is computed once per Pop and allocated in proportion to funds.** Instrument `i` receives `D × B_i / W`; `MAL` receives `D × F / W`, with `B_i` the available balance, `F` own funds and `W` their sum. Why: this is decision 7 stated as a formula; money the Pop has not loaded anywhere is `MAL`'s share of wallet. **Confirmed by the owner 2026-12-24.**
+31. **Spend demand is computed once per Pop and allocated in proportion to funds.** Instrument `i` receives `D × B_i / W`; `MAL` receives `D × F / W`, with `B_i` the available balance, `F` own funds and `W` their sum. Why: this is decision 7 stated as a formula; money the Pop has not loaded anywhere is `MAL`'s share of wallet. **Confirmed by the owner 2026-12-24.** Amended 2026-12-26: the same funds split is applied inside each spending need, so the need's category mix is preserved (decision 32).
+
+Stage 5 — spending needs and pop state (owner 2026-12-26; architect detail awaits review):
+
+32. **Spending needs decide what people pay for. They do not choose the instrument.** Each need has geography, category, presence, share and average ticket. If loaded funds stand 30/70 across two instruments, each need is pro-rated 30/70. **Owner.**
+33. **A need that no channel serves is absorbed by `MAL`.** **Owner.**
+34. **The merchant codes the spend.** The Pop does not set MCC or 3DS. The channel writes `mcc` and `threeds_rate` from its coding table and the need's category, and later hops copy them. Stage 5 carries the fields and does not yet price fees from them. Architect-derived.
+35. **Onboarded mass splits into active and dormant.** `daily_attrition` moves active mass to dormant each tick. Dormant mass does not transact. Resurrection is later. Architect-derived from the note's attrition settings.
+36. **Mass denied at onboarding becomes offboarded on that link and cannot reapply.** Architect-derived from the note's "denied by the provider". Issuer shedding of customers who already onboarded stays open (question 8).
 
 ### What is retired (decision 8)
 
@@ -182,7 +191,7 @@ Stage 5 — share of wallet:
 | 2 | Message pattern owned by the channel class: authorization as the synchronous chain on the day of the spend or refund, clearing as a later chain submitted by the channel; holds at the issuer | Specified in `20`, `30`, `31`, `33`, `40`, `50`, `52`; handoff in `78` |
 | 3 | `Load`, `Withdraw`; pop own funds with exogenous income; instrument balance at the issuer per pop segment; `Onboard` as a pipeline intent; funding-rail sink; seeded customer funds removed | Specified in `20`, `30`, `31`, `32`, `33`, `40`, `41`, `50`, `52`; handoff in `79` |
 | 4 | `MAL` terminal sink; exclusive partition of pop mass across `MAL` and resolved instruments | Specified in `11`, `31`, `32`, `40`, `50`, `52`; handoff in `80` |
-| 5 | Multi-provider onboarding; spend follows `Load`; `MAL` takes share of wallet like any provider | Specified in `11`, `31`, `32`, `40`, `50`, `52`; handoff in `81` |
+| 5 | Multi-provider onboarding; spending needs set what is bought; loaded funds set which instrument pays; `MAL` takes the unloaded share and unmatched needs; merchant coding; active, dormant and offboarded stocks | Specified in `11`, `31`, `32`, `33`, `40`, `50`, `52`, `60`; handoff in `81` |
 
 Stages are delivered in order. A stage is implemented only after the one before it is delivered, and each replaces earlier contracts in place (decision 8).
 
@@ -213,7 +222,7 @@ Tick method order stays `["Onboard", "Transact"]` through all stages. `Onboard` 
 | 5 | Should a Pop limit its own spend attempts to the balance it sees, instead of being declined by the issuer? | **Closed 2026-12-24:** no. Declines come from the issuer (owner). |
 | 6 | In Stage 5, is unloaded money `MAL`'s share of wallet, or should `MAL` have its own attractiveness parameter? | **Closed 2026-12-24:** unloaded money is `MAL`'s share (owner). A parameter can be added when provider attractiveness is modeled. |
 | 7 | With one balance per pop segment, declines for insufficient balance appear only when the whole segment balance is nearly drained. Should balances be spread within a segment? | Owner 2026-12-24: not in Stage 3; one balance per segment stays. Open. Direction if wanted: a dispersion parameter on the pop's instrument link, so that the approved share falls smoothly as the average balance per customer falls toward the average ticket. |
-| 8 | How does an issuer choose whom and when to offboard? | **Deferred by the owner 2026-12-24.** No offboarding in Stage 3. To be specified later, with dormancy and profitability rules; a player command is one candidate. |
+| 8 | How does an issuer choose whom and when to offboard? | **Deferred by the owner 2026-12-24** for customers already on the books. Stage 5, owner 2026-12-26, adds dormant by attrition and offboarded by onboarding denial. Issuer shedding of existing customers is still open. |
 
 ## Follow-ups
 
@@ -228,5 +237,6 @@ Tick method order stays `["Onboard", "Transact"]` through all stages. `Onboard` 
 | 7 | Rewrite the pre-ADR narrative in `31`, `33` and `40` so those chapters describe the Stage 1 path | Architect | Closed 2026-12-25 |
 | 8 | Owner review of decisions 16–31 | Project owner | Closed 2026-12-24: all reviewed; 16 and 27 changed |
 | 9 | Implementation of Stages 2–5 against handoffs `78`–`81`, in order | Claude | Stages 2 and 3 delivered 2026-12-25 (`3d5f639`, `b26bbdd`). Stages 4–5 open; each after the stage before it |
-| 10 | Specify issuer offboarding (`Offboard`) with dormancy and profitability rules | Architect | Open; not scheduled |
+| 10 | Specify issuer shedding of customers already on the books | Architect | Open; not scheduled. Stage 5 covers attrition and onboarding denial only. |
+| 12 | Owner review of Stage 5 decisions 34–36 | Project owner | Open |
 | 11 | Actual funding rails in place of the single stand-in sink; promote from the ideation note when scheduled | Architect | Open; future release |

@@ -43,7 +43,8 @@ Terms fixed by **ADR-0005**. Contracts live in the chapters named; this list onl
 | **Pop own funds** | The Pop's own money, linked to what people earn. Not spendable through an instrument. | `32` |
 | **Instrument balance** | Money held at the issuer on the Pop's behalf. What a spend through that instrument draws on. | `32` |
 | **Available balance** | Instrument balance minus holds. | `32` |
-| **Share of wallet** | The part of a Pop's spend that a provider receives. Follows what the Pop has loaded. | `31`, `32` |
+| **Share of wallet** | The part of a Pop's spend that a provider receives. Follows what the Pop has loaded. Spending needs decide what is bought; they do not choose the provider. | `31`, `32` |
+| **Spending need** | One line of what a Pop pays for: geography, merchant category, in-person or e-commerce, share of spend, and average ticket. | `31` |
 | **Acceptance ratio** | The share of a requested quantity that a product, or a whole route, accepts. | `33` |
 | **Intent context** | The Pop, instrument, origin and upstream product carried by every intent. | `33` |
 

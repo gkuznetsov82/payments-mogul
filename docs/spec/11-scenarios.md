@@ -78,14 +78,14 @@ Each stage changes the one prototype world in place. `scenario.id` stays `protot
 | 2 | The merchant channel becomes a dual-message channel: authorization on the day of the spend, clearing one day later. Refunds follow the same pattern. |
 | 3 | A fifth Rest-of-World sink is added: the funding rail (`SinkProduct`). The Pop gets own funds and income, and loads the instrument. The issuer's seeded customer-funds balance is removed. |
 | 4 | `MAL` is present. The whole Pop starts on `MAL`; the issuer wins population from it by onboarding. |
-| 5 | A second resolved issuer with its own instrument is added, so that share of wallet between providers is exercised. Both issuers appoint the same scheme, processor and funding rail. |
+| 5 | A second resolved issuer with its own instrument is added. The Pop declares spending needs. The merchant channel serves the domestic needs it can take; overseas needs have no channel and go to `MAL`. Both issuers appoint the same scheme, processor and funding rail. |
 
 Completion condition by stage (scenario-local, in committed ticks):
 
 - Stage 2: at least one `Spend` is authorized in one tick and cleared in a later tick.
 - Stage 3: at least one `Load` succeeds, and at least one `Spend` is reduced or rejected because of the balance.
 - Stage 4: `MAL` absorbs spend in the first tick, and its population share falls over time.
-- Stage 5: both instruments and `MAL` receive spend in the same tick, in proportion to funds.
+- Stage 5: both instruments and `MAL` receive spend in the same tick. Each need keeps its category mix, and the instrument split follows loaded funds. At least one need with no channel is absorbed by `MAL`.
 
 ### `MAL` — Market At Large, the terminal sink (Stage 4 of ADR-0005; specified, not yet delivered)
 
@@ -100,7 +100,7 @@ Recorded from the project owner, 2026-12-23 (**ADR-0005**, decisions 6 and 7).
 Staging:
 
 - **Stage 4:** `MAL` arrives with exclusive onboarding. A unit of pop is on `MAL` or on a resolved instrument; onboarding to a resolved instrument moves pop mass out of `MAL`. Nothing moves it back until issuer offboarding is specified (**ADR-0005**, open question 8).
-- **Stage 5:** pops can onboard with many providers at once. Spend follows `Load`, and `MAL` takes its share of wallet on the same terms as every other provider.
+- **Stage 5:** pops can onboard with many providers at once. Spending needs decide what is paid for. Loaded funds decide which instrument pays. `MAL` takes its funds share, and it absorbs every need that no channel serves.
 
 Contracts: **`31-agents.md`** (Stage 4 and Stage 5 contracts), **`32-variables-stocks-flows.md`**, **`40-yaml-config.md`** (`world.mal`).
 

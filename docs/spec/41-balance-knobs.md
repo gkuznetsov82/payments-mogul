@@ -38,10 +38,10 @@ Calibration notes:
 
 - Income against demand. Per pop unit, spend demand per tick is `daily_active × daily_transact_amount`. If `daily_income` is above it, own funds grow without bound. If below, spend is income-limited and issuers see declines for insufficient balance.
 - Target against demand. `load_target_amount` below one tick's demand per onboarded unit makes balance the binding limit on spend.
-- Leaving quietly. A Pop leaves an instrument through `daily_load` of zero and `daily_withdraw` above zero. There is no offboarding knob: issuer offboarding is not specified yet, so `onboarded_count` never falls.
+- Leaving quietly. A Pop leaves an instrument through `daily_load` of zero and `daily_withdraw` above zero. From Stage 5, `daily_attrition` also moves active customers to dormant. Denied onboarding becomes offboarded and cannot reapply on that link.
 - Decline signal. Declines for insufficient balance start only when a segment's whole available balance is below one tick's demand. With a target of several ticks of demand, they appear late and abruptly.
 - Stage 4. `MAL` can absorb at most its per-capita share of own funds per tick. With income above demand, own funds accumulate on the `MAL` side as well.
-- Stage 5. Share of wallet is the ratio of loaded balance to all funds. `load_target_amount` and `daily_load` are the levers a provider's attractiveness will act on later.
+- Stage 5. Share of wallet is the ratio of loaded balance to all funds, applied inside each spending need. `load_target_amount` and `daily_load` are the levers a provider's attractiveness will act on later. Need shares set the mix of what is bought; they do not choose the instrument.
 
 ---
 

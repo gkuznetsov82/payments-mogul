@@ -72,7 +72,7 @@ Each applies when its stage is delivered. Field sources: **`52-realtime-ui-proto
 - **Stage 2:** per-product row shows authorized and cleared totals side by side; channel rows show the message pattern and open authorizations; instrument rows show the held amount.
 - **Stage 3:** Pop block shows own funds and, per instrument, balance and available balance; instrument rows show total customer balance; world summary shows income, loaded and withdrawn amounts for the tick.
 - **Stage 4:** a `MAL` (Market At Large) row is shown apart from the vendor roster, with its population share and absorbed spend; it has no gates and no drill-down.
-- **Stage 5:** Pop block shows share of wallet per instrument and for `MAL`; the `MAL` row no longer shows a population share.
+- **Stage 5:** Pop block shows share of wallet per instrument and for `MAL`; the `MAL` row no longer shows a population share. Per instrument, the Pop block shows active, dormant and offboarded counts. A spend line in the pipeline log shows category, presence and geography, and MCC once the channel has coded it.
 
 No stage adds a view or a key binding.
 

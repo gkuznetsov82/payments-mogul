@@ -1200,11 +1200,20 @@ All amounts in this fragment are placeholders. Calibration notes are in **`41-ba
 
 #### Stage 5 — share of wallet
 
-- No new config key.
 - The Stage 4 rule on the sum of `onboarded_count` is removed. Each link's `onboarded_count` is again limited by `pop_count` on its own.
-- Meaning changes, not shape:
-  - `daily_active`, `daily_transact_count` and `daily_transact_amount` define the Pop's **total** spend demand, not demand per instrument link.
-  - `load_target_amount` and `daily_load` decide how much of that demand each instrument can win.
+- `world.pops[].spending_needs[]` - required. Each entry:
+  - `geography` (`domestic` | `overseas`)
+  - `category` (`string`)
+  - `presence` (`in_person` | `e_com`)
+  - `share` (`float`, `0..1`)
+  - `avg_ticket` (`amount`, `> 0`)
+- Shares over one Pop's needs must sum to `1`.
+- `daily_transact_amount` is the Pop's total spend amount per active person per tick. `daily_transact_count` is not used in Stage 5.
+- `product_links[].daily_attrition` (`float`, `0..1`, default `0`) - share of active mass that becomes dormant each tick.
+- `world.vendor_agents[].products[]`, for `SinkChannelProduct` only:
+  - `served_needs[]` - `geography`, `category`, `presence`
+  - `coding_table` - map of category to `{ mcc, threeds_rate }`, and a required `default` entry. `mcc` is four digits. `threeds_rate` is in `[0, 1]`.
+- `load_target_amount` and `daily_load` decide how much of the Pop's funds each instrument can win.
 
 ### Spec-level acceptance checklist for this phase
 

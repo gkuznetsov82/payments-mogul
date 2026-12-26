@@ -517,7 +517,21 @@ The Pop does not store instrument balances. It reads balance and available balan
 
 ### Stage 5 contracts — share of wallet (handoff `81`)
 
-**Replaces:** exclusive onboarding, the load limit and the `MAL` limit of Stage 4, and the per-instrument spend demand of Stage 1.
+**Replaces:** exclusive onboarding, the load limit and the `MAL` limit of Stage 4, the per-instrument spend demand of Stage 1, and the single undifferentiated spend amount.
+
+Owner, 2026-12-26: spending needs decide what people pay for. They do not depend on the instrument. Loaded funds still decide which instrument pays. A need with no matching channel is absorbed by `MAL`.
+
+#### Spending needs
+
+- A Pop declares `spending_needs[]`. Each line is one need:
+  - `geography` (`domestic` | `overseas`)
+  - `category` (author-chosen id, for example `grocery`, `fnb`, `travel`, `gambling`, `atm`)
+  - `presence` (`in_person` | `e_com`)
+  - `share` (`float`, `0..1`) - share of the Pop's spend amount
+  - `avg_ticket` (`amount`, `> 0`)
+- Shares sum to `1`.
+- The Pop does not set MCC, 3DS or tokenization. Those appear only when a merchant codes the spend.
+- In-person is not tied to one instrument. A matching channel may be card or QR; the instrument still has to be one the channel accepts.
 
 #### `GenericPop`
 
@@ -525,31 +539,67 @@ The Pop does not store instrument balances. It reads balance and available balan
 - `Onboard` requests are limited per link, as in Stage 3. The Stage 4 limit by `MAL` mass is retired.
 - Every unit of population can also spend through `MAL`. `MAL` mass is no longer a quantity; `MAL` competes through funds only.
 - Load pass: requests are scaled to `own_funds`, as in Stage 3.
+- `daily_transact_amount` remains the Pop's spend amount per active person per tick. `daily_transact_count` is retired; the count of a need is its amount divided by `avg_ticket`.
 
-Spend demand is computed once per Pop and then allocated by funds:
+Per instrument link, three stocks:
 
-1. Demand: count `pop_count × daily_active × daily_transact_count`; amount `pop_count × daily_active × daily_transact_amount`.
-2. Funds, read after the Load pass:
+- `active_count` - onboarded mass that still transacts. Starts equal to `onboarded_count`.
+- `dormant_count` - onboarded mass that no longer transacts, by the Pop's own attrition.
+- `offboarded_count` - mass the issuer denied. It is not onboarded, and it cannot apply again on that link.
+
+`onboarded_count` = `active_count` + `dormant_count`. Offboarded mass is outside `onboarded_count`.
+
+Attrition, once per tick, after `Withdraw`, for each link with `daily_attrition > 0`:
+
+- moved = `active_count × daily_attrition`,
+- `active_count` falls by moved, `dormant_count` rises by moved,
+- `onboarded_count` does not change.
+- Dormant mass does not `Load`, `Spend` or `Withdraw` through that instrument. Its balance stays.
+- Resurrection of dormant mass is not in Stage 5.
+
+Onboarding denial:
+
+- Rejected `Onboard` mass on a link is added to `offboarded_count`.
+- A later `Onboard` request on that link cannot exceed `pop_count − onboarded_count − offboarded_count`.
+- Offboarded mass does not transact and cannot reapply on that link. A later release may add a sub-status that restores eligibility.
+
+Spend, after the Load pass:
+
+1. Active population for demand is the Pop's `pop_count`. Needs are product-agnostic. An instrument pays only if its `active_count` is above zero.
+2. For each need, amount = `pop_count × daily_active × daily_transact_amount × share`; count = amount / `avg_ticket`.
+3. Funds, read after the Load pass, over instruments with `active_count > 0`:
    - `B_i` = available balance at instrument `i`,
    - `F` = `own_funds`,
    - `W` = `Σ B_i + F`.
-3. If `W` is zero, nothing is spent in this tick.
-4. Allocation, for count and amount alike:
-   - instrument `i` receives `demand × B_i / W`,
-   - `MAL` receives `demand × F / W`.
-5. Instrument `i`'s allocation is split over channels by `spend_share` and emitted as `Spend` roots, as in Stage 1. `Return` follows as before.
-6. `MAL` absorbs `min(its allocation, F)`; the count is scaled by the same factor.
+4. If `W` is zero, nothing is spent in this tick.
+5. Each need is split by those funds, for count and amount alike:
+   - instrument `i` receives `need × B_i / W`,
+   - `MAL` receives `need × F / W`.
+6. The instrument's slice of a need is sent to channels that match the need's geography, category and presence, and that accept the instrument. Matching channels split that slice by `spend_share`. `Return` follows accepted `Spend` as before, and carries the same need.
+7. A need with no matching channel is absorbed by `MAL` in full, including the part the funds split would have given to instruments. `MAL` also absorbs its funds share of every matched need.
+8. `MAL` absorbs `min(its total, F)`. The count is scaled by the same factor.
 
 Consequences:
 
-- Spend follows `Load`. An instrument with no loaded balance receives no spend, whatever its `onboarded_count`.
-- `onboarded_count` still matters: it sizes the `Load` target and the `Withdraw` flow.
-- Leaving quietly is now fully expressed: a Pop that stops loading an instrument stops spending through it, and that spend goes to its other instruments and to `MAL`, while its `onboarded_count` stays.
-- When demand exceeds `W`, each instrument's issuer approves what its balance covers and `MAL` absorbs what own funds cover.
+- If the Pop has loaded 30% of its instrument funds on instrument 1 and 70% on instrument 2, each need is pro-rated 30/70, and the category mix of the need is preserved.
+- An instrument with no available balance, or with no active customers, receives no spend.
+- `onboarded_count` still sizes the `Load` target. Only `active_count` can spend.
+- When demand exceeds `W`, each issuer approves what its balance covers and `MAL` absorbs what own funds cover.
+
+#### `SinkChannelProduct`
+
+Additional Stage 5 config:
+
+- `served_needs[]` - each entry is `geography`, `category`, `presence`. A channel with no entries matches nothing, and needs it would have served go to `MAL`.
+- `coding_table` - keyed by `category`, plus a required `default` entry. Each entry has `mcc` (four digits) and `threeds_rate` (`0..1`).
+- On a `Spend`, the channel writes `mcc` and `threeds_rate` from the need's category, or from `default` when the category is absent from the table. It copies `geography`, `category` and `presence` unchanged.
+- `threeds_rate` is carried on the intent. Stage 5 does not run a separate 3DS challenge and does not draw a random number for it.
+- Fees do not yet vary by MCC or 3DS. The fields are on the intent so a later fee spec can use them.
 
 #### `MarketAtLarge`
 
 - Unchanged, except that it no longer holds a share of population.
+- It absorbs unmatched needs and its funds share of matched needs. It still emits no pipeline event.
 
 ---
 

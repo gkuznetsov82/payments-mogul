@@ -191,6 +191,9 @@ Stages 2 and 3 were delivered on 2026-12-25 and their fields are required. Stage
 - `state_snapshot` Pop entries:
   - `mal_count` is removed,
   - add `wallet_funds_total` (`W`), `mal_wallet_share` (`F / W`), and per `product_links[]` entry `wallet_share` (`B_i / W`), as used for the committed tick's allocation. Shares are emitted as floats in `[0, 1]`; all are `0` when `W` is zero.
+  - per `product_links[]` entry: `active_count`, `dormant_count`, `offboarded_count`.
+- `transaction_intent_event` for a `Spend` or `Return` carries `geography`, `category`, `presence`, and, from the channel onward, `mcc` and `threeds_rate`.
+- `action_outcome` for absorbed spend carries the need's `geography`, `category` and `presence` when the absorption is of one need. A funds-share absorption that covers several needs may omit them and report the total.
 
 ### Message and action acknowledgement contract
 

@@ -122,7 +122,7 @@ Money enters and leaves an instrument over a practical rail: bank transfer, card
 
 - `MAL` (Market At Large) is not a rail. Nothing is routed to it or from it.
 - Spend that goes to `MAL` leaves the pop's own funds and leaves the simulated world.
-- Stage 4: a unit of pop is on `MAL` or on one resolved instrument. Stage 5: pops hold several providers and `MAL` wins spend in proportion to the funds the pop keeps outside instruments.
+- Stage 4: a unit of pop is on `MAL` or on one resolved instrument. Stage 5: pops hold several providers. Spending needs decide what is paid for; loaded funds decide which instrument pays; `MAL` wins the unloaded share and every need no channel serves.
 
 ### Staging
 
@@ -134,7 +134,7 @@ Stage 1 is runtime-binding. Stages 2–5 are specified and become binding as the
 | 2 | Authorization and clearing as separate messages, chosen by the channel |
 | 3 | Load and withdraw; pop own funds and instrument balances that limit spending; funding rail |
 | 4 | `MAL` (Market At Large) as the terminal sink; a unit of pop is on `MAL` or on a resolved instrument |
-| 5 | Pops onboard with many providers; spend follows what was loaded; `MAL` takes share of wallet like any provider |
+| 5 | Pops onboard with many providers; spending needs set the mix; loaded funds set the instrument; `MAL` takes the unloaded share and unmatched needs |
 
 ---
 

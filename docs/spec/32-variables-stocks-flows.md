@@ -93,8 +93,9 @@ Within the simulated world, money is created only by income and destroyed only b
 ### Onboarding and share of wallet
 
 - **Stage 4:** exclusive. Pop mass is partitioned across `MAL` and resolved instruments; onboarding to a resolved instrument moves mass out of `MAL`. Nothing returns it until issuer offboarding is specified.
-- **Stage 5:** pops hold several providers at once. `Load` decides where spend follows: a pop spends through an instrument what it has loaded onto it. `MAL` competes for that share like any other provider.
-  - The Pop's total spend demand `D` is allocated in proportion to funds: instrument `i` receives `D × B_i / W`, `MAL` receives `D × F / W`, where `B_i` is the available balance at instrument `i`, `F` is own funds and `W = Σ B_i + F`.
+- **Stage 5:** pops hold several providers at once. Spending needs decide what the Pop pays for. `Load` decides which instrument pays: each need is split in proportion to funds. `MAL` competes for that share like any other provider, and it also absorbs any need that no channel serves.
+  - For each need, instrument `i` receives `need × B_i / W` and `MAL` receives `need × F / W`, where `B_i` is the available balance at an instrument that still has active customers, `F` is own funds and `W = Σ B_i + F`.
+  - Per instrument link, onboarded mass splits into active and dormant. Denied mass is offboarded and is not onboarded. Only active mass spends.
 
 ---
 

@@ -571,8 +571,11 @@ A complete issuer profile authors these asset-transfer rules:
 
 ### Stage 5 — share of wallet (handoff `81`)
 
-- The allocation of a Pop's spend demand across instruments and `MAL` happens inside the Pop, before any root is emitted (**`31-agents.md`**).
-- The pipeline is unchanged: it receives `Spend` roots whose requested quantity already reflects the allocation.
+- The Pop assembles spend from its spending needs, then allocates each need across instruments and `MAL` by funds, before any root is emitted (**`31-agents.md`**).
+- A `Spend` root carries `geography`, `category` and `presence` in its intent context. The Pop sets them. Pipeline configuration cannot change them.
+- The channel adds `mcc` and `threeds_rate` when it forwards the spend. Every later hop copies those fields unchanged.
+- A need with no matching channel never enters the pipeline. `MAL` absorbs it.
+- Fees, settlement demands, postings and transfers do not yet read MCC or 3DS.
 
 ---
 

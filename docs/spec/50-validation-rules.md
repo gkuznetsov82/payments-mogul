@@ -203,7 +203,16 @@ Runtime reason codes introduced:
 ### Stage 5 — share of wallet
 
 - `E_ONBOARDED_TOTAL_INVALID` is retired with exclusive onboarding. The per-link rule `0 <= onboarded_count <= pop_count` remains.
-- No new code.
+
+| Code | Condition |
+|---|---|
+| `E_SPENDING_NEEDS_INVALID` | `spending_needs` missing or empty; a share outside `[0, 1]`; shares that do not sum to `1`; `avg_ticket` not above zero; or `geography` / `presence` outside the allowed set. |
+| `E_CHANNEL_NEEDS_INVALID` | `served_needs` or `coding_table` missing on a `SinkChannelProduct`, present on any other class, or a coding entry whose `mcc` is not four digits or whose `threeds_rate` is outside `[0, 1]`. `coding_table` must contain `default`. |
+| `E_ATTRITION_OUT_OF_RANGE` | `daily_attrition` outside `[0, 1]`. |
+
+| Code | Condition |
+|---|---|
+| `W_NEED_UNSERVED` | A Pop spending need matches no channel's `served_needs`. That need is absorbed by `MAL`. |
 
 ---
 
