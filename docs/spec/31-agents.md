@@ -64,7 +64,7 @@ This subsection defines the **minimum authoritative contracts** for `prototype_v
 - `Onboard()` - Tick entrypoint. May be noop for this class.
 - `Transact()` - Tick entrypoint. May be noop for this class.
 - `HandleOnboardFromPop(pop_id, product_id, requested_pop_count)` - Routes pop onboarding request to owned product handler.
-- `HandleTransactFromPop(pop_id, product_id, requested_pop_count, requested_txn_count, requested_total_amount)` - Routes pop transact request to owned product handler.
+- `HandleTransactFromPop(pop_id, product_id, intent_id, instrument, requested_pop_count, requested_txn_count, requested_total_amount)` - Routes a Pop-emitted root to the owned product. `intent_id` is `Spend` or `Return` in Stage 1. `instrument` is the `(vendor_id, product_id)` the Pop pays with. The successful count and amount returned are the accepted quantity for the whole synchronous path (**`33-transaction-pipeline.md`**).
 - `HandleTransactFromVendor(client_id, product_id, transaction_details)` - Routes upstream vendor-originated transaction-intent handoff to owned product pipeline.
 
 #### Request-handler contract
@@ -102,11 +102,11 @@ Control methods are applied during `tick_user_inputs_processed` for the target t
   - Checks `accepting_onboard`.
   - Returns accepted/rejected counts and reason code.
   - Increments `onboarded_pop_count` by accepted count.
-- `TransactProduct(pop_id, requested_pop_count, requested_txn_count, requested_total_amount)` -> `TransactDecisionResult`
+- `TransactProduct(...)` -> `TransactDecisionResult`
+  - Adjudicates a Pop-origin root. In Stage 1 the only Pop-origin roots are `Spend` and `Return`, and they arrive at a channel product (`SinkChannelProduct`), never at an instrument product.
   - Checks `accepting_transact`.
-  - Checks `requested_pop_count` against onboarded availability for the pop segment.
-  - Returns success/failure counts and amounts with reason code.
-  - Increments successful counters/amounts.
+  - Returns the accepted quantity for the whole synchronous path, with a reason code.
+  - Increments successful counters by that accepted quantity.
 - `TransactProductFromUpstream(client_id, transaction_details)` -> `TransactDecisionResult`
   - Used for product-to-product handoff when destination product receives routed transaction intent.
   - `client_id` is upstream originating `vendor_id`.
@@ -133,18 +133,29 @@ Counts must follow the deterministic rounding policy from **`30-architecture.md`
 - `onboarding_friction` (`range<float>`) - Per-tick conversion friction on requested onboarding population.
 - `transaction_friction` (`range<float>`) - Per-tick decline friction on requested transaction flow.
 
-`GenericProduct` accepts all valid requests under gate checks, while this subclass applies friction to reduce acceptance/success outcomes.
+This class is an instrument. Pops onboard to it. Spend reaches it from upstream, along the route, and `transaction_friction` reduces the accepted quantity of a `Spend`. A `Return` is not reduced by friction. The instrument receives no Pop-origin spend.
 
 ### `SinkProduct` (extends `GenericProduct`, pipeline sink profile)
 
-`SinkProduct` is intended for products such as `Scheme-Access` and `Processor-Services` where value is captured from incoming routed intents rather than direct pop onboarding/transacting.
+`SinkProduct` is intended for Rest-of-World path parties such as the acquirer, `Scheme-Access` and `Processor-Services`, where value is captured from incoming routed intents rather than direct pop onboarding or spend.
 
 #### Behavioral constraints
 
-- `OnboardProduct(...)` should reject or noop for pop-origin traffic.
-- `TransactProduct(...)` for pop-origin traffic should reject or noop.
-- `TransactProductFromUpstream(client_id, transaction_details)` is the primary operational path.
+- `OnboardProduct(...)` rejects pop-origin traffic.
+- `TransactProduct(...)` rejects pop-origin traffic. A Pop does not spend at a `SinkProduct`.
+- `TransactProductFromUpstream(client_id, transaction_details)` is the operational path. Own ratio is `0` or `1` from the gates.
 - Sink products compute their own fee accruals and emit invoice-triggered collections per attached pipeline profile.
+
+### `SinkChannelProduct` (extends `SinkProduct`)
+
+A Rest-of-World acceptance channel that Pops spend at.
+
+- `accepted_instrument_classes` (`array[string]`) - Product classes of instruments this channel accepts.
+- Accepts Pop-origin `Spend` and `Return` when the instrument's product class is listed.
+- Rejects Pop-origin traffic for an instrument it does not accept with reason `CHANNEL_INSTRUMENT_NOT_ACCEPTED`.
+- Rejects onboarding. A Pop does not hold a relationship stock with a channel.
+- Own ratio is `1` when its gates are open. Optional `transaction_friction` models acceptance failures at the channel.
+- Forwards according to its pipeline profile. Sink balance rules apply.
 
 ### `GenericPop` (prototype profile)
 
@@ -155,14 +166,17 @@ Pops are stock-flow objects representing aggregated segment mass, not individual
 - `pop_id` (`string`) - Stable identifier.
 - `pop_label` (`string`) - Human-readable label.
 - `pop_count` (`integer`) - Total population stock in this segment.
-- `products` (`map<vendor_id, map<product_id, ProductLinkState>>`) - Relationship graph to known products.
-  - `ProductLinkState.known` (`bool`) - Whether this pop evaluates the product for onboarding/transacting.
+- `products` (`map<vendor_id, map<product_id, ProductLinkState>>`) - Instruments this Pop holds.
+  - `ProductLinkState.known` (`bool`) - Whether this pop evaluates the instrument for onboarding.
   - `ProductLinkState.onboarded_count` (`integer`) - Segment mass currently onboarded to this vendor/product pair.
+- `channels` (`map<vendor_id, map<product_id, ChannelLinkState>>`) - Channels this Pop spends at.
+  - `ChannelLinkState.known` (`bool`) - Whether the Pop uses the channel.
+  - `ChannelLinkState.spend_share` (`float`, `0..1`) - Share of the Pop's spend demand that occurs at this channel.
 - `daily_onboard` (`float`) - Share of `pop_count` attempting onboarding per tick.
 - `daily_active` (`float`) - Share of onboarded population attempting activity per tick.
 - `daily_transact_count` (`number`) - Requested transaction count per active population unit.
 - `daily_transact_amount` (`number`) - Requested total amount per active population unit.
-- `refund_to_purchase_ratio` (`float`, `0..1`) - Pop behavior control for refund intent generation as a share of prior tick purchase intent volume.
+- `refund_to_purchase_ratio` (`float`, `0..1`) - Pop behavior control for `Return` generation, as a share of accepted `Spend` for the same instrument and channel in the same tick.
 
 #### Methods
 
@@ -171,13 +185,14 @@ Pops are stock-flow objects representing aggregated segment mass, not individual
   - Computes requested onboarding mass from `daily_onboard`.
   - Calls `VendorAgent.HandleOnboardFromPop(...)`.
   - Updates `ProductLinkState.onboarded_count` with accepted result.
-- `Transact()` - Pop-owned transact request generation. **Superseded by ADR-0005:** requests go to channel products, not to the instrument's vendor; see "Channel-directed spend contracts" below. The demand computation in this list still applies.
-  - Iterates known links with non-zero onboarded stock.
-  - Computes requested transacting population and transaction flow from `daily_active`, `daily_transact_count`, `daily_transact_amount`.
-  - Generates root transaction intents (including purchase/refund mixes) and assigns intent payload details before handing off to vendor/product handlers.
-  - Applies pop behavior knobs such as `refund_to_purchase_ratio` when producing refund intents.
-  - Calls `VendorAgent.HandleTransactFromPop(...)`.
-  - Records outcome summaries for diagnostics/realtime.
+- `Transact()` - Pop-owned spend generation. For each instrument link with onboarded stock, in sorted order:
+  - Computes spend demand from `daily_active`, `daily_transact_count` and `daily_transact_amount`.
+  - For each known channel link, in sorted order, whose channel accepts the instrument, generates a `Spend` for `demand × spend_share` and calls `VendorAgent.HandleTransactFromPop(...)` on the channel's vendor.
+  - When `refund_to_purchase_ratio > 0` and the `Spend` was accepted in part or in full, generates a `Return` for `accepted Spend × refund_to_purchase_ratio`, same instrument, same channel, same tick, and hands it to the same channel.
+  - Records the outcome returned by the channel, which is the accepted quantity for the whole path.
+  - Share that falls on a channel which does not accept the instrument generates no intent and is not redistributed.
+  - A Pop does not call `HandleTransactFromPop` on an instrument product for spend. A Pop with no channel links generates no `Spend` and no `Return`.
+  - The full contract, including intent context, is in "Channel-directed spend contracts" below.
 
 #### Intent-generation authority boundary (normative)
 
@@ -205,7 +220,7 @@ For this slice, command authority is limited to accepting valid control commands
 
 ## Channel-directed spend contracts (ADR-0005)
 
-**Binding:** runtime-binding (**ADR-0005**, Accepted 2026-12-23). This section **replaces** the parts of the prototype contracts above in which a Pop's `Transact` is addressed to the instrument product. There is no compatibility gate; the earlier path is retired. Where the prototype section disagrees with this section, this section wins.
+**Binding:** runtime-binding (**ADR-0005**, Accepted 2026-12-23; Stage 1 delivered 2026-12-25). This section is the Stage 1 contract. The prototype contracts above already state the same path. There is no compatibility gate.
 
 Routing, acceptance ratio and context roles are defined in **`33-transaction-pipeline.md`**. This section defines who does what.
 

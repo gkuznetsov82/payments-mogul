@@ -21,7 +21,7 @@ This chapter also defines the **Prototype v2 foundations schema surface** for Mo
   - `v2_foundations` (spec-only, non-runtime-binding)
   - `v3_runtime` (runtime-binding)
 - For prototype v4 scope, routed completion + settlement lifecycle semantics are executed under `v3_runtime` configs until a separate schema-version gate is introduced by ADR.
-- Channel-directed spend (**ADR-0005**) also executes under `v3_runtime` and replaces the earlier pop→issuer contract in place. No new schema value or compatibility gate is introduced before the first release (**`CLAUDE.md`**, no backward compatibility).
+- Channel-directed spend (**ADR-0005**) executes under `v3_runtime`. No new schema value or compatibility gate is introduced before the first release (**`CLAUDE.md`**, no backward compatibility).
 - Promotion of pipeline fields from reserved/spec-only to runtime-binding requires aligned updates in:
   - **`33-transaction-pipeline.md`** (behavior contract),
   - **`30-architecture.md`** (determinism/ordering contract),
@@ -90,7 +90,7 @@ This section locks a **minimal YAML contract** for the first runnable vertical s
 
 - `product_id` (`string`)
 - `product_label` (`string`)
-- `product_class` (`string`) - For v0, allow `GenericProduct` or `RetailPayment-Card-Prepaid`.
+- `product_class` (`string`) - Allowed values: `GenericProduct`, `RetailPayment-Card-Prepaid`, `SinkProduct`, `SinkChannelProduct`.
 - `onboarding_friction` (`object`, optional for non-friction class):
   - `min` (`float`, `0..1`)
   - `max` (`float`, `0..1`, `>= min`)
@@ -107,8 +107,9 @@ This section locks a **minimal YAML contract** for the first runnable vertical s
 - `daily_active` (`float`, `0..1`)
 - `daily_transact_count` (`number`, `>= 0`)
 - `daily_transact_amount` (`number`, `>= 0`)
-- `refund_to_purchase_ratio` (`float`, `0..1`) - Pop behavior knob for refund-intent generation as a share of purchase volume.
-- `product_links` (`array[object]`, min length 1)
+- `refund_to_purchase_ratio` (`float`, `0..1`) - Pop behavior knob for `Return` generation, as a share of accepted `Spend` for the same instrument and channel in the same tick.
+- `product_links` (`array[object]`, min length 1) - instruments the Pop holds.
+- `channel_links` (`array[object]`) - channels the Pop spends at. Shape and rules are in "Channel-directed spend extension" below. A Pop with no channel links never spends.
 
 `product_links[]` item:
 
@@ -130,7 +131,7 @@ These gates seed initial product control state before runtime control commands (
 
 ### v0 example file
 
-**Superseded (ADR-0005).** This minimal example has no channel, so its Pop would never spend. Shipped configs are migrated in Stage 1 (**`77-channel-routing-stage1-handoff.md`**).
+The shipped file is `configs/prototype_v0.yaml`. It has no `pipeline` section, so the channel is the terminal for every `Spend` and `Return` and the config loads with `W_SPEND_ROUTE_MISSES_INSTRUMENT` (**`33-transaction-pipeline.md`** §Chained routing).
 
 ```yaml
 config_version: "v0"
@@ -141,10 +142,10 @@ scenario:
   market_id: "market_local_v0"
 
 simulation:
-  tick_wall_clock_base_ms: 1000
+  tick_wall_clock_base_ms: 10000
   debug_history_max_ticks: 30
   debug_history_default_ticks: 7
-  intake_window_ms: 500
+  intake_window_ms: 9500
   agent_method_order: ["Onboard", "Transact"]
   agent_iteration_policy: "stable_sorted_ids"
   count_rounding_mode: "half_up"
@@ -166,6 +167,14 @@ world:
           transaction_friction:
             min: 0.02
             max: 0.08
+    - vendor_id: "vendor_merchants_row"
+      vendor_label: "Card-Accepting Merchants (RoTW)"
+      operational: true
+      products:
+        - product_id: "prod_card_acceptance"
+          product_label: "Card Acceptance"
+          product_class: "SinkChannelProduct"
+          accepted_instrument_classes: ["RetailPayment-Card-Prepaid"]
 
   pops:
     - pop_id: "pop_main"
@@ -175,12 +184,16 @@ world:
       daily_active: 0.40
       daily_transact_count: 1.2
       daily_transact_amount: 22.5
-      refund_to_purchase_ratio: 0.01
       product_links:
         - vendor_id: "vendor_alpha"
           product_id: "prod_prepaid_alpha"
           known: true
           onboarded_count: 0
+      channel_links:
+        - vendor_id: "vendor_merchants_row"
+          product_id: "prod_card_acceptance"
+          known: true
+          spend_share: 1.0
 
 control_defaults:
   accepting_onboard: true
@@ -554,255 +567,15 @@ When a transaction intent routes from Product A to Product B:
 
 ### v3 runtime schema example (illustrative)
 
-**Superseded topology (ADR-0005).** This example still shows the retired path: the Pop linked only to the issuer product, the issuer routing to scheme and processor, and sinks binding a fixed `payer_role`. It remains a valid reference for the shape of fees, demands, postings, transfers and payment policies. For routing, pop links and party references, use "Channel-directed spend extension" → "Stage 1 example".
+The canonical Stage 1 example is "Channel-directed spend extension" → "Stage 1 example" below. It is the shape of `configs/prototype_v3_runtime_example.yaml`: the Pop spends at a channel, the channel routes to the acquirer, and the acquirer routes through the scheme and the processor to the issuer. Fee, demand, posting and transfer fields keep the meanings defined in this chapter. Party references that vary by instrument use `ctx.instrument`.
 
-```yaml
-config_version: "v0"
+### Illustrative v4 extension snippet (issuer fee + scheme settlement demand)
 
-scenario:
-  id: "prototype_vendor_pop_v1"
-  seed: 424242
-  market_id: "market_local_v0"
-  start_date: "today" # or "2026-01-01"
-
-money:
-  amount_rounding_mode: "half_up"
-  default_currency: "USD"
-  enforce_money_object: true
-
-currency_catalog:
-  source_type: "local_file"
-  local_file:
-    path: "configs/reference/currency_catalog_iso4217_sample.yaml"
-    format: "yaml"
-  allow_local_overrides: true
-
-fx:
-  source_policy: "local_override_then_frankfurter"
-  sources:
-    local_file:
-      enabled: true
-      path: "configs/reference/fx_rates_local_example.yaml"
-      format: "yaml"
-  frankfurter_sources:
-    - source_id: "frankfurter_ecb"
-      enabled: true
-      base_url: "https://api.frankfurter.dev/v2"
-      base_country: "DE"
-      country_provider_map:
-        DE: "ECB"
-      default_provider: "ECB"
-    - source_id: "frankfurter_usfrb"
-      enabled: true
-      base_url: "https://api.frankfurter.dev/v2"
-      base_country: "US"
-      country_provider_map:
-        US: "FED"
-      default_provider: "FED"
-  source_refs: ["frankfurter_ecb", "frankfurter_usfrb"]
-
-calendars:
-  - calendar_id: "cal_global_default"
-    weekend_profile: "sat_sun"
-    non_working_overrides:
-      - "2026-12-31"
-    holiday_source_policy: "local_override_then_nager"
-    holiday_sources:
-      local_file:
-        enabled: true
-        path: "configs/reference/calendar_local_example.yaml"
-      nager_date:
-        enabled: true
-        base_url: "https://date.nager.at/api/v3"
-        country_code: "US"
-        types: ["Public", "Bank"]
-
-regions:
-  - region_id: "region_main"
-    calendar_id: "cal_global_default"
-    label: "Main Region"
-
-pipeline:
-  pipeline_schema_version: "v3_runtime"
-  pipeline_profiles:
-    - pipeline_profile_id: "prepaid_card_pipeline"
-      transaction_intents:
-        - intent_id: "Transact-Purchase-Clearing"
-          destinations:
-            - destination_role: "scheme_access_product"
-              outgoing_intent_id: "Transact-Purchase-Clearing-Scheme"
-              value_date_policy: "same_day"
-              value_date_offset_days: 0
-              amount_basis: "transaction_intent_amount"
-              currency_mode: "inherit"
-            - destination_role: "processor_services_product"
-              outgoing_intent_id: "Transact-Purchase-Clearing-Processor"
-              value_date_policy: "same_day"
-              value_date_offset_days: 0
-              amount_basis: "transaction_intent_amount"
-              currency_mode: "inherit"
-      ledger_construction:
-        - ledger_ref: "customer_funds"
-          path_pattern: "[Managed-Funds][{product_role}][Customer-Funds]"
-        - ledger_ref: "settlement_funds"
-          path_pattern: "[Managed-Funds][{product_role}][Settlement-Funds]"
-      posting_rules:
-        - trigger_id: "Transact-Purchase-Clearing"
-          source_ledger_ref: "customer_funds"
-          destination_ledger_ref: "settlement_funds"
-          amount_basis: "transaction_intent_amount"
-          value_date_policy: "next_working_day_plus_x"
-          value_date_offset_days: 0
-      value_container_construction:
-        - container_ref: "customer_funds_container"
-          path_pattern: "[Managed-Funds][Customer-Funds][{product_role}]"
-        - container_ref: "settlement_funds_container"
-          path_pattern: "[Managed-Funds][Settlement-Funds][{product_role}]"
-      asset_transfer_rules:
-        - trigger_id: "Transact-Purchase-Clearing"
-          source_container_ref: "customer_funds_container"
-          destination_container_ref: "settlement_funds_container"
-          amount_basis: "transaction_intent_amount"
-          value_date_policy: "next_working_day_plus_x"
-          value_date_offset_days: 0
-      fee_sequences: []
-      ledger_value_container_map:
-        - ledger_ref: "settlement_funds"
-          container_ref: "settlement_funds_container"
-          mapping_mode: "aggregate"
-    - pipeline_profile_id: "scheme_access_pipeline"
-      transaction_intents: []
-      ledger_construction:
-        - ledger_ref: "scheme_fee_receivable"
-          path_pattern: "[Managed-Funds][{product_role}][Settlement-Funds][{payer_role}]"
-      posting_rules:
-        - trigger_id: "fee_scheme_access"
-          source_ledger_ref: "scheme_fee_receivable"
-          destination_ledger_ref: "scheme_fee_receivable"
-          amount_basis: "fee_amount"
-          value_date_policy: "next_month_day_plus_x"
-          value_date_offset_days: 5
-      value_container_construction: []
-      asset_transfer_rules: []
-      fee_sequences:
-        - sequence_id: "scheme_fee_sequence"
-          fees:
-            - fee_id: "fee_scheme_access"
-              trigger_ids: ["Transact-Purchase-Clearing-Upstream"]
-              beneficiary_role: "self_agent"
-              beneficiary_product_role: "self_product"
-              settlement_value_date_policy: "next_month_day_plus_x"
-              settlement_value_date_offset_days: 5
-              settlement_trigger_event: "invoice_transaction_event"
-              count_cost:
-                amount: 0.01
-                currency: "USD"
-              amount_percentage: 0.0015
-      ledger_value_container_map: []
-    - pipeline_profile_id: "processor_services_pipeline"
-      transaction_intents: []
-      ledger_construction:
-        - ledger_ref: "processor_fee_receivable"
-          path_pattern: "[Managed-Funds][{product_role}][Settlement-Funds][{payer_role}]"
-      posting_rules:
-        - trigger_id: "fee_processor_services"
-          source_ledger_ref: "processor_fee_receivable"
-          destination_ledger_ref: "processor_fee_receivable"
-          amount_basis: "fee_amount"
-          value_date_policy: "next_month_day_plus_x"
-          value_date_offset_days: 5
-      value_container_construction: []
-      asset_transfer_rules: []
-      fee_sequences:
-        - sequence_id: "processor_fee_sequence"
-          fees:
-            - fee_id: "fee_processor_services"
-              trigger_ids: ["Transact-Purchase-Clearing-Upstream"]
-              beneficiary_role: "self_agent"
-              beneficiary_product_role: "self_product"
-              settlement_value_date_policy: "next_month_day_plus_x"
-              settlement_value_date_offset_days: 5
-              settlement_trigger_event: "invoice_transaction_event"
-              count_cost:
-                amount: 0.03
-                currency: "USD"
-      ledger_value_container_map: []
-
-world:
-  vendor_agents:
-    - vendor_id: "vendor_alpha"
-      region_id: "region_main"
-      vendor_label: "Vendor Alpha"
-      operational: true
-      products:
-        - product_id: "prod_prepaid_alpha"
-          product_label: "Alpha Prepaid Card"
-          product_class: "RetailPayment-Card-Prepaid"
-          pipeline_profile_id: "prepaid_card_pipeline"
-          pipeline_role_bindings:
-            entity_roles:
-              product_role: { product_id: "prod_prepaid_alpha" }
-              scheme_access_product: { product_id: "prod_scheme_access" }
-              processor_services_product: { product_id: "prod_processor_services" }
-            default_product_role: "product_role"
-    - vendor_id: "vendor_scheme"
-      region_id: "region_main"
-      vendor_label: "Global Payment Scheme (Sink)"
-      operational: true
-      products:
-        - product_id: "prod_scheme_access"
-          product_label: "Scheme-Access Product"
-          product_class: "SinkProduct"
-          pipeline_profile_id: "scheme_access_pipeline"
-          pipeline_role_bindings:
-            entity_roles:
-              self_agent: { agent_id: "vendor_scheme" }
-              self_product: { product_id: "prod_scheme_access" }
-              payer_role: { agent_id: "vendor_alpha" }
-            default_product_role: "self_product"
-    - vendor_id: "vendor_processor"
-      region_id: "region_main"
-      vendor_label: "Payment Processor (Sink)"
-      operational: true
-      products:
-        - product_id: "prod_processor_services"
-          product_label: "Processor-Services Product"
-          product_class: "SinkProduct"
-          pipeline_profile_id: "processor_services_pipeline"
-          pipeline_role_bindings:
-            entity_roles:
-              self_agent: { agent_id: "vendor_processor" }
-              self_product: { product_id: "prod_processor_services" }
-              payer_role: { agent_id: "vendor_alpha" }
-            default_product_role: "self_product"
-  pops:
-    - pop_id: "pop_main"
-      region_id: "region_main"
-      pop_label: "Main Pop Segment"
-      pop_count: 10000
-      daily_onboard: 0.03
-      daily_active: 0.40
-      daily_transact_count: 1.2
-      daily_transact_amount:
-        amount: 22.5
-        currency: "USD"
-      refund_to_purchase_ratio: 0.01
-      product_links:
-        - vendor_id: "vendor_alpha"
-          product_id: "prod_prepaid_alpha"
-          known: true
-          onboarded_count: 0
-```
-
-### Illustrative v4 extension snippet (Vendor Alpha issuer fee + Scheme-issued settlement demand)
-
-**Superseded trigger ids and payer (ADR-0005).** The trigger ids and `payer_role` below belong to the retired path; the Stage 1 example shows their replacements.
-
-This snippet is additive to the v3 example and demonstrates:
-- Vendor Alpha accrues a 2% issuer fee on `Transact-Purchase-Clearing` (from cardholder flow),
-- cardholder statement is emitted as non-payable/netted informational advisement,
-- fee proceeds are posted/transferred into the same settlement-payment source container used for outgoing obligations,
-- Scheme Access pipeline issues settlement demand where Vendor Alpha is debtor and Scheme is creditor.
+This snippet is additive to the Stage 1 example and demonstrates:
+- the issuer accrues a 2% cardholder fee on `Purchase-Clearing-Issuer`,
+- the cardholder statement is emitted as a non-payable informational advisement,
+- fee proceeds are posted and transferred into the settlement-payment source container,
+- the scheme issues a settlement demand whose debtor is `ctx.instrument`.
 
 ```yaml
 pipeline:
@@ -812,7 +585,7 @@ pipeline:
         - sequence_id: "issuer_fee_sequence"
           fees:
             - fee_id: "fee_issuer_cardholder_2pct"
-              trigger_ids: ["Transact-Purchase-Clearing"]
+              trigger_ids: ["Purchase-Clearing-Issuer"]
               beneficiary_role: "self_agent"
               payer_role: "cardholder_counterparty"
               beneficiary_product_role: "product_role"
@@ -849,9 +622,9 @@ pipeline:
         - sequence_id: "scheme_settlement_sequence"
           settlement_demands:
             - settlement_demand_id: "sd_scheme_purchase_clearing"
-              trigger_ids: ["Transact-Purchase-Clearing-Scheme"]
+              trigger_ids: ["Purchase-Clearing-Scheme"]
               creditor_role: "self_product"
-              debtor_role: "payer_role"
+              debtor_role: "ctx.instrument"
               invoice_category: "settlement_demand"
               invoice_issue_date_policy: "next_working_day"
               invoice_issue_date_offset_days: 0
@@ -862,15 +635,15 @@ pipeline:
 
 ### Channel-directed spend extension (ADR-0005)
 
-**Binding:** runtime-binding (**ADR-0005**, Accepted 2026-12-23). This extension is part of the one config contract. It is not gated by a schema version, and it supersedes the older examples in this chapter wherever they show a Pop transacting with the issuer product.
+**Binding:** runtime-binding (**ADR-0005**, Accepted 2026-12-23; Stage 1 delivered 2026-12-25). This extension is part of the one config contract. It is not gated by a schema version.
 
 Behavior is defined in **`33-transaction-pipeline.md`** (routing) and **`31-agents.md`** (agents and product classes). This section defines the config surface only.
 
-#### What changes for an author
+#### Authoring rules
 
 - Existing pipeline fields keep their meaning, except as listed here.
 - A Pop spends only through `channel_links[]`. A config without them loads, but its Pops never spend (warning).
-- `transaction_intents[].intent_id` is matched exactly against the incoming intent id at every product, including for Pop-emitted roots. The `refund` substring convention is retired.
+- `transaction_intents[].intent_id` is matched exactly against the incoming intent id at every product, including for Pop-emitted roots.
 - Payers and debtors that vary by instrument are named with context references instead of a fixed bound role.
 
 #### `world.pops[]` additions
@@ -919,7 +692,7 @@ All other intent ids in a config are chosen by the author and connect profiles t
 
 #### Stage 1 example (illustrative)
 
-This is the target content of `configs/prototype_v3_runtime_example.yaml` after Stage 1. Top-level sections not shown (`scenario`, `simulation`, `money`, `control_defaults`) are as in that file today. Fee, demand, posting and transfer fields not shown keep today's values; only routing and party references change.
+This is the shape of `configs/prototype_v3_runtime_example.yaml` after Stage 1. Top-level sections not shown (`scenario`, `simulation`, `money`, `control_defaults`) are as in that file. Fee, demand, posting and transfer fields not shown keep the values in that file; the example shows routing and party references.
 
 ```yaml
 pipeline:

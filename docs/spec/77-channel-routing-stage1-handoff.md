@@ -1,6 +1,6 @@
 # Channel Routing Stage 1 Handoff
 
-**Status:** Ready for implementation. **ADR-0005** was accepted on 2026-12-23.
+**Status:** Delivered 2026-12-25 (`0015cad`). **ADR-0005** was accepted on 2026-12-23.
 **Binding level:** Process-binding handoff; behavior is governed by chapters `20`, `30`, `31`, `33`, `40`, `50` and `52`.
 
 ## Problem
@@ -142,7 +142,7 @@ Observations from reading `engine/`, offered as orientation. They are not requir
 - Interchange, merchant discount, and settlement between Rest-of-World sinks.
 - Acceptance by scheme brand.
 - World Builder graph edges and drill-down for channel links and context roles, beyond criterion 30.
-- Rewriting older spec narrative that still describes the retired path. It is marked superseded; the architect rewrites it (ADR-0005 follow-up 7).
+- Rewriting older spec narrative that still described the retired path. That was ADR-0005 follow-up 7, closed 2026-12-25.
 - Renaming `v3_runtime` or introducing any schema gate. Held back until the first release.
 - New scenario ids.
 

@@ -248,7 +248,7 @@ These artifacts formalize the unstructured transaction-pipeline notes and are no
 
 ## Channel-directed spend and chained routing (ADR-0005)
 
-**Binding:** runtime-binding (**ADR-0005**, Accepted 2026-12-23). This section **replaces**, for every config, the path in which a Pop transacts with the issuer product and the issuer routes outward. There is no compatibility gate and the earlier behavior is not preserved. Where older text in this chapter disagrees with this section, this section wins.
+**Binding:** runtime-binding (**ADR-0005**, Accepted 2026-12-23; Stage 1 delivered 2026-12-25). This section is the path for every config: a Pop spends at a channel, and the spend reaches the issuer through acquirer, scheme and processor. There is no compatibility gate.
 
 **Where the rest lives:** agent and product contracts **`31-agents.md`**; config surface **`40-yaml-config.md`**; validation **`50-validation-rules.md`**; event fields **`52-realtime-ui-protocol.md`**; party model **`20-payment-rails.md`**.
 
@@ -276,7 +276,7 @@ Every root intent and every derivative carries a context. The Pop sets it on the
 ### Incoming intent matching
 
 - A product that receives intent `X`, from a Pop or from another product, looks in its own profile for `transaction_intents[].intent_id == X`.
-- The match is exact. The earlier convention that treats any `intent_id` containing `refund` as the refund contract is retired.
+- The match is exact. An `intent_id` that merely contains `refund` gets no special treatment.
 - **Match found:** every `destinations[]` leg of that entry is materialized as an outgoing intent and handed to its resolved destination.
 - **No match:** the product is the terminal for that intent. Nothing is forwarded.
 - In both cases the product's own stages run for `X` (see "Stage execution along the path").
@@ -291,7 +291,7 @@ Every root intent and every derivative carries a context. The Pop sets it on the
 
 ### Acceptance ratio
 
-A synchronous leg used to pass or fail as a whole. Acceptance is now a ratio; this refines "Fan-out completion semantics" above.
+Acceptance of a synchronous leg is a ratio. This refines "Fan-out completion semantics" above.
 
 - Each product that receives an intent returns an **own ratio** in `[0, 1]`:
   - `0` with a reason code when a gate fails (`VENDOR_NOT_OPERATIONAL`, `PRODUCT_NOT_FOUND`, `TRANSACT_CLOSED`),
@@ -578,7 +578,7 @@ A complete issuer profile authors these asset-transfer rules:
 
 ## Prototype v1 pipeline subset (agent-owned flow)
 
-**Superseded in part by ADR-0005.** Stages 3 and 4 below describe a Pop transacting with the issuer product. That path is retired: Pop transact requests go to a channel product and reach the issuer along the route (see "Channel-directed spend and chained routing"). Onboarding stages 1 and 2 are unchanged until Stage 3 of ADR-0005.
+Stage order below is the Stage 1 order. Spend requests go to a channel product and reach the issuer along the route ("Channel-directed spend and chained routing"). Onboarding stays outside the pipeline until Stage 3 of ADR-0005.
 
 For `prototype_vendor_pop_v1`, pipeline execution starts only **after** `tick_user_inputs_processed` is complete for tick `T` (**`30-architecture.md`**).
 
@@ -586,8 +586,8 @@ For `prototype_vendor_pop_v1`, pipeline execution starts only **after** `tick_us
 
 1. **Pop onboarding requests** generated during `Pop.Onboard()`.
 2. **Vendor/Product onboarding decisions** (accept/reject) via vendor-owned methods.
-3. **Pop transact requests** generated during `Pop.Transact()`.
-4. **Vendor/Product transact decisions** (success/failure) via vendor-owned methods.
+3. **Pop spend requests** (`Spend`, then `Return`) generated during `Pop.Transact()` and addressed to a channel product.
+4. **Channel, and then each product on the route,** adjudicate the request. The quantity returned to the Pop is the accepted quantity for the whole synchronous path.
 
 This preserves the principle that each agent executes its own logic; external APIs do not execute counterpart transaction actions directly.
 
@@ -608,7 +608,7 @@ For this prototype, all listed counters are integer-valued after rounding policy
 - Full fee taxonomy and line-item decomposition.
 - Deep clearing/settlement stage modeling by rail.
 - Rich decline hierarchies beyond basic reason codes.
-- Multi-destination transaction-intent routing and aggregation rules from `v2_foundations`.
+- Aggregation of several destinations into one forwarded intent. Stage 1 routing is chained and specified above.
 - Full posting and asset-transfer contracts from `v2_foundations`.
 - Rail-level settlement-netting and dispute workflows beyond direct-payment settlement path.
 
@@ -616,4 +616,4 @@ For this prototype, all listed counters are integer-valued after rounding policy
 
 ## Contents still to detail (later)
 
-- Named stages (authorization, clearing, settlement) as implemented in v1; decline reasons and propagation; failure modes vs P&L; exact bucket dimension list per scenario profile.
+- Decline reasons and propagation beyond the Stage 1 reason codes; failure modes vs P&L; exact bucket dimension list per scenario profile. Authorization and clearing as separate messages are specified in Stage 2 above and become runtime-binding when handoff `78` is delivered.
