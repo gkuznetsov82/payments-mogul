@@ -6,6 +6,118 @@ a stage is not delivered while any audit check fails.
 
 ---
 
+## ADR-0005 Stage 4 — Market At Large
+
+**Handoff:** `docs/spec/80-market-at-large-stage4-handoff.md` (ADR-0005 decisions 6, 7,
+29 and 30; 29–30 accepted by the owner 2026-12-24).
+**Delivered:** 2026-12-26.
+
+### What changed
+
+- **`MAL` (Market At Large) exists in every world** (spec 11 §MAL, spec 31
+  §Stage 4 contracts). It is a built-in `mesa.Agent`, exactly one per world,
+  iterated after the vendors and before the Pops in both phases; its own turn
+  does nothing. Optional `world.mal` names it (`mal_id` default `MAL`,
+  `mal_label` default `Market At Large`). It is not a vendor: no products, no
+  profile, no gates, no control command, no random draw, not in any command
+  target list. It is the **terminal** sink: it plugs into nothing, unlike the
+  path sinks that sit on a route.
+- **`MAL` mass is derived**: `pop_count − Σ onboarded_count` over a Pop's
+  instrument links (`GenericPop.mal_count`). It is never stored.
+- **Exclusive onboarding** (decision 29). A unit of population is on `MAL` or
+  on exactly one resolved instrument. The `Onboard` requests of one
+  `Onboard()` call are computed per link as before and then limited by the
+  `MAL` mass at the start of the call; if together they exceed it, every link
+  is scaled by the same factor. `Σ onboarded_count <= pop_count` holds at
+  config load (`E_ONBOARDED_TOTAL_INVALID`) and at every tick. Once `MAL` is
+  empty the Pop emits no onboarding traffic. Nothing returns population to
+  `MAL`.
+- **Own funds are shared per capita** (decision 30). After income the Pop fixes
+  two limits from own funds at that moment, with `r = Σ onboarded_count /
+  pop_count`: the loads of the tick are scaled to the **load limit**
+  `own_funds × r`, and `MAL` absorbs at most the **`MAL` limit**
+  `own_funds × (1 − r)`.
+- **The `MAL` pass** runs last in each Pop's `Transact()` (after income,
+  `Load`, `Spend`/`Return`, `Withdraw`): demand is `MAL mass × daily_active ×
+  (daily_transact_count, daily_transact_amount)` at the Pop's own parameters;
+  the absorbed amount is `min(demand amount, MAL limit)` and the count is
+  scaled by the same factor. The Pop calls `MarketAtLarge.AbsorbFromPop`,
+  reduces its own funds and records one outcome (`action_type = Transact`,
+  `intent_kind = Absorb`, `vendor_id = mal_id`, `product_id` null, no
+  instrument fields, reason `OK_MAL_ABSORBED`). A pass with zero demand
+  records nothing. No `Return` follows, and no intent, fee, settlement demand,
+  posting or transfer is produced: the pipeline does not know `MAL`.
+- **Conservation** (spec 32): money is created only by income and destroyed
+  only by absorption. Every tick, Δ(all Pops' own funds + all container
+  balances) = income − absorbed; the cumulative `MAL` amount closes the
+  identity.
+- **Validation** (spec 50 §Stage 4): `E_MAL_ID_INVALID` (empty `mal_id`, or
+  equal to a `vendor_id`), `E_ONBOARDED_TOTAL_INVALID` (links together exceed
+  `pop_count`; a single oversized link still gives `E_ONBOARDED_COUNT_INVALID`).
+  A link that names `mal_id` as its vendor fails with the existing
+  target-missing codes; a control command addressed to `mal_id` is ignored
+  like one for an unknown vendor.
+- **Events and snapshots** (spec 52 §Stage 4): `state_snapshot` gains a
+  top-level `mal` object (`mal_id`, `mal_label`, cumulative and committed-tick
+  `absorbed_txn_count` / `absorbed_amount`, plus `mal_count`, `pop_count`,
+  `population_share` and per-Pop rows for the View A row) and `mal_count` on
+  every Pop entry; `tick_committed` reports `absorbed_txn_count` /
+  `absorbed_amount` apart from the `transact_*` totals of resolved products.
+  Counts are integers, amounts at `amount_scale_dp` (money objects in v2 mode).
+- **TUI** (spec 60 §View A, Stage 4): a `Market At Large (MAL)` row apart from
+  the vendor roster shows population on `MAL` with its share and the absorbed
+  spend (cumulative and for the tick); it has no gates and no drill-down and
+  is not in the command-target list. The Pop block shows `on_mal=`; the
+  `tick_committed` log line shows `absorbed=`.
+- **Configs.** The default config and the fixture run unchanged: every shipped
+  Pop starts wholly on `MAL` (`onboarded_count: 0`), so from a cold start
+  `MAL` absorbs spend in the first tick and its population share falls as the
+  issuer onboards (default world: 95.9% → 91.9% → 87.7% over three ticks).
+
+### Implementation choices worth knowing
+
+- The emitted `mal_count` of a Pop is `pop_count − Σ emitted onboarded_count`,
+  so the identity holds in integers on the wire; internally it is the float
+  complement.
+- `MarketAtLarge.snapshot` carries `mal_count`, `pop_count` and
+  `population_share` (a float in `[0, 1]`, the same convention as the Stage 5
+  shares) beyond the fields spec 52 lists, so the TUI need not derive them.
+- The `MAL` limit is additionally capped by own funds at the time of the pass
+  (a no-op by construction, since loads cannot exceed the load limit); the
+  absorbed amount keeps float precision internally like every other stock.
+- The per-link cap `min(pop_count × daily_onboard, remaining)` of Stage 3 is
+  subsumed by the `MAL` mass limit and no longer appears separately.
+
+### Retired (no flag, no fallback)
+
+- Onboard requests limited only per link; loads limited by the whole of own
+  funds; a world in which the sum of a Pop's `onboarded_count` can exceed
+  `pop_count`; the Stage 3 own-funds identities that ignored absorption
+  (`tests/test_funding_and_balances.py` now nets out the `Absorb` outcomes).
+
+### Known Stage 4 simplifications (replaced by Stage 5 or open)
+
+- Exclusive onboarding: a Pop cannot leave an instrument quietly for `MAL`,
+  and pop mass never returns to `MAL` (issuer offboarding is ADR-0005 open
+  question 8).
+- `MAL` has no attractiveness, pricing or marketing model; it competes through
+  population and the per-capita share of own funds only.
+- No refunds of absorbed spend; one `MAL` per world.
+
+### Agency Boundary Audit (ADR-0003)
+
+| # | Check | Result | Evidence |
+|---|---|---|---|
+| 1 | **Static boundary**: no pipeline module contains intent-generation behavior rules (ratios, synthetic intent creation, behavior branching). | Pass | `engine/pipeline/` is untouched by Stage 4. `MAL` mass, the load / `MAL` limits and the absorbed demand are computed in `engine/agents/pop.py` only; `engine/agents/mal.py` only accumulates what it is handed (`tests/test_market_at_large.py::test_absorbed_spend_is_one_outcome_and_no_pipeline_event`). |
+| 2 | **Contract**: Pop contract sections remain the sole authority for intent generation. | Pass | `31-agents.md` §Stage 4 §GenericPop defines the onboarding limit, the two limits and the `MAL` pass; `MarketAtLarge` adjudicates nothing (`AbsorbFromPop` accepts the full quantity, no gate, no friction). |
+| 3 | **Config**: behavior-generation knobs sit under Pop config; pipeline config carries no behavior coefficients. | Pass | Stage 4 adds no Pop parameter: `MAL` absorbs at the Pop's own `daily_active`, `daily_transact_count`, `daily_transact_amount`. `world.mal` carries only `mal_id` / `mal_label`. No profile key changed. |
+| 4 | **Test**: tests demonstrate Pop-originated intent generation and pipeline non-generation. | Pass | `tests/test_market_at_large.py::test_onboard_requests_are_limited_by_mal_mass_and_scaled_together`, `::test_own_funds_are_split_per_capita_between_loads_and_mal`, `::test_mal_absorbs_demand_at_pop_parameters_capped_by_its_limit`, `::test_mal_absorption_makes_no_pseudo_random_draw`. |
+| 5 | **Regression**: no new event implies pipeline-authored economic intent creation. | Pass | Absorbed spend emits exactly one `action_outcome` per Pop and tick and no pipeline event; every `transaction_intent_event` still carries one of the five Pop root kinds (`::test_absorbed_spend_is_one_outcome_and_no_pipeline_event`, `::test_events_and_snapshots_carry_stage4_fields`). |
+
+Full suite at delivery: 442 passed.
+
+---
+
 ## ADR-0005 Stage 3 — Funding and balances
 
 **Handoff:** `docs/spec/79-funding-and-balances-stage3-handoff.md` (ADR-0005 decisions

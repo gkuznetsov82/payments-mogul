@@ -138,7 +138,8 @@ Commands received while `intake_open = False` → apply in tick T+1.
 ## Agent execution rules
 
 - `Onboard()` runs on **all** agents before `Transact()` runs on **any** agent. This is not negotiable.
-- Agent iteration order: **stable sorted by domain ID** (`vendor_id`, `pop_id`). Enforced in `PaymentsMogulModel.step()`.
+- Agent iteration order: **stable sorted by domain ID** (`vendor_id`, `pop_id`). Enforced in `PaymentsMogulModel.step()`. Within each phase the position order is vendors, then `MAL`, then Pops.
+- **`MAL` (Market At Large, ADR-0005 Stage 4)** is a built-in `mesa.Agent`, exactly one per world (`model.mal`), named by optional `world.mal` (`mal_id` default `MAL`, `mal_label` default `Market At Large`). It is **not a vendor**: not in `model.vendors`, no products, no gates, no pipeline profile, no control command, no random draw. Its `Onboard()` / `Transact()` do nothing; each Pop calls `MarketAtLarge.AbsorbFromPop(pop_id, pop_count, txn_count, amount)` at the end of its own `Transact()`. Do not add a switch that turns `MAL` off.
 - **External/API commands mutate control state only** (e.g. `CloseOnboarding`, `OpenTransacting`). They never directly call `OnboardProduct()` or `TransactProduct()`.
 - Pop methods **generate requests**; Vendor/Product methods **adjudicate** accept/reject/success/failure.
 - Pops are **stock-flow aggregates**, not individual persons.
@@ -230,14 +231,17 @@ These codes must be returned exactly as written. Do not rename or add prefixes.
 | `E_CONTEXT_CONTAINER_MISUSE` | a context-scoped container in `value_container_balances` or as a `settlement_payment_policies[].source_container_ref` |
 | `E_POP_FUNDS_REF_INVALID` | `ctx.pop.own_funds` on both sides of a transfer rule, in a rule that is not `same_day`, or anywhere other than an asset-transfer rule's container references |
 | `E_OPENING_BALANCE_WITHOUT_CONTAINER` | `product_links[].opening_balance > 0` on a link whose instrument has no `balance_container_ref` |
+| `E_MAL_ID_INVALID` | `world.mal.mal_id` is empty or equals a `vendor_id` |
+| `E_ONBOARDED_TOTAL_INVALID` | the sum of `onboarded_count` over one Pop's `product_links[]` is greater than `pop_count` (each link alone within `pop_count`, otherwise `E_ONBOARDED_COUNT_INVALID`) |
 
 Warnings (`W_*`) are non-blocking. Hard errors (`E_*`) must prevent run start.
 ADR-0005 warnings: `W_POP_NO_CHANNEL_LINKS`, `W_CHANNEL_NO_ELIGIBLE_INSTRUMENT`, `W_SPEND_ROUTE_MISSES_INSTRUMENT` (evaluated on the `Spend` or `Spend-Authorization` walk; every such `Spend` is rejected at run time with `INSTRUMENT_NOT_ON_ROUTE`), `W_CLEARING_ROUTE_MISSES_INSTRUMENT` (a `Spend-Clearing` or `Return-Clearing` walk of a `dual_message` channel misses the instrument), `W_INSTRUMENT_NO_BALANCE_CONTAINER`, `W_BALANCE_NOT_FUNDED`, `W_POP_NEVER_LOADS`.
-Runtime reason codes (Stage 3): `INSUFFICIENT_BALANCE`, `INSTRUMENT_NOT_ON_ROUTE`, `NO_BALANCE_CONTAINER`.
+Runtime reason codes (Stage 3): `INSUFFICIENT_BALANCE`, `INSTRUMENT_NOT_ON_ROUTE`, `NO_BALANCE_CONTAINER`. Stage 4: `OK_MAL_ABSORBED` (outcome reason of spend absorbed by `MAL`).
+A `product_links[]` / `channel_links[]` entry naming `mal_id` as its vendor fails with the existing target-missing codes; a control command addressed to `mal_id` is ignored like one for an unknown vendor.
 
 ---
 
-## Channel-directed spend (ADR-0005, Stages 1–3 delivered)
+## Channel-directed spend (ADR-0005, Stages 1–4 delivered)
 
 - A Pop spends at a **channel** (`SinkChannelProduct`) with an instrument it holds (`product_links[]` = instruments held, `channel_links[]` = channels used). Root ids are fixed: `Spend`, `Return`. A Pop never calls an instrument product for spend.
 - Routing runs **inside** the Pop's `Transact()` call: `VendorAgent.handle_transact_from_pop` hands the root to `PipelineExecutor.route_root`, which turns it into the channel's approval message, evaluates the whole synchronous path (gates, friction draw once per product), then commits one accepted quantity on every product and runs stages in post-order. `model.pipeline_executor` is set by the engine **for every config** (without an executable pipeline the channel is terminal and no pipeline event is emitted); `begin_tick` runs before `model.step()`.
@@ -246,7 +250,8 @@ Runtime reason codes (Stage 3): `INSUFFICIENT_BALANCE`, `INSTRUMENT_NOT_ON_ROUTE
 - Friction applies to the approval message of a `Spend` only (`financial`/`authorization`); never to a clearing, never to a `Return`. Successful counters count money-moving `Spend` messages; authorized counters count `Spend` authorizations; no `Return` message changes a counter. Holds live on `RetailPaymentCardPrepaid` per Pop (`held_amount`), not in a value container.
 - `root_intent_id` is unique per root instance; a clearing repeats the id and `root_tick_id` of its authorization. `tick_committed` carries `spend_/return_` × `authorized_/cleared_` × `count/amount`, plus `income_amount`, `loaded_count/amount`, `withdrawn_count/amount`, `onboarded_count`.
 - **Funding and balances (Stage 3).** Five Pop-emitted roots: `Onboard` (in `Onboard()`), then in `Transact()` per Pop in fixed order: income, `Load` for every instrument link, `Spend`/`Return`, `Withdraw`. `Onboard`, `Load`, `Withdraw` are addressed to the instrument (`instrument` = `origin` = the instrument, `message_kind` absent) and routed like any root; `Onboard` carries population as count and zero amount. Every Pop has `own_funds` (required config) fed by `pop_count × daily_income` each tick; loads of one tick are scaled by one factor so they never exceed own funds. The **instrument balance** is the Pop's row of the instrument's `balance_container_ref`, a context-scoped container (path has `{ctx.pop}`) in `ContainerBalanceStore` keyed `(product_id, container_ref, pop_id)`; `ctx.pop.own_funds` is the asset-transfer endpoint for the Pop's own funds. The instrument's approval ratio for a `Spend` is `(1 − friction) × min(1, available / requested)` with available = balance − holds; the friction draw is always made; a short balance gives `INSUFFICIENT_BALANCE`. A `Spend` approval whose route misses the instrument is rejected `INSTRUMENT_NOT_ON_ROUTE`. The seeded customer-funds balance is gone: money enters only through `Load` and `product_links[].opening_balance`. No `Offboard` exists; `onboarded_count` never falls.
-- Stages 4–5 (handoffs `80`–`81`) are not delivered: no `MAL`, no share of wallet.
+- **Market At Large (Stage 4).** Population that is not on a resolved instrument is on `MAL`: **`MAL` mass** = `pop_count − Σ onboarded_count` over the Pop's instrument links, derived, never stored (`GenericPop.mal_count`). **Exclusive onboarding:** the `Onboard` requests of one `Onboard()` call are limited by the `MAL` mass at the start of the call (all links scaled by one factor), so `Σ onboarded_count <= pop_count` always; nothing returns population to `MAL`. After income the Pop fixes two limits from own funds, with `r = Σ onboarded_count / pop_count`: loads of the tick are scaled to the **load limit** `own_funds × r` (no longer to the whole of own funds); the **`MAL` pass**, last in `Transact()`, absorbs `min(MAL mass × daily_active × daily_transact_amount, own_funds × (1 − r))` (count scaled by the same factor) straight out of own funds with no intent, no route, no `Return`, no pipeline event. It records one `action_outcome` (`action_type = Transact`, `intent_kind = Absorb`, `vendor_id = mal_id`, `product_id` null, no instrument fields, reason `OK_MAL_ABSORBED`); a pass with zero demand records nothing. Money is created only by income and destroyed only by absorption: Δ(own funds + containers) = income − absorbed each tick. `state_snapshot` carries a top-level `mal` object (`mal_id`, `mal_label`, cumulative and tick `absorbed_txn_count` / `absorbed_amount`, `mal_count`, `pop_count`, `population_share`, per-Pop rows) and `mal_count` per Pop; `tick_committed` carries `absorbed_txn_count` / `absorbed_amount` apart from the `transact_*` totals of resolved products.
+- Stage 5 (handoff `81`) is not delivered: no share of wallet; `MAL` competes through population only.
 
 ---
 
@@ -254,7 +259,7 @@ Runtime reason codes (Stage 3): `INSUFFICIENT_BALANCE`, `INSTRUMENT_NOT_ON_ROUTE
 
 - **Counts** (persons, transactions) are emitted to all externally-visible channels (events, snapshots, API payloads) as **integers**, rounded from raw rate-derived floats using `simulation.count_rounding_mode` (v0 default `half_up`).
 - **Amounts** (money) are emitted as floats at `simulation.amount_scale_dp` decimal places using `simulation.amount_rounding_mode`.
-- Agents keep float precision **internally** for determinism and sub-unit accumulation (own funds, balances, holds included); rounding is applied only at emission boundaries (`ActionOutcome.as_dict`, `GenericProduct.snapshot`, `GenericPop.snapshot`, `SimulationEngine._build_summary`, `PipelineExecutor._emit_*`, `ContainerBalanceStore.snapshot`). Two deliberate exceptions keep transfers all-or-nothing: the Pop floors requested `Load` / `Withdraw` amounts to `amount_scale_dp`, and the instrument floors the available balance before computing the balance factor, so an approved amount never exceeds the stock it is drawn from once rounded for the transfer.
+- Agents keep float precision **internally** for determinism and sub-unit accumulation (own funds, balances, holds included); rounding is applied only at emission boundaries (`ActionOutcome.as_dict`, `GenericProduct.snapshot`, `GenericPop.snapshot`, `MarketAtLarge.snapshot`, `SimulationEngine._build_summary`, `PipelineExecutor._emit_*`, `ContainerBalanceStore.snapshot`). The emitted `mal_count` of a Pop is `pop_count − Σ emitted onboarded_count`, so the identity holds in integers on the wire. Two deliberate exceptions keep transfers all-or-nothing: the Pop floors requested `Load` / `Withdraw` amounts to `amount_scale_dp`, and the instrument floors the available balance before computing the balance factor, so an approved amount never exceeds the stock it is drawn from once rounded for the transfer.
 - Rounding helpers: `engine.numeric.round_count(value, mode)` / `round_amount(value, scale_dp, mode)`.
 - `pop_count` and `onboarded_count` in config are typed as `int` in the Pydantic model and rejected if fractional.
 
@@ -283,12 +288,13 @@ Use `python dev.py [--port 8080]` instead. It watches `engine/` and `configs/`, 
 ```
 engine/
   config/
-    models.py       # Pydantic config schema (v0 + v2 foundations + pipeline + channel links + message patterns + own funds / link funding / balance_container_ref)
-    loader.py       # YAML load, cross-entity validation, ADR-0005 static route walk per channel message and per issuer root
+    models.py       # Pydantic config schema (v0 + v2 foundations + pipeline + channel links + message patterns + own funds / link funding / balance_container_ref + world.mal)
+    loader.py       # YAML load, cross-entity validation (incl. E_ONBOARDED_TOTAL_INVALID), ADR-0005 static route walk per channel message and per issuer root
   agents/
     product.py      # GenericProduct (instrument: balance reads, issuer-root ratios), RetailPaymentCardPrepaid (holds, friction), SinkProduct, SinkChannelProduct (pattern, open authorizations)
     vendor.py       # VendorAgent (mesa.Agent) — gates, hands Pop roots (channel- and issuer-directed) to the executor, Transact() submits due clearings
-    pop.py          # GenericPop (mesa.Agent), ActionOutcome — own funds, income, Onboard/Load/Spend/Return/Withdraw
+    pop.py          # GenericPop (mesa.Agent), ActionOutcome — own funds, income, Onboard/Load/Spend/Return/Withdraw, MAL mass, load / MAL limits, MAL pass
+    mal.py          # MarketAtLarge (mesa.Agent) — the built-in MAL terminal sink: absorbed counters in total and per Pop, no gates, no draw
   pipeline/
     executor.py     # PipelineExecutor — route_root / route_clearing (ADR-0005), stages, transfer endpoints (containers, Pop rows, ctx.pop.own_funds), invoices, autopay, tick totals
     intents.py      # TransactionIntent, IntentContext (message_kind, root_tick_id)
@@ -296,13 +302,13 @@ engine/
     balances.py     # ContainerBalanceStore keyed (product_id, container_ref, pop_id)
     fees.py, invoices.py, postings.py, transfers.py, value_dates.py, store.py
   simulation/
-    model.py        # PaymentsMogulModel (mesa.Model) — simulation core
+    model.py        # PaymentsMogulModel (mesa.Model) — simulation core; iterates vendors, MAL, Pops
     engine.py       # SimulationEngine — async orchestrator, SSE, intake window
   api/
     server.py       # FastAPI app, REST routes, SSE /events endpoint
   world_builder/    # validate / normalize / analyze service + bundled UI
 configs/
-  prototype_v3_runtime_example.yaml   # server default; ADR-0005 Stage 3 topology (dual-message channel, funding rail, 6 profiles, per-Pop customer funds)
+  prototype_v3_runtime_example.yaml   # server default; ADR-0005 Stage 3/4 topology (dual-message channel, funding rail, 6 profiles, per-Pop customer funds; the Pop starts wholly on MAL)
   prototype_v0.yaml                   # no pipeline; Pops onboard and never spend (INSTRUMENT_NOT_ON_ROUTE)
   prototype_v2_foundations_example.yaml  # money/fx/calendars/regions; minimal pipeline
   invalid_scenario_id.yaml            # triggers E_SCENARIO_ID_UNSUPPORTED
@@ -317,14 +323,16 @@ tests/
   test_config.py, test_engine.py, test_v2_foundations.py, test_pipeline.py,
   test_channel_routing.py (handoff 77 criteria 1–24, single-message world),
   test_message_patterns.py (handoff 78 criteria 1–24),
-  test_funding_and_balances.py (handoff 79 criteria 1–28), test_world_builder.py, test_tui.py
+  test_funding_and_balances.py (handoff 79 criteria 1–28),
+  test_market_at_large.py (handoff 80 criteria 1–23), test_world_builder.py, test_tui.py
 ```
 
 ---
 
 ## What is intentionally deferred (do not implement without a spec update)
 
-- Issuer offboarding (`Offboard`), dormancy and profitability rules (ADR-0005 open question 8); nothing lowers `onboarded_count`
+- Issuer offboarding (`Offboard`), dormancy and profitability rules (ADR-0005 open question 8); nothing lowers `onboarded_count` and nothing returns population to `MAL`
+- Share of wallet (ADR-0005 Stage 5, handoff `81`): multi-provider onboarding, spend allocated in proportion to funds; any attractiveness, pricing or marketing model for `MAL`; `MAL` as a counterparty in fees, settlement or ledgers; refunds of absorbed spend; more than one `MAL`
 - Actual funding rails, value-dated funding, interest, overdraft, a spread of balances within a Pop segment (ADR-0005 open question 7)
 - Fee calculations and ledger postings (`21-fee-economics.md` later stages)
 - Server event history store, history endpoint and TUI history browsing (ADR-0006 Stages 2–3 — implement only from handoffs `83` and `84`, in order)
@@ -346,5 +354,5 @@ Current ADRs:
 - `0002` — Transaction pipeline promoted to `v3_runtime`
 - `0003` — Agent-owned transaction-intent generation; release audit gate
 - `0004` — Pause completes the current tick; intake freeze removed
-- `0005` — Channel-directed spend and scheme-mediated routing. Pops spend at channels; spend reaches the issuer via acquirer, scheme and processor. Replaces the pop→issuer transact path in place, with no schema gate. Delivered in five stages, strictly in order, one handoff each under `docs/spec/`: `77-channel-routing-stage1-handoff.md` (delivered), `78-message-patterns-stage2-handoff.md` (delivered), `79-funding-and-balances-stage3-handoff.md` (delivered), `80-market-at-large-stage4-handoff.md` (`MAL` = Market At Large), `81-share-of-wallet-stage5-handoff.md`. Implement a stage only after the one before it is delivered.
+- `0005` — Channel-directed spend and scheme-mediated routing. Pops spend at channels; spend reaches the issuer via acquirer, scheme and processor. Replaces the pop→issuer transact path in place, with no schema gate. Delivered in five stages, strictly in order, one handoff each under `docs/spec/`: `77-channel-routing-stage1-handoff.md` (delivered), `78-message-patterns-stage2-handoff.md` (delivered), `79-funding-and-balances-stage3-handoff.md` (delivered), `80-market-at-large-stage4-handoff.md` (`MAL` = Market At Large; delivered), `81-share-of-wallet-stage5-handoff.md`. Implement a stage only after the one before it is delivered.
 - `0006` — Bounded client history and server event history. The TUI holds a window of recent ticks (default from `debug_history_default_ticks`, `--history-ticks` override) and keeps balances and totals whatever the depth; the server keeps `debug_history_max_ticks` ticks of stream events and serves them through `GET /history/events`. No client-side database. Delivered in three stages, in order, one handoff each under `docs/spec/`: `82-tui-bounded-history-stage1-handoff.md` (client only), `83-event-history-store-stage2-handoff.md` (after Stage 1 of ADR-0005 is committed), `84-tui-history-browse-stage3-handoff.md`. Decisions 6–16 await owner review; a stage starts only after the owner has reviewed the decisions it rests on.

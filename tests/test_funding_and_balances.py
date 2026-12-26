@@ -178,6 +178,13 @@ def _commits(events: list[dict]) -> dict[int, dict]:
     return {e["data"]["tick_id"]: e["data"] for e in events if e["event"] == "tick_committed"}
 
 
+def _absorbed(events: list[dict], tick: int | None = None, pop_id: str | None = None) -> float:
+    """Stage 4 (handoff 80): the amount MAL absorbed out of own funds. Own-funds
+    identities of Stage 3 hold net of it."""
+    return sum(_amount(o["successful_total_amount"])
+               for o in _outcomes(events, "Absorb", tick=tick, pop_id=pop_id))
+
+
 def _amount(v) -> float:
     return float(v["amount"]) if isinstance(v, dict) else float(v)
 
@@ -386,8 +393,9 @@ async def test_own_funds_start_and_income_before_load(tmp_path):
     events = await _run_ticks(eng, 1)
     loaded = sum(_amount(o["successful_total_amount"]) for o in _outcomes(events, "Load", tick=1))
     assert loaded > 0
-    # Income (10000 x 2) lands before the Load: own funds = start + income - loaded.
-    assert abs(pop.own_funds - (100000.0 + 20000.0 - loaded)) < 0.01
+    # Income (10000 x 2) lands before the Load: own funds = start + income - loaded
+    # - what MAL absorbed from the population still on it (Stage 4).
+    assert abs(pop.own_funds - (100000.0 + 20000.0 - loaded - _absorbed(events, tick=1))) < 0.01
     assert _amount(_commits(events)[1]["income_amount"]) == 20000.0
     assert abs(_amount(_commits(events)[1]["loaded_amount"]) - loaded) < 0.01
 
@@ -429,7 +437,7 @@ async def test_accepted_load_moves_exactly_its_amount_and_emits_root_leg_and_tra
     assert (load["vendor_id"], load["product_id"]) == ISSUER
     assert (load["instrument_vendor_id"], load["instrument_product_id"]) == ISSUER
     assert load["message_pattern"] is None
-    assert abs(before - pop.own_funds - amt) < 0.01
+    assert abs(before - pop.own_funds - amt - _absorbed(events, tick=1)) < 0.01
     # The clearing of tick 1 has not happened yet: the balance is the load alone.
     assert abs(_balance(eng) - amt) < 0.01
     root = _intents(events, tick=1, root_kind="Load", intent_stage="original_incoming")
@@ -465,9 +473,11 @@ async def test_two_instruments_competing_for_own_funds_are_scaled_together(tmp_p
     factor_a = _amount(loads["prod_prepaid_alpha"]["successful_total_amount"]) / loads["prod_prepaid_alpha"]["_requested"]
     factor_b = _amount(loads["prod_prepaid_beta"]["successful_total_amount"]) / loads["prod_prepaid_beta"]["_requested"]
     assert abs(factor_a - factor_b) < 1e-6 and 0 < factor_a < 1
-    assert 0.0 <= pop.own_funds < 0.02, "own funds end at zero, not below"
+    # Stage 4 (handoff 80 criterion 7): loads together are limited to the
+    # resolved share of own funds, `own_funds x r`; MAL takes the rest.
     total_loaded = sum(_amount(o["successful_total_amount"]) for o in loads.values())
-    assert abs(total_loaded - 10000.0) < 0.02
+    assert abs(total_loaded - 10000.0 * pop.resolved_share) < 0.02
+    assert 0.0 <= pop.own_funds < 0.02, "own funds end at zero, not below"
 
 
 @pytest.mark.asyncio
@@ -480,7 +490,7 @@ async def test_closed_funding_rail_rejects_the_load_and_moves_nothing(tmp_path):
     events = await _run_ticks(eng, 1)
     load = _outcomes(events, "Load", tick=1)[0]
     assert load["status"] == "failure" and load["reason_code"] == "SYNC_SUBDEP_FAILED:TRANSACT_CLOSED"
-    assert abs(pop.own_funds - expected_funds) < 0.01
+    assert abs(pop.own_funds - (expected_funds - _absorbed(events, tick=1))) < 0.01
     assert _balance(eng) == 0.0
     assert _transfers(events, tick=1, trigger_id="Load") == []
     assert all(i["status"] == "rejected" for i in _intents(events, tick=1, root_kind="Load"))
@@ -743,7 +753,8 @@ async def test_withdraw_empties_the_balance_and_quietly_stops_the_spend(tmp_path
     assert withdraw["status"] == "success"
     assert abs(_amount(withdraw["successful_total_amount"]) - available_after_spend * 0.5) < 0.011
     assert (withdraw["vendor_id"], withdraw["product_id"]) == ISSUER
-    assert abs(pop.own_funds - funds_before - _amount(withdraw["successful_total_amount"])) < 0.01
+    assert abs(pop.own_funds - funds_before - _amount(withdraw["successful_total_amount"])
+               + _absorbed(events, tick=1)) < 0.01
     xfer = _transfers(events, tick=1, trigger_id="Withdraw")
     assert len(xfer) == 1 and xfer[0]["destination_container_ref"] == "ctx.pop.own_funds"
     assert xfer[0]["pop_id"] == "pop_main"
@@ -825,7 +836,7 @@ async def test_no_offboard_exists_and_onboarded_count_never_falls(tmp_path):
     events = await _run_ticks(eng, 6)
     assert not any("Offboard" in (e["data"].get("intent_kind") or "") or
                    "Offboard" in (e["data"].get("intent_id") or "") for e in events)
-    assert all(o["intent_kind"] in ROOT_IDS for o in _outcomes(events))
+    assert all(o["intent_kind"] in ROOT_IDS | {"Absorb"} for o in _outcomes(events))
     counts = [p["product_links"][0]["onboarded_count"]
               for p in (e["data"]["pops"]["pop_main"] for e in events if e["event"] == "state_snapshot")]
     assert counts == sorted(counts) and counts[-1] > counts[0]
@@ -848,7 +859,9 @@ async def test_money_is_conserved_every_tick(tmp_path):
         events = await _run_ticks(eng, 1)
         income = _amount(_commits(events)[tick]["income_amount"])
         new_total = _total_money(eng)
-        assert abs(new_total - total - income) < 0.01, f"tick {tick}"
+        # Stage 4 (spec 32 §Conservation): money is created only by income and
+        # destroyed only by absorption into MAL.
+        assert abs(new_total - total - income + _absorbed(events, tick=tick)) < 0.01, f"tick {tick}"
         total = new_total
 
 
@@ -899,13 +912,13 @@ async def test_determinism_with_two_pops_and_two_competing_instruments(tmp_path)
 
 @pytest.mark.asyncio
 async def test_outcome_intent_kinds_are_the_five_root_ids(tmp_path):
-    """Criterion 26."""
+    """Criterion 26 (plus the Stage 4 `Absorb` outcome kind of handoff 80)."""
     data = _fixture_data()
     _link(data, "pop_main")["daily_withdraw"] = 0.1
     eng = _engine_for(_write(tmp_path, data))
     events = await _run_ticks(eng, 2)
     kinds = {o["intent_kind"] for o in _outcomes(events)}
-    assert kinds == ROOT_IDS
+    assert kinds == ROOT_IDS | {"Absorb"}
     for o in _outcomes(events):
         assert o["action_type"] in ("Onboard", "Transact")
         assert (o["action_type"] == "Onboard") == (o["intent_kind"] == "Onboard")

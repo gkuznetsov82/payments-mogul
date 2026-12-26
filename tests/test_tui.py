@@ -2378,3 +2378,82 @@ async def test_tui_view_a_shows_stage3_additions_and_accounts_rows_per_pop():
             app._log_payloads.get("event-log"), list) else ""
         # The summary line is rendered through the log; the handler must not raise.
         assert app._last_tick_id == 2
+
+
+@pytest.mark.asyncio
+async def test_tui_view_a_shows_mal_row_apart_from_the_roster_and_not_as_a_target():
+    """Spec 60 §View A additions, Stage 4 (handoff 80 criteria 14 and 22): a
+    MAL (Market At Large) row is shown apart from the vendor roster with its
+    population share and absorbed spend; it has no gates, is not a command
+    target, and the Pop block shows the population on MAL."""
+    from textual.widgets import Static
+    app = MogulApp(base_url="http://127.0.0.1:0")
+    async with app.run_test(size=(160, 40)) as pilot:
+        await pilot.pause()
+        app._apply_snapshot({
+            "tick_id": 3, "run_mode": "paused", "engine_state": "paused",
+            "intake_open": False, "speed_multiplier": 1.0,
+            "default_currency": "USD", "money_object_mode": True,
+            "config": {"intake_window_ms": 500, "tick_wall_clock_base_ms": 1000,
+                       "amount_scale_dp": 2, "amount_rounding_mode": "half_up",
+                       "count_rounding_mode": "half_up"},
+            "vendors": {
+                "vendor_alpha": {"vendor_label": "Alpha", "operational": True, "products": {
+                    "prod_prepaid_alpha": {
+                        "product_id": "prod_prepaid_alpha", "product_label": "Alpha Prepaid Card",
+                        "product_class": "RetailPayment-Card-Prepaid",
+                        "accepting_onboard": True, "accepting_transact": True,
+                        "onboarded_pop_count": 1234,
+                        "successful_transact_count": 825,
+                        "successful_transact_amount": {"amount": "35852.58", "currency": "USD"},
+                        "authorized_transact_count": 1100,
+                        "authorized_transact_amount": {"amount": "48000.00", "currency": "USD"},
+                    }}},
+            },
+            "pops": {
+                "pop_main": {
+                    "pop_id": "pop_main", "pop_label": "Main Pop Segment", "pop_count": 10000,
+                    "mal_count": 8766,
+                    "own_funds": {"amount": "2597124.90", "currency": "USD"},
+                    "daily_income": {"amount": "30.00", "currency": "USD"},
+                    "product_links": [{
+                        "vendor_id": "vendor_alpha", "product_id": "prod_prepaid_alpha",
+                        "known": True, "onboarded_count": 1234,
+                        "instrument_balance": {"amount": "99000.00", "currency": "USD"},
+                        "available_balance": {"amount": "90000.00", "currency": "USD"},
+                        "held_amount": {"amount": "9000.00", "currency": "USD"},
+                        "load_target_amount": {"amount": "100.00", "currency": "USD"},
+                        "daily_load": 0.25, "daily_withdraw": 0.0,
+                    }],
+                    "channel_links": [],
+                },
+            },
+            "mal": {
+                "mal_id": "MAL", "mal_label": "Market At Large",
+                "absorbed_txn_count": 13221,
+                "absorbed_amount": {"amount": "247900.37", "currency": "USD"},
+                "tick_absorbed_txn_count": 4208,
+                "tick_absorbed_amount": {"amount": "78895.10", "currency": "USD"},
+                "mal_count": 8766, "pop_count": 10000, "population_share": 0.8766,
+                "pops": {"pop_main": {"absorbed_txn_count": 13221,
+                                      "absorbed_amount": {"amount": "247900.37", "currency": "USD"}}},
+            },
+            "containers": [],
+            "recent_outcomes": [],
+        })
+        await pilot.pause()
+        vendors = str(app.query_one("#vendor-info", Static).render())
+        assert "Market At Large (MAL)" in vendors
+        assert "population=8,766/10,000 (87.7%)" in vendors
+        assert "absorbed=13,221/247,900.37 USD" in vendors
+        assert "tick=4,208/78,895.10 USD" in vendors
+        assert "no gates" in vendors
+        # Apart from the roster: the MAL row comes after the last vendor, separated by a blank line.
+        assert vendors.index("Alpha Prepaid Card") < vendors.index("Market At Large")
+        assert "\n\n" in vendors
+        pops = str(app.query_one("#pop-info", Static).render())
+        assert "on_mal=8,766" in pops
+        # Criterion 14: MAL is in no command target list.
+        assert all(vid != "MAL" for vid, _, _ in app._agent_targets)
+        assert app._agent_targets == [("vendor_alpha", "prod_prepaid_alpha", "Alpha / Alpha Prepaid Card")]
+        assert "MAL" not in app._known_agent_ids
