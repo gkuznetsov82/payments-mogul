@@ -2,15 +2,30 @@
 
 from __future__ import annotations
 
-import re
-import warnings
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Optional
 
 import yaml
 from pydantic import ValidationError
 
-from engine.config.models import PrototypeConfig
+from engine.config.models import (
+    POP_ROOT_INTENT_IDS,
+    PipelineProfileConfig,
+    PipelineRoleBindings,
+    PrototypeConfig,
+    ProductConfig,
+    VendorAgentConfig,
+)
+from engine.pipeline.intents import IntentContext
+from engine.pipeline.role_resolver import (
+    ContextResolutionError,
+    RoleResolutionError,
+    RoleResolver,
+    context_ref_error,
+    is_context_ref,
+    placeholders_in,
+)
 
 
 @dataclass
@@ -94,7 +109,7 @@ def load_config_from_string(raw: str) -> tuple[PrototypeConfig, list[ConfigWarni
                 ConfigWarning(
                     "W_ALL_LINKS_UNKNOWN",
                     f"Pop '{pop.pop_id}' has no known=true product links; "
-                    "no onboard/transact requests will be generated",
+                    "no onboard requests will be generated",
                 )
             )
 
@@ -136,14 +151,17 @@ def load_config_from_string(raw: str) -> tuple[PrototypeConfig, list[ConfigWarni
     # v2 foundations cross-entity validation (spec 40 §regions/§fx).
     _validate_v2_foundations(cfg, collected)
 
+    # ADR-0005 channel-directed spend validation set (spec 50).
+    _validate_channel_directed(cfg, collected)
+
     return cfg, collected
 
 
 def _validate_v2_foundations(cfg: PrototypeConfig, collected: list[ConfigWarning]) -> None:
     """Cross-entity v2 checks for region_id/calendar_id/fx source_refs.
 
-    Backward compat: if v2 sections are absent, skip silently. v2 sections present
-    but partially populated must still pass referential integrity checks.
+    If v2 sections are absent, skip silently. v2 sections present but
+    partially populated must still pass referential integrity checks.
     """
     # 1. calendars: calendar_ids must be unique.
     if cfg.calendars:
@@ -266,14 +284,42 @@ def _validate_v2_foundations(cfg: PrototypeConfig, collected: list[ConfigWarning
     _validate_pipeline_contracts(cfg)
 
 
-_ROLE_PLACEHOLDER_RE = re.compile(r"\{([a-zA-Z_][a-zA-Z0-9_]*)\}")
+# ---------------------------------------------------------------------------
+# Pipeline contracts (spec 40 §pipeline, spec 50)
+# ---------------------------------------------------------------------------
+
+
+def _profile_role_references(profile: PipelineProfileConfig) -> list[tuple[str, str]]:
+    """Every role / context reference a profile uses, as (reference, where)."""
+    refs: list[tuple[str, str]] = []
+    for l in profile.ledger_construction:
+        for ph in placeholders_in(l.path_pattern):
+            refs.append((ph, f"ledger_construction[{l.ledger_ref}].path_pattern"))
+    for c in profile.value_container_construction:
+        for ph in placeholders_in(c.path_pattern):
+            refs.append((ph, f"value_container_construction[{c.container_ref}].path_pattern"))
+    for i in profile.transaction_intents:
+        for d in i.destinations:
+            refs.append((d.destination_role, f"transaction_intents[{i.intent_id}].destinations[].destination_role"))
+    for seq in profile.fee_sequences:
+        for fee in seq.fees:
+            refs.append((fee.beneficiary_role, f"fees[{fee.fee_id}].beneficiary_role"))
+            if fee.beneficiary_product_role:
+                refs.append((fee.beneficiary_product_role, f"fees[{fee.fee_id}].beneficiary_product_role"))
+            if fee.payer_role:
+                refs.append((fee.payer_role, f"fees[{fee.fee_id}].payer_role"))
+    for seq in profile.settlement_demand_sequences:
+        for demand in seq.settlement_demands:
+            refs.append((demand.creditor_role, f"settlement_demands[{demand.settlement_demand_id}].creditor_role"))
+            refs.append((demand.debtor_role, f"settlement_demands[{demand.settlement_demand_id}].debtor_role"))
+    return refs
 
 
 def _validate_pipeline_contracts(cfg: PrototypeConfig) -> None:
     """Cross-entity validation for the pipeline section + per-product bindings."""
     pipeline = cfg.pipeline
     profile_ids: set[str] = set()
-    profiles_by_id: dict[str, "PipelineProfileConfig"] = {}
+    profiles_by_id: dict[str, PipelineProfileConfig] = {}
 
     if pipeline is not None:
         # First pass: id uniqueness + index.
@@ -287,8 +333,9 @@ def _validate_pipeline_contracts(cfg: PrototypeConfig) -> None:
             profile_ids.add(prof.pipeline_profile_id)
             profiles_by_id[prof.pipeline_profile_id] = prof
 
-        # Cross-profile pool of all outgoing intent ids: a sink profile's fee can
-        # trigger on an upstream profile's outgoing_intent_id (the routed intent).
+        # Cross-profile pool of all outgoing intent ids: a downstream profile's
+        # fee can trigger on an upstream profile's outgoing_intent_id (the
+        # routed intent).
         all_outgoing_ids: set[str] = {
             d.outgoing_intent_id
             for prof in pipeline.pipeline_profiles
@@ -303,15 +350,20 @@ def _validate_pipeline_contracts(cfg: PrototypeConfig) -> None:
 
         for prof in pipeline.pipeline_profiles:
 
+            # Spec 50 §E_PIPELINE_CONTEXT_REF_INVALID: every `ctx.` reference
+            # must be one of the allowed forms.
+            for ref, where in _profile_role_references(prof):
+                err = context_ref_error(ref)
+                if err is not None:
+                    raise ConfigValidationError(
+                        "E_PIPELINE_CONTEXT_REF_INVALID",
+                        f"Profile '{prof.pipeline_profile_id}' {where}: {err}",
+                        f"pipeline.pipeline_profiles[].{where}",
+                    )
+
             # Validate intra-profile refs.
             ledger_refs = {l.ledger_ref for l in prof.ledger_construction}
             container_refs = {c.container_ref for c in prof.value_container_construction}
-            intent_ids = {i.intent_id for i in prof.transaction_intents}
-            outgoing_ids = {
-                d.outgoing_intent_id
-                for i in prof.transaction_intents
-                for d in i.destinations
-            }
 
             for r in prof.posting_rules:
                 if r.source_ledger_ref not in ledger_refs:
@@ -361,9 +413,9 @@ def _validate_pipeline_contracts(cfg: PrototypeConfig) -> None:
                         "pipeline.pipeline_profiles[].ledger_value_container_map[].container_ref",
                     )
 
-            # Fee triggers must reference a defined intent (this profile's intent_ids,
-            # any profile's outgoing_intent_id — sink profiles trigger on routed
-            # upstream intents) OR a fee_id earlier in the same sequence.
+            # Fee triggers must reference a defined intent (any profile's
+            # intent_id or outgoing_intent_id; downstream profiles trigger on
+            # routed upstream intents) OR a fee_id earlier in the same sequence.
             for seq in prof.fee_sequences:
                 seen_in_seq: set[str] = set()
                 for fee in seq.fees:
@@ -384,9 +436,7 @@ def _validate_pipeline_contracts(cfg: PrototypeConfig) -> None:
 
             # Settlement-demand triggers (spec 40 §settlement_demand_sequences):
             # may reference any intent/outgoing-intent id or a prior settlement
-            # demand in the same sequence. Cross-sequence fee ids are not valid
-            # triggers for demands (spec wording: "transaction intent IDs and/or
-            # prior settlement-demand IDs").
+            # demand in the same sequence.
             for seq in prof.settlement_demand_sequences:
                 seen_demand_ids: set[str] = set()
                 for demand in seq.settlement_demands:
@@ -420,8 +470,9 @@ def _validate_pipeline_contracts(cfg: PrototypeConfig) -> None:
                     )
 
     # Per-product binding validation: pipeline_profile_id must reference a defined profile,
-    # and every {role_placeholder} in path patterns / destinations must be resolvable from
-    # the product's pipeline_role_bindings.
+    # and every bound role referenced by the profile must be resolvable from the
+    # product's pipeline_role_bindings. Context references (`ctx.*`) are not
+    # bound; the static route walk validates them (spec 50 §Static route walk).
     for vendor in cfg.world.vendor_agents:
         for product in vendor.products:
             if product.pipeline_profile_id is None:
@@ -440,28 +491,10 @@ def _validate_pipeline_contracts(cfg: PrototypeConfig) -> None:
             if bindings is not None:
                 known_roles |= set(bindings.entity_roles.keys())
             profile = profiles_by_id[product.pipeline_profile_id]
-            # Collect placeholders from path patterns + destinations.
-            placeholders_seen: set[str] = set()
-            for l in profile.ledger_construction:
-                placeholders_seen |= set(_ROLE_PLACEHOLDER_RE.findall(l.path_pattern))
-            for c in profile.value_container_construction:
-                placeholders_seen |= set(_ROLE_PLACEHOLDER_RE.findall(c.path_pattern))
-            for i in profile.transaction_intents:
-                for d in i.destinations:
-                    placeholders_seen.add(d.destination_role)
-            for seq in profile.fee_sequences:
-                for fee in seq.fees:
-                    placeholders_seen.add(fee.beneficiary_role)
-                    if fee.beneficiary_product_role:
-                        placeholders_seen.add(fee.beneficiary_product_role)
-                    if fee.payer_role:
-                        placeholders_seen.add(fee.payer_role)
-            # Spec 40 §settlement_demand_sequences: creditor/debtor roles must
-            # resolve against pipeline_role_bindings.
-            for seq in profile.settlement_demand_sequences:
-                for demand in seq.settlement_demands:
-                    placeholders_seen.add(demand.creditor_role)
-                    placeholders_seen.add(demand.debtor_role)
+            placeholders_seen: set[str] = {
+                ref for ref, _where in _profile_role_references(profile)
+                if not is_context_ref(ref)
+            }
             unresolved = placeholders_seen - known_roles
             if unresolved:
                 raise ConfigValidationError(
@@ -474,12 +507,13 @@ def _validate_pipeline_contracts(cfg: PrototypeConfig) -> None:
 
             # Spec 40 §Container balance handling: opening balances must
             # reference containers defined in the same profile; non-sink
-            # products cannot open negative. Sink products may.
+            # products cannot open negative. Sink classes may (spec 31 §Sink
+            # semantics: SinkProduct and every class that extends it).
             if bindings is not None and bindings.value_container_balances:
                 profile_container_refs = {
                     c.container_ref for c in profile.value_container_construction
                 }
-                is_sink = product.product_class == "SinkProduct"
+                is_sink = product.is_sink
                 for ob in bindings.value_container_balances:
                     if ob.container_ref not in profile_container_refs:
                         raise ConfigValidationError(
@@ -501,10 +535,272 @@ def _validate_pipeline_contracts(cfg: PrototypeConfig) -> None:
                             ".value_container_balances[].opening_amount",
                         )
 
-            # If pipeline binding present but pipeline section is v2_foundations,
-            # enforce config consistency: v2 profiles attached to products are
-            # parsed/validated but not executed at runtime (ADR-0002 gating). No error,
-            # just informational warning would go here — left as silent skip per spec.
+
+# ---------------------------------------------------------------------------
+# Channel-directed spend validation set (spec 50, ADR-0005)
+# ---------------------------------------------------------------------------
+
+
+def _validate_channel_directed(cfg: PrototypeConfig, collected: list[ConfigWarning]) -> None:
+    """Spec 50 §Channel-directed spend validation set: channel links, context
+    references and the static route walk. Required for every config."""
+    products: dict[tuple[str, str], tuple[VendorAgentConfig, ProductConfig]] = {
+        (v.vendor_id, p.product_id): (v, p)
+        for v in cfg.world.vendor_agents
+        for p in v.products
+    }
+
+    # Channel links: targets exist and are channels.
+    for pop in cfg.world.pops:
+        for link in pop.channel_links:
+            key = (link.vendor_id, link.product_id)
+            if key not in products:
+                raise ConfigValidationError(
+                    "E_CHANNEL_LINK_TARGET_MISSING",
+                    f"Pop '{pop.pop_id}' channel_links references unknown product "
+                    f"({link.vendor_id}, {link.product_id})",
+                    "world.pops[].channel_links",
+                )
+            if products[key][1].product_class != "SinkChannelProduct":
+                raise ConfigValidationError(
+                    "E_CHANNEL_LINK_CLASS_INVALID",
+                    f"Pop '{pop.pop_id}' channel_links target ({link.vendor_id}, "
+                    f"{link.product_id}) is a '{products[key][1].product_class}', "
+                    "not a SinkChannelProduct",
+                    "world.pops[].channel_links[].product_id",
+                )
+
+    walker = _RouteWalker(cfg, products)
+
+    for pop in cfg.world.pops:
+        known_channels = [l for l in pop.channel_links if l.known]
+        if not known_channels:
+            collected.append(ConfigWarning(
+                "W_POP_NO_CHANNEL_LINKS",
+                f"Pop '{pop.pop_id}' has no channel_links entry with known: true; "
+                "it will never spend",
+            ))
+            continue
+        for clink in known_channels:
+            channel_vendor, channel = products[(clink.vendor_id, clink.product_id)]
+            accepted = set(channel.accepted_instrument_classes or ())
+            eligible = [
+                il for il in pop.product_links
+                if (il.vendor_id, il.product_id) in products
+                and products[(il.vendor_id, il.product_id)][1].product_class in accepted
+            ]
+            if not eligible:
+                collected.append(ConfigWarning(
+                    "W_CHANNEL_NO_ELIGIBLE_INSTRUMENT",
+                    f"Pop '{pop.pop_id}' channel ({clink.vendor_id}, {clink.product_id}) "
+                    "accepts none of the Pop's instruments; its spend_share produces no intent",
+                ))
+                continue
+            for il in eligible:
+                for root_id in POP_ROOT_INTENT_IDS:
+                    reached = walker.walk(
+                        pop_id=pop.pop_id,
+                        channel=(channel_vendor.vendor_id, channel.product_id),
+                        instrument=(il.vendor_id, il.product_id),
+                        root_id=root_id,
+                    )
+                    if root_id == "Spend" and not reached:
+                        collected.append(ConfigWarning(
+                            "W_SPEND_ROUTE_MISSES_INSTRUMENT",
+                            f"Pop '{pop.pop_id}': the Spend route from channel "
+                            f"({clink.vendor_id}, {clink.product_id}) does not reach "
+                            f"instrument ({il.vendor_id}, {il.product_id}); the issuer "
+                            "will never see or fund that spend",
+                        ))
+
+
+class _RouteWalker:
+    """Spec 50 §Static route walk.
+
+    For a (Pop, channel, instrument, root id) start at the channel with the
+    root id as the incoming intent, follow every destination leg (sync and
+    async) to any depth, and at each visited product resolve every role and
+    context reference that the incoming or outgoing intent ids of this walk
+    can trigger. Detects cycles over (product, incoming intent id).
+    """
+
+    def __init__(self, cfg: PrototypeConfig,
+                 products: dict[tuple[str, str], tuple[VendorAgentConfig, ProductConfig]]) -> None:
+        self.cfg = cfg
+        self.products = products
+        self.profiles: dict[str, PipelineProfileConfig] = (
+            {p.pipeline_profile_id: p for p in cfg.pipeline.pipeline_profiles}
+            if cfg.pipeline is not None else {}
+        )
+        # Spec 33 §Chained routing: forwarding needs an executable pipeline.
+        self.executable = cfg.pipeline is not None and cfg.pipeline.is_runtime
+        self.product_ids_by_id: dict[str, list[str]] = {}
+        for (vid, pid) in products:
+            self.product_ids_by_id.setdefault(pid, []).append(vid)
+
+    def _bindings_lookup(self, vendor_id: str, product_id: str) -> Optional[PipelineRoleBindings]:
+        entry = self.products.get((vendor_id, product_id))
+        return entry[1].pipeline_role_bindings if entry else None
+
+    def walk(self, pop_id: str, channel: tuple[str, str], instrument: tuple[str, str],
+             root_id: str) -> bool:
+        """Return True when the walk reaches the instrument product."""
+        ctx = IntentContext(
+            root_kind=root_id,
+            pop_id=pop_id,
+            instrument_vendor_id=instrument[0],
+            instrument_product_id=instrument[1],
+            origin_vendor_id=channel[0],
+            origin_product_id=channel[1],
+        )
+        return self._visit(channel, root_id, ctx, path=())
+
+    def _visit(self, product_key: tuple[str, str], incoming: str, ctx: IntentContext,
+               path: tuple) -> bool:
+        vendor_id, product_id = product_key
+        node_key = (vendor_id, product_id, incoming)
+        if node_key in path:
+            cycle = " -> ".join(f"{v}/{p}[{i}]" for v, p, i in path + (node_key,))
+            raise ConfigValidationError(
+                "E_PIPELINE_ROUTE_CYCLE",
+                f"Static route walk for Pop '{ctx.pop_id}' root '{ctx.root_kind}' visits "
+                f"({vendor_id}, {product_id}) with incoming intent '{incoming}' twice: {cycle}",
+                "pipeline.pipeline_profiles[].transaction_intents[].destinations",
+            )
+        path = path + (node_key,)
+        reached = (product_key == ctx.instrument)
+        _vendor, product = self.products[product_key]
+        if not self.executable or product.pipeline_profile_id is None:
+            return reached
+        profile = self.profiles.get(product.pipeline_profile_id)
+        if profile is None:
+            return reached
+        resolver = RoleResolver(product.pipeline_role_bindings, ctx=ctx,
+                                bindings_lookup=self._bindings_lookup)
+        where_prefix = (f"Vendor '{vendor_id}' product '{product_id}' profile "
+                        f"'{profile.pipeline_profile_id}' (root '{ctx.root_kind}', "
+                        f"instrument {ctx.instrument_vendor_id}/{ctx.instrument_product_id})")
+
+        intent_cfg = next((i for i in profile.transaction_intents if i.intent_id == incoming), None)
+        pool = {incoming}
+        next_hops: list[tuple[tuple[str, str], str]] = []
+        if intent_cfg is not None:
+            for dest in intent_cfg.destinations:
+                pool.add(dest.outgoing_intent_id)
+                target = self._resolve_destination(resolver, dest.destination_role, where_prefix)
+                if target is None:
+                    continue  # local sink: nothing forwarded
+                next_hops.append((target, dest.outgoing_intent_id))
+
+        # Every rule this walk can trigger at this product must resolve.
+        self._check_rules(profile, resolver, pool, where_prefix)
+
+        child_ctx = ctx.with_upstream(vendor_id, product_id)
+        for target, outgoing in next_hops:
+            if self._visit(target, outgoing, child_ctx, path):
+                reached = True
+        return reached
+
+    def _resolve_destination(self, resolver: RoleResolver, role: str,
+                             where_prefix: str) -> Optional[tuple[str, str]]:
+        try:
+            resolved = resolver.resolve(role)
+        except ContextResolutionError as exc:
+            raise ConfigValidationError(
+                "E_PIPELINE_CONTEXT_REF_UNRESOLVED",
+                f"{where_prefix}: destination_role '{role}' cannot resolve: {exc}",
+                "pipeline.pipeline_profiles[].transaction_intents[].destinations[].destination_role",
+            )
+        except RoleResolutionError as exc:
+            raise ConfigValidationError(
+                "E_PIPELINE_ROLE_UNRESOLVED",
+                f"{where_prefix}: destination_role '{role}' cannot resolve: {exc}",
+                "pipeline.pipeline_profiles[].transaction_intents[].destinations[].destination_role",
+            )
+        if resolved.local:
+            return None
+        product_id = resolved.product_id
+        vendor_id = resolved.agent_id
+        if product_id and not vendor_id:
+            owners = self.product_ids_by_id.get(product_id, [])
+            vendor_id = owners[0] if len(owners) == 1 else None
+        if not product_id or not vendor_id or (vendor_id, product_id) not in self.products:
+            raise ConfigValidationError(
+                "E_PIPELINE_CONTEXT_REF_UNRESOLVED",
+                f"{where_prefix}: destination_role '{role}' resolves to "
+                f"({vendor_id}, {product_id}), which is not an existing product",
+                "pipeline.pipeline_profiles[].transaction_intents[].destinations[].destination_role",
+            )
+        return (vendor_id, product_id)
+
+    def _check_rules(self, profile: PipelineProfileConfig, resolver: RoleResolver,
+                     pool: set[str], where_prefix: str) -> None:
+        def check_ref(ref: str, where: str) -> None:
+            try:
+                resolver.resolve(ref)
+            except ContextResolutionError as exc:
+                raise ConfigValidationError(
+                    "E_PIPELINE_CONTEXT_REF_UNRESOLVED",
+                    f"{where_prefix}: {where} '{ref}' cannot resolve: {exc}",
+                    f"pipeline.pipeline_profiles[].{where}",
+                )
+            except RoleResolutionError as exc:
+                raise ConfigValidationError(
+                    "E_PIPELINE_ROLE_UNRESOLVED",
+                    f"{where_prefix}: {where} '{ref}' cannot resolve: {exc}",
+                    f"pipeline.pipeline_profiles[].{where}",
+                )
+
+        def check_path(pattern: str, where: str) -> None:
+            try:
+                resolver.expand_path(pattern)
+            except ContextResolutionError as exc:
+                raise ConfigValidationError(
+                    "E_PIPELINE_CONTEXT_REF_UNRESOLVED",
+                    f"{where_prefix}: {where} '{pattern}' cannot resolve: {exc}",
+                    f"pipeline.pipeline_profiles[].{where}",
+                )
+            except RoleResolutionError as exc:
+                raise ConfigValidationError(
+                    "E_PIPELINE_ROLE_UNRESOLVED",
+                    f"{where_prefix}: {where} '{pattern}' cannot resolve: {exc}",
+                    f"pipeline.pipeline_profiles[].{where}",
+                )
+
+        ledger_paths = {l.ledger_ref: l.path_pattern for l in profile.ledger_construction}
+        container_paths = {c.container_ref: c.path_pattern for c in profile.value_container_construction}
+        triggered_fee_ids: set[str] = set()
+        for seq in profile.fee_sequences:
+            for fee in seq.fees:
+                if not (set(fee.trigger_ids) & (pool | triggered_fee_ids)):
+                    continue
+                triggered_fee_ids.add(fee.fee_id)
+                check_ref(fee.beneficiary_role, f"fees[{fee.fee_id}].beneficiary_role")
+                if fee.beneficiary_product_role:
+                    check_ref(fee.beneficiary_product_role, f"fees[{fee.fee_id}].beneficiary_product_role")
+                if fee.payer_role:
+                    check_ref(fee.payer_role, f"fees[{fee.fee_id}].payer_role")
+        triggered_demand_ids: set[str] = set()
+        for seq in profile.settlement_demand_sequences:
+            for demand in seq.settlement_demands:
+                if not (set(demand.trigger_ids) & (pool | triggered_fee_ids | triggered_demand_ids)):
+                    continue
+                triggered_demand_ids.add(demand.settlement_demand_id)
+                check_ref(demand.creditor_role, f"settlement_demands[{demand.settlement_demand_id}].creditor_role")
+                check_ref(demand.debtor_role, f"settlement_demands[{demand.settlement_demand_id}].debtor_role")
+        triggers = pool | triggered_fee_ids
+        for rule in profile.posting_rules:
+            if rule.trigger_id not in triggers:
+                continue
+            for ref in (rule.source_ledger_ref, rule.destination_ledger_ref):
+                if ref in ledger_paths:
+                    check_path(ledger_paths[ref], f"posting_rules[{rule.trigger_id}] ledger '{ref}'")
+        for rule in profile.asset_transfer_rules:
+            if rule.trigger_id not in triggers:
+                continue
+            for ref in (rule.source_container_ref, rule.destination_container_ref):
+                if ref in container_paths:
+                    check_path(container_paths[ref], f"asset_transfer_rules[{rule.trigger_id}] container '{ref}'")
 
 
 def _extract_code(msg: str) -> str:

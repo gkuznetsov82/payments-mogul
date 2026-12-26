@@ -543,12 +543,14 @@ def test_analyze_returns_pipeline_aggregate(client: TestClient) -> None:
     agg = rep.get("pipeline_aggregate")
     assert agg is not None, "aggregate scope should be emitted"
     summary = agg["summary"]
-    assert summary["profile_count"] == 3
-    # All v3 profiles are present in the aggregate.
+    assert summary["profile_count"] == 5
+    # All Stage 1 profiles are present in the aggregate (ADR-0005).
     assert set(agg["profiles"]) == {
-        "prepaid_card_pipeline",
+        "card_acceptance_pipeline",
+        "acquiring_pipeline",
         "scheme_access_pipeline",
         "processor_services_pipeline",
+        "prepaid_card_pipeline",
     }
     # Aggregate node count is the union over per-profile views.
     per_profile_total = sum(len(v["nodes"]) for v in rep["pipeline_views"])
@@ -609,9 +611,10 @@ def test_posting_and_transfer_have_trigger_lineage_edges() -> None:
 
 
 def test_cross_pipeline_edges_for_vendor_to_scheme_and_processor() -> None:
-    """v3 fixture: prepaid pipeline emits Transact-Purchase-Clearing-Scheme and
-    -Processor; those become triggers in the scheme/processor sink profiles.
-    Aggregate scope must surface a pv_cross_pipeline edge for each."""
+    """Stage 1 topology: the acquirer emits Purchase-Clearing-Scheme and the
+    scheme emits Purchase-Clearing-Processor; those become triggers in the
+    scheme/processor sink profiles. Aggregate scope must surface a
+    pv_cross_pipeline edge for each."""
     body = V3_RUNTIME_EXAMPLE.read_text(encoding="utf-8")
     rep = analyze_yaml_string(body)
     agg = rep.pipeline_aggregate
@@ -664,40 +667,43 @@ def test_analyze_returns_pipeline_views_for_v3_fixture(client: TestClient) -> No
     views = rep.get("pipeline_views")
     assert isinstance(views, list) and len(views) >= 1
     by_id = {v["profile_id"]: v for v in views}
-    # v3 fixture defines prepaid + scheme_access + processor_services profiles.
+    # Stage 1 fixture: channel, acquirer, scheme, processor and issuer profiles.
     assert "prepaid_card_pipeline" in by_id
+    assert "card_acceptance_pipeline" in by_id
     prepaid = by_id["prepaid_card_pipeline"]
-    # Stage nodes must include intents, ledgers, containers, postings, transfers.
+    channel = by_id["card_acceptance_pipeline"]
+    # Issuer stage nodes must include ledgers, containers, postings, transfers.
     node_kinds = {n["kind"] for n in prepaid["nodes"]}
-    assert "pv_intent" in node_kinds
     assert "pv_ledger" in node_kinds
     assert "pv_container" in node_kinds
     assert "pv_posting" in node_kinds
     assert "pv_transfer" in node_kinds
-    # Stage edges must include routing, posting flow, and transfer flow.
+    # The channel view carries the routing of the Pop-emitted roots.
+    assert "pv_intent" in {n["kind"] for n in channel["nodes"]}
+    assert "pv_routes_to" in {e["kind"] for e in channel["edges"]}
+    # Issuer stage edges must include posting flow and transfer flow.
     edge_kinds = {e["kind"] for e in prepaid["edges"]}
-    assert "pv_routes_to" in edge_kinds
     assert "pv_posts_from" in edge_kinds or "pv_posts_to" in edge_kinds
     assert "pv_transfer_from" in edge_kinds or "pv_transfer_to" in edge_kinds
 
 
 def test_pipeline_view_contains_full_intent_to_destination_chain() -> None:
-    """For each transaction_intent in the v3 prepaid profile we must be able
-    to follow intent -> destination -> outgoing_intent in the drill-down."""
+    """For each transaction_intent in the channel profile we must be able to
+    follow intent -> destination -> outgoing_intent in the drill-down."""
     body = VALID_V3.read_text(encoding="utf-8")
     rep = analyze_yaml_string(body)
-    prepaid = next(v for v in rep.pipeline_views if v.profile_id == "prepaid_card_pipeline")
-    # Pick the purchase intent.
+    channel = next(v for v in rep.pipeline_views if v.profile_id == "card_acceptance_pipeline")
+    # Pick the Spend root.
     intent_node = next(
-        n for n in prepaid.nodes
-        if n.kind == "pv_intent" and n.label == "Transact-Purchase-Clearing"
+        n for n in channel.nodes
+        if n.kind == "pv_intent" and n.label == "Spend"
     )
-    routes = [e for e in prepaid.edges if e.kind == "pv_routes_to" and e.source == intent_node.id]
-    assert len(routes) >= 2, "purchase intent should have at least 2 destinations (scheme + processor)"
+    routes = [e for e in channel.edges if e.kind == "pv_routes_to" and e.source == intent_node.id]
+    assert len(routes) >= 1, "Spend must route to the acquirer"
     # Each destination should emit an outgoing_intent stage node.
     for r in routes:
         emits = [
-            e for e in prepaid.edges if e.kind == "pv_emits" and e.source == r.target
+            e for e in channel.edges if e.kind == "pv_emits" and e.source == r.target
         ]
         assert emits, f"destination {r.target} must emit an outgoing-intent node"
 

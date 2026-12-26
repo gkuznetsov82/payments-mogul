@@ -196,7 +196,7 @@ These codes must be returned exactly as written. Do not rename or add prefixes.
 | `E_REGION_NOT_FOUND` | `world.vendor_agents[].region_id` / `world.pops[].region_id` references unknown region |
 | `E_AMOUNT_CURRENCY_WITHOUT_MONEY` | pop authored `daily_transact_amount` as money-object but `money.default_currency` not set |
 | `E_AMOUNT_CURRENCY_MISMATCH` | pop `daily_transact_amount.currency` ≠ `money.default_currency` |
-| `E_INVALID_PRODUCT_CLASS` | `world.vendor_agents[].products[].product_class` not in `{GenericProduct, RetailPayment-Card-Prepaid, SinkProduct}` |
+| `E_INVALID_PRODUCT_CLASS` | `world.vendor_agents[].products[].product_class` not in `{GenericProduct, RetailPayment-Card-Prepaid, SinkProduct, SinkChannelProduct}`, or a value of `accepted_instrument_classes` not in that set |
 | `E_PIPELINE_SCHEMA_VERSION_INVALID` | `pipeline.pipeline_schema_version` not in `{v2_foundations, v3_runtime}` |
 | `E_PIPELINE_PROFILE_DUPLICATE` | duplicate `pipeline.pipeline_profiles[].pipeline_profile_id` |
 | `E_PIPELINE_PROFILE_NOT_FOUND` | product `pipeline_profile_id` references unknown profile |
@@ -212,8 +212,28 @@ These codes must be returned exactly as written. Do not rename or add prefixes.
 | `E_LEDGER_NORMAL_SIDE_INVALID` | `normal_side` not `debit`/`credit` |
 | `E_MAPPING_MODE_INVALID` | `ledger_value_container_map.mapping_mode` not `one_to_one`/`aggregate` |
 | `E_CURRENCY_MODE_INVALID` | `currency_mode` not `inherit`/`fixed_currency`/`fx_convert` |
+| `E_CHANNEL_ACCEPTANCE_INVALID` | `accepted_instrument_classes` missing/empty on a `SinkChannelProduct`, or present on any other class |
+| `E_CHANNEL_LINK_TARGET_MISSING` | `world.pops[].channel_links[]` references unknown `(vendor_id, product_id)` |
+| `E_CHANNEL_LINK_CLASS_INVALID` | `channel_links[]` target is not a `SinkChannelProduct` |
+| `E_CHANNEL_LINK_DUPLICATE` | same `(vendor_id, product_id)` twice in one Pop's `channel_links[]` |
+| `E_CHANNEL_SHARE_INVALID` | `spend_share` outside `[0, 1]`, or a Pop's `channel_links[].spend_share` sum `> 1` |
+| `E_PIPELINE_ROLE_NAME_RESERVED` | an `entity_roles` key begins with `ctx.` |
+| `E_PIPELINE_CONTEXT_REF_INVALID` | a `ctx.` reference is not `ctx.instrument`, `ctx.instrument.<role>`, `ctx.upstream` or `ctx.origin` |
+| `E_PIPELINE_CONTEXT_REF_UNRESOLVED` | the static route walk meets a context reference that cannot resolve (`ctx.instrument.<role>` unbound on the instrument; `ctx.upstream` on the root at the origin; a destination resolving to no existing product) |
+| `E_PIPELINE_ROUTE_CYCLE` | the static route walk visits the same `(product, incoming intent id)` twice on one path |
 
 Warnings (`W_*`) are non-blocking. Hard errors (`E_*`) must prevent run start.
+ADR-0005 warnings: `W_POP_NO_CHANNEL_LINKS`, `W_CHANNEL_NO_ELIGIBLE_INSTRUMENT`, `W_SPEND_ROUTE_MISSES_INSTRUMENT`.
+
+---
+
+## Channel-directed spend (ADR-0005, Stage 1 delivered)
+
+- A Pop spends at a **channel** (`SinkChannelProduct`) with an instrument it holds (`product_links[]` = instruments held, `channel_links[]` = channels used). Root ids are fixed: `Spend`, `Return`. A Pop never calls an instrument product for spend.
+- Routing runs **inside** the Pop's `Transact()` call: `VendorAgent.handle_transact_from_pop` hands the root to `PipelineExecutor.route_root`, which evaluates the whole synchronous path (gates, friction draw once per product), then commits one accepted quantity on every product and runs stages in post-order. `model.pipeline_executor` is set by the engine; `begin_tick` runs before `model.step()`.
+- Every intent carries an `IntentContext`; profiles may reference `ctx.instrument`, `ctx.instrument.<role>`, `ctx.upstream`, `ctx.origin`. Incoming intents match `transaction_intents[].intent_id` exactly; no substring conventions.
+- Transact counters count `Spend` only; `Return` runs stages but is not a purchase.
+- Stages 2–5 (handoffs `78`–`81`) are not delivered: no authorization/clearing split, no `Load`/`Withdraw`, no `MAL`, no share of wallet.
 
 ---
 
@@ -250,26 +270,38 @@ Use `python dev.py [--port 8080]` instead. It watches `engine/` and `configs/`, 
 ```
 engine/
   config/
-    models.py       # Pydantic v0 config schema
-    loader.py       # YAML load + cross-entity validation
+    models.py       # Pydantic config schema (v0 + v2 foundations + pipeline + channel links)
+    loader.py       # YAML load, cross-entity validation, ADR-0005 static route walk
   agents/
-    product.py      # GenericProduct, RetailPaymentCardPrepaid
-    vendor.py       # VendorAgent (mesa.Agent)
-    pop.py          # GenericPop (mesa.Agent), ActionOutcome
+    product.py      # GenericProduct, RetailPaymentCardPrepaid, SinkProduct, SinkChannelProduct
+    vendor.py       # VendorAgent (mesa.Agent) — gates, hands Pop roots to the executor
+    pop.py          # GenericPop (mesa.Agent), ActionOutcome — Spend/Return at channels
+  pipeline/
+    executor.py     # PipelineExecutor — route_root (ADR-0005), stages, invoices, autopay
+    intents.py      # TransactionIntent, IntentContext
+    role_resolver.py# bound roles + ctx.* context references, path expansion
+    balances.py, fees.py, invoices.py, postings.py, transfers.py, value_dates.py, store.py
   simulation/
     model.py        # PaymentsMogulModel (mesa.Model) — simulation core
     engine.py       # SimulationEngine — async orchestrator, SSE, intake window
   api/
     server.py       # FastAPI app, REST routes, SSE /events endpoint
+  world_builder/    # validate / normalize / analyze service + bundled UI
 configs/
-  prototype_v0.yaml           # valid v0 config
-  invalid_scenario_id.yaml    # triggers E_SCENARIO_ID_UNSUPPORTED
-  invalid_method_order.yaml   # triggers E_METHOD_ORDER_INVALID
+  prototype_v3_runtime_example.yaml   # server default; ADR-0005 Stage 1 topology (5 profiles)
+  prototype_v0.yaml                   # no pipeline; channel is terminal (W_SPEND_ROUTE_MISSES_INSTRUMENT)
+  prototype_v2_foundations_example.yaml  # money/fx/calendars/regions; minimal pipeline
+  invalid_scenario_id.yaml            # triggers E_SCENARIO_ID_UNSUPPORTED
+  invalid_method_order.yaml           # triggers E_METHOD_ORDER_INVALID
+  reference/                          # currency catalog, fx, calendar samples
 client/
   tui.py            # Textual TUI client
+docs/
+  RELEASE-NOTES.md  # per-stage notes incl. Agency Boundary Audit (ADR-0003)
 tests/
-  test_config.py    # 14 config validation tests
-  test_engine.py    # 6 engine/determinism tests
+  fixtures/v3_pipeline_full.yaml  # hermetic Stage 1 fixture (zero friction, no pacing)
+  test_config.py, test_engine.py, test_v2_foundations.py, test_pipeline.py,
+  test_channel_routing.py (handoff 77 criteria 1–24), test_world_builder.py, test_tui.py
 ```
 
 ---

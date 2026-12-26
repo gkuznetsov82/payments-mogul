@@ -120,6 +120,9 @@ class SimulationEngine:
                 calendar_lookup=self._calendar_for_vendor,
                 emit=self._buffer_pipeline_event,
             )
+        # ADR-0005: routing runs inside the Pops' Transact() calls, so the
+        # agents reach the executor through the model.
+        self.model.pipeline_executor = self._pipeline_executor
 
     def _calendar_for_vendor(self, vendor_id: str):
         """Resolve a vendor's calendar via region binding (spec 40)."""
@@ -608,6 +611,7 @@ class SimulationEngine:
                 calendar_lookup=self._calendar_for_vendor,
                 emit=self._buffer_pipeline_event,
             )
+        self.model.pipeline_executor = self._pipeline_executor
 
         await self._emit("world_restarted", {
             "world_generation": self._world_generation,
@@ -774,7 +778,16 @@ class SimulationEngine:
         })
 
         # Phase 4: run Mesa model step — Onboard all agents, then Transact all agents
-        # step() is void per Mesa contract; results accumulate in model._tick_outcomes
+        # step() is void per Mesa contract; results accumulate in model._tick_outcomes.
+        # ADR-0005: Spend / Return routing, fees, postings and transfers run
+        # inside the Pops' Transact() calls; the executor needs the tick
+        # context first (and resolves earlier async legs at the top of the tick).
+        if self._pipeline_executor is not None:
+            self._pending_pipeline_events.clear()
+            self._pipeline_executor.begin_tick(
+                tick_id=self.tick_id + 1,
+                simulation_date=self._scenario_dates.date_for_tick(self.tick_id + 1),
+            )
         self.model.step()
         outcomes: list[ActionOutcome] = self.model._tick_outcomes
 
@@ -794,14 +807,12 @@ class SimulationEngine:
             self._recent_outcomes.append(d)
             await self._emit("action_outcome", d)
 
-        # ADR-0002 gating: run promoted pipeline stages after v1 adjudication.
-        # Stage order (spec 30 §v3_runtime): intents -> fees -> postings ->
-        # asset transfers -> invoice/settlement. tick_id and simulation_date
-        # already reflect the day just simulated by Mesa's model.step().
+        # Post-step pipeline passes (spec 30 §v3_runtime): same-tick async
+        # resolution, invoice emission, autopay. Routing events buffered during
+        # the step are flushed here too. tick_id and simulation_date already
+        # reflect the day just simulated by Mesa's model.step().
         if self._pipeline_executor is not None:
-            self._pending_pipeline_events.clear()
             self._pipeline_executor.run_post_adjudication(
-                outcomes=outcomes,
                 tick_id=self.tick_id,
                 simulation_date=self.simulation_date,
             )

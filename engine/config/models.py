@@ -33,7 +33,28 @@ class FrictionRange(BaseModel):
         return self
 
 
-_ALLOWED_PRODUCT_CLASSES = ("GenericProduct", "RetailPayment-Card-Prepaid", "SinkProduct")
+_ALLOWED_PRODUCT_CLASSES = (
+    "GenericProduct",
+    "RetailPayment-Card-Prepaid",
+    "SinkProduct",
+    # ADR-0005 decision 15 / spec 31 §SinkChannelProduct: Pop-facing
+    # Rest-of-World acceptance channel (extends SinkProduct).
+    "SinkChannelProduct",
+)
+
+# Spec 31 §Sink semantics: sink balance rules (negative balances allowed,
+# payments always succeed) apply to SinkProduct and every class that extends it.
+SINK_PRODUCT_CLASSES = ("SinkProduct", "SinkChannelProduct")
+
+# Spec 31 §Root intents (Stage 1): the fixed ids a Pop emits to a channel.
+POP_ROOT_INTENT_IDS = ("Spend", "Return")
+
+# Spec 40 §Context role references: prefix reserved for intent-context refs.
+CONTEXT_REF_PREFIX = "ctx."
+
+
+def is_sink_class(product_class: str) -> bool:
+    return product_class in SINK_PRODUCT_CLASSES
 
 
 class PipelineRoleSelector(BaseModel):
@@ -82,6 +103,20 @@ class PipelineRoleBindings(BaseModel):
     # object is product-instance-scoped.
     value_container_balances: list["ValueContainerOpeningBalanceConfig"] = []
 
+    @field_validator("entity_roles")
+    @classmethod
+    def role_names_not_reserved(cls, v: dict) -> dict:
+        """Spec 50 §E_PIPELINE_ROLE_NAME_RESERVED: `ctx.` names resolve from
+        the intent context (spec 33 §Context-resolved role references) and
+        cannot be bound."""
+        for name in v:
+            if name.startswith(CONTEXT_REF_PREFIX):
+                raise ValueError(
+                    f"E_PIPELINE_ROLE_NAME_RESERVED: entity_roles key '{name}' begins "
+                    f"with '{CONTEXT_REF_PREFIX}'; context references are not bound"
+                )
+        return v
+
 
 class ProductConfig(BaseModel):
     product_id: str
@@ -92,6 +127,9 @@ class ProductConfig(BaseModel):
     # v3_runtime: per-product pipeline binding (spec 40 §pipeline, ADR-0002).
     pipeline_profile_id: Optional[str] = None
     pipeline_role_bindings: Optional[PipelineRoleBindings] = None
+    # ADR-0005 / spec 40 §Channel-directed spend extension: instrument classes
+    # a SinkChannelProduct accepts. Required there, forbidden elsewhere.
+    accepted_instrument_classes: Optional[list[str]] = None
 
     @field_validator("product_class")
     @classmethod
@@ -102,6 +140,35 @@ class ProductConfig(BaseModel):
                 f"{_ALLOWED_PRODUCT_CLASSES}, got '{v}'"
             )
         return v
+
+    @model_validator(mode="after")
+    def channel_acceptance_consistent(self) -> "ProductConfig":
+        """Spec 50 §E_CHANNEL_ACCEPTANCE_INVALID + extended E_INVALID_PRODUCT_CLASS."""
+        if self.product_class == "SinkChannelProduct":
+            if not self.accepted_instrument_classes:
+                raise ValueError(
+                    f"E_CHANNEL_ACCEPTANCE_INVALID: product '{self.product_id}' is a "
+                    "SinkChannelProduct and must declare a non-empty "
+                    "accepted_instrument_classes"
+                )
+            for c in self.accepted_instrument_classes:
+                if c not in _ALLOWED_PRODUCT_CLASSES:
+                    raise ValueError(
+                        f"E_INVALID_PRODUCT_CLASS: accepted_instrument_classes value "
+                        f"'{c}' on product '{self.product_id}' is not one of "
+                        f"{_ALLOWED_PRODUCT_CLASSES}"
+                    )
+        elif self.accepted_instrument_classes is not None:
+            raise ValueError(
+                f"E_CHANNEL_ACCEPTANCE_INVALID: accepted_instrument_classes is only "
+                f"allowed on SinkChannelProduct (product '{self.product_id}' is "
+                f"'{self.product_class}')"
+            )
+        return self
+
+    @property
+    def is_sink(self) -> bool:
+        return is_sink_class(self.product_class)
 
 
 class VendorAgentConfig(BaseModel):
@@ -135,6 +202,24 @@ class ProductLinkConfig(BaseModel):
         return v
 
 
+class ChannelLinkConfig(BaseModel):
+    """Spec 40 §world.pops[] additions (ADR-0005 decision 10): a channel the
+    Pop spends at, with the share of its spend demand that occurs there."""
+    vendor_id: str
+    product_id: str
+    known: bool
+    spend_share: float
+
+    @field_validator("spend_share")
+    @classmethod
+    def share_in_unit_interval(cls, v: float) -> float:
+        if not (0 <= v <= 1):
+            raise ValueError(
+                f"E_CHANNEL_SHARE_INVALID: spend_share must be in [0, 1], got {v}"
+            )
+        return v
+
+
 class PopConfig(BaseModel):
     pop_id: str
     pop_label: str
@@ -145,10 +230,14 @@ class PopConfig(BaseModel):
     daily_transact_count: float
     daily_transact_amount: float
     # Spec 31 §Pop config + spec 40 §pops + ADR-0003: Pop behavior knob for
-    # refund-intent generation as a share of purchase volume. 0 disables
-    # refunds. Validated 0..1.
+    # `Return` generation as a share of accepted `Spend` volume. 0 disables
+    # returns. Validated 0..1.
     refund_to_purchase_ratio: float = 0.0
+    # Instruments held (spec 40: `product_links[]` keeps its shape).
     product_links: list[ProductLinkConfig]
+    # Channels used (ADR-0005 decision 10). A Pop without known channel links
+    # never spends (W_POP_NO_CHANNEL_LINKS).
+    channel_links: list[ChannelLinkConfig] = []
     # v2 foundations: optional region binding (spec 40 §world); fallback to scenario default.
     region_id: Optional[str] = None
     # If authoring used a money-object form for daily_transact_amount in v2 YAML,
@@ -205,6 +294,27 @@ class PopConfig(BaseModel):
                 f"E_REFUND_RATIO_OUT_OF_RANGE: refund_to_purchase_ratio must be in [0, 1], got {v}"
             )
         return v
+
+    @model_validator(mode="after")
+    def channel_links_consistent(self) -> "PopConfig":
+        """Spec 50 §E_CHANNEL_LINK_DUPLICATE / §E_CHANNEL_SHARE_INVALID (sum)."""
+        seen: set[tuple[str, str]] = set()
+        total = 0.0
+        for link in self.channel_links:
+            key = (link.vendor_id, link.product_id)
+            if key in seen:
+                raise ValueError(
+                    f"E_CHANNEL_LINK_DUPLICATE: Pop '{self.pop_id}' lists channel "
+                    f"({link.vendor_id}, {link.product_id}) more than once"
+                )
+            seen.add(key)
+            total += float(link.spend_share)
+        if total > 1.0 + 1e-9:
+            raise ValueError(
+                f"E_CHANNEL_SHARE_INVALID: Pop '{self.pop_id}' channel_links spend_share "
+                f"sum {total:.6f} exceeds 1"
+            )
+        return self
 
 
 class WorldConfig(BaseModel):

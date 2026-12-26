@@ -124,6 +124,19 @@ world:
             min: 0.02
             max: 0.08
 
+    # ADR-0005: Pops spend at a channel. This example has no routing from the
+    # channel, so the channel is the terminal for every Spend / Return and the
+    # config loads with W_SPEND_ROUTE_MISSES_INSTRUMENT.
+    - vendor_id: "vendor_merchants_row"
+      region_id: "region_main"
+      vendor_label: "Card-Accepting Merchants (RoTW)"
+      operational: true
+      products:
+        - product_id: "prod_card_acceptance"
+          product_label: "Card Acceptance"
+          product_class: "SinkChannelProduct"
+          accepted_instrument_classes: ["RetailPayment-Card-Prepaid"]
+
   pops:
     - pop_id: "pop_main"
       region_id: "region_main"
@@ -135,11 +148,16 @@ world:
       daily_transact_amount:
         amount: 22.5
         currency: "USD"
-      product_links:
+      product_links:            # instruments held
         - vendor_id: "vendor_alpha"
           product_id: "prod_prepaid_alpha"
           known: true
           onboarded_count: 0
+      channel_links:            # channels used
+        - vendor_id: "vendor_merchants_row"
+          product_id: "prod_card_acceptance"
+          known: true
+          spend_share: 1.0
 
 control_defaults:
   accepting_onboard: true

@@ -97,11 +97,12 @@ def _sort_world(world: dict[str, Any]) -> dict[str, Any]:
     if "pops" in out and isinstance(out["pops"], list):
         pops = sorted(out["pops"], key=lambda p: p.get("pop_id", ""))
         for p in pops:
-            if "product_links" in p and isinstance(p["product_links"], list):
-                p["product_links"] = sorted(
-                    p["product_links"],
-                    key=lambda l: (l.get("vendor_id", ""), l.get("product_id", "")),
-                )
+            for links_key in ("product_links", "channel_links"):
+                if links_key in p and isinstance(p[links_key], list):
+                    p[links_key] = sorted(
+                        p[links_key],
+                        key=lambda l: (l.get("vendor_id", ""), l.get("product_id", "")),
+                    )
         out["pops"] = pops
     return out
 

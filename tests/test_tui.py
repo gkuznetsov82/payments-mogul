@@ -582,7 +582,7 @@ async def test_tui_books_and_accounts_trees_render_from_events():
                 "pipeline_profile_id": "prepaid_card_pipeline",
                 "product_id": "prod_prepaid_alpha",
                 "posting_id": "post-1",
-                "trigger_id": "Transact-Purchase-Clearing",
+                "trigger_id": "Purchase-Clearing-Issuer",
                 "source_ledger_ref": "customer_funds",
                 "destination_ledger_ref": "settlement_funds",
                 "source_ledger_path": "[Funds][prod_prepaid_alpha][Customer]",
@@ -601,7 +601,7 @@ async def test_tui_books_and_accounts_trees_render_from_events():
                 "pipeline_profile_id": "prepaid_card_pipeline",
                 "product_id": "prod_prepaid_alpha",
                 "transfer_id": "xfer-1",
-                "trigger_id": "Transact-Purchase-Clearing",
+                "trigger_id": "Purchase-Clearing-Issuer",
                 "source_container_ref": "customer_funds_container",
                 "destination_container_ref": "settlement_funds_container",
                 "source_container_path": "[Container][prod_prepaid_alpha][Customer]",
@@ -1288,9 +1288,9 @@ async def test_tui_pipeline_log_payloads_stay_in_lockstep_with_rendered_lines():
             "event": "transaction_intent_event",
             "data": {
                 "tick_id": 1, "simulation_date": "2026-01-02",
-                "intent_id": "Transact-Purchase-Clearing",
+                "intent_id": "Purchase-Clearing-Issuer",
                 "intent_stage": "original_incoming",
-                "root_intent_id": "Transact-Purchase-Clearing",
+                "root_intent_id": "Purchase-Clearing-Issuer",
                 "pipeline_profile_id": "prepaid_card_pipeline",
                 "product_id": "prod_prepaid_alpha",
                 "amount": {"amount": "100.00", "currency": "USD"},
@@ -1301,7 +1301,7 @@ async def test_tui_pipeline_log_payloads_stay_in_lockstep_with_rendered_lines():
             "event": "fee_accrual_event",
             "data": {
                 "tick_id": 1, "simulation_date": "2026-01-02",
-                "fee_id": "fee_test", "trigger_id": "Transact-Purchase-Clearing",
+                "fee_id": "fee_test", "trigger_id": "Purchase-Clearing-Issuer",
                 "pipeline_profile_id": "prepaid_card_pipeline",
                 "product_id": "prod_prepaid_alpha",
                 "fee_amount": {"amount": "2.00", "currency": "USD"},
@@ -1370,9 +1370,9 @@ async def test_tui_pipeline_log_row_selection_updates_detail_pane():
             "data": {
                 "tick_id": 1,
                 "simulation_date": "2026-01-02",
-                "intent_id": "Transact-Purchase-Clearing",
+                "intent_id": "Purchase-Clearing-Issuer",
                 "intent_stage": "original_incoming",
-                "root_intent_id": "Transact-Purchase-Clearing",
+                "root_intent_id": "Purchase-Clearing-Issuer",
                 "pipeline_profile_id": "prepaid_card_pipeline",
                 "product_id": "prod_prepaid_alpha",
                 "amount": {"amount": "100.00", "currency": "USD"},
@@ -1389,7 +1389,7 @@ async def test_tui_pipeline_log_row_selection_updates_detail_pane():
         detail = app.query_one("#pipeline-detail", Static)
         rendered = str(detail.render())
         assert "transaction_intent_event" in rendered
-        assert "Transact-Purchase-Clearing" in rendered
+        assert "Purchase-Clearing-Issuer" in rendered
 
 
 @pytest.mark.asyncio
@@ -1975,7 +1975,7 @@ async def test_tui_accounts_failed_transfer_does_not_contribute_to_movement_net(
                 "simulation_date": "2026-01-02",
                 "pipeline_profile_id": "prepaid_card_pipeline",
                 "product_id": "prod_prepaid_alpha",
-                "trigger_id": "Transact-Purchase-Clearing",
+                "trigger_id": "Purchase-Clearing-Issuer",
                 "transfer_id": "xfer_failed_1",
                 "source_container_ref": "customer_funds_container",
                 "destination_container_ref": "settlement_funds_container",

@@ -1,42 +1,17 @@
-"""Pipeline executor — v3_runtime / v4 semantics.
+"""Pipeline executor — v3_runtime semantics under ADR-0005.
 
-Deterministic stage order per spec 30 §v3_runtime:
-    intents -> fees -> postings -> asset transfers -> retention/invoice lifecycle
+Routing (spec 33 §Channel-directed spend and chained routing) runs
+synchronously inside the Pop's `Transact()` call: `route_root` evaluates the
+whole synchronous path of a Pop-emitted root (`Spend` / `Return`) depth-first,
+computes the acceptance ratio, then commits one accepted quantity on every
+product of the path and runs each product's stages in post-order. Fees,
+settlement demands, postings and transfers keep their v4 semantics
+(aggregated invoices by issue date, transfer-backed settlement, operator
+holds and pay-now).
 
-V4 extensions (per spec 33 §Fan-out completion semantics + §Invoice and
-settlement lifecycle, gated under current `v3_runtime` schema per spec 73):
-
-1. Routing completion semantics
-   - destinations declare `routing_completion_mode` (synchronous | asynchronous;
-     default synchronous); loader enforces same_day for synchronous legs
-     (`E_SYNC_LEG_VALUE_DATE_INVALID`).
-   - synchronous legs: root-blocking; planning pre-computes `root_ok = all
-     synchronous legs can accept`. Commit only happens if root_ok; otherwise
-     destination state is left untouched and each sync leg is emitted as
-     rejected.
-   - asynchronous legs: emitted as `pending` at origin tick; enqueued for
-     resolution on/after the leg's `resolved_value_date`. Root outcome is
-     decided from synchronous legs only — async outcomes never retroactively
-     flip an already-resolved root.
-   - graph recursion: when a synchronous destination has its own profile with
-     `transaction_intents`, planning recursively evaluates that destination's
-     synchronous sub-legs; if any sub-sync-dependency fails, the parent leg is
-     treated as rejected (`SYNC_SUBDEP_FAILED`).
-
-2. Root intent emission (spec 33 §Transaction-intent log visibility)
-   - For each declared intent_cfg the source profile emits an `original_incoming`
-     event with final status computed from synchronous dependencies.
-   - Routed derivatives carry the same `root_intent_id` as the original and
-     explicit `routing_completion_mode`, `status`, and `reason_code` fields.
-
-3. Invoice + settlement lifecycle
-   - Fees with `settlement_trigger_event = invoice_transaction_event` queue
-     into an aggregation table keyed by `(fee_id, beneficiary_agent_id,
-     beneficiary_product_id, payer_agent_id, settlement_due_date, currency)`.
-   - On tick whose `simulation_date == settlement_due_date`, emit exactly one
-     `invoice_transaction_event` per aggregation group (total = sum of
-     components), then one `settlement_resolution_event` per group with final
-     status `paid` and residual 0 under the direct-payment default.
+Asynchronous legs carry their parent's accepted quantity, are emitted as
+`pending` on the origin tick and resolve on or after their value date without
+ever changing the already-resolved root.
 """
 
 from __future__ import annotations
@@ -46,23 +21,23 @@ from dataclasses import dataclass, field, replace
 from datetime import date as _date_t
 from typing import Callable, Optional
 
-from engine.agents.pop import ActionOutcome
-from engine.agents.product import GenericProduct, TransactionDetails
+from engine.agents.product import GenericProduct, TransactDecisionResult
 from engine.calendars.calendar import Calendar
 from engine.config.models import (
     AssetTransferRuleConfig,
     FeeConfig,
     PipelineProfileConfig,
+    PipelineRoleBindings,
     PostingRuleConfig,
     PrototypeConfig,
     SettlementDemandConfig,
     SettlementPaymentPolicyConfig,
     TransactionDestinationConfig,
 )
-from engine.numeric import round_amount
+from engine.numeric import round_amount, round_count
 from engine.pipeline.balances import ContainerBalanceStore
 from engine.pipeline.fees import FeeAccrual
-from engine.pipeline.intents import TransactionIntent
+from engine.pipeline.intents import IntentContext, TransactionIntent
 from engine.pipeline.invoices import (
     InvoiceEvent,
     SettlementDemandAccrual,
@@ -80,40 +55,42 @@ _INTENT_NS = uuid.UUID("00000000-0000-0000-0000-000000000033")  # spec 33 namesp
 # --------------------------------------------------------------------------- internal plans
 
 @dataclass
-class _SyncLegPlan:
-    """Planning result for a sync destination leg (pre-commit, pure)."""
+class _LegPlan:
+    """One `destinations[]` leg of a matched `transaction_intents[]` entry.
+
+    `intent` is a template carrying no quantity; the accepted quantity is
+    substituted at commit (spec 33 §Acceptance ratio: evaluation and
+    commitment are separate steps).
+    """
     intent: TransactionIntent
-    accepted: bool
-    reason_code: str
+    sync: bool
+    child: Optional["_PathNode"]          # evaluated destination, sync legs only
+    reason_code: str = "OK_UPSTREAM"      # leg-level failure (unresolved destination)
 
 
 @dataclass
-class _AsyncLegPlan:
-    """Pending async leg produced at origin tick; committed on resolution tick."""
-    intent: TransactionIntent
+class _PathNode:
+    """Evaluation of one product on a route (spec 33 §Chained routing).
 
-
-@dataclass
-class _RootPlan:
-    """Aggregated plan for a single intent_cfg (root intent)."""
-    root_cfg_id: str
-    original_intent: TransactionIntent
-    sync_legs: list[_SyncLegPlan]
-    async_legs: list[_AsyncLegPlan]
+    `own_ratio` is the product's own acceptance; `path_ratio` multiplies in the
+    path ratios of its synchronous legs. `fail_reason` is the own reason of
+    the first failing product in evaluation order, unwrapped; the root wraps
+    it once as `SYNC_SUBDEP_FAILED:<reason>` when the failure is below it.
+    """
+    vendor: object
+    product: GenericProduct
+    profile: Optional[PipelineProfileConfig]
+    incoming_intent_id: str
+    ctx: IntentContext
+    own_ratio: float
+    own_reason: str
+    legs: list[_LegPlan] = field(default_factory=list)
+    path_ratio: float = 1.0
+    fail_reason: str = "OK"
 
     @property
-    def root_ok(self) -> bool:
-        # Root success = all synchronous legs individually accepted AND their
-        # synchronous sub-paths all accepted (the sub-path recursion is baked
-        # into sync_legs[].accepted during _plan_sync_leg).
-        return all(leg.accepted for leg in self.sync_legs)
-
-    @property
-    def first_fail_reason(self) -> str:
-        for leg in self.sync_legs:
-            if not leg.accepted:
-                return leg.reason_code
-        return "OK"
+    def vendor_id(self) -> str:
+        return self.vendor.vendor_id
 
 
 @dataclass
@@ -198,7 +175,7 @@ class _DemandInvoiceGroup:
     `agent_pair[0]`, else `-amount`. Final creditor/debtor on emission follow
     the sign of the net total.
 
-    Key (per implementation guardrail from user):
+    Key:
       (invoice_category="settlement_demand", sorted_agent_pair,
        invoice_issue_date, currency, issuing_product_scope)
     — `settlement_demand_id` is NOT part of the key so refund/purchase pairs net.
@@ -229,11 +206,13 @@ class _DemandInvoiceGroup:
 
 
 class PipelineExecutor:
-    """Runs pipeline stages for a single tick.
+    """Runs pipeline stages: synchronous routing inside the Pop's `Transact()`
+    call (ADR-0005), then the per-tick lifecycle passes after the Mesa step.
 
     State retained across ticks:
     - `_pending_async`: async legs awaiting resolution.
-    - `_invoice_groups`: aggregation table for deferred-settlement fees.
+    - `_fee_invoice_groups` / `_demand_invoice_groups`: invoice aggregation.
+    - `_open_payables`, `_holds`, `_pending_pay_now`: payment lifecycle.
     """
 
     def __init__(self,
@@ -248,6 +227,12 @@ class PipelineExecutor:
         self.calendar_lookup = calendar_lookup
         self.emit = emit
         self._profile_index = self._index_profiles(cfg)
+        # (vendor_id, product_id) -> PipelineRoleBindings, for `ctx.instrument.<role>`.
+        self._bindings_index: dict[tuple[str, str], Optional[PipelineRoleBindings]] = {
+            (v.vendor_id, p.product_id): p.pipeline_role_bindings
+            for v in cfg.world.vendor_agents
+            for p in v.products
+        }
         self._pending_async: list[_PendingAsync] = []
         self._fee_invoice_groups: dict[tuple, _FeeInvoiceGroup] = {}
         self._demand_invoice_groups: dict[tuple, _DemandInvoiceGroup] = {}
@@ -258,6 +243,10 @@ class PipelineExecutor:
         self._holds: set[str] = set()
         # Pending operator `pay_now` requests to process next tick.
         self._pending_pay_now: set[str] = set()
+        # Tick context for routing that happens inside the Mesa step. Set by
+        # `begin_tick`; falls back to the model's step counter.
+        self._tick_id: Optional[int] = None
+        self._simulation_date: Optional[_date_t] = None
         # Spec 40 §Container balance handling: balance store with opening
         # balances from pipeline_role_bindings.value_container_balances.
         self.balance_store = ContainerBalanceStore()
@@ -269,8 +258,9 @@ class PipelineExecutor:
         """Seed ContainerBalanceStore from each product's value_container_balances.
 
         Spec 40 §Product-level role resolution: non-sink products must have
-        opening_amount >= 0 (loader enforces this). Sink products allow
-        negative balances.
+        opening_amount >= 0 (loader enforces this). Sink products (every class
+        that extends SinkProduct, spec 31 §Sink semantics) allow negative
+        balances.
         """
         if self.cfg.pipeline is None:
             return
@@ -282,7 +272,7 @@ class PipelineExecutor:
                 profile = profiles.get(product.pipeline_profile_id)
                 if profile is None:
                     continue
-                is_sink = product.product_class == "SinkProduct"
+                is_sink = product.is_sink
                 resolver = RoleResolver(product.pipeline_role_bindings)
                 container_paths = {
                     c.container_ref: c.path_pattern
@@ -314,9 +304,6 @@ class PipelineExecutor:
                         path = resolver.expand_path(container_paths[ob.container_ref])
                     except RoleResolutionError:
                         path = container_paths[ob.container_ref]
-                    # Re-register (no-op) then directly set the balance to
-                    # opening_amount. Going through register keeps bookkeeping
-                    # symmetric; we then credit the opening delta if needed.
                     self.balance_store.register(
                         product_id=product.product_id,
                         container_ref=ob.container_ref,
@@ -345,323 +332,299 @@ class PipelineExecutor:
     def is_runtime(self) -> bool:
         return cfg_pipeline_runtime(self.cfg)
 
-    # ------------------------------------------------------------------ per-tick entrypoint
+    # ------------------------------------------------------------------ tick context
 
-    def run_post_adjudication(self,
-                              outcomes: list[ActionOutcome],
-                              tick_id: int,
-                              simulation_date: _date_t) -> None:
-        """Run v3_runtime / v4 pipeline stages for a tick (spec 30 §v3_runtime)."""
+    def begin_tick(self, tick_id: int, simulation_date: _date_t) -> None:
+        """Called by the engine before `model.step()` for the tick about to run.
+
+        Fixes the tick context for routing performed inside `Transact()`,
+        promotes due balance deltas, and resolves async legs from earlier
+        ticks before any new root is processed (spec 52 §Ordering requirement:
+        cross-tick resolution is observable at the top of the tick stream).
+        """
+        self._tick_id = tick_id
+        self._simulation_date = simulation_date
         if not self.is_runtime:
             return
-
-        # 0. Promote scheduled balance deltas whose value_date has arrived
-        # (spec 40 §Container balance handling: "Balance updates are applied
-        # on resolved value date").
         self.balance_store.apply_due_deltas(simulation_date)
-
-        # 1. Resolve async legs from prior ticks whose value date has arrived
-        # (before processing new outcomes so cross-tick resolution is observable
-        # at the top of the tick stream per spec 52 §Ordering requirement).
         self._resolve_pending_async(tick_id, simulation_date)
 
-        # 2. Process new source outcomes (original + routed intents, source stages).
-        sorted_outcomes = sorted(
-            (o for o in outcomes
-             if o.action_type == "Transact" and o.successful_txn_count > 0),
-            key=lambda o: (o.vendor_id, o.product_id, o.pop_id),
-        )
-        for o in sorted_outcomes:
-            self._process_outcome(o, tick_id, simulation_date)
+    def _current_tick(self) -> tuple[int, _date_t]:
+        if self._tick_id is not None and self._simulation_date is not None:
+            return self._tick_id, self._simulation_date
+        # Fallback when begin_tick was not called: the Mesa step counter and
+        # the scenario start date are the best available context.
+        tick_id = int(getattr(self.model, "steps", 0))
+        start = getattr(self.cfg.scenario, "start_date", None)
+        base = start if isinstance(start, _date_t) else _date_t.today()
+        return tick_id, base
 
-        # 3. Same-tick async resolution: any pending async intent whose
+    def run_post_adjudication(self,
+                              tick_id: int,
+                              simulation_date: _date_t) -> None:
+        """Per-tick lifecycle passes after the Mesa step (spec 30 §v3_runtime).
+
+        Routing, fees, postings and transfers for the tick's roots already ran
+        inside the Pops' `Transact()` calls (ADR-0005). What remains:
+        same-tick async resolution, invoice emission, autopay.
+        """
+        if not self.is_runtime:
+            return
+        self._tick_id = tick_id
+        self._simulation_date = simulation_date
+
+        # 1. Same-tick async resolution: any pending async intent whose
         # resolved_value_date == today resolves within the same tick AFTER the
-        # root already resolved (async never flips root — spec 33 v4).
+        # root already resolved (async never flips root — spec 33).
         self._resolve_pending_async(tick_id, simulation_date)
 
-        # 4. Emit invoices whose invoice_issue_date == simulation_date
+        # 2. Emit invoices whose invoice_issue_date == simulation_date
         # (spec 40 §Lifecycle date semantics: aggregation key is invoice_issue_date).
         self._emit_due_invoices(tick_id, simulation_date)
 
-        # 5. Autopay pass for payable invoices whose payment_due_date has
+        # 3. Autopay pass for payable invoices whose payment_due_date has
         # arrived, deterministic ordering per spec 40 §Container balance
         # handling. Transfer-backed resolution per spec 33.
         self._attempt_autopay(tick_id, simulation_date)
 
-    # ------------------------------------------------------------------ outcome -> routing plan
+    # ------------------------------------------------------------------ root routing (ADR-0005)
 
-    def _process_outcome(self,
-                         outcome: ActionOutcome,
-                         tick_id: int,
-                         simulation_date: _date_t) -> None:
-        vendor = self.model.vendors.get(outcome.vendor_id)
-        if vendor is None:
-            return
-        product = vendor.products.get(outcome.product_id)
-        if product is None or product.cfg_profile_id is None:
-            return
-        profile = self._profile_index.get(product.cfg_profile_id)
-        if profile is None:
-            return
+    def route_root(self,
+                   origin_vendor,
+                   origin_product: GenericProduct,
+                   ctx: IntentContext,
+                   requested_txn_count: float,
+                   requested_total_amount: float) -> TransactDecisionResult:
+        """Resolve a Pop-emitted root along its whole synchronous route and
+        commit one accepted quantity on every product of the path (spec 33
+        §Acceptance ratio, §Stage execution along the path).
 
-        resolver = RoleResolver(product.cfg_role_bindings)
-        txn_count = int(round(outcome.successful_txn_count))
-        amount = float(outcome.successful_total_amount)
+        Called from `VendorAgent.handle_transact_from_pop` inside the Pop's
+        `Transact()` so the Pop receives the path result in the same call.
+        """
+        tick_id, simulation_date = self._current_tick()
+        root_intent_id = self._root_intent_id(ctx, tick_id)
+        requested_txn_count = float(requested_txn_count)
+        requested_total_amount = float(requested_total_amount)
 
-        # Local trigger pool for source-profile stages. Only successfully-rooted
-        # intents contribute (spec 33 v4 §Root intent success-gating).
-        local_trigger_amounts: dict[str, tuple[int, float]] = {}
+        node = self._evaluate_path(
+            vendor=origin_vendor,
+            product=origin_product,
+            incoming_intent_id=ctx.root_kind,
+            ctx=ctx,
+            visited=frozenset(),
+            tick_id=tick_id,
+            simulation_date=simulation_date,
+        )
+        original = TransactionIntent(
+            intent_id=ctx.root_kind,
+            parent_intent_id=None,
+            tick_id=tick_id,
+            simulation_date=simulation_date,
+            pipeline_profile_id=node.profile.pipeline_profile_id if node.profile else "",
+            source_product_id=origin_product.product_id,
+            destination_role="",
+            destination_product_id="",
+            destination_vendor_id="",
+            txn_count=requested_txn_count,
+            amount=requested_total_amount,
+            currency=self.default_currency,
+            value_date_policy="same_day",
+            value_date_offset_days=0,
+            resolved_value_date=simulation_date,
+            intent_stage="original_incoming",
+            root_intent_id=root_intent_id,
+            routing_completion_mode="",
+            context=ctx,
+        )
 
-        # ADR-0003 §2: pipeline routes Pop-generated intents 1:1; it does NOT
-        # synthesize new economic intent families from outcomes. Match the
-        # outcome's `intent_kind` (Pop-tagged) to the corresponding intent_cfg.
-        # Convention: intent_id containing the substring "refund" is the
-        # refund-kind contract; otherwise it's the purchase-kind contract.
-        outcome_kind = getattr(outcome, "intent_kind", "purchase")
+        if node.path_ratio <= 0.0:
+            # Spec 33 §Path ratio of zero: root rejected, nothing committed
+            # anywhere. Reason = first failing product; failures below the
+            # origin keep the SYNC_SUBDEP_FAILED:<reason> form.
+            reason = self._root_fail_reason(node)
+            self._emit_intent(replace(original, status="rejected", reason_code=reason))
+            self._emit_rejected_legs(node, root_intent_id)
+            return TransactDecisionResult.rejected(requested_txn_count, requested_total_amount, reason)
 
-        for root_cfg in sorted(profile.transaction_intents, key=lambda i: i.intent_id):
-            cfg_is_refund = "refund" in root_cfg.intent_id.lower()
-            cfg_kind = "refund" if cfg_is_refund else "purchase"
-            if cfg_kind != outcome_kind:
-                continue
-            if txn_count == 0 and amount == 0:
-                continue
-            plan = self._plan_root(
-                root_cfg=root_cfg,
+        accepted_count = requested_txn_count * node.path_ratio
+        accepted_amount = requested_total_amount * node.path_ratio
+        self._emit_intent(replace(original, txn_count=accepted_count, amount=accepted_amount,
+                                  status="executed", reason_code="OK"))
+        self._commit_path(node, accepted_count, accepted_amount, root_intent_id,
+                          tick_id, simulation_date)
+        return TransactDecisionResult(
+            accepted_count,
+            requested_txn_count - accepted_count,
+            accepted_amount,
+            requested_total_amount - accepted_amount,
+            "OK",
+        )
+
+    @staticmethod
+    def _root_intent_id(ctx: IntentContext, tick_id: int) -> str:
+        """Deterministic key shared by a root and all its derivatives, unique
+        per root instance (tick, Pop, instrument, origin, root kind)."""
+        return (f"{ctx.root_kind}:t{tick_id}:{ctx.pop_id}:"
+                f"{ctx.instrument_vendor_id}/{ctx.instrument_product_id}:"
+                f"{ctx.origin_vendor_id}/{ctx.origin_product_id}")
+
+    @staticmethod
+    def _root_fail_reason(node: "_PathNode") -> str:
+        if node.own_ratio <= 0.0:
+            return node.own_reason
+        return f"SYNC_SUBDEP_FAILED:{node.fail_reason}"
+
+    def _evaluate_path(self,
+                       vendor,
+                       product: GenericProduct,
+                       incoming_intent_id: str,
+                       ctx: IntentContext,
+                       visited: frozenset,
+                       tick_id: int,
+                       simulation_date: _date_t) -> _PathNode:
+        """Depth-first evaluation of a product and its synchronous legs
+        (spec 33 §Chained routing, §Acceptance ratio, §Determinism: products
+        depth-first along the route, legs in authoring order; one friction
+        draw per product per incoming intent). Nothing is mutated here."""
+        profile = (self._profile_index.get(product.cfg_profile_id)
+                   if product.cfg_profile_id else None)
+        key = (vendor.vendor_id, product.product_id, incoming_intent_id)
+        if key in visited:
+            return _PathNode(vendor=vendor, product=product, profile=profile,
+                             incoming_intent_id=incoming_intent_id, ctx=ctx,
+                             own_ratio=0.0, own_reason="ROUTE_CYCLE",
+                             path_ratio=0.0, fail_reason="ROUTE_CYCLE")
+        visited = visited | {key}
+
+        own_reason = vendor.gate_reason()
+        if own_reason is not None:
+            own_ratio = 0.0
+        else:
+            own_ratio, own_reason = product.own_ratio(ctx, self.model.random)
+        node = _PathNode(vendor=vendor, product=product, profile=profile,
+                         incoming_intent_id=incoming_intent_id, ctx=ctx,
+                         own_ratio=own_ratio, own_reason=own_reason,
+                         path_ratio=own_ratio,
+                         fail_reason=(own_reason if own_ratio <= 0.0 else "OK"))
+        if own_ratio <= 0.0 or profile is None:
+            # A closed product forwards nothing; a product without a profile
+            # is the terminal for every intent.
+            return node
+
+        # Spec 33 §Incoming intent matching: exact match, else terminal.
+        intent_cfg = next(
+            (i for i in profile.transaction_intents if i.intent_id == incoming_intent_id),
+            None,
+        )
+        if intent_cfg is None:
+            return node
+
+        child_ctx = ctx.with_upstream(vendor.vendor_id, product.product_id)
+        resolver = self._resolver_for(product, ctx)
+        for dest in intent_cfg.destinations:  # authoring order
+            leg_intent, dest_vendor, dest_product, leg_reason = self._materialize_leg(
                 profile=profile,
                 source_product=product,
                 source_vendor_id=vendor.vendor_id,
-                resolver=resolver,
-                txn_count=txn_count,
-                amount=amount,
-                tick_id=tick_id,
-                simulation_date=simulation_date,
-            )
-            self._commit_root(plan)
-            if plan.root_ok:
-                local_trigger_amounts[root_cfg.intent_id] = (txn_count, amount)
-                for leg in plan.sync_legs:
-                    if leg.accepted:
-                        local_trigger_amounts[leg.intent.intent_id] = (
-                            leg.intent.txn_count, leg.intent.amount
-                        )
-
-        # Source profile stages — fees / postings / transfers anchored on the
-        # accumulated trigger pool (roots that resolved OK only).
-        self._run_profile_stages(
-            profile=profile,
-            owning_product=product,
-            owning_vendor_id=vendor.vendor_id,
-            resolver=resolver,
-            tick_id=tick_id,
-            simulation_date=simulation_date,
-            trigger_amounts=local_trigger_amounts,
-        )
-
-    # ------------------------------------------------------------------ root planning (recursive)
-
-    def _plan_root(self,
-                   root_cfg,
-                   profile: PipelineProfileConfig,
-                   source_product: GenericProduct,
-                   source_vendor_id: str,
-                   resolver: RoleResolver,
-                   txn_count: int,
-                   amount: float,
-                   tick_id: int,
-                   simulation_date: _date_t) -> _RootPlan:
-        original = self._materialize_original_intent(
-            profile=profile,
-            source_product=source_product,
-            intent_cfg_id=root_cfg.intent_id,
-            txn_count=txn_count,
-            amount=amount,
-            tick_id=tick_id,
-            simulation_date=simulation_date,
-        )
-        sync_legs: list[_SyncLegPlan] = []
-        async_legs: list[_AsyncLegPlan] = []
-        for dest in sorted(root_cfg.destinations,
-                           key=lambda d: (d.destination_role, d.outgoing_intent_id)):
-            intent = self._materialize_intent(
-                profile=profile,
-                source_product=source_product,
-                source_vendor_id=source_vendor_id,
-                parent_intent_id=root_cfg.intent_id,
-                root_intent_id=root_cfg.intent_id,
+                parent_intent_id=incoming_intent_id,
                 dest=dest,
                 resolver=resolver,
-                txn_count=txn_count,
-                amount=amount,
+                ctx=child_ctx,
                 tick_id=tick_id,
                 simulation_date=simulation_date,
             )
-            if intent is None:
+            if leg_intent is None:
+                # Destination resolved to a local sink (no forwarding).
                 continue
-            if dest.routing_completion_mode == "synchronous":
-                accepted, reason = self._plan_sync_leg(intent)
-                sync_legs.append(_SyncLegPlan(intent=intent, accepted=accepted, reason_code=reason))
-            else:
-                async_legs.append(_AsyncLegPlan(intent=intent))
-        return _RootPlan(
-            root_cfg_id=root_cfg.intent_id,
-            original_intent=original,
-            sync_legs=sync_legs,
-            async_legs=async_legs,
-        )
+            sync = dest.routing_completion_mode == "synchronous"
+            if dest_vendor is None or dest_product is None:
+                leg = _LegPlan(intent=leg_intent, sync=sync, child=None, reason_code=leg_reason)
+                node.legs.append(leg)
+                if sync:
+                    node.path_ratio = 0.0
+                    if node.fail_reason == "OK":
+                        node.fail_reason = leg_reason
+                continue
+            if not sync:
+                node.legs.append(_LegPlan(intent=leg_intent, sync=False, child=None))
+                continue
+            child = self._evaluate_path(
+                vendor=dest_vendor, product=dest_product,
+                incoming_intent_id=dest.outgoing_intent_id, ctx=child_ctx,
+                visited=visited, tick_id=tick_id, simulation_date=simulation_date,
+            )
+            node.legs.append(_LegPlan(intent=leg_intent, sync=True, child=child))
+            node.path_ratio *= child.path_ratio
+            if child.path_ratio <= 0.0 and node.fail_reason == "OK":
+                node.fail_reason = child.fail_reason
+        return node
 
-    def _plan_sync_leg(self, intent: TransactionIntent) -> tuple[bool, str]:
-        """Dry-run acceptance for a sync leg, recursing through destination sync sub-legs.
+    def _commit_path(self,
+                     node: _PathNode,
+                     accepted_count: float,
+                     accepted_amount: float,
+                     root_intent_id: str,
+                     tick_id: int,
+                     simulation_date: _date_t) -> None:
+        """Commit one accepted quantity on every product of the path.
 
-        Spec 33 v4: "synchronous dependency evaluation is graph-recursive (whole
-        synchronous path must succeed)". Returns (accepted, reason_code).
+        Events for forwarded intents are emitted in forwarding order; the
+        products' stages run in post-order: a product's stages run after the
+        stages of the products it routed to, legs in authoring order (spec 33
+        §Stage execution along the path).
         """
-        accepted, reason = self._peek_destination_acceptance(intent)
-        if not accepted:
-            return False, reason
-        dest_product, dest_profile = self._destination_context(intent)
-        if dest_product is None or dest_profile is None:
-            # Destination accepted upstream but has no profile — no sub-deps.
-            return True, "OK_UPSTREAM"
-        # Recurse on destination's sync-outgoing legs (if any). Async sub-legs
-        # never block the parent leg's outcome.
-        for sub_cfg in sorted(dest_profile.transaction_intents, key=lambda i: i.intent_id):
-            for sub_dest in sorted(sub_cfg.destinations,
-                                   key=lambda d: (d.destination_role, d.outgoing_intent_id)):
-                if sub_dest.routing_completion_mode != "synchronous":
-                    continue
-                sub_resolver = RoleResolver(dest_product.cfg_role_bindings)
-                sub_intent = self._materialize_intent(
-                    profile=dest_profile,
-                    source_product=dest_product,
-                    source_vendor_id=intent.destination_vendor_id,
-                    parent_intent_id=sub_cfg.intent_id,
-                    root_intent_id=sub_cfg.intent_id,
-                    dest=sub_dest,
-                    resolver=sub_resolver,
-                    txn_count=intent.txn_count,
-                    amount=intent.amount,
-                    tick_id=intent.tick_id,
-                    simulation_date=intent.simulation_date,
-                )
-                if sub_intent is None:
-                    continue
-                sub_ok, sub_reason = self._plan_sync_leg(sub_intent)
-                if not sub_ok:
-                    return False, f"SYNC_SUBDEP_FAILED:{sub_reason}"
-        return True, "OK_UPSTREAM"
-
-    def _peek_destination_acceptance(self, intent: TransactionIntent) -> tuple[bool, str]:
-        """Evaluate destination gate *without* mutating state.
-
-        Mirrors the checks in `VendorAgent.handle_transact_from_vendor` /
-        `Product.transact_product_from_upstream` so the plan phase can decide
-        root success without committing destination counters until the plan is
-        approved.
-        """
-        dest_vendor = self.model.vendors.get(intent.destination_vendor_id)
-        if dest_vendor is None:
-            return False, "DESTINATION_VENDOR_NOT_FOUND"
-        if not dest_vendor.operational:
-            return False, "VENDOR_NOT_OPERATIONAL"
-        dest_product = dest_vendor.products.get(intent.destination_product_id)
-        if dest_product is None:
-            return False, "PRODUCT_NOT_FOUND"
-        if not dest_product.accepting_transact:
-            return False, "TRANSACT_CLOSED"
-        return True, "OK_UPSTREAM"
-
-    def _destination_context(self,
-                              intent: TransactionIntent) -> tuple[Optional[GenericProduct], Optional[PipelineProfileConfig]]:
-        dest_vendor = self.model.vendors.get(intent.destination_vendor_id)
-        if dest_vendor is None:
-            return None, None
-        dest_product = dest_vendor.products.get(intent.destination_product_id)
-        if dest_product is None:
-            return None, None
-        if dest_product.cfg_profile_id is None:
-            return dest_product, None
-        return dest_product, self._profile_index.get(dest_product.cfg_profile_id)
-
-    # ------------------------------------------------------------------ commit phase
-
-    def _commit_root(self, plan: _RootPlan) -> None:
-        """Emit original + routed events and run destination-side stages for
-        each accepted sync leg when root_ok. Always schedule async legs."""
-        root_ok = plan.root_ok
-        orig_status = "executed" if root_ok else "rejected"
-        orig_reason = "OK" if root_ok else plan.first_fail_reason
-        original = replace(plan.original_intent, status=orig_status, reason_code=orig_reason)
-        self._emit_intent(original)
-
-        for leg in plan.sync_legs:
-            if root_ok and leg.accepted:
-                # Commit destination handoff + run destination stages (which
-                # may recursively trigger destination's own routing + stages).
-                self._commit_sync_leg(leg.intent)
-                self._emit_intent(replace(leg.intent, status="executed",
-                                           reason_code=leg.reason_code))
-            else:
-                # Root failed (possibly because of a sibling); this leg is
-                # rejected at the observability layer. No destination state
-                # mutation (state stays intact because we used peek).
-                if leg.accepted and not root_ok:
-                    reason = "SIBLING_SYNC_LEG_FAILED"
-                else:
-                    reason = leg.reason_code
-                self._emit_intent(replace(leg.intent, status="rejected",
-                                           reason_code=reason))
-
-        for leg in plan.async_legs:
-            # Emit pending at origin tick + enqueue for resolution.
-            pending = replace(leg.intent, status="pending", reason_code="OK")
-            self._emit_intent(pending)
-            source_vendor_id = _vendor_of_product(self.model, leg.intent.source_product_id) or ""
-            self._pending_async.append(_PendingAsync(
-                intent=leg.intent,
-                source_vendor_id=source_vendor_id,
-                source_product_id=leg.intent.source_product_id,
-            ))
-
-    def _commit_sync_leg(self, intent: TransactionIntent) -> None:
-        """Commit the destination Transact() call + run destination profile stages."""
-        dest_vendor = self.model.vendors.get(intent.destination_vendor_id)
-        if dest_vendor is None:
-            return
-        source_vendor_id = _vendor_of_product(self.model, intent.source_product_id) or ""
-        details = TransactionDetails(
-            intent_id=intent.intent_id,
-            parent_intent_id=intent.parent_intent_id,
-            txn_count=intent.txn_count,
-            amount=intent.amount,
-            currency=intent.currency,
-            value_date_policy=intent.value_date_policy,
-            value_date_offset_days=intent.value_date_offset_days,
-        )
-        dest_vendor.handle_transact_from_vendor(
-            client_id=source_vendor_id,
-            product_id=intent.destination_product_id,
-            details=details,
-        )
-        self._run_destination_stages(intent)
-
-    def _run_destination_stages(self, intent: TransactionIntent) -> None:
-        dest_product, dest_profile = self._destination_context(intent)
-        if dest_product is None or dest_profile is None:
-            return
-        dest_resolver = RoleResolver(dest_product.cfg_role_bindings)
-        dest_triggers: dict[str, tuple[int, float]] = {
-            intent.intent_id: (intent.txn_count, intent.amount),
+        triggers: dict[str, tuple[float, float]] = {
+            node.incoming_intent_id: (accepted_count, accepted_amount),
         }
-        self._run_profile_stages(
-            profile=dest_profile,
-            owning_product=dest_product,
-            owning_vendor_id=intent.destination_vendor_id,
-            resolver=dest_resolver,
-            tick_id=intent.tick_id,
-            simulation_date=intent.simulation_date,
-            trigger_amounts=dest_triggers,
-        )
+        for leg in node.legs:
+            intent = replace(leg.intent, txn_count=accepted_count, amount=accepted_amount,
+                             root_intent_id=root_intent_id)
+            if leg.sync:
+                self._emit_intent(replace(intent, status="executed", reason_code="OK_UPSTREAM"))
+                if leg.child is not None:
+                    self._commit_path(leg.child, accepted_count, accepted_amount,
+                                      root_intent_id, tick_id, simulation_date)
+                triggers[intent.intent_id] = (accepted_count, accepted_amount)
+            else:
+                # Spec 33 §Asynchronous legs: carry the parent's accepted
+                # quantity; emitted pending, resolved on/after value date.
+                pending = replace(intent, status="pending", reason_code="OK")
+                self._emit_intent(pending)
+                self._pending_async.append(_PendingAsync(
+                    intent=pending,
+                    source_vendor_id=node.vendor_id,
+                    source_product_id=node.product.product_id,
+                ))
+        node.product.commit_transact(node.ctx, accepted_count, accepted_amount)
+        if node.profile is not None:
+            self._run_profile_stages(
+                profile=node.profile,
+                owning_product=node.product,
+                owning_vendor_id=node.vendor_id,
+                resolver=self._resolver_for(node.product, node.ctx),
+                tick_id=tick_id,
+                simulation_date=simulation_date,
+                trigger_amounts=triggers,
+            )
+
+    def _emit_rejected_legs(self, node: _PathNode, root_intent_id: str) -> None:
+        """Observability for a rejected path: every planned forwarded intent is
+        emitted once as `rejected` with the requested quantity."""
+        for leg in node.legs:
+            child = leg.child
+            if child is None:
+                reason = leg.reason_code if leg.reason_code != "OK_UPSTREAM" else "ROOT_REJECTED"
+            elif child.own_ratio <= 0.0:
+                reason = child.own_reason
+            elif child.path_ratio <= 0.0:
+                reason = f"SYNC_SUBDEP_FAILED:{child.fail_reason}"
+            else:
+                reason = "ROOT_REJECTED"
+            self._emit_intent(replace(leg.intent, status="rejected", reason_code=reason,
+                                      root_intent_id=root_intent_id))
+            if child is not None:
+                self._emit_rejected_legs(child, root_intent_id)
 
     # ------------------------------------------------------------------ async resolution
 
@@ -671,50 +634,137 @@ class PipelineExecutor:
         """Resolve pending async legs whose resolved_value_date <= simulation_date.
 
         Spec 52 §Ordering requirement (async): resolution tick emits routed
-        intent as executed or rejected; destination stages follow if executed.
-        Preserves `intent_id` + `root_intent_id` from origin tick for
-        correlation continuity (spec 33 v4 §Correlation requirements).
+        intent as executed or rejected; destination processing follows if
+        executed, as for any routed intent arriving at a product (spec 33
+        §Chained routing). Preserves `intent_id` + `root_intent_id` from the
+        origin tick for correlation continuity. Never changes the already
+        resolved root.
         """
         if not self._pending_async:
             return
         still_pending: list[_PendingAsync] = []
-        # Deterministic order: by (resolved_value_date, root_intent_id, intent_id,
-        # destination_product_id) so replays emit identical streams.
         due_now: list[_PendingAsync] = []
         for p in self._pending_async:
             if p.intent.resolved_value_date <= simulation_date:
                 due_now.append(p)
             else:
                 still_pending.append(p)
+        # Deterministic order so replays emit identical streams.
         due_now.sort(key=lambda p: (p.intent.resolved_value_date,
                                      p.intent.root_intent_id,
                                      p.intent.intent_id,
                                      p.intent.destination_product_id))
         self._pending_async = still_pending
         for p in due_now:
-            # Re-check destination gate at resolution time.
-            accepted, reason = self._peek_destination_acceptance(p.intent)
-            if accepted:
-                # Commit handoff with updated tick_id / simulation_date so
-                # destination stages carry resolution-tick context.
-                resolved_intent = replace(
-                    p.intent,
-                    tick_id=tick_id,
-                    simulation_date=simulation_date,
-                    status="executed",
-                    reason_code="OK_UPSTREAM",
-                )
-                self._emit_intent(resolved_intent)
-                self._commit_sync_leg(resolved_intent)
-            else:
-                rejected_intent = replace(
-                    p.intent,
-                    tick_id=tick_id,
-                    simulation_date=simulation_date,
-                    status="rejected",
-                    reason_code=reason,
-                )
-                self._emit_intent(rejected_intent)
+            dest_vendor = self.model.vendors.get(p.intent.destination_vendor_id)
+            dest_product = (dest_vendor.products.get(p.intent.destination_product_id)
+                            if dest_vendor is not None else None)
+            if dest_vendor is None or dest_product is None or p.intent.context is None:
+                self._emit_intent(replace(p.intent, tick_id=tick_id,
+                                          simulation_date=simulation_date,
+                                          status="rejected", reason_code="PRODUCT_NOT_FOUND"))
+                continue
+            node = self._evaluate_path(
+                vendor=dest_vendor, product=dest_product,
+                incoming_intent_id=p.intent.intent_id, ctx=p.intent.context,
+                visited=frozenset(), tick_id=tick_id, simulation_date=simulation_date,
+            )
+            if node.path_ratio <= 0.0:
+                self._emit_intent(replace(p.intent, tick_id=tick_id,
+                                          simulation_date=simulation_date,
+                                          status="rejected",
+                                          reason_code=self._root_fail_reason(node)))
+                self._emit_rejected_legs(node, p.intent.root_intent_id)
+                continue
+            accepted_count = float(p.intent.txn_count) * node.path_ratio
+            accepted_amount = float(p.intent.amount) * node.path_ratio
+            self._emit_intent(replace(p.intent, tick_id=tick_id, simulation_date=simulation_date,
+                                      txn_count=accepted_count, amount=accepted_amount,
+                                      status="executed", reason_code="OK_UPSTREAM"))
+            self._commit_path(node, accepted_count, accepted_amount, p.intent.root_intent_id,
+                              tick_id, simulation_date)
+
+    # ------------------------------------------------------------------ resolvers + materialization
+
+    def _bindings_lookup(self, vendor_id: str, product_id: str) -> Optional[PipelineRoleBindings]:
+        return self._bindings_index.get((vendor_id, product_id))
+
+    def _resolver_for(self, product: GenericProduct, ctx: Optional[IntentContext]) -> RoleResolver:
+        """Role resolver for `product` processing an intent with context `ctx`
+        (spec 33 §Context-resolved role references)."""
+        return RoleResolver(product.cfg_role_bindings, ctx=ctx,
+                            bindings_lookup=self._bindings_lookup)
+
+    def _materialize_leg(self,
+                         profile: PipelineProfileConfig,
+                         source_product: GenericProduct,
+                         source_vendor_id: str,
+                         parent_intent_id: str,
+                         dest: TransactionDestinationConfig,
+                         resolver: RoleResolver,
+                         ctx: IntentContext,
+                         tick_id: int,
+                         simulation_date: _date_t):
+        """Build the outgoing intent template for one destination leg.
+
+        Returns `(intent, dest_vendor, dest_product, reason)`. `intent` is None
+        for a local-sink destination (nothing to forward). `dest_vendor` /
+        `dest_product` are None when the destination does not resolve to an
+        existing product; `reason` then names why.
+        """
+        reason = "OK_UPSTREAM"
+        dest_product_id = ""
+        dest_vendor_id = ""
+        try:
+            resolved = resolver.resolve(dest.destination_role)
+        except RoleResolutionError:
+            resolved = None
+            reason = "DESTINATION_UNRESOLVED"
+        if resolved is not None:
+            if resolved.local:
+                return None, None, None, "LOCAL"
+            dest_product_id = resolved.product_id or ""
+            dest_vendor_id = resolved.agent_id or ""
+            if dest_product_id and not dest_vendor_id:
+                dest_vendor_id = _vendor_of_product(self.model, dest_product_id) or ""
+            if not dest_product_id:
+                reason = "DESTINATION_UNRESOLVED"
+        dest_vendor = self.model.vendors.get(dest_vendor_id) if dest_vendor_id else None
+        dest_product = dest_vendor.products.get(dest_product_id) if dest_vendor is not None else None
+        if (dest_vendor is None or dest_product is None) and reason == "OK_UPSTREAM":
+            reason = "PRODUCT_NOT_FOUND"
+        cal = self._calendar_for_vendor(source_vendor_id)
+        try:
+            v_date = resolve_value_date(simulation_date, dest.value_date_policy,
+                                        dest.value_date_offset_days, calendar=cal)
+        except Exception:
+            v_date = simulation_date
+        intent = TransactionIntent(
+            intent_id=dest.outgoing_intent_id,
+            parent_intent_id=parent_intent_id,
+            tick_id=tick_id,
+            simulation_date=simulation_date,
+            pipeline_profile_id=profile.pipeline_profile_id,
+            source_product_id=source_product.product_id,
+            destination_role=dest.destination_role,
+            destination_product_id=dest_product_id,
+            destination_vendor_id=dest_vendor_id,
+            txn_count=0.0,
+            amount=0.0,
+            currency=self.default_currency,
+            value_date_policy=dest.value_date_policy,
+            value_date_offset_days=dest.value_date_offset_days,
+            resolved_value_date=v_date,
+            intent_stage="routed_outgoing",
+            root_intent_id="",
+            routing_completion_mode=dest.routing_completion_mode,
+            status="pending",
+            reason_code="",
+            context=ctx,
+        )
+        if dest_vendor is None or dest_product is None:
+            return intent, None, None, reason
+        return intent, dest_vendor, dest_product, reason
 
     # ------------------------------------------------------------------ destination / source stages
 
@@ -725,7 +775,7 @@ class PipelineExecutor:
                             resolver: RoleResolver,
                             tick_id: int,
                             simulation_date: _date_t,
-                            trigger_amounts: dict[str, tuple[int, float]]) -> None:
+                            trigger_amounts: dict[str, tuple[float, float]]) -> None:
         """Stages 2-4 of v3_runtime (fees / postings / transfers)."""
         cal = self._calendar_for_vendor(owning_vendor_id)
         fee_amounts: dict[str, tuple[int, float]] = {}
@@ -827,7 +877,7 @@ class PipelineExecutor:
                      resolver: RoleResolver,
                      tick_id: int,
                      simulation_date: _date_t,
-                     txn_count: int,
+                     txn_count: float,
                      amount_basis: float,
                      calendar: Optional[Calendar]) -> Optional[FeeAccrual]:
         sim = self.cfg.simulation
@@ -902,7 +952,7 @@ class PipelineExecutor:
             payer_role=payer_role_name if payer_agent_id else None,
             payer_agent_id=payer_agent_id,
             payer_product_id=payer_product_id,
-            txn_count_basis=int(txn_count),
+            txn_count_basis=round_count(txn_count, sim.count_rounding_mode),
             amount_basis=round_amount(amount_basis, sim.amount_scale_dp, sim.amount_rounding_mode),
             fixed_component=round_amount(fixed, sim.amount_scale_dp, sim.amount_rounding_mode),
             percent_component=round_amount(percent, sim.amount_scale_dp, sim.amount_rounding_mode),
@@ -927,7 +977,7 @@ class PipelineExecutor:
                                      resolver: RoleResolver,
                                      tick_id: int,
                                      simulation_date: _date_t,
-                                     txn_count: int,
+                                     txn_count: float,
                                      amount_basis: float,
                                      calendar: Optional[Calendar]) -> Optional[SettlementDemandAccrual]:
         """Spec 33 §SettlementDemandResult + spec 40 §settlement_demand_sequences."""
@@ -983,7 +1033,7 @@ class PipelineExecutor:
             debtor_agent_id=debtor.agent_id or "",
             debtor_product_id=debtor.product_id,
             invoice_category="settlement_demand",
-            txn_count_basis=int(txn_count),
+            txn_count_basis=round_count(txn_count, sim.count_rounding_mode),
             amount_basis=round_amount(amount_basis, sim.amount_scale_dp, sim.amount_rounding_mode),
             amount=total,
             currency=currency,
@@ -1920,98 +1970,6 @@ class PipelineExecutor:
         ack["rejection_reason"] = None
         return ack
 
-    # ------------------------------------------------------------------ intent materialization
-
-    def _materialize_original_intent(self,
-                                     profile: PipelineProfileConfig,
-                                     source_product: GenericProduct,
-                                     intent_cfg_id: str,
-                                     txn_count: int,
-                                     amount: float,
-                                     tick_id: int,
-                                     simulation_date: _date_t) -> TransactionIntent:
-        sim = self.cfg.simulation
-        return TransactionIntent(
-            intent_id=intent_cfg_id,
-            parent_intent_id=None,
-            tick_id=tick_id,
-            simulation_date=simulation_date,
-            pipeline_profile_id=profile.pipeline_profile_id,
-            source_product_id=source_product.product_id,
-            destination_role="",
-            destination_product_id="",
-            destination_vendor_id="",
-            txn_count=int(txn_count),
-            amount=round_amount(amount, sim.amount_scale_dp, sim.amount_rounding_mode),
-            currency=self.default_currency,
-            value_date_policy="same_day",
-            value_date_offset_days=0,
-            resolved_value_date=simulation_date,
-            intent_stage="original_incoming",
-            root_intent_id=intent_cfg_id,
-            routing_completion_mode="",
-            status="executed",
-            reason_code="OK",
-        )
-
-    def _materialize_intent(self,
-                            profile: PipelineProfileConfig,
-                            source_product: GenericProduct,
-                            source_vendor_id: str,
-                            parent_intent_id: str,
-                            root_intent_id: str,
-                            dest: TransactionDestinationConfig,
-                            resolver: RoleResolver,
-                            txn_count: int,
-                            amount: float,
-                            tick_id: int,
-                            simulation_date: _date_t) -> Optional[TransactionIntent]:
-        try:
-            resolved = resolver.resolve(dest.destination_role)
-        except RoleResolutionError:
-            return None
-        if resolved.local:
-            return None
-        dest_product_id = resolved.product_id
-        dest_vendor_id = resolved.agent_id
-        if dest_product_id is None and dest_vendor_id is not None:
-            dest_vendor_id_resolved = dest_vendor_id
-        elif dest_product_id is not None:
-            dest_vendor_id_resolved = _vendor_of_product(self.model, dest_product_id)
-            if dest_vendor_id_resolved is None:
-                return None
-        else:
-            return None
-        cal = self._calendar_for_vendor(source_vendor_id)
-        try:
-            v_date = resolve_value_date(simulation_date, dest.value_date_policy,
-                                        dest.value_date_offset_days, calendar=cal)
-        except Exception:
-            v_date = simulation_date
-        sim = self.cfg.simulation
-        return TransactionIntent(
-            intent_id=dest.outgoing_intent_id,
-            parent_intent_id=parent_intent_id,
-            tick_id=tick_id,
-            simulation_date=simulation_date,
-            pipeline_profile_id=profile.pipeline_profile_id,
-            source_product_id=source_product.product_id,
-            destination_role=dest.destination_role,
-            destination_product_id=dest_product_id or "",
-            destination_vendor_id=dest_vendor_id_resolved,
-            txn_count=int(txn_count),
-            amount=round_amount(amount, sim.amount_scale_dp, sim.amount_rounding_mode),
-            currency=self.default_currency,
-            value_date_policy=dest.value_date_policy,
-            value_date_offset_days=dest.value_date_offset_days,
-            resolved_value_date=v_date,
-            intent_stage="routed_outgoing",
-            root_intent_id=root_intent_id,
-            routing_completion_mode=dest.routing_completion_mode,
-            status="pending",  # overwritten in _commit_root
-            reason_code="",
-        )
-
     def _calendar_for_vendor(self, vendor_id: str) -> Optional[Calendar]:
         try:
             return self.calendar_lookup(vendor_id)
@@ -2021,6 +1979,10 @@ class PipelineExecutor:
     # ------------------------------------------------------------------ emit shims
 
     def _emit_intent(self, i: TransactionIntent) -> None:
+        """Spec 52 §transaction_intent_event + §Channel-directed spend fields.
+        Count and amount are the accepted quantity (requested on a rejected
+        intent); counts are integers, amounts at amount_scale_dp."""
+        sim = self.cfg.simulation
         payload = {
             "tick_id": i.tick_id,
             "simulation_date": i.simulation_date.isoformat(),
@@ -2033,8 +1995,8 @@ class PipelineExecutor:
             "destination_role": i.destination_role,
             "destination_product_id": i.destination_product_id,
             "destination_vendor_id": i.destination_vendor_id,
-            "txn_count": i.txn_count,
-            "amount": {"amount": f"{i.amount:.2f}", "currency": i.currency},
+            "txn_count": round_count(i.txn_count, sim.count_rounding_mode),
+            "amount": self._money(i.amount, i.currency),
             "value_date_policy": i.value_date_policy,
             "resolved_value_date": i.resolved_value_date.isoformat(),
             "status": i.status,
@@ -2043,7 +2005,14 @@ class PipelineExecutor:
         # `routing_completion_mode` only meaningful on routed_outgoing legs.
         if i.intent_stage == "routed_outgoing":
             payload["routing_completion_mode"] = i.routing_completion_mode
+        if i.context is not None:
+            payload.update(i.context.as_event_fields())
         self.emit("transaction_intent_event", payload)
+
+    def _money(self, amount: float, currency: str) -> dict:
+        sim = self.cfg.simulation
+        value = round_amount(amount, sim.amount_scale_dp, sim.amount_rounding_mode)
+        return {"amount": f"{value:.{sim.amount_scale_dp}f}", "currency": currency}
 
     def _emit_fee(self, f: FeeAccrual) -> None:
         self.emit("fee_accrual_event", {

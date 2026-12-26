@@ -499,6 +499,38 @@ def _build_graph(data: dict[str, Any]) -> tuple[
                     node_id=pop_node_id,
                 ))
 
+        # ADR-0005 / spec 40 §world.pops[] additions: channels the Pop spends
+        # at. Rendered as `spends_at` edges; unknown targets are diagnostics
+        # with the loader's code (spec 50 §E_CHANNEL_LINK_TARGET_MISSING).
+        for link in (pop.get("channel_links") or []):
+            if not isinstance(link, dict):
+                continue
+            lvid = link.get("vendor_id")
+            lpid = link.get("product_id")
+            if not lvid or not lpid:
+                continue
+            target_id = _product_node_id(lvid, lpid)
+            if (lvid, lpid) in product_keys:
+                edges.append(GraphEdge(
+                    source=pop_node_id,
+                    target=target_id,
+                    kind="spends_at",
+                    attrs={
+                        "known": link.get("known"),
+                        "spend_share": link.get("spend_share"),
+                    },
+                ))
+            else:
+                unresolved.append(Diagnostic(
+                    code="E_CHANNEL_LINK_TARGET_MISSING",
+                    message=(
+                        f"Pop '{pop_id}' channel_links references unknown product "
+                        f"({lvid}, {lpid})"
+                    ),
+                    path=f"world.pops[{pop_id}].channel_links",
+                    node_id=pop_node_id,
+                ))
+
     return nodes, edges, unresolved
 
 

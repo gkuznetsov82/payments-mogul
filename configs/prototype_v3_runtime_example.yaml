@@ -1,5 +1,12 @@
 config_version: "v0"
 
+# Default server config (engine/api/server.py). ADR-0005 Stage 1 topology:
+#   Pop --Spend / Return--> Channel --> Acquirer --> Scheme --> Processor --> Issuer
+# The Pop spends at a Rest-of-World merchant channel with the prepaid card it
+# holds; the spend reaches the issuer through acquirer, scheme and processor
+# as one synchronous same-day clearing chain (spec 33 §Channel-directed spend
+# and chained routing, spec 40 §Stage 1 example).
+
 scenario:
   id: "prototype_vendor_pop_v1"
   seed: 424242
@@ -27,46 +34,222 @@ money:
 pipeline:
   pipeline_schema_version: "v3_runtime"
   pipeline_profiles:
-    # Vendor Alpha — prepaid card issuer (spec 40 §v3 runtime schema + v4 extensions).
-    - pipeline_profile_id: "prepaid_card_pipeline"
+
+    # Merchant channel (Rest-of-World). Receives Spend / Return from Pops and
+    # forwards them to its acquirer (bound role: fixed by contract).
+    - pipeline_profile_id: "card_acceptance_pipeline"
       transaction_intents:
-        - intent_id: "Transact-Purchase-Clearing"
+        - intent_id: "Spend"
           destinations:
-            - destination_role: "scheme_access_product"
-              outgoing_intent_id: "Transact-Purchase-Clearing-Scheme"
+            - destination_role: "acquirer_product"
+              outgoing_intent_id: "Purchase-Presentment"
               value_date_policy: "same_day"
               value_date_offset_days: 0
               amount_basis: "transaction_intent_amount"
               currency_mode: "inherit"
               routing_completion_mode: "synchronous"
-            - destination_role: "processor_services_product"
-              outgoing_intent_id: "Transact-Purchase-Clearing-Processor"
-              value_date_policy: "same_day"
-              value_date_offset_days: 0
-              amount_basis: "transaction_intent_amount"
-              currency_mode: "inherit"
-              routing_completion_mode: "synchronous"
-        # Refund leg routing/execution contract only. Per ADR-0003, behavior-
-        # generation knobs live on Pop (`world.pops[].refund_to_purchase_ratio`)
-        # — pipeline must NOT carry source_volume_ratio or any equivalent
-        # coefficient (spec 40 §pipeline + spec 50
-        # §E_PIPELINE_BEHAVIOR_FIELD_FORBIDDEN).
-        - intent_id: "Transact-Purchase-Refund-Clearing"
+        - intent_id: "Return"
           destinations:
-            - destination_role: "scheme_access_product"
-              outgoing_intent_id: "Transact-Purchase-Refund-Scheme"
+            - destination_role: "acquirer_product"
+              outgoing_intent_id: "Refund-Presentment"
               value_date_policy: "same_day"
               value_date_offset_days: 0
               amount_basis: "transaction_intent_amount"
               currency_mode: "inherit"
               routing_completion_mode: "synchronous"
-            - destination_role: "processor_services_product"
-              outgoing_intent_id: "Transact-Purchase-Refund-Processor"
+
+    # Acquirer (Rest-of-World). Routes to the scheme of the instrument.
+    - pipeline_profile_id: "acquiring_pipeline"
+      transaction_intents:
+        - intent_id: "Purchase-Presentment"
+          destinations:
+            - destination_role: "ctx.instrument.scheme_access_product"
+              outgoing_intent_id: "Purchase-Clearing-Scheme"
               value_date_policy: "same_day"
               value_date_offset_days: 0
               amount_basis: "transaction_intent_amount"
               currency_mode: "inherit"
               routing_completion_mode: "synchronous"
+        - intent_id: "Refund-Presentment"
+          destinations:
+            - destination_role: "ctx.instrument.scheme_access_product"
+              outgoing_intent_id: "Refund-Clearing-Scheme"
+              value_date_policy: "same_day"
+              value_date_offset_days: 0
+              amount_basis: "transaction_intent_amount"
+              currency_mode: "inherit"
+              routing_completion_mode: "synchronous"
+
+    # Scheme (sink). Routes to the processor of the instrument's issuer; bills
+    # the issuer through ctx.instrument (one profile serves any issuer).
+    - pipeline_profile_id: "scheme_access_pipeline"
+      transaction_intents:
+        - intent_id: "Purchase-Clearing-Scheme"
+          destinations:
+            - destination_role: "ctx.instrument.processor_services_product"
+              outgoing_intent_id: "Purchase-Clearing-Processor"
+              value_date_policy: "same_day"
+              value_date_offset_days: 0
+              amount_basis: "transaction_intent_amount"
+              currency_mode: "inherit"
+              routing_completion_mode: "synchronous"
+        - intent_id: "Refund-Clearing-Scheme"
+          destinations:
+            - destination_role: "ctx.instrument.processor_services_product"
+              outgoing_intent_id: "Refund-Clearing-Processor"
+              value_date_policy: "same_day"
+              value_date_offset_days: 0
+              amount_basis: "transaction_intent_amount"
+              currency_mode: "inherit"
+              routing_completion_mode: "synchronous"
+      ledger_construction:
+        - ledger_ref: "scheme_fee_receivable"
+          path_pattern: "[Receivables][{self_product}][From-{ctx.instrument}]"
+      posting_rules:
+        - trigger_id: "fee_scheme_access"
+          source_ledger_ref: "scheme_fee_receivable"
+          destination_ledger_ref: "scheme_fee_receivable"
+          amount_basis: "fee_amount"
+          value_date_policy: "next_month_day_plus_x"
+          value_date_offset_days: 5
+        - trigger_id: "fee_scheme_access_refund"
+          source_ledger_ref: "scheme_fee_receivable"
+          destination_ledger_ref: "scheme_fee_receivable"
+          amount_basis: "fee_amount"
+          value_date_policy: "next_month_day_plus_x"
+          value_date_offset_days: 5
+      value_container_construction:
+        - container_ref: "scheme_settlement_container"
+          path_pattern: "[Container][{self_product}][Settlement]"
+      asset_transfer_rules: []
+      fee_sequences:
+        - sequence_id: "scheme_fee_sequence"
+          fees:
+            - fee_id: "fee_scheme_access"
+              trigger_ids: ["Purchase-Clearing-Scheme"]
+              beneficiary_role: "self_agent"
+              beneficiary_product_role: "self_product"
+              payer_role: "ctx.instrument"
+              invoice_issue_date_policy: "next_month_day_plus_x"
+              invoice_issue_date_offset_days: 0
+              payment_due_date_policy: "next_month_day_plus_x"
+              payment_due_date_offset_days: 5
+              settlement_value_date_policy: "next_month_day_plus_x"
+              settlement_value_date_offset_days: 5
+              settlement_trigger_event: "invoice_transaction_event"
+              count_cost:
+                amount: 0.01
+                currency: "USD"
+              amount_percentage: 0.0015
+            - fee_id: "fee_scheme_access_refund"
+              trigger_ids: ["Refund-Clearing-Scheme"]
+              beneficiary_role: "self_agent"
+              beneficiary_product_role: "self_product"
+              payer_role: "ctx.instrument"
+              invoice_issue_date_policy: "next_month_day_plus_x"
+              invoice_issue_date_offset_days: 0
+              payment_due_date_policy: "next_month_day_plus_x"
+              payment_due_date_offset_days: 5
+              settlement_value_date_policy: "next_month_day_plus_x"
+              settlement_value_date_offset_days: 5
+              settlement_trigger_event: "invoice_transaction_event"
+              count_cost:
+                amount: 0.01
+                currency: "USD"
+      settlement_demand_sequences:
+        - sequence_id: "scheme_settlement_demand_sequence"
+          settlement_demands:
+            - settlement_demand_id: "sd_scheme_purchase_clearing"
+              trigger_ids: ["Purchase-Clearing-Scheme"]
+              creditor_role: "self_agent"
+              debtor_role: "ctx.instrument"
+              invoice_category: "settlement_demand"
+              invoice_issue_date_policy: "same_day"
+              invoice_issue_date_offset_days: 0
+              payment_due_date_policy: "next_working_day_plus_x"
+              payment_due_date_offset_days: 0
+              amount_percentage: 1.0
+            # Refund direction: the scheme owes the issuer the refunded volume;
+            # opposite directions net on the same issue date.
+            - settlement_demand_id: "sd_scheme_refund_clearing"
+              trigger_ids: ["Refund-Clearing-Scheme"]
+              creditor_role: "ctx.instrument"
+              debtor_role: "self_agent"
+              invoice_category: "settlement_demand"
+              invoice_issue_date_policy: "same_day"
+              invoice_issue_date_offset_days: 0
+              payment_due_date_policy: "next_working_day_plus_x"
+              payment_due_date_offset_days: 0
+              amount_percentage: 1.0
+      settlement_payment_policies:
+        - applies_to_category: "settlement_demand"
+          source_container_ref: "scheme_settlement_container"
+          auto_pay_enabled: true
+          hold_default: false
+      ledger_value_container_map: []
+
+    # Processor (sink). In the path: hands the intent to the issuer; bills the issuer.
+    - pipeline_profile_id: "processor_services_pipeline"
+      transaction_intents:
+        - intent_id: "Purchase-Clearing-Processor"
+          destinations:
+            - destination_role: "ctx.instrument"
+              outgoing_intent_id: "Purchase-Clearing-Issuer"
+              value_date_policy: "same_day"
+              value_date_offset_days: 0
+              amount_basis: "transaction_intent_amount"
+              currency_mode: "inherit"
+              routing_completion_mode: "synchronous"
+        - intent_id: "Refund-Clearing-Processor"
+          destinations:
+            - destination_role: "ctx.instrument"
+              outgoing_intent_id: "Refund-Clearing-Issuer"
+              value_date_policy: "same_day"
+              value_date_offset_days: 0
+              amount_basis: "transaction_intent_amount"
+              currency_mode: "inherit"
+              routing_completion_mode: "synchronous"
+      ledger_construction:
+        - ledger_ref: "processor_fee_receivable"
+          path_pattern: "[Receivables][{self_product}][From-{ctx.instrument}]"
+      posting_rules:
+        - trigger_id: "fee_processor_services"
+          source_ledger_ref: "processor_fee_receivable"
+          destination_ledger_ref: "processor_fee_receivable"
+          amount_basis: "fee_amount"
+          value_date_policy: "next_month_day_plus_x"
+          value_date_offset_days: 5
+      value_container_construction:
+        - container_ref: "processor_settlement_container"
+          path_pattern: "[Container][{self_product}][Settlement]"
+      asset_transfer_rules: []
+      fee_sequences:
+        - sequence_id: "processor_fee_sequence"
+          fees:
+            - fee_id: "fee_processor_services"
+              trigger_ids: ["Purchase-Clearing-Processor", "Refund-Clearing-Processor"]
+              beneficiary_role: "self_agent"
+              beneficiary_product_role: "self_product"
+              payer_role: "ctx.instrument"
+              invoice_issue_date_policy: "next_month_day_plus_x"
+              invoice_issue_date_offset_days: 0
+              payment_due_date_policy: "next_month_day_plus_x"
+              payment_due_date_offset_days: 5
+              settlement_value_date_policy: "next_month_day_plus_x"
+              settlement_value_date_offset_days: 5
+              settlement_trigger_event: "invoice_transaction_event"
+              count_cost:
+                amount: 0.03
+                currency: "USD"
+      settlement_demand_sequences: []
+      settlement_payment_policies: []
+      ledger_value_container_map: []
+
+    # Issuer (Vendor Alpha, prepaid card). Terminal for both clearing intents:
+    # it declares no transaction_intents. Customer-funds movement and the
+    # cardholder fee are triggered by the intent that arrives from the processor.
+    - pipeline_profile_id: "prepaid_card_pipeline"
+      transaction_intents: []
       ledger_construction:
         - ledger_ref: "customer_funds"
           path_pattern: "[Funds][{product_role}][Customer]"
@@ -75,12 +258,12 @@ pipeline:
         - ledger_ref: "own_funds"
           path_pattern: "[Funds][OwnFunds][{self_agent}]"
       posting_rules:
-        - trigger_id: "Transact-Purchase-Clearing"
+        - trigger_id: "Purchase-Clearing-Issuer"
           source_ledger_ref: "customer_funds"
           destination_ledger_ref: "settlement_funds"
           amount_basis: "transaction_intent_amount"
           value_date_policy: "same_day"
-        - trigger_id: "Transact-Purchase-Refund-Clearing"
+        - trigger_id: "Refund-Clearing-Issuer"
           source_ledger_ref: "settlement_funds"
           destination_ledger_ref: "customer_funds"
           amount_basis: "transaction_intent_amount"
@@ -98,12 +281,12 @@ pipeline:
         - container_ref: "own_funds_container"
           path_pattern: "[Container][Own-Funds][{self_agent}]"
       asset_transfer_rules:
-        - trigger_id: "Transact-Purchase-Clearing"
+        - trigger_id: "Purchase-Clearing-Issuer"
           source_container_ref: "customer_funds_container"
           destination_container_ref: "settlement_funds_container"
           amount_basis: "transaction_intent_amount"
           value_date_policy: "same_day"
-        - trigger_id: "Transact-Purchase-Refund-Clearing"
+        - trigger_id: "Refund-Clearing-Issuer"
           source_container_ref: "settlement_funds_container"
           destination_container_ref: "customer_funds_container"
           amount_basis: "transaction_intent_amount"
@@ -119,7 +302,7 @@ pipeline:
           fees:
             # Spec 33 §Cardholder fee statement rule: non-payable advisement.
             - fee_id: "fee_issuer_cardholder_2pct"
-              trigger_ids: ["Transact-Purchase-Clearing"]
+              trigger_ids: ["Purchase-Clearing-Issuer"]
               beneficiary_role: "self_agent"
               beneficiary_product_role: "product_role"
               payer_role: "cardholder_counterparty"
@@ -147,132 +330,6 @@ pipeline:
           container_ref: "settlement_funds_container"
           mapping_mode: "aggregate"
 
-    - pipeline_profile_id: "scheme_access_pipeline"
-      transaction_intents: []
-      ledger_construction:
-        - ledger_ref: "scheme_fee_receivable"
-          path_pattern: "[Receivables][{self_product}][From-{payer_role}]"
-      posting_rules:
-        - trigger_id: "fee_scheme_access"
-          source_ledger_ref: "scheme_fee_receivable"
-          destination_ledger_ref: "scheme_fee_receivable"
-          amount_basis: "fee_amount"
-          value_date_policy: "next_month_day_plus_x"
-          value_date_offset_days: 5
-        - trigger_id: "fee_scheme_access_refund"
-          source_ledger_ref: "scheme_fee_receivable"
-          destination_ledger_ref: "scheme_fee_receivable"
-          amount_basis: "fee_amount"
-          value_date_policy: "next_month_day_plus_x"
-          value_date_offset_days: 5
-      value_container_construction:
-        - container_ref: "scheme_settlement_container"
-          path_pattern: "[Container][{self_product}][Settlement]"
-      asset_transfer_rules: []
-      fee_sequences:
-        - sequence_id: "scheme_fee_sequence"
-          fees:
-            - fee_id: "fee_scheme_access"
-              trigger_ids: ["Transact-Purchase-Clearing-Scheme"]
-              beneficiary_role: "self_agent"
-              beneficiary_product_role: "self_product"
-              payer_role: "payer_role"
-              invoice_issue_date_policy: "next_month_day_plus_x"
-              invoice_issue_date_offset_days: 0
-              payment_due_date_policy: "next_month_day_plus_x"
-              payment_due_date_offset_days: 5
-              settlement_value_date_policy: "next_month_day_plus_x"
-              settlement_value_date_offset_days: 5
-              settlement_trigger_event: "invoice_transaction_event"
-              count_cost:
-                amount: 0.01
-                currency: "USD"
-              amount_percentage: 0.0015
-            - fee_id: "fee_scheme_access_refund"
-              trigger_ids: ["Transact-Purchase-Refund-Scheme"]
-              beneficiary_role: "self_agent"
-              beneficiary_product_role: "self_product"
-              payer_role: "payer_role"
-              invoice_issue_date_policy: "next_month_day_plus_x"
-              invoice_issue_date_offset_days: 0
-              payment_due_date_policy: "next_month_day_plus_x"
-              payment_due_date_offset_days: 5
-              settlement_value_date_policy: "next_month_day_plus_x"
-              settlement_value_date_offset_days: 5
-              settlement_trigger_event: "invoice_transaction_event"
-              count_cost:
-                amount: 0.01
-                currency: "USD"
-      settlement_demand_sequences:
-        - sequence_id: "scheme_settlement_demand_sequence"
-          settlement_demands:
-            - settlement_demand_id: "sd_scheme_purchase_clearing"
-              trigger_ids: ["Transact-Purchase-Clearing-Scheme"]
-              creditor_role: "self_agent"
-              debtor_role: "payer_role"
-              invoice_category: "settlement_demand"
-              invoice_issue_date_policy: "same_day"
-              invoice_issue_date_offset_days: 0
-              payment_due_date_policy: "next_working_day_plus_x"
-              payment_due_date_offset_days: 0
-              amount_percentage: 1.0
-            # Refund direction: source-derived; demand accrues 100% of refund
-            # intent's already-scaled volume (spec 73 §R1).
-            - settlement_demand_id: "sd_scheme_refund_clearing"
-              trigger_ids: ["Transact-Purchase-Refund-Scheme"]
-              creditor_role: "payer_role"
-              debtor_role: "self_agent"
-              invoice_category: "settlement_demand"
-              invoice_issue_date_policy: "same_day"
-              invoice_issue_date_offset_days: 0
-              payment_due_date_policy: "next_working_day_plus_x"
-              payment_due_date_offset_days: 0
-              amount_percentage: 1.0
-      settlement_payment_policies:
-        - applies_to_category: "settlement_demand"
-          source_container_ref: "scheme_settlement_container"
-          auto_pay_enabled: true
-          hold_default: false
-      ledger_value_container_map: []
-
-    - pipeline_profile_id: "processor_services_pipeline"
-      transaction_intents: []
-      ledger_construction:
-        - ledger_ref: "processor_fee_receivable"
-          path_pattern: "[Receivables][{self_product}][From-{payer_role}]"
-      posting_rules:
-        - trigger_id: "fee_processor_services"
-          source_ledger_ref: "processor_fee_receivable"
-          destination_ledger_ref: "processor_fee_receivable"
-          amount_basis: "fee_amount"
-          value_date_policy: "next_month_day_plus_x"
-          value_date_offset_days: 5
-      value_container_construction:
-        - container_ref: "processor_settlement_container"
-          path_pattern: "[Container][{self_product}][Settlement]"
-      asset_transfer_rules: []
-      fee_sequences:
-        - sequence_id: "processor_fee_sequence"
-          fees:
-            - fee_id: "fee_processor_services"
-              trigger_ids: ["Transact-Purchase-Clearing-Processor", "Transact-Purchase-Refund-Processor"]
-              beneficiary_role: "self_agent"
-              beneficiary_product_role: "self_product"
-              payer_role: "payer_role"
-              invoice_issue_date_policy: "next_month_day_plus_x"
-              invoice_issue_date_offset_days: 0
-              payment_due_date_policy: "next_month_day_plus_x"
-              payment_due_date_offset_days: 5
-              settlement_value_date_policy: "next_month_day_plus_x"
-              settlement_value_date_offset_days: 5
-              settlement_trigger_event: "invoice_transaction_event"
-              count_cost:
-                amount: 0.03
-                currency: "USD"
-      settlement_demand_sequences: []
-      settlement_payment_policies: []
-      ledger_value_container_map: []
-
 world:
   vendor_agents:
     - vendor_id: "vendor_alpha"
@@ -293,14 +350,14 @@ world:
             entity_roles:
               product_role: { product_id: "prod_prepaid_alpha" }
               self_agent: { agent_id: "vendor_alpha" }
+              # Read by other profiles through ctx.instrument.<role>: the
+              # acquirer reaches this card's scheme, the scheme reaches this
+              # issuer's processor.
               scheme_access_product: { product_id: "prod_scheme_access" }
               processor_services_product: { product_id: "prod_processor_services" }
               cardholder_counterparty: { agent_id: "vendor_alpha" }
             default_product_role: "product_role"
-            # Spec 73 §R2: balance enforcement applies to all asset_transfer
-            # paths now. customer_funds aggregates cardholder wallets; seed
-            # it generously so daily purchase clearing can debit without
-            # tripping insufficient-funds (non-sink products cannot go negative).
+            # Stage 1 keeps the seeded balances; Stage 3 replaces them with Load.
             value_container_balances:
               - container_ref: "settlement_funds_container"
                 opening_amount: 10000000.00
@@ -308,6 +365,37 @@ world:
               - container_ref: "customer_funds_container"
                 opening_amount: 100000000.00
                 currency: "USD"
+
+    - vendor_id: "vendor_merchants_row"
+      vendor_label: "Card-Accepting Merchants (RoTW)"
+      operational: true
+      products:
+        - product_id: "prod_card_acceptance"
+          product_label: "Card Acceptance"
+          product_class: "SinkChannelProduct"
+          accepted_instrument_classes: ["RetailPayment-Card-Prepaid"]
+          pipeline_profile_id: "card_acceptance_pipeline"
+          pipeline_role_bindings:
+            entity_roles:
+              self_agent: { agent_id: "vendor_merchants_row" }
+              self_product: { product_id: "prod_card_acceptance" }
+              acquirer_product: { product_id: "prod_acquiring" }
+            default_product_role: "self_product"
+
+    - vendor_id: "vendor_acquirer_row"
+      vendor_label: "Acquirers (RoTW)"
+      operational: true
+      products:
+        - product_id: "prod_acquiring"
+          product_label: "Merchant Acquiring"
+          product_class: "SinkProduct"
+          pipeline_profile_id: "acquiring_pipeline"
+          pipeline_role_bindings:
+            entity_roles:
+              self_agent: { agent_id: "vendor_acquirer_row" }
+              self_product: { product_id: "prod_acquiring" }
+            default_product_role: "self_product"
+
     - vendor_id: "vendor_scheme"
       vendor_label: "Global Payment Scheme (Sink)"
       operational: true
@@ -320,8 +408,9 @@ world:
             entity_roles:
               self_agent: { agent_id: "vendor_scheme" }
               self_product: { product_id: "prod_scheme_access" }
-              payer_role: { agent_id: "vendor_alpha", product_id: "prod_prepaid_alpha" }
+              # No payer binding: the payer is ctx.instrument.
             default_product_role: "self_product"
+
     - vendor_id: "vendor_processor"
       vendor_label: "Payment Processor (Sink)"
       operational: true
@@ -334,8 +423,8 @@ world:
             entity_roles:
               self_agent: { agent_id: "vendor_processor" }
               self_product: { product_id: "prod_processor_services" }
-              payer_role: { agent_id: "vendor_alpha", product_id: "prod_prepaid_alpha" }
             default_product_role: "self_product"
+
   pops:
     - pop_id: "pop_main"
       pop_label: "Main Pop Segment"
@@ -346,14 +435,18 @@ world:
       daily_transact_amount:
         amount: 22.5
         currency: "USD"
-      # Spec 31 §Pop config + ADR-0003 §3: refund-intent generation is Pop-
-      # owned. Pop emits refund intents at this share of its purchase volume.
+      # Spec 31 §Pop config + ADR-0003 §3: Return generation is Pop-owned.
       refund_to_purchase_ratio: 0.01
-      product_links:
+      product_links:            # instruments held
         - vendor_id: "vendor_alpha"
           product_id: "prod_prepaid_alpha"
           known: true
           onboarded_count: 0
+      channel_links:            # channels used
+        - vendor_id: "vendor_merchants_row"
+          product_id: "prod_card_acceptance"
+          known: true
+          spend_share: 1.0
 
 control_defaults:
   accepting_onboard: true

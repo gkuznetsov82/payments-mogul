@@ -1,14 +1,18 @@
-"""End-to-end pipeline tests (ADR-0002 / spec 33 / spec 40 §pipeline / spec 52).
+"""End-to-end pipeline tests (ADR-0002 / ADR-0005 / spec 33 / spec 40 §pipeline / spec 52).
 
 Covers:
 - Config validation: missing profile ref, unresolved roles, missing offset, bad refs.
 - Determinism: same seed/config -> identical event sequence.
-- Pipeline behavior: prepaid -> sink handoff, processor fixed fee, scheme fixed+percent fee.
-- Invoice emission on due date; direct-payment settlement (netting deferred per ADR-0002).
+- Pipeline behavior under the channel-directed topology (Stage 1): channel ->
+  acquirer -> scheme -> processor -> issuer, scheme and processor fees billed
+  to the issuer through ctx.instrument.
+- Invoice emission on issue date; transfer-backed settlement on due date.
 - Realtime contract: required correlation keys per spec 52.
 - v2_foundations gating: profile attached but schema_version v2 -> no pipeline events.
-- SinkProduct rejects pop-origin onboard/transact.
+- Sink products reject pop-origin onboard; only channels accept Spend / Return.
 - value_date resolution helpers.
+
+Routing-specific acceptance criteria of handoff 77 live in test_channel_routing.py.
 """
 
 from __future__ import annotations
@@ -58,6 +62,11 @@ def _write_tmp(tmp_path, data: dict) -> Path:
     return p
 
 
+def _profile(data: dict, profile_id: str) -> dict:
+    return next(p for p in data["pipeline"]["pipeline_profiles"]
+                if p["pipeline_profile_id"] == profile_id)
+
+
 # ---------------------------------------------------------------- config validation
 
 def test_unknown_pipeline_profile_id_rejected(tmp_path):
@@ -70,8 +79,10 @@ def test_unknown_pipeline_profile_id_rejected(tmp_path):
 
 def test_unresolved_pipeline_role_rejected(tmp_path):
     data = _yaml_data()
-    # Drop a role the prepaid profile actually references.
-    del data["world"]["vendor_agents"][0]["products"][0]["pipeline_role_bindings"]["entity_roles"]["scheme_access_product"]
+    # Drop a bound role the channel profile actually references.
+    channel = next(v for v in data["world"]["vendor_agents"]
+                   if v["vendor_id"] == "vendor_merchants_row")["products"][0]
+    del channel["pipeline_role_bindings"]["entity_roles"]["acquirer_product"]
     with pytest.raises(ConfigValidationError) as exc:
         load_config(_write_tmp(tmp_path, data))
     assert exc.value.code == "E_PIPELINE_ROLE_UNRESOLVED"
@@ -80,7 +91,7 @@ def test_unresolved_pipeline_role_rejected(tmp_path):
 def test_missing_offset_for_plus_x_rejected(tmp_path):
     data = _yaml_data()
     # Strip required offset on a posting rule that uses next_month_day_plus_x.
-    fee_profile = data["pipeline"]["pipeline_profiles"][1]  # scheme_access_pipeline
+    fee_profile = _profile(data, "scheme_access_pipeline")
     fee_profile["posting_rules"][0]["value_date_offset_days"] = None
     with pytest.raises(ConfigValidationError) as exc:
         load_config(_write_tmp(tmp_path, data))
@@ -89,7 +100,7 @@ def test_missing_offset_for_plus_x_rejected(tmp_path):
 
 def test_bad_ledger_ref_rejected(tmp_path):
     data = _yaml_data()
-    data["pipeline"]["pipeline_profiles"][1]["posting_rules"][0]["source_ledger_ref"] = "no_such_ledger"
+    _profile(data, "scheme_access_pipeline")["posting_rules"][0]["source_ledger_ref"] = "no_such_ledger"
     with pytest.raises(ConfigValidationError) as exc:
         load_config(_write_tmp(tmp_path, data))
     assert exc.value.code == "E_LEDGER_REF_NOT_FOUND"
@@ -97,7 +108,7 @@ def test_bad_ledger_ref_rejected(tmp_path):
 
 def test_unknown_fee_trigger_rejected(tmp_path):
     data = _yaml_data()
-    data["pipeline"]["pipeline_profiles"][1]["fee_sequences"][0]["fees"][0]["trigger_ids"] = ["no_such_trigger"]
+    _profile(data, "scheme_access_pipeline")["fee_sequences"][0]["fees"][0]["trigger_ids"] = ["no_such_trigger"]
     with pytest.raises(ConfigValidationError) as exc:
         load_config(_write_tmp(tmp_path, data))
     assert exc.value.code == "E_FEE_TRIGGER_UNKNOWN"
@@ -113,7 +124,7 @@ def test_invalid_product_class_rejected(tmp_path):
 
 def test_duplicate_pipeline_profile_id_rejected(tmp_path):
     data = _yaml_data()
-    dup = dict(data["pipeline"]["pipeline_profiles"][1])
+    dup = dict(_profile(data, "scheme_access_pipeline"))
     data["pipeline"]["pipeline_profiles"].append(dup)
     with pytest.raises(ConfigValidationError) as exc:
         load_config(_write_tmp(tmp_path, data))
@@ -150,11 +161,13 @@ def test_resolve_value_date_offset_required_for_plus_x():
 # ---------------------------------------------------------------- end-to-end
 
 @pytest.mark.asyncio
-async def test_pipeline_emits_intent_fee_posting_transfer_for_prepaid_to_sinks():
-    """One tick under the v3_runtime fixture must emit:
-       - intents from prepaid -> scheme_access_product + processor_services_product
-       - fees at scheme + processor (count_cost ± amount_percentage)
-       - posting + transfer for the prepaid intent
+async def test_pipeline_emits_intent_fee_posting_transfer_along_the_card_route():
+    """One tick under the Stage 1 fixture must emit:
+       - the Spend root at the channel and routed intents to acquirer, scheme,
+         processor and issuer
+       - fees at scheme + processor (count_cost / amount_percentage)
+       - posting + transfer at the issuer for the clearing that arrives from
+         the processor
     """
     eng = _engine()
     q = eng.subscribe()
@@ -169,8 +182,8 @@ async def test_pipeline_emits_intent_fee_posting_transfer_for_prepaid_to_sinks()
 
     intents = [e["data"] for e in events if e["event"] == "transaction_intent_event"]
     intent_outgoing_ids = {i["intent_id"] for i in intents}
-    assert "Transact-Purchase-Clearing-Scheme" in intent_outgoing_ids
-    assert "Transact-Purchase-Clearing-Processor" in intent_outgoing_ids
+    assert {"Spend", "Purchase-Presentment", "Purchase-Clearing-Scheme",
+            "Purchase-Clearing-Processor", "Purchase-Clearing-Issuer"} <= intent_outgoing_ids
 
     fees = [e["data"] for e in events if e["event"] == "fee_accrual_event"]
     fee_ids = {f["fee_id"] for f in fees}
@@ -312,21 +325,27 @@ async def test_v2_foundations_schema_skips_runtime(tmp_path):
 
 @pytest.mark.asyncio
 async def test_sink_product_rejects_pop_origin_traffic():
-    """SinkProduct.transact_product (pop-origin) returns SINK_PRODUCT_NO_POP_TRAFFIC
-    and accumulates no counters from pop traffic (spec 31 §SinkProduct)."""
+    """Spec 31 §SinkProduct / §SinkChannelProduct: a path sink refuses Pop-origin
+    roots and onboarding; a channel refuses onboarding and instruments it does
+    not accept, and accepts Spend / Return for listed instrument classes."""
     import random
-    from engine.agents.product import SinkProduct
+    from engine.agents.product import SinkChannelProduct, SinkProduct
     from engine.config.models import ProductConfig
-    cfg = ProductConfig(
-        product_id="sink",
-        product_label="Sink",
-        product_class="SinkProduct",
-    )
-    sink = SinkProduct(cfg, owner_vendor_id="v", accepting_onboard=True, accepting_transact=True)
-    res = sink.transact_product("pop", 100, 100, 1000, random.Random(0))
-    assert res.reason_code == "SINK_PRODUCT_NO_POP_TRAFFIC"
-    assert res.successful_txn_count == 0
+    sink = SinkProduct(ProductConfig(product_id="sink", product_label="Sink",
+                                     product_class="SinkProduct"),
+                       owner_vendor_id="v", accepting_onboard=True, accepting_transact=True)
+    assert sink.pop_root_rejection("Spend", "RetailPayment-Card-Prepaid") == "SINK_PRODUCT_NO_POP_TRAFFIC"
+    assert sink.onboard_product("pop", 100, random.Random(0)).reason_code == "SINK_PRODUCT_NO_POP_TRAFFIC"
     assert sink.successful_transact_count == 0
+
+    channel = SinkChannelProduct(
+        ProductConfig(product_id="ch", product_label="Channel", product_class="SinkChannelProduct",
+                      accepted_instrument_classes=["RetailPayment-Card-Prepaid"]),
+        owner_vendor_id="v", accepting_onboard=True, accepting_transact=True)
+    assert channel.pop_root_rejection("Spend", "RetailPayment-Card-Prepaid") is None
+    assert channel.pop_root_rejection("Return", "RetailPayment-Card-Prepaid") is None
+    assert channel.pop_root_rejection("Spend", "GenericProduct") == "CHANNEL_INSTRUMENT_NOT_ACCEPTED"
+    assert channel.onboard_product("pop", 100, random.Random(0)).reason_code == "SINK_PRODUCT_NO_POP_TRAFFIC"
 
 
 # ----------------------------------------------------------------
@@ -370,9 +389,9 @@ async def test_v4_sync_same_day_success_emits_executed_root_and_legs():
     await eng._run_one_tick(next_day_mode=True)
     events = await _drain(q)
     intents = [e["data"] for e in events if e["event"] == "transaction_intent_event"]
-    # Original_incoming for the Transact-Purchase-Clearing root.
+    # Original_incoming for the Spend root.
     originals = [i for i in intents if i["intent_stage"] == "original_incoming"
-                 and i["intent_id"] == "Transact-Purchase-Clearing"]
+                 and i["intent_id"] == "Spend"]
     assert len(originals) == 1, originals
     assert originals[0]["status"] == "executed"
     assert originals[0]["reason_code"] == "OK"
@@ -396,8 +415,8 @@ def test_v4_sync_leg_with_non_same_day_value_date_fails_config_load(tmp_path):
     value_date_policy on a synchronous leg must fail config load with code
     `E_SYNC_LEG_VALUE_DATE_INVALID`."""
     data = _yaml_data()
-    _set_destination_mode(data, "prepaid_card_pipeline",
-                          "Transact-Purchase-Clearing", "scheme_access_product",
+    _set_destination_mode(data, "card_acceptance_pipeline",
+                          "Spend", "acquirer_product",
                           routing_completion_mode="synchronous",
                           value_date_policy="next_day_plus_x",
                           value_date_offset_days=0)
@@ -434,12 +453,12 @@ def test_v4_unknown_routing_completion_mode_rejected():
 
 def _async_fixture_yaml(tmp_path, *, value_date_policy: str,
                         value_date_offset_days: int) -> "Path":
-    """Build a variant fixture: prepaid -> scheme is ASYNC with the given value
-    date policy; prepaid -> processor stays SYNC same_day. Used to test async
-    non-blocking root + resolution behavior."""
+    """Build a variant fixture: acquirer -> scheme is ASYNC with the given value
+    date policy for purchases; the channel -> acquirer leg stays SYNC same_day.
+    Used to test async non-blocking root + resolution behavior."""
     data = _yaml_data()
-    _set_destination_mode(data, "prepaid_card_pipeline",
-                          "Transact-Purchase-Clearing", "scheme_access_product",
+    _set_destination_mode(data, "acquiring_pipeline",
+                          "Purchase-Presentment", "ctx.instrument.scheme_access_product",
                           routing_completion_mode="asynchronous",
                           value_date_policy=value_date_policy,
                           value_date_offset_days=value_date_offset_days)
@@ -465,7 +484,7 @@ async def test_v4_async_leg_emits_pending_then_executes_on_resolution_tick(tmp_p
     async_intents_origin = [
         e["data"] for e in origin_events
         if e["event"] == "transaction_intent_event"
-        and e["data"].get("intent_id") == "Transact-Purchase-Clearing-Scheme"
+        and e["data"].get("intent_id") == "Purchase-Clearing-Scheme"
     ]
     assert len(async_intents_origin) == 1, async_intents_origin
     assert async_intents_origin[0]["intent_stage"] == "routed_outgoing"
@@ -478,7 +497,7 @@ async def test_v4_async_leg_emits_pending_then_executes_on_resolution_tick(tmp_p
         e["data"] for e in origin_events
         if e["event"] == "transaction_intent_event"
         and e["data"]["intent_stage"] == "original_incoming"
-        and e["data"]["intent_id"] == "Transact-Purchase-Clearing"
+        and e["data"]["intent_id"] == "Spend"
     ]
     assert originals and originals[0]["status"] == "executed", originals
 
@@ -494,7 +513,7 @@ async def test_v4_async_leg_emits_pending_then_executes_on_resolution_tick(tmp_p
     resolved = [
         e["data"] for e in resolve_events
         if e["event"] == "transaction_intent_event"
-        and e["data"].get("intent_id") == "Transact-Purchase-Clearing-Scheme"
+        and e["data"].get("intent_id") == "Purchase-Clearing-Scheme"
         and e["data"]["status"] in ("executed", "rejected")
     ]
     # At least one resolution emission for the async leg (there may be multiple
@@ -545,7 +564,7 @@ async def test_v4_async_same_day_non_blocking_root_same_tick(tmp_path):
     scheme_intent_events = [
         (i, e["data"]["status"]) for i, e in enumerate(evs)
         if e["event"] == "transaction_intent_event"
-        and e["data"].get("intent_id") == "Transact-Purchase-Clearing-Scheme"
+        and e["data"].get("intent_id") == "Purchase-Clearing-Scheme"
     ]
     # Exactly one emission at origin tick: pending.
     assert scheme_intent_events and scheme_intent_events[0][1] == "pending"
@@ -569,7 +588,7 @@ async def test_v4_async_failure_does_not_flip_root(tmp_path):
         e["data"] for e in origin_events
         if e["event"] == "transaction_intent_event"
         and e["data"]["intent_stage"] == "original_incoming"
-        and e["data"]["intent_id"] == "Transact-Purchase-Clearing"
+        and e["data"]["intent_id"] == "Spend"
     ]
     assert origin_originals and origin_originals[0]["status"] == "executed"
 
@@ -580,7 +599,7 @@ async def test_v4_async_failure_does_not_flip_root(tmp_path):
     resolve_events = await _drain(q)
     resolved = [e["data"] for e in resolve_events
                 if e["event"] == "transaction_intent_event"
-                and e["data"]["intent_id"] == "Transact-Purchase-Clearing-Scheme"]
+                and e["data"]["intent_id"] == "Purchase-Clearing-Scheme"]
     # The carry-over resolution must be rejected.
     carried = [r for r in resolved if r["status"] in ("executed", "rejected")]
     assert carried and carried[0]["status"] == "rejected"
@@ -1034,7 +1053,7 @@ async def test_v4_config_load_rejects_non_same_day_sync_leg(tmp_path):
 async def test_v4_settlement_demand_trigger_validation(tmp_path):
     """Settlement-demand with unknown trigger must fail config load."""
     data = _yaml_data()
-    (data["pipeline"]["pipeline_profiles"][1]["settlement_demand_sequences"][0]
+    (_profile(data, "scheme_access_pipeline")["settlement_demand_sequences"][0]
      ["settlement_demands"][0]["trigger_ids"]) = ["no_such_trigger"]
     with pytest.raises(ConfigValidationError) as exc:
         load_config(_write_tmp(tmp_path, data))
@@ -1075,9 +1094,9 @@ async def test_v4_refund_intent_is_pop_derived_at_configured_ratio():
     intents = [e["data"] for e in events if e["event"] == "transaction_intent_event"
                and e["data"].get("intent_stage") == "routed_outgoing"]
     purchase_scheme = next(i for i in intents
-                            if i["intent_id"] == "Transact-Purchase-Clearing-Scheme")
+                            if i["intent_id"] == "Purchase-Clearing-Scheme")
     refund_scheme = next(i for i in intents
-                          if i["intent_id"] == "Transact-Purchase-Refund-Scheme")
+                          if i["intent_id"] == "Refund-Clearing-Scheme")
     purchase_amt = float(purchase_scheme["amount"]["amount"])
     refund_amt = float(refund_scheme["amount"]["amount"])
     assert refund_amt > 0
@@ -1170,7 +1189,7 @@ async def test_v4_non_payment_transfer_emits_failed_when_insufficient_funds(tmp_
         # Look for the asset-transfer (purchase clearing) — should be failed.
         purchase_transfers = [e["data"] for e in events
                               if e["event"] == "value_transfer_event"
-                              and e["data"]["trigger_id"] == "Transact-Purchase-Clearing"]
+                              and e["data"]["trigger_id"] == "Purchase-Clearing-Issuer"]
         assert purchase_transfers, "expected a transfer attempt for purchase clearing"
         failed = [t for t in purchase_transfers if t["status"] == "failed"]
         assert failed, "expected at least one failed transfer (insufficient funds)"
@@ -1370,9 +1389,9 @@ async def test_v4_snapshot_sink_container_balance_negative_allowed():
 @pytest.mark.asyncio
 async def test_adr0003_pop_emits_two_outcomes_per_active_link_when_ratio_positive():
     """Spec 31 §Pop.Transact + ADR-0003 §3: with a non-zero refund ratio Pop
-    emits TWO Transact outcomes per active link per tick — one
-    intent_kind=purchase, one intent_kind=refund. Ratio reflects in the
-    refund outcome's economic payload."""
+    emits TWO Transact outcomes per active instrument and channel pair per
+    tick: one intent_kind=Spend, one intent_kind=Return. Ratio reflects in
+    the Return outcome's economic payload."""
     eng = _engine()
     # Run far enough to get past the onboarding tick where active stock = 0.
     for _ in range(2):
@@ -1380,8 +1399,8 @@ async def test_adr0003_pop_emits_two_outcomes_per_active_link_when_ratio_positiv
     snap = eng.build_snapshot()
     outcomes = snap["recent_outcomes"]
     transact_outcomes = [o for o in outcomes if o["action_type"] == "Transact"]
-    purchase = [o for o in transact_outcomes if o["intent_kind"] == "purchase"]
-    refund = [o for o in transact_outcomes if o["intent_kind"] == "refund"]
+    purchase = [o for o in transact_outcomes if o["intent_kind"] == "Spend"]
+    refund = [o for o in transact_outcomes if o["intent_kind"] == "Return"]
     assert purchase, "Pop must emit a purchase outcome"
     assert refund, "Pop must emit a refund outcome when ratio > 0"
     # Refund volume should equal ratio × purchase volume per Pop logic.
@@ -1406,7 +1425,7 @@ async def test_adr0003_pop_emits_only_purchase_when_ratio_zero(tmp_path):
     snap = eng.build_snapshot()
     transact_outcomes = [o for o in snap["recent_outcomes"]
                          if o["action_type"] == "Transact"]
-    refund = [o for o in transact_outcomes if o["intent_kind"] == "refund"]
+    refund = [o for o in transact_outcomes if o["intent_kind"] == "Return"]
     assert refund == [], (
         "Pop must NOT emit refund outcomes when ratio=0; "
         "pipeline must NOT synthesize them either."
