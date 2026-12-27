@@ -92,7 +92,7 @@ Do not keep exclusive onboarding, or the Pop-to-issuer asset transfer, behind a 
 10. A need that matches no channel is absorbed by `MAL` in full and produces no `transaction_intent_event`.
 11. An instrument with available balance zero, or with `active_count` zero, receives no `Spend`.
 12. With `W` of zero, no `Spend` is emitted and `MAL` absorbs nothing.
-13. Raising one instrument's `load_target_amount`, all else equal, raises its share of the Pop's spend in the following ticks and lowers the shares of the other instrument and of `MAL`.
+13. Raising one instrument's `load_target_amount`, all else equal, raises that instrument's balance in the following ticks and lowers `MAL`'s share of wallet. Each instrument's share stays `B_i / W`. The other instrument's share is not required to fall.
 14. `Return` follows accepted `Spend` of the same need, as before.
 
 ### Coding

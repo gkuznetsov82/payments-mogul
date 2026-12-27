@@ -549,6 +549,7 @@ When a transaction intent routes from Product A to Product B:
 #### Refund/purchase netting direction rule (required default)
 
 - Opposing-direction settlement-demand accruals (for example purchase settlement vs refund settlement) should net naturally by aggregation of signed directional accruals in the same grouping tuple.
+- Stage 5 funding demands (`sd_load_pop_to_rail`, `sd_load_rail_to_issuer`, `sd_withdraw_issuer_to_rail`, `sd_withdraw_rail_to_pop`) and `sd_mal_absorb` are excluded from that netting. Each is invoiced and paid for its own amount.
 - This default netting-by-direction path does not require special `formula_ref` semantics.
 - `formula_ref` remains available for later advanced use-cases and is out of scope for this phase's semantic expansion.
 

@@ -182,7 +182,7 @@ Runtime reason codes introduced:
 
 - `INSUFFICIENT_BALANCE` - the Pop's available balance at the instrument is zero for a spend or a withdrawal.
 - `INSTRUMENT_NOT_ON_ROUTE` - an `authorization` or `financial` message whose synchronous route does not include the instrument.
-- `NO_BALANCE_CONTAINER` - a `Load` to an instrument that has no balance container.
+- `NO_BALANCE_CONTAINER` - a `Load` to an instrument that has no balance container. From Stage 5 the `Load` is addressed to the rail; the rejection still applies when the named instrument has no balance container.
 
 ### Stage 4 — `MAL`
 
