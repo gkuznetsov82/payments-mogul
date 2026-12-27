@@ -290,7 +290,7 @@ This prototype UI remains text-first and does not require graphical chart render
 
 ## Section layout
 
-**Binding:** required when handoff **`90`** is delivered. Applies to the TUI at every viewport class. Primary sections and their `F1`–`F7` bindings stay as in **§Minimum navigation contract**.
+**Binding:** required when handoff **`90`** is delivered. The owner confirmed this layout on 2026-12-27. Applies to the TUI at every viewport class. Primary sections and their `F1`–`F7` bindings stay as in **§Minimum navigation contract**.
 
 As the world grows, World, Books and Accounts must not present every vendor, Pop, ledger and container in one scroll. Each of those sections is split into sub-tabs. A sub-tab shows one kind of content. A scope selector limits a list to one vendor, product or Pop when the list would otherwise grow with the world.
 
@@ -342,7 +342,7 @@ The fields are those already required by **View A**, including the ADR-0005 stag
 
 ## Selected-row detail
 
-**Binding:** required when handoff **`90`** is delivered.
+**Binding:** required when handoff **`90`** is delivered. The owner confirmed this contract on 2026-12-27.
 
 Every list the operator can select has a detail pane in the same section. The pane shows the full record of the selected row. The row text stays compact.
 

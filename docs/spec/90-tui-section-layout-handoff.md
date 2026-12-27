@@ -1,6 +1,6 @@
 # TUI Section Layout Handoff
 
-**Status:** Specified. Starts when the owner confirms the layout in **`60-screen-specs.md`** §Section layout and §Selected-row detail, and after handoff **`82`** is delivered.
+**Status:** Ready for implementation after handoff **`82`** is delivered. The owner confirmed the layout in **`60-screen-specs.md`** §Section layout and §Selected-row detail on 2026-12-27.
 **Binding level:** Process-binding handoff; behavior is governed by chapters `12` and `60`.
 
 ## Problem
@@ -93,3 +93,11 @@ Observations from reading `client/tui.py`, offered as orientation. They are not 
 ## Escalation
 
 If the specs conflict, or a criterion cannot be met without a behavior the specs do not describe, stop and return a clarification request that names the chapter and section. Do not resolve it in code.
+
+## Prompt for Claude
+
+Implement `docs/spec/90-tui-section-layout-handoff.md` after handoff `82` is delivered. Read `CLAUDE.md` and the chapters listed under Read first before changing code.
+
+Split World into Summary, Agents, Pops and Controls; Books into Ledgers and Movements; Accounts into Balances and Movements. Fill every scope selector from the snapshot. Add a detail pane for the selected row on Obligations, Messages and Logs. Keep `F1`–`F7`, the run-controls strip, and the history window from handoff `82`.
+
+Change only `client/` and `tests/test_tui.py`. Commit the work to `main` and push `origin/main`. If a criterion needs behavior these specs do not describe, stop and name the chapter and section.
