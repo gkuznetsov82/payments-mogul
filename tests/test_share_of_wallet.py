@@ -290,7 +290,7 @@ async def test_loads_are_limited_by_own_funds_not_already_reserved(tmp_path):
     loads = {o["instrument_product_id"]: o for o in _outcomes(events, "Load", tick=1)}
     assert set(loads) == {ISSUER[1], BETA[1]}
     assert all((o["vendor_id"], o["product_id"]) == RAIL for o in loads.values())
-    requested = 500 * 100.0   # onboarded x target at daily_load 1.0, balance 0
+    requested = 500 * 100.0   # onboarded x target at loads_per_month 1.0, balance 0
     factors = [_amount(o["successful_total_amount"]) / requested for o in loads.values()]
     assert factors[0] == pytest.approx(factors[1], abs=1e-6) and 0 < factors[0] < 1
     assert _sum_amount(loads.values()) == pytest.approx(10000.0, abs=0.02)
@@ -319,8 +319,8 @@ async def test_loads_are_limited_by_own_funds_not_already_reserved(tmp_path):
 @pytest.mark.asyncio
 async def test_attrition_moves_active_to_dormant_and_dormant_does_not_transact(tmp_path):
     """Criterion 4."""
-    data = _dual_world(onboarded_count=1000, daily_attrition=0.5, daily_withdraw=0.1,
-                       daily_load=0.5, opening_balance=50000.0)
+    data = _dual_world(onboarded_count=1000, daily_attrition=0.5, withdraws_per_month=3,
+                       loads_per_month=15, opening_balance=50000.0)
     _pop(data)["daily_onboard"] = 0.0
     _pop(data)["daily_active"] = 0.05
     _own_funds(data, 10.0, 0.0)
@@ -339,7 +339,7 @@ async def test_attrition_moves_active_to_dormant_and_dormant_does_not_transact(t
 
     # Everyone dormant: the link emits no Load, Spend or Withdraw at all, and
     # keeps its balance and its onboarded count.
-    data = _dual_world(onboarded_count=1000, daily_attrition=1.0, daily_withdraw=0.1,
+    data = _dual_world(onboarded_count=1000, daily_attrition=1.0, withdraws_per_month=3,
                        opening_balance=50000.0)
     _pop(data)["daily_onboard"] = 0.0
     _pop(data)["daily_active"] = 0.05
@@ -540,7 +540,7 @@ async def test_zero_balance_or_zero_active_mass_receives_no_spend(tmp_path):
 @pytest.mark.asyncio
 async def test_wallet_of_zero_spends_nothing_and_absorbs_nothing(tmp_path):
     """Criterion 12."""
-    data = _dual_world(opening_balance=0.0, daily_load=0.0)
+    data = _dual_world(opening_balance=0.0, loads_per_month=0)
     eng = _engine_for(_write(tmp_path, data))
     events = await _run_ticks(eng, 2)
     assert _outcomes(events, "Spend") == [] and _outcomes(events, "Absorb") == []
@@ -734,7 +734,7 @@ async def test_load_is_not_spendable_in_its_own_tick(tmp_path):
 @pytest.mark.asyncio
 async def test_withdraw_chain_issuer_to_rail_then_rail_to_pop(tmp_path):
     """Criterion 20."""
-    data = _dual_world(opening_balance=20000.0, daily_load=0.0, daily_withdraw=0.5)
+    data = _dual_world(opening_balance=20000.0, loads_per_month=0, withdraws_per_month=15)
     _pop(data)["daily_active"] = 0.05        # demand 11,250 is held; 8,750 stays available
     _pop(data)["refund_to_purchase_ratio"] = 0.0
     eng = _engine_for(_write(tmp_path, data))
@@ -815,7 +815,7 @@ def test_no_shipped_profile_names_ctx_pop_own_funds_and_naming_it_fails(tmp_path
 @pytest.mark.asyncio
 async def test_income_and_opening_amount_credit_the_pop_container_without_demands(tmp_path):
     """Criterion 23."""
-    data = _dual_world(opening_balance=0.0, daily_load=0.0)
+    data = _dual_world(opening_balance=0.0, loads_per_month=0)
     _own_funds(data, 5.0, 2.0)
     eng = _engine_for(_write(tmp_path, data))
     rows = [c for c in eng.build_snapshot()["containers"] if c["container_ref"] == POP_FUNDS]
@@ -843,9 +843,9 @@ async def test_all_containers_change_by_exactly_the_income_every_tick(tmp_path):
     data = _fixture_data()
     _own_funds(data, 20.0, 5.0)
     _own_funds(data, 10.0, 3.0, "pop_qr")
-    _link(data, "pop_main").update({"opening_balance": 50000.0, "daily_withdraw": 0.1, "daily_attrition": 0.02})
+    _link(data, "pop_main").update({"opening_balance": 50000.0, "withdraws_per_month": 3, "daily_attrition": 0.02})
     _link(data, "pop_qr").update({"opening_balance": 5000.0})
-    _add_second_card(data, opening_balance=20000.0, daily_withdraw=0.05)
+    _add_second_card(data, opening_balance=20000.0, withdraws_per_month=1.5)
     _product(data, *CHANNEL)["capture_rate"] = 0.8
     _product(data, *ISSUER)["transaction_friction"] = {"min": 0.05, "max": 0.2}
     _pop(data)["spending_needs"].append({"geography": "overseas", "category": "travel",
@@ -870,8 +870,8 @@ async def test_determinism_two_pops_two_instruments_several_needs(tmp_path):
     data = _fixture_data()
     _own_funds(data, 20.0, 5.0)
     _own_funds(data, 10.0, 3.0, "pop_qr")
-    _link(data, "pop_main").update({"opening_balance": 30000.0, "daily_withdraw": 0.1, "daily_attrition": 0.03})
-    _add_second_card(data, opening_balance=70000.0, daily_withdraw=0.2)
+    _link(data, "pop_main").update({"opening_balance": 30000.0, "withdraws_per_month": 3, "daily_attrition": 0.03})
+    _add_second_card(data, opening_balance=70000.0, withdraws_per_month=6)
     _product(data, *ISSUER)["transaction_friction"] = {"min": 0.05, "max": 0.3}
     _product(data, *ISSUER)["onboarding_friction"] = {"min": 0.0, "max": 0.3}
     _pop(data)["spending_needs"].append({"geography": "overseas", "category": "travel",
@@ -937,7 +937,7 @@ async def test_snapshots_and_events_carry_stage5_fields(tmp_path):
 @pytest.mark.asyncio
 async def test_counts_are_integers_and_amounts_at_scale_on_every_stage5_field(tmp_path):
     """Criterion 27."""
-    data = _dual_world(opening_balance=12345.67, daily_attrition=0.13, daily_withdraw=0.07)
+    data = _dual_world(opening_balance=12345.67, daily_attrition=0.13, withdraws_per_month=2.1)
     _own_funds(data, 7.0, 1.3)
     _product(data, *ISSUER)["onboarding_friction"] = {"min": 0.07, "max": 0.13}
     _product(data, *ISSUER)["transaction_friction"] = {"min": 0.07, "max": 0.13}
@@ -1232,8 +1232,8 @@ async def test_funding_demands_are_not_netted_and_netting_demands_still_net(tmp_
     """Handoff 86 criteria 1 and 2 (ADR-0005 decision 45)."""
     # A load and a withdrawal of equal amounts through the same rail in the
     # same tick: 500 onboarded x target 200 - 50,000 opening = 50,000 to load;
-    # 50,000 x daily_withdraw 1.0 to withdraw.
-    data = _no_spend(_dual_world(opening_balance=50000.0, load_target_amount=200.0, daily_withdraw=1.0))
+    # 50,000 x withdraws_per_month 1.0 to withdraw.
+    data = _no_spend(_dual_world(opening_balance=50000.0, load_target_amount=200.0, withdraws_per_month=30))
     _own_funds(data, 10.0, 0.0)
     eng = _engine_for(_write(tmp_path, data))
     events = await _run_ticks(eng, 1)
@@ -1342,7 +1342,7 @@ async def test_settlement_pass_has_no_round_cap_and_stops_on_a_cycle(tmp_path):
     src = inspect.getsource(executor_module)
     assert "_MAX_SETTLEMENT_ROUNDS" not in src and "settlement_rounds_exhausted" not in src
     # A normal load and withdrawal chain finishes in the tick with no operator message.
-    data = _no_spend(_dual_world(opening_balance=50000.0, load_target_amount=200.0, daily_withdraw=0.5))
+    data = _no_spend(_dual_world(opening_balance=50000.0, load_target_amount=200.0, withdraws_per_month=15))
     _own_funds(data, 10.0, 0.0)
     eng = _engine_for(_write(tmp_path, data))
     events = await _run_ticks(eng, 1)

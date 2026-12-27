@@ -51,7 +51,7 @@ ROUTE = [CHANNEL, ACQUIRER, SCHEME, PROCESSOR, ISSUER]
 CUSTOMER_FUNDS = "customer_funds_container"
 ROOT_IDS = {"Onboard", "Load", "Spend", "Return", "Withdraw"}
 STAGE3_HARD_CODES = {
-    "E_POP_OWN_FUNDS_INVALID", "E_POP_LINK_AMOUNT_INVALID", "E_RATE_OUT_OF_RANGE",
+    "E_POP_OWN_FUNDS_INVALID", "E_POP_LINK_AMOUNT_INVALID", "E_RATE_OUT_OF_RANGE", "E_FUNDING_CADENCE_INVALID",
     "E_AMOUNT_CURRENCY_WITHOUT_MONEY", "E_AMOUNT_CURRENCY_MISMATCH",
     "E_BALANCE_CONTAINER_INVALID", "E_CONTEXT_CONTAINER_MISUSE", "E_POP_FUNDS_REF_INVALID",
     "E_OPENING_BALANCE_WITHOUT_CONTAINER", "E_PIPELINE_INTENT_ID_RESERVED",
@@ -242,7 +242,7 @@ def test_default_config_has_stage3_shape_and_no_stage3_warnings():
     pop = cfg.world.pops[0]
     assert pop.own_funds.opening_amount > 0 and pop.own_funds.daily_income > 0
     for link in pop.product_links:
-        assert link.load_target_amount > 0 and link.daily_load > 0 and link.opening_balance == 0
+        assert link.load_target_amount > 0 and link.loads_per_month > 0 and link.opening_balance == 0
     issuers = [p for v in cfg.world.vendor_agents for p in v.products
                if p.product_class == "RetailPayment-Card-Prepaid"]
     assert issuers and all(p.balance_container_ref == CUSTOMER_FUNDS for p in issuers)
@@ -283,12 +283,21 @@ def _case_opening_negative(d):
     _link(d)["opening_balance"] = -1
 
 
-def _case_daily_load_out_of_range(d):
-    _link(d)["daily_load"] = 1.5
+def _case_retired_daily_load_authored(d):
+    """Handoff 89: the Stage 3 daily rates are retired and not accepted."""
+    _link(d)["daily_load"] = 0.25
 
 
-def _case_daily_withdraw_out_of_range(d):
-    _link(d)["daily_withdraw"] = -0.1
+def _case_retired_daily_withdraw_authored(d):
+    _link(d)["daily_withdraw"] = 0.1
+
+
+def _case_loads_per_month_negative(d):
+    _link(d)["loads_per_month"] = -2
+
+
+def _case_withdraws_per_month_negative(d):
+    _link(d)["withdraws_per_month"] = -0.1
 
 
 def _case_money_object_without_money(d):
@@ -356,8 +365,10 @@ HARD_ERROR_CASES = [
     ("E_POP_OWN_FUNDS_INVALID", _case_income_negative),
     ("E_POP_LINK_AMOUNT_INVALID", _case_target_negative),
     ("E_POP_LINK_AMOUNT_INVALID", _case_opening_negative),
-    ("E_RATE_OUT_OF_RANGE", _case_daily_load_out_of_range),
-    ("E_RATE_OUT_OF_RANGE", _case_daily_withdraw_out_of_range),
+    ("E_RATE_OUT_OF_RANGE", _case_retired_daily_load_authored),
+    ("E_RATE_OUT_OF_RANGE", _case_retired_daily_withdraw_authored),
+    ("E_FUNDING_CADENCE_INVALID", _case_loads_per_month_negative),
+    ("E_FUNDING_CADENCE_INVALID", _case_withdraws_per_month_negative),
     ("E_AMOUNT_CURRENCY_WITHOUT_MONEY", _case_money_object_without_money),
     ("E_AMOUNT_CURRENCY_MISMATCH", _case_currency_mismatch),
     ("E_BALANCE_CONTAINER_INVALID", _case_balance_container_on_sink),
@@ -402,7 +413,7 @@ def test_stage3_warnings_do_not_block(tmp_path):
     _, warns = load_config(_write(tmp_path, data, "b.yaml"))
     assert "W_BALANCE_NOT_FUNDED" in {w.code for w in warns}
 
-    data = _dual_world(daily_load=0.0, opening_balance=0.0)
+    data = _dual_world(loads_per_month=0, opening_balance=0.0)
     cfg, warns = load_config(_write(tmp_path, data, "c.yaml"))
     assert "W_POP_NEVER_LOADS" in {w.code for w in warns}
     assert cfg.pipeline.is_runtime
@@ -431,7 +442,7 @@ async def test_own_funds_start_and_income_before_load(tmp_path):
 @pytest.mark.asyncio
 async def test_load_request_follows_target_gap_and_zero_is_not_emitted(tmp_path):
     """Criterion 5."""
-    data = _dual_world(load_target_amount=100.0, daily_load=0.25, opening_balance=0.0)
+    data = _dual_world(load_target_amount=100.0, loads_per_month=7.5, opening_balance=0.0)
     _own_funds(data, 100.0, 0.0)
     eng = _engine_for(_write(tmp_path, data))
     events = await _run_ticks(eng, 1)
@@ -445,7 +456,7 @@ async def test_load_request_follows_target_gap_and_zero_is_not_emitted(tmp_path)
     load2 = _outcomes(events2, "Load", tick=2)[0]
     assert _amount(load2["successful_total_amount"]) < link.onboarded_count * 100.0 * 0.25
 
-    data = _dual_world(daily_load=0.0, opening_balance=0.0)
+    data = _dual_world(loads_per_month=0, opening_balance=0.0)
     _own_funds(data, 100.0, 0.0)
     eng2 = _engine_for(_write(tmp_path, data, "b.yaml"))
     ev = await _run_ticks(eng2, 2)
@@ -501,7 +512,7 @@ async def test_two_instruments_competing_for_own_funds_are_scaled_together(tmp_p
     pop = _pop_agent(eng)
     factors = []
     for pid, vid in (("prod_prepaid_alpha", "vendor_alpha"), ("prod_prepaid_beta", "vendor_beta")):
-        requested = pop.products[vid][pid].onboarded_count * 100.0   # target gap at daily_load 1.0
+        requested = pop.products[vid][pid].onboarded_count * 100.0   # target gap at loads_per_month 1.0
         factors.append(_amount(loads[pid]["successful_total_amount"]) / requested)
     assert abs(factors[0] - factors[1]) < 1e-6 and 0 < factors[0] < 1
     # Stage 5: loads together are limited by the own funds not reserved by
@@ -577,7 +588,7 @@ async def test_ample_balance_leaves_spend_quantities_as_in_stage2(tmp_path):
 async def test_half_balance_halves_the_authorized_quantity_everywhere(tmp_path):
     """Criterion 11."""
     f = 0.2
-    data = _dual_world(daily_load=0.0, opening_balance=DEMAND / 2)
+    data = _dual_world(loads_per_month=0, opening_balance=DEMAND / 2)
     _fixed_issuer_friction(data, f)
     _pop(data)["refund_to_purchase_ratio"] = 0.0
     eng = _engine_for(_write(tmp_path, data))
@@ -599,7 +610,7 @@ async def test_empty_balance_gets_no_spend_and_a_short_balance_declines_the_rest
     """Criterion 12, Stage 5 form: an instrument with no available balance
     receives no Spend at all (no draw either); a balance short of a later
     need is declined with INSUFFICIENT_BALANCE after the friction draw."""
-    broke = _dual_world(daily_load=0.0, opening_balance=0.0)
+    broke = _dual_world(loads_per_month=0, opening_balance=0.0)
     _product(broke, *ISSUER)["transaction_friction"] = {"min": 0.05, "max": 0.3}
     eng_b = _engine_for(_write(tmp_path, broke, "broke.yaml"))
     ev_b = await _run_ticks(eng_b, 1)
@@ -607,7 +618,7 @@ async def test_empty_balance_gets_no_spend_and_a_short_balance_declines_the_rest
     assert _intents(ev_b, root_kind="Spend") == []
 
     # Two needs of 45,000; the balance covers the first and nothing of the second.
-    short = _dual_world(daily_load=0.0, opening_balance=DEMAND / 2)
+    short = _dual_world(loads_per_month=0, opening_balance=DEMAND / 2)
     _pop(short)["spending_needs"] = [
         dict(ONE_NEED, share=0.5),
         dict(ONE_NEED, category="fnb", share=0.5),
@@ -632,7 +643,7 @@ async def test_empty_balance_gets_no_spend_and_a_short_balance_declines_the_rest
 @pytest.mark.asyncio
 async def test_authorization_lowers_available_balance_until_clearing(tmp_path):
     """Criterion 13. The settled opening balance stands in for the load."""
-    data = _dual_world(daily_load=0.0, daily_withdraw=1.0)
+    data = _dual_world(loads_per_month=0, withdraws_per_month=30)
     _pop(data)["refund_to_purchase_ratio"] = 0.0
     eng = _engine_for(_write(tmp_path, data))
     opening = _balance(eng)
@@ -656,7 +667,7 @@ async def test_authorization_lowers_available_balance_until_clearing(tmp_path):
 @pytest.mark.asyncio
 async def test_clearing_moves_cleared_amount_from_pop_balance_to_settlement(tmp_path):
     """Criterion 14."""
-    data = _dual_world(daily_load=0.0)
+    data = _dual_world(loads_per_month=0)
     _pop(data)["refund_to_purchase_ratio"] = 0.0
     eng = _engine_for(_write(tmp_path, data))
     events = await _run_ticks(eng, 1)
@@ -712,7 +723,7 @@ async def test_return_credits_the_balance_when_its_money_moves_and_is_never_bala
 
     # A Return is never checked against the balance: with the balance exactly
     # equal to the spend demand, the Spend takes it all and the Return still passes.
-    data = _dual_world(daily_load=0.0, opening_balance=DEMAND)
+    data = _dual_world(loads_per_month=0, opening_balance=DEMAND)
     _pop(data)["refund_to_purchase_ratio"] = 0.1
     eng3 = _engine_for(_write(tmp_path, data, "e.yaml"))
     ev = await _run_ticks(eng3, 1)
@@ -727,7 +738,7 @@ async def test_return_credits_the_balance_when_its_money_moves_and_is_never_bala
 async def test_two_pops_on_one_instrument_have_separate_balances(tmp_path):
     """Criterion 16."""
     data = _fixture_data()
-    _link(data, "pop_qr").update({"daily_load": 0.0, "opening_balance": 0.0})
+    _link(data, "pop_qr").update({"loads_per_month": 0, "opening_balance": 0.0})
     eng = _engine_for(_write(tmp_path, data))
     events = await _run_ticks(eng, 2)
     assert _balance(eng, "pop_main") > 0 and _balance(eng, "pop_qr") == 0.0
@@ -764,7 +775,7 @@ async def test_spend_whose_route_misses_the_instrument_is_rejected(tmp_path):
 
     # No pipeline section: Pops onboard; with no balance container the card
     # has no share of wallet, so nothing is spent through it.
-    data = _dual_world(opening_balance=0.0, daily_load=0.0)
+    data = _dual_world(opening_balance=0.0, loads_per_month=0)
     _own_funds(data, 10.0, 0.0)
     del data["pipeline"]
     for v in data["world"]["vendor_agents"]:
@@ -789,7 +800,7 @@ async def test_spend_whose_route_misses_the_instrument_is_rejected(tmp_path):
 async def test_withdraw_empties_the_balance_and_quietly_stops_the_spend(tmp_path):
     """Criterion 18, Stage 5 form: the Withdraw stays addressed to the issuer;
     the row falls and own funds rise through the issuer-rail-Pop demands."""
-    data = _dual_world(daily_load=0.0, opening_balance=20000.0, daily_withdraw=0.5)
+    data = _dual_world(loads_per_month=0, opening_balance=20000.0, withdraws_per_month=15)
     _pop(data)["daily_active"] = 0.05           # demand 11,250 is held; 8,750 stays available
     _pop(data)["refund_to_purchase_ratio"] = 0.0
     eng = _engine_for(_write(tmp_path, data))
@@ -880,7 +891,7 @@ async def test_card_issue_fee_bills_the_issuer_once_per_onboarded_unit(tmp_path)
 @pytest.mark.asyncio
 async def test_no_offboard_exists_and_onboarded_count_never_falls(tmp_path):
     """Criterion 22."""
-    data = _dual_world(daily_load=0.0, opening_balance=100.0, daily_withdraw=1.0)
+    data = _dual_world(loads_per_month=0, opening_balance=100.0, withdraws_per_month=30)
     eng = _engine_for(_write(tmp_path, data))
     events = await _run_ticks(eng, 6)
     assert not any("Offboard" in (e["data"].get("intent_kind") or "") or
@@ -901,7 +912,7 @@ async def test_money_is_conserved_every_tick(tmp_path):
     data = _fixture_data()
     _own_funds(data, 10.0, 3.0)
     _own_funds(data, 5.0, 2.0, "pop_qr")
-    _link(data, "pop_main").update({"daily_withdraw": 0.1, "opening_balance": 50000.0})
+    _link(data, "pop_main").update({"withdraws_per_month": 3, "opening_balance": 50000.0})
     _link(data, "pop_qr").update({"opening_balance": 5000.0})
     _product(data, *CHANNEL)["capture_rate"] = 0.8
     _product(data, *ISSUER)["transaction_friction"] = {"min": 0.05, "max": 0.2}
@@ -929,7 +940,7 @@ async def test_customer_funds_have_no_opening_balance_and_nothing_is_spent_befor
     data["simulation"]["tick_wall_clock_base_ms"] = 0
     data["simulation"]["intake_window_ms"] = 1
     for link in _pop(data)["product_links"]:
-        link["daily_load"] = 0.0
+        link["loads_per_month"] = 0
     eng2 = _engine_for(_write(tmp_path, data))
     events = await _run_ticks(eng2, 2)
     # Stage 5: with no balance anywhere the cards have no share of wallet, so
@@ -948,7 +959,7 @@ async def test_determinism_with_two_pops_and_two_competing_instruments(tmp_path)
     data = _fixture_data()
     _own_funds(data, 2.0, 1.0)
     _link(data).update({"opening_balance": 0.0})
-    _add_second_card(data, daily_withdraw=0.2, opening_balance=0.0)
+    _add_second_card(data, withdraws_per_month=6, opening_balance=0.0)
     _product(data, *ISSUER)["transaction_friction"] = {"min": 0.05, "max": 0.3}
     _product(data, *ISSUER)["onboarding_friction"] = {"min": 0.0, "max": 0.3}
     path = _write(tmp_path, data)
@@ -973,7 +984,7 @@ async def test_outcome_intent_kinds_are_the_five_root_ids(tmp_path):
     data = _fixture_data()
     _own_funds(data, 10.0, 2.0)
     _pop(data)["daily_active"] = 0.05       # leaves something to withdraw after the spend
-    _link(data, "pop_main").update({"daily_withdraw": 0.1, "opening_balance": 0.0})
+    _link(data, "pop_main").update({"withdraws_per_month": 3, "opening_balance": 0.0})
     eng = _engine_for(_write(tmp_path, data))
     events = await _run_ticks(eng, 2)
     kinds = {o["intent_kind"] for o in _outcomes(events)}
@@ -989,7 +1000,7 @@ async def test_events_and_snapshots_carry_stage3_fields(tmp_path):
     data = _fixture_data()
     _own_funds(data, 10.0, 2.0)
     _pop(data)["daily_active"] = 0.05       # leaves something to withdraw after the spend
-    _link(data, "pop_main").update({"daily_withdraw": 0.1, "opening_balance": 0.0})
+    _link(data, "pop_main").update({"withdraws_per_month": 3, "opening_balance": 0.0})
     eng = _engine_for(_write(tmp_path, data))
     events = await _run_ticks(eng, 2)
     for o in _outcomes(events):
@@ -1013,7 +1024,7 @@ async def test_events_and_snapshots_carry_stage3_fields(tmp_path):
     link = pop["product_links"][0]
     for key in ("instrument_balance", "available_balance", "held_amount", "load_target_amount"):
         assert key in link and link[key]["currency"] == "USD", key
-    assert link["daily_load"] == 1.0 and link["daily_withdraw"] == 0.1
+    assert link["loads_per_month"] == 30 and link["withdraws_per_month"] == 3
     issuer = snap["vendors"][ISSUER[0]]["products"][ISSUER[1]]
     assert "customer_balance_amount" in issuer and "held_amount" in issuer
     rows = [c for c in snap["containers"] if c["container_ref"] == CUSTOMER_FUNDS]
@@ -1032,7 +1043,7 @@ async def test_counts_are_integers_and_amounts_at_scale_on_every_stage3_field(tm
     """Criterion 28."""
     data = _fixture_data()
     _own_funds(data, 10.0, 2.0)
-    _link(data, "pop_main").update({"daily_withdraw": 0.13, "opening_balance": 0.0})
+    _link(data, "pop_main").update({"withdraws_per_month": 3.9, "opening_balance": 0.0})
     _product(data, *ISSUER)["onboarding_friction"] = {"min": 0.07, "max": 0.13}
     _product(data, *ISSUER)["transaction_friction"] = {"min": 0.07, "max": 0.13}
     eng = _engine_for(_write(tmp_path, data))

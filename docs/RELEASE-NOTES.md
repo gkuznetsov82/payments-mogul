@@ -6,6 +6,58 @@ a stage is not delivered while any audit check fails.
 
 ---
 
+## Load cadence and funds share (handoff 89)
+
+**Handoff:** `docs/spec/89-load-cadence-and-funds-share-handoff.md` (ADR-0005 decision 47,
+owner 2026-12-27). Closes ADR-0005.
+**Delivered:** 2026-12-27.
+
+### What changed
+
+- **Cadence in times per month** (decision 47; spec 31 §Stage 3 Load and
+  Withdraw passes, spec 32, spec 40 §Stage 3). `product_links[].loads_per_month`
+  and `withdraws_per_month` replace `daily_load` and `daily_withdraw`. Each
+  tick the active mass loads or withdraws the share `min(1, times / 30)`; the
+  loading share closes that share of the gap to the target, which is still
+  sized by `onboarded_count`; the request count is `active_count × share`.
+  Dormant mass neither loads nor withdraws. A config that still authors a
+  daily rate fails with `E_RATE_OUT_OF_RANGE`; a negative cadence with
+  `E_FUNDING_CADENCE_INVALID`. `W_POP_NEVER_LOADS` reads the new key.
+  Snapshots carry `loads_per_month` / `withdraws_per_month` per link.
+- **Default world calibration.** `loads_per_month` 2 and `withdraws_per_month`
+  0 on both links. The handoff's starting targets (Alpha 130, Beta 78) gave a
+  funds share of 0.1565 on 2026-02-01, below the 0.22 to 0.28 band, and were
+  reported back as the handoff requires; the owner chose **Alpha 200 and
+  Beta 120** at two loads a month, which gives **0.2411**. Measured as the
+  sum of the Pop's instrument `wallet_share` values, the allocation share
+  `B_i / W` of the tick dated 2026-02-01, not the snapshot available balance.
+  Income stays 30; fee prices and the issuer opening own funds are unchanged.
+- **Fixture.** Both links use `loads_per_month` 30, so the whole active mass
+  loads every tick as before and the Stage 1 to 3 quantities are unchanged.
+
+Alternatives measured for the record, same method: 130/78 at 4 loads a month
+0.2054, at 30 a month 0.2390; 260/156 at 2 a month 0.3139.
+
+### Retired (no flag, no fallback)
+
+- `daily_load` and `daily_withdraw` (ADR-0005 decision 26's daily rates), in
+  the model, the Pop, the loader, the snapshot, the shipped configs and the
+  tests.
+
+### Agency Boundary Audit (ADR-0003)
+
+| # | Check | Result | Evidence |
+|---|---|---|---|
+| 1 | **Static boundary**: no pipeline module contains intent-generation behavior rules. | Pass | The cadence lives in `engine/agents/pop.py` (`_monthly_share`, the Load and Withdraw passes) and `engine/config/models.py`; `engine/pipeline/` is untouched. |
+| 2 | **Contract**: Pop contract sections remain the sole authority for intent generation. | Pass | Spec 31 §Stage 3 Load and Withdraw passes define the share; the rail and issuer still only adjudicate. |
+| 3 | **Config**: behavior-generation knobs sit under Pop config; pipeline config carries no behavior coefficients. | Pass | `loads_per_month`, `withdraws_per_month`, `load_target_amount` are Pop link config; no profile changed. |
+| 4 | **Test**: tests demonstrate Pop-originated intent generation and pipeline non-generation. | Pass | `tests/test_load_cadence.py` (criteria 1–6). |
+| 5 | **Regression**: no new event implies pipeline-authored economic intent creation. | Pass | No new event; Load and Withdraw counts and amounts come from the Pop's cadence and target. |
+
+Full suite at delivery: 498 passed.
+
+---
+
 ## Settlement message flood (handoff 88)
 
 **Handoff:** `docs/spec/88-settlement-message-flood-handoff.md` (ADR-0005 decision 48,

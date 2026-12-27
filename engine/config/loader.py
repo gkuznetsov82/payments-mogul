@@ -858,11 +858,11 @@ def _validate_channel_directed(cfg: PrototypeConfig, collected: list[ConfigWarni
                     "world.pops[].product_links[].opening_balance",
                 )
             if link.known and link.opening_balance <= 0 and (
-                    link.daily_load <= 0 or link.load_target_amount <= 0):
+                    link.loads_per_month <= 0 or link.load_target_amount <= 0):
                 collected.append(ConfigWarning(
                     "W_POP_NEVER_LOADS",
                     f"Pop '{pop.pop_id}' link ({link.vendor_id}, {link.product_id}) has no "
-                    "opening_balance and never loads (daily_load or load_target_amount is zero); "
+                    "opening_balance and never loads (loads_per_month or load_target_amount is zero); "
                     "the Pop will never spend through it",
                 ))
             if link.known:

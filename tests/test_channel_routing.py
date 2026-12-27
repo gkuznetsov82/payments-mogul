@@ -401,7 +401,7 @@ async def test_no_pipeline_section_pops_onboard_and_never_spend(tmp_path):
             p.pop("pipeline_profile_id", None)
             p.pop("pipeline_role_bindings", None)
             p.pop("balance_container_ref", None)
-    _pop(data)["product_links"][0].update({"daily_load": 0.0, "opening_balance": 0.0})
+    _pop(data)["product_links"][0].update({"loads_per_month": 0, "opening_balance": 0.0})
     _pop(data)["own_funds"] = {"opening_amount": 10.0, "daily_income": 0.0}
     path = _write_tmp(tmp_path, data)
     cfg, warns = load_config(path)
@@ -615,7 +615,7 @@ async def test_closing_any_product_on_the_route_fails_spend_at_channel(tmp_path,
     processor and the issuer too), so the closed gate meets the spend alone."""
     data = _yaml_data()
     _pop(data)["daily_onboard"] = 0.0
-    _pop(data)["product_links"][0].update({"onboarded_count": 1000, "daily_load": 0.0,
+    _pop(data)["product_links"][0].update({"onboarded_count": 1000, "loads_per_month": 0,
                                            "opening_balance": 1_000_000.0})
     eng = _engine_for(_write_tmp(tmp_path, data))
     eng.model.vendors[closed[0]].products[closed[1]].close_transacting()

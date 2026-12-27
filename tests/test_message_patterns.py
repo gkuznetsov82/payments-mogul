@@ -413,7 +413,7 @@ async def test_closed_gate_fails_authorization_at_channel_and_records_nothing(tm
     issuer too), so the closed gate meets the authorization alone."""
     data = _dual_world()
     _pop(data)["daily_onboard"] = 0.0
-    _pop(data)["product_links"][0].update({"onboarded_count": 1000, "daily_load": 0.0,
+    _pop(data)["product_links"][0].update({"onboarded_count": 1000, "loads_per_month": 0,
                                            "opening_balance": 1_000_000.0})
     eng = _engine_for(_write(tmp_path, data))
     eng.model.vendors[closed[0]].products[closed[1]].close_transacting()

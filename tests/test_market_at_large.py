@@ -348,7 +348,7 @@ def test_mal_has_no_gates_and_is_no_command_target():
 async def test_money_identity_holds_with_absorption_every_tick(tmp_path):
     """Spec 32 §Conservation, Stage 5 form: Δ(all containers, MAL's included) = income."""
     data = _with_own_funds(_fixture_data(), 5.0, 2.0)
-    _link(data, "pop_main")["daily_withdraw"] = 0.1
+    _link(data, "pop_main")["withdraws_per_month"] = 3
     _product(data, *CHANNEL)["capture_rate"] = 0.8
     _product(data, *ISSUER)["transaction_friction"] = {"min": 0.05, "max": 0.2}
     eng = _engine_for(_write(tmp_path, data))

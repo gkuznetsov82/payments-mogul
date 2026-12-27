@@ -830,14 +830,17 @@ world:
           product_id: "prod_prepaid_alpha"
           known: true
           onboarded_count: 0
-          # Target balance per onboarded unit, share of the gap loaded per tick,
-          # leakage back to own funds. No opening balance: nothing can be
-          # spent before a load has settled.
+          # Target balance per onboarded unit and how often active customers
+          # load and withdraw, in times per 30 ticks (ADR-0005 decision 47).
+          # Targets are calibrated (handoff 89, owner 2026-12-27: 200 / 120 at
+          # two loads a month) so that on 2026-02-01 the two cards hold about
+          # 25% of the Pop's wallet funds. No opening
+          # balance: nothing can be spent before a load has settled.
           load_target_amount:
-            amount: 100.00
+            amount: 200.00
             currency: "USD"
-          daily_load: 0.25
-          daily_withdraw: 0.0
+          loads_per_month: 2
+          withdraws_per_month: 0
           daily_attrition: 0.01
           opening_balance: 0.0
         - vendor_id: "vendor_beta"
@@ -845,10 +848,10 @@ world:
           known: true
           onboarded_count: 0
           load_target_amount:
-            amount: 60.00
+            amount: 120.00
             currency: "USD"
-          daily_load: 0.25
-          daily_withdraw: 0.0
+          loads_per_month: 2
+          withdraws_per_month: 0
           daily_attrition: 0.02
           opening_balance: 0.0
       channel_links:            # channels used

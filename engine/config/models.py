@@ -464,12 +464,14 @@ class ProductLinkConfig(BaseModel):
     known: bool
     # onboarded_count is a whole-person count per spec 40 (integer).
     onboarded_count: int
-    # Spec 40 §Stage 3 (ADR-0005 decision 26): target balance per onboarded
-    # unit, share of the gap loaded per tick, share of the available balance
-    # withdrawn per tick, and the Pop's opening balance at the instrument.
+    # Spec 40 §Stage 3 (ADR-0005 decisions 26 and 47): target balance per
+    # onboarded unit, how many times per 30 ticks the active mass loads and
+    # withdraws (the daily share is `min(1, times / 30)`), and the Pop's
+    # opening balance at the instrument. `daily_load` / `daily_withdraw` are
+    # retired (handoff 89) and rejected.
     load_target_amount: float = 0.0
-    daily_load: float = 0.0
-    daily_withdraw: float = 0.0
+    loads_per_month: float = 0.0
+    withdraws_per_month: float = 0.0
     opening_balance: float = 0.0
     # Spec 40 §Stage 5 (ADR-0005 decision 35): share of active mass that
     # becomes dormant each tick.
@@ -481,9 +483,25 @@ class ProductLinkConfig(BaseModel):
     @classmethod
     def coerce_money_fields(cls, data):
         if isinstance(data, dict):
+            for retired in ("daily_load", "daily_withdraw"):
+                if retired in data:
+                    raise ValueError(
+                        f"E_RATE_OUT_OF_RANGE: product_links[].{retired} is retired (ADR-0005 "
+                        f"decision 47); author loads_per_month / withdraws_per_month instead"
+                    )
             data = _coerce_money_field(data, "load_target_amount", "load_target_amount_currency")
             data = _coerce_money_field(data, "opening_balance", "opening_balance_currency")
         return data
+
+    @property
+    def loading_share(self) -> float:
+        """Spec 31 §Stage 3 Load pass: the share of the active mass that loads
+        on a tick, `min(1, loads_per_month / 30)`."""
+        return min(1.0, float(self.loads_per_month) / 30.0)
+
+    @property
+    def withdrawing_share(self) -> float:
+        return min(1.0, float(self.withdraws_per_month) / 30.0)
 
     @field_validator("onboarded_count")
     @classmethod
@@ -501,12 +519,13 @@ class ProductLinkConfig(BaseModel):
             )
         return v
 
-    @field_validator("daily_load", "daily_withdraw")
+    @field_validator("loads_per_month", "withdraws_per_month")
     @classmethod
-    def link_rates_in_unit_interval(cls, v: float, info) -> float:
-        if not (0 <= v <= 1):
+    def cadence_non_negative(cls, v: float, info) -> float:
+        """Spec 50 `E_FUNDING_CADENCE_INVALID`: a monthly cadence is never negative."""
+        if v < 0:
             raise ValueError(
-                f"E_RATE_OUT_OF_RANGE: product_links[].{info.field_name} must be in [0, 1], got {v}"
+                f"E_FUNDING_CADENCE_INVALID: product_links[].{info.field_name} must be >= 0, got {v}"
             )
         return v
 

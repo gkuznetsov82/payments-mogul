@@ -728,8 +728,8 @@ world:
           known: true
           onboarded_count: 0
           load_target_amount: 100.00
-          daily_load: 1.0
-          daily_withdraw: 0.0
+          loads_per_month: 30      # the whole active mass loads every tick
+          withdraws_per_month: 0
           opening_balance: 5000000.0
       channel_links:
         - vendor_id: "vendor_merchants_row"
@@ -759,8 +759,8 @@ world:
           known: true
           onboarded_count: 0
           load_target_amount: 50.00
-          daily_load: 1.0
-          daily_withdraw: 0.0
+          loads_per_month: 30      # the whole active mass loads every tick
+          withdraws_per_month: 0
           opening_balance: 500000.0
       channel_links:
         - vendor_id: "vendor_qr_row"

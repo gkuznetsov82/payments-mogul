@@ -36,6 +36,13 @@ from engine.config.models import FUNDING_RAIL_ROLE, PopConfig, SpendingNeedConfi
 from engine.numeric import round_amount, round_count
 
 
+def _monthly_share(times_per_month: float) -> float:
+    """Spec 31 §Stage 3 / spec 32 (ADR-0005 decision 47): the share of the
+    active mass that acts on one tick when it acts `times_per_month` times
+    per 30 ticks: `min(1, times / 30)`."""
+    return min(1.0, max(0.0, float(times_per_month)) / 30.0)
+
+
 @dataclass
 class ProductLinkState:
     """An instrument the Pop holds (spec 31: `products` means instruments held),
@@ -45,8 +52,10 @@ class ProductLinkState:
     known: bool
     onboarded_count: float
     load_target_amount: float = 0.0
-    daily_load: float = 0.0
-    daily_withdraw: float = 0.0
+    # Spec 31 §Stage 3 (ADR-0005 decision 47): times per 30 ticks; the share
+    # of the active mass that loads / withdraws on a tick is `min(1, times / 30)`.
+    loads_per_month: float = 0.0
+    withdraws_per_month: float = 0.0
     daily_attrition: float = 0.0
     # Spec 31 §Stage 5: onboarded = active + dormant. Only active mass transacts.
     active_count: float = 0.0
@@ -167,8 +176,8 @@ class GenericPop(mesa.Agent):
                 known=link.known,
                 onboarded_count=link.onboarded_count,
                 load_target_amount=float(link.load_target_amount),
-                daily_load=float(link.daily_load),
-                daily_withdraw=float(link.daily_withdraw),
+                loads_per_month=float(link.loads_per_month),
+                withdraws_per_month=float(link.withdraws_per_month),
                 daily_attrition=float(link.daily_attrition),
                 # Spec 31 §Stage 5: active starts equal to onboarded_count.
                 active_count=float(link.onboarded_count),
@@ -341,15 +350,17 @@ class GenericPop(mesa.Agent):
         1. **Income.** The container is credited `pop_count × daily_income`.
         2. **Load pass.** For each instrument link with active stock, a `Load`
            addressed to the instrument's funding rail for the gap to the
-           target balance × `daily_load`; the loads of the tick are scaled by
-           one factor so that together they never exceed the own funds not
-           reserved by unpaid demands. An accepted `Load` does not raise the
-           balance: the rail and the issuer settle in the post-step pass.
+           target balance × the loading share `min(1, loads_per_month / 30)`
+           (decision 47); the loads of the tick are scaled by one factor so
+           that together they never exceed the own funds not reserved by
+           unpaid demands. An accepted `Load` does not raise the balance: the
+           rail and the issuer settle in the post-step pass.
         3. **Spend pass.** For each spending need, the funds split across
            instruments and `MAL`; `Spend` and `Return` per instrument and
            matching channel; the needs no channel serves go to `MAL`.
-        4. **Withdraw pass.** For each active link with `daily_withdraw > 0`,
-           a `Withdraw` to the issuer for available balance × `daily_withdraw`.
+        4. **Withdraw pass.** For each active link with `withdraws_per_month > 0`,
+           a `Withdraw` to the issuer for available balance × the withdrawing
+           share `min(1, withdraws_per_month / 30)`.
         5. **Attrition.** Active mass moves to dormant by `daily_attrition`.
         6. **MAL pass.** The absorbed pieces, capped by the unreserved own
            funds, are handed to `MarketAtLarge.AbsorbFromPop` and accrue the
@@ -377,7 +388,8 @@ class GenericPop(mesa.Agent):
     def _load_pass(self) -> None:
         requests: list[tuple[ProductLinkState, tuple[str, str], float, float]] = []
         for link in self._active_links():
-            if link.daily_load <= 0 or link.load_target_amount <= 0:
+            share = _monthly_share(link.loads_per_month)
+            if share <= 0 or link.load_target_amount <= 0:
                 continue
             rail = self._funding_rail(link)
             if rail is None:
@@ -388,8 +400,8 @@ class GenericPop(mesa.Agent):
             # Spec 31 §Stage 5: `onboarded_count` sizes the target; only active
             # mass loads.
             gap = max(0.0, link.onboarded_count * link.load_target_amount - available)
-            amount = gap * link.daily_load
-            count = link.active_count * link.daily_load
+            amount = gap * share
+            count = link.active_count * share
             if amount <= 0:
                 continue
             requests.append((link, rail, count, amount))
@@ -443,11 +455,12 @@ class GenericPop(mesa.Agent):
 
     def _withdraw_pass(self) -> None:
         for link in self._active_links():
-            if link.daily_withdraw <= 0:
+            share = _monthly_share(link.withdraws_per_month)
+            if share <= 0:
                 continue
             available = self.available_balance(link.vendor_id, link.product_id)
-            amount = floor_amount(available * link.daily_withdraw, self._amount_scale_dp)
-            count = link.active_count * link.daily_withdraw
+            amount = floor_amount(available * share, self._amount_scale_dp)
+            count = link.active_count * share
             if amount <= 0:
                 continue
             self._issuer_root("Withdraw", link, count, amount)
@@ -715,8 +728,8 @@ class GenericPop(mesa.Agent):
                     "held_amount": round_amount(
                         self.held_amount(*key), amount_scale_dp, amount_mode),
                     "load_target_amount": round_amount(link.load_target_amount, amount_scale_dp, amount_mode),
-                    "daily_load": link.daily_load,
-                    "daily_withdraw": link.daily_withdraw,
+                    "loads_per_month": link.loads_per_month,
+                    "withdraws_per_month": link.withdraws_per_month,
                     "daily_attrition": link.daily_attrition,
                     "wallet_share": (balances.get(key, 0.0) / W) if W > 0 else 0.0,
                 })
