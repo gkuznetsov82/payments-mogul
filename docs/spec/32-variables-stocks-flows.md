@@ -16,7 +16,7 @@ System dynamics layer explicitly: feedback loops named and linked to ABM outputs
 
 | Stock | Belongs to | What it is |
 |---|---|---|
-| **Pop own funds** | Pop (macroeconomic) | What the pop has, linked to what people earn. It cannot be spent through any instrument. Cash on hand would be the exception; cash is not modeled. Bounded; fed by a simple exogenous income per pop. |
+| **Pop own funds** | Pop, in the Pop's own-funds container | What the pop has, linked to what people earn. It cannot be spent through any instrument. From Stage 5 the Pop settles this stock like any other agent. Bounded; fed by a simple exogenous income per pop. |
 | **Instrument balance** | Held at the issuer as customer funds, on the pop's behalf | What a spend through that instrument can draw on. The pop can reach it and tracks it as its available balance, but for the simulation it is a different stock from the pop's own funds. The issuer keeps it split per pop segment and is the authority; the pop observes it. |
 
 ### Variables
@@ -44,12 +44,12 @@ Identities:
 | Flow | From | To | Pop intent | From stage |
 |---|---|---|---|---|
 | Income | outside the model | Pop own funds | none (macroeconomic) | 3 |
-| Load | Pop own funds | Instrument balance | `Load` | 3 |
-| Withdraw | Instrument balance | Pop own funds | `Withdraw` | 3 |
+| Load | Pop own funds | Instrument balance, through the funding rail | `Load` | 3; from Stage 5 the path is two settlement demands, and the balance rises when the rail has paid the issuer |
+| Withdraw | Instrument balance | Pop own funds, through the funding rail | `Withdraw` | 3; from Stage 5 the issuer settles with the rail and the rail settles with the Pop |
 | Authorization | Available balance | Holds | `Spend` at a dual-message channel | 2 |
 | Spend through an instrument | Instrument balance | issuer settlement, then the route | `Spend` | 1 (balance-limited from 3) |
 | Refund | the route, issuer settlement | Instrument balance | `Return` (at a dual-message channel, when the refund clears) | 1 |
-| Absorbed by `MAL` | Pop own funds | `MAL` (terminal sink) | none; the Pop hands the spend to `MAL` directly | 4 |
+| Absorbed by `MAL` | Pop own funds | `MAL` (terminal sink) | none; from Stage 5 a settlement demand, creditor `MAL`, debtor the Pop | 4 |
 
 Flow equations (per tick, per Pop; accepted quantities are what the path returns):
 
@@ -84,6 +84,7 @@ Within the simulated world, money is created only by income and destroyed only b
 
 - Path sinks may hold negative balances; the identity still holds.
 - The identity is checked over: Pop own funds, every value container, and the cumulative `MAL` absorbed amount.
+- From Stage 5, Pop own funds and the `MAL` receipt are containers. The identity is the change in all container balances equals that tick's income.
 
 ### Why the distinction matters
 

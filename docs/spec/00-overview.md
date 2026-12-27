@@ -112,11 +112,11 @@ _Still to add: MDR, interchange and other fee terms, with **`21-fee-economics.md
 - **`78-message-patterns-stage2-handoff.md`** — Implementation handoff for Stage 2 of ADR-0005: authorization and clearing as channel message patterns (after `77`).
 - **`79-funding-and-balances-stage3-handoff.md`** — Implementation handoff for Stage 3 of ADR-0005: pop own funds, instrument balances, `Load` / `Withdraw`, onboarding in the pipeline (after `78`).
 - **`80-market-at-large-stage4-handoff.md`** — Implementation handoff for Stage 4 of ADR-0005: `MAL` (Market At Large) with exclusive onboarding (delivered 2026-12-26).
-- **`81-share-of-wallet-stage5-handoff.md`** — Implementation handoff for Stage 5 of ADR-0005: multi-provider onboarding, spending needs, share of wallet follows loaded funds, merchant coding, active and dormant stocks (after `80`; waits on the funding-rail ruling).
+- **`81-share-of-wallet-stage5-handoff.md`** — Implementation handoff for Stage 5 of ADR-0005: multi-provider onboarding, spending needs, share of wallet, merchant coding, active and dormant stocks, and settlement of loads, withdrawals and `MAL` absorption (after `80`).
 - **`82-tui-bounded-history-stage1-handoff.md`** — Implementation handoff for Stage 1 of ADR-0006: the TUI holds a bounded window of recent events (client only).
 - **`83-event-history-store-stage2-handoff.md`** — Implementation handoff for Stage 2 of ADR-0006: server event history store, history endpoint, snapshot additions (after `82`).
 - **`84-tui-history-browse-stage3-handoff.md`** — Implementation handoff for Stage 3 of ADR-0006: the TUI reads history from the server (after `83`).
-- **`85-funding-rail-settlement-review-handoff.md`** — Review note from implementation to architecture (2026-12-26): the `Load` principal moves by a Pop-to-issuer asset transfer (`ctx.pop.own_funds`) instead of settlement mechanics through the funding rail; asks for an ADR-0005 decision and a design-purity ruling.
+- **`85-funding-rail-settlement-review-handoff.md`** — Review note from implementation to architecture (2026-12-26). The ruling is in ADR-0005 decisions 37–43 and handoff `81`. The note itself is not a contract.
 
 ### Ideation notes (non-authoritative)
 

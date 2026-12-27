@@ -1214,6 +1214,10 @@ All amounts in this fragment are placeholders. Calibration notes are in **`41-ba
   - `served_needs[]` - `geography`, `category`, `presence`
   - `coding_table` - map of category to `{ mcc, threeds_rate }`, and a required `default` entry. `mcc` is four digits. `threeds_rate` is in `[0, 1]`.
 - `load_target_amount` and `daily_load` decide how much of the Pop's funds each instrument can win.
+- Each Pop has one own-funds container. `ctx.pop` is allowed wherever a settlement `creditor_role` or `debtor_role` is allowed. `ctx.pop.own_funds` is retired.
+- The funding-rail profile declares `sd_load_pop_to_rail` and `sd_withdraw_rail_to_pop`. The issuer profile declares `sd_load_rail_to_issuer` and `sd_withdraw_issuer_to_rail`, and the intra-issuer transfer that credits customer funds when the rail has paid.
+- `MAL` has one sink container. Its profile is built in. The world does not author it.
+- The stand-in rail's load and withdrawal demands use `same_day` dates.
 
 ### Spec-level acceptance checklist for this phase
 

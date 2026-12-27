@@ -525,7 +525,7 @@ A complete issuer profile authors these asset-transfer rules:
 | refund intent of kind `financial` or `clearing` | issuer settlement container | balance container |
 
 - These are ordinary profile rules. Nothing moves unless a rule says so.
-- The `Load` and `Withdraw` rules that name `ctx.pop.own_funds` are the structural exception in ADR-0005 decisions 23 and 28. The principal does not settle between the funding rail and the issuer.
+- The `Load` and `Withdraw` rules that name `ctx.pop.own_funds` are the structural exception in ADR-0005 decisions 23 and 28. Stage 5 retires them.
 - Validation warns when an instrument has a balance container but no `Load` rule that funds it (**`50-validation-rules.md`**).
 
 #### Available balance and the approval rule
@@ -566,8 +566,7 @@ A complete issuer profile authors these asset-transfer rules:
 `MAL` (Market At Large) is outside the pipeline.
 
 - It never appears in a profile, a route, a role binding or an intent context.
-- Absorption by `MAL` produces no `transaction_intent_event`, fee, settlement demand, posting or transfer.
-- Its only effect on pipeline-visible state: the Pop's own funds decrease by the absorbed amount.
+- In Stage 4, absorption by `MAL` produces no `transaction_intent_event`, fee, settlement demand, posting or transfer. Its only effect on pipeline-visible state is that the Pop's own funds decrease by the absorbed amount. Stage 5 replaces that movement with a settlement demand.
 - The cap on `Load` changes from "own funds" to "the share of own funds that belongs to pop mass on resolved instruments" (**`31-agents.md`**).
 
 ### Stage 5 — share of wallet (handoff `81`)
@@ -577,6 +576,20 @@ A complete issuer profile authors these asset-transfer rules:
 - The channel adds `mcc` and `threeds_rate` when it forwards the spend. Every later hop copies those fields unchanged.
 - A need with no matching channel never enters the pipeline. `MAL` absorbs it.
 - Fees, settlement demands, postings and transfers do not yet read MCC or 3DS.
+
+#### Settlement of funding and of `MAL`
+
+Stage 5 replaces the Stage 3 asset transfers that name `ctx.pop.own_funds`, and the Stage 4 rule that `MAL` absorption moves own funds with no settlement demand.
+
+- Each Pop has one own-funds container. `ctx.pop` is a settlement role. `ctx.pop.own_funds` is not a container reference.
+- Income and the opening amount credit the Pop container. They are not settlement demands.
+- `Load` is addressed to the funding rail. The intent context names the instrument. An accepted `Load` accrues `sd_load_pop_to_rail`: creditor the rail, debtor `ctx.pop`, amount the accepted load.
+- `sd_load_rail_to_issuer` accrues when `sd_load_pop_to_rail` is `paid`: creditor the issuer, debtor the rail, same amount. The issuer then transfers that amount, inside its own profile, from its settlement container to that Pop's customer-funds row.
+- `Withdraw` is addressed to the issuer. The issuer forwards a leg to the rail, the rail bills the issuer, and the issuer accrues `sd_withdraw_issuer_to_rail`. The customer-funds row falls when the issuer pays the rail. `sd_withdraw_rail_to_pop` accrues when that demand is `paid`.
+- `MAL` absorption accrues `sd_mal_absorb`: creditor `MAL`, debtor `ctx.pop`. `MAL` has a sink container and no spend route.
+- The stand-in rail and `MAL` use `same_day` issue, due and settlement dates. Payment runs in the normal post-step pass. A demand accrued during `Transact()` is unpaid when that tick's `Spend` runs.
+- An unpaid demand of which the Pop is debtor reserves that amount of own funds. Own funds cannot be promised twice.
+- The issuer does not credit a customer balance before the rail has paid.
 
 ---
 

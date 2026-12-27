@@ -111,17 +111,17 @@ Not modeled: authorization expiry, reversals, partial and multiple captures, off
 
 Money enters and leaves an instrument over a practical rail: bank transfer, card top-up, cash agent.
 
-- The rail is a Rest-of-World path sink. The issuer hands it one leg of every `Load` and every `Withdraw`.
+- The rail is a Rest-of-World path sink. From Stage 5 the Pop settles a `Load` with the rail, and the rail settles with the issuer. A `Withdraw` is addressed to the issuer, who settles with the rail, and the rail settles with the Pop.
 - If the rail is closed, the load or withdrawal fails and the money stays where it was.
 - The rail may charge the issuer per load or per withdrawal.
-- Simplification: the money moves between the pop's own funds and the instrument balance on the same day. It does not rest on the rail, and the rail's own settlement is not modeled.
+- Settlement follows the rail's dates. The stand-in rail uses `same_day`. If the cash has not arrived when `Spend` runs, the instrument balance is unchanged.
 - One sink stands in for all rails for now. Actual rails are planned for later releases (ideation: `unstructured-notes/Funding-Rails-2026-12-24.md`, non-authoritative).
 - Not modeled: ATM cash-out as a withdrawal route (**ADR-0005**, open question 3), reloads at merchants, value-dated funding.
 
 ### Terminal sink: `MAL` (Stages 4 and 5)
 
 - `MAL` (Market At Large) is not a rail. Nothing is routed to it or from it.
-- Spend that goes to `MAL` leaves the pop's own funds and leaves the simulated world.
+- Spend that goes to `MAL` leaves the pop's own funds by a settlement demand and leaves the simulated world in `MAL`'s sink container.
 - Stage 4: a unit of pop is on `MAL` or on one resolved instrument. Stage 5: pops hold several providers. Spending needs decide what is paid for; loaded funds decide which instrument pays; `MAL` wins the unloaded share and every need no channel serves.
 
 ### Staging

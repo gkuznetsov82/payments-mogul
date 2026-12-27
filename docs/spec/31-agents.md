@@ -538,7 +538,11 @@ Owner, 2026-12-26: spending needs decide what people pay for. They do not depend
 - A Pop may be onboarded to several instruments at once. Each link's `onboarded_count` is limited by `pop_count` on its own.
 - `Onboard` requests are limited per link, as in Stage 3. The Stage 4 limit by `MAL` mass is retired.
 - Every unit of population can also spend through `MAL`. `MAL` mass is no longer a quantity; `MAL` competes through funds only.
-- Load pass: requests are scaled to `own_funds`, as in Stage 3.
+- Own funds are the balance of the Pop's own-funds container. Income credits that container.
+- `Load` is addressed to the funding rail. The instrument is named in the intent context. The Pop is debtor to the rail for the accepted amount.
+- Load pass: requests are scaled to own funds not reserved by unpaid demands of which the Pop is debtor.
+- `Withdraw` stays addressed to the issuer.
+- `Spend` reads the instrument balance as it stands. A `Load` whose settlement has not been paid does not raise that balance.
 - `daily_transact_amount` remains the Pop's spend amount per active person per tick. `daily_transact_count` is retired; the count of a need is its amount divided by `avg_ticket`.
 
 Per instrument link, two stocks:
@@ -598,7 +602,8 @@ Additional Stage 5 config:
 #### `MarketAtLarge`
 
 - Unchanged, except that it no longer holds a share of population.
-- It absorbs unmatched needs and its funds share of matched needs. It still emits no pipeline event.
+- It absorbs unmatched needs and its funds share of matched needs. It still emits no spend-route event.
+- Absorption accrues a settlement demand: creditor `MAL`, debtor the Pop. Own funds fall when that demand is paid. `MAL` holds the received amount in its sink container.
 
 ---
 

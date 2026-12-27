@@ -1,6 +1,6 @@
 # Share of Wallet Stage 5 Handoff
 
-**Status:** Stage 4 (`80-market-at-large-stage4-handoff.md`) was delivered on 2026-12-26. Not ready for implementation: the funding-rail exception in ADR-0005 decisions 23 and 28 is under owner review, and Stage 5 reads own funds and instrument balances. Decisions 32, 33 and 36 were stated by the owner on 2026-12-26. Decisions 34 and 35 were accepted the same day.
+**Status:** Specified. Ready for implementation after the owner reviews ADR-0005 decisions 37–43. Stage 4 (`80-market-at-large-stage4-handoff.md`) was delivered on 2026-12-26. Decisions 32, 33 and 36 were stated by the owner on 2026-12-26. Decisions 34 and 35 were accepted the same day. Decisions 37–40 were stated by the owner on 2026-12-26. Decisions 41–43 are architect-derived and await review.
 **Binding level:** Process-binding handoff; behavior is governed by chapters `11`, `20`, `30`, `31`, `32`, `33`, `40`, `41`, `50`, `52` and `60`.
 
 ## Problem
@@ -13,8 +13,10 @@ The owner's rules:
 - Spending needs decide what people pay for. They do not depend on the instrument. If funds stand 30/70 across two instruments, each need is pro-rated 30/70 and keeps its category mix (owner, 2026-12-26).
 - A need that no channel serves is absorbed by `MAL` (owner, 2026-12-26).
 - The 2026-12-25 ideation note is in scope for Stage 5: spending needs, merchant coding, and the Active and Dormant stocks. Offboarded is not introduced. Denied onboarding returns to the mass that has not applied (owner, 2026-12-26).
+- The Pop is a settlement party, like any other agent. A `Load` is the Pop settling with the funding rail, then the rail settling with the issuer. A `Withdraw` is addressed to the issuer, who pays the rail and settles with it (owner, 2026-12-26).
+- Settlement follows the rail's own dates. If the cash has not arrived when `Spend` runs, the balance is unchanged (owner, 2026-12-26).
 
-Stage 5 removes exclusive onboarding, replaces the single spend amount with spending needs, and has the merchant code each spend.
+Stage 5 removes exclusive onboarding, replaces the single spend amount with spending needs, has the merchant code each spend, and replaces the Pop-to-issuer asset transfer with settlement.
 
 ## Scope
 
@@ -26,13 +28,17 @@ Stage 5 removes exclusive onboarding, replaces the single spend amount with spen
 - Unmatched needs absorbed by `MAL`.
 - Per link: `active_count`, `dormant_count`, and `daily_attrition`.
 - Denied `Onboard` mass returns to those who have not onboarded on that link and may apply again.
+- Pop own funds as a container. `ctx.pop.own_funds` retired. `ctx.pop` as a settlement role.
+- `Load` settlement: Pop to rail, then rail to issuer. Issuer credits the customer-funds row when the rail's payment is `paid`.
+- `Withdraw`: Pop to issuer; issuer fee and settlement to the rail; rail settlement to the Pop.
+- `MAL` absorption as a settlement demand from the Pop to `MAL`.
 - Snapshot and event fields; View A additions.
 - A second resolved issuer in the default world, and a need that `MAL` absorbs.
 - Migration of shipped configs, fixtures and tests.
 
 Read first:
 
-- `72-adr/0005-channel-directed-spend-and-scheme-mediated-routing.md` (decisions 7 and 31–36)
+- `72-adr/0005-channel-directed-spend-and-scheme-mediated-routing.md` (decisions 7 and 31–43)
 - `31-agents.md` §Stage 5 contracts — share of wallet
 - `32-variables-stocks-flows.md` §Onboarding and share of wallet
 - `33-transaction-pipeline.md` §Stage 5 — share of wallet
@@ -50,18 +56,22 @@ Read first:
 - The per-capita load limit and `MAL` limit of Stage 4.
 - Spend demand computed per instrument link from `onboarded_count`.
 - One undifferentiated spend amount and count from `daily_transact_count` and `daily_transact_amount` alone.
+- `ctx.pop.own_funds`, and every asset-transfer rule that names it.
+- The rule that an accepted `Load` credits the instrument balance in the same `Transact()`.
+- `MAL` absorption that reduces own funds with no settlement demand.
 - Any test that asserts one of the above.
 
-Do not keep exclusive onboarding behind a switch.
+Do not keep exclusive onboarding, or the Pop-to-issuer asset transfer, behind a switch.
 
 ## Must not change
 
-- `MAL` as an agent outside the pipeline.
+- `MAL` stays off every spend route. Settlement with `MAL` is a sink receipt, not a route.
 - Message patterns, holds and clearing.
-- `Load` and `Withdraw` mechanics of Stage 3, other than that dormant mass does not use them. Loads stay limited by own funds.
 - Onboarding denial. Rejected mass stays eligible to apply again.
 - Tick lifecycle, agent method order, determinism contract. Stage 5 adds no pseudo-random draw. `threeds_rate` is a carried field, not a draw.
-- Fee amounts. MCC and 3DS are carried and are not yet fee drivers.
+- Settlement lifecycle dates and the post-step payment pass. Stage 5 does not pay a `Load` early so that `Spend` can use it.
+- Fee amounts other than the rail's existing load fee and the withdraw fee this stage adds. MCC and 3DS are carried and are not yet fee drivers.
+- Pop funding behavior stays on the Pop. The Pop profile holds the own-funds container and the payment source only.
 
 ## Acceptance criteria
 
@@ -69,7 +79,7 @@ Do not keep exclusive onboarding behind a switch.
 
 1. A config in which each link's `onboarded_count` is at most `pop_count`, and their sum exceeds `pop_count`, loads. `E_ONBOARDED_TOTAL_INVALID` is no longer returned by anything.
 2. Onboard requests are limited per link only. A Pop can be fully onboarded to two instruments at once.
-3. The tick's loads together are limited by own funds, not by a resolved share.
+3. The tick's loads together are limited by own funds not already reserved by unpaid demands of which the Pop is debtor.
 4. With `daily_attrition` fixed, active mass falls and dormant mass rises by the same amount each tick. `onboarded_count` does not change. Dormant mass emits no `Load`, `Spend` or `Withdraw` on that link.
 5. Rejected `Onboard` mass does not become offboarded. It remains outside `onboarded_count` and a later tick may request it again. No `offboarded_count` is stored or emitted.
 
@@ -90,24 +100,34 @@ Do not keep exclusive onboarding behind a switch.
 15. A `Spend` whose category is in the channel's coding table carries that entry's `mcc` and `threeds_rate` on every hop from the channel to the issuer. A category absent from the table carries the `default` entry.
 16. The Pop's root outcome does not depend on MCC or 3DS. No fee amount changes because of them.
 
+### Settlement
+
+17. An accepted `Load` accrues `sd_load_pop_to_rail` (creditor rail, debtor Pop). `sd_load_rail_to_issuer` accrues only when the first demand is `paid`. The instrument balance rises only when the second demand is `paid`, by an asset transfer inside the issuer from its settlement container to that Pop's customer-funds row.
+18. A `Load` whose rail payment is still unpaid when `Spend` runs does not increase the balance that `Spend` reads. No rule pays that demand before the normal settlement pass.
+19. With the stand-in rail on `same_day` dates, a `Load` accepted in tick `T` is paid in the post-step pass of tick `T` and is spendable from tick `T+1`.
+20. `Withdraw` is addressed to the issuer. The issuer accrues the rail fee and `sd_withdraw_issuer_to_rail`. `sd_withdraw_rail_to_pop` accrues when the issuer-to-rail demand is `paid`. The customer-funds row falls when the issuer pays the rail.
+21. `MAL` absorption accrues `sd_mal_absorb` (creditor `MAL`, debtor Pop). Own funds fall when that demand is paid. `MAL` emits no spend-route event.
+22. No shipped profile names `ctx.pop.own_funds`. A config that names it fails with `E_POP_FUNDS_REF_INVALID`.
+23. Income and the opening own-funds amount credit the Pop's own-funds container. They are not settlement demands.
+
 ### Conservation, determinism and observability
 
-17. In every committed tick, the change in (all Pops' own funds + all container balances) equals that tick's income minus the amount absorbed by `MAL`.
-18. Same seed, same config, same command stream gives an identical trajectory, including with two Pops, two instruments and several needs.
-19. Snapshots and events carry the Stage 5 fields in `52`. `mal_count` is absent. Wallet shares sum to `1` when `wallet_funds_total` is above zero.
-20. Counts are integers and amounts are at `amount_scale_dp` on every new field.
+24. In every committed tick, the change in all container balances, including Pop own-funds containers and the `MAL` container, equals that tick's income.
+25. Same seed, same config, same command stream gives an identical trajectory, including with two Pops, two instruments and several needs.
+26. Snapshots and events carry the Stage 5 fields in `52`. `mal_count` is absent. Wallet shares sum to `1` when `wallet_funds_total` is above zero.
+27. Counts are integers and amounts are at `amount_scale_dp` on every new field.
 
 ### Delivery
 
-21. `configs/prototype_v3_runtime_example.yaml` is changed in place: a second resolved issuer, spending needs on the Pop, `served_needs` and `coding_table` on each channel, and at least one need that no channel serves.
-22. `tests/fixtures/v3_pipeline_full.yaml` is changed in place.
-23. In the default world, both instruments and `MAL` receive spend in the same tick. Each need keeps its mix, and the instrument split follows funds.
-24. Each hard-error code in `50` §Stage 5 is returned, exactly as written, by a config that violates only that rule. `W_NEED_UNSERVED` is returned without blocking the run.
-25. No shipped file, test or engine path depends on retired behavior. The full test suite passes, and tests cover criteria 1–20.
-26. The TUI shows the Stage 5 additions of `60` §View A additions.
-27. World Builder `validate`, `normalize` and `analyze` succeed on the migrated default config and fixture.
-28. `CLAUDE.md` is updated: `E_ONBOARDED_TOTAL_INVALID` removed, the new codes added, module layout as changed.
-29. Release notes include the Agency Boundary Audit entry required by ADR-0003.
+28. `configs/prototype_v3_runtime_example.yaml` is changed in place: a second resolved issuer, spending needs on the Pop, `served_needs` and `coding_table` on each channel, at least one need that no channel serves, and the Stage 5 settlement demands.
+29. `tests/fixtures/v3_pipeline_full.yaml` is changed in place.
+30. In the default world, both instruments and `MAL` receive spend in the same tick. Each need keeps its mix, and the instrument split follows funds.
+31. Each hard-error code in `50` §Stage 5 is returned, exactly as written, by a config that violates only that rule. `W_NEED_UNSERVED` is returned without blocking the run.
+32. No shipped file, test or engine path depends on retired behavior. The full test suite passes, and tests cover criteria 1–27.
+33. The TUI shows the Stage 5 additions of `60` §View A additions.
+34. World Builder `validate`, `normalize` and `analyze` succeed on the migrated default config and fixture.
+35. `CLAUDE.md` is updated: `E_ONBOARDED_TOTAL_INVALID` and `ctx.pop.own_funds` removed, the new codes added, module layout as changed.
+36. Release notes include the Agency Boundary Audit entry required by ADR-0003.
 
 ## Out of scope
 
@@ -118,6 +138,8 @@ Do not keep exclusive onboarding behind a switch.
 - An attractiveness parameter for `MAL`.
 - A second scheme or a second processor.
 - Player control of the second issuer.
+- Actual funding rails, and a rail whose dates are later than `same_day`. The stand-in rail stays. Its dates are the normal settlement dates, not a special same-tick credit.
+- An issuer policy that credits a balance before the rail has paid.
 - New scenario ids, and renaming `v3_runtime` or introducing any schema gate.
 
 ## Escalation

@@ -41,7 +41,7 @@ Calibration notes:
 - Leaving quietly. A Pop leaves an instrument through `daily_load` of zero and `daily_withdraw` above zero. From Stage 5, `daily_attrition` also moves active customers to dormant. Denied onboarding returns to those who have not onboarded and may apply again.
 - Decline signal. Declines for insufficient balance start only when a segment's whole available balance is below one tick's demand. With a target of several ticks of demand, they appear late and abruptly.
 - Stage 4. `MAL` can absorb at most its per-capita share of own funds per tick. With income above demand, own funds accumulate on the `MAL` side as well.
-- Stage 5. Share of wallet is the ratio of loaded balance to all funds, applied inside each spending need. `load_target_amount` and `daily_load` are the levers a provider's attractiveness will act on later. Need shares set the mix of what is bought; they do not choose the instrument.
+- Stage 5. Share of wallet is the ratio of loaded balance to all funds, applied inside each spending need. `load_target_amount` and `daily_load` are the levers a provider's attractiveness will act on later. Need shares set the mix of what is bought; they do not choose the instrument. A load raises the balance only after the rail has paid the issuer.
 
 ---
 

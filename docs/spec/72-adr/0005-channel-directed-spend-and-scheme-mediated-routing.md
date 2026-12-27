@@ -10,7 +10,8 @@
 - **Amended 2026-12-24 (second review):** the owner deferred offboarding. No `Offboard` in Stage 3; it will be specified later, with dormancy and profitability rules (open question 8). The spread of balances within a segment stays out of Stage 3 (open question 7).
 - **Amended 2026-12-24 (third review):** the owner reviewed the remaining decisions. 16 changed: a refund follows the channel's pattern and is authorized and cleared at a dual-message channel. 17–23, 25, 26 and 28–30 accepted. Decisions 16–31 are now all owner-reviewed.
 - **Amended 2026-12-26:** the owner factored `unstructured-notes/Pop-and-merchant-ideation-2026-12-25.md` into Stage 5. Spending needs decide what is paid for; loaded funds still decide which instrument pays; a need with no channel goes to `MAL`. Decisions 34 and 35 accepted. Decision 36 corrected: denied onboarding is not offboarding.
-- **Amended 2026-12-26 (funding-rail review):** Stage 4 delivered (`5a1e287`). Decisions 23 and 28 are named as one structural exception. The owner accepted them on 2026-12-24 without that trade-off named. The shape that removes the exception is under discussion; no handoff is written yet. Review note: `85-funding-rail-settlement-review-handoff.md`.
+- **Amended 2026-12-26 (funding-rail review):** Stage 4 delivered (`5a1e287`). Decisions 23 and 28 are named as one structural exception. The owner accepted them on 2026-12-24 without that trade-off named. Review note: `85-funding-rail-settlement-review-handoff.md`.
+- **Amended 2026-12-26 (settlement ruling):** the owner ruled that the Pop settles like any other agent. Decisions 37–40. Decisions 23 and 28 are retired when Stage 5 is delivered. Decisions 41–43 are architect-derived and await review. The ruling is factored into Stage 5, handoff `81`.
 
 ## Context
 
@@ -141,7 +142,7 @@ Stage 3 — issuer-directed intents and balances:
     - **Why the exception was taken:** the Pop has no profile, no containers and no payment policy, so it cannot be creditor or debtor. The movement stayed an authored rule.
     - **Integrity compromised:** the issuer's customer-funds liability rises with no settlement from the funding rail. The rail never holds or owes the principal. Settlement obligations do not show the load. A later rail delay, return or float has no principal to attach to.
     - **What removes it:** the principal between the rail and the issuer becomes a settlement demand, and the issuer books the customer-funds liability by an asset transfer inside its own profile after the cash arrives. The Pop stock still changes; that change is a Pop stock flow, like income, and is not an asset transfer.
-    - Accepted by the owner 2026-12-24. The trade-off against the settlement rule was named on 2026-12-26. The owner has not yet re-accepted the exception, and has not chosen the shape that removes it.
+    - Accepted by the owner 2026-12-24. The trade-off was named on 2026-12-26. The owner removed the exception the same day (decisions 37–40). Stage 5 retires it.
 24. **The issuer approves against available balance.** Own ratio for an approval message is `(1 − friction) × min(1, available / requested)`, where available = balance − holds. The Pop does not cap its own demand; declines for insufficient balance are therefore visible as such.
     - **Confirmed by the owner 2026-12-24:** declines come from the issuer.
     - Known limit, raised by the owner: the balance is one stock per pop segment, so the whole segment balance must fall short of a tick's demand before any decline appears. The signal is later and sharper than in reality (open question 7).
@@ -156,7 +157,7 @@ Stage 3 — issuer-directed intents and balances:
     - **Rule:** the party that owes the loaded money settles it with the issuer.
     - **Integrity compromised:** the rail is a gate and a fee party, and it is not the debtor of the load. Decisions 23 and 28 are one exception seen from two sides.
     - **What removes it:** a settlement demand for the principal, with the rail as debtor on `Load` and creditor on `Withdraw`. The stand-in rail can settle the same day. Actual rail timing stays a later release.
-    - Owner, 2026-12-24: acceptable for now as a stand-in for actual rails. The missing settlement of the principal was named on 2026-12-26. Ideation is in `docs/spec/unstructured-notes/Funding-Rails-2026-12-24.md` (non-authoritative).
+    - Owner, 2026-12-24: acceptable for now as a stand-in for actual rails. The missing settlement of the principal was named on 2026-12-26 and removed the same day (decisions 37–40). Stage 5 retires it. Ideation of actual rails stays in `docs/spec/unstructured-notes/Funding-Rails-2026-12-24.md` (non-authoritative).
 
 Stage 4 — `MAL`:
 
@@ -174,6 +175,16 @@ Stage 5 — spending needs and pop state (owner 2026-12-26):
 34. **The merchant codes the spend.** The Pop does not set MCC or 3DS. The channel writes `mcc` and `threeds_rate` from its coding table and the need's category, and later hops copy them. Stage 5 carries the fields and does not yet price fees from them. **Accepted by the owner 2026-12-26.**
 35. **Onboarded mass splits into active and dormant.** `daily_attrition` moves active mass to dormant each tick. Dormant mass does not transact. Resurrection is later. **Accepted by the owner 2026-12-26.**
 36. **Denied onboarding is not offboarding.** Rejected `Onboard` mass returns to those who have not onboarded on that link and may apply again. **Owner, 2026-12-26.** The earlier draft that turned a denial into offboarding is withdrawn. Offboarding stays unspecified (question 8).
+
+Stage 5 — settlement (owner 2026-12-26):
+
+37. **The Pop is a settlement party.** It has one own-funds container and can be creditor or debtor. `ctx.pop` names it. `ctx.pop.own_funds` is retired. **Owner.**
+38. **A `Load` is two settlement demands.** The Pop pays the funding rail. When that demand is `paid`, the rail pays the issuer. The issuer credits that Pop's customer-funds row only when the rail's payment is `paid`. **Owner.**
+39. **Settlement follows the rail's dates.** Payment stays on the normal lifecycle. If the cash has not arrived when `Spend` runs, the balance is unchanged. The stand-in rail uses `same_day` dates. **Owner.**
+40. **A `Withdraw` is addressed to the issuer.** The issuer pays the rail's fee and settles with the rail. **Owner.**
+41. **The rail pays the Pop when the issuer's withdrawal payment is `paid`.** Without that demand the withdrawn cash does not return to own funds. Architect-derived.
+42. **`MAL` absorption is a settlement demand**, creditor `MAL`, debtor the Pop. `MAL` receives it in a sink container and stays off every spend route. Architect-derived.
+43. **An unpaid demand of which the Pop is debtor reserves that amount of own funds** until the demand is paid or fails. Income and the opening amount credit the Pop container from outside the model. Architect-derived.
 
 ### What is retired (decision 8)
 
@@ -200,7 +211,7 @@ Stage 5 — spending needs and pop state (owner 2026-12-26):
 | 2 | Message pattern owned by the channel class: authorization as the synchronous chain on the day of the spend or refund, clearing as a later chain submitted by the channel; holds at the issuer | Specified in `20`, `30`, `31`, `33`, `40`, `50`, `52`; handoff in `78` |
 | 3 | `Load`, `Withdraw`; pop own funds with exogenous income; instrument balance at the issuer per pop segment; `Onboard` as a pipeline intent; funding-rail sink; seeded customer funds removed | Specified in `20`, `30`, `31`, `32`, `33`, `40`, `41`, `50`, `52`; handoff in `79` |
 | 4 | `MAL` terminal sink; exclusive partition of pop mass across `MAL` and resolved instruments | Delivered 2026-12-26 (`5a1e287`); handoff in `80` |
-| 5 | Multi-provider onboarding; spending needs set what is bought; loaded funds set which instrument pays; `MAL` takes the unloaded share and unmatched needs; merchant coding; active and dormant stocks | Specified in `11`, `31`, `32`, `33`, `40`, `50`, `52`, `60`; handoff in `81` |
+| 5 | Multi-provider onboarding; spending needs; share of wallet; merchant coding; active and dormant stocks; Pop, rail, issuer and `MAL` settlement | Specified in `11`, `31`, `32`, `33`, `40`, `50`, `52`, `60`; handoff in `81` |
 
 Stages are delivered in order. A stage is implemented only after the one before it is delivered, and each replaces earlier contracts in place (decision 8).
 
@@ -245,8 +256,9 @@ Tick method order stays `["Onboard", "Transact"]` through all stages. `Onboard` 
 | 6 | Interchange and merchant discount in `21-fee-economics.md` | Architect | Open |
 | 7 | Rewrite the pre-ADR narrative in `31`, `33` and `40` so those chapters describe the Stage 1 path | Architect | Closed 2026-12-25 |
 | 8 | Owner review of decisions 16–31 | Project owner | Closed 2026-12-24: all reviewed; 16 and 27 changed |
-| 9 | Implementation of Stages 2–5 against handoffs `78`–`81`, in order | Claude | Stages 2 and 3 delivered 2026-12-25 (`3d5f639`, `b26bbdd`). Stage 4 delivered 2026-12-26 (`5a1e287`). Stage 5 waits on the owner's ruling on the funding-rail exception |
+| 9 | Implementation of Stages 2–5 against handoffs `78`–`81`, in order | Claude | Stages 2 and 3 delivered 2026-12-25 (`3d5f639`, `b26bbdd`). Stage 4 delivered 2026-12-26 (`5a1e287`). Stage 5 waits on owner review of decisions 41–43 |
 | 10 | Specify issuer offboarding with dormancy and profitability rules | Architect | Open; not scheduled. Stage 5 covers attrition only. Denied onboarding is not offboarding. |
 | 12 | Owner review of Stage 5 decisions 34–36 | Project owner | Closed 2026-12-26: 34 and 35 accepted; 36 corrected |
 | 11 | Actual funding rails in place of the single stand-in sink; promote from the ideation note when scheduled | Architect | Open; future release |
-| 13 | Owner ruling on the funding-rail exception (decisions 23 and 28) and on the order against Stage 5 and ADR-0006 | Project owner | Open. Exception named 2026-12-26. No handoff until the owner chooses the shape |
+| 13 | Owner ruling on the funding-rail exception (decisions 23 and 28) and on the order against Stage 5 and ADR-0006 | Project owner | Closed 2026-12-26: Pop settles with the rail, rail settles with the issuer; factored into Stage 5 |
+| 14 | Owner review of Stage 5 decisions 41–43 | Project owner | Open |

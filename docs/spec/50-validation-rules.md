@@ -213,6 +213,8 @@ Runtime reason codes introduced:
 | Code | Condition |
 |---|---|
 | `W_NEED_UNSERVED` | A Pop spending need matches no channel's `served_needs`. That need is absorbed by `MAL`. |
+| `E_POP_FUNDS_REF_INVALID` | Extended: `ctx.pop.own_funds` appears anywhere. The Stage 3 exemption is retired. |
+| `E_POP_SETTLEMENT_INVALID` | A Pop has no own-funds container, or a funding settlement demand does not name `ctx.pop` as creditor or debtor where Stage 5 requires it. |
 
 ---
 

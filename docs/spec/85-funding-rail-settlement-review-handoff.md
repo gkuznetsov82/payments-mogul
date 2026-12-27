@@ -1,6 +1,6 @@
 # Funding Rail Settlement Review — Handoff to the Architect
 
-**Status:** Exception named in ADR-0005 decisions 23 and 28 on 2026-12-26. Shape and order await the owner's ruling. Raised by the project owner with the implementation agent on 2026-12-26, after ADR-0005 Stage 4 (`80-market-at-large-stage4-handoff.md`) was delivered.
+**Status:** Closed 2026-12-26. The owner ruled that the Pop settles with the funding rail and the rail settles with the issuer. The contract is ADR-0005 decisions 37–43 and handoff `81`. This note remains non-binding. Raised by the project owner with the implementation agent on 2026-12-26, after ADR-0005 Stage 4 was delivered.
 **Direction:** Implementation → architecture. This note records an observation about the shipped design and asks for a decision. It changes no contract. The implementation agent will not change runtime, config or tests on this matter until a numbered spec or ADR says what the new contract is.
 **Binding level:** Non-binding review note. Behaviour stays governed by ADR-0005 and chapters `31`, `32`, `33`, `40` and `50` as they stand today.
 

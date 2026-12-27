@@ -194,6 +194,9 @@ Stages 2 and 3 were delivered on 2026-12-25 and their fields are required. Stage
   - per `product_links[]` entry: `active_count`, `dormant_count`.
 - `transaction_intent_event` for a `Spend` or `Return` carries `geography`, `category`, `presence`, and, from the channel onward, `mcc` and `threeds_rate`.
 - `action_outcome` for absorbed spend carries the need's `geography`, `category` and `presence` when the absorption is of one need. A funds-share absorption that covers several needs may omit them and report the total.
+- `Load` outcomes name the funding rail as `vendor_id` / `product_id`, and the instrument as `instrument_vendor_id` / `instrument_product_id`.
+- Settlement events carry the Stage 5 demand ids: `sd_load_pop_to_rail`, `sd_load_rail_to_issuer`, `sd_withdraw_issuer_to_rail`, `sd_withdraw_rail_to_pop`, `sd_mal_absorb`.
+- Pop own funds are the Pop container balance. The `MAL` snapshot includes its container balance.
 
 ### Message and action acknowledgement contract
 
