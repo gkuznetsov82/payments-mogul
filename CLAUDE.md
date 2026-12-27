@@ -60,6 +60,18 @@ Set by the project owner on 2026-12-23. Applies to every agent and session, spec
 
 ---
 
+## No hardcoding of world behavior
+
+Set by the project owner on 2026-12-26. Applies to every agent and session, specs and code alike.
+
+- Behavior that can differ by contract belongs in configuration, or in a general rule the engine applies to every case of that kind.
+- Do **not** hardcode vendor ids, product ids, pop ids, demand ids, fee ids, or scenario-specific exceptions into engine logic, specs, or handoffs.
+- A stable contract token is allowed when the spec names it as the contract itself: a validation code, a root intent id, a required field name. Using that token to switch on one world's parties or one rail's demands is hardcoding.
+- If a rule seems to need a list of known ids, stop and put the choice on the config instead.
+- Reason: the world is meant to be authored. A hardcoded exception works for the shipped example and fails for the next rail, issuer, or demand.
+
+---
+
 ## Read the specs before touching code
 
 Specs live in `docs/spec/` (flat numbered files). Read them in this order for any implementation work:

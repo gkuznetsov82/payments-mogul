@@ -81,6 +81,12 @@ Structural rules include: an asset transfer moves value between containers of on
 
 ---
 
+## No hardcoding of world behavior
+
+Behavior that can differ by contract belongs in configuration, or in a general rule applied to every case of that kind. Specs, handoffs and the engine must not hardcode vendor ids, product ids, pop ids, demand ids, fee ids, or scenario-specific exceptions. A stable contract token named by the spec is allowed. Using such a token to switch on one world's parties or one rail's demands is hardcoding. If a rule seems to need a list of known ids, the choice belongs on the config.
+
+---
+
 ## Success metrics: planning tool vs game
 
 The product is **game-shaped** (session loop, scenarios, readability) but serves **education, modeling, and what-if analysis**. Success is not “maximum realism”; it is **useful counterfactuals** and **trustworthy accounting** at the institutional layer. Exact session metrics and win/lose framing live in **`10-player-journey.md`** and **`23-metrics-kpis.md`**.
