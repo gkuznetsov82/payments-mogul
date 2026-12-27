@@ -1,6 +1,6 @@
 # Share of Wallet Stage 5 Handoff
 
-**Status:** Specified. Ready for implementation after the owner reviews ADR-0005 decisions 37–43. Stage 4 (`80-market-at-large-stage4-handoff.md`) was delivered on 2026-12-26. Decisions 32, 33 and 36 were stated by the owner on 2026-12-26. Decisions 34 and 35 were accepted the same day. Decisions 37–40 were stated by the owner on 2026-12-26. Decisions 41–43 are architect-derived and await review.
+**Status:** Specified. Ready for implementation after the owner accepts ADR-0005 decision 44. Stage 4 (`80-market-at-large-stage4-handoff.md`) was delivered on 2026-12-26. Decisions 32, 33 and 36 were stated by the owner on 2026-12-26. Decisions 34 and 35 were accepted the same day. Decisions 37–40 were stated by the owner on 2026-12-26. Decisions 41–43 were accepted by the owner the same day. Decision 44 is architect-derived from those rulings and awaits review.
 **Binding level:** Process-binding handoff; behavior is governed by chapters `11`, `20`, `30`, `31`, `32`, `33`, `40`, `41`, `50`, `52` and `60`.
 
 ## Problem
@@ -38,7 +38,7 @@ Stage 5 removes exclusive onboarding, replaces the single spend amount with spen
 
 Read first:
 
-- `72-adr/0005-channel-directed-spend-and-scheme-mediated-routing.md` (decisions 7 and 31–43)
+- `72-adr/0005-channel-directed-spend-and-scheme-mediated-routing.md` (decisions 7 and 31–44)
 - `31-agents.md` §Stage 5 contracts — share of wallet
 - `32-variables-stocks-flows.md` §Onboarding and share of wallet
 - `33-transaction-pipeline.md` §Stage 5 — share of wallet
@@ -88,7 +88,7 @@ Do not keep exclusive onboarding, or the Pop-to-issuer asset transfer, behind a 
 6. Need shares that do not sum to `1` fail with `E_SPENDING_NEEDS_INVALID`.
 7. For each need, requested amount is `pop_count × daily_active × daily_transact_amount × share`, and requested count is that amount divided by `avg_ticket`.
 8. With available balances in the ratio 30/70 on two instruments, and own funds zero, each need is split 30/70. The category, presence and geography of the need are the same on both instruments.
-9. `MAL` receives each matched need times `F / W`.
+9. `MAL` receives each matched need times `F / W`. `F` is own funds minus unpaid demands of which the Pop is debtor.
 10. A need that matches no channel is absorbed by `MAL` in full and produces no `transaction_intent_event`.
 11. An instrument with available balance zero, or with `active_count` zero, receives no `Spend`.
 12. With `W` of zero, no `Spend` is emitted and `MAL` absorbs nothing.
@@ -104,7 +104,7 @@ Do not keep exclusive onboarding, or the Pop-to-issuer asset transfer, behind a 
 
 17. An accepted `Load` accrues `sd_load_pop_to_rail` (creditor rail, debtor Pop). `sd_load_rail_to_issuer` accrues only when the first demand is `paid`. The instrument balance rises only when the second demand is `paid`, by an asset transfer inside the issuer from its settlement container to that Pop's customer-funds row.
 18. A `Load` whose rail payment is still unpaid when `Spend` runs does not increase the balance that `Spend` reads. No rule pays that demand before the normal settlement pass.
-19. With the stand-in rail on `same_day` dates, a `Load` accepted in tick `T` is paid in the post-step pass of tick `T` and is spendable from tick `T+1`.
+19. With the stand-in rail on `same_day` dates, both `Load` demands are paid in the post-step pass of tick `T`. The pass repeats until no due payable demand remains. The load is spendable from tick `T+1`.
 20. `Withdraw` is addressed to the issuer. The issuer accrues the rail fee and `sd_withdraw_issuer_to_rail`. `sd_withdraw_rail_to_pop` accrues when the issuer-to-rail demand is `paid`. The customer-funds row falls when the issuer pays the rail.
 21. `MAL` absorption accrues `sd_mal_absorb` (creditor `MAL`, debtor Pop). Own funds fall when that demand is paid. `MAL` emits no spend-route event.
 22. No shipped profile names `ctx.pop.own_funds`. A config that names it fails with `E_POP_FUNDS_REF_INVALID`.

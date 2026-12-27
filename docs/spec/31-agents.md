@@ -572,7 +572,7 @@ Spend, after the Load pass:
 2. For each need, amount = `pop_count × daily_active × daily_transact_amount × share`; count = amount / `avg_ticket`.
 3. Funds, read after the Load pass, over instruments with `active_count > 0`:
    - `B_i` = available balance at instrument `i`,
-   - `F` = `own_funds`,
+   - `F` = own funds minus unpaid settlement demands of which the Pop is debtor,
    - `W` = `Σ B_i + F`.
 4. If `W` is zero, nothing is spent in this tick.
 5. Each need is split by those funds, for count and amount alike:
@@ -580,7 +580,7 @@ Spend, after the Load pass:
    - `MAL` receives `need × F / W`.
 6. The instrument's slice of a need is sent to channels that match the need's geography, category and presence, and that accept the instrument. Matching channels split that slice by `spend_share`. `Return` follows accepted `Spend` as before, and carries the same need.
 7. A need with no matching channel is absorbed by `MAL` in full, including the part the funds split would have given to instruments. `MAL` also absorbs its funds share of every matched need.
-8. `MAL` absorbs `min(its total, F)`. The count is scaled by the same factor.
+8. `MAL` absorbs `min(its total, F)`, with `F` the unreserved own funds above. The count is scaled by the same factor.
 
 Consequences:
 

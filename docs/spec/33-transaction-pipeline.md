@@ -588,7 +588,8 @@ Stage 5 replaces the Stage 3 asset transfers that name `ctx.pop.own_funds`, and 
 - `Withdraw` is addressed to the issuer. The issuer forwards a leg to the rail, the rail bills the issuer, and the issuer accrues `sd_withdraw_issuer_to_rail`. The customer-funds row falls when the issuer pays the rail. `sd_withdraw_rail_to_pop` accrues when that demand is `paid`.
 - `MAL` absorption accrues `sd_mal_absorb`: creditor `MAL`, debtor `ctx.pop`. `MAL` has a sink container and no spend route.
 - The stand-in rail and `MAL` use `same_day` issue, due and settlement dates. Payment runs in the normal post-step pass. A demand accrued during `Transact()` is unpaid when that tick's `Spend` runs.
-- An unpaid demand of which the Pop is debtor reserves that amount of own funds. Own funds cannot be promised twice.
+- The post-step pass repeats, in the existing payment order, until no demand that is due on that date and payable remains. A demand that accrues because an earlier demand was `paid` is paid in that same pass. A `Load` accepted in tick `T` is therefore settled in tick `T` and spendable from tick `T+1`.
+- An unpaid demand of which the Pop is debtor reserves that amount of own funds. Own funds cannot be promised twice. `F` in the share-of-wallet split is own funds minus that reserved amount.
 - The issuer does not credit a customer balance before the rail has paid.
 
 ---

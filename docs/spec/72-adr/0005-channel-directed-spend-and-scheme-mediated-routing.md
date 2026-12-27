@@ -11,7 +11,8 @@
 - **Amended 2026-12-24 (third review):** the owner reviewed the remaining decisions. 16 changed: a refund follows the channel's pattern and is authorized and cleared at a dual-message channel. 17–23, 25, 26 and 28–30 accepted. Decisions 16–31 are now all owner-reviewed.
 - **Amended 2026-12-26:** the owner factored `unstructured-notes/Pop-and-merchant-ideation-2026-12-25.md` into Stage 5. Spending needs decide what is paid for; loaded funds still decide which instrument pays; a need with no channel goes to `MAL`. Decisions 34 and 35 accepted. Decision 36 corrected: denied onboarding is not offboarding.
 - **Amended 2026-12-26 (funding-rail review):** Stage 4 delivered (`5a1e287`). Decisions 23 and 28 are named as one structural exception. The owner accepted them on 2026-12-24 without that trade-off named. Review note: `85-funding-rail-settlement-review-handoff.md`.
-- **Amended 2026-12-26 (settlement ruling):** the owner ruled that the Pop settles like any other agent. Decisions 37–40. Decisions 23 and 28 are retired when Stage 5 is delivered. Decisions 41–43 are architect-derived and await review. The ruling is factored into Stage 5, handoff `81`.
+- **Amended 2026-12-26 (settlement ruling):** the owner ruled that the Pop settles like any other agent. Decisions 37–40. Decisions 23 and 28 are retired when Stage 5 is delivered. The ruling is factored into Stage 5, handoff `81`.
+- **Amended 2026-12-26 (settlement review):** the owner accepted decisions 41–43. Decision 44 records the `same_day` chain rule and awaits review.
 
 ## Context
 
@@ -115,7 +116,7 @@ Runtime observations that constrain the change (read from `engine/`, not require
 
 These make owner decisions 2–7 and 9 implementable. Full contracts are in the numbered chapters; each line here records the choice and why.
 
-Owner review, 2026-12-24: 16 changed; 17–23 accepted; 24 confirmed; 25 and 26 accepted; 27 changed; 28–30 accepted; 31 confirmed. Nothing awaits review.
+Owner review, 2026-12-24: 16 changed; 17–23 accepted; 24 confirmed; 25 and 26 accepted; 27 changed; 28–30 accepted; 31 confirmed. Owner review, 2026-12-26: 34 and 35 accepted; 36 corrected; 41–43 accepted. Decision 44 is derived from 38, 39 and 41 and awaits review.
 
 Stage 2 — message patterns:
 
@@ -182,9 +183,10 @@ Stage 5 — settlement (owner 2026-12-26):
 38. **A `Load` is two settlement demands.** The Pop pays the funding rail. When that demand is `paid`, the rail pays the issuer. The issuer credits that Pop's customer-funds row only when the rail's payment is `paid`. **Owner.**
 39. **Settlement follows the rail's dates.** Payment stays on the normal lifecycle. If the cash has not arrived when `Spend` runs, the balance is unchanged. The stand-in rail uses `same_day` dates. **Owner.**
 40. **A `Withdraw` is addressed to the issuer.** The issuer pays the rail's fee and settles with the rail. **Owner.**
-41. **The rail pays the Pop when the issuer's withdrawal payment is `paid`.** Without that demand the withdrawn cash does not return to own funds. Architect-derived.
-42. **`MAL` absorption is a settlement demand**, creditor `MAL`, debtor the Pop. `MAL` receives it in a sink container and stays off every spend route. Architect-derived.
-43. **An unpaid demand of which the Pop is debtor reserves that amount of own funds** until the demand is paid or fails. Income and the opening amount credit the Pop container from outside the model. Architect-derived.
+41. **The rail pays the Pop when the issuer's withdrawal payment is `paid`.** Without that demand the withdrawn cash does not return to own funds. **Accepted by the owner 2026-12-26.**
+42. **`MAL` absorption is a settlement demand**, creditor `MAL`, debtor the Pop. `MAL` receives it in a sink container and stays off every spend route. **Accepted by the owner 2026-12-26.**
+43. **An unpaid demand of which the Pop is debtor reserves that amount of own funds** until the demand is paid or fails. Income and the opening amount credit the Pop container from outside the model. **Accepted by the owner 2026-12-26.**
+44. **A `same_day` chain finishes in the post-step pass of the tick in which it starts.** The pass repeats, in the existing payment order, until no demand that is due on that date and payable remains. A demand that accrues because an earlier demand in the chain was `paid` is paid in that same pass. `Spend` has already run, so a `Load` accepted in tick `T` is spendable from tick `T+1`. Architect-derived from decisions 38, 39 and 41.
 
 ### What is retired (decision 8)
 
@@ -256,9 +258,10 @@ Tick method order stays `["Onboard", "Transact"]` through all stages. `Onboard` 
 | 6 | Interchange and merchant discount in `21-fee-economics.md` | Architect | Open |
 | 7 | Rewrite the pre-ADR narrative in `31`, `33` and `40` so those chapters describe the Stage 1 path | Architect | Closed 2026-12-25 |
 | 8 | Owner review of decisions 16–31 | Project owner | Closed 2026-12-24: all reviewed; 16 and 27 changed |
-| 9 | Implementation of Stages 2–5 against handoffs `78`–`81`, in order | Claude | Stages 2 and 3 delivered 2026-12-25 (`3d5f639`, `b26bbdd`). Stage 4 delivered 2026-12-26 (`5a1e287`). Stage 5 waits on owner review of decisions 41–43 |
+| 9 | Implementation of Stages 2–5 against handoffs `78`–`81`, in order | Claude | Stages 2 and 3 delivered 2026-12-25 (`3d5f639`, `b26bbdd`). Stage 4 delivered 2026-12-26 (`5a1e287`). Stage 5 waits on owner review of decision 44 |
 | 10 | Specify issuer offboarding with dormancy and profitability rules | Architect | Open; not scheduled. Stage 5 covers attrition only. Denied onboarding is not offboarding. |
 | 12 | Owner review of Stage 5 decisions 34–36 | Project owner | Closed 2026-12-26: 34 and 35 accepted; 36 corrected |
 | 11 | Actual funding rails in place of the single stand-in sink; promote from the ideation note when scheduled | Architect | Open; future release |
 | 13 | Owner ruling on the funding-rail exception (decisions 23 and 28) and on the order against Stage 5 and ADR-0006 | Project owner | Closed 2026-12-26: Pop settles with the rail, rail settles with the issuer; factored into Stage 5 |
-| 14 | Owner review of Stage 5 decisions 41–43 | Project owner | Open |
+| 14 | Owner review of Stage 5 decisions 41–43 | Project owner | Closed 2026-12-26: accepted |
+| 15 | Owner review of Stage 5 decision 44 | Project owner | Open |
