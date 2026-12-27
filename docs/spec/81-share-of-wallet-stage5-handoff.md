@@ -145,3 +145,13 @@ Do not keep exclusive onboarding, or the Pop-to-issuer asset transfer, behind a 
 ## Escalation
 
 If the specs conflict, or a criterion cannot be met without a behavior the specs do not describe, stop and return a clarification request that names the chapter and section. Do not resolve it in code.
+
+## Prompt for Claude
+
+Implement ADR-0005 Stage 5 against this handoff. Read `CLAUDE.md` and the chapters listed under Read first before changing code. Stage 4 is delivered. Decisions 32–44 are accepted.
+
+Deliver every acceptance criterion in this handoff. Migrate the shipped configs, fixtures and tests in place. Retire exclusive onboarding, `ctx.pop.own_funds`, and same-`Transact()` load crediting. Do not keep them behind a switch.
+
+A `Load` is addressed to the instrument's funding rail. The Pop pays the rail, then the rail pays the issuer, both in the post-step pass of the same tick. `Spend` has already run, so that load is spendable from the next tick. A `Withdraw` is addressed to the issuer. The issuer pays the rail, then the rail pays the Pop, in that same pass. `MAL` absorption is a settlement demand. Do not credit a customer balance before the rail has paid.
+
+Commit the work to `main` and push `origin/main`. Do not start ADR-0006. If a criterion needs behavior these specs do not describe, stop and name the chapter and section.
