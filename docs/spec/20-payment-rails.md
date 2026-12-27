@@ -126,7 +126,7 @@ Money enters and leaves an instrument over a practical rail: bank transfer, card
 
 ### Staging
 
-Stage 1 is runtime-binding. Stages 2–5 are specified and become binding as their handoffs (**`78`**–**`81`**) are delivered.
+Stages 1–4 are runtime-binding. Stage 5 is specified and becomes binding when handoff **`81`** is delivered.
 
 | Stage | Rail content |
 |---|---|

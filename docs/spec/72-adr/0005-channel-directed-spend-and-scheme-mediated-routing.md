@@ -10,6 +10,7 @@
 - **Amended 2026-12-24 (second review):** the owner deferred offboarding. No `Offboard` in Stage 3; it will be specified later, with dormancy and profitability rules (open question 8). The spread of balances within a segment stays out of Stage 3 (open question 7).
 - **Amended 2026-12-24 (third review):** the owner reviewed the remaining decisions. 16 changed: a refund follows the channel's pattern and is authorized and cleared at a dual-message channel. 17–23, 25, 26 and 28–30 accepted. Decisions 16–31 are now all owner-reviewed.
 - **Amended 2026-12-26:** the owner factored `unstructured-notes/Pop-and-merchant-ideation-2026-12-25.md` into Stage 5. Spending needs decide what is paid for; loaded funds still decide which instrument pays; a need with no channel goes to `MAL`. Decisions 34 and 35 accepted. Decision 36 corrected: denied onboarding is not offboarding.
+- **Amended 2026-12-26 (funding-rail review):** Stage 4 delivered (`5a1e287`). Decisions 23 and 28 are named as one structural exception. The owner accepted them on 2026-12-24 without that trade-off named. The shape that removes the exception is under discussion; no handoff is written yet. Review note: `85-funding-rail-settlement-review-handoff.md`.
 
 ## Context
 
@@ -135,7 +136,12 @@ Stage 2 — message patterns:
 Stage 3 — issuer-directed intents and balances:
 
 22. **Instrument balance is a context-scoped value container** at the issuer: a container whose path contains `{ctx.pop}` holds one balance per Pop. Why: decision 4 asks for the issuer to hold the balance per pop segment, and the existing container store, transfer rules and Accounts view then apply unchanged.
-23. **Pop own funds is a transfer endpoint**, `ctx.pop.own_funds`. `Load` and `Withdraw` are ordinary asset-transfer rules in the issuer's profile. Why: every money movement stays an authored, visible rule.
+23. **Exception: Pop own funds is an asset-transfer endpoint**, `ctx.pop.own_funds`. `Load` and `Withdraw` move the principal by an asset-transfer rule in the issuer's profile, same day, between the Pop stock and the issuer's customer-funds container.
+    - **Rule:** an asset transfer moves value between containers of one profile. Money between agents moves by settlement demand and payment policy.
+    - **Why the exception was taken:** the Pop has no profile, no containers and no payment policy, so it cannot be creditor or debtor. The movement stayed an authored rule.
+    - **Integrity compromised:** the issuer's customer-funds liability rises with no settlement from the funding rail. The rail never holds or owes the principal. Settlement obligations do not show the load. A later rail delay, return or float has no principal to attach to.
+    - **What removes it:** the principal between the rail and the issuer becomes a settlement demand, and the issuer books the customer-funds liability by an asset transfer inside its own profile after the cash arrives. The Pop stock still changes; that change is a Pop stock flow, like income, and is not an asset transfer.
+    - Accepted by the owner 2026-12-24. The trade-off against the settlement rule was named on 2026-12-26. The owner has not yet re-accepted the exception, and has not chosen the shape that removes it.
 24. **The issuer approves against available balance.** Own ratio for an approval message is `(1 − friction) × min(1, available / requested)`, where available = balance − holds. The Pop does not cap its own demand; declines for insufficient balance are therefore visible as such.
     - **Confirmed by the owner 2026-12-24:** declines come from the issuer.
     - Known limit, raised by the owner: the balance is one stock per pop segment, so the whole segment balance must fall short of a tick's demand before any decline appears. The signal is later and sharper than in reality (open question 7).
@@ -146,8 +152,11 @@ Stage 3 — issuer-directed intents and balances:
     - A pop does not offboard. It leaves quietly: it loads less and withdraws, and from Stage 5 its spend follows its loads elsewhere. Its `onboarded_count` does not fall; those customers stay on the issuer's books, dormant.
     - `Offboard` is an issuer policy decision. The owner deferred it: it is in no stage, and will be specified with dormancy and profitability rules (open question 8).
     - Until then nothing lowers `onboarded_count`.
-28. **The funding rail is a path sink on a synchronous leg** of `Load` and `Withdraw`. The money itself moves same-day between own funds and the balance; it does not rest on the rail.
-    - Owner, 2026-12-24: acceptable for now. Actual rails are to be added in future releases; ideation is in `docs/spec/unstructured-notes/Funding-Rails-2026-12-24.md` (non-authoritative).
+28. **Exception: the funding rail is a path sink on a synchronous leg** of `Load` and `Withdraw`, with no settlement demand for the principal. It can stop a load or a withdrawal and bill a fee. The principal does not rest on the rail.
+    - **Rule:** the party that owes the loaded money settles it with the issuer.
+    - **Integrity compromised:** the rail is a gate and a fee party, and it is not the debtor of the load. Decisions 23 and 28 are one exception seen from two sides.
+    - **What removes it:** a settlement demand for the principal, with the rail as debtor on `Load` and creditor on `Withdraw`. The stand-in rail can settle the same day. Actual rail timing stays a later release.
+    - Owner, 2026-12-24: acceptable for now as a stand-in for actual rails. The missing settlement of the principal was named on 2026-12-26. Ideation is in `docs/spec/unstructured-notes/Funding-Rails-2026-12-24.md` (non-authoritative).
 
 Stage 4 — `MAL`:
 
@@ -190,7 +199,7 @@ Stage 5 — spending needs and pop state (owner 2026-12-26):
 | 1 | Channel links, intent context, context roles, chained routing, acceptance ratio, `SinkChannelProduct`; `Spend` and `Return` as one synchronous same-day chain; old path retired; configs and fixtures migrated | Specified in `31`, `33`, `40`, `50`, `52`; handoff in `77` |
 | 2 | Message pattern owned by the channel class: authorization as the synchronous chain on the day of the spend or refund, clearing as a later chain submitted by the channel; holds at the issuer | Specified in `20`, `30`, `31`, `33`, `40`, `50`, `52`; handoff in `78` |
 | 3 | `Load`, `Withdraw`; pop own funds with exogenous income; instrument balance at the issuer per pop segment; `Onboard` as a pipeline intent; funding-rail sink; seeded customer funds removed | Specified in `20`, `30`, `31`, `32`, `33`, `40`, `41`, `50`, `52`; handoff in `79` |
-| 4 | `MAL` terminal sink; exclusive partition of pop mass across `MAL` and resolved instruments | Specified in `11`, `31`, `32`, `40`, `50`, `52`; handoff in `80` |
+| 4 | `MAL` terminal sink; exclusive partition of pop mass across `MAL` and resolved instruments | Delivered 2026-12-26 (`5a1e287`); handoff in `80` |
 | 5 | Multi-provider onboarding; spending needs set what is bought; loaded funds set which instrument pays; `MAL` takes the unloaded share and unmatched needs; merchant coding; active and dormant stocks | Specified in `11`, `31`, `32`, `33`, `40`, `50`, `52`, `60`; handoff in `81` |
 
 Stages are delivered in order. A stage is implemented only after the one before it is delivered, and each replaces earlier contracts in place (decision 8).
@@ -236,7 +245,8 @@ Tick method order stays `["Onboard", "Transact"]` through all stages. `Onboard` 
 | 6 | Interchange and merchant discount in `21-fee-economics.md` | Architect | Open |
 | 7 | Rewrite the pre-ADR narrative in `31`, `33` and `40` so those chapters describe the Stage 1 path | Architect | Closed 2026-12-25 |
 | 8 | Owner review of decisions 16–31 | Project owner | Closed 2026-12-24: all reviewed; 16 and 27 changed |
-| 9 | Implementation of Stages 2–5 against handoffs `78`–`81`, in order | Claude | Stages 2 and 3 delivered 2026-12-25 (`3d5f639`, `b26bbdd`). Stages 4–5 open; each after the stage before it |
+| 9 | Implementation of Stages 2–5 against handoffs `78`–`81`, in order | Claude | Stages 2 and 3 delivered 2026-12-25 (`3d5f639`, `b26bbdd`). Stage 4 delivered 2026-12-26 (`5a1e287`). Stage 5 waits on the owner's ruling on the funding-rail exception |
 | 10 | Specify issuer offboarding with dormancy and profitability rules | Architect | Open; not scheduled. Stage 5 covers attrition only. Denied onboarding is not offboarding. |
 | 12 | Owner review of Stage 5 decisions 34–36 | Project owner | Closed 2026-12-26: 34 and 35 accepted; 36 corrected |
 | 11 | Actual funding rails in place of the single stand-in sink; promote from the ideation note when scheduled | Architect | Open; future release |
+| 13 | Owner ruling on the funding-rail exception (decisions 23 and 28) and on the order against Stage 5 and ADR-0006 | Project owner | Open. Exception named 2026-12-26. No handoff until the owner chooses the shape |

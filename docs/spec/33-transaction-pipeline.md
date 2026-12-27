@@ -368,8 +368,8 @@ Not specified in any stage yet:
 
 ### Later stages: how to read them
 
-- Stages 2 and 3 were delivered on 2026-12-25 and are runtime-binding. Stages 4–5 below are **specified, not yet delivered**. Each becomes runtime-binding when its handoff is delivered, in this order: **`80`** (Stage 4), **`81`** (Stage 5).
-- Until a stage is delivered, the rules of the stages before it apply. Stage 3 rules apply now.
+- Stages 2 and 3 were delivered on 2026-12-25 and are runtime-binding. Stage 4 was delivered on 2026-12-26 and is runtime-binding. Stage 5 is **specified, not yet delivered**. It becomes runtime-binding when handoff **`81`** is delivered.
+- Until a stage is delivered, the rules of the stages before it apply. Stage 4 rules apply now.
 - Each stage **replaces** the rules it names. Nothing older stays reachable (**`CLAUDE.md`**, no backward compatibility).
 - Agent and product contracts for each stage are in **`31-agents.md`**; stocks and flows in **`32-variables-stocks-flows.md`**; config in **`40-yaml-config.md`**; validation in **`50-validation-rules.md`**; events in **`52-realtime-ui-protocol.md`**.
 
@@ -525,6 +525,7 @@ A complete issuer profile authors these asset-transfer rules:
 | refund intent of kind `financial` or `clearing` | issuer settlement container | balance container |
 
 - These are ordinary profile rules. Nothing moves unless a rule says so.
+- The `Load` and `Withdraw` rules that name `ctx.pop.own_funds` are the structural exception in ADR-0005 decisions 23 and 28. The principal does not settle between the funding rail and the issuer.
 - Validation warns when an instrument has a balance container but no `Load` rule that funds it (**`50-validation-rules.md`**).
 
 #### Available balance and the approval rule

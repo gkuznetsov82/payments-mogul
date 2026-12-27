@@ -73,6 +73,14 @@ Runs with the same **seed and configuration** should yield the same trajectory u
 
 ---
 
+## Structural exceptions are named before implementation
+
+A stage that departs from a structural rule must name that departure in the ADR before its handoff is marked ready for implementation. The ADR states the rule, the exception, the integrity the exception compromises, and what would remove it. The owner accepts the exception knowingly. A decision accepted without that naming stays incomplete until the ADR records it.
+
+Structural rules include: an asset transfer moves value between containers of one profile; money between agents moves by settlement demand and payment policy; a Pop generates requests and an institution adjudicates them; `MAL` stays outside the pipeline.
+
+---
+
 ## Success metrics: planning tool vs game
 
 The product is **game-shaped** (session loop, scenarios, readability) but serves **education, modeling, and what-if analysis**. Success is not “maximum realism”; it is **useful counterfactuals** and **trustworthy accounting** at the institutional layer. Exact session metrics and win/lose framing live in **`10-player-journey.md`** and **`23-metrics-kpis.md`**.

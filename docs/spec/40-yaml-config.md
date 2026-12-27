@@ -979,7 +979,7 @@ What the example deliberately leaves out:
 
 ### Later stages of ADR-0005: config surface
 
-- Stages 2 and 3 were delivered on 2026-12-25 and are part of the one config contract. Stages 4–5 are **specified, not yet delivered**. Each becomes part of the contract when its handoff is delivered: **`80`** (Stage 4), **`81`** (Stage 5).
+- Stages 2 and 3 were delivered on 2026-12-25 and are part of the one config contract. Stage 4 was delivered on 2026-12-26 and is part of the contract. Stage 5 is **specified, not yet delivered**. It becomes part of the contract when handoff **`81`** is delivered.
 - Each stage changes the shipped configs in place. No stage adds a schema version or a switch.
 - Behavior: **`33-transaction-pipeline.md`**, **`31-agents.md`**. Validation: **`50-validation-rules.md`**.
 

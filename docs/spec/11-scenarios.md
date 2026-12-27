@@ -87,7 +87,7 @@ Completion condition by stage (scenario-local, in committed ticks):
 - Stage 4: `MAL` absorbs spend in the first tick, and its population share falls over time.
 - Stage 5: both instruments and `MAL` receive spend in the same tick. Each need keeps its category mix, and the instrument split follows loaded funds. At least one need with no channel is absorbed by `MAL`.
 
-### `MAL` — Market At Large, the terminal sink (Stage 4 of ADR-0005; specified, not yet delivered)
+### `MAL` — Market At Large, the terminal sink (Stage 4 of ADR-0005; delivered 2026-12-26)
 
 Recorded from the project owner, 2026-12-23 (**ADR-0005**, decisions 6 and 7).
 

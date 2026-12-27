@@ -1,6 +1,6 @@
 # Share of Wallet Stage 5 Handoff
 
-**Status:** Ready for implementation once Stage 4 (`80-market-at-large-stage4-handoff.md`) is delivered. Decisions 32, 33 and 36 were stated by the owner on 2026-12-26. Decisions 34 and 35 were accepted the same day.
+**Status:** Stage 4 (`80-market-at-large-stage4-handoff.md`) was delivered on 2026-12-26. Not ready for implementation: the funding-rail exception in ADR-0005 decisions 23 and 28 is under owner review, and Stage 5 reads own funds and instrument balances. Decisions 32, 33 and 36 were stated by the owner on 2026-12-26. Decisions 34 and 35 were accepted the same day.
 **Binding level:** Process-binding handoff; behavior is governed by chapters `11`, `20`, `30`, `31`, `32`, `33`, `40`, `41`, `50`, `52` and `60`.
 
 ## Problem
