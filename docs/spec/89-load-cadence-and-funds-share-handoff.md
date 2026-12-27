@@ -36,7 +36,7 @@ Read first:
 2. With `loads_per_month` `2`, a link with active mass requests a `Load` count of `active_count × 2 / 30`, and an amount of that same share of the gap to the target.
 3. With `loads_per_month` `0`, the link emits no `Load`. With `withdraws_per_month` `0`, it emits no `Withdraw`.
 4. Dormant mass does not load or withdraw. The load target is still sized by `onboarded_count`.
-5. On the first day of the second simulation month of the default config, after that tick commits, the sum of instrument available balances divided by `wallet_funds_total` is between `0.22` and `0.28`. If the starting targets miss that band, stop and report the observed share. Do not change income or fee prices to hit it.
+5. Run the default config from its start date `2026-01-01` through the tick whose `simulation_date` is `2026-02-01`. After that tick commits, the funds share is the sum of `wallet_share` on the Pop's instrument links. That sum is between `0.22` and `0.28`. `wallet_share` is the allocation share `B_i / W` of that tick. The snapshot `available_balance` is the balance after spend and settlement and is not the numerator. If the starting targets miss the band, stop and report the observed sum. Do not change income, fee prices, or the targets to hit it.
 6. The default config and the pipeline fixture use the new keys. The full test suite passes. Tests cover criteria 1–5.
 7. Release notes record the change. The Agency Boundary Audit of ADR-0003 still passes.
 
@@ -56,6 +56,6 @@ Implement `docs/spec/89-load-cadence-and-funds-share-handoff.md` after handoff `
 
 Replace `daily_load` and `daily_withdraw` with `loads_per_month` and `withdraws_per_month`. Each tick the active mass loads or withdraws `min(1, times / 30)`. The loading share closes that share of the gap to the target. Ship `loads_per_month` `2` and `withdraws_per_month` `0` on the default instrument links, with load targets Alpha `130` and Beta `78`.
 
-On the first day of the second simulation month, instrument balances should be between 22% and 28% of wallet funds. If the starting targets miss that band, stop and report the observed share. Do not change income or fee prices.
+Run the default config through the tick whose simulation date is 2026-02-01. After that tick commits, add the Pop's instrument `wallet_share` values. The sum must be between 0.22 and 0.28. Do not use the snapshot `available_balance` for this check. If the starting targets miss the band, stop and report the observed sum. Do not change income, fee prices, or the targets.
 
 Commit the work to `main` and push `origin/main`. If a criterion needs behavior these specs do not describe, stop and name the chapter and section.
