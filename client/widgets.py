@@ -23,6 +23,7 @@ from __future__ import annotations
 
 from rich.style import Style
 from textual.binding import Binding
+from textual.geometry import Size
 from textual.message import Message
 from textual.reactive import reactive
 from textual.strip import Strip
@@ -99,6 +100,65 @@ class SelectableRichLog(RichLog):
     @property
     def line_count(self) -> int:
         return len(self.lines)
+
+    @property
+    def held_line_count(self) -> int:
+        """Lines the widget holds: rendered strips plus writes still deferred
+        because the widget has never had a size (spec 60 §TUI history window,
+        "Copy covers what the client holds")."""
+        return len(self.lines) + len(self._deferred_renders)
+
+    # ------------------------------------------------------------------ history window (ADR-0006 Stage 1)
+
+    def drop_oldest(self, count: int) -> int:
+        """Drop the `count` oldest lines and keep the selection on the same
+        line (spec 60 §TUI history window, "Selection follows the line").
+
+        Works whether or not the widget has been sized: before the first
+        resize every write sits in `_deferred_renders`, afterwards in `lines`.
+        A cursor or anchor on a dropped line is cleared; one below the dropped
+        block moves up by the number of lines dropped, so the detail pane the
+        app keeps in step with the cursor stays on the same payload.
+        Returns the number of lines actually dropped.
+        """
+        if count <= 0:
+            return 0
+        if not self._size_known:
+            deferred = self._deferred_renders
+            dropped = min(count, len(deferred))
+            for _ in range(dropped):
+                deferred.popleft()
+        else:
+            dropped = min(count, len(self.lines))
+            if dropped:
+                del self.lines[:dropped]
+                self._line_cache.clear()
+                self._start_line += dropped
+                self.virtual_size = Size(self._widest_line_width, len(self.lines))
+                # Keep the same content in view: the lines above the viewport
+                # went away, so the offset moves up by the same amount.
+                self.scroll_y = max(0, self.scroll_y - dropped)
+        if dropped:
+            self._shift_selection(dropped)
+            self.refresh()
+        return dropped
+
+    def _shift_selection(self, dropped: int) -> None:
+        cursor = self.cursor_line
+        anchor = self.selection_anchor
+        if cursor is None:
+            self.selection_anchor = None
+            return
+        new_cursor = cursor - dropped
+        if new_cursor < 0:
+            # The selected line is gone: the selection clears and the
+            # LineSelected(None) message makes the detail pane show no selection.
+            self.selection_anchor = None
+            self.cursor_line = None
+            return
+        if anchor is not None:
+            self.selection_anchor = max(0, anchor - dropped)
+        self.cursor_line = new_cursor
 
     def _refresh_lines(self, *lines: int) -> None:
         """Refresh the given absolute line indices (ignore out-of-range)."""

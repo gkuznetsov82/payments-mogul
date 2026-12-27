@@ -2,6 +2,14 @@
 
 Usage:
     python -m client.tui [--url http://localhost:8000]
+                         [--history-ticks N] [--history-max-lines N]
+
+    --history-ticks N       depth of the history window in ticks (integer >= 1,
+                            default 7). When tick T commits, every windowed
+                            entry of a tick <= T - N is dropped (ADR-0006).
+    --history-max-lines N   line cap per list (integer >= 1, default 2000).
+                            When the cap is reached the oldest lines go first,
+                            even inside the window.
 
 Implements the client-side of 51-api-contract and 52-realtime-ui-protocol:
 - pause-pending UI state until the current tick commits; pause_cancelled clears it
@@ -12,6 +20,12 @@ Implements the client-side of 51-api-contract and 52-realtime-ui-protocol:
   + shown ctrl+q shortcut; client-local, never calls reload/shutdown
 - Reconnect (spec 52 §Manual reconnect / 60 §Text client reconnect): banner-row
   button + ctrl+o; re-opens /events and re-reads /snapshot, sends no command
+- History window (spec 60 §TUI history window, ADR-0006 Stage 1, handoff 82):
+  bounded lists, open obligations and unread messages exempt, literal payload
+  text, once-per-tick refresh of the summary blocks and lists
+- Section layout (spec 60 §Section layout / §Selected-row detail, handoff 90):
+  World, Books and Accounts sub-tabs with snapshot-built scope selectors; a
+  detail pane for the selected row in every selectable list
 """
 
 from __future__ import annotations
@@ -27,8 +41,11 @@ from typing import Any
 
 import httpx
 from typing import Optional
+from rich.markup import escape as _rich_escape
+from rich.text import Text
 from textual.app import App, ComposeResult
-from textual.containers import Container, Horizontal, Vertical
+from textual.binding import Binding
+from textual.containers import Container, Horizontal, Vertical, VerticalScroll
 from textual.reactive import reactive
 from textual.widgets import (
     Button, DataTable, Footer, Header, Label, ListItem, ListView, Log, RichLog,
@@ -39,6 +56,56 @@ from client.widgets import SelectableRichLog
 
 
 BASE_URL = "http://localhost:8000"
+DEFAULT_HISTORY_TICKS = 7
+DEFAULT_HISTORY_MAX_LINES = 2000
+
+NO_ROW_SELECTED = "(no row selected)"
+NO_EVENT_PAYLOAD = "client notice: this line has no event payload"
+
+# Client-side selector tokens. They are not world ids: every vendor, product
+# and Pop option is read from the snapshot (spec 60 §Scope selectors).
+SCOPE_ALL = "__all__"
+SCOPE_NONE = "__none__"
+
+
+def _e(value: Any) -> str:
+    """Render payload text literally inside Rich markup.
+
+    Spec 60 §Display rules, "Literal text": identifiers, ledger and container
+    paths and other payload text are shown exactly as received. Brackets in
+    them (a path such as `[Funds][OwnFunds][<vendor>]`) are never treated as markup.
+    """
+    return _rich_escape(str(value))
+
+
+def _fmt_value(value: Any) -> str:
+    """One detail-pane value, nested values in full (spec 60 §Selected-row detail)."""
+    if value is None:
+        return "null"
+    if isinstance(value, (dict, list, tuple)):
+        try:
+            return json.dumps(value, sort_keys=True, ensure_ascii=False, default=str)
+        except (TypeError, ValueError):
+            return str(value)
+    return str(value)
+
+
+def _detail_text(title: str, data: dict | None, *sections: tuple[str, dict | None]) -> Text:
+    """Build a detail pane: a bold title line, then `key: value` lines in a
+    stable (sorted) order, literally (spec 60 §Selected-row detail)."""
+    text = Text()
+    text.append(title, style="bold")
+    if data is not None:
+        for key in sorted(data.keys()):
+            text.append(f"\n  {key}: {_fmt_value(data[key])}")
+    for heading, payload in sections:
+        text.append(f"\n{heading}", style="bold")
+        if payload is None:
+            text.append("\n  (none)")
+            continue
+        for key in sorted(payload.keys()):
+            text.append(f"\n  {key}: {_fmt_value(payload[key])}")
+    return text
 
 
 # ------------------------------------------------------------------ widgets
@@ -102,7 +169,7 @@ class Banner(Static):
 
 class MogulApp(App):
     # Layout + accessibility per spec 60 §TUI layout parameters and 12 §TUI scaling:
-    # baseline 120x36, control pane 26-32 cols (chose 30), event log min 8 rows with
+    # baseline 120x36, control pane 26-32 cols (chose 30), event log min 12 rows with
     # flexible growth, status bar fixed at top, both panes independently focusable.
     CSS = """
     StatusBar {
@@ -161,8 +228,19 @@ class MogulApp(App):
     }
     .tab-pane-content {
         height: 1fr;
-        padding: 1;
+        padding: 0 1;
         overflow: auto;
+    }
+    /* Spec 60 §Section layout: a sub-tab bar under the section title; the
+       sub-tabs fill the section. */
+    .subtabs {
+        height: 1fr;
+    }
+    .subtabs TabPane {
+        padding: 0;
+    }
+    .subtab-content {
+        height: 1fr;
     }
     .controls-pane Button {
         width: 100%;
@@ -171,14 +249,27 @@ class MogulApp(App):
     Label {
         margin: 1 0 0 0;
     }
+    .section-label {
+        margin: 0;
+    }
+    .scope-row {
+        height: auto;
+        margin: 0 0 1 0;
+    }
+    .scope-row Select {
+        width: 1fr;
+    }
     #event-log, #pipeline-log, #books-log, #accounts-log {
-        min-height: 8;
+        /* Spec 60 §Logs section sizing: minimum visible event list height 12 rows. */
+        min-height: 12;
         height: 1fr;
         border: solid $surface;
     }
-    #books-tree, #accounts-tree {
+    .tree-scroll {
+        height: 1fr;
+    }
+    #books-tree, #accounts-tree, #vendor-info, #pop-info, #world-summary-info {
         height: auto;
-        min-height: 4;
         padding: 0 1;
     }
     .agent-controls-row Button {
@@ -199,6 +290,7 @@ class MogulApp(App):
     }
     .obligations-list, #messages-list {
         height: 1fr;
+        min-height: 5;
         border: solid $surface;
         padding: 0 1;
         /* Spec 60 §View E + spec 73 §RR3: horizontal overflow keeps long
@@ -214,12 +306,20 @@ class MogulApp(App):
         width: auto;
         min-width: 100%;
     }
-    .row-detail-pane {
+    /* Spec 60 §Selected-row detail: the pane is vertically scrollable when
+       the record is taller than the pane. */
+    .row-detail-scroll {
         height: auto;
-        min-height: 4;
-        padding: 0 1;
+        max-height: 8;
         border: solid $accent;
         margin: 0 0 1 0;
+    }
+    .row-detail-pane {
+        height: auto;
+        padding: 0 1;
+    }
+    .window-note {
+        color: $text-muted;
     }
     """
 
@@ -251,6 +351,11 @@ class MogulApp(App):
         ("f5", "view_obligations", "Obligations"),
         ("f6", "view_messages", "Messages"),
         ("f7", "view_logs", "Logs"),
+        # Spec 60 §Section layout §Sub-tabs: previous / next sub-tab of the
+        # active section. Listed in the footer only while a section with
+        # sub-tabs is active (see check_action).
+        Binding("shift+left", "subtab_prev", "Prev sub-tab"),
+        Binding("shift+right", "subtab_next", "Next sub-tab"),
         # Operator copy of log content. Mouse selection on RichLog already works
         # (ALLOW_SELECT=True); this keyboard action covers the case where the
         # terminal eats mouse drag or the user prefers keyboard-only flow.
@@ -259,10 +364,38 @@ class MogulApp(App):
         ("ctrl+c", "copy_focused_log", "Copy log"),
     ]
 
-    def __init__(self, base_url: str) -> None:
+    # Spec 60 §Section layout: section -> (sub-tab container id, sub-tab pane
+    # ids in order). The first id is the first sub-tab.
+    SECTION_SUBTABS: dict[str, tuple[str, tuple[str, ...]]] = {
+        "tab-world": ("world-subtabs",
+                      ("world-summary", "world-agents", "world-pops", "world-controls")),
+        "tab-books": ("books-subtabs", ("books-ledgers", "books-movements")),
+        "tab-accounts": ("accounts-subtabs", ("accounts-balances", "accounts-movements")),
+    }
+
+    LOG_IDS: tuple[str, ...] = ("event-log", "pipeline-log", "books-log", "accounts-log")
+    LOG_DETAIL_IDS: dict[str, str] = {
+        "pipeline-log": "pipeline-detail",
+        "books-log": "books-detail",
+        "accounts-log": "accounts-detail",
+        "event-log": "event-detail",
+    }
+
+    def __init__(self, base_url: str,
+                 history_ticks: int = DEFAULT_HISTORY_TICKS,
+                 history_max_lines: int = DEFAULT_HISTORY_MAX_LINES) -> None:
         super().__init__()
         self.base_url = base_url
         self._http = httpx.AsyncClient(base_url=base_url, timeout=5.0)
+        # Spec 60 §TUI history window (ADR-0006 Stage 1): depth in ticks and
+        # the line cap per list. Both are fixed for the session.
+        if int(history_ticks) < 1 or int(history_max_lines) < 1:
+            raise ValueError("history_ticks and history_max_lines must be >= 1")
+        self.history_ticks: int = int(history_ticks)
+        self.history_max_lines: int = int(history_max_lines)
+        # The tick a line with no tick of its own belongs to: the tick that
+        # was current when it was written.
+        self._current_tick: int = 0
         # Intake countdown tracking
         self._intake_countdown_start: float | None = None
         self._intake_countdown_ms: int = 0
@@ -301,16 +434,18 @@ class MogulApp(App):
         # Agent-controls target (spec 51 §Agent controls: explicit target required).
         # Populated from snapshot as (vendor_id, product_id) pairs become known.
         self._agent_targets: list[tuple[str, str, str]] = []  # (vendor_id, product_id, label)
-        self._selected_target_key: str = "__none__"
+        self._selected_target_key: str = SCOPE_NONE
         # Books (ledger) + Accounts (value container) hierarchy state, populated
         # from posting_entry_event + value_transfer_event. Key: (product_id, path).
         # Movement_net is diagnostic only — authoritative current_balance comes
         # from `_container_balances` (spec 60 §View D: "must show authoritative
         # container current_balance ... separately from movement-derived net").
+        # These are running totals: one entry per path, never windowed
+        # (spec 60 §What the client holds).
         self._books_by_path: dict[str, dict] = {}
         self._accounts_by_path: dict[str, dict] = {}
         # Spec 52 §Container balance visibility contract: keyed by
-        # (product_id, container_ref) -> snapshot row dict.
+        # (product_id, container_ref, pop_id) -> snapshot row dict.
         self._container_balances: dict[tuple[str, str, str], dict] = {}
         # Track world identity so we can detect a server restart (same process
         # reload OR new process via dev.py wrapper) and wipe stale state.
@@ -327,24 +462,67 @@ class MogulApp(App):
         # v4 Obligations + Messages state.
         # _invoices: invoice_id -> dict payload from invoice_transaction_event.
         # _resolutions: invoice_id -> resolution dict (post-settlement).
-        # _messages: list of operator_message_event dicts with local `read`.
+        # _invoice_closed_tick: invoice_id -> the tick that closed it (the
+        #   `paid` settlement's tick, or the issue tick when payable=false).
+        #   Only closed obligations are windowed (spec 60 §Open obligation).
+        # _messages: list of operator_message_event dicts with local `read`
+        #   and `_tick` (the tick the message arrived in).
         # _obligations_selected_entity: (entity_type, entity_id) for actions.
         self._invoices: dict[str, dict] = {}
         self._resolutions: dict[str, dict] = {}
+        self._invoice_closed_tick: dict[str, int] = {}
         self._messages: list[dict] = []
         self._obligations_selected_entity: Optional[tuple[str, str]] = None
         self._messages_selected_id: Optional[str] = None
+        # Row keys currently shown in the two ListViews, so a refresh that
+        # keeps the same rows updates labels in place (spec 60 §Stable lists).
+        self._obligation_row_keys: Optional[list[str]] = None
+        self._message_row_keys: Optional[list[str]] = None
+        self._obligation_row_texts: dict[str, str] = {}
+        self._message_row_texts: dict[str, str] = {}
         # Known agent ids for obligation/message selectors.
         self._known_agent_ids: list[str] = []
-        # Spec 60 §View B/C/D: detail-pane row selection. We mirror each log
-        # widget's lines with the structured payload so cursor selection can
-        # render the full event in a side panel.
-        self._log_payloads: dict[str, list[dict]] = {
-            "pipeline-log": [],
-            "books-log": [],
-            "accounts-log": [],
-            "event-log": [],
-        }
+        # Spec 60 §Selected-row detail: each log line has one entry here, in
+        # lock-step with the widget's lines. A stream event line carries
+        # {"event", "data", "tick"}; a client notice {"event": None, "text", "tick"}.
+        self._log_payloads: dict[str, list[dict]] = {lid: [] for lid in self.LOG_IDS}
+        # Spec 60 §Display rules, "Once per tick": blocks whose source changed
+        # since their last render. Flushed on the post-commit snapshot, when
+        # their section is shown, and at once on an operator action.
+        self._dirty: set[str] = set()
+        # Spec 60 §Scope selectors: the chosen value per selector (None =
+        # default) and the option lists last written to each Select.
+        self._scope: dict[str, Optional[str]] = {}
+        self._select_options: dict[str, list[tuple[str, str]]] = {}
+        # The value last written to each scope Select, so its echoed Changed
+        # message is told apart from an operator's choice.
+        self._select_value_seen: dict[str, Optional[str]] = {}
+        # Last snapshot and last tick summary, so a selector change can
+        # re-render a World sub-tab without waiting for the next tick.
+        self._last_snapshot: Optional[dict] = None
+        self._last_tick_summary: Optional[dict] = None
+        self._mal_id: Optional[str] = None
+
+    # ------------------------------------------------------------------ compose
+
+    def _window_note(self) -> str:
+        """Spec 60 §Depth: each windowed list states the depth and that older
+        entries are not held."""
+        return (f"Window: last {self.history_ticks} ticks, at most "
+                f"{self.history_max_lines} lines · older entries are not held")
+
+    def _log_hint(self, note: bool = True) -> Static:
+        text = ("[dim]Focus log → ↑/↓ move line · Shift+↑/↓ extend · "
+                "Ctrl+A all · Esc clear · Ctrl+C copy selection[/]")
+        if note:
+            text = f"[dim]{self._window_note()}[/]  " + text
+        return Static(text, classes="log-hint window-note")
+
+    def _detail_pane(self, widget_id: str) -> VerticalScroll:
+        return VerticalScroll(
+            Static(NO_ROW_SELECTED, id=widget_id, classes="row-detail-pane"),
+            classes="row-detail-scroll",
+        )
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
@@ -379,74 +557,128 @@ class MogulApp(App):
                          classes="session-btn")
             yield Static("", id="ack-label")
         # Spec 60 §Minimum navigation contract: baseline required sections are
-        # Run/World/Pipeline/Books/Accounts/Logs.
+        # Run/World/Pipeline/Books/Accounts/Obligations/Messages/Logs.
         with TabbedContent(id="tabs", initial="tab-world"):
+            # Spec 60 §Section layout: World = Summary, Agents, Pops, Controls.
             with TabPane("World [F1]", id="tab-world"):
                 with Vertical(classes="tab-pane-content"):
-                    yield Static("[bold]Vendor / Product State[/]", id="vendor-info")
-                    yield Static("[bold]Pop State[/]", id="pop-info")
-                    yield Label("── Agent Controls (explicit target) ──")
-                    # Select populated from snapshot; required-target contract
-                    # per spec 51 §Agent controls.
-                    yield Select(
-                        options=[("(no target)", "__none__")],
-                        prompt="Select vendor / product target",
-                        id="agent-target-select",
-                        allow_blank=False,
-                    )
-                    with Horizontal(classes="agent-controls-row"):
-                        yield Button("Open OB", id="btn-open-ob")
-                        yield Button("Close OB", id="btn-close-ob", variant="error")
-                    with Horizontal(classes="agent-controls-row"):
-                        yield Button("Open TX", id="btn-open-tx")
-                        yield Button("Close TX", id="btn-close-tx", variant="error")
+                    with TabbedContent(id="world-subtabs", initial="world-summary",
+                                       classes="subtabs"):
+                        with TabPane("Summary", id="world-summary"):
+                            with VerticalScroll(classes="subtab-content tree-scroll"):
+                                yield Static("(no snapshot yet)", id="world-summary-info")
+                        with TabPane("Agents", id="world-agents"):
+                            with Vertical(classes="subtab-content"):
+                                with Horizontal(classes="scope-row"):
+                                    yield Select(
+                                        options=[("(no agents)", SCOPE_NONE)],
+                                        prompt="Vendor or MAL",
+                                        id="world-agent-select",
+                                        allow_blank=False,
+                                    )
+                                with VerticalScroll(classes="tree-scroll"):
+                                    yield Static("(no snapshot yet)", id="vendor-info")
+                        with TabPane("Pops", id="world-pops"):
+                            with Vertical(classes="subtab-content"):
+                                with Horizontal(classes="scope-row"):
+                                    yield Select(
+                                        options=[("(no pops)", SCOPE_NONE)],
+                                        prompt="Pop",
+                                        id="world-pop-select",
+                                        allow_blank=False,
+                                    )
+                                with VerticalScroll(classes="tree-scroll"):
+                                    yield Static("(no snapshot yet)", id="pop-info")
+                        with TabPane("Controls", id="world-controls"):
+                            with VerticalScroll(classes="subtab-content"):
+                                yield Label("── Agent Controls (explicit target) ──",
+                                            classes="section-label")
+                                # Select populated from snapshot; required-target
+                                # contract per spec 51 §Agent controls.
+                                yield Select(
+                                    options=[("(no target)", SCOPE_NONE)],
+                                    prompt="Select vendor / product target",
+                                    id="agent-target-select",
+                                    allow_blank=False,
+                                )
+                                with Horizontal(classes="agent-controls-row"):
+                                    yield Button("Open OB", id="btn-open-ob")
+                                    yield Button("Close OB", id="btn-close-ob", variant="error")
+                                with Horizontal(classes="agent-controls-row"):
+                                    yield Button("Open TX", id="btn-open-tx")
+                                    yield Button("Close TX", id="btn-close-tx", variant="error")
             with TabPane("Pipeline [F2]", id="tab-pipeline"):
                 with Vertical(classes="tab-pane-content"):
-                    yield Label("Intents (original + routed) · Fees · Transfers · Invoices")
-                    yield Static(
-                        "[dim]Focus log → ↑/↓ move line · Shift+↑/↓ extend · "
-                        "Ctrl+A all · Esc clear · Ctrl+C copy selection[/]",
-                        classes="log-hint",
-                    )
-                    yield SelectableRichLog(id="pipeline-log", highlight=True, markup=True, auto_scroll=True)
-                    yield Label("── Detail (selected row) ──")
-                    yield Static("(no row selected)", id="pipeline-detail",
-                                 classes="row-detail-pane")
+                    yield Label("Intents (original + routed) · Fees · Transfers · Invoices",
+                                classes="section-label")
+                    yield self._log_hint()
+                    yield SelectableRichLog(id="pipeline-log", highlight=True, markup=True,
+                                            auto_scroll=True)
+                    yield Label("── Detail (selected row) ──", classes="section-label")
+                    yield self._detail_pane("pipeline-detail")
+            # Spec 60 §Section layout: Books = Ledgers, Movements.
             with TabPane("Books [F3]", id="tab-books"):
                 with Vertical(classes="tab-pane-content"):
-                    yield Label("[bold]Ledger hierarchy[/] — balances and paths per product")
-                    yield Static("(no postings yet)", id="books-tree")
-                    yield Label("── Posting movements ──")
-                    yield Static(
-                        "[dim]Focus log → ↑/↓ move line · Shift+↑/↓ extend · "
-                        "Ctrl+A all · Esc clear · Ctrl+C copy selection[/]",
-                        classes="log-hint",
-                    )
-                    yield SelectableRichLog(id="books-log", highlight=True, markup=True, auto_scroll=True)
-                    yield Label("── Detail (selected row) ──")
-                    yield Static("(no row selected)", id="books-detail",
-                                 classes="row-detail-pane")
+                    with TabbedContent(id="books-subtabs", initial="books-ledgers",
+                                       classes="subtabs"):
+                        with TabPane("Ledgers", id="books-ledgers"):
+                            with Vertical(classes="subtab-content"):
+                                with Horizontal(classes="scope-row"):
+                                    yield Select(
+                                        options=[("All", SCOPE_ALL)],
+                                        prompt="Product",
+                                        id="books-scope-select",
+                                        allow_blank=False,
+                                    )
+                                with VerticalScroll(classes="tree-scroll"):
+                                    yield Static("(no postings yet)", id="books-tree")
+                        with TabPane("Movements", id="books-movements"):
+                            with Vertical(classes="subtab-content"):
+                                yield self._log_hint()
+                                yield SelectableRichLog(id="books-log", highlight=True,
+                                                        markup=True, auto_scroll=True)
+                                yield Label("── Detail (selected row) ──",
+                                            classes="section-label")
+                                yield self._detail_pane("books-detail")
+            # Spec 60 §Section layout: Accounts = Balances, Movements.
             with TabPane("Accounts [F4]", id="tab-accounts"):
                 with Vertical(classes="tab-pane-content"):
-                    yield Label("[bold]Value-container hierarchy[/] — funds by owner/product")
-                    yield Static("(no transfers yet)", id="accounts-tree")
-                    yield Label("── Container movements ──")
-                    yield Static(
-                        "[dim]Focus log → ↑/↓ move line · Shift+↑/↓ extend · "
-                        "Ctrl+A all · Esc clear · Ctrl+C copy selection[/]",
-                        classes="log-hint",
-                    )
-                    yield SelectableRichLog(id="accounts-log", highlight=True, markup=True, auto_scroll=True)
-                    yield Label("── Detail (selected row) ──")
-                    yield Static("(no row selected)", id="accounts-detail",
-                                 classes="row-detail-pane")
+                    with TabbedContent(id="accounts-subtabs", initial="accounts-balances",
+                                       classes="subtabs"):
+                        with TabPane("Balances", id="accounts-balances"):
+                            with Vertical(classes="subtab-content"):
+                                with Horizontal(classes="scope-row"):
+                                    yield Select(
+                                        options=[("All", SCOPE_ALL)],
+                                        prompt="Product",
+                                        id="accounts-scope-select",
+                                        allow_blank=False,
+                                    )
+                                    yield Select(
+                                        options=[("All Pops", SCOPE_ALL)],
+                                        prompt="Pop",
+                                        id="accounts-pop-select",
+                                        allow_blank=False,
+                                    )
+                                with VerticalScroll(classes="tree-scroll"):
+                                    yield Static("(no transfers yet)", id="accounts-tree")
+                        with TabPane("Movements", id="accounts-movements"):
+                            with Vertical(classes="subtab-content"):
+                                yield self._log_hint()
+                                yield SelectableRichLog(id="accounts-log", highlight=True,
+                                                        markup=True, auto_scroll=True)
+                                yield Label("── Detail (selected row) ──",
+                                            classes="section-label")
+                                yield self._detail_pane("accounts-detail")
             # Spec 60 §View E — Obligations (agent-scoped invoices + demands).
             with TabPane("Obligations [F5]", id="tab-obligations"):
                 with Vertical(classes="tab-pane-content"):
-                    yield Label("[bold]Agent-scoped obligations[/] — creditor/debtor perspectives, issued/received queues")
+                    yield Label("[bold]Agent-scoped obligations[/] — creditor/debtor "
+                                "perspectives, issued/received queues",
+                                classes="section-label")
                     with Horizontal(classes="obligations-controls-row"):
                         yield Select(
-                            options=[("(no agent)", "__none__")],
+                            options=[("(no agent)", SCOPE_NONE)],
                             prompt="Agent",
                             id="obligations-agent-select",
                             allow_blank=False,
@@ -465,14 +697,17 @@ class MogulApp(App):
                             value="issued",
                             allow_blank=False,
                         )
-                    yield Label("── Invoices (fee + settlement_demand) ──")
+                    yield Static(
+                        f"[dim]Invoices (fee + settlement_demand) · open obligations are "
+                        f"kept until closed · closed ones: {_e(self._window_note())}[/]",
+                        classes="window-note",
+                    )
                     # Spec 60 §View E + spec 73 §R6: scrollable list of
                     # rows with selected-row highlight; status color tags.
                     # Buttons stay disabled until a payable entity is selected.
                     yield ListView(id="obligations-list", classes="obligations-list")
-                    yield Label("── Selected entity actions ──")
                     yield Static(
-                        "[dim]Use ↑/↓ in the list to select; non-payable "
+                        "[dim]Use ↑/↓ + Enter in the list to select; non-payable "
                         "entities keep payment actions disabled.[/]",
                         id="obligations-selection-hint",
                     )
@@ -483,28 +718,29 @@ class MogulApp(App):
                                      variant="warning", disabled=True)
                         yield Button("Release Hold", id="btn-release-hold",
                                      variant="primary", disabled=True)
-                    yield Label("Selected entity:")
-                    yield Static("(none)", id="obligations-selected-entity")
+                    yield Label("── Detail (selected invoice) ──", classes="section-label")
+                    yield self._detail_pane("obligations-detail")
             # Spec 60 §View F — Messages (operator attention queue).
             with TabPane("Messages [F6]", id="tab-messages"):
                 with Vertical(classes="tab-pane-content"):
-                    yield Label("[bold]Operator Messages[/] — informational; actions are entity-bound in Obligations")
+                    yield Label("[bold]Operator Messages[/] — informational; actions are "
+                                "entity-bound in Obligations", classes="section-label")
                     with Horizontal(classes="messages-filters-row"):
                         yield Select(
-                            options=[("All", "__all__"),
+                            options=[("All", SCOPE_ALL),
                                      ("info", "info"),
                                      ("warning", "warning"),
                                      ("critical", "critical")],
                             prompt="Severity",
                             id="messages-severity-select",
-                            value="__all__",
+                            value=SCOPE_ALL,
                             allow_blank=False,
                         )
                         yield Select(
-                            options=[("All agents", "__all__")],
+                            options=[("All agents", SCOPE_ALL)],
                             prompt="Agent",
                             id="messages-agent-select",
-                            value="__all__",
+                            value=SCOPE_ALL,
                             allow_blank=False,
                         )
                         yield Select(
@@ -514,6 +750,11 @@ class MogulApp(App):
                             value="all",
                             allow_blank=False,
                         )
+                    yield Static(
+                        f"[dim]Unread messages are kept until read · read ones: "
+                        f"{_e(self._window_note())}[/]",
+                        classes="window-note",
+                    )
                     yield ListView(id="messages-list")
                     with Horizontal(classes="messages-actions-row"):
                         # Spec 73 §R7: controls are selection-scoped + disabled
@@ -523,15 +764,16 @@ class MogulApp(App):
                                      variant="primary", disabled=True)
                         yield Button("Open in Obligations", id="btn-messages-drill",
                                      variant="success", disabled=True)
+                    yield Label("── Detail (selected message) ──", classes="section-label")
+                    yield self._detail_pane("messages-detail")
             with TabPane("Logs [F7]", id="tab-logs"):
                 with Vertical(classes="tab-pane-content"):
-                    yield Label("── Recent Events ──")
-                    yield Static(
-                        "[dim]Focus log → ↑/↓ move line · Shift+↑/↓ extend · "
-                        "Ctrl+A all · Esc clear · Ctrl+C copy selection[/]",
-                        classes="log-hint",
-                    )
-                    yield SelectableRichLog(id="event-log", highlight=True, markup=True, auto_scroll=True)
+                    yield Label("── Recent Events ──", classes="section-label")
+                    yield self._log_hint()
+                    yield SelectableRichLog(id="event-log", highlight=True, markup=True,
+                                            auto_scroll=True)
+                    yield Label("── Detail (selected row) ──", classes="section-label")
+                    yield self._detail_pane("event-detail")
         yield Footer()
 
     def on_mount(self) -> None:
@@ -604,7 +846,7 @@ class MogulApp(App):
                             self._last_tick_id = None
                             self._reset_world_state("reconnected_after_server_shutdown")
                         self._log_line(
-                            f"[green]SSE connected[/] ({self.base_url}/events)"
+                            f"[green]SSE connected[/] ({_e(self.base_url)}/events)"
                             + (" after manual reconnect" if manual else "")
                         )
                         # Refresh run_mode/tick_id/etc from the new server — otherwise
@@ -627,9 +869,9 @@ class MogulApp(App):
                 if manual:
                     # Spec 52 §Manual reconnect: each manual request and its
                     # outcome, including the failure reason, is logged.
-                    self._log_line(f"[red]reconnect failed[/]: {exc!r}")
+                    self._log_line(f"[red]reconnect failed[/]: {_e(repr(exc))}")
                 elif not self._server_shutdown_received:
-                    self._log_line(f"[red]SSE error: {exc}[/]")
+                    self._log_line(f"[red]SSE error: {_e(exc)}[/]")
                 # else — spec 52 §Shutdown: close after a received
                 # `server_shutdown` is an expected lifecycle transition; do NOT
                 # render a transport error. Banner already reflects shutdown.
@@ -732,11 +974,11 @@ class MogulApp(App):
                 amt = f"{float(value['amount']):,.{self._amount_scale_dp}f}"
             except (TypeError, ValueError):
                 amt = str(value["amount"])
-            return f"{amt} {ccy}".rstrip()
+            return _e(f"{amt} {ccy}".rstrip())
         try:
             return f"{float(value):,.{self._amount_scale_dp}f}"
         except (TypeError, ValueError):
-            return str(value)
+            return _e(value)
 
     @staticmethod
     def _format_ms(ms: float) -> str:
@@ -754,29 +996,103 @@ class MogulApp(App):
     def _ts() -> str:
         return datetime.now().strftime("%H:%M:%S.%f")[:-3]
 
-    def _log_line(self, markup: str) -> None:
-        try:
-            self.query_one("#event-log", RichLog).write(f"[dim]{self._ts()}[/] {markup}")
-        except Exception:
-            pass
+    # ------------------------------------------------------------------ windowed logs (spec 60 §TUI history window)
 
-    def _log_pipeline(self, markup: str) -> None:
-        try:
-            self.query_one("#pipeline-log", RichLog).write(f"[dim]{self._ts()}[/] {markup}")
-        except Exception:
-            pass
+    def _entry_tick(self, data: dict | None) -> int:
+        """The tick a line belongs to: its payload's tick_id, else the tick
+        that was current when it was written."""
+        if isinstance(data, dict):
+            tick = data.get("tick_id")
+            if isinstance(tick, int) and not isinstance(tick, bool):
+                return tick
+        return self._current_tick
 
-    def _log_books(self, markup: str) -> None:
+    def _write_log(self, log_id: str, markup: str,
+                   event: str | None = None, data: dict | None = None) -> None:
+        """Write one line to a windowed log and record its payload entry in
+        lock-step. A stream event line carries the event name and payload; a
+        client notice carries the plain line text. Enforces the line cap."""
+        entries = self._log_payloads[log_id]
+        line = f"[dim]{self._ts()}[/] {markup}"
+        if event is not None:
+            entry = {"event": event, "data": data if data is not None else {},
+                     "tick": self._entry_tick(data)}
+        else:
+            entry = {"event": None, "text": Text.from_markup(line).plain,
+                     "tick": self._current_tick}
+        entries.append(entry)
         try:
-            self.query_one("#books-log", RichLog).write(f"[dim]{self._ts()}[/] {markup}")
+            log = self.query_one(f"#{log_id}", SelectableRichLog)
         except Exception:
-            pass
+            # No widget (early mount): keep the entries aligned with nothing.
+            entries.pop()
+            return
+        log.write(line)
+        excess = len(entries) - self.history_max_lines
+        if excess > 0:
+            self._drop_log_lines(log_id, excess)
 
-    def _log_accounts(self, markup: str) -> None:
+    def _drop_log_lines(self, log_id: str, count: int) -> None:
+        """Drop the oldest `count` lines of a log and their payload entries.
+        The payloads move first so the cursor shift the widget performs reads
+        the right entry (spec 60 §Selection follows the line)."""
+        if count <= 0:
+            return
+        entries = self._log_payloads[log_id]
+        count = min(count, len(entries))
+        del entries[:count]
         try:
-            self.query_one("#accounts-log", RichLog).write(f"[dim]{self._ts()}[/] {markup}")
+            log = self.query_one(f"#{log_id}", SelectableRichLog)
         except Exception:
-            pass
+            return
+        log.drop_oldest(count)
+
+    def _trim_history(self, committed_tick: int) -> None:
+        """Spec 60 §Window: when tick T commits, drop every windowed entry of
+        a tick <= T - N. Open obligations and unread messages are exempt."""
+        cutoff = committed_tick - self.history_ticks
+        for log_id in self.LOG_IDS:
+            entries = self._log_payloads[log_id]
+            n = 0
+            while n < len(entries) and entries[n]["tick"] <= cutoff:
+                n += 1
+            if n:
+                self._drop_log_lines(log_id, n)
+        # Closed obligations belong to the tick that closed them.
+        dropped_invoice = False
+        for inv_id, closed_tick in list(self._invoice_closed_tick.items()):
+            if closed_tick <= cutoff:
+                self._invoices.pop(inv_id, None)
+                self._resolutions.pop(inv_id, None)
+                del self._invoice_closed_tick[inv_id]
+                dropped_invoice = True
+                if (self._obligations_selected_entity is not None
+                        and self._obligations_selected_entity[1] == inv_id):
+                    self._obligations_selected_entity = None
+        if dropped_invoice:
+            self._dirty.add("obligations")
+        # Read messages belong to the tick they arrived in.
+        kept = [m for m in self._messages
+                if not (m.get("read") and m.get("_tick", 0) <= cutoff)]
+        if len(kept) != len(self._messages):
+            self._messages = kept
+            self._dirty.add("messages")
+            if self._messages_selected_id is not None and not any(
+                    m.get("message_id") == self._messages_selected_id for m in kept):
+                self._messages_selected_id = None
+
+    def _log_line(self, markup: str, event: str | None = None,
+                  data: dict | None = None) -> None:
+        self._write_log("event-log", markup, event, data)
+
+    def _log_pipeline(self, markup: str, event: str, data: dict) -> None:
+        self._write_log("pipeline-log", markup, event, data)
+
+    def _log_books(self, markup: str, event: str, data: dict) -> None:
+        self._write_log("books-log", markup, event, data)
+
+    def _log_accounts(self, markup: str, event: str, data: dict) -> None:
+        self._write_log("accounts-log", markup, event, data)
 
     def _set_banner(self, message: str) -> None:
         try:
@@ -830,12 +1146,24 @@ class MogulApp(App):
     def on_server_event(self, envelope: dict) -> None:
         event_type = envelope.get("event", "")
         data = envelope.get("data", {})
+        if not isinstance(data, dict):
+            data = {}
 
         if event_type == "state_snapshot":
             self._apply_snapshot(data)
             return
 
         status = self.query_one("#status", StatusBar)
+
+        def log(markup: str) -> None:
+            # Spec 60 §Selected-row detail: a Logs line that came from a
+            # stream event shows the event name and every payload field.
+            self._log_line(markup, event_type, data)
+
+        tick_in_payload = data.get("tick_id")
+        if isinstance(tick_in_payload, int) and not isinstance(tick_in_payload, bool):
+            if event_type in ("tick_intake_window_opened", "tick_committed"):
+                self._current_tick = tick_in_payload
 
         if event_type == "tick_committed":
             self._in_intake = False
@@ -847,9 +1175,10 @@ class MogulApp(App):
                 # Roll forward the date display immediately on tick commit so the
                 # status bar doesn't lag a tick behind.
                 status.simulation_date = sim_date
-            date_str = f" [{sim_date}]" if sim_date else ""
-            self._log_line(
-                f"[cyan]tick_committed[/] T{tick}{date_str} "
+            date_str = f" [{_e(sim_date)}]" if sim_date else ""
+            self._last_tick_summary = data
+            log(
+                f"[cyan]tick_committed[/] T{_e(tick)}{date_str} "
                 f"ob_acc={self._fmt_count(data.get('onboard_accepted', 0))} "
                 f"tx_ok={self._fmt_count(data.get('transact_succeeded', 0))} "
                 f"amt={self._fmt_amount(data.get('transact_amount', 0))} "
@@ -862,6 +1191,9 @@ class MogulApp(App):
                    if "absorbed_amount" in data else "")
                 + f"proc_remaining={self._format_ms(self._inter_tick_wait_ms)}"
             )
+            # Spec 60 §Window: when tick T commits, drop entries of ticks <= T - N.
+            if isinstance(tick_in_payload, int) and not isinstance(tick_in_payload, bool):
+                self._trim_history(tick_in_payload)
         elif event_type == "tick_intake_window_opened":
             self._in_intake = True
             self._intake_countdown_start = time.monotonic()
@@ -872,32 +1204,33 @@ class MogulApp(App):
             # The engine is clearly running if it is opening intake windows.
             if status.run_mode in ("paused", "idle"):
                 status.run_mode = "running"
-            self._log_line(f"[dim]intake_opened[/] T{data.get('tick_id')}")
+            log(f"[dim]intake_opened[/] T{_e(data.get('tick_id'))}")
         elif event_type == "tick_intake_window_closed":
             self._in_intake = False
             status.intake_open = False
-            self._log_line(f"[dim]intake_closed[/] T{data.get('tick_id')}")
+            log(f"[dim]intake_closed[/] T{_e(data.get('tick_id'))}")
         elif event_type == "pause_requested":
             status.run_mode = "pause_pending"
-            self._log_line(
-                f"[yellow]pause_requested[/] T{data.get('tick_id')} "
+            log(
+                f"[yellow]pause_requested[/] T{_e(data.get('tick_id'))} "
                 f"(pause_after_commit)"
             )
         elif event_type == "pause_cancelled":
             # ADR 0004 §5: leave the pause-pending presentation on the event
             # rather than waiting for the next post-commit snapshot.
             status.run_mode = "running"
-            self._log_line(
-                f"[green]pause_cancelled[/] T{data.get('tick_id')} "
+            log(
+                f"[green]pause_cancelled[/] T{_e(data.get('tick_id'))} "
                 f"(resumed continuous play)"
             )
         elif event_type == "command_ack":
-            cid = data.get("command_id", "")[:8]
+            cid = str(data.get("command_id", ""))[:8]
             accepted = data.get("accepted")
             target = data.get("target_tick")
             color = "green" if accepted else "red"
-            self._log_line(
-                f"[{color}]command_ack[/] {cid}... accepted={accepted} target_tick={target}"
+            log(
+                f"[{color}]command_ack[/] {_e(cid)}... accepted={_e(accepted)} "
+                f"target_tick={_e(target)}"
             )
             # `#ack-label` is a Static (see compose()); query with the correct
             # type. Guard the update so a missing/mismatched widget never
@@ -905,7 +1238,7 @@ class MogulApp(App):
             # "SSE error: ..." transport-error line per spec 52 §Shutdown).
             try:
                 self.query_one("#ack-label", Static).update(
-                    f"ACK: {'OK' if accepted else 'REJECTED'} T{target}"
+                    f"ACK: {'OK' if accepted else 'REJECTED'} T{_e(target)}"
                 )
             except Exception:
                 pass
@@ -923,159 +1256,189 @@ class MogulApp(App):
             # Spec 60 §View A additions, Stage 5: a Load line names the funding
             # rail it is addressed to; a spend line shows its need.
             kind = data.get("intent_kind") or atype
-            target = (f" at={data.get('vendor_id')}/{data.get('product_id')}"
+            target = (f" at={_e(data.get('vendor_id'))}/{_e(data.get('product_id'))}"
                       if data.get("product_id") else "")
-            need = (f" need={data.get('category')}/{data.get('presence')}/{data.get('geography')}"
+            need = (f" need={_e(data.get('category'))}/{_e(data.get('presence'))}/"
+                    f"{_e(data.get('geography'))}"
                     if data.get("category") else "")
-            self._log_line(
-                f"[{color}]{kind}[/] T{data.get('tick_id')} "
-                f"pop={data.get('pop_id')}{target}{need} {detail} [{data.get('reason_code')}]"
+            log(
+                f"[{color}]{_e(kind)}[/] T{_e(data.get('tick_id'))} "
+                f"pop={_e(data.get('pop_id'))}{target}{need} {detail} "
+                f"{_e('[' + str(data.get('reason_code')) + ']')}"
             )
         elif event_type == "tick_user_inputs_processed":
             n = data.get("command_count", 0)
             if n:
-                self._log_line(f"[magenta]inputs_processed[/] T{data.get('tick_id')} commands={n}")
+                log(f"[magenta]inputs_processed[/] T{_e(data.get('tick_id'))} commands={_e(n)}")
         # ---- Pipeline tab events (spec 52 §Pipeline observability) ----
         elif event_type == "transaction_intent_event":
-            self._log_payloads["pipeline-log"].append({"event": event_type, "data": data})
             stage = data.get("intent_stage", "routed_outgoing")
             root = data.get("root_intent_id", data.get("intent_id"))
             # Spec 52 §Stage 2: message kind (financial / authorization /
             # clearing) tells a purchase authorization from its clearing.
             kind = data.get("message_kind")
-            kind_tag = f" kind={kind}" if kind else ""
+            kind_tag = f" kind={_e(kind)}" if kind else ""
             # Spec 60 §View A additions, Stage 5: a spend line shows category,
             # presence and geography, and the MCC once the channel has coded it.
             if data.get("category"):
-                kind_tag += (f" need={data.get('category')}/{data.get('presence')}/"
-                             f"{data.get('geography')}")
+                kind_tag += (f" need={_e(data.get('category'))}/{_e(data.get('presence'))}/"
+                             f"{_e(data.get('geography'))}")
             if data.get("mcc"):
-                kind_tag += f" mcc={data.get('mcc')} 3ds={data.get('threeds_rate')}"
+                kind_tag += f" mcc={_e(data.get('mcc'))} 3ds={_e(data.get('threeds_rate'))}"
             # Spec 33 §Transaction-intent log visibility: show original_incoming
             # and routed_outgoing distinctly, with shared root_intent_id column.
             if stage == "original_incoming":
                 self._log_pipeline(
-                    f"[bold cyan]intent[original][/] T{data.get('tick_id')} "
-                    f"prof={data.get('pipeline_profile_id')} "
-                    f"id={data.get('intent_id')}{kind_tag} root={root} "
-                    f"src={data.get('product_id')} "
-                    f"n={data.get('txn_count')} amt={self._fmt_amount(data.get('amount'))}"
+                    f"[bold cyan]intent\\[original][/] T{_e(data.get('tick_id'))} "
+                    f"prof={_e(data.get('pipeline_profile_id'))} "
+                    f"id={_e(data.get('intent_id'))}{kind_tag} root={_e(root)} "
+                    f"src={_e(data.get('product_id'))} "
+                    f"n={_e(data.get('txn_count'))} amt={self._fmt_amount(data.get('amount'))}",
+                    event_type, data,
                 )
             else:
-                status = data.get("status", "executed")
+                status_s = data.get("status", "executed")
                 reason = data.get("reason_code", "OK")
-                color = "cyan" if status == "executed" else "red"
+                color = "cyan" if status_s == "executed" else "red"
                 self._log_pipeline(
-                    f"[{color}]intent[routed/{status}][/] T{data.get('tick_id')} "
-                    f"prof={data.get('pipeline_profile_id')} "
-                    f"id={data.get('intent_id')}{kind_tag} root={root} "
-                    f"src={data.get('product_id')} -> {data.get('destination_role')} "
-                    f"({data.get('destination_product_id')}) "
-                    f"n={data.get('txn_count')} amt={self._fmt_amount(data.get('amount'))} "
-                    f"vd={data.get('value_date_policy')}={data.get('resolved_value_date')} "
-                    f"reason={reason}"
+                    f"[{color}]intent\\[routed/{_e(status_s)}][/] T{_e(data.get('tick_id'))} "
+                    f"prof={_e(data.get('pipeline_profile_id'))} "
+                    f"id={_e(data.get('intent_id'))}{kind_tag} root={_e(root)} "
+                    f"src={_e(data.get('product_id'))} -> {_e(data.get('destination_role'))} "
+                    f"({_e(data.get('destination_product_id'))}) "
+                    f"n={_e(data.get('txn_count'))} amt={self._fmt_amount(data.get('amount'))} "
+                    f"vd={_e(data.get('value_date_policy'))}={_e(data.get('resolved_value_date'))} "
+                    f"reason={_e(reason)}",
+                    event_type, data,
                 )
         elif event_type == "fee_accrual_event":
-            self._log_payloads["pipeline-log"].append({"event": event_type, "data": data})
             self._log_pipeline(
-                f"[yellow]fee[/] T{data.get('tick_id')} prof={data.get('pipeline_profile_id')} "
-                f"id={data.get('fee_id')} trig={data.get('trigger_id')} "
-                f"prod={data.get('product_id')} bene={data.get('beneficiary_role')}/"
-                f"{data.get('beneficiary_product_id')} "
+                f"[yellow]fee[/] T{_e(data.get('tick_id'))} prof={_e(data.get('pipeline_profile_id'))} "
+                f"id={_e(data.get('fee_id'))} trig={_e(data.get('trigger_id'))} "
+                f"prod={_e(data.get('product_id'))} bene={_e(data.get('beneficiary_role'))}/"
+                f"{_e(data.get('beneficiary_product_id'))} "
                 f"fixed={self._fmt_amount(data.get('fixed_component'))} "
                 f"pct={self._fmt_amount(data.get('percent_component'))} "
                 f"total={self._fmt_amount(data.get('fee_amount'))} "
-                f"due={data.get('settlement_due_date')} status={data.get('status')}"
+                f"due={_e(data.get('settlement_due_date'))} status={_e(data.get('status'))}",
+                event_type, data,
             )
         elif event_type == "value_transfer_event":
-            self._log_payloads["accounts-log"].append({"event": event_type, "data": data})
             # Spec 60 §View D — Accounts: value-container movements.
             self._log_accounts(
-                f"[green]xfer[/] T{data.get('tick_id')} prof={data.get('pipeline_profile_id')} "
-                f"id={data.get('transfer_id')} trig={data.get('trigger_id')} "
-                f"{data.get('source_container_path')} -> {data.get('destination_container_path')} "
-                f"amt={self._fmt_amount(data.get('amount'))} status={data.get('status')}"
+                f"[green]xfer[/] T{_e(data.get('tick_id'))} prof={_e(data.get('pipeline_profile_id'))} "
+                f"id={_e(data.get('transfer_id'))} trig={_e(data.get('trigger_id'))} "
+                f"{_e(data.get('source_container_path'))} -> "
+                f"{_e(data.get('destination_container_path'))} "
+                f"amt={self._fmt_amount(data.get('amount'))} status={_e(data.get('status'))}",
+                event_type, data,
             )
             self._record_account_movement(data)
         elif event_type == "invoice_transaction_event":
-            # v4: route to obligations state, pipeline log, and books log.
-            self._log_payloads["pipeline-log"].append({"event": event_type, "data": data})
-            self._invoices[data["invoice_id"]] = data
+            # v4: route to obligations state and pipeline log.
+            inv_id = data.get("invoice_id")
+            if inv_id is not None:
+                self._invoices[inv_id] = data
+                if not data.get("payable", True):
+                    # Spec 60 §Open obligation: a non-payable invoice is closed
+                    # at its issue tick.
+                    self._invoice_closed_tick[inv_id] = self._entry_tick(data)
+                elif inv_id in self._resolutions and \
+                        self._resolutions[inv_id].get("final_status") == "paid":
+                    self._invoice_closed_tick[inv_id] = self._entry_tick(self._resolutions[inv_id])
+                else:
+                    self._invoice_closed_tick.pop(inv_id, None)
             self._log_pipeline(
-                f"[bold yellow]invoice[/] T{data.get('tick_id')} "
-                f"date={data.get('simulation_date')} "
-                f"id={data.get('invoice_id')} category={data.get('invoice_category', 'fee')} "
+                f"[bold yellow]invoice[/] T{_e(data.get('tick_id'))} "
+                f"date={_e(data.get('simulation_date'))} "
+                f"id={_e(data.get('invoice_id'))} category={_e(data.get('invoice_category', 'fee'))} "
                 f"amt={self._fmt_amount(data.get('amount'))} "
-                f"payable={data.get('payable', True)} status={data.get('status')}"
+                f"payable={_e(data.get('payable', True))} status={_e(data.get('status'))}",
+                event_type, data,
             )
-            self._refresh_obligations()
+            self._dirty.add("obligations")
         # ---- Books tab events (spec 60 §View C — ledger hierarchy) ----
         elif event_type == "posting_entry_event":
-            self._log_payloads["books-log"].append({"event": event_type, "data": data})
             self._log_books(
-                f"[cyan]post[/] T{data.get('tick_id')} prof={data.get('pipeline_profile_id')} "
-                f"id={data.get('posting_id')} trig={data.get('trigger_id')} "
-                f"{data.get('source_ledger_path')} -> {data.get('destination_ledger_path')} "
-                f"amt={data.get('amount')} "
-                f"vd={data.get('value_date_policy')}={data.get('resolved_value_date')}"
+                f"[cyan]post[/] T{_e(data.get('tick_id'))} prof={_e(data.get('pipeline_profile_id'))} "
+                f"id={_e(data.get('posting_id'))} trig={_e(data.get('trigger_id'))} "
+                f"{_e(data.get('source_ledger_path'))} -> {_e(data.get('destination_ledger_path'))} "
+                f"amt={self._fmt_amount(data.get('amount'))} "
+                f"vd={_e(data.get('value_date_policy'))}={_e(data.get('resolved_value_date'))}",
+                event_type, data,
             )
             self._record_book_movement(data)
         elif event_type == "settlement_resolution_event":
             # v4: route to obligations state + books log.
-            self._log_payloads["books-log"].append({"event": event_type, "data": data})
-            self._resolutions[data["invoice_id"]] = data
+            inv_id = data.get("invoice_id")
+            if inv_id is not None:
+                self._resolutions[inv_id] = data
+                if data.get("final_status") == "paid":
+                    # Spec 60 §Open obligation: closed by the paid settlement,
+                    # at that settlement's tick.
+                    self._invoice_closed_tick[inv_id] = self._entry_tick(data)
             self._log_books(
-                f"[bold green]settle[/] T{data.get('tick_id')} inv={data.get('invoice_id')} "
-                f"category={data.get('invoice_category', 'fee')} "
-                f"mode={data.get('mode')} "
+                f"[bold green]settle[/] T{_e(data.get('tick_id'))} inv={_e(data.get('invoice_id'))} "
+                f"category={_e(data.get('invoice_category', 'fee'))} "
+                f"mode={_e(data.get('mode'))} "
                 f"settled={self._fmt_amount(data.get('settled_amount'))} "
                 f"residual={self._fmt_amount(data.get('residual_amount'))} "
-                f"final={data.get('final_status')}"
+                f"final={_e(data.get('final_status'))}",
+                event_type, data,
             )
-            self._refresh_obligations()
+            self._dirty.add("obligations")
         elif event_type == "settlement_demand_event":
-            # Keep `_log_payloads["pipeline-log"]` in lock-step with the rendered
-            # log lines so detail-pane selection stays aligned: every line we
-            # write here MUST have a matching payload entry, otherwise cursor
-            # rows past this point fall off the end of the payload list and
-            # the detail pane silently renders "(no row selected)".
-            self._log_payloads["pipeline-log"].append({"event": event_type, "data": data})
             self._log_pipeline(
-                f"[magenta]demand[/] {data.get('settlement_demand_id')} "
-                f"{data.get('creditor_agent_id')} <- {data.get('debtor_agent_id')} "
-                f"amt={self._fmt_amount(data.get('amount'))}"
+                f"[magenta]demand[/] T{_e(data.get('tick_id'))} {_e(data.get('settlement_demand_id'))} "
+                f"{_e(data.get('creditor_agent_id'))} <- {_e(data.get('debtor_agent_id'))} "
+                f"amt={self._fmt_amount(data.get('amount'))}",
+                event_type, data,
             )
         elif event_type == "operator_message_event":
             msg = dict(data)
             msg.setdefault("read", False)
+            msg["_tick"] = self._entry_tick(data)
             self._messages.append(msg)
+            # Spec 60 §Unread message: never dropped by the window, bounded by
+            # the line cap only, oldest first.
+            excess = len(self._messages) - self.history_max_lines
+            if excess > 0:
+                dropped = self._messages[:excess]
+                del self._messages[:excess]
+                if self._messages_selected_id is not None and any(
+                        m.get("message_id") == self._messages_selected_id for m in dropped):
+                    self._messages_selected_id = None
             severity = msg.get("severity", "info")
             color = {"info": "cyan", "warning": "yellow", "critical": "red"}.get(severity, "cyan")
-            self._log_line(
-                f"[{color}]msg/{severity}[/] {msg.get('message_type')} "
-                f"agent={msg.get('agent_id')} entity="
-                f"{msg.get('invoice_id') or msg.get('settlement_demand_id') or '-'}"
+            log(
+                f"[{color}]msg/{_e(severity)}[/] {_e(msg.get('message_type'))} "
+                f"agent={_e(msg.get('agent_id'))} entity="
+                f"{_e(msg.get('invoice_id') or msg.get('settlement_demand_id') or '-')}"
             )
-            self._refresh_messages()
+            self._dirty.add("messages")
         elif event_type == "operator_action_ack_event":
-            self._log_line(
-                f"[cyan]action_ack[/] {data.get('action')} "
-                f"{data.get('entity_type')}={data.get('entity_id')} "
-                f"accepted={data.get('accepted')}"
+            log(
+                f"[cyan]action_ack[/] {_e(data.get('action'))} "
+                f"{_e(data.get('entity_type'))}={_e(data.get('entity_id'))} "
+                f"accepted={_e(data.get('accepted'))}"
             )
+            # Spec 60 §Once per tick: an operator action refreshes the
+            # affected block at once.
+            self._dirty.add("obligations")
+            self._flush_dirty({"obligations"})
         elif event_type == "world_restarting":
             gen = data.get("world_generation")
             reason = data.get("reason", "unknown")
             self._set_banner(f"⟳  World restarting (generation {gen}, reason: {reason})...")
-            self._log_line(f"[magenta]world_restarting[/] gen={gen} reason={reason}")
+            log(f"[magenta]world_restarting[/] gen={_e(gen)} reason={_e(reason)}")
             status.run_mode = "restarting"
         elif event_type == "world_restarted":
             gen = data.get("world_generation")
             self._set_banner("")
-            self._log_line(f"[green]world_restarted[/] gen={gen} tick={data.get('tick_id')}")
             # Full reset — drop ALL accumulated state (counters, logs, queues,
             # detail panes) so the new world doesn't carry stale data forward.
             self._reset_world_state(reason=f"world_restarted gen={gen}")
+            log(f"[green]world_restarted[/] gen={_e(gen)} tick={_e(data.get('tick_id'))}")
             snap = data.get("snapshot")
             if snap:
                 self._apply_snapshot(snap)
@@ -1084,9 +1447,9 @@ class MogulApp(App):
             reason = data.get("rejection_reason", "unknown")
             codes = data.get("error_codes", [])
             self._set_banner("")
-            self._log_line(
-                f"[red]world_restart_failed[/] gen={gen} "
-                f"codes={codes} reason={reason}"
+            log(
+                f"[red]world_restart_failed[/] gen={_e(gen)} "
+                f"codes={_e(codes)} reason={_e(reason)}"
             )
         elif event_type == "speed_changed":
             # Spec 51/52: server-authoritative speed update. Refresh local
@@ -1097,7 +1460,7 @@ class MogulApp(App):
             prev = float(data.get("previous_multiplier", self._speed_multiplier))
             self._speed_multiplier = new_speed
             self._refresh_speed_button()
-            self._log_line(
+            log(
                 f"[cyan]speed_changed[/] {prev:g}× → {new_speed:g}× "
                 f"(intake={self._format_ms(int(data.get('effective_intake_window_ms', 0)))}, "
                 f"tick={self._format_ms(int(data.get('effective_tick_wall_clock_base_ms', 0)))})"
@@ -1116,12 +1479,18 @@ class MogulApp(App):
                 f"will_restart={will_restart}. "
                 f"Reconnect hint: {self._format_ms(reconnect_ms)}"
             )
-            self._log_line(
-                f"[yellow]server_shutdown[/] reason={reason} "
+            log(
+                f"[yellow]server_shutdown[/] reason={_e(reason)} "
                 f"grace={self._format_ms(grace_ms)} "
                 f"reconnect_after={self._format_ms(reconnect_ms)} "
                 f"will_restart={will_restart}"
             )
+        else:
+            # Unknown or new event: still shown in the Logs section with its
+            # payload reachable from the detail pane.
+            log(f"[dim]{_e(event_type or 'event')}[/]")
+
+    # ------------------------------------------------------------------ snapshot
 
     def _apply_snapshot(self, snap: dict) -> None:
         # Detect server / world restart by comparing snapshot identity to the
@@ -1148,6 +1517,9 @@ class MogulApp(App):
             )
         self._last_world_generation = new_gen
         self._last_tick_id = new_tick
+        if isinstance(new_tick, int) and not isinstance(new_tick, bool):
+            self._current_tick = max(self._current_tick, new_tick)
+        self._last_snapshot = snap
 
         status = self.query_one("#status", StatusBar)
         status.tick_id = new_tick
@@ -1174,9 +1546,12 @@ class MogulApp(App):
             self._speed_multiplier = float(snap["speed_multiplier"])
             self._refresh_speed_button()
 
+        mal = snap.get("mal") or {}
+        self._mal_id = mal.get("mal_id") if mal else None
+
         # Spec 52 §Container balance visibility contract + spec 60 §View D:
-        # ingest authoritative container balances and re-render Accounts so
-        # `current_balance` is presented separately from movement-derived net.
+        # ingest authoritative container balances; Accounts is re-rendered
+        # below so `current_balance` is presented separately from movement net.
         containers = snap.get("containers", [])
         if containers:
             new_balances: dict[tuple[str, str, str], dict] = {}
@@ -1184,98 +1559,310 @@ class MogulApp(App):
                 key = (c.get("product_id", ""), c.get("container_ref", ""), c.get("pop_id") or "")
                 new_balances[key] = c
             self._container_balances = new_balances
-            self._render_accounts_tree()
-
-        # Vendor / product info (spec 60 §Numeric presentation: counts as
-        # integers, amounts at configured scale).
-        vendor_lines = []
-        for vid, vdata in snap.get("vendors", {}).items():
-            vendor_lines.append(
-                f"[bold]{vdata['vendor_label']}[/] (operational={vdata['operational']})"
-            )
-            for pid, pdata in vdata.get("products", {}).items():
-                ob_flag = "[green]Y[/]" if pdata["accepting_onboard"] else "[red]N[/]"
-                tx_flag = "[green]Y[/]" if pdata["accepting_transact"] else "[red]N[/]"
-                # Spec 60 §View A additions, Stage 2: authorized and cleared
-                # totals side by side; channel rows show the message pattern
-                # and open authorizations; instrument rows show the held amount.
-                line = (
-                    f"  {pdata['product_label']}  "
-                    f"ob={ob_flag} tx={tx_flag}  "
-                    f"onboarded={self._fmt_count(pdata['onboarded_pop_count'])}  "
-                    f"auth={self._fmt_count(pdata.get('authorized_transact_count', 0))}/"
-                    f"{self._fmt_amount(pdata.get('authorized_transact_amount', 0))}  "
-                    f"cleared={self._fmt_count(pdata['successful_transact_count'])}/"
-                    f"{self._fmt_amount(pdata['successful_transact_amount'])}"
-                )
-                if pdata.get("message_pattern"):
-                    line += (
-                        f"  pattern={pdata['message_pattern']}  "
-                        f"open_auth={self._fmt_count(pdata.get('open_authorization_count', 0))}/"
-                        f"{self._fmt_amount(pdata.get('open_authorization_amount', 0))}  "
-                        f"open_refund={self._fmt_count(pdata.get('open_refund_authorization_count', 0))}/"
-                        f"{self._fmt_amount(pdata.get('open_refund_authorization_amount', 0))}"
-                    )
-                if "customer_balance_amount" in pdata:
-                    line += f"  customer_balance={self._fmt_amount(pdata['customer_balance_amount'])}"
-                if "held_amount" in pdata:
-                    line += f"  held={self._fmt_amount(pdata['held_amount'])}"
-                vendor_lines.append(line)
-        # Spec 60 §View A additions, Stage 4: the MAL (Market At Large) row is
-        # shown apart from the vendor roster, with its population share and
-        # absorbed spend. It has no gates and no drill-down.
-        # Spec 60 §View A additions, Stage 5: the row no longer shows a
-        # population share; MAL competes through share of wallet (shown per
-        # Pop) and holds what it absorbed in its sink container.
-        mal = snap.get("mal")
-        if mal:
-            vendor_lines.append("")
-            vendor_lines.append(
-                f"[bold]{mal.get('mal_label', 'Market At Large')}[/] ({mal.get('mal_id', 'MAL')})  "
-                f"terminal sink, no gates  "
-                f"absorbed={self._fmt_count(mal.get('absorbed_txn_count', 0))}/"
-                f"{self._fmt_amount(mal.get('absorbed_amount', 0))}  "
-                f"tick={self._fmt_count(mal.get('tick_absorbed_txn_count', 0))}/"
-                f"{self._fmt_amount(mal.get('tick_absorbed_amount', 0))}  "
-                f"sink_balance={self._fmt_amount(mal.get('container_balance', 0))}"
-            )
-        self.query_one("#vendor-info", Static).update("\n".join(vendor_lines) or "No vendors")
 
         # Agent-controls target list — rebuild from snapshot so reloads pick up
         # new vendor/product shape (spec 51 §Agent controls requires explicit target).
         self._refresh_agent_targets(snap)
         # v4 Obligations/Messages views reuse the same vendor roster.
         self._refresh_agent_selectors(snap)
-        self._refresh_obligations()
+        # Spec 60 §Scope selectors: built from the snapshot.
+        self._refresh_scope_selects(snap)
 
-        # Pop info
-        pop_lines = []
-        for pid, pdata in snap.get("pops", {}).items():
-            head = (f"[bold]{pdata['pop_label']}[/] "
-                    f"(count={self._fmt_count(pdata['pop_count'])})")
+        # Spec 60 §Once per tick: World blocks, the Books and Accounts
+        # summaries and the Obligations and Messages lists are refreshed on
+        # the post-commit snapshot.
+        self._render_world_summary()
+        self._render_world_agents()
+        self._render_world_pops()
+        self._render_books_tree()
+        self._render_accounts_tree()
+        self._dirty.discard("books")
+        self._dirty.discard("accounts")
+        self._refresh_obligations()
+        self._refresh_messages()
+        self._dirty.clear()
+
+    # ------------------------------------------------------------------ World sub-tabs (spec 60 §What each World sub-tab shows)
+
+    def _mal_row(self, mal: dict) -> str:
+        # Spec 60 §View A additions, Stage 4: the MAL (Market At Large) row is
+        # shown apart from the vendor roster, with its absorbed spend. It has no
+        # gates and no drill-down. Stage 5: the row no longer shows a population
+        # share; MAL competes through share of wallet (shown per Pop) and holds
+        # what it absorbed in its sink container.
+        return (
+            f"[bold]{_e(mal.get('mal_label', 'Market At Large'))}[/] "
+            f"({_e(mal.get('mal_id', 'MAL'))})  "
+            f"terminal sink, no gates  "
+            f"absorbed={self._fmt_count(mal.get('absorbed_txn_count', 0))}/"
+            f"{self._fmt_amount(mal.get('absorbed_amount', 0))}  "
+            f"tick={self._fmt_count(mal.get('tick_absorbed_txn_count', 0))}/"
+            f"{self._fmt_amount(mal.get('tick_absorbed_amount', 0))}  "
+            f"sink_balance={self._fmt_amount(mal.get('container_balance', 0))}"
+        )
+
+    def _update_static(self, widget_id: str, markup_lines: list[str]) -> None:
+        """Update a summary block from markup lines whose payload text has
+        already been escaped; the widget receives a Text so nothing in it is
+        re-parsed as markup."""
+        try:
+            widget = self.query_one(f"#{widget_id}", Static)
+        except Exception:
+            return
+        widget.update(Text.from_markup("\n".join(markup_lines)))
+
+    def _render_world_summary(self) -> None:
+        snap = self._last_snapshot
+        if snap is None:
+            return
+        lines: list[str] = []
+        # Simulation context (spec 60 §View A).
+        lines.append("[bold]Simulation context[/]")
+        lines.append(
+            f"  tick={_e(snap.get('tick_id', 0))}  date={_e(snap.get('simulation_date') or '-')}  "
+            f"mode={_e(snap.get('run_mode', snap.get('engine_state', 'idle')))}  "
+            f"speed={_e(snap.get('speed_multiplier', 1.0))}×  "
+            f"currency={_e(snap.get('default_currency') or '-')}  "
+            f"gen={_e(snap.get('world_generation', 0))}"
+        )
+        # World totals the snapshot supports.
+        pops = snap.get("pops", {}) or {}
+        vendors = snap.get("vendors", {}) or {}
+        population = 0
+        for pdata in pops.values():
+            try:
+                population += int(pdata.get("pop_count", 0))
+            except (TypeError, ValueError):
+                pass
+        onboarded = 0
+        for vdata in vendors.values():
+            for pdata in (vdata.get("products", {}) or {}).values():
+                try:
+                    onboarded += int(pdata.get("onboarded_pop_count", 0))
+                except (TypeError, ValueError):
+                    pass
+        lines.append("")
+        lines.append("[bold]World totals[/]")
+        lines.append(
+            f"  vendors={self._fmt_count(len(vendors))}  pops={self._fmt_count(len(pops))}  "
+            f"population={self._fmt_count(population)}  onboarded={self._fmt_count(onboarded)}"
+        )
+        tick = self._last_tick_summary
+        if tick:
+            line = (
+                f"  tick T{_e(tick.get('tick_id', '?'))}: "
+                f"onboard_accepted={self._fmt_count(tick.get('onboard_accepted', 0))}  "
+                f"transact_succeeded={self._fmt_count(tick.get('transact_succeeded', 0))}  "
+                f"transact_amount={self._fmt_amount(tick.get('transact_amount', 0))}"
+            )
+            if "income_amount" in tick:
+                line += (
+                    f"  income={self._fmt_amount(tick.get('income_amount', 0))}  "
+                    f"loaded={self._fmt_amount(tick.get('loaded_amount', 0))}  "
+                    f"withdrawn={self._fmt_amount(tick.get('withdrawn_amount', 0))}"
+                )
+            if "absorbed_amount" in tick:
+                line += (
+                    f"  absorbed={self._fmt_count(tick.get('absorbed_txn_count', 0))}/"
+                    f"{self._fmt_amount(tick.get('absorbed_amount', 0))}"
+                )
+            lines.append(line)
+        mal = snap.get("mal")
+        if mal:
+            lines.append("")
+            lines.append(self._mal_row(mal))
+        self._update_static("world-summary-info", lines)
+
+    def _product_row(self, pdata: dict) -> str:
+        ob_flag = "[green]Y[/]" if pdata.get("accepting_onboard") else "[red]N[/]"
+        tx_flag = "[green]Y[/]" if pdata.get("accepting_transact") else "[red]N[/]"
+        # Spec 60 §View A additions, Stage 2: authorized and cleared
+        # totals side by side; channel rows show the message pattern
+        # and open authorizations; instrument rows show the held amount.
+        line = (
+            f"  {_e(pdata.get('product_label', pdata.get('product_id', '?')))}  "
+            f"ob={ob_flag} tx={tx_flag}  "
+            f"onboarded={self._fmt_count(pdata.get('onboarded_pop_count', 0))}  "
+            f"auth={self._fmt_count(pdata.get('authorized_transact_count', 0))}/"
+            f"{self._fmt_amount(pdata.get('authorized_transact_amount', 0))}  "
+            f"cleared={self._fmt_count(pdata.get('successful_transact_count', 0))}/"
+            f"{self._fmt_amount(pdata.get('successful_transact_amount', 0))}"
+        )
+        if pdata.get("pipeline_profile_id"):
+            line += f"  profile={_e(pdata['pipeline_profile_id'])}"
+        if pdata.get("message_pattern"):
+            line += (
+                f"  pattern={_e(pdata['message_pattern'])}  "
+                f"open_auth={self._fmt_count(pdata.get('open_authorization_count', 0))}/"
+                f"{self._fmt_amount(pdata.get('open_authorization_amount', 0))}  "
+                f"open_refund={self._fmt_count(pdata.get('open_refund_authorization_count', 0))}/"
+                f"{self._fmt_amount(pdata.get('open_refund_authorization_amount', 0))}"
+            )
+        if "customer_balance_amount" in pdata:
+            line += f"  customer_balance={self._fmt_amount(pdata['customer_balance_amount'])}"
+        if "held_amount" in pdata:
+            line += f"  held={self._fmt_amount(pdata['held_amount'])}"
+        return line
+
+    def _render_world_agents(self) -> None:
+        """World / Agents: the selected vendor's label, operational flag and
+        product rows, or the MAL row. Never the other vendors."""
+        snap = self._last_snapshot
+        if snap is None:
+            return
+        selected = self._scope.get("world-agent")
+        vendors = snap.get("vendors", {}) or {}
+        lines: list[str] = []
+        if selected is not None and self._mal_id is not None and selected == self._mal_id:
+            mal = snap.get("mal") or {}
+            lines.append(self._mal_row(mal))
+        elif selected in vendors:
+            vdata = vendors[selected]
+            lines.append(
+                f"[bold]{_e(vdata.get('vendor_label', selected))}[/] ({_e(selected)})  "
+                f"operational={_e(vdata.get('operational'))}"
+                + (f"  region={_e(vdata['region_id'])}" if vdata.get("region_id") else "")
+            )
+            for pid, pdata in (vdata.get("products", {}) or {}).items():
+                lines.append(self._product_row(pdata))
+            if not vdata.get("products"):
+                lines.append("  (no products)")
+        else:
+            lines.append("No vendors")
+        self._update_static("vendor-info", lines)
+
+    def _render_world_pops(self) -> None:
+        """World / Pops: the selected Pop with own funds, share of wallet and
+        its instrument links."""
+        snap = self._last_snapshot
+        if snap is None:
+            return
+        selected = self._scope.get("world-pop")
+        pops = snap.get("pops", {}) or {}
+        lines: list[str] = []
+        if selected in pops:
+            pdata = pops[selected]
+            head = (f"[bold]{_e(pdata.get('pop_label', selected))}[/] ({_e(selected)})  "
+                    f"count={self._fmt_count(pdata.get('pop_count', 0))}")
             if "own_funds" in pdata:
                 head += f"  own_funds={self._fmt_amount(pdata['own_funds'])}"
             # Spec 60 §View A additions, Stage 5: share of wallet for MAL.
             if "mal_wallet_share" in pdata:
                 head += (f"  wallet={self._fmt_amount(pdata.get('wallet_funds_total', 0))}  "
                          f"mal_share={float(pdata['mal_wallet_share'] or 0.0) * 100:.1f}%")
-            pop_lines.append(head)
-            for link in pdata.get("product_links", []):
-                if link["known"]:
-                    line = (f"  → {link['vendor_id']}/{link['product_id']}  "
-                            f"onboarded={self._fmt_count(link['onboarded_count'])}")
-                    # Stage 5: active and dormant counts, share of wallet.
-                    if "active_count" in link:
-                        line += (f"  active={self._fmt_count(link['active_count'])}  "
-                                 f"dormant={self._fmt_count(link.get('dormant_count', 0))}")
-                    if "instrument_balance" in link:
-                        line += (f"  balance={self._fmt_amount(link['instrument_balance'])}  "
-                                 f"available={self._fmt_amount(link['available_balance'])}  "
-                                 f"held={self._fmt_amount(link.get('held_amount', 0))}")
-                    if "wallet_share" in link:
-                        line += f"  share={float(link['wallet_share'] or 0.0) * 100:.1f}%"
-                    pop_lines.append(line)
-        self.query_one("#pop-info", Static).update("\n".join(pop_lines) or "No pops")
+            lines.append(head)
+            for link in pdata.get("product_links", []) or []:
+                if not link.get("known", True):
+                    continue
+                line = (f"  → {_e(link.get('vendor_id'))}/{_e(link.get('product_id'))}  "
+                        f"onboarded={self._fmt_count(link.get('onboarded_count', 0))}")
+                # Stage 5: active and dormant counts, share of wallet.
+                if "active_count" in link:
+                    line += (f"  active={self._fmt_count(link['active_count'])}  "
+                             f"dormant={self._fmt_count(link.get('dormant_count', 0))}")
+                if "instrument_balance" in link:
+                    line += (f"  balance={self._fmt_amount(link['instrument_balance'])}  "
+                             f"available={self._fmt_amount(link.get('available_balance', 0))}  "
+                             f"held={self._fmt_amount(link.get('held_amount', 0))}")
+                if "wallet_share" in link:
+                    line += f"  share={float(link['wallet_share'] or 0.0) * 100:.1f}%"
+                lines.append(line)
+            if not pdata.get("product_links"):
+                lines.append("  (no instrument links)")
+        else:
+            lines.append("No pops")
+        self._update_static("pop-info", lines)
+
+    # ------------------------------------------------------------------ Scope selectors (spec 60 §Scope selectors)
+
+    def _set_select_options(self, select_id: str, options: list[tuple[str, str]],
+                            scope_key: str, default: Optional[str]) -> None:
+        """Write `options` to a Select if they changed, and pick the value: the
+        chosen one when it still exists, otherwise the default (spec 60: a
+        selector whose current value disappears moves to its default)."""
+        try:
+            select = self.query_one(f"#{select_id}", Select)
+        except Exception:
+            return
+        if not options:
+            options = [("(none)", SCOPE_NONE)]
+            default = None
+        values = {v for _, v in options}
+        chosen = self._scope.get(scope_key)
+        if chosen not in values:
+            chosen = default if default in values else options[0][1]
+        self._scope[scope_key] = chosen
+        self._select_value_seen[select_id] = chosen
+        if self._select_options.get(select_id) != options:
+            self._select_options[select_id] = list(options)
+            select.set_options(options)
+        if select.value != chosen:
+            select.value = chosen
+
+    def _snapshot_product_ids(self, snap: dict) -> list[str]:
+        ids: set[str] = set()
+        for vdata in (snap.get("vendors", {}) or {}).values():
+            ids.update((vdata.get("products", {}) or {}).keys())
+        return sorted(ids)
+
+    def _refresh_scope_selects(self, snap: dict) -> None:
+        vendors = snap.get("vendors", {}) or {}
+        pops = snap.get("pops", {}) or {}
+        mal = snap.get("mal") or {}
+        # World / Agents: one vendor, or MAL. Default: the first vendor id.
+        vendor_ids = sorted(vendors.keys())
+        agent_options = [(f"{vdata.get('vendor_label', vid)} ({vid})", vid)
+                         for vid, vdata in sorted(vendors.items())]
+        if mal and mal.get("mal_id"):
+            agent_options.append(
+                (f"{mal.get('mal_label', 'Market At Large')} ({mal['mal_id']})", mal["mal_id"]))
+        self._set_select_options("world-agent-select", agent_options, "world-agent",
+                                 vendor_ids[0] if vendor_ids else None)
+        # World / Pops: one Pop. Default: the first Pop id.
+        pop_ids = sorted(pops.keys())
+        pop_options = [(f"{pops[pid].get('pop_label', pid)} ({pid})", pid) for pid in pop_ids]
+        self._set_select_options("world-pop-select", pop_options, "world-pop",
+                                 pop_ids[0] if pop_ids else None)
+        # Books / Ledgers: All, or one product. Default: the first product id.
+        product_ids = self._snapshot_product_ids(snap)
+        books_options = [("All", SCOPE_ALL)] + [(pid, pid) for pid in product_ids]
+        self._set_select_options("books-scope-select", books_options, "books-scope",
+                                 product_ids[0] if product_ids else SCOPE_ALL)
+        # Accounts / Balances: All, or one product, including the Pop and MAL
+        # containers the snapshot carries as products of their own.
+        container_products = {pid for (pid, _cref, _pop) in self._container_balances.keys()}
+        account_ids = sorted(set(product_ids) | container_products)
+        acct_options = [("All", SCOPE_ALL)] + [(pid, pid) for pid in account_ids]
+        self._set_select_options("accounts-scope-select", acct_options, "accounts-scope",
+                                 account_ids[0] if account_ids else SCOPE_ALL)
+        self._refresh_accounts_pop_select()
+
+    def _accounts_pop_ids(self, product_id: str) -> list[str]:
+        """Pop ids that have a row on this product (snapshot balances and
+        movement rows alike)."""
+        pops: set[str] = set()
+        for (pid, _cref, pop) in self._container_balances.keys():
+            if pid == product_id and pop:
+                pops.add(pop)
+        return sorted(pops)
+
+    def _refresh_accounts_pop_select(self) -> None:
+        """Spec 60 §Scope selectors: a second selector, All Pops or one Pop,
+        shown only when the selected product has containers scoped to a Pop.
+        Default: the first Pop id that has a row on that product."""
+        product = self._scope.get("accounts-scope")
+        try:
+            select = self.query_one("#accounts-pop-select", Select)
+        except Exception:
+            return
+        pop_ids = self._accounts_pop_ids(product) if product and product != SCOPE_ALL else []
+        if not pop_ids:
+            select.display = False
+            self._scope["accounts-pop"] = None
+            return
+        select.display = True
+        options = [("All Pops", SCOPE_ALL)] + [(pid, pid) for pid in pop_ids]
+        self._set_select_options("accounts-pop-select", options, "accounts-pop", pop_ids[0])
 
     # ------------------------------------------------------------------ Books / Accounts aggregation (spec 60 §Views C/D)
 
@@ -1285,7 +1872,8 @@ class MogulApp(App):
         Books group by product_id -> ledger_ref -> path. We track aggregate
         debit totals per destination_path and credit totals per source_path
         so the tree view shows a running sum; full balance reconciliation lives
-        in the engine SQLite store.
+        in the engine SQLite store. The tree itself is rendered once per tick
+        (spec 60 §Once per tick), not here.
         """
         amount = d.get("amount") or {}
         amt_val = 0.0
@@ -1313,7 +1901,7 @@ class MogulApp(App):
             })
             entry["net"] += sign * amt_val
             entry["n"] += 1
-        self._render_books_tree()
+        self._dirty.add("books")
 
     def _record_account_movement(self, d: dict) -> None:
         """Update movement-derived diagnostic net from a value_transfer_event.
@@ -1360,35 +1948,44 @@ class MogulApp(App):
             })
             entry["net"] += sign * amt_val
             entry["n"] += 1
-        self._render_accounts_tree()
+        self._dirty.add("accounts")
 
     def _render_books_tree(self) -> None:
-        """Render a product-grouped hierarchy of ledger paths + net balances."""
+        """Render a product-grouped hierarchy of ledger paths + net balances
+        for the selected scope (spec 60 §Books and Accounts: a scope selector
+        hides rows, it does not drop them)."""
         try:
             widget = self.query_one("#books-tree", Static)
         except Exception:
             return
+        self._dirty.discard("books")
         if not self._books_by_path:
             widget.update("(no postings yet)")
             return
+        scope = self._scope.get("books-scope") or SCOPE_ALL
         by_product: dict[str, list[dict]] = {}
         for entry in self._books_by_path.values():
+            if scope != SCOPE_ALL and entry["product_id"] != scope:
+                continue
             by_product.setdefault(entry["product_id"], []).append(entry)
+        if not by_product:
+            widget.update(Text(f"(no postings for {scope})"))
+            return
         lines: list[str] = []
         for pid in sorted(by_product):
-            lines.append(f"[bold]{pid}[/]")
+            lines.append(f"[bold]{_e(pid)}[/]")
             for entry in sorted(by_product[pid], key=lambda e: e["path"]):
                 ccy = entry["currency"] or ""
                 lines.append(
-                    f"  {entry['path']}  "
-                    f"[dim]ref={entry['ledger_ref']} n={entry['n']}[/]  "
-                    f"net={entry['net']:,.{self._amount_scale_dp}f} {ccy}".rstrip()
+                    f"  {_e(entry['path'])}  "
+                    f"[dim]ref={_e(entry['ledger_ref'])} n={entry['n']}[/]  "
+                    f"net={entry['net']:,.{self._amount_scale_dp}f} {_e(ccy)}".rstrip()
                 )
-        widget.update("\n".join(lines))
+        widget.update(Text.from_markup("\n".join(lines)))
 
     def _render_accounts_tree(self) -> None:
         """Render Accounts hierarchy with authoritative current_balance + diagnostic
-        movement_net (spec 60 §View D).
+        movement_net (spec 60 §View D) for the selected scope.
 
         Authoritative `current_balance` comes from snapshot container payload
         (spec 52 §Container balance visibility contract); `movement_net` is
@@ -1398,25 +1995,18 @@ class MogulApp(App):
             widget = self.query_one("#accounts-tree", Static)
         except Exception:
             return
+        self._dirty.discard("accounts")
         if not self._accounts_by_path and not self._container_balances:
             widget.update("(no transfers yet)")
             return
-        # Index movement-derived nets by (product_id, container_ref) so we can
-        # join authoritative balance + movement on the same line.
-        # Movement is joined on (product, path): a context-scoped container
-        # has one path per Pop (spec 52 §Stage 3), so rows never collapse.
+        scope = self._scope.get("accounts-scope") or SCOPE_ALL
+        pop_scope = self._scope.get("accounts-pop") or SCOPE_ALL
+        # Index movement-derived nets by (product_id, path) so we can join
+        # authoritative balance + movement on the same line. A context-scoped
+        # container has one path per Pop (spec 52 §Stage 3), so rows never collapse.
         by_pc: dict[tuple[str, str], dict] = {}
         for entry in self._accounts_by_path.values():
             by_pc[(entry["product_id"], entry.get("path") or "")] = entry
-        # Union of products: those with movement OR those with a known balance.
-        product_ids: set[str] = set()
-        for entry in self._accounts_by_path.values():
-            product_ids.add(entry["product_id"])
-        for (pid, _cref, _pop) in self._container_balances.keys():
-            product_ids.add(pid)
-        if not product_ids:
-            widget.update("(no transfers yet)")
-            return
         # Group containers per product for the tree.
         per_product: dict[str, list[dict]] = {}
         for (pid, cref, pop), bal in self._container_balances.items():
@@ -1439,6 +2029,7 @@ class MogulApp(App):
                 per_product.setdefault(pid, []).append({
                     "product_id": pid,
                     "container_ref": cref,
+                    "pop_id": None,
                     "path": entry.get("path"),
                     "currency": entry.get("currency"),
                     "current_balance": None,
@@ -1447,13 +2038,26 @@ class MogulApp(App):
                     "is_sink": None,
                     "movement": entry,
                 })
+        if scope != SCOPE_ALL:
+            per_product = {pid: rows for pid, rows in per_product.items() if pid == scope}
+            if pop_scope != SCOPE_ALL:
+                # One Pop: its rows of the product, beside the product's own
+                # (unscoped) containers.
+                per_product = {
+                    pid: [c for c in rows if not c.get("pop_id") or c.get("pop_id") == pop_scope]
+                    for pid, rows in per_product.items()
+                }
+        if not per_product or not any(per_product.values()):
+            widget.update(Text(f"(no containers for {scope}"
+                               + (f" / {pop_scope}" if pop_scope != SCOPE_ALL else "") + ")"))
+            return
         lines: list[str] = []
         for pid in sorted(per_product):
-            lines.append(f"[bold]{pid}[/]")
+            lines.append(f"[bold]{_e(pid)}[/]")
             for c in sorted(per_product[pid], key=lambda e: (e.get("path") or "")):
                 ccy = c["currency"] or ""
                 bal = c["current_balance"]
-                bal_str = (f"current={bal:,.{self._amount_scale_dp}f} {ccy}".rstrip()
+                bal_str = (f"current={bal:,.{self._amount_scale_dp}f} {_e(ccy)}".rstrip()
                             if bal is not None else "current=[dim]?[/]")
                 movement = c.get("movement")
                 if movement is not None:
@@ -1462,13 +2066,13 @@ class MogulApp(App):
                                  f"n={movement['n']}[/]")
                 else:
                     move_str = "[dim]movement_net=0 n=0[/]"
-                pop_tag = f" pop={c['pop_id']}" if c.get("pop_id") else ""
+                pop_tag = f" pop={_e(c['pop_id'])}" if c.get("pop_id") else ""
                 lines.append(
-                    f"  {c.get('path') or c['container_ref']}  "
-                    f"[dim]ref={c['container_ref']}{pop_tag}[/]  "
+                    f"  {_e(c.get('path') or c['container_ref'])}  "
+                    f"[dim]ref={_e(c['container_ref'])}{pop_tag}[/]  "
                     f"[bold]{bal_str}[/]  {move_str}".rstrip()
                 )
-        widget.update("\n".join(lines))
+        widget.update(Text.from_markup("\n".join(lines)))
 
     def _refresh_agent_targets(self, snap: dict) -> None:
         """Populate the agent-controls target selector from snapshot vendors/products.
@@ -1492,7 +2096,7 @@ class MogulApp(App):
             return
         options = [(label, f"{vid}::{pid}") for vid, pid, label in targets]
         if not options:
-            options = [("(no target)", "__none__")]
+            options = [("(no target)", SCOPE_NONE)]
         select.set_options(options)
         # Preserve previous selection if still valid; otherwise pick the first.
         keys = {v for _, v in options}
@@ -1507,7 +2111,7 @@ class MogulApp(App):
         except Exception:
             return None, None
         val = select.value
-        if not val or val == "__none__":
+        if not val or val == SCOPE_NONE:
             return None, None
         self._selected_target_key = val
         try:
@@ -1516,47 +2120,82 @@ class MogulApp(App):
         except ValueError:
             return None, None
 
+    # ------------------------------------------------------------------ detail panes (spec 60 §Selected-row detail)
+
+    def _set_detail(self, detail_id: str, content: Text | str) -> None:
+        try:
+            self.query_one(f"#{detail_id}", Static).update(content)
+        except Exception:
+            pass
+
+    def _log_entry_detail(self, entry: dict) -> Text:
+        if entry.get("event") is None:
+            text = Text()
+            text.append("client notice", style="bold")
+            text.append(f"\n  {entry.get('text', '')}")
+            text.append(f"\n  {NO_EVENT_PAYLOAD}", style="dim")
+            return text
+        return _detail_text(str(entry.get("event", "")), entry.get("data") or {})
+
     def on_selectable_rich_log_line_selected(
         self, event: SelectableRichLog.LineSelected) -> None:
-        """Spec 60 §View B/C/D: render the selected row's full payload in
-        the matching detail pane."""
+        """Spec 60 §Selected-row detail: render the selected row's full payload
+        in the matching detail pane (Pipeline, Books, Accounts and Logs)."""
         log_id = event.log_id
-        if log_id not in ("pipeline-log", "books-log", "accounts-log"):
-            return
-        detail_id = {
-            "pipeline-log": "pipeline-detail",
-            "books-log": "books-detail",
-            "accounts-log": "accounts-detail",
-        }[log_id]
-        try:
-            detail = self.query_one(f"#{detail_id}", Static)
-        except Exception:
+        detail_id = self.LOG_DETAIL_IDS.get(log_id or "")
+        if detail_id is None:
             return
         line_idx = event.line_index
         payloads = self._log_payloads.get(log_id, [])
         if line_idx is None:
-            detail.update("(no row selected)")
+            self._set_detail(detail_id, NO_ROW_SELECTED)
             return
         if not (0 <= line_idx < len(payloads)):
             # Defensive: this means an event wrote a row to the log without
             # adding a matching payload entry (or vice versa). Surface the
             # drift loudly instead of silently falling back to "(no row
-            # selected)" — which previously masked the bug where
-            # settlement_demand_event lines were missing from the payload list.
-            detail.update(
-                f"[red](row index {line_idx} out of range; payload list has "
-                f"{len(payloads)} entries — internal drift, please report)[/]"
+            # selected)".
+            self._set_detail(
+                detail_id,
+                Text(f"(row index {line_idx} out of range; payload list has "
+                     f"{len(payloads)} entries — internal drift, please report)",
+                     style="red"),
             )
             return
-        payload = payloads[line_idx]
-        # Compact, deterministic key=value pairs so the detail pane is scannable.
-        ev = payload.get("event", "")
-        data = payload.get("data", {})
-        lines = [f"[bold]{ev}[/]"]
-        for k in sorted(data.keys()):
-            v = data[k]
-            lines.append(f"  {k}: {v}")
-        detail.update("\n".join(lines))
+        self._set_detail(detail_id, self._log_entry_detail(payloads[line_idx]))
+
+    def _refresh_obligation_detail(self) -> None:
+        """Spec 60 §Selected-row detail, Obligations: every field of the
+        selected invoice and its latest settlement when one exists."""
+        sel = self._obligations_selected_entity
+        inv = self._invoices.get(sel[1]) if sel is not None else None
+        if sel is None or inv is None:
+            self._set_detail("obligations-detail", NO_ROW_SELECTED)
+            return
+        entity_type, entity_id = sel
+        payable = inv.get("payable", True)
+        title = f"{entity_type}: {entity_id}" + ("  (non-payable)" if not payable else "")
+        resolution = self._resolutions.get(entity_id)
+        self._set_detail(
+            "obligations-detail",
+            _detail_text(title, inv, ("latest settlement", resolution)),
+        )
+
+    def _refresh_message_detail(self) -> None:
+        """Spec 60 §Selected-row detail, Messages: every field of the message,
+        including body, read state and correlation ids."""
+        msg = self._selected_message()
+        if msg is None:
+            self._set_detail("messages-detail", NO_ROW_SELECTED)
+            return
+        shown = {k: v for k, v in msg.items() if not k.startswith("_")}
+        shown.setdefault("read", False)
+        shown.setdefault("invoice_id", None)
+        shown.setdefault("settlement_demand_id", None)
+        self._set_detail("messages-detail",
+                         _detail_text(f"message: {msg.get('message_id')}", shown))
+
+    # ------------------------------------------------------------------ selection / selectors
 
     def on_select_changed(self, event: Select.Changed) -> None:
         sid = event.select.id
@@ -1565,11 +2204,52 @@ class MogulApp(App):
         elif sid in ("obligations-agent-select",
                       "obligations-role-select",
                       "obligations-queue-select"):
+            # Spec 60 §Once per tick: a filter change refreshes at once.
             self._refresh_obligations()
         elif sid in ("messages-severity-select",
                       "messages-agent-select",
                       "messages-read-select"):
             self._refresh_messages()
+        elif sid in ("world-agent-select", "world-pop-select", "books-scope-select",
+                      "accounts-scope-select", "accounts-pop-select"):
+            if sid not in self._select_options:
+                # The compose-time placeholder: no snapshot has filled this
+                # selector yet, so there is no choice to record.
+                return
+            if event.value != event.select.value:
+                # A stale Changed from an option rewrite; the current value
+                # has already been rendered.
+                return
+            value = event.value if isinstance(event.value, str) else None
+            if value == SCOPE_NONE:
+                value = None
+            if self._select_value_seen.get(sid) == value:
+                # The echo of a value this client wrote itself.
+                return
+            self._select_value_seen[sid] = value
+            key = {
+                "world-agent-select": "world-agent",
+                "world-pop-select": "world-pop",
+                "books-scope-select": "books-scope",
+                "accounts-scope-select": "accounts-scope",
+                "accounts-pop-select": "accounts-pop",
+            }[sid]
+            if self._scope.get(key) == value and sid != "accounts-scope-select":
+                return
+            self._scope[key] = value
+            # Spec 60 §Scope selectors: changing a selector refreshes that
+            # sub-tab at once.
+            if key == "world-agent":
+                self._render_world_agents()
+            elif key == "world-pop":
+                self._render_world_pops()
+            elif key == "books-scope":
+                self._render_books_tree()
+            elif key == "accounts-scope":
+                self._refresh_accounts_pop_select()
+                self._render_accounts_tree()
+            elif key == "accounts-pop":
+                self._render_accounts_tree()
 
     def on_list_view_selected(self, event: ListView.Selected) -> None:
         """Spec 60 §View E/F: clicking a row in Obligations / Messages selects
@@ -1594,32 +2274,110 @@ class MogulApp(App):
                 # entity_type reflects category for ack semantics; entity_id is
                 # always the invoice_id for local-lookup correctness.
                 entity_type = ("settlement_demand"
-                               if inv["invoice_category"] == "settlement_demand"
+                               if inv.get("invoice_category") == "settlement_demand"
                                else "invoice")
                 entity_id = inv["invoice_id"]
                 self._obligations_selected_entity = (entity_type, entity_id)
-                self._refresh_selection_display()
+                self._refresh_obligation_detail()
                 self._update_obligations_action_buttons()
         elif lv_id == "messages-list":
             filtered = self._filtered_messages()
             if 0 <= idx < len(filtered):
                 self._messages_selected_id = filtered[idx].get("message_id")
+                self._refresh_message_detail()
                 self._update_messages_action_buttons()
 
-    def _refresh_selection_display(self) -> None:
+    def on_tabbed_content_tab_activated(self, event: TabbedContent.TabActivated) -> None:
+        """A section (or sub-tab) is complete and current when it is shown
+        (spec 60 §Display rules): flush the blocks it hosts. The sub-tab
+        bindings are listed in the footer only while a section with sub-tabs
+        is active."""
+        tc_id = event.tabbed_content.id
+        pane_id = event.pane.id if event.pane is not None else None
+        if tc_id == "tabs":
+            self.refresh_bindings()
+            section_blocks = {
+                "tab-books": {"books"},
+                "tab-accounts": {"accounts"},
+                "tab-obligations": {"obligations"},
+                "tab-messages": {"messages"},
+            }.get(pane_id or "", set())
+            self._flush_dirty(section_blocks)
+        elif tc_id == "books-subtabs" and pane_id == "books-ledgers":
+            self._flush_dirty({"books"})
+        elif tc_id == "accounts-subtabs" and pane_id == "accounts-balances":
+            self._flush_dirty({"accounts"})
+
+    def _flush_dirty(self, blocks: set[str]) -> None:
+        for block in blocks & self._dirty:
+            if block == "books":
+                self._render_books_tree()
+            elif block == "accounts":
+                self._render_accounts_tree()
+            elif block == "obligations":
+                self._refresh_obligations()
+            elif block == "messages":
+                self._refresh_messages()
+            self._dirty.discard(block)
+
+    # ------------------------------------------------------------------ sub-tabs (spec 60 §Sub-tabs)
+
+    def _active_section(self) -> str:
         try:
-            widget = self.query_one("#obligations-selected-entity", Static)
+            return self.query_one("#tabs", TabbedContent).active
+        except Exception:
+            return ""
+
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        if action in ("subtab_prev", "subtab_next"):
+            # Hidden from the footer unless the active section has sub-tabs.
+            return True if self._active_section() in self.SECTION_SUBTABS else None
+        return True
+
+    def _step_subtab(self, delta: int) -> None:
+        section = self._active_section()
+        spec = self.SECTION_SUBTABS.get(section)
+        if spec is None:
+            return
+        tc_id, panes = spec
+        try:
+            tc = self.query_one(f"#{tc_id}", TabbedContent)
         except Exception:
             return
-        if self._obligations_selected_entity is None:
-            widget.update("(none)")
-            return
-        entity_type, entity_id = self._obligations_selected_entity
-        inv = self._invoices.get(entity_id)
-        payable = inv.get("payable", True) if inv else True
-        widget.update(
-            f"{entity_type}: {entity_id}" + (" [dim](non-payable)[/]" if not payable else "")
-        )
+        try:
+            idx = panes.index(tc.active)
+        except ValueError:
+            idx = 0
+        tc.active = panes[(idx + delta) % len(panes)]
+
+    def action_subtab_prev(self) -> None:
+        self._step_subtab(-1)
+
+    def action_subtab_next(self) -> None:
+        self._step_subtab(+1)
+
+    def _reset_subtabs_and_scopes(self) -> None:
+        """Spec 60 §Sub-tabs: a world reset returns every section to its first
+        sub-tab and clears every scope selector."""
+        for tc_id, panes in self.SECTION_SUBTABS.values():
+            try:
+                self.query_one(f"#{tc_id}", TabbedContent).active = panes[0]
+            except Exception:
+                pass
+        self._scope.clear()
+        self._select_options.clear()
+        self._mal_id = None
+        self._set_select_options("world-agent-select", [], "world-agent", None)
+        self._set_select_options("world-pop-select", [], "world-pop", None)
+        self._set_select_options("books-scope-select", [("All", SCOPE_ALL)], "books-scope", SCOPE_ALL)
+        self._set_select_options("accounts-scope-select", [("All", SCOPE_ALL)],
+                                 "accounts-scope", SCOPE_ALL)
+        self._refresh_accounts_pop_select()
+        # The placeholders above are not choices: the next snapshot applies
+        # every default.
+        self._scope.clear()
+
+    # ------------------------------------------------------------------ world reset
 
     def _reset_world_state(self, reason: str) -> None:
         """Wipe all accumulating client-side state when a fresh world is detected.
@@ -1631,11 +2389,13 @@ class MogulApp(App):
         - A state_snapshot arrives with tick_id < last_tick_id (e.g., server
           restarted as a new process via dev.py wrapper — generation goes 0
           and tick goes 0 even though the TUI saw N>0 previously).
+        - A reconnect after `server_shutdown`.
 
         Spec 60 §Text lifecycle banner: world_restarting/world_restarted are
         expected lifecycle transitions, not errors — the banner already
         reflects them. This helper additionally guarantees the displayed
-        counters/logs/queues do NOT carry stale data forward.
+        counters/logs/queues do NOT carry stale data forward, and returns
+        every section to its first sub-tab (spec 60 §Sub-tabs).
         """
         # Movement / hierarchy / payload mirrors.
         self._books_by_path.clear()
@@ -1646,32 +2406,46 @@ class MogulApp(App):
         # Obligations + messages.
         self._invoices.clear()
         self._resolutions.clear()
+        self._invoice_closed_tick.clear()
         self._messages.clear()
         self._obligations_selected_entity = None
         self._messages_selected_id = None
-        # Detail panes + tree summaries.
-        for static_id in ("books-tree", "accounts-tree", "vendor-info", "pop-info"):
+        self._obligation_row_keys = None
+        self._message_row_keys = None
+        self._obligation_row_texts.clear()
+        self._message_row_texts.clear()
+        self._dirty.clear()
+        self._last_snapshot = None
+        self._last_tick_summary = None
+        self._current_tick = 0
+        # Summary blocks.
+        for static_id in ("books-tree", "accounts-tree", "vendor-info", "pop-info",
+                          "world-summary-info"):
             try:
                 self.query_one(f"#{static_id}", Static).update("(reset on world restart)")
             except Exception:
                 pass
-        for detail_id in ("pipeline-detail", "books-detail", "accounts-detail"):
+        # Detail panes.
+        for detail_id in ("pipeline-detail", "books-detail", "accounts-detail",
+                          "event-detail", "obligations-detail", "messages-detail"):
+            self._set_detail(detail_id, NO_ROW_SELECTED)
+        # Clear all log widgets so old lines don't carry over; the cursor goes
+        # with the lines.
+        for log_id in self.LOG_IDS:
             try:
-                self.query_one(f"#{detail_id}", Static).update("(no row selected)")
+                log = self.query_one(f"#{log_id}", SelectableRichLog)
+                log.clear()
+                log.cursor_line = None
+                log.selection_anchor = None
             except Exception:
                 pass
-        # Clear all RichLog widgets so old lines don't carry over.
-        for log_id in ("event-log", "pipeline-log", "books-log", "accounts-log"):
-            try:
-                self.query_one(f"#{log_id}", RichLog).clear()
-            except Exception:
-                pass
+        self._reset_subtabs_and_scopes()
         # Refresh visible obligations + messages views.
         self._refresh_obligations()
         self._refresh_messages()
         self._render_books_tree()
         self._render_accounts_tree()
-        self._log_line(f"[magenta]world_state_reset[/] reason={reason}")
+        self._log_line(f"[magenta]world_state_reset[/] reason={_e(reason)}")
 
     def select_obligation_entity(self, entity_type: str, entity_id: str) -> None:
         """Programmatic selection helper (exposed for tests + drill-through).
@@ -1682,8 +2456,8 @@ class MogulApp(App):
         it to the matching invoice via `_invoices` before calling here.
         """
         self._obligations_selected_entity = (entity_type, entity_id)
-        self._refresh_selection_display()
         self._refresh_obligations()
+        self._refresh_obligation_detail()
         self._update_obligations_action_buttons()
 
     def select_message(self, message_id: str) -> None:
@@ -1704,11 +2478,11 @@ class MogulApp(App):
         role_side = role_sel.value or "creditor"
         queue = queue_sel.value or "issued"
         matching: list[dict] = []
+        if not agent_id or agent_id == SCOPE_NONE:
+            return matching
         for inv in sorted(self._invoices.values(),
-                          key=lambda d: (d.get("invoice_issue_date", ""),
-                                          d.get("invoice_id", ""))):
-            if not agent_id or agent_id == "__none__":
-                continue
+                          key=lambda d: (str(d.get("invoice_issue_date", "")),
+                                          str(d.get("invoice_id", "")))):
             creditor = inv.get("creditor_agent_id")
             debtor = inv.get("debtor_agent_id")
             if role_side == "creditor":
@@ -1743,12 +2517,79 @@ class MogulApp(App):
         }.get(status, "white")
         payable_mark = " [dim](non-payable)[/]" if not inv.get("payable", True) else ""
         return (
-            f"[{color}]●[/] {inv['invoice_id']} · {inv['invoice_category']} · "
+            f"[{color}]●[/] {_e(inv['invoice_id'])} · {_e(inv.get('invoice_category'))} · "
             f"{self._fmt_amount(inv.get('amount'))} · "
-            f"issue={inv.get('invoice_issue_date')} "
-            f"due={inv.get('payment_due_date')} "
-            f"[{color}]{status}[/]{payable_mark}"
+            f"issue={_e(inv.get('invoice_issue_date'))} "
+            f"due={_e(inv.get('payment_due_date'))} "
+            f"[{color}]{_e(status)}[/]{payable_mark}"
         )
+
+    def _rebuild_list(self, lv: ListView, rows: list[str], keys: list[str],
+                      selected_key: Optional[str], placeholder: str) -> Optional[list[str]]:
+        """Fill a ListView with rows, doing the least work that makes it
+        current (spec 60 §Bounded work, §Stable lists):
+
+        - same row keys: only labels whose text changed are updated, so the
+          selected row and the scroll position stay;
+        - rows appended at the end (the usual case for a growing list of
+          unread messages or open obligations): the new rows are appended;
+        - anything else: the list is rebuilt and the selection re-applied
+          by key, with the scroll position restored.
+
+        Returns the keys now shown (None for the placeholder).
+        """
+        is_obligations = lv.id == "obligations-list"
+        current_keys = (self._obligation_row_keys if is_obligations else self._message_row_keys)
+        current_texts = (self._obligation_row_texts if is_obligations
+                         else self._message_row_texts)
+        if not rows:
+            if current_keys is not None or len(lv.children) == 0:
+                lv.clear()
+                lv.append(ListItem(Label(placeholder)))
+            current_texts.clear()
+            return None
+        items = list(lv.children)
+        if current_keys is not None and len(items) == len(current_keys):
+            common = len(current_keys)
+            if keys[:common] == current_keys:
+                # Update changed labels in place.
+                for item, key, text in zip(items, current_keys, rows):
+                    if current_texts.get(key) != text:
+                        try:
+                            item.query_one(Label).update(text)
+                        except Exception:
+                            break
+                        current_texts[key] = text
+                else:
+                    # Append the new rows, if any.
+                    for text, key in zip(rows[common:], keys[common:]):
+                        lv.append(ListItem(Label(text)))
+                        current_texts[key] = text
+                    for key in set(current_texts) - set(keys):
+                        current_texts.pop(key, None)
+                    return keys
+        scroll_y = lv.scroll_offset.y
+        lv.clear()
+        current_texts.clear()
+        new_index: Optional[int] = None
+        for i, (text, key) in enumerate(zip(rows, keys)):
+            lv.append(ListItem(Label(text)))
+            current_texts[key] = text
+            if selected_key is not None and key == selected_key:
+                new_index = i
+        if new_index is not None:
+            try:
+                lv.index = new_index
+            except Exception:
+                pass
+        if scroll_y:
+            def _restore(y: int = scroll_y) -> None:
+                try:
+                    lv.scroll_to(y=y, animate=False)
+                except Exception:
+                    pass
+            self.call_after_refresh(_restore)
+        return keys
 
     def _refresh_obligations(self) -> None:
         """Spec 60 §View E + spec 73 §R6: populate scrollable ListView with
@@ -1757,30 +2598,19 @@ class MogulApp(App):
             lv = self.query_one("#obligations-list", ListView)
         except Exception:
             return
+        self._dirty.discard("obligations")
         matching = self._filtered_obligation_invoices()
-        # Rebuild list. Persist selection if still present.
-        sel_invoice_id = None
-        if self._obligations_selected_entity is not None:
-            _et, _eid = self._obligations_selected_entity
-            sel_invoice_id = _eid
-        lv.clear()
-        if not matching:
-            lv.append(ListItem(Label("(no obligations matching current filters)")))
-            self._update_obligations_action_buttons()
-            return
-        new_index = 0
-        for i, inv in enumerate(matching):
-            label_text = self._format_obligation_row(inv)
-            lv.append(ListItem(Label(label_text)))
-            if sel_invoice_id == inv["invoice_id"]:
-                new_index = i
-        if sel_invoice_id and any(
-            inv["invoice_id"] == sel_invoice_id for inv in matching
-        ):
-            try:
-                lv.index = new_index
-            except Exception:
-                pass
+        sel_invoice_id = (self._obligations_selected_entity[1]
+                          if self._obligations_selected_entity is not None else None)
+        rows = [self._format_obligation_row(inv) for inv in matching]
+        keys = [inv["invoice_id"] for inv in matching]
+        self._obligation_row_keys = self._rebuild_list(
+            lv, rows, keys, sel_invoice_id, "(no obligations matching current filters)")
+        # Spec 60 §Selected-row detail: when the selected row leaves the
+        # list, the selection clears and the pane returns to no selection.
+        if sel_invoice_id is not None and sel_invoice_id not in self._invoices:
+            self._obligations_selected_entity = None
+        self._refresh_obligation_detail()
         self._update_obligations_action_buttons()
 
     def _update_obligations_action_buttons(self) -> None:
@@ -1813,16 +2643,27 @@ class MogulApp(App):
         read_filter = read_sel.value
         out: list[dict] = []
         for msg in self._messages:
-            if severity_filter and severity_filter != "__all__":
+            if severity_filter and severity_filter != SCOPE_ALL:
                 if msg.get("severity") != severity_filter:
                     continue
-            if agent_filter and agent_filter != "__all__":
+            if agent_filter and agent_filter != SCOPE_ALL:
                 if msg.get("agent_id") != agent_filter:
                     continue
             if read_filter == "unread" and msg.get("read"):
                 continue
             out.append(msg)
         return out
+
+    def _format_message_row(self, msg: dict) -> str:
+        severity = msg.get("severity", "info")
+        color = {"info": "cyan", "warning": "yellow", "critical": "red"}.get(severity, "cyan")
+        correlated = msg.get("invoice_id") or msg.get("settlement_demand_id") or "-"
+        read_mark = " [dim](read)[/]" if msg.get("read") else ""
+        return (
+            f"[{color}]●[/] {_e(severity)} · {_e(msg.get('message_type'))} "
+            f"· agent={_e(msg.get('agent_id'))} · entity={_e(correlated)} "
+            f"· {_e(msg.get('body', ''))}{read_mark}"
+        )
 
     def _refresh_messages(self) -> None:
         """Spec 60 §View F + spec 73 §R7: populate ListView; recompute action
@@ -1831,34 +2672,16 @@ class MogulApp(App):
             lv = self.query_one("#messages-list", ListView)
         except Exception:
             return
+        self._dirty.discard("messages")
         filtered = self._filtered_messages()
         sel_id = self._messages_selected_id
-        lv.clear()
-        if not filtered:
-            lv.append(ListItem(Label("(no messages matching current filters)")))
-            self._update_messages_action_buttons()
-            return
-        new_index = 0
-        for i, msg in enumerate(filtered):
-            severity = msg.get("severity", "info")
-            color = {"info": "cyan", "warning": "yellow", "critical": "red"}.get(
-                severity, "cyan"
-            )
-            correlated = msg.get("invoice_id") or msg.get("settlement_demand_id") or "-"
-            read_mark = " [dim](read)[/]" if msg.get("read") else ""
-            label_text = (
-                f"[{color}]●[/] {severity} · {msg.get('message_type')} "
-                f"· agent={msg.get('agent_id')} · entity={correlated} "
-                f"· {msg.get('body', '')}{read_mark}"
-            )
-            lv.append(ListItem(Label(label_text)))
-            if msg.get("message_id") == sel_id:
-                new_index = i
-        if sel_id and any(m.get("message_id") == sel_id for m in filtered):
-            try:
-                lv.index = new_index
-            except Exception:
-                pass
+        rows = [self._format_message_row(m) for m in filtered]
+        keys = [str(m.get("message_id")) for m in filtered]
+        self._message_row_keys = self._rebuild_list(
+            lv, rows, keys, sel_id, "(no messages matching current filters)")
+        if sel_id is not None and self._selected_message() is None:
+            self._messages_selected_id = None
+        self._refresh_message_detail()
         self._update_messages_action_buttons()
 
     def _selected_message(self) -> Optional[dict]:
@@ -1896,18 +2719,18 @@ class MogulApp(App):
         self._known_agent_ids = agents
         try:
             ob_sel = self.query_one("#obligations-agent-select", Select)
-            ob_options = [(a, a) for a in agents] or [("(no agent)", "__none__")]
+            ob_options = [(a, a) for a in agents] or [("(no agent)", SCOPE_NONE)]
             ob_sel.set_options(ob_options)
-            if ob_sel.value in {"__none__", None} and agents:
+            if ob_sel.value in {SCOPE_NONE, None} and agents:
                 ob_sel.value = agents[0]
         except Exception:
             pass
         try:
             msg_sel = self.query_one("#messages-agent-select", Select)
-            msg_options = [("All agents", "__all__")] + [(a, a) for a in agents]
+            msg_options = [("All agents", SCOPE_ALL)] + [(a, a) for a in agents]
             msg_sel.set_options(msg_options)
             if msg_sel.value is None:
-                msg_sel.value = "__all__"
+                msg_sel.value = SCOPE_ALL
         except Exception:
             pass
 
@@ -2015,6 +2838,7 @@ class MogulApp(App):
                 for msg in self._messages:
                     if msg.get("message_id") == self._messages_selected_id:
                         msg["read"] = True
+                # Spec 60 §Once per tick: an operator action refreshes at once.
                 self._refresh_messages()
             elif bid == "btn-messages-drill":
                 # Drill-through: select the correlated entity in Obligations
@@ -2047,6 +2871,13 @@ class MogulApp(App):
                 self._switch_tab("tab-obligations")
                 # select_obligation_entity does refresh + button update.
                 self.select_obligation_entity(entity_type, target_invoice_id)
+                # Land in the Obligations list. This also outranks the focus
+                # notice the clicked button's pane has just queued, which
+                # would otherwise re-activate Messages.
+                try:
+                    self.query_one("#obligations-list", ListView).focus()
+                except Exception:
+                    pass
             elif bid in ("btn-open-ob", "btn-close-ob", "btn-open-tx", "btn-close-tx"):
                 ctype = {
                     "btn-open-ob": "OpenOnboarding",
@@ -2068,7 +2899,7 @@ class MogulApp(App):
                     "product_id": pid,
                 })
         except httpx.RequestError as exc:
-            self._log_line(f"[red]HTTP error: {exc}[/]")
+            self._log_line(f"[red]HTTP error: {_e(exc)}[/]")
 
     def _log_control_response(self, action: str, resp) -> None:
         try:
@@ -2079,9 +2910,10 @@ class MogulApp(App):
         mode = body.get("run_mode", "")
         reason = body.get("rejection_reason")
         if reason:
-            self._log_line(f"[red]{action}[/] effect={effect} run_mode={mode} reason={reason}")
+            self._log_line(f"[red]{_e(action)}[/] effect={_e(effect)} run_mode={_e(mode)} "
+                           f"reason={_e(reason)}")
         else:
-            self._log_line(f"[cyan]{action}[/] effect={effect} run_mode={mode}")
+            self._log_line(f"[cyan]{_e(action)}[/] effect={_e(effect)} run_mode={_e(mode)}")
 
     async def on_unmount(self) -> None:
         await self._http.aclose()
@@ -2105,21 +2937,21 @@ class MogulApp(App):
             r = await self._http.post("/control/resume")
             self._log_control_response("resume", r)
         except httpx.RequestError as exc:
-            self._log_line(f"[red]HTTP error: {exc}[/]")
+            self._log_line(f"[red]HTTP error: {_e(exc)}[/]")
 
     async def action_pause(self) -> None:
         try:
             r = await self._http.post("/control/pause")
             self._log_control_response("pause", r)
         except httpx.RequestError as exc:
-            self._log_line(f"[red]HTTP error: {exc}[/]")
+            self._log_line(f"[red]HTTP error: {_e(exc)}[/]")
 
     async def action_next_day(self) -> None:
         try:
             r = await self._http.post("/control/next_day")
             self._log_control_response("next_day", r)
         except httpx.RequestError as exc:
-            self._log_line(f"[red]HTTP error: {exc}[/]")
+            self._log_line(f"[red]HTTP error: {_e(exc)}[/]")
 
     def _switch_tab(self, tab_id: str) -> None:
         try:
@@ -2154,7 +2986,7 @@ class MogulApp(App):
             r = await self._http.post("/control/shutdown")
             self._log_control_response("shutdown", r)
         except httpx.RequestError as exc:
-            self._log_line(f"[red]HTTP error: {exc}[/]")
+            self._log_line(f"[red]HTTP error: {_e(exc)}[/]")
 
     def action_exit_client(self) -> None:
         """Leave the TUI and return the operator to the terminal prompt.
@@ -2197,7 +3029,8 @@ class MogulApp(App):
         if self._connecting:
             self._log_line("[dim]reconnect[/] ignored: connection attempt already in progress")
             return
-        self._log_line(f"[cyan]reconnect[/] requested by operator ({self.base_url}/events); retry budget reset")
+        self._log_line(f"[cyan]reconnect[/] requested by operator ({_e(self.base_url)}/events); "
+                       "retry budget reset")
         self._reconnect_attempts_since_shutdown = 0
         self._backoff_s = 1.0
         self._manual_attempt = True
@@ -2214,10 +3047,7 @@ class MogulApp(App):
         focused = self.focused
         if isinstance(focused, RichLog):
             return focused
-        try:
-            active = self.query_one("#tabs", TabbedContent).active
-        except Exception:
-            active = ""
+        active = self._active_section()
         tab_log = {
             "tab-logs": "event-log",
             "tab-pipeline": "pipeline-log",
@@ -2237,9 +3067,8 @@ class MogulApp(App):
 
         RichLog defers write() until the widget is sized — so a log in an
         inactive tab holds its lines in `_deferred_renders` and `lines` stays
-        empty. For operator copy UX, we want both rendered + deferred content;
-        fall back to the deferred buffer so Ctrl+C still produces something
-        useful from an off-screen log.
+        empty. Copy covers what the client holds (spec 60 §Copy), so the
+        deferred buffer is read when nothing has been rendered yet.
         """
         # Prefer already-rendered strips (they carry the actual displayed text).
         rendered = []
@@ -2248,15 +3077,21 @@ class MogulApp(App):
             rendered.append(text if text is not None else str(strip))
         if rendered:
             return "\n".join(rendered)
-        # Fallback: drain the deferred write queue. Keeps Rich markup tokens
-        # in the copied text — acceptable because operators typically paste
-        # into tickets or chat where markup renders or is trivially stripped.
+        # Fallback: read the deferred write queue as plain text.
         deferred = []
         for dr in getattr(target, "_deferred_renders", []) or []:
             content = getattr(dr, "content", None)
             if content is None:
                 continue
-            deferred.append(str(content))
+            if isinstance(content, str):
+                try:
+                    deferred.append(Text.from_markup(content).plain)
+                except Exception:
+                    deferred.append(content)
+            elif isinstance(content, Text):
+                deferred.append(content.plain)
+            else:
+                deferred.append(str(content))
         return "\n".join(deferred)
 
     def action_copy_focused_log(self) -> None:
@@ -2313,18 +3148,52 @@ class MogulApp(App):
         except Exception:
             return
         self._log_line(
-            f"[dim]copied {len(text)} chars from #{target.id} "
+            f"[dim]copied {len(text)} chars from #{_e(target.id)} "
             f"({mode}) to clipboard[/]"
         )
 
 
 # ------------------------------------------------------------------ entrypoint
 
-def main() -> None:
+def _positive_int(text: str) -> int:
+    """argparse type for `--history-ticks` / `--history-max-lines`: an integer
+    >= 1. Anything else is a usage error (spec 60 §Depth)."""
+    try:
+        value = int(text)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError(f"expected an integer >= 1, got {text!r}")
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"expected an integer >= 1, got {text!r}")
+    return value
+
+
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Payments Mogul TUI Client")
     parser.add_argument("--url", default=BASE_URL, help="Engine base URL")
-    args = parser.parse_args()
-    MogulApp(base_url=args.url).run()
+    parser.add_argument(
+        "--history-ticks", type=_positive_int, default=DEFAULT_HISTORY_TICKS,
+        metavar="N",
+        help=(f"depth of the history window in ticks (integer >= 1, default "
+              f"{DEFAULT_HISTORY_TICKS}); entries of ticks older than N are dropped"),
+    )
+    parser.add_argument(
+        "--history-max-lines", type=_positive_int, default=DEFAULT_HISTORY_MAX_LINES,
+        metavar="N",
+        help=(f"line cap per list (integer >= 1, default {DEFAULT_HISTORY_MAX_LINES}); "
+              f"the oldest lines go first when the cap is reached"),
+    )
+    return parser
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    return build_parser().parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = parse_args(argv)
+    MogulApp(base_url=args.url,
+             history_ticks=args.history_ticks,
+             history_max_lines=args.history_max_lines).run()
 
 
 if __name__ == "__main__":

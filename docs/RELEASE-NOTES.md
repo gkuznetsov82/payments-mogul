@@ -6,6 +6,126 @@ a stage is not delivered while any audit check fails.
 
 ---
 
+## TUI section layout and selected-row detail (handoff 90)
+
+**Handoff:** `docs/spec/90-tui-section-layout-handoff.md` (spec 60 §Section layout and
+§Selected-row detail, owner 2026-12-27; spec 12 §Section layout).
+**Delivered:** 2026-12-27, client only (`client/tui.py`, `tests/test_tui.py`).
+
+### What changed
+
+- **Sub-tabs** (spec 60 §Sub-tabs). World is split into Summary, Agents, Pops and
+  Controls; Books into Ledgers and Movements; Accounts into Balances and
+  Movements. Only the active sub-tab's content is visible; the active sub-tab
+  of each section is kept for the session; `Shift+Left` / `Shift+Right` move
+  between sub-tabs and are listed in the footer only while a section with
+  sub-tabs is active; the sub-tab bar is keyboard reachable. A world reset
+  returns every section to its first sub-tab and clears every scope selector.
+  `F1`–`F7`, the run-controls strip, Reconnect and Exit are unchanged; at
+  `120x36` the Logs list keeps at least 12 rows with its detail pane open.
+- **Scope selectors built from the snapshot** (spec 60 §Scope selectors).
+  World / Agents: one vendor or `MAL`, default the first vendor id in sort
+  order, showing only that vendor's products or only the `MAL` row.
+  World / Pops: one Pop. Books / Ledgers and Accounts / Balances: `All` or one
+  product, default the first product id; Accounts / Balances adds `All Pops`
+  or one Pop when the selected product has Pop-scoped containers, default the
+  first Pop with a row, and hides that selector otherwise. A Pop filter
+  narrows the Pop-scoped rows and leaves the product's own containers in
+  view. No vendor, product or Pop id is written into the client (the test
+  checks the source); a value that disappears from the snapshot moves to its
+  default; a selector change re-renders at once.
+- **World / Summary** shows the simulation context (tick, date, mode, speed,
+  currency, generation), the world totals (vendors, Pops, population,
+  onboarded, and the last tick's onboarding, transactions, income, loaded,
+  withdrawn and absorbed figures) and the `MAL` row. **World / Controls**
+  keeps the target selector and the four gate buttons; a gate command still
+  requires an explicit target.
+- **Detail panes** (spec 60 §Selected-row detail). Obligations shows every
+  field of the selected invoice and its latest settlement; Messages every
+  field of the selected message including `body`, `read` and the correlation
+  ids; Logs the event name and every payload field of a stream-event line,
+  or the line text and a statement that a client notice has no event payload.
+  Fields are listed as `key: value` in sorted order, nested values as JSON,
+  text literally. With no row selected each pane says so; when the selected
+  row leaves the list the pane returns to that state. The panes scroll when
+  the record is taller than the pane. Pipeline, Books and Accounts panes are
+  unchanged apart from literal text. After drill-through the Obligations list
+  takes focus (it also keeps the section switch from being undone by the
+  focus notice of the clicked Messages button).
+
+### Agency Boundary Audit (ADR-0003)
+
+| # | Check | Result | Evidence |
+|---|---|---|---|
+| 1 | **Static boundary**: no pipeline module contains intent-generation behavior rules. | Pass | No file under `engine/` changes. |
+| 2 | **Contract**: Pop contract sections remain the sole authority for intent generation. | Pass | Client-only change; spec 31 untouched. |
+| 3 | **Config**: behavior-generation knobs sit under Pop config; pipeline config carries no behavior coefficients. | Pass | No config changes. |
+| 4 | **Test**: tests demonstrate Pop-originated intent generation and pipeline non-generation. | Pass | Engine suites unchanged and green; `tests/test_tui.py` `test_h90_*` cover criteria 1–18. |
+| 5 | **Regression**: no new event implies pipeline-authored economic intent creation. | Pass | The client sends no new request and the server emits no new event. |
+
+Full suite at delivery: 530 passed (92 in `tests/test_tui.py`, which takes about five minutes on its own; do not run it beside another pytest process, the headless Textual waits stretch under contention).
+
+---
+
+## TUI bounded history, ADR-0006 Stage 1 (handoff 82)
+
+**Handoff:** `docs/spec/82-tui-bounded-history-stage1-handoff.md` (ADR-0006 decisions 1–9,
+owner 2026-12-25; spec 60 §TUI history window; spec 52 §Event history, client rule).
+**Delivered:** 2026-12-27, client only (`client/tui.py`, `client/widgets.py`, `tests/test_tui.py`).
+
+### What changed
+
+- **History window** (spec 60 §What the client holds, §Window). When tick `T`
+  commits, every line and detail payload of a tick `<= T - N` leaves the
+  Logs, Pipeline, Books and Accounts lists. An event belongs to its
+  `tick_id`; a line with no tick (command acknowledgements, connection and
+  client notices) to the tick current when it was written. Closed obligations
+  belong to the tick that closed them (the `paid` settlement's tick, or the
+  issue tick when `payable = false`); read messages to the tick they arrived
+  in. Open obligations and unread messages are exempt. Each list has a line
+  cap; the oldest lines go first, even inside the window; the Messages list is
+  bounded by the cap only. Balances, the Books totals and the Accounts
+  movement totals are running state and do not depend on the depth. Each
+  windowed list states the depth and that older entries are not held.
+- **Options.** `--history-ticks N` (default `7`) and `--history-max-lines N`
+  (default `2000`); a value below 1 or not an integer is a usage error at
+  startup. The usage text at the top of `client/tui.py` names both.
+- **Bounded work** (spec 60 §Display rules). The World blocks, the Books and
+  Accounts summaries and the Obligations and Messages lists are refreshed once
+  per tick, on the post-commit snapshot; a section not on screen is brought
+  current when it is shown; a filter change, a selection and an operator
+  action refresh the affected block at once. The Obligations and Messages
+  lists update labels in place, or append rows, and rebuild only when the row
+  set changes otherwise; a refresh keeps the selected row and the scroll
+  position unless the selected row left. `SelectableRichLog.drop_oldest`
+  removes lines whether or not the widget has been sized and moves the cursor
+  and anchor with the surviving lines; a dropped selection clears and the
+  detail pane shows no selection.
+- **Literal text.** Identifiers, ledger and container paths and other payload
+  text are escaped before Rich markup and the summary blocks and detail panes
+  receive `Text`, so `[Funds][OwnFunds][<vendor>]` and a `[OK]` reason code
+  appear in full. This also removes the per-line style lookups that took about
+  60 % of client time in the ADR-0006 profile.
+- **Measured** on the reference replay (default config, 455 ticks, about 272
+  events per tick): tick handling 0.097 s at tick 20 and 0.092 s at tick 455
+  with the default selection, 0.166 s and 0.184 s with `vendor_scheme`
+  selected as creditor; no section's first show was slower at tick 455 than at
+  tick 20. The record for follow-up 5 is in ADR-0006. `tests/test_tui.py`
+  `test_h82_*` cover criteria 1–18 (criteria 9–11 on a synthetic stream of
+  455 ticks shaped like the default world's, so the suite stays fast).
+
+### Agency Boundary Audit (ADR-0003)
+
+| # | Check | Result | Evidence |
+|---|---|---|---|
+| 1 | **Static boundary**: no pipeline module contains intent-generation behavior rules. | Pass | No file under `engine/` changes. |
+| 2 | **Contract**: Pop contract sections remain the sole authority for intent generation. | Pass | Client-only change; spec 31 untouched. |
+| 3 | **Config**: behavior-generation knobs sit under Pop config; pipeline config carries no behavior coefficients. | Pass | No config changes; the two new options are client settings. |
+| 4 | **Test**: tests demonstrate Pop-originated intent generation and pipeline non-generation. | Pass | Engine suites unchanged and green; `tests/test_tui.py` `test_h82_*`. |
+| 5 | **Regression**: no new event implies pipeline-authored economic intent creation. | Pass | The client sends no new request and the server emits no new event. |
+
+---
+
 ## Load cadence and funds share (handoff 89)
 
 **Handoff:** `docs/spec/89-load-cadence-and-funds-share-handoff.md` (ADR-0005 decision 47,

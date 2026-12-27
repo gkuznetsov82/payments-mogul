@@ -1461,6 +1461,7 @@ async def test_tui_world_restarted_event_clears_all_accumulated_state():
     """A world_restarted event must wipe TUI counters/logs/queues so the new
     world starts fresh. Previously books/accounts cleared but invoices,
     messages, and log payloads carried over."""
+    from client.widgets import SelectableRichLog
     app = MogulApp(base_url="http://127.0.0.1:0")
     async with app.run_test(size=(120, 36)) as pilot:
         await pilot.pause()
@@ -1534,8 +1535,15 @@ async def test_tui_world_restarted_event_clears_all_accumulated_state():
         assert app._accounts_by_path == {}
         assert app._books_by_path == {}
         assert app._container_balances == {}
-        for log_id in ("pipeline-log", "books-log", "accounts-log", "event-log"):
+        for log_id in ("pipeline-log", "books-log", "accounts-log"):
             assert app._log_payloads[log_id] == []
+        # The Logs list keeps one payload entry per line (handoff 90, Logs
+        # detail pane); after the reset it holds only the lines written after
+        # it, none of them from the old world's stream.
+        assert all(e["event"] is None or e["event"] == "world_restarted"
+                   for e in app._log_payloads["event-log"])
+        assert len(app._log_payloads["event-log"]) == len(
+            app.query_one("#event-log", SelectableRichLog)._deferred_renders)
         assert app._obligations_selected_entity is None
         assert app._messages_selected_id is None
 
@@ -2180,6 +2188,7 @@ async def test_tui_view_a_shows_stage2_additions_per_product_row():
     cleared totals side by side; channel rows show the message pattern and the
     open authorizations; instrument rows show the held amount. The Stage 2
     event fields are accepted without error."""
+    from textual.widgets import TabbedContent
     app = MogulApp(base_url="http://127.0.0.1:0")
     async with app.run_test(size=(120, 36)) as pilot:
         await pilot.pause()
@@ -2227,14 +2236,24 @@ async def test_tui_view_a_shows_stage2_additions_per_product_row():
             "recent_outcomes": [],
         })
         await pilot.pause()
-        from textual.widgets import Static
+        from textual.widgets import Static, Select
+        # Spec 60 §Section layout: World / Agents shows the selected vendor
+        # only; the default is the first vendor id in sort order (handoff 90).
+        app.query_one("#world-subtabs", TabbedContent).active = "world-agents"
+        await pilot.pause()
+        assert app.query_one("#world-agent-select", Select).value == "vendor_alpha"
         rendered = str(app.query_one("#vendor-info", Static).render())
         assert "auth=542/10,164.00 USD" in rendered
         assert "cleared=183/3,439.96 USD" in rendered
+        assert "held=6,724.04 USD" in rendered
+        assert "Card Acceptance" not in rendered
+        app.query_one("#world-agent-select", Select).value = "vendor_merchants_row"
+        await pilot.pause()
+        rendered = str(app.query_one("#vendor-info", Static).render())
         assert "pattern=dual_message" in rendered
         assert "open_auth=359/6,724.04 USD" in rendered
         assert "open_refund=4/67.24 USD" in rendered
-        assert "held=6,724.04 USD" in rendered
+        assert "Alpha Prepaid Card" not in rendered
         # Stage 2 event fields are accepted and the message kind is shown.
         app.on_server_event({
             "event": "transaction_intent_event",
@@ -2287,7 +2306,7 @@ async def test_tui_view_a_shows_stage3_additions_and_accounts_rows_per_pop():
     the total customer balance; the tick summary shows income, loaded and
     withdrawn amounts. The Accounts view lists one row per Pop for a
     context-scoped container."""
-    from textual.widgets import Static
+    from textual.widgets import Static, Select
     app = MogulApp(base_url="http://127.0.0.1:0")
     async with app.run_test(size=(140, 40)) as pilot:
         await pilot.pause()
@@ -2356,13 +2375,16 @@ async def test_tui_view_a_shows_stage3_additions_and_accounts_rows_per_pop():
         pops = str(app.query_one("#pop-info", Static).render())
         assert "own_funds=2,845,025.27 USD" in pops
         assert "balance=44,912.37 USD" in pops and "available=35,314.25 USD" in pops
+        # Accounts / Balances with `All` selected lists every product; one
+        # row per Pop, tagged with its pop_id, bracketed paths shown in full
+        # (spec 60 §Display rules, "Literal text").
+        app.query_one("#accounts-scope-select", Select).value = "__all__"
+        await pilot.pause()
         accounts = str(app.query_one("#accounts-tree", Static).render())
-        # One row per Pop, tagged with its pop_id. (Bracketed path segments are
-        # still eaten by Rich markup until ADR-0006 Stage 1 renders payload
-        # text literally; the row tags and balances are the contract here.)
         assert "pop=pop_main" in accounts and "pop=pop_qr" in accounts
         assert accounts.count("ref=customer_funds_container") == 2
         assert "current=1,200.50 USD" in accounts and "current=44,912.37 USD" in accounts
+        assert "[Container][prod_prepaid_alpha][Customer][pop_main]" in accounts
         app.on_server_event({
             "event": "tick_committed",
             "data": {"tick_id": 2, "simulation_date": "2026-01-03", "committed_at": 0,
@@ -2387,7 +2409,7 @@ async def test_tui_view_a_shows_mal_row_apart_from_the_roster_and_not_as_a_targe
     absorbed spend and sink balance, and no population share; it has no gates
     and is not a command target. The Pop block shows share of wallet per
     instrument and for MAL, and active and dormant counts per instrument."""
-    from textual.widgets import Static
+    from textual.widgets import Static, Select
     app = MogulApp(base_url="http://127.0.0.1:0")
     async with app.run_test(size=(160, 40)) as pilot:
         await pilot.pause()
@@ -2446,16 +2468,23 @@ async def test_tui_view_a_shows_mal_row_apart_from_the_roster_and_not_as_a_targe
             "recent_outcomes": [],
         })
         await pilot.pause()
+        # Spec 60 §Section layout: the MAL row is shown apart from the vendor
+        # roster, on World / Summary and on World / Agents when MAL is selected.
+        summary = str(app.query_one("#world-summary-info", Static).render())
+        assert "Market At Large (MAL)" in summary
+        assert "population=" not in summary.split("Market At Large")[1], (
+            "Stage 5: the MAL row shows no population share")
+        assert "absorbed=13,221/247,900.37 USD" in summary
+        assert "tick=4,208/78,895.10 USD" in summary
+        assert "sink_balance=247,900.37 USD" in summary
+        assert "no gates" in summary
         vendors = str(app.query_one("#vendor-info", Static).render())
-        assert "Market At Large (MAL)" in vendors
-        assert "population=" not in vendors, "Stage 5: the MAL row shows no population share"
-        assert "absorbed=13,221/247,900.37 USD" in vendors
-        assert "tick=4,208/78,895.10 USD" in vendors
+        assert "Alpha Prepaid Card" in vendors and "Market At Large" not in vendors
+        app.query_one("#world-agent-select", Select).value = "MAL"
+        await pilot.pause()
+        vendors = str(app.query_one("#vendor-info", Static).render())
+        assert "Market At Large (MAL)" in vendors and "Alpha Prepaid Card" not in vendors
         assert "sink_balance=247,900.37 USD" in vendors
-        assert "no gates" in vendors
-        # Apart from the roster: the MAL row comes after the last vendor, separated by a blank line.
-        assert vendors.index("Alpha Prepaid Card") < vendors.index("Market At Large")
-        assert "\n\n" in vendors
         pops = str(app.query_one("#pop-info", Static).render())
         assert "on_mal" not in pops
         assert "mal_share=96.7%" in pops and "wallet=2,687,124.90 USD" in pops
@@ -2464,3 +2493,1366 @@ async def test_tui_view_a_shows_mal_row_apart_from_the_roster_and_not_as_a_targe
         assert all(vid != "MAL" for vid, _, _ in app._agent_targets)
         assert app._agent_targets == [("vendor_alpha", "prod_prepaid_alpha", "Alpha / Alpha Prepaid Card")]
         assert "MAL" not in app._known_agent_ids
+
+
+# ===========================================================================
+# ADR-0006 Stage 1 — bounded client history (handoff 82)
+# Spec 60 §TUI history window; spec 52 §Event history, client rule.
+# ===========================================================================
+
+import statistics
+import sys
+
+from textual.widgets import Select as _Select, Static as _Static, TabbedContent as _Tabs
+from textual.widgets import ListView as _ListView, Button as _Button
+
+from client.widgets import SelectableRichLog as _Log
+import client.tui as tui_module
+
+
+_CFG = {"intake_window_ms": 500, "tick_wall_clock_base_ms": 1000,
+        "amount_scale_dp": 2, "amount_rounding_mode": "half_up",
+        "count_rounding_mode": "half_up"}
+
+
+def _usd(amount) -> dict:
+    return {"amount": f"{float(amount):.2f}", "currency": "USD"}
+
+
+def _h_snapshot(tick: int = 1, *, vendors: dict | None = None, pops: dict | None = None,
+                containers: list | None = None, mal: dict | None = None,
+                generation: int = 0) -> dict:
+    """A snapshot in the shape of spec 52 §state_snapshot. Every id in it is
+    the test's own: the client reads them from here (spec 60 §Scope selectors)."""
+    snap = {
+        "tick_id": tick, "run_mode": "paused", "engine_state": "paused",
+        "intake_open": False, "world_generation": generation, "speed_multiplier": 1.0,
+        "simulation_date": f"2026-01-{min(28, tick + 1):02d}", "default_currency": "USD",
+        "money_object_mode": True, "config": dict(_CFG),
+        "vendors": vendors if vendors is not None else {}, "pops": pops if pops is not None else {},
+        "containers": containers if containers is not None else [],
+        "recent_outcomes": [],
+    }
+    if mal is not None:
+        snap["mal"] = mal
+    return snap
+
+
+def _h_product(pid: str, label: str, **extra) -> dict:
+    row = {"product_id": pid, "product_label": label,
+           "product_class": "RetailPayment-Card-Prepaid",
+           "accepting_onboard": True, "accepting_transact": True,
+           "onboarded_pop_count": 10, "successful_transact_count": 3,
+           "successful_transact_amount": _usd(30), "authorized_transact_count": 4,
+           "authorized_transact_amount": _usd(40)}
+    row.update(extra)
+    return row
+
+
+def _h_world_snapshot(tick: int = 1) -> dict:
+    """Two issuers, a channel, two Pops, Pop-scoped and plain containers, MAL."""
+    vendors = {
+        "issuer_beta": {"vendor_label": "Beta Bank", "operational": True, "products": {
+            "card_beta": _h_product("card_beta", "Beta Card",
+                                    customer_balance_amount=_usd(500), held_amount=_usd(5))}},
+        "issuer_alpha": {"vendor_label": "Alpha Bank", "operational": True, "products": {
+            "card_alpha": _h_product("card_alpha", "Alpha Card",
+                                     customer_balance_amount=_usd(900), held_amount=_usd(9))}},
+        "merchants": {"vendor_label": "Merchants", "operational": True, "products": {
+            "shop_channel": _h_product("shop_channel", "Shop Channel",
+                                       product_class="SinkChannelProduct",
+                                       message_pattern="dual_message",
+                                       open_authorization_count=2,
+                                       open_authorization_amount=_usd(20))}},
+    }
+    pops = {
+        "pop_south": {"pop_id": "pop_south", "pop_label": "South Segment", "pop_count": 400,
+                      "own_funds": _usd(4000), "wallet_funds_total": _usd(4400),
+                      "mal_wallet_share": 0.9,
+                      "product_links": [{"vendor_id": "issuer_alpha", "product_id": "card_alpha",
+                                         "known": True, "onboarded_count": 40, "active_count": 38,
+                                         "dormant_count": 2, "instrument_balance": _usd(400),
+                                         "available_balance": _usd(390), "held_amount": _usd(10),
+                                         "wallet_share": 0.1}],
+                      "channel_links": []},
+        "pop_north": {"pop_id": "pop_north", "pop_label": "North Segment", "pop_count": 600,
+                      "own_funds": _usd(6000), "wallet_funds_total": _usd(6600),
+                      "mal_wallet_share": 0.8,
+                      "product_links": [{"vendor_id": "issuer_beta", "product_id": "card_beta",
+                                         "known": True, "onboarded_count": 60, "active_count": 55,
+                                         "dormant_count": 5, "instrument_balance": _usd(600),
+                                         "available_balance": _usd(590), "held_amount": _usd(10),
+                                         "wallet_share": 0.2}],
+                      "channel_links": []},
+    }
+    containers = [
+        {"agent_id": "issuer_alpha", "product_id": "card_alpha",
+         "container_ref": "customer_funds_container", "pop_id": "pop_south",
+         "path": "[Container][card_alpha][Customer][pop_south]", "currency": "USD",
+         "is_sink": False, "current_balance": 400.0, "opening_balance": 0.0,
+         "scheduled_total": 0.0, "scheduled_count": 0},
+        {"agent_id": "issuer_alpha", "product_id": "card_alpha",
+         "container_ref": "customer_funds_container", "pop_id": "pop_north",
+         "path": "[Container][card_alpha][Customer][pop_north]", "currency": "USD",
+         "is_sink": False, "current_balance": 70.0, "opening_balance": 0.0,
+         "scheduled_total": 0.0, "scheduled_count": 0},
+        {"agent_id": "issuer_alpha", "product_id": "card_alpha",
+         "container_ref": "settlement_funds_container", "pop_id": None,
+         "path": "[Container][card_alpha][Settlement]", "currency": "USD",
+         "is_sink": False, "current_balance": 15000.0, "opening_balance": 15000.0,
+         "scheduled_total": 0.0, "scheduled_count": 0},
+        {"agent_id": "issuer_beta", "product_id": "card_beta",
+         "container_ref": "settlement_funds_container", "pop_id": None,
+         "path": "[Container][card_beta][Settlement]", "currency": "USD",
+         "is_sink": False, "current_balance": 12000.0, "opening_balance": 12000.0,
+         "scheduled_total": 0.0, "scheduled_count": 0},
+        {"agent_id": "pop_south", "product_id": "pop_south",
+         "container_ref": "pop_own_funds", "pop_id": None,
+         "path": "[Pop][pop_south][OwnFunds]", "currency": "USD",
+         "is_sink": False, "current_balance": 4000.0, "opening_balance": 0.0,
+         "scheduled_total": 0.0, "scheduled_count": 0},
+    ]
+    mal = {"mal_id": "MAL", "mal_label": "Market At Large", "absorbed_txn_count": 77,
+           "absorbed_amount": _usd(770), "tick_absorbed_txn_count": 7,
+           "tick_absorbed_amount": _usd(70), "container_balance": _usd(770),
+           "pops": {"pop_south": {"absorbed_txn_count": 77, "absorbed_amount": _usd(770)}}}
+    return _h_snapshot(tick, vendors=vendors, pops=pops, containers=containers, mal=mal)
+
+
+def _ev_invoice(inv_id: str, tick: int, *, creditor="vendor_scheme", debtor="vendor_alpha",
+                payable=True, category="settlement_demand", amount=10.0) -> dict:
+    return {"event": "invoice_transaction_event", "data": {
+        "invoice_id": inv_id, "invoice_category": category, "amount": _usd(amount),
+        "creditor_agent_id": creditor, "creditor_product_id": "prod_scheme_access",
+        "debtor_agent_id": debtor, "debtor_product_id": "prod_prepaid_alpha",
+        "invoice_issue_date": f"2026-01-{min(28, tick + 1):02d}",
+        "payment_due_date": f"2026-01-{min(28, tick + 1):02d}",
+        "settlement_status": "pending", "payable": payable,
+        "fee_id": None if category == "settlement_demand" else f"fee_{inv_id}",
+        "settlement_demand_id": f"sd_{inv_id}" if category == "settlement_demand" else None,
+        "tick_id": tick, "simulation_date": f"2026-01-{min(28, tick + 1):02d}",
+        "pipeline_profile_id": "scheme_access_pipeline", "product_id": "prod_scheme_access",
+        "status": "invoiced"}}
+
+
+def _ev_resolution(inv_id: str, tick: int, *, final_status="paid", amount=10.0) -> dict:
+    return {"event": "settlement_resolution_event", "data": {
+        "invoice_id": inv_id, "tick_id": tick, "simulation_date": f"2026-01-{min(28, tick + 1):02d}",
+        "pipeline_profile_id": "scheme_access_pipeline", "invoice_category": "settlement_demand",
+        "creditor_agent_id": "vendor_scheme", "debtor_agent_id": "vendor_alpha",
+        "fee_id": None, "settlement_demand_id": f"sd_{inv_id}",
+        "settled_amount": _usd(amount if final_status == "paid" else 0),
+        "residual_amount": _usd(0 if final_status == "paid" else amount), "currency": "USD",
+        "mode": "autopay", "final_status": final_status, "transfer_id": f"xfer_{inv_id}",
+        "reason_code": None if final_status == "paid" else "insufficient_funds"}}
+
+
+def _ev_message(msg_id: str, tick: int, *, severity="warning", agent="vendor_alpha",
+                invoice_id=None, body="payable held by operator") -> dict:
+    return {"event": "operator_message_event", "data": {
+        "message_id": msg_id, "severity": severity, "message_type": "autopay_skipped_hold",
+        "agent_id": agent, "invoice_id": invoice_id, "settlement_demand_id": None,
+        "tick_id": tick, "simulation_date": f"2026-01-{min(28, tick + 1):02d}", "body": body}}
+
+
+def _ev_posting(post_id: str, tick: int, *, product="prod_prepaid_alpha", amount=100.0,
+                src="[Funds][OwnFunds][vendor_alpha]", dst="[Funds][Settlement][vendor_alpha]") -> dict:
+    return {"event": "posting_entry_event", "data": {
+        "tick_id": tick, "simulation_date": f"2026-01-{min(28, tick + 1):02d}",
+        "pipeline_profile_id": "prepaid_card_pipeline", "product_id": product,
+        "posting_id": post_id, "trigger_id": "Spend-Clearing", "source_ledger_ref": "own_funds",
+        "destination_ledger_ref": "settlement_funds", "source_ledger_path": src,
+        "destination_ledger_path": dst, "amount": _usd(amount), "value_date_policy": "same_day",
+        "resolved_value_date": f"2026-01-{min(28, tick + 1):02d}", "status": "posted"}}
+
+
+def _ev_transfer(xfer_id: str, tick: int, *, product="prod_prepaid_alpha", amount=50.0,
+                 status="executed",
+                 src="[Container][prod_prepaid_alpha][OwnFunds]",
+                 dst="[Container][prod_scheme_access][Settlement]") -> dict:
+    return {"event": "value_transfer_event", "data": {
+        "tick_id": tick, "simulation_date": f"2026-01-{min(28, tick + 1):02d}",
+        "pipeline_profile_id": "prepaid_card_pipeline", "product_id": product,
+        "transfer_id": xfer_id, "trigger_id": "sd_scheme_fee",
+        "source_container_ref": "own_funds_container",
+        "destination_container_ref": "settlement_funds_container",
+        "source_container_path": src, "destination_container_path": dst,
+        "source_product_id": product, "source_agent_id": "vendor_alpha",
+        "destination_product_id": "prod_scheme_access", "destination_agent_id": "vendor_scheme",
+        "amount": _usd(amount), "value_date_policy": "same_day",
+        "resolved_value_date": f"2026-01-{min(28, tick + 1):02d}", "status": status,
+        "reason_code": None}}
+
+
+def _ev_intent(intent_id: str, tick: int, *, product="prod_prepaid_alpha") -> dict:
+    return {"event": "transaction_intent_event", "data": {
+        "tick_id": tick, "simulation_date": f"2026-01-{min(28, tick + 1):02d}",
+        "intent_id": intent_id, "intent_stage": "original_incoming",
+        "root_intent_id": f"root-{intent_id}", "pipeline_profile_id": "prepaid_card_pipeline",
+        "product_id": product, "amount": _usd(25), "txn_count": 5, "status": "executed",
+        "message_kind": "financial"}}
+
+
+def _ev_fee(fee_id: str, tick: int) -> dict:
+    return {"event": "fee_accrual_event", "data": {
+        "tick_id": tick, "simulation_date": f"2026-01-{min(28, tick + 1):02d}",
+        "pipeline_profile_id": "scheme_access_pipeline", "fee_id": fee_id,
+        "trigger_id": "Spend-Clearing", "product_id": "prod_scheme_access",
+        "beneficiary_role": "scheme", "beneficiary_product_id": "prod_scheme_access",
+        "fixed_component": _usd(0.1), "percent_component": _usd(0.2), "fee_amount": _usd(0.3),
+        "settlement_due_date": f"2026-01-{min(28, tick + 1):02d}", "status": "accrued"}}
+
+
+def _ev_outcome(tick: int, pop="pop_main") -> dict:
+    return {"event": "action_outcome", "data": {
+        "tick_id": tick, "simulation_date": f"2026-01-{min(28, tick + 1):02d}",
+        "action_type": "Transact", "intent_kind": "Spend", "status": "success",
+        "vendor_id": "vendor_merchants", "product_id": "prod_card_acceptance", "pop_id": pop,
+        "successful_txn_count": 12, "successful_total_amount": _usd(240),
+        "reason_code": "OK", "category": "grocery", "presence": "in_person",
+        "geography": "domestic"}}
+
+
+def _ev_opened(tick: int) -> dict:
+    return {"event": "tick_intake_window_opened",
+            "data": {"tick_id": tick, "intake_window_ms": 0, "tick_wall_clock_base_ms": 0,
+                     "speed_multiplier": 1.0}}
+
+
+def _ev_committed(tick: int) -> dict:
+    return {"event": "tick_committed", "data": {
+        "tick_id": tick, "simulation_date": f"2026-01-{min(28, tick + 1):02d}",
+        "committed_at": 0, "inter_tick_wait_ms": 0, "speed_multiplier": 1.0,
+        "onboard_accepted": 3, "transact_succeeded": 12, "transact_amount": _usd(240),
+        "income_amount": _usd(3000), "loaded_amount": _usd(200), "withdrawn_amount": _usd(0),
+        "absorbed_txn_count": 40, "absorbed_amount": _usd(800)}}
+
+
+def _two_vendor_snapshot(tick: int = 1, generation: int = 0) -> dict:
+    return _h_snapshot(tick, generation=generation, vendors={
+        "vendor_alpha": {"vendor_label": "Alpha", "operational": True, "products": {
+            "prod_prepaid_alpha": _h_product("prod_prepaid_alpha", "Alpha Prepaid Card")}},
+        "vendor_scheme": {"vendor_label": "Scheme", "operational": True, "products": {
+            "prod_scheme_access": _h_product("prod_scheme_access", "Scheme Access")}},
+    }, pops={"pop_main": {"pop_id": "pop_main", "pop_label": "Main", "pop_count": 100,
+                          "own_funds": _usd(1000), "product_links": [], "channel_links": []}})
+
+
+def _feed(app: MogulApp, *envelopes: dict) -> None:
+    for env in envelopes:
+        app.on_server_event(env)
+
+
+def _tick(app: MogulApp, tick: int, *events: dict, snapshot: dict | None = None) -> None:
+    """One tick as the stream delivers it: intake opened, the tick's events,
+    tick_committed, then the post-commit state_snapshot."""
+    _feed(app, _ev_opened(tick), *events, _ev_committed(tick))
+    snap = snapshot if snapshot is not None else _two_vendor_snapshot(tick)
+    snap["tick_id"] = tick
+    _feed(app, {"event": "state_snapshot", "data": snap})
+
+
+def _entry_ticks(app: MogulApp, log_id: str) -> list[int]:
+    return [e["tick"] for e in app._log_payloads[log_id]]
+
+
+def _select_obligations(app: MogulApp, agent: str, role: str = "creditor", queue: str = "issued") -> None:
+    app.query_one("#obligations-agent-select", _Select).value = agent
+    app.query_one("#obligations-role-select", _Select).value = role
+    app.query_one("#obligations-queue-select", _Select).value = queue
+
+
+@pytest.mark.asyncio
+async def test_h82_window_drops_entries_older_than_depth_in_every_log():
+    """Handoff 82 criteria 1 and 6: with depth N, after tick T commits no list
+    line and no detail payload of a tick <= T - N is held, in Logs, Pipeline,
+    Books and Accounts; each windowed list states the depth."""
+    app = MogulApp(base_url="http://127.0.0.1:0", history_ticks=3)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        for t in range(1, 11):
+            _tick(app, t,
+                  _ev_intent(f"i{t}", t), _ev_posting(f"p{t}", t), _ev_transfer(f"x{t}", t),
+                  _ev_outcome(t))
+        await pilot.pause()
+        for log_id in ("event-log", "pipeline-log", "books-log", "accounts-log"):
+            ticks = _entry_ticks(app, log_id)
+            assert ticks, log_id
+            assert min(ticks) > 10 - 3, (log_id, ticks)
+            assert max(ticks) == 10
+            # Lines and payload entries stay in lock-step.
+            log = app.query_one(f"#{log_id}", _Log)
+            assert log.held_line_count == len(ticks), (log_id, log.held_line_count, len(ticks))
+        # Lines with no tick of their own belong to the tick current when written.
+        app._log_line("[dim]client notice[/]")
+        assert app._log_payloads["event-log"][-1]["tick"] == 10
+        assert app._log_payloads["event-log"][-1]["event"] is None
+        notes = [str(w.render()) for w in app.query(".window-note")]
+        assert any("last 3 ticks" in n and "older entries are not held" in n for n in notes)
+        assert len([n for n in notes if "last 3 ticks" in n]) >= 4
+
+
+@pytest.mark.asyncio
+async def test_h82_line_cap_drops_oldest_lines_even_inside_window():
+    """Handoff 82 criterion 2: no list ever holds more lines than the cap;
+    the oldest lines go first, even inside the window."""
+    app = MogulApp(base_url="http://127.0.0.1:0", history_ticks=50, history_max_lines=5)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        app.query_one("#tabs", _Tabs).active = "tab-pipeline"
+        await pilot.pause()
+        for i in range(8):
+            _feed(app, _ev_intent(f"intent-{i}", 1))
+        await pilot.pause()
+        entries = app._log_payloads["pipeline-log"]
+        assert len(entries) == 5
+        assert [e["data"]["intent_id"] for e in entries] == [f"intent-{i}" for i in range(3, 8)]
+        log = app.query_one("#pipeline-log", _Log)
+        assert log.line_count == 5
+        assert "intent-3" in log.lines[0].text and "intent-7" in log.lines[-1].text
+        # The same cap applies to a log that was never shown (deferred writes).
+        for i in range(9):
+            _feed(app, _ev_posting(f"post-{i}", 1))
+        assert len(app._log_payloads["books-log"]) == 5
+        assert app.query_one("#books-log", _Log).held_line_count == 5
+
+
+@pytest.mark.asyncio
+async def test_h82_open_obligation_exempt_until_closed_then_windowed():
+    """Handoff 82 criterion 3: a payable obligation not settled as `paid`
+    stays listed and actionable after its issue tick leaves the window; it
+    leaves once the tick that closed it is outside the window. A non-payable
+    invoice is closed at its issue tick."""
+    app = MogulApp(base_url="http://127.0.0.1:0", history_ticks=2)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        _tick(app, 1, _ev_invoice("inv_open", 1), _ev_invoice("inv_np", 1, payable=False))
+        _select_obligations(app, "vendor_scheme", "creditor", "issued")
+        await pilot.pause()
+        assert "inv_open" in app._invoices and "inv_np" in app._invoices
+        for t in range(2, 7):
+            _tick(app, t)
+        await pilot.pause()
+        # Issue tick 1 is far outside the window of 2, yet the open one stays.
+        assert "inv_open" in app._invoices
+        assert "inv_np" not in app._invoices, "non-payable: closed at issue, windowed"
+        rows = [str(item.query_one("Label").render()) for item in
+                app.query_one("#obligations-list", _ListView).children]
+        assert any("inv_open" in r for r in rows) and not any("inv_np" in r for r in rows)
+        app.select_obligation_entity("settlement_demand", "inv_open")
+        await pilot.pause()
+        assert app.query_one("#btn-pay-now", _Button).disabled is False
+        # Paid at tick 7: closed at 7, leaves when 7 <= T - 2, i.e. at T = 9.
+        _tick(app, 7, _ev_resolution("inv_open", 7))
+        _tick(app, 8)
+        await pilot.pause()
+        assert "inv_open" in app._invoices
+        assert app._resolutions["inv_open"]["final_status"] == "paid"
+        _tick(app, 9)
+        await pilot.pause()
+        assert "inv_open" not in app._invoices and "inv_open" not in app._resolutions
+        # Its selection cleared with it (spec 60 §Stable lists).
+        assert app._obligations_selected_entity is None
+        assert "no row selected" in str(app.query_one("#obligations-detail", _Static).render())
+        assert app.query_one("#btn-pay-now", _Button).disabled is True
+
+
+@pytest.mark.asyncio
+async def test_h82_unread_message_exempt_read_message_windowed_cap_drops_oldest():
+    """Handoff 82 criterion 4: an unread message stays after its tick leaves
+    the window; a read one leaves; the Messages list never exceeds the cap
+    and the oldest leave first, unread or not."""
+    app = MogulApp(base_url="http://127.0.0.1:0", history_ticks=2, history_max_lines=4)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        _tick(app, 1, _ev_message("m_unread", 1), _ev_message("m_read", 1))
+        await pilot.pause()
+        for m in app._messages:
+            if m["message_id"] == "m_read":
+                m["read"] = True
+        _tick(app, 2)
+        _tick(app, 3)
+        await pilot.pause()
+        ids = [m["message_id"] for m in app._messages]
+        assert "m_unread" in ids and "m_read" not in ids
+        # Cap of 4: five unread messages -> the oldest (m_unread) leaves first.
+        _feed(app, *[_ev_message(f"m_{i}", 4) for i in range(4)])
+        ids = [m["message_id"] for m in app._messages]
+        assert len(ids) == 4 and "m_unread" not in ids and ids[-1] == "m_3"
+
+
+@pytest.mark.asyncio
+async def test_h82_totals_and_balances_do_not_depend_on_window_depth():
+    """Handoff 82 criterion 5: container balances, the Books totals and the
+    Accounts movement totals are the same as with an unlimited window."""
+    results = []
+    for depth in (1, 1000):
+        app = MogulApp(base_url="http://127.0.0.1:0", history_ticks=depth)
+        async with app.run_test(size=(120, 36)) as pilot:
+            await pilot.pause()
+            for t in range(1, 8):
+                _tick(app, t, _ev_posting(f"p{t}", t, amount=10 * t),
+                      _ev_transfer(f"x{t}", t, amount=5 * t),
+                      snapshot=_h_world_snapshot(t))
+            await pilot.pause()
+            results.append((
+                {k: (round(v["net"], 2), v["n"]) for k, v in app._books_by_path.items()},
+                {k: (round(v["net"], 2), v["n"]) for k, v in app._accounts_by_path.items()},
+                {k: v["current_balance"] for k, v in app._container_balances.items()},
+            ))
+    assert results[0] == results[1]
+    books, accounts, balances = results[0]
+    assert books["prod_prepaid_alpha::[Funds][Settlement][vendor_alpha]"] == (280.0, 7)
+    assert accounts["prod_scheme_access::[Container][prod_scheme_access][Settlement]"] == (140.0, 7)
+    assert balances[("card_alpha", "customer_funds_container", "pop_south")] == 400.0
+
+
+def test_h82_history_options_defaults_and_usage_errors():
+    """Handoff 82 criteria 7, 8 and 21: `--history-ticks` / `--history-max-lines`
+    set depth and cap, default 7 and 2000; a value below 1 or not an integer
+    is a usage error at startup; the usage text names both options."""
+    args = tui_module.parse_args([])
+    assert args.history_ticks == 7 and args.history_max_lines == 2000
+    args = tui_module.parse_args(["--history-ticks", "12", "--history-max-lines", "300"])
+    assert args.history_ticks == 12 and args.history_max_lines == 300
+    for bad in (["--history-ticks", "0"], ["--history-ticks", "-3"], ["--history-ticks", "2.5"],
+                ["--history-ticks", "seven"], ["--history-max-lines", "0"],
+                ["--history-max-lines", "x"]):
+        with pytest.raises(SystemExit) as exc:
+            tui_module.parse_args(bad)
+        assert exc.value.code == 2, bad
+    assert "--history-ticks" in tui_module.__doc__ and "--history-max-lines" in tui_module.__doc__
+    app = MogulApp(base_url="http://127.0.0.1:0", history_ticks=3, history_max_lines=9)
+    assert app.history_ticks == 3 and app.history_max_lines == 9
+
+
+def _synthetic_tick(tick: int) -> list[dict]:
+    """One tick of a stream shaped like the default world's: outcomes,
+    intents, fees, postings, transfers, demands, invoices (creditor
+    vendor_scheme), the settlements of the previous tick's invoices, a
+    message now and then, tick_committed and the snapshot."""
+    events = [_ev_opened(tick)]
+    events += [_ev_outcome(tick) for _ in range(4)]
+    events += [_ev_intent(f"i{tick}-{k}", tick) for k in range(6)]
+    events += [_ev_fee(f"f{tick}-{k}", tick) for k in range(3)]
+    events += [_ev_posting(f"p{tick}-{k}", tick,
+                           src=f"[Funds][OwnFunds][vendor_{k}]",
+                           dst=f"[Funds][Settlement][vendor_{k}]") for k in range(4)]
+    events += [_ev_transfer(f"x{tick}-{k}", tick) for k in range(4)]
+    events += [{"event": "settlement_demand_event", "data": {
+        "tick_id": tick, "settlement_demand_id": f"sd{tick}-{k}",
+        "creditor_agent_id": "vendor_scheme", "debtor_agent_id": "vendor_alpha",
+        "amount": _usd(1.5)}} for k in range(2)]
+    events += [_ev_invoice(f"inv{tick}-{k}", tick) for k in range(2)]
+    if tick > 1:
+        events += [_ev_resolution(f"inv{tick - 1}-{k}", tick) for k in range(2)]
+    if tick % 3 == 0:
+        events.append(_ev_message(f"m{tick}", tick, invoice_id=f"inv{tick}-0"))
+    events.append(_ev_committed(tick))
+    events.append({"event": "state_snapshot", "data": _two_vendor_snapshot(tick)})
+    return events
+
+
+async def _settle(pilot, what: str, timeout: float = 20.0) -> None:
+    """`pilot.pause()` with a hard deadline: Textual's own wait allows 30 s per
+    call and the replay makes hundreds of them, so a stalled app must fail the
+    test at once rather than run for hours."""
+    try:
+        await asyncio.wait_for(pilot.pause(), timeout=timeout)
+    except asyncio.TimeoutError:
+        raise AssertionError(f"the client did not settle within {timeout}s while {what}")
+
+
+async def _replay(app: MogulApp, pilot, ticks: int, *, scheme_creditor: bool) -> dict[int, float]:
+    """Feed `ticks` synthetic ticks and return the wall time to handle each."""
+    if scheme_creditor:
+        _feed(app, {"event": "state_snapshot", "data": _two_vendor_snapshot(0)})
+        await _settle(pilot, "applying the first snapshot")
+        _select_obligations(app, "vendor_scheme", "creditor", "issued")
+        await _settle(pilot, "selecting the creditor")
+    times: dict[int, float] = {}
+    for t in range(1, ticks + 1):
+        events = _synthetic_tick(t)
+        t0 = time.perf_counter()
+        _feed(app, *events)
+        await _settle(pilot, f"handling tick {t}")
+        times[t] = time.perf_counter() - t0
+    return times
+
+
+async def _time_first_show(app: MogulApp, pilot) -> dict[str, float]:
+    import gc
+    out: dict[str, float] = {}
+    tabs = app.query_one("#tabs", _Tabs)
+    for section in ("tab-pipeline", "tab-books", "tab-accounts", "tab-logs"):
+        # Settle pending work and garbage first so the sample is the show itself.
+        await _settle(pilot, f"before showing {section}")
+        gc.collect()
+        t0 = time.perf_counter()
+        tabs.active = section
+        await _settle(pilot, f"showing {section}")
+        if section in ("tab-books", "tab-accounts"):
+            sub = app.query_one(f"#{section.split('-')[1]}-subtabs", _Tabs)
+            sub.active = f"{section.split('-')[1]}-movements"
+            await _settle(pilot, f"showing the movements of {section}")
+        out[section] = time.perf_counter() - t0
+    return out
+
+
+def _median_around(times: dict[int, float], tick: int, width: int = 5) -> float:
+    return statistics.median(times[t] for t in range(tick - width + 1, tick + 1))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scheme_creditor", [False, True],
+                         ids=["default-selection", "vendor_scheme-creditor"])
+async def test_h82_work_per_tick_and_first_show_are_bounded(scheme_creditor):
+    """Handoff 82 criteria 9, 10 and 11: on a stream of 455 ticks with the
+    default depth, the time to handle one tick at tick 455 is at most twice
+    the time at tick 20, and so is the time to show each of Pipeline, Books,
+    Accounts and Logs for the first time; also with `vendor_scheme` selected
+    as creditor in Obligations. Medians over the five ticks ending at 20 and
+    455 keep single-sample jitter out; a 50 ms floor keeps timer granularity
+    out. The unbounded client failed this by seconds (ADR-0006 §Context)."""
+    late = MogulApp(base_url="http://127.0.0.1:0")
+    late._start_sse_worker = lambda: None  # no reconnect-loop notices in the timing
+    async with late.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        times = await _replay(late, pilot, 455, scheme_creditor=scheme_creditor)
+        held_late = {lid: late.query_one(f"#{lid}", _Log).held_line_count
+                     for lid in ("pipeline-log", "books-log", "accounts-log", "event-log")}
+        show_late = await _time_first_show(late, pilot)
+        # The window holds what it should and nothing more.
+        assert all(min(_entry_ticks(late, lid)) >= 455 - 7 + 1
+                   for lid in ("pipeline-log", "books-log", "accounts-log", "event-log"))
+        assert len(late._invoices) <= 2 * (7 + 1) + 2
+    early = MogulApp(base_url="http://127.0.0.1:0")
+    early._start_sse_worker = lambda: None
+    async with early.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        await _replay(early, pilot, 20, scheme_creditor=scheme_creditor)
+        held_early = {lid: early.query_one(f"#{lid}", _Log).held_line_count
+                      for lid in ("pipeline-log", "books-log", "accounts-log", "event-log")}
+        show_early = await _time_first_show(early, pilot)
+    t20 = _median_around(times, 20)
+    t455 = _median_around(times, 455)
+    assert t455 <= 2 * t20 + 0.05, f"tick handling grew: t20={t20:.4f}s t455={t455:.4f}s"
+    # The window holds the same lines at both points, so the work of a first
+    # show is the same; the timings confirm it within the scheduler's spikes
+    # (single samples of 0.3-0.5 s show occasional 1 s outliers on Windows,
+    # at tick 20 as at tick 455).
+    assert held_late == held_early, (held_early, held_late)
+    for section in show_early:
+        assert show_late[section] <= 2 * show_early[section] + 0.5, (
+            f"first show of {section} grew: early={show_early[section]:.4f}s "
+            f"late={show_late[section]:.4f}s")
+    assert sum(show_late.values()) <= 2 * sum(show_early.values()), (show_early, show_late)
+
+
+@pytest.mark.asyncio
+async def test_h82_blocks_reflect_tick_on_snapshot_and_filters_update_at_once():
+    """Handoff 82 criteria 12 and 13: after a tick's events and its snapshot,
+    the World blocks, the Books and Accounts summaries and the Obligations
+    and Messages lists reflect every event of that tick; a filter change, a
+    selection and an operator action update the affected block at once."""
+    app = MogulApp(base_url="http://127.0.0.1:0")
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        _feed(app, _ev_opened(1), _ev_invoice("inv_a", 1), _ev_message("msg_a", 1),
+              _ev_posting("p1", 1), _ev_transfer("x1", 1), _ev_committed(1))
+        await pilot.pause()
+        # Before the snapshot the summaries are not rebuilt (once per tick).
+        assert str(app.query_one("#books-tree", _Static).render()) == "(no postings yet)"
+        _feed(app, {"event": "state_snapshot", "data": _two_vendor_snapshot(1)})
+        await pilot.pause()
+        _select_obligations(app, "vendor_scheme", "creditor", "issued")
+        await pilot.pause()
+        books = str(app.query_one("#books-tree", _Static).render())
+        assert "[Funds][OwnFunds][vendor_alpha]" in books
+        app.query_one("#accounts-scope-select", _Select).value = "__all__"
+        await pilot.pause()
+        accounts = str(app.query_one("#accounts-tree", _Static).render())
+        assert "[Container][prod_scheme_access][Settlement]" in accounts
+        world = str(app.query_one("#world-summary-info", _Static).render())
+        assert "tick=1" in world and "transact_succeeded=12" in world
+        rows = [str(i.query_one("Label").render())
+                for i in app.query_one("#obligations-list", _ListView).children]
+        assert any("inv_a" in r for r in rows)
+        msgs = [str(i.query_one("Label").render())
+                for i in app.query_one("#messages-list", _ListView).children]
+        assert any("msg_a" in r or "autopay_skipped_hold" in r for r in msgs)
+        # Filter change updates at once, without a tick.
+        app.query_one("#obligations-role-select", _Select).value = "debtor"
+        await pilot.pause()
+        rows = [str(i.query_one("Label").render())
+                for i in app.query_one("#obligations-list", _ListView).children]
+        assert not any("inv_a" in r for r in rows)
+        # Operator action (mark read) updates the Messages list at once.
+        app.query_one("#tabs", _Tabs).active = "tab-messages"
+        app.select_message("msg_a")
+        await pilot.pause()
+        await pilot.click("#btn-messages-mark-read")
+        await pilot.pause()
+        msgs = [str(i.query_one("Label").render())
+                for i in app.query_one("#messages-list", _ListView).children]
+        assert any("(read)" in r for r in msgs)
+
+
+@pytest.mark.asyncio
+async def test_h82_bracketed_paths_appear_in_full_everywhere():
+    """Handoff 82 criterion 14 and handoff 90 criterion 17: a ledger or
+    container path with brackets appears in full in the Books and Accounts
+    summaries, in the log lines and in the detail panes."""
+    app = MogulApp(base_url="http://127.0.0.1:0")
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        app.query_one("#tabs", _Tabs).active = "tab-books"
+        app.query_one("#books-subtabs", _Tabs).active = "books-movements"
+        await pilot.pause()
+        _tick(app, 1, _ev_posting("p1", 1), _ev_transfer("x1", 1), _ev_outcome(1))
+        await pilot.pause()
+        books = str(app.query_one("#books-tree", _Static).render())
+        assert "[Funds][OwnFunds][vendor_alpha]" in books
+        assert "[Funds][Settlement][vendor_alpha]" in books
+        app.query_one("#accounts-scope-select", _Select).value = "__all__"
+        await pilot.pause()
+        accounts = str(app.query_one("#accounts-tree", _Static).render())
+        assert "[Container][prod_prepaid_alpha][OwnFunds]" in accounts
+        log = app.query_one("#books-log", _Log)
+        assert any("[Funds][OwnFunds][vendor_alpha] -> [Funds][Settlement][vendor_alpha]"
+                   in strip.text for strip in log.lines), [s.text for s in log.lines]
+        log.focus()
+        await pilot.pause()
+        detail = str(app.query_one("#books-detail", _Static).render())
+        assert "posting_entry_event" in detail
+        assert "source_ledger_path: [Funds][OwnFunds][vendor_alpha]" in detail
+        # A bracketed reason code in a Logs line is shown in full too.
+        app.query_one("#tabs", _Tabs).active = "tab-logs"
+        await pilot.pause()
+        event_log = app.query_one("#event-log", _Log)
+        assert any("[OK]" in strip.text for strip in event_log.lines)
+
+
+@pytest.mark.asyncio
+async def test_h82_list_refresh_keeps_selected_row_and_scroll_position():
+    """Handoff 82 criterion 15: a refresh of the Obligations list keeps the
+    selected row and the scroll position unless the selected row left."""
+    app = MogulApp(base_url="http://127.0.0.1:0", history_ticks=2)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        app.query_one("#tabs", _Tabs).active = "tab-obligations"
+        await pilot.pause()
+        _tick(app, 1, *[_ev_invoice(f"inv_{i:02d}", 1) for i in range(30)])
+        _select_obligations(app, "vendor_scheme", "creditor", "issued")
+        await pilot.pause()
+        lv = app.query_one("#obligations-list", _ListView)
+        assert len(lv.children) == 30
+        app.select_obligation_entity("settlement_demand", "inv_25")
+        await pilot.pause()
+        lv.index = 25
+        lv.scroll_to(y=20, animate=False)
+        await pilot.pause()
+        assert lv.index == 25
+        scroll_before = lv.scroll_offset.y
+        assert scroll_before > 0
+        # A tick with new events and a snapshot refreshes the list.
+        _tick(app, 2, _ev_resolution("inv_03", 2, final_status="failed"))
+        await pilot.pause()
+        await pilot.pause()
+        assert lv.index == 25
+        assert lv.scroll_offset.y == scroll_before
+        assert app._obligations_selected_entity == ("settlement_demand", "inv_25")
+        # The selected row leaves (paid at 3, dropped at T = 5): selection clears.
+        _tick(app, 3, _ev_resolution("inv_25", 3))
+        _tick(app, 4)
+        _tick(app, 5)
+        await pilot.pause()
+        assert app._obligations_selected_entity is None
+        assert len(lv.children) == 29
+
+
+@pytest.mark.asyncio
+async def test_h82_selection_follows_the_line_when_older_lines_drop():
+    """Handoff 82 criterion 16: with a line selected in a log, dropping older
+    lines leaves the selection on the same line and the detail pane on the
+    same payload; when the selected line is dropped, the selection clears and
+    the detail pane shows no selection."""
+    app = MogulApp(base_url="http://127.0.0.1:0", history_ticks=2)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        app.query_one("#tabs", _Tabs).active = "tab-pipeline"
+        await pilot.pause()
+        for t in range(1, 5):
+            _feed(app, _ev_opened(t), _ev_intent(f"intent-t{t}", t), _ev_committed(t))
+        await pilot.pause()
+        log = app.query_one("#pipeline-log", _Log)
+        assert [e["data"]["intent_id"] for e in app._log_payloads["pipeline-log"]] == [
+            "intent-t3", "intent-t4"]
+        log.focus()
+        await pilot.pause()
+        log.action_cursor_up()  # cursor on intent-t3 (index 0)
+        await pilot.pause()
+        assert log.cursor_line == 0
+        detail = app.query_one("#pipeline-detail", _Static)
+        assert "intent-t3" in str(detail.render())
+        # Tick 5 commits: tick 3 leaves; the cursor stays on intent-t3? No:
+        # intent-t3 is the dropped line itself, so test the surviving case first.
+        log.action_cursor_down()  # cursor on intent-t4 (index 1)
+        await pilot.pause()
+        assert "intent-t4" in str(detail.render())
+        _feed(app, _ev_opened(5), _ev_intent("intent-t5", 5), _ev_committed(5))
+        await pilot.pause()
+        assert [e["data"]["intent_id"] for e in app._log_payloads["pipeline-log"]] == [
+            "intent-t4", "intent-t5"]
+        assert log.cursor_line == 0, "selection moved up with the dropped line"
+        assert "intent-t4" in str(detail.render())
+        assert "intent-t4" in log.lines[0].text
+        # Now the selected line itself is dropped.
+        _feed(app, _ev_opened(6), _ev_intent("intent-t6", 6), _ev_committed(6))
+        await pilot.pause()
+        assert log.cursor_line is None and log.selection_anchor is None
+        assert "no row selected" in str(detail.render())
+
+
+@pytest.mark.asyncio
+async def test_h82_copy_returns_held_lines_of_never_shown_log_after_drops():
+    """Handoff 82 criterion 17: copy returns the held lines of a log,
+    including a log in a section that was never shown, and only those."""
+    app = MogulApp(base_url="http://127.0.0.1:0", history_ticks=1)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        for t in (1, 2, 3):
+            _feed(app, _ev_opened(t), _ev_posting(f"post-t{t}", t), _ev_committed(t))
+        await pilot.pause()
+        text = app._log_to_plain_text(app.query_one("#books-log", _Log))
+        assert "post-t3" in text and "post-t2" not in text and "post-t1" not in text
+        assert "[Funds][OwnFunds][vendor_alpha]" in text
+
+
+@pytest.mark.asyncio
+async def test_h82_world_reset_clears_window_state():
+    """Handoff 82 criterion 18: a world restart clears all held state,
+    including the closed-obligation ticks and the current tick."""
+    app = MogulApp(base_url="http://127.0.0.1:0")
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        _tick(app, 4, _ev_invoice("inv_z", 4), _ev_resolution("inv_z", 4), _ev_message("m_z", 4))
+        await pilot.pause()
+        assert app._invoice_closed_tick == {"inv_z": 4} and app._current_tick == 4
+        _feed(app, {"event": "world_restarted", "data": {
+            "world_generation": 1, "tick_id": 0, "snapshot": _two_vendor_snapshot(0, generation=1)}})
+        await pilot.pause()
+        assert app._invoice_closed_tick == {} and app._invoices == {} and app._messages == []
+        assert app._last_tick_summary is None
+        assert all(app._log_payloads[lid] == [] for lid in ("pipeline-log", "books-log", "accounts-log"))
+
+
+# ===========================================================================
+# Section layout and selected-row detail (handoff 90)
+# Spec 60 §Section layout, §Selected-row detail; spec 12 §Section layout.
+# ===========================================================================
+
+SUBTABS = {
+    "tab-world": ("world-subtabs", ["world-summary", "world-agents", "world-pops", "world-controls"]),
+    "tab-books": ("books-subtabs", ["books-ledgers", "books-movements"]),
+    "tab-accounts": ("accounts-subtabs", ["accounts-balances", "accounts-movements"]),
+}
+
+
+@pytest.mark.asyncio
+async def test_h90_sections_have_sub_tabs_and_only_active_one_is_visible():
+    """Handoff 90 criterion 1: World shows Summary, Agents, Pops, Controls;
+    Books shows Ledgers, Movements; Accounts shows Balances, Movements. Only
+    the active sub-tab's content is visible."""
+    app = MogulApp(base_url="http://127.0.0.1:0")
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        for section, (tc_id, panes) in SUBTABS.items():
+            app.query_one("#tabs", _Tabs).active = section
+            await pilot.pause()
+            tc = app.query_one(f"#{tc_id}", _Tabs)
+            found = [p.id for p in tc.query("TabPane")]
+            assert found == panes, (section, found)
+            assert tc.active == panes[0]
+            labels = [str(tc.get_tab(p).label) for p in panes]
+            assert labels == {
+                "tab-world": ["Summary", "Agents", "Pops", "Controls"],
+                "tab-books": ["Ledgers", "Movements"],
+                "tab-accounts": ["Balances", "Movements"],
+            }[section]
+            for pane in panes:
+                widget = app.query_one(f"#{pane}")
+                assert widget.display is (pane == panes[0]), (pane, widget.display)
+        # Pipeline, Obligations, Messages and Logs have no sub-tabs.
+        for section in ("tab-pipeline", "tab-obligations", "tab-messages", "tab-logs"):
+            assert not app.query_one(f"#{section}").query("TabbedContent")
+
+
+@pytest.mark.asyncio
+async def test_h90_shift_arrows_change_sub_tab_and_footer_lists_them_in_those_sections():
+    """Handoff 90 criterion 2: Shift+Left / Shift+Right change the sub-tab of
+    the active section; the footer lists them while that section is active;
+    the sub-tab bar is reachable by keyboard."""
+    app = MogulApp(base_url="http://127.0.0.1:0")
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        world = app.query_one("#world-subtabs", _Tabs)
+        assert world.active == "world-summary"
+        await pilot.press("shift+right")
+        await pilot.pause()
+        assert world.active == "world-agents"
+        await pilot.press("shift+right", "shift+right")
+        await pilot.pause()
+        assert world.active == "world-controls"
+        await pilot.press("shift+right")
+        await pilot.pause()
+        assert world.active == "world-summary", "wraps around"
+        await pilot.press("shift+left")
+        await pilot.pause()
+        assert world.active == "world-controls"
+        # Listed in the footer while World is active ...
+        shown = {b.binding.action for b in app.active_bindings.values()
+                 if app.check_action(b.binding.action, ()) is True}
+        assert {"subtab_prev", "subtab_next"} <= shown
+        # ... and not while a section without sub-tabs is active.
+        app.query_one("#tabs", _Tabs).active = "tab-pipeline"
+        await pilot.pause()
+        assert app.check_action("subtab_prev", ()) is None
+        assert app.check_action("subtab_next", ()) is None
+        await pilot.press("shift+right")
+        await pilot.pause()
+        assert world.active == "world-controls", "no effect outside a section with sub-tabs"
+        # Books: Shift+Right reaches Movements; the sub-tab bar takes focus.
+        app.query_one("#tabs", _Tabs).active = "tab-books"
+        await pilot.pause()
+        await pilot.press("shift+right")
+        await pilot.pause()
+        assert app.query_one("#books-subtabs", _Tabs).active == "books-movements"
+        bar = app.query_one("#books-subtabs").query_one("Tabs")
+        bar.focus()
+        await pilot.pause()
+        assert app.focused is bar
+        await pilot.press("left")
+        await pilot.pause()
+        assert app.query_one("#books-subtabs", _Tabs).active == "books-ledgers"
+
+
+@pytest.mark.asyncio
+async def test_h90_active_sub_tab_is_kept_when_leaving_and_returning():
+    """Handoff 90 criterion 3: leaving a section and returning shows the
+    sub-tab that was active."""
+    app = MogulApp(base_url="http://127.0.0.1:0")
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        app.query_one("#world-subtabs", _Tabs).active = "world-pops"
+        app.query_one("#tabs", _Tabs).active = "tab-accounts"
+        await pilot.pause()
+        app.query_one("#accounts-subtabs", _Tabs).active = "accounts-movements"
+        await pilot.press("f7")
+        await pilot.pause()
+        await pilot.press("f1")
+        await pilot.pause()
+        assert app.query_one("#world-subtabs", _Tabs).active == "world-pops"
+        await pilot.press("f4")
+        await pilot.pause()
+        assert app.query_one("#accounts-subtabs", _Tabs).active == "accounts-movements"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["world_restarted", "snapshot_generation", "reconnect_after_shutdown"])
+async def test_h90_world_reset_returns_first_sub_tab_and_resets_selectors(how):
+    """Handoff 90 criterion 4: a world restart, a reload and a reconnect after
+    server_shutdown return each section to its first sub-tab and reset its
+    selectors."""
+    snapshot = _h_world_snapshot(3)
+    server = _FakeSseServer(snapshot)
+    app = await _make_reconnect_app(server)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        _feed(app, {"event": "state_snapshot", "data": _h_world_snapshot(3)})
+        await pilot.pause()
+        app.query_one("#world-subtabs", _Tabs).active = "world-pops"
+        app.query_one("#books-subtabs", _Tabs).active = "books-movements"
+        app.query_one("#accounts-subtabs", _Tabs).active = "accounts-movements"
+        app.query_one("#world-agent-select", _Select).value = "MAL"
+        app.query_one("#world-pop-select", _Select).value = "pop_south"
+        app.query_one("#books-scope-select", _Select).value = "__all__"
+        app.query_one("#accounts-scope-select", _Select).value = "card_beta"
+        await pilot.pause()
+        assert app._scope["world-agent"] == "MAL" and app._scope["world-pop"] == "pop_south"
+        new_snapshot = _h_world_snapshot(0)
+        new_snapshot["world_generation"] = 1
+        if how == "world_restarted":
+            _feed(app, {"event": "world_restarted",
+                        "data": {"world_generation": 1, "tick_id": 0, "snapshot": new_snapshot}})
+        elif how == "snapshot_generation":
+            _feed(app, {"event": "state_snapshot", "data": new_snapshot})
+        else:
+            server.snapshot = new_snapshot
+            server.up = True
+            app._server_shutdown_received = True
+            app._start_sse_worker()
+            await _wait_until_async(lambda: app._stream_live, pilot, what="stream live")
+        await pilot.pause()
+        await pilot.pause()
+        for tc_id, panes in SUBTABS.values():
+            assert app.query_one(f"#{tc_id}", _Tabs).active == panes[0], tc_id
+        # Selectors are back at their defaults for the new snapshot.
+        assert app.query_one("#world-agent-select", _Select).value == "issuer_alpha"
+        assert app.query_one("#world-pop-select", _Select).value == "pop_north"
+        assert app.query_one("#books-scope-select", _Select).value == "card_alpha"
+        assert app.query_one("#accounts-scope-select", _Select).value == "card_alpha"
+
+
+@pytest.mark.asyncio
+async def test_h90_primary_sections_run_strip_and_baseline_layout_unchanged():
+    """Handoff 90 criterion 5: F1-F7, the run-controls strip, Reconnect and
+    Exit behave as before; the baseline 120x36 layout shows the run strip and
+    the active section, with the Logs list at least 12 rows high."""
+    app = MogulApp(base_url="http://127.0.0.1:0")
+    app._start_sse_worker = lambda: None  # no server: keep the Reconnect button state out of this
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        for key, tab in (("f2", "tab-pipeline"), ("f3", "tab-books"), ("f4", "tab-accounts"),
+                         ("f5", "tab-obligations"), ("f6", "tab-messages"), ("f7", "tab-logs"),
+                         ("f1", "tab-world")):
+            await pilot.press(key)
+            await pilot.pause()
+            assert app.query_one("#tabs", _Tabs).active == tab
+        strip = app.query_one("#run-strip")
+        assert strip.region.height > 0 and strip.region.y < 36
+        for bid in RUN_STRIP_BUTTON_IDS:
+            btn = app.query_one(f"#{bid}", _Button)
+            assert btn.region.width > 0 and btn.region.y + btn.region.height <= 36
+        assert app.query_one("#btn-reconnect").display is False
+        assert app.query_one("#tab-world").region.height > 0
+        await pilot.press("f7")
+        await pilot.pause()
+        # Fill the detail pane so its maximum height applies, then measure.
+        _tick(app, 1, _ev_outcome(1))
+        await pilot.pause()
+        log = app.query_one("#event-log", _Log)
+        log.focus()
+        await pilot.pause()
+        assert "tick_committed" in str(app.query_one("#event-detail", _Static).render())
+        assert log.region.height >= 12, log.region
+        assert log.region.y + log.region.height <= 36
+
+
+@pytest.mark.asyncio
+async def test_h90_world_agents_selector_lists_vendors_and_mal_and_scopes_rows():
+    """Handoff 90 criterion 6: on World / Agents the selector lists every
+    vendor and MAL; the default is the first vendor id in sort order; the
+    sub-tab shows only the selected vendor's products, or only the MAL row."""
+    app = MogulApp(base_url="http://127.0.0.1:0")
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        _feed(app, {"event": "state_snapshot", "data": _h_world_snapshot(1)})
+        await pilot.pause()
+        app.query_one("#world-subtabs", _Tabs).active = "world-agents"
+        await pilot.pause()
+        sel = app.query_one("#world-agent-select", _Select)
+        assert [v for _, v in sel._options] == ["issuer_alpha", "issuer_beta", "merchants", "MAL"]
+        assert sel.value == "issuer_alpha"
+        text = str(app.query_one("#vendor-info", _Static).render())
+        assert "Alpha Bank" in text and "Alpha Card" in text and "operational=True" in text
+        assert "Beta Card" not in text and "Shop Channel" not in text and "Market At Large" not in text
+        sel.value = "merchants"
+        await pilot.pause()
+        text = str(app.query_one("#vendor-info", _Static).render())
+        assert "Shop Channel" in text and "pattern=dual_message" in text and "Alpha Card" not in text
+        sel.value = "MAL"
+        await pilot.pause()
+        text = str(app.query_one("#vendor-info", _Static).render())
+        assert "Market At Large (MAL)" in text and "absorbed=77/770.00 USD" in text
+        assert "Card" not in text
+
+
+@pytest.mark.asyncio
+async def test_h90_world_pops_selector_lists_pops_and_scopes_links():
+    """Handoff 90 criterion 7: on World / Pops the selector lists every Pop;
+    the sub-tab shows only the selected Pop and its links."""
+    app = MogulApp(base_url="http://127.0.0.1:0")
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        _feed(app, {"event": "state_snapshot", "data": _h_world_snapshot(1)})
+        await pilot.pause()
+        sel = app.query_one("#world-pop-select", _Select)
+        assert [v for _, v in sel._options] == ["pop_north", "pop_south"]
+        assert sel.value == "pop_north"
+        text = str(app.query_one("#pop-info", _Static).render())
+        assert "North Segment" in text and "issuer_beta/card_beta" in text
+        assert "own_funds=6,000.00 USD" in text and "active=55" in text and "dormant=5" in text
+        assert "share=20.0%" in text and "mal_share=80.0%" in text
+        assert "South Segment" not in text and "card_alpha" not in text
+        sel.value = "pop_south"
+        await pilot.pause()
+        text = str(app.query_one("#pop-info", _Static).render())
+        assert "South Segment" in text and "issuer_alpha/card_alpha" in text
+        assert "North Segment" not in text
+
+
+@pytest.mark.asyncio
+async def test_h90_world_summary_and_controls_sub_tabs():
+    """Handoff 90 criterion 8: World / Summary shows simulation context, the
+    world totals the snapshot supports and the MAL row; World / Controls
+    shows the target selector and the four gate buttons, and a gate command
+    still requires an explicit target."""
+    posted: list[tuple[str, dict]] = []
+
+    class _FakeHttp:
+        async def post(self, path, json=None, **kwargs):
+            posted.append((path, json or {}))
+            return _FakeResponse(200, {"effect": "queued", "run_mode": "paused"})
+
+        async def get(self, path, **kwargs):
+            return _FakeResponse(404)
+
+        async def aclose(self):
+            pass
+
+    app = MogulApp(base_url="http://127.0.0.1:0")
+    app._http = _FakeHttp()
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        # No target: the gate command is rejected locally and not sent.
+        app.query_one("#world-subtabs", _Tabs).active = "world-controls"
+        await pilot.pause()
+        controls = app.query_one("#world-controls")
+        assert controls.query_one("#agent-target-select")
+        for bid in ("btn-open-ob", "btn-close-ob", "btn-open-tx", "btn-close-tx"):
+            assert controls.query_one(f"#{bid}")
+        await pilot.click("#btn-close-ob")
+        await pilot.pause()
+        assert posted == []
+        assert "no agent target selected" in app._log_payloads["event-log"][-1]["text"]
+        # Summary: context, totals, MAL row.
+        _tick(app, 2, _ev_outcome(2), snapshot=_h_world_snapshot(2))
+        await pilot.pause()
+        text = str(app.query_one("#world-summary-info", _Static).render())
+        assert "tick=2" in text and "date=2026-01-03" in text and "mode=paused" in text
+        assert "speed=1.0×" in text and "currency=USD" in text
+        assert "vendors=3" in text and "pops=2" in text
+        assert "population=1,000" in text and "onboarded=30" in text
+        assert "income=3,000.00 USD" in text and "loaded=200.00 USD" in text
+        assert "withdrawn=0.00 USD" in text and "absorbed=40/800.00 USD" in text
+        assert "Market At Large (MAL)" in text and "sink_balance=770.00 USD" in text
+        assert "Alpha Card" not in text, "the Summary carries totals, not product rows"
+        # With a target the command goes out with that explicit target.
+        app.query_one("#agent-target-select", _Select).value = "issuer_beta::card_beta"
+        await pilot.pause()
+        await pilot.click("#btn-close-ob")
+        await pilot.pause()
+        assert posted and posted[-1][0] == "/command"
+        assert posted[-1][1]["command_type"] == "CloseOnboarding"
+        assert (posted[-1][1]["vendor_id"], posted[-1][1]["product_id"]) == ("issuer_beta", "card_beta")
+
+
+@pytest.mark.asyncio
+async def test_h90_books_and_accounts_scope_selectors_list_all_and_products():
+    """Handoff 90 criterion 9: on Books / Ledgers and Accounts / Balances the
+    selector lists `All` and every product; the default is the first product
+    id in sort order; one product shows only its rows; `All` shows every product."""
+    app = MogulApp(base_url="http://127.0.0.1:0")
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        _tick(app, 1,
+              _ev_posting("p1", 1, product="card_alpha", src="[Funds][A][x]", dst="[Funds][A][y]"),
+              _ev_posting("p2", 1, product="card_beta", src="[Funds][B][x]", dst="[Funds][B][y]"),
+              snapshot=_h_world_snapshot(1))
+        await pilot.pause()
+        books_sel = app.query_one("#books-scope-select", _Select)
+        assert [v for _, v in books_sel._options] == ["__all__", "card_alpha", "card_beta", "shop_channel"]
+        assert books_sel.value == "card_alpha"
+        text = str(app.query_one("#books-tree", _Static).render())
+        assert "[Funds][A][x]" in text and "[Funds][B][x]" not in text
+        books_sel.value = "card_beta"
+        await pilot.pause()
+        text = str(app.query_one("#books-tree", _Static).render())
+        assert "[Funds][B][y]" in text and "[Funds][A][y]" not in text
+        books_sel.value = "__all__"
+        await pilot.pause()
+        text = str(app.query_one("#books-tree", _Static).render())
+        assert "[Funds][A][x]" in text and "[Funds][B][x]" in text
+        # Accounts: the snapshot's containers add the Pop's own-funds product.
+        acct_sel = app.query_one("#accounts-scope-select", _Select)
+        assert [v for _, v in acct_sel._options] == [
+            "__all__", "card_alpha", "card_beta", "pop_south", "shop_channel"]
+        assert acct_sel.value == "card_alpha"
+        text = str(app.query_one("#accounts-tree", _Static).render())
+        assert "[Container][card_alpha][Settlement]" in text
+        assert "[Container][card_beta][Settlement]" not in text
+        acct_sel.value = "__all__"
+        await pilot.pause()
+        text = str(app.query_one("#accounts-tree", _Static).render())
+        assert "[Container][card_beta][Settlement]" in text and "[Pop][pop_south][OwnFunds]" in text
+        assert "current=15,000.00 USD" in text and "movement_net" in text
+
+
+@pytest.mark.asyncio
+async def test_h90_accounts_pop_selector_appears_for_pop_scoped_containers_only():
+    """Handoff 90 criterion 10: on Accounts / Balances, a product whose
+    containers are scoped to a Pop shows a Pop selector defaulting to the
+    first Pop that has a row; a product without hides it."""
+    app = MogulApp(base_url="http://127.0.0.1:0")
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        _feed(app, {"event": "state_snapshot", "data": _h_world_snapshot(1)})
+        await pilot.pause()
+        app.query_one("#tabs", _Tabs).active = "tab-accounts"
+        await pilot.pause()
+        pop_sel = app.query_one("#accounts-pop-select", _Select)
+        assert app.query_one("#accounts-scope-select", _Select).value == "card_alpha"
+        assert pop_sel.display is True
+        assert [v for _, v in pop_sel._options] == ["__all__", "pop_north", "pop_south"]
+        assert pop_sel.value == "pop_north"
+        text = str(app.query_one("#accounts-tree", _Static).render())
+        assert "pop=pop_north" in text and "pop=pop_south" not in text
+        # The product's own (unscoped) container stays beside the Pop's row.
+        assert "[Container][card_alpha][Settlement]" in text
+        pop_sel.value = "__all__"
+        await pilot.pause()
+        text = str(app.query_one("#accounts-tree", _Static).render())
+        assert "pop=pop_north" in text and "pop=pop_south" in text
+        assert "[Container][card_alpha][Settlement]" in text
+        app.query_one("#accounts-scope-select", _Select).value = "card_beta"
+        await pilot.pause()
+        assert pop_sel.display is False
+        text = str(app.query_one("#accounts-tree", _Static).render())
+        assert "[Container][card_beta][Settlement]" in text and "pop=" not in text
+
+
+@pytest.mark.asyncio
+async def test_h90_selector_options_come_from_the_snapshot_not_the_client():
+    """Handoff 90 criterion 11: no selector option is a vendor, product or
+    Pop id written into the client; a world whose snapshot has different ids
+    fills the selectors from that snapshot."""
+    import pathlib
+    source = "\n".join(pathlib.Path(p).read_text(encoding="utf-8")
+                       for p in ("client/tui.py", "client/widgets.py"))
+    for world_id in ("vendor_alpha", "vendor_beta", "vendor_scheme", "vendor_processor",
+                     "vendor_acquirer_row", "vendor_merchants_row", "prod_prepaid_alpha",
+                     "pop_main", "issuer_alpha", "card_alpha"):
+        assert world_id not in source, world_id
+    app = MogulApp(base_url="http://127.0.0.1:0")
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        snap = _h_snapshot(1, vendors={
+            "zeta_wallet": {"vendor_label": "Zeta", "operational": True, "products": {
+                "zeta_prepaid": _h_product("zeta_prepaid", "Zeta Prepaid")}},
+        }, pops={"students": {"pop_id": "students", "pop_label": "Students", "pop_count": 5,
+                              "own_funds": _usd(50), "product_links": [], "channel_links": []}},
+            containers=[{"agent_id": "zeta_wallet", "product_id": "zeta_prepaid",
+                         "container_ref": "customer_funds_container", "pop_id": "students",
+                         "path": "[C][zeta_prepaid][students]", "currency": "USD", "is_sink": False,
+                         "current_balance": 1.0, "opening_balance": 0.0,
+                         "scheduled_total": 0.0, "scheduled_count": 0}],
+            mal={"mal_id": "OUTSIDE", "mal_label": "Outside World", "absorbed_txn_count": 0,
+                 "absorbed_amount": _usd(0), "tick_absorbed_txn_count": 0,
+                 "tick_absorbed_amount": _usd(0), "container_balance": _usd(0), "pops": {}})
+        _feed(app, {"event": "state_snapshot", "data": snap})
+        await pilot.pause()
+        assert [v for _, v in app.query_one("#world-agent-select", _Select)._options] == [
+            "zeta_wallet", "OUTSIDE"]
+        assert [v for _, v in app.query_one("#world-pop-select", _Select)._options] == ["students"]
+        assert [v for _, v in app.query_one("#books-scope-select", _Select)._options] == [
+            "__all__", "zeta_prepaid"]
+        assert [v for _, v in app.query_one("#accounts-scope-select", _Select)._options] == [
+            "__all__", "zeta_prepaid"]
+        assert [v for _, v in app.query_one("#accounts-pop-select", _Select)._options] == [
+            "__all__", "students"]
+        app.query_one("#world-agent-select", _Select).value = "OUTSIDE"
+        await pilot.pause()
+        assert "Outside World (OUTSIDE)" in str(app.query_one("#vendor-info", _Static).render())
+
+
+@pytest.mark.asyncio
+async def test_h90_selector_change_updates_at_once_and_vanished_value_moves_to_default():
+    """Handoff 90 criterion 12: changing a selector updates the sub-tab
+    without waiting for the next tick; a selected value that disappears from
+    the snapshot moves to the default."""
+    app = MogulApp(base_url="http://127.0.0.1:0")
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        _feed(app, {"event": "state_snapshot", "data": _h_world_snapshot(1)})
+        await pilot.pause()
+        sel = app.query_one("#world-agent-select", _Select)
+        sel.value = "merchants"
+        await pilot.pause()  # no tick, no snapshot
+        assert "Shop Channel" in str(app.query_one("#vendor-info", _Static).render())
+        pop_sel = app.query_one("#world-pop-select", _Select)
+        pop_sel.value = "pop_south"
+        await pilot.pause()
+        assert "South Segment" in str(app.query_one("#pop-info", _Static).render())
+        # The next snapshot has neither `merchants` nor `pop_south`.
+        snap = _h_world_snapshot(2)
+        del snap["vendors"]["merchants"]
+        del snap["pops"]["pop_south"]
+        snap["containers"] = [c for c in snap["containers"] if c.get("pop_id") != "pop_south"]
+        _feed(app, {"event": "state_snapshot", "data": snap})
+        await pilot.pause()
+        assert sel.value == "issuer_alpha" and app._scope["world-agent"] == "issuer_alpha"
+        assert "Alpha Bank" in str(app.query_one("#vendor-info", _Static).render())
+        assert pop_sel.value == "pop_north"
+        assert "North Segment" in str(app.query_one("#pop-info", _Static).render())
+        assert [v for _, v in sel._options] == ["issuer_alpha", "issuer_beta", "MAL"]
+        # A kept value survives the snapshot.
+        sel.value = "issuer_beta"
+        await pilot.pause()
+        _feed(app, {"event": "state_snapshot", "data": snap})
+        await pilot.pause()
+        assert sel.value == "issuer_beta"
+        assert "Beta Card" in str(app.query_one("#vendor-info", _Static).render())
+
+
+@pytest.mark.asyncio
+async def test_h90_obligations_detail_pane_shows_invoice_and_latest_settlement():
+    """Handoff 90 criterion 13: selecting an obligation shows every field of
+    that invoice in the detail pane, and the latest settlement when one
+    exists; the action buttons still follow the selected invoice."""
+    app = MogulApp(base_url="http://127.0.0.1:0")
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        app.query_one("#tabs", _Tabs).active = "tab-obligations"
+        await pilot.pause()
+        inv = _ev_invoice("inv_[d]_1", 1)
+        _tick(app, 1, inv, _ev_invoice("inv_other", 1))
+        _select_obligations(app, "vendor_scheme", "creditor", "issued")
+        await pilot.pause()
+        detail = app.query_one("#obligations-detail", _Static)
+        assert "no row selected" in str(detail.render())
+        lv = app.query_one("#obligations-list", _ListView)
+        lv.index = 0
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+        if app._obligations_selected_entity is None:
+            app.select_obligation_entity("settlement_demand", "inv_[d]_1")
+            await pilot.pause()
+        assert app._obligations_selected_entity == ("settlement_demand", "inv_[d]_1")
+        text = str(detail.render())
+        for key, value in inv["data"].items():
+            assert f"{key}: " in text, key
+        assert "invoice_id: inv_[d]_1" in text, "bracketed id shown in full"
+        assert 'amount: {"amount": "10.00", "currency": "USD"}' in text
+        assert "latest settlement" in text and "(none)" in text
+        assert app.query_one("#btn-pay-now", _Button).disabled is False
+        # A failed settlement arrives: the pane shows it and the invoice stays actionable.
+        _tick(app, 2, _ev_resolution("inv_[d]_1", 2, final_status="failed"))
+        await pilot.pause()
+        text = str(detail.render())
+        assert "final_status: failed" in text and "reason_code: insufficient_funds" in text
+        assert app.query_one("#btn-pay-now", _Button).disabled is False
+        # Paid: the latest settlement replaces it and the buttons disable.
+        _tick(app, 3, _ev_resolution("inv_[d]_1", 3))
+        await pilot.pause()
+        text = str(detail.render())
+        assert "final_status: paid" in text and "final_status: failed" not in text
+        assert app.query_one("#btn-pay-now", _Button).disabled is True
+        assert app.query_one("#btn-hold", _Button).disabled is True
+
+
+@pytest.mark.asyncio
+async def test_h90_messages_detail_pane_shows_every_field_and_actions_still_work():
+    """Handoff 90 criterion 14: selecting a message shows every field of that
+    message, including the body, the read state and the correlation ids;
+    mark read and drill-through behave as before."""
+    app = MogulApp(base_url="http://127.0.0.1:0")
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        app.query_one("#tabs", _Tabs).active = "tab-messages"
+        await pilot.pause()
+        msg = _ev_message("msg_[1]", 1, invoice_id="inv_corr", body="held [by] operator")
+        _tick(app, 1, _ev_invoice("inv_corr", 1), msg)
+        await pilot.pause()
+        detail = app.query_one("#messages-detail", _Static)
+        assert "no row selected" in str(detail.render())
+        lv = app.query_one("#messages-list", _ListView)
+        lv.index = 0
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+        if app._messages_selected_id is None:
+            app.select_message("msg_[1]")
+            await pilot.pause()
+        text = str(detail.render())
+        for key in msg["data"]:
+            assert f"{key}: " in text, key
+        assert "body: held [by] operator" in text and "read: False" in text
+        assert "invoice_id: inv_corr" in text and "settlement_demand_id: null" in text
+        assert app.query_one("#btn-messages-mark-read", _Button).disabled is False
+        assert app.query_one("#btn-messages-drill", _Button).disabled is False
+        await pilot.click("#btn-messages-mark-read")
+        await pilot.pause()
+        assert "read: True" in str(detail.render())
+        await pilot.click("#btn-messages-drill")
+        await pilot.pause()
+        assert app.query_one("#tabs", _Tabs).active == "tab-obligations"
+        assert app._obligations_selected_entity == ("invoice", "inv_corr")
+        assert "invoice_id: inv_corr" in str(app.query_one("#obligations-detail", _Static).render())
+
+
+@pytest.mark.asyncio
+async def test_h90_logs_detail_pane_shows_event_payload_or_notice():
+    """Handoff 90 criteria 15 and 16: selecting a Logs line that came from a
+    stream event shows the event name and every payload field; a client
+    notice shows the line text and states that it has no event payload; with
+    no row selected the pane says so."""
+    app = MogulApp(base_url="http://127.0.0.1:0")
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        app.query_one("#tabs", _Tabs).active = "tab-logs"
+        await pilot.pause()
+        detail = app.query_one("#event-detail", _Static)
+        assert "no row selected" in str(detail.render())
+        outcome = _ev_outcome(1)
+        _feed(app, outcome)
+        app._log_line("[cyan]reconnect[/] requested by operator")
+        await pilot.pause()
+        log = app.query_one("#event-log", _Log)
+        log.focus()
+        await pilot.pause()
+        text = str(detail.render())
+        assert "client notice" in text and "reconnect requested by operator" in text
+        assert "no event payload" in text
+        log.action_cursor_up()
+        await pilot.pause()
+        text = str(detail.render())
+        assert text.startswith("action_outcome")
+        for key, value in outcome["data"].items():
+            shown = (json.dumps(value, sort_keys=True) if isinstance(value, dict)
+                     else ("null" if value is None else str(value)))
+            assert f"{key}: {shown}" in text, key
+        log.action_clear_selection()
+        await pilot.pause()
+        assert "no row selected" in str(detail.render())
+
+
+@pytest.mark.asyncio
+async def test_h90_pipeline_books_accounts_detail_panes_still_show_payloads():
+    """Handoff 90 criterion 18: the Pipeline, Books and Accounts detail panes
+    still show the selected line's payload."""
+    app = MogulApp(base_url="http://127.0.0.1:0")
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        _tick(app, 1, _ev_fee("fee_q", 1), _ev_posting("post_q", 1), _ev_transfer("xfer_q", 1))
+        await pilot.pause()
+        for section, sub, log_id, detail_id, event_name, marker in (
+            ("tab-pipeline", None, "pipeline-log", "pipeline-detail", "fee_accrual_event", "fee_id: fee_q"),
+            ("tab-books", ("books-subtabs", "books-movements"), "books-log", "books-detail",
+             "posting_entry_event", "posting_id: post_q"),
+            ("tab-accounts", ("accounts-subtabs", "accounts-movements"), "accounts-log",
+             "accounts-detail", "value_transfer_event", "transfer_id: xfer_q"),
+        ):
+            app.query_one("#tabs", _Tabs).active = section
+            if sub:
+                app.query_one(f"#{sub[0]}", _Tabs).active = sub[1]
+            await pilot.pause()
+            log = app.query_one(f"#{log_id}", _Log)
+            log.focus()
+            await pilot.pause()
+            text = str(app.query_one(f"#{detail_id}", _Static).render())
+            assert text.startswith(event_name) and marker in text, (detail_id, text)
+            if detail_id == "accounts-detail":
+                assert "source_agent_id: vendor_alpha" in text
+                assert "destination_agent_id: vendor_scheme" in text
