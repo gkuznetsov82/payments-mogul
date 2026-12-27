@@ -3,7 +3,7 @@
 - **Status:** Proposed
 - **Date:** 2026-12-27
 - **Builds on:** ADR-0005 (settlement parties and gates)
-- **Acceptance:** Parked by the owner on 2026-12-27, then reopened the same day. The owner accepted decisions 1–7, added decisions 8–10, and kept money storage out of this ADR. No handoff is ready. Numbered chapters stay unchanged until that handoff.
+- **Acceptance:** Parked by the owner on 2026-12-27, then reopened the same day. The owner accepted decisions 1–7, added decisions 8–10, answered the five open questions as decisions 11–15, and kept money storage out of this ADR. Decisions 16–17 are architect-derived and await owner review. No handoff is ready. Numbered chapters stay unchanged until that handoff.
 
 ## Context
 
@@ -25,6 +25,16 @@ Money storage is a separate later discussion. It is not part of this ADR.
 8. **The TUI can issue `DisableTx` and `EnableTx` against one counterparty.** Both are executable control commands. They name the creditor product and the counterparty. They change the same per-counterparty gate as sequence `disable_tx`. They do not flip product-wide `accepting_transact`. They follow the existing intake-window timing of other agent commands.
 9. **`penalty` is a non-payment consequence.** When the step fires it generates another fee invoice from that creditor to that debtor.
 10. **A penalty amount is a percentage of the unpaid amounts, a fixed amount, or the sum of the two.** The creditor authors which of those three forms the step uses.
+11. **`disable_tx` stops the service the invoicing creditor delivers to the late debtor.** If the issuer's processor stops for a past-due issuer, everything that routes through that processor for that issuer stops. The same rule applies to any other creditor: the stop covers the service that creditor provides to that debtor.
+12. **When a step has both a time criterion and an amount criterion, both must be true** before the step fires.
+13. **The operator may lift `disable_tx` with `EnableTx`.** If the sequence fires again, that debtor is disabled again.
+14. **Penalty invoices stay distinct.** They do not enter the unpaid aggregate, and they do not start or advance a non-payment sequence.
+15. **A penalty step authors whether it continues to fire** while the originating unpaid amount remains due. One authored use is a monthly interest charge for as long as that amount remains due.
+
+### Architect-derived decisions (await owner review)
+
+16. **After `EnableTx`, a `disable_tx` step fires again on a later tick** when its time and amount conditions still hold. That is how the sequence disables the debtor again.
+17. **A continuing penalty uses the existing date-policy tokens for its recurrence**, counted from the previous penalty fire or from `payment_due_date` as the step authors. Recurrence stops when the originating unpaid aggregate is paid. The penalty invoices themselves stay outside that aggregate (decision 14).
 
 ### Out of scope
 
@@ -32,16 +42,13 @@ Money storage is a separate later discussion. It is not part of this ADR.
 
 ## Open questions
 
-1. Which roots stop under `disable_tx`: `Spend` and its clearing only, or also `Load`, `Withdraw` and `Onboard` when the late party is the issuer.
-2. Whether a scheme threshold and a time step can both be present, and whether either one alone is enough to disable.
-3. Whether operator `EnableTx` lifts a sequence `disable_tx` while the overdue aggregate is still unpaid, and whether the sequence then applies `disable_tx` again.
-4. Whether a penalty invoice itself enters the non-payment sequence of the same contract.
-5. Whether a penalty step fires once per unpaid episode, or again on later ticks while the amount remains unpaid.
+None remaining from the 2026-12-27 discussion. Decisions 16–17 await owner review before a handoff.
 
 ## Consequences
 
 - A late issuer can lose processing or scheme access while other issuers continue.
 - The operator sees one warning per step, with the amount owed, before service stops.
 - The operator can disable or enable transactions for one counterparty from the TUI.
-- A late party can receive a further fee invoice as a penalty.
+- A late party can receive a further fee invoice as a penalty, once or on a continuing schedule.
 - Counterparty suspension is a new gate. It is not `CloseTransacting`.
+- Penalty invoices are payable on their own and do not feed the next non-payment step.
