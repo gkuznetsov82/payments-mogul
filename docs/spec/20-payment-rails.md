@@ -134,7 +134,7 @@ Stages 1–4 are runtime-binding. Stage 5 is specified and becomes binding when 
 | 2 | Authorization and clearing as separate messages, chosen by the channel |
 | 3 | Load and withdraw; pop own funds and instrument balances that limit spending; funding rail |
 | 4 | `MAL` (Market At Large) as the terminal sink; a unit of pop is on `MAL` or on a resolved instrument |
-| 5 | Pops onboard with many providers; spending needs set the mix; loaded funds set the instrument; `MAL` takes the unloaded share and unmatched needs |
+| 5 | Pops onboard with many providers; spending needs set the mix; loaded funds set the instrument; `MAL` takes the unloaded share and unmatched needs; loads and withdrawals settle through the funding rail |
 
 ---
 

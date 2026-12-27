@@ -581,12 +581,13 @@ A complete issuer profile authors these asset-transfer rules:
 
 Stage 5 replaces the Stage 3 asset transfers that name `ctx.pop.own_funds`, and the Stage 4 rule that `MAL` absorption moves own funds with no settlement demand.
 
-- Each Pop has one own-funds container. `ctx.pop` is a settlement role. `ctx.pop.own_funds` is not a container reference.
+- Each Pop has one built-in own-funds container and one built-in payment policy whose source is that container. `ctx.pop` is a settlement role and resolves to the Pop of the intent or of the demand. `ctx.pop.own_funds` is not a container reference.
 - Income and the opening amount credit the Pop container. They are not settlement demands.
-- `Load` is addressed to the funding rail. The intent context names the instrument. An accepted `Load` accrues `sd_load_pop_to_rail`: creditor the rail, debtor `ctx.pop`, amount the accepted load.
-- `sd_load_rail_to_issuer` accrues when `sd_load_pop_to_rail` is `paid`: creditor the issuer, debtor the rail, same amount. The issuer then transfers that amount, inside its own profile, from its settlement container to that Pop's customer-funds row.
-- `Withdraw` is addressed to the issuer. The issuer forwards a leg to the rail, the rail bills the issuer, and the issuer accrues `sd_withdraw_issuer_to_rail`. The customer-funds row falls when the issuer pays the rail. `sd_withdraw_rail_to_pop` accrues when that demand is `paid`.
-- `MAL` absorption accrues `sd_mal_absorb`: creditor `MAL`, debtor `ctx.pop`. `MAL` has a sink container and no spend route.
+- `Load` is addressed to the instrument's `funding_rail_product`. The intent context names the instrument. An accepted `Load` accrues `sd_load_pop_to_rail`: creditor the rail, debtor `ctx.pop`, amount the accepted load. The rail receives the payment in its settlement container.
+- `sd_load_rail_to_issuer` is triggered by `sd_load_pop_to_rail` becoming `paid`: creditor the issuer, debtor the rail, same amount. When that demand is `paid`, the issuer transfers that amount, inside its own profile, from its settlement container to that Pop's customer-funds row. The transfer is triggered by the demand, not by the `Load` intent.
+- `Withdraw` is addressed to the issuer. The issuer forwards a leg to the rail, the rail may bill the issuer, and the issuer accrues `sd_withdraw_issuer_to_rail`. When the issuer pays the rail, the issuer transfers that amount from that Pop's customer-funds row to its settlement container. `sd_withdraw_rail_to_pop` is triggered by `sd_withdraw_issuer_to_rail` becoming `paid`. When the rail pays the Pop, own funds rise.
+- If a payment in the chain fails, later demands of that chain do not accrue, and the balances stay where the last successful payment left them.
+- `MAL` absorption accrues `sd_mal_absorb`: creditor `MAL`, debtor `ctx.pop`. `MAL` has a built-in sink container and no spend route. The Pop pays that demand from its own-funds container.
 - The stand-in rail and `MAL` use `same_day` issue, due and settlement dates. Payment runs in the normal post-step pass. A demand accrued during `Transact()` is unpaid when that tick's `Spend` runs.
 - The post-step pass repeats, in the existing payment order, until no demand that is due on that date and payable remains. A demand that accrues because an earlier demand was `paid` is paid in that same pass. A `Load` accepted in tick `T` is therefore settled in tick `T` and spendable from tick `T+1`.
 - An unpaid demand of which the Pop is debtor reserves that amount of own funds. Own funds cannot be promised twice. `F` in the share-of-wallet split is own funds minus that reserved amount.

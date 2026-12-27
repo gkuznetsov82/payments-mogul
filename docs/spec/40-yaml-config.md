@@ -672,6 +672,7 @@ A role reference may be a context reference instead of a key of `entity_roles`:
 - `ctx.instrument.<role>` - `<role>` is a key of the **instrument product's** `entity_roles`
 - `ctx.upstream`
 - `ctx.origin`
+- `ctx.pop` - Stage 5. Allowed as settlement `creditor_role` or `debtor_role`. Resolves to the Pop of the intent or of the demand.
 
 Allowed in: `destinations[].destination_role`, fee `beneficiary_role` / `beneficiary_product_role` / `payer_role`, settlement-demand `creditor_role` / `debtor_role`, and `{...}` placeholders of `path_pattern`.
 
@@ -1214,10 +1215,15 @@ All amounts in this fragment are placeholders. Calibration notes are in **`41-ba
   - `served_needs[]` - `geography`, `category`, `presence`
   - `coding_table` - map of category to `{ mcc, threeds_rate }`, and a required `default` entry. `mcc` is four digits. `threeds_rate` is in `[0, 1]`.
 - `load_target_amount` and `daily_load` decide how much of the Pop's funds each instrument can win.
-- Each Pop has one own-funds container. `ctx.pop` is allowed wherever a settlement `creditor_role` or `debtor_role` is allowed. `ctx.pop.own_funds` is retired.
-- The funding-rail profile declares `sd_load_pop_to_rail` and `sd_withdraw_rail_to_pop`. The issuer profile declares `sd_load_rail_to_issuer` and `sd_withdraw_issuer_to_rail`, and the intra-issuer transfer that credits customer funds when the rail has paid.
-- `MAL` has one sink container. Its profile is built in. The world does not author it.
-- The stand-in rail's load and withdrawal demands use `same_day` dates.
+- Each Pop has one built-in own-funds container and a built-in payment policy sourced from it. The world does not author a Pop profile. `ctx.pop.own_funds` is retired.
+- An instrument with a `balance_container_ref` binds `funding_rail_product` in its `entity_roles`.
+- The funding-rail profile declares a settlement container, a payment policy sourced from it, `sd_load_pop_to_rail`, and `sd_withdraw_rail_to_pop`. `Load` is addressed to the rail. The issuer no longer forwards `Load`.
+- The issuer profile declares `sd_load_rail_to_issuer`, triggered by `sd_load_pop_to_rail`, and `sd_withdraw_issuer_to_rail`. Asset-transfer rules may use those demand ids as triggers. The customer-funds credit runs when `sd_load_rail_to_issuer` is `paid`. The customer-funds debit runs when `sd_withdraw_issuer_to_rail` is `paid`.
+- The issuer still forwards `Withdraw` to the rail. The rail may bill the issuer on that leg.
+- `MAL` has one built-in sink container. The world does not author it.
+- The stand-in rail's load and withdrawal demands, and `sd_mal_absorb`, use `same_day` dates.
+- A settlement demand id may appear in `trigger_ids` of a later settlement demand and of an asset-transfer rule. The later item runs when that demand is `paid`.
+- Opening `opening_balance` on a link is already settled customer funds. The issuer's opening settlement-container balance must be at least the sum of those opening balances on its instruments.
 
 ### Spec-level acceptance checklist for this phase
 

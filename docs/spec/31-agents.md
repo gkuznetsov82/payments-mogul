@@ -539,9 +539,10 @@ Owner, 2026-12-26: spending needs decide what people pay for. They do not depend
 - `Onboard` requests are limited per link, as in Stage 3. The Stage 4 limit by `MAL` mass is retired.
 - Every unit of population can also spend through `MAL`. `MAL` mass is no longer a quantity; `MAL` competes through funds only.
 - Own funds are the balance of the Pop's own-funds container. Income credits that container.
-- `Load` is addressed to the funding rail. The instrument is named in the intent context. The Pop is debtor to the rail for the accepted amount.
-- Load pass: requests are scaled to own funds not reserved by unpaid demands of which the Pop is debtor.
-- `Withdraw` stays addressed to the issuer.
+- `Load` is addressed to the funding-rail product bound as `funding_rail_product` on the instrument. The instrument is named in the intent context. The Pop is debtor to the rail for the accepted amount. An accepted `Load` does not raise the instrument balance.
+- Load pass: requests are scaled to own funds not reserved by unpaid demands of which the Pop is debtor. The gap still uses the available balance as it stands.
+- `Withdraw` stays addressed to the issuer. An accepted `Withdraw` does not itself move the balance or own funds.
+- The Pop's own-funds container and its payment policy are built in. The world does not author a Pop pipeline profile.
 - `Spend` reads the instrument balance as it stands. A `Load` whose settlement has not been paid does not raise that balance.
 - `daily_transact_amount` remains the Pop's spend amount per active person per tick. `daily_transact_count` is retired; the count of a need is its amount divided by `avg_ticket`.
 

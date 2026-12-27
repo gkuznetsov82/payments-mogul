@@ -174,7 +174,7 @@ Warnings:
 | Code | Condition |
 |---|---|
 | `W_INSTRUMENT_NO_BALANCE_CONTAINER` | An instrument product has no `balance_container_ref`. Pops can onboard to it but can neither load nor spend. |
-| `W_BALANCE_NOT_FUNDED` | An instrument has a balance container, but no asset-transfer rule triggered by `Load` credits it. |
+| `W_BALANCE_NOT_FUNDED` | Stage 3 and Stage 4: an instrument has a balance container, but no asset-transfer rule triggered by `Load` credits it. Stage 5 replaces this: the warning is returned when no asset-transfer rule triggered by `sd_load_rail_to_issuer` credits the balance container. |
 | `W_POP_NEVER_LOADS` | A known instrument link has `opening_balance` of zero and either `daily_load` or `load_target_amount` of zero. The Pop will never spend through it. |
 | `W_SPEND_ROUTE_MISSES_INSTRUMENT` | Meaning strengthened: every `Spend` on that route is rejected at run time (`INSTRUMENT_NOT_ON_ROUTE`). |
 
@@ -209,12 +209,15 @@ Runtime reason codes introduced:
 | `E_SPENDING_NEEDS_INVALID` | `spending_needs` missing or empty; a share outside `[0, 1]`; shares that do not sum to `1`; `avg_ticket` not above zero; or `geography` / `presence` outside the allowed set. |
 | `E_CHANNEL_NEEDS_INVALID` | `served_needs` or `coding_table` missing on a `SinkChannelProduct`, present on any other class, or a coding entry whose `mcc` is not four digits or whose `threeds_rate` is outside `[0, 1]`. `coding_table` must contain `default`. |
 | `E_ATTRITION_OUT_OF_RANGE` | `daily_attrition` outside `[0, 1]`. |
+| `E_POP_FUNDS_REF_INVALID` | Extended: `ctx.pop.own_funds` appears anywhere. The Stage 3 exemption is retired. |
+| `E_POP_SETTLEMENT_INVALID` | A funding settlement demand required by Stage 5 is missing, or does not name `ctx.pop` as creditor or debtor where Stage 5 requires it. |
+| `E_FUNDING_RAIL_UNBOUND` | An instrument has a `balance_container_ref` and does not bind `funding_rail_product`. |
+| `E_OPENING_CASH_SHORT` | An issuer's opening settlement-container balance is below the sum of `opening_balance` on links to its instruments. |
 
 | Code | Condition |
 |---|---|
 | `W_NEED_UNSERVED` | A Pop spending need matches no channel's `served_needs`. That need is absorbed by `MAL`. |
-| `E_POP_FUNDS_REF_INVALID` | Extended: `ctx.pop.own_funds` appears anywhere. The Stage 3 exemption is retired. |
-| `E_POP_SETTLEMENT_INVALID` | A Pop has no own-funds container, or a funding settlement demand does not name `ctx.pop` as creditor or debtor where Stage 5 requires it. |
+| `W_BALANCE_NOT_FUNDED` | Stage 5 form: an instrument has a balance container, but no asset-transfer rule triggered by `sd_load_rail_to_issuer` credits it. |
 
 ---
 

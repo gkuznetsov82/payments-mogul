@@ -112,7 +112,7 @@ _Still to add: MDR, interchange and other fee terms, with **`21-fee-economics.md
 - **`78-message-patterns-stage2-handoff.md`** — Implementation handoff for Stage 2 of ADR-0005: authorization and clearing as channel message patterns (after `77`).
 - **`79-funding-and-balances-stage3-handoff.md`** — Implementation handoff for Stage 3 of ADR-0005: pop own funds, instrument balances, `Load` / `Withdraw`, onboarding in the pipeline (after `78`).
 - **`80-market-at-large-stage4-handoff.md`** — Implementation handoff for Stage 4 of ADR-0005: `MAL` (Market At Large) with exclusive onboarding (delivered 2026-12-26).
-- **`81-share-of-wallet-stage5-handoff.md`** — Implementation handoff for Stage 5 of ADR-0005: multi-provider onboarding, spending needs, share of wallet, merchant coding, active and dormant stocks, and settlement of loads, withdrawals and `MAL` absorption (after `80`).
+- **`81-share-of-wallet-stage5-handoff.md`** — Implementation handoff for Stage 5 of ADR-0005: multi-provider onboarding, spending needs, share of wallet, merchant coding, active and dormant stocks, and settlement of loads, withdrawals and `MAL` absorption (after `80`; ready).
 - **`82-tui-bounded-history-stage1-handoff.md`** — Implementation handoff for Stage 1 of ADR-0006: the TUI holds a bounded window of recent events (client only).
 - **`83-event-history-store-stage2-handoff.md`** — Implementation handoff for Stage 2 of ADR-0006: server event history store, history endpoint, snapshot additions (after `82`).
 - **`84-tui-history-browse-stage3-handoff.md`** — Implementation handoff for Stage 3 of ADR-0006: the TUI reads history from the server (after `83`).

@@ -1,6 +1,6 @@
 # Share of Wallet Stage 5 Handoff
 
-**Status:** Specified. Ready for implementation after the owner accepts ADR-0005 decision 44. Stage 4 (`80-market-at-large-stage4-handoff.md`) was delivered on 2026-12-26. Decisions 32, 33 and 36 were stated by the owner on 2026-12-26. Decisions 34 and 35 were accepted the same day. Decisions 37–40 were stated by the owner on 2026-12-26. Decisions 41–43 were accepted by the owner the same day. Decision 44 is architect-derived from those rulings and awaits review.
+**Status:** Ready for implementation. Stage 4 (`80-market-at-large-stage4-handoff.md`) was delivered on 2026-12-26. Decisions 32–44 are owner-reviewed. Decision 44 was accepted on 2026-12-26: both legs of a `same_day` funding chain settle in the same tick, after `Spend`.
 **Binding level:** Process-binding handoff; behavior is governed by chapters `11`, `20`, `30`, `31`, `32`, `33`, `40`, `41`, `50`, `52` and `60`.
 
 ## Problem
@@ -69,7 +69,7 @@ Do not keep exclusive onboarding, or the Pop-to-issuer asset transfer, behind a 
 - Message patterns, holds and clearing.
 - Onboarding denial. Rejected mass stays eligible to apply again.
 - Tick lifecycle, agent method order, determinism contract. Stage 5 adds no pseudo-random draw. `threeds_rate` is a carried field, not a draw.
-- Settlement lifecycle dates and the post-step payment pass. Stage 5 does not pay a `Load` early so that `Spend` can use it.
+- Settlement dates. The post-step pass still runs after `Spend`. Decision 44 lets that pass repeat so a `same_day` chain finishes in the same tick. It does not pay a `Load` before `Spend`.
 - Fee amounts other than the rail's existing load fee and the withdraw fee this stage adds. MCC and 3DS are carried and are not yet fee drivers.
 - Pop funding behavior stays on the Pop. The Pop profile holds the own-funds container and the payment source only.
 
@@ -105,7 +105,7 @@ Do not keep exclusive onboarding, or the Pop-to-issuer asset transfer, behind a 
 17. An accepted `Load` accrues `sd_load_pop_to_rail` (creditor rail, debtor Pop). `sd_load_rail_to_issuer` accrues only when the first demand is `paid`. The instrument balance rises only when the second demand is `paid`, by an asset transfer inside the issuer from its settlement container to that Pop's customer-funds row.
 18. A `Load` whose rail payment is still unpaid when `Spend` runs does not increase the balance that `Spend` reads. No rule pays that demand before the normal settlement pass.
 19. With the stand-in rail on `same_day` dates, both `Load` demands are paid in the post-step pass of tick `T`. The pass repeats until no due payable demand remains. The load is spendable from tick `T+1`.
-20. `Withdraw` is addressed to the issuer. The issuer accrues the rail fee and `sd_withdraw_issuer_to_rail`. `sd_withdraw_rail_to_pop` accrues when the issuer-to-rail demand is `paid`. The customer-funds row falls when the issuer pays the rail.
+20. `Withdraw` is addressed to the issuer. The issuer accrues the rail fee and `sd_withdraw_issuer_to_rail`. `sd_withdraw_rail_to_pop` accrues when the issuer-to-rail demand is `paid`. Both demands are paid in the same post-step pass. The customer-funds row falls when the issuer pays the rail. Own funds rise when the rail pays the Pop.
 21. `MAL` absorption accrues `sd_mal_absorb` (creditor `MAL`, debtor Pop). Own funds fall when that demand is paid. `MAL` emits no spend-route event.
 22. No shipped profile names `ctx.pop.own_funds`. A config that names it fails with `E_POP_FUNDS_REF_INVALID`.
 23. Income and the opening own-funds amount credit the Pop's own-funds container. They are not settlement demands.
@@ -122,7 +122,7 @@ Do not keep exclusive onboarding, or the Pop-to-issuer asset transfer, behind a 
 28. `configs/prototype_v3_runtime_example.yaml` is changed in place: a second resolved issuer, spending needs on the Pop, `served_needs` and `coding_table` on each channel, at least one need that no channel serves, and the Stage 5 settlement demands.
 29. `tests/fixtures/v3_pipeline_full.yaml` is changed in place.
 30. In the default world, both instruments and `MAL` receive spend in the same tick. Each need keeps its mix, and the instrument split follows funds.
-31. Each hard-error code in `50` §Stage 5 is returned, exactly as written, by a config that violates only that rule. `W_NEED_UNSERVED` is returned without blocking the run.
+31. Each hard-error code in `50` §Stage 5 is returned, exactly as written, by a config that violates only that rule. `W_NEED_UNSERVED` and the Stage 5 form of `W_BALANCE_NOT_FUNDED` are returned without blocking the run.
 32. No shipped file, test or engine path depends on retired behavior. The full test suite passes, and tests cover criteria 1–27.
 33. The TUI shows the Stage 5 additions of `60` §View A additions.
 34. World Builder `validate`, `normalize` and `analyze` succeed on the migrated default config and fixture.
