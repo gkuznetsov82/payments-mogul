@@ -6,6 +6,60 @@ a stage is not delivered while any audit check fails.
 
 ---
 
+## Settlement message flood (handoff 88)
+
+**Handoff:** `docs/spec/88-settlement-message-flood-handoff.md` (ADR-0005 decision 48,
+owner 2026-12-27, ruling on review note `87`).
+**Delivered:** 2026-12-27.
+
+### What changed
+
+- **A failed payable is retried in a later round of the same pass only when
+  its source balance has risen** (decision 48; spec 33 §Stage 5). The
+  repeating post-step pass still settles same-day chains in their tick, but a
+  payable that failed for insufficient funds or a missing mapping is skipped
+  in the following rounds unless its payer's source container holds more than
+  it did at the failure. The next tick attempts every unpaid due payable again.
+- **Failure and hold messages are emitted on change, not on every attempt**
+  (spec 52 §Message and action acknowledgement contract). `insufficient_funds`,
+  `missing_container_mapping` and `autopay_skipped_hold` are emitted when the
+  condition first holds for an invoice, again only when the reason or the
+  residual changes, and once more with severity `info` when the item leaves
+  the condition (it is paid). Every payment attempt still emits its
+  `settlement_resolution_event`, so the audit trail is unchanged.
+- **Issuers open with fee money** (spec 40 §Stage 3). Each issuer's
+  `own_funds_container` opens at `15000.00` in the default config and in the
+  pipeline fixture, and the fixture's issuer now pays fees from that container
+  rather than from its settlement container, as the default config already
+  did. Load cadence, fee prices and the TUI are unchanged (handoffs `89` and
+  `82`).
+
+Measured on the world of review note `87` (the default config with the
+issuers' own funds at zero, so that the monthly fee invoices fail from tick
+36): 12 messages over 75 ticks instead of 444, and 148 failed attempts
+instead of 444, with the invoices still unpaid and every attempt still on
+the stream (`tests/test_settlement_message_flood.py::test_the_pre_88_default_world_no_longer_floods`).
+With the 15,000 opening the shipped default world runs 75 ticks with no
+message at all. In the pipeline fixture, whose Pops spend everything through
+the card, the 15,000 covers the card-issue and processor fees of January but
+not the scheme fee (5,907), which fails on 6 February, is retried daily and
+is reported once; `tests/test_pipeline.py::test_v4_settlement_resolution_transfer_backed_on_due_date`
+now checks the first attempt's date rather than every attempt's.
+
+### Agency Boundary Audit (ADR-0003)
+
+| # | Check | Result | Evidence |
+|---|---|---|---|
+| 1 | **Static boundary**: no pipeline module contains intent-generation behavior rules. | Pass | Retry gating and message de-duplication are settlement mechanics in `PipelineExecutor`; no intent is created or sized. |
+| 2 | **Contract**: Pop contract sections remain the sole authority for intent generation. | Pass | No Pop contract touched. |
+| 3 | **Config**: behavior-generation knobs sit under Pop config; pipeline config carries no behavior coefficients. | Pass | The only config change is an opening balance on the issuers' own-funds container. |
+| 4 | **Test**: tests demonstrate Pop-originated intent generation and pipeline non-generation. | Pass | `tests/test_settlement_message_flood.py` (criteria 1–6). |
+| 5 | **Regression**: no new event implies pipeline-authored economic intent creation. | Pass | The only new emission is the `info` message when a reported condition ends. |
+
+Full suite at delivery: 490 passed.
+
+---
+
 ## ADR-0005 Stage 5 remediation — netting option, Load gates, uncapped settlement pass
 
 **Handoff:** `docs/spec/86-stage5-remediation-handoff.md` (ADR-0005 decisions 45 and 46,

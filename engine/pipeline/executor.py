@@ -203,6 +203,16 @@ class _OpenPayable:
     # follow-ups run in when the invoice is paid.
     components: tuple["_DemandComponent", ...] = ()
     resolved: bool = False             # flipped True once settlement_resolution_event fires
+    # Spec 52 §Message and action acknowledgement contract (ADR-0005 decision
+    # 48): the condition last reported for this invoice as (message_type,
+    # reason, residual), None while none holds. A message is emitted when the
+    # condition starts or changes, and once more when it ends.
+    notified_condition: Optional[tuple] = None
+    # Spec 33 §Stage 5: a payable that failed in this pass is attempted again
+    # in a later round only when its source balance is higher than at the
+    # failure. Reset at the start of every tick's pass.
+    failed_in_pass: bool = False
+    failure_source_balance: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -671,6 +681,11 @@ class PipelineExecutor:
         # root already resolved (async never flips root — spec 33).
         if self.is_runtime:
             self._resolve_pending_async(tick_id, simulation_date)
+
+        # Spec 33 §Stage 5: the next tick attempts every unpaid due payable again.
+        for payable in self._open_payables.values():
+            payable.failed_in_pass = False
+            payable.failure_source_balance = None
 
         paid_in_pass: set[str] = set()
         while True:
@@ -2105,21 +2120,20 @@ class PipelineExecutor:
             if payable.payment_due_date > simulation_date:
                 continue
             if payable.invoice_id in self._holds:
-                # Spec 40 §Payment action binding + spec 52: emit warning.
-                self._emit_operator_message(
-                    severity="warning",
-                    message_type="autopay_skipped_hold",
-                    agent_id=payable.payer_agent_id,
-                    invoice_id=payable.invoice_id,
-                    settlement_demand_id=payable.settlement_demand_id,
-                    body=f"autopay skipped for {payable.invoice_id}: on hold",
-                    tick_id=tick_id,
-                    simulation_date=simulation_date,
-                )
+                # Spec 40 §Payment action binding + spec 52: a warning when the
+                # hold first skips the item, not on every pass.
+                self._report_condition(
+                    payable, ("autopay_skipped_hold", "ON_HOLD", round(float(payable.amount), 6)),
+                    tick_id, simulation_date,
+                    body=f"autopay skipped for {payable.invoice_id}: on hold")
                 continue
             policy = self._payer_policy(payable)
             if policy is None or not policy.auto_pay_enabled:
                 # No autopay policy — keep unpaid + emit once-per-tick reminder.
+                continue
+            if payable.failed_in_pass and not self._source_balance_rose(payable):
+                # Spec 33 §Stage 5 (decision 48): nothing changed since the
+                # failure earlier in this pass; the attempt would fail again.
                 continue
             due_payables.append(payable)
 
@@ -2133,6 +2147,64 @@ class PipelineExecutor:
             if self._execute_payment(payable, tick_id, simulation_date, reason="autopay"):
                 paid |= ids_of(payable)
         return paid
+
+    def _source_balance(self, payable: _OpenPayable) -> Optional[float]:
+        if payable.payer_source_product_id is None or payable.payer_source_container_ref is None:
+            return None
+        return self.balance_store.balance(payable.payer_source_product_id,
+                                          payable.payer_source_container_ref)
+
+    def _source_balance_rose(self, payable: _OpenPayable) -> bool:
+        """Whether the payer's source container holds more than it did when
+        the payable last failed in this pass (spec 33 §Stage 5)."""
+        current = self._source_balance(payable)
+        if current is None or payable.failure_source_balance is None:
+            return False
+        return current > payable.failure_source_balance + 1e-9
+
+    _CONDITION_SEVERITY = {
+        "insufficient_funds": "critical",
+        "autopay_skipped_hold": "warning",
+        "missing_container_mapping": "warning",
+    }
+
+    def _report_condition(self, payable: _OpenPayable, condition: Optional[tuple],
+                          tick_id: int, simulation_date: _date_t,
+                          body: Optional[str] = None) -> None:
+        """Spec 52 §Message and action acknowledgement contract (ADR-0005
+        decision 48): emit the message when `condition` (message_type, reason,
+        residual) first holds for the invoice or differs from the last one
+        reported; when the item leaves a reported condition, say so once with
+        severity `info`. Nothing is emitted while the same condition goes on."""
+        if condition == payable.notified_condition:
+            return
+        previous = payable.notified_condition
+        payable.notified_condition = condition
+        if condition is None:
+            if previous is None:
+                return
+            self._emit_operator_message(
+                severity="info",
+                message_type=previous[0],
+                agent_id=payable.payer_agent_id,
+                invoice_id=payable.invoice_id,
+                settlement_demand_id=payable.settlement_demand_id,
+                body=f"{previous[0]} no longer holds for {payable.invoice_id}: paid",
+                tick_id=tick_id,
+                simulation_date=simulation_date,
+            )
+            return
+        message_type = condition[0]
+        self._emit_operator_message(
+            severity=self._CONDITION_SEVERITY.get(message_type, "warning"),
+            message_type=message_type,
+            agent_id=payable.payer_agent_id,
+            invoice_id=payable.invoice_id,
+            settlement_demand_id=payable.settlement_demand_id,
+            body=body or f"{message_type} for {payable.invoice_id}",
+            tick_id=tick_id,
+            simulation_date=simulation_date,
+        )
 
     def _execute_payment(self,
                           payable: _OpenPayable,
@@ -2149,21 +2221,17 @@ class PipelineExecutor:
             return False
         sim = self.cfg.simulation
         amount = round_amount(payable.amount, sim.amount_scale_dp, sim.amount_rounding_mode)
-        # Missing container mapping — can't execute; emit warning per spec 40.
+        # Missing container mapping — can't execute; warn when it first holds (spec 40, 52).
         if (payable.payer_source_container_ref is None
                 or payable.payer_source_product_id is None):
-            self._emit_operator_message(
-                severity="warning",
-                message_type="missing_container_mapping",
-                agent_id=payable.payer_agent_id,
-                invoice_id=payable.invoice_id,
-                settlement_demand_id=payable.settlement_demand_id,
+            payable.failed_in_pass = True
+            payable.failure_source_balance = None
+            self._report_condition(
+                payable, ("missing_container_mapping", "MISSING_CONTAINER_MAPPING", amount),
+                tick_id, simulation_date,
                 body=(f"no settlement_payment_policy source container mapped for "
                       f"{payable.invoice_category} on payer "
-                      f"{payable.payer_agent_id}; item stays unpaid"),
-                tick_id=tick_id,
-                simulation_date=simulation_date,
-            )
+                      f"{payable.payer_agent_id}; item stays unpaid"))
             return False
 
         # Attempt debit against payer container.
@@ -2199,16 +2267,14 @@ class PipelineExecutor:
                 transfer_id=None,
             )
             self._emit_settlement(resolution)
-            self._emit_operator_message(
-                severity="critical" if dr_reason == "INSUFFICIENT_FUNDS" else "warning",
-                message_type=dr_reason.lower(),
-                agent_id=payable.payer_agent_id,
-                invoice_id=payable.invoice_id,
-                settlement_demand_id=payable.settlement_demand_id,
-                body=(f"payment failed for {payable.invoice_id}: {dr_reason}"),
-                tick_id=tick_id,
-                simulation_date=simulation_date,
-            )
+            # Spec 33 §Stage 5 (decision 48): no retry in this pass unless the
+            # source is credited; the message only when the condition starts
+            # or changes (spec 52).
+            payable.failed_in_pass = True
+            payable.failure_source_balance = self._source_balance(payable)
+            self._report_condition(
+                payable, (dr_reason.lower(), dr_reason, amount), tick_id, simulation_date,
+                body=f"payment failed for {payable.invoice_id}: {dr_reason}")
             return False
 
         # Debit succeeded. Credit creditor's destination container if one is
@@ -2298,6 +2364,8 @@ class PipelineExecutor:
         )
         self._emit_settlement(resolution)
         payable.resolved = True
+        # Spec 52: an item that leaves a reported failure or hold condition says so once.
+        self._report_condition(payable, None, tick_id, simulation_date)
         if payable.invoice_category == "settlement_demand":
             self._settle_components(payable.components, tick_id, simulation_date)
         return True

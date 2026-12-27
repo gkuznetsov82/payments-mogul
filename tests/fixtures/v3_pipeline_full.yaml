@@ -474,6 +474,9 @@ pipeline:
           path_pattern: "[Container][{product_role}][Customer][{ctx.pop}]"
         - container_ref: "settlement_funds_container"
           path_pattern: "[Container][{product_role}][Settlement]"
+        # Handoff 88 (spec 40 §Stage 3): the issuer's own money pays its fees.
+        - container_ref: "own_funds_container"
+          path_pattern: "[Container][Own-Funds][{self_agent}]"
       asset_transfer_rules:
         # Stage 5 (spec 33 §Stage 5): credit the Pop's row when the rail has
         # paid the issuer; debit it when the issuer has paid the rail.
@@ -545,7 +548,7 @@ pipeline:
               netting: false
       settlement_payment_policies:
         - applies_to_category: "fee"
-          source_container_ref: "settlement_funds_container"
+          source_container_ref: "own_funds_container"
           auto_pay_enabled: true
           hold_default: false
         - applies_to_category: "settlement_demand"
@@ -589,6 +592,10 @@ world:
               # Covers the settled opening balances of both Pops (E_OPENING_CASH_SHORT).
               - container_ref: "settlement_funds_container"
                 opening_amount: 10000000.00
+                currency: "USD"
+              # Handoff 88: the issuer's own money, from which it pays its fees.
+              - container_ref: "own_funds_container"
+                opening_amount: 15000.00
                 currency: "USD"
     - vendor_id: "vendor_merchants_row"
       vendor_label: "Card-Accepting Merchants (RoTW)"

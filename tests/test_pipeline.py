@@ -730,15 +730,20 @@ async def test_v4_settlement_resolution_transfer_backed_on_due_date():
     invoice_by_id = {i["invoice_id"]: i for i in fee_invoices}
     transfers_by_id = {t["transfer_id"]: t for t in transfers}
 
+    first_attempt: dict[str, str] = {}
     for s in settlements:
         assert s["invoice_id"] in invoice_by_id, s
         matched = invoice_by_id[s["invoice_id"]]
         assert s["fee_id"] == matched["fee_id"]
-        # Settlement event emits on payment_due_date, not issue_date.
-        assert s["simulation_date"] == matched["payment_due_date"], (
-            f"settlement must emit on payment_due_date ({matched['payment_due_date']}), "
-            f"got {s['simulation_date']}"
+        # The first settlement attempt emits on payment_due_date, not issue
+        # date. A failed invoice is attempted again on every later tick
+        # (spec 33 §Stage 5, handoff 88), each attempt with its own resolution.
+        first_attempt.setdefault(s["invoice_id"], s["simulation_date"])
+        assert first_attempt[s["invoice_id"]] == matched["payment_due_date"], (
+            f"settlement must first emit on payment_due_date ({matched['payment_due_date']}), "
+            f"got {first_attempt[s['invoice_id']]}"
         )
+        assert s["simulation_date"] >= matched["payment_due_date"]
         assert matched["invoice_issue_date"] != matched["payment_due_date"], (
             "v4 fixture should exercise distinct invoice_issue_date vs payment_due_date"
         )

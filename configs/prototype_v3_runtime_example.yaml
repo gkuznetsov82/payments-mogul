@@ -642,6 +642,11 @@ world:
               - container_ref: "settlement_funds_container"
                 opening_amount: 10000000.00
                 currency: "USD"
+              # Spec 40 §Stage 3 (handoff 88): the issuer's own money, from
+              # which it pays its fees. The settlement container does not.
+              - container_ref: "own_funds_container"
+                opening_amount: 15000.00
+                currency: "USD"
 
     # Stage 5 (spec 11 §World shape, Stage 5): a second resolved issuer with
     # its own card on the same scheme, processor and funding rail. Not a
@@ -673,6 +678,11 @@ world:
             value_container_balances:
               - container_ref: "settlement_funds_container"
                 opening_amount: 10000000.00
+                currency: "USD"
+              # Spec 40 §Stage 3 (handoff 88): the issuer's own money, from
+              # which it pays its fees. The settlement container does not.
+              - container_ref: "own_funds_container"
+                opening_amount: 15000.00
                 currency: "USD"
 
     - vendor_id: "vendor_merchants_row"
