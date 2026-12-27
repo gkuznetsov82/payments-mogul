@@ -14,7 +14,7 @@
 - **Amended 2026-12-26 (settlement ruling):** the owner ruled that the Pop settles like any other agent. Decisions 37–40. Decisions 23 and 28 are retired when Stage 5 is delivered. The ruling is factored into Stage 5, handoff `81`.
 - **Amended 2026-12-26 (settlement review):** the owner accepted decisions 41–43.
 - **Amended 2026-12-26 (decision 44):** the owner accepted decision 44. Both legs of a `same_day` funding chain settle in the same tick, after `Spend`. Handoff `81` is ready for implementation.
-- **Amended 2026-12-26 (Stage 5 review):** Stage 5 was implemented in `4dec444`. The owner ruled that funding demands are not netted, and that a `Load` is rejected when the instrument or the issuer cannot take it. Remediation handoff: `86-stage5-remediation-handoff.md`. Stage 5 is not recorded as delivered until that handoff is delivered.
+- **Amended 2026-12-26 (Stage 5 review):** Stage 5 was implemented in `4dec444`. The owner ruled that netting is a settlement-demand option, and that a `Load` is rejected when the instrument or the issuer cannot take it. Remediation handoff: `86-stage5-remediation-handoff.md`. Stage 5 is not recorded as delivered until that handoff is delivered.
 
 ## Context
 
@@ -189,7 +189,7 @@ Stage 5 — settlement (owner 2026-12-26):
 42. **`MAL` absorption is a settlement demand**, creditor `MAL`, debtor the Pop. `MAL` receives it in a sink container and stays off every spend route. **Accepted by the owner 2026-12-26.**
 43. **An unpaid demand of which the Pop is debtor reserves that amount of own funds** until the demand is paid or fails. Income and the opening amount credit the Pop container from outside the model. **Accepted by the owner 2026-12-26.**
 44. **A `same_day` chain finishes in the post-step pass of the tick in which it starts.** The pass repeats, in the existing payment order, until no demand that is due on that date and payable remains. A demand that accrues because an earlier demand in the chain was `paid` is paid in that same pass. `Spend` has already run, so a `Load` accepted in tick `T` is spendable from tick `T+1`. **Accepted by the owner 2026-12-26.**
-45. **Funding and `MAL` settlement demands are not netted.** Each of `sd_load_pop_to_rail`, `sd_load_rail_to_issuer`, `sd_withdraw_issuer_to_rail`, `sd_withdraw_rail_to_pop` and `sd_mal_absorb` is invoiced and paid for its own amount. **Owner, 2026-12-26.**
+45. **Netting is a settlement-demand option.** `netting` on the demand decides whether it joins signed aggregation. The engine does not exclude demands by id. The shipped funding demands and `sd_mal_absorb` set `netting` false, so each is invoiced and paid for its own amount. **Owner, 2026-12-26.**
 46. **A `Load` is rejected when the instrument cannot take it.** If the issuer is not operational, the instrument is not accepting transact, or the instrument has no balance container, the `Load` fails and own funds do not leave. **Owner, 2026-12-26.** A later money-storage design may let the cash leave and withhold the balance credit. That is not this stage.
 
 ### What is retired (decision 8)

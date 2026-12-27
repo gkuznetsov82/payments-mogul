@@ -213,6 +213,7 @@ Runtime reason codes introduced:
 | `E_POP_SETTLEMENT_INVALID` | A funding settlement demand required by Stage 5 is missing, or does not name `ctx.pop` as creditor or debtor where Stage 5 requires it. |
 | `E_FUNDING_RAIL_UNBOUND` | An instrument has a `balance_container_ref` and does not bind `funding_rail_product`. |
 | `E_OPENING_CASH_SHORT` | An issuer's opening settlement-container balance is below the sum of `opening_balance` on links to its instruments. |
+| `E_NETTING_INVALID` | `settlement_demands[].netting` is present and is not a boolean. |
 
 | Code | Condition |
 |---|---|

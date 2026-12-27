@@ -117,7 +117,7 @@ _Still to add: MDR, interchange and other fee terms, with **`21-fee-economics.md
 - **`83-event-history-store-stage2-handoff.md`** — Implementation handoff for Stage 2 of ADR-0006: server event history store, history endpoint, snapshot additions (after `82`).
 - **`84-tui-history-browse-stage3-handoff.md`** — Implementation handoff for Stage 3 of ADR-0006: the TUI reads history from the server (after `83`).
 - **`85-funding-rail-settlement-review-handoff.md`** — Review note from implementation to architecture (2026-12-26). The ruling is in ADR-0005 decisions 37–43 and handoff `81`. The note itself is not a contract.
-- **`86-stage5-remediation-handoff.md`** — Remediation handoff after the Stage 5 delivery: funding demands are not netted, a `Load` is rejected when the instrument cannot take it, and the settlement pass has no fixed round cap.
+- **`86-stage5-remediation-handoff.md`** — Remediation handoff after the Stage 5 delivery: settlement-demand `netting`, a `Load` rejected when the instrument cannot take it, and a settlement pass with no fixed round cap.
 
 ### Ideation notes (non-authoritative)
 

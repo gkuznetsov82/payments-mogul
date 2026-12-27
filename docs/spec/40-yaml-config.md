@@ -420,6 +420,7 @@ This section formalizes transaction-pipeline config contracts. Binding depends o
     - `invoice_issue_date_offset_days` (`integer`, `>= 0`) - required when issue-date policy contains `plus_x`
     - `payment_due_date_policy` (`string`) - due-date policy token
     - `payment_due_date_offset_days` (`integer`, `>= 0`) - required when due-date policy contains `plus_x`
+    - `netting` (`boolean`, optional, default `true`) - when `true`, the demand joins the signed aggregation of other demands that also have `netting` true and share the grouping tuple. When `false`, the demand is invoiced and paid for its own amount and is not netted with any other demand.
     - one or more amount drivers:
       - `amount_percentage`
       - `formula_ref`
@@ -548,8 +549,8 @@ When a transaction intent routes from Product A to Product B:
 
 #### Refund/purchase netting direction rule (required default)
 
-- Opposing-direction settlement-demand accruals (for example purchase settlement vs refund settlement) should net naturally by aggregation of signed directional accruals in the same grouping tuple.
-- Stage 5 funding demands (`sd_load_pop_to_rail`, `sd_load_rail_to_issuer`, `sd_withdraw_issuer_to_rail`, `sd_withdraw_rail_to_pop`) and `sd_mal_absorb` are excluded from that netting. Each is invoiced and paid for its own amount.
+- Opposing-direction settlement-demand accruals (for example purchase settlement vs refund settlement) should net naturally by aggregation of signed directional accruals in the same grouping tuple, when each of those demands has `netting` true.
+- A demand with `netting` false is invoiced and paid for its own amount. The engine does not decide this from the demand id. The shipped funding demands and the built-in `sd_mal_absorb` set `netting` false.
 - This default netting-by-direction path does not require special `formula_ref` semantics.
 - `formula_ref` remains available for later advanced use-cases and is out of scope for this phase's semantic expansion.
 
@@ -1222,7 +1223,7 @@ All amounts in this fragment are placeholders. Calibration notes are in **`41-ba
 - The issuer profile declares `sd_load_rail_to_issuer`, triggered by `sd_load_pop_to_rail`, and `sd_withdraw_issuer_to_rail`. Asset-transfer rules may use those demand ids as triggers. The customer-funds credit runs when `sd_load_rail_to_issuer` is `paid`. The customer-funds debit runs when `sd_withdraw_issuer_to_rail` is `paid`.
 - The issuer still forwards `Withdraw` to the rail. The rail may bill the issuer on that leg.
 - `MAL` has one built-in sink container. The world does not author it.
-- The stand-in rail's load and withdrawal demands, and `sd_mal_absorb`, use `same_day` dates.
+- The stand-in rail's load and withdrawal demands, and `sd_mal_absorb`, use `same_day` dates and `netting` false.
 - A settlement demand id may appear in `trigger_ids` of a later settlement demand and of an asset-transfer rule. The later item runs when that demand is `paid`.
 - Opening `opening_balance` on a link is already settled customer funds. The issuer's opening settlement-container balance must be at least the sum of those opening balances on its instruments.
 
