@@ -430,7 +430,7 @@ The Pop does not store instrument balances. It reads balance and available balan
 - from Stage 5, its spend moves to wherever it loads;
 - its `onboarded_count` does not fall. Those customers stay on the issuer's books, dormant. Nothing removes them until issuer offboarding is specified.
 
-`Transact()`, in this order. The load and withdraw cadence below applies when handoff `89` is delivered. Until then the Stage 3 daily rates remain the runtime contract.
+`Transact()`, in this order. The load and withdraw cadence below is the runtime contract (handoff `89`, delivered 2026-12-27).
 
 1. **Income.** `own_funds += pop_count × daily_income`.
 2. **Load pass.** For each instrument link with active stock:

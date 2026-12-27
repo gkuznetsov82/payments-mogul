@@ -1,6 +1,6 @@
 # Settlement Message Flood Handoff
 
-**Status:** Delivered 2026-12-27 (`b1aeb51`). Owner ruling 2026-12-27 on review note `87`. First of the two handoffs that close ADR-0005.
+**Status:** Delivered 2026-12-27 (`b1aeb51`). Owner ruling 2026-12-27 on review note `87`. First of the two handoffs that closed ADR-0005.
 **Binding level:** Process-binding handoff; behavior is governed by ADR-0005 decision 48 and chapters `33`, `40` and `52`.
 
 ## Problem

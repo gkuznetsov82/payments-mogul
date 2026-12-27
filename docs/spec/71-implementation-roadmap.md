@@ -55,9 +55,9 @@ After Stage 5, in this order:
 | Step | Delivers | Handoff | Starts when |
 |---|---|---|---|
 | Flood remediation | One retry rule for a failed payable; failure messages that do not repeat while the failure is unchanged; issuer own funds open at 15,000 | `88-settlement-message-flood-handoff.md` | Delivered 2026-12-27 (`b1aeb51`) |
-| Load cadence and funds share | `loads_per_month` and `withdraws_per_month`; default world holds about 25% of wallet funds on the cards on the first day of month 2 | `89-load-cadence-and-funds-share-handoff.md` | Ready. Handoff `88` delivered |
+| Load cadence and funds share | `loads_per_month` and `withdraws_per_month`; default world holds about 25% of wallet funds on the cards on the first day of month 2 | `89-load-cadence-and-funds-share-handoff.md` | Delivered 2026-12-27 (`52a9612`) |
 
-ADR-0005 closes when handoff `89` is delivered. ADR-0006 stays on its own track. ADR-0007 is accepted and is not part of this close. No handoff is ready.
+ADR-0005 is closed. The owner confirmed the default-world load targets Alpha `200` and Beta `120` on 2026-12-27. ADR-0006 stays on its own track. ADR-0007 is accepted and is not part of this close. No ADR-0005 handoff is ready.
 
 Done, for each stage:
 

@@ -1,6 +1,6 @@
 # Load Cadence and Funds Share Handoff
 
-**Status:** Ready for implementation. Handoff `88` was delivered 2026-12-27 (`b1aeb51`). This handoff closes ADR-0005. Owner ruling 2026-12-27.
+**Status:** Delivered 2026-12-27 (`52a9612`). ADR-0005 is closed. The starting targets Alpha `130` and Beta `78` measured a funds share of `0.1565` on `2026-02-01`. The owner confirmed Alpha `200` and Beta `120` at two loads a month. The shipped world measured `0.2411`.
 **Binding level:** Process-binding handoff; behavior is governed by ADR-0005 decision 47 and chapters `31`, `32`, `40`, `41`, `50` and `52`.
 
 ## Problem

@@ -43,7 +43,7 @@ Calibration notes:
 - Stage 4. `MAL` can absorb at most its per-capita share of own funds per tick. With income above demand, own funds accumulate on the `MAL` side as well.
 - Stage 5. Share of wallet is the ratio of loaded balance to all funds, applied inside each spending need. `load_target_amount` and the load cadence are the levers a provider's attractiveness will act on later. Need shares set the mix of what is bought; they do not choose the instrument. A load raises the balance only after the rail has paid the issuer.
 - Issuer fee money. Each issuer opens `own_funds_container` at `15000`. That balance pays fee invoices. It is a starting float, not a revenue line.
-- Funds share. The default world is calibrated so that, on the tick whose simulation date is `2026-02-01`, the sum of the Pop's instrument `wallet_share` values is about 25%. That share is the allocation share `B_i / W`. Spend share follows it. Income above spend demand still grows own funds, so the funds share falls after that date unless a later calibration changes income or the targets.
+- Funds share. The default world is calibrated so that, on the tick whose simulation date is `2026-02-01`, the sum of the Pop's instrument `wallet_share` values is about 25%. That share is the allocation share `B_i / W`. Spend share follows it. Income above spend demand still grows own funds, so the funds share falls after that date unless a later calibration changes income or the targets. The owner confirmed the shipped targets on 2026-12-27: Alpha `200`, Beta `120`, `loads_per_month` `2`. The shipped world measured `0.2411` on that date. Income stays `30`.
 
 ---
 

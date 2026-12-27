@@ -55,7 +55,7 @@ All richer scenario variety (multiple vendors/pops, competitive structures, regu
 
 ### World shape after ADR-0005
 
-**Binding:** runtime-binding (**ADR-0005**, Accepted 2026-12-23). This replaces the world shape bullets above; the old shape is retired, not kept as an alternative. `scenario.id` stays `prototype_vendor_pop_v1`. The world shape is:
+**Binding:** runtime-binding (**ADR-0005**, closed 2026-12-27). This replaces the world shape bullets above; the old shape is retired, not kept as an alternative. `scenario.id` stays `prototype_vendor_pop_v1`. The world shape is:
 
 - **One resolved institution:** the issuer `VendorAgent` with one `RetailPayment-Card-Prepaid` product (the instrument).
 - **Four Rest-of-World sinks**, each a `VendorAgent` with one product:

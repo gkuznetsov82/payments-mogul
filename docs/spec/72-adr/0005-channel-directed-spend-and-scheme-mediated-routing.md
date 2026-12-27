@@ -1,6 +1,6 @@
 # ADR 0005: Channel-Directed Spend and Scheme-Mediated Routing
 
-- **Status:** Accepted
+- **Status:** Closed
 - **Date:** 2026-12-23
 - **Builds on:** ADR-0002 (pipeline runtime), ADR-0003 (agent-owned intent generation)
 - **Acceptance:** Decisions 1–9 were stated by the project owner on 2026-12-23. Decisions 10–15 were derived by the architect to make them expressible and were accepted by the owner the same day. An earlier draft proposed a `v5_runtime` schema gate; the owner rejected it (decision 8).
@@ -16,6 +16,7 @@
 - **Amended 2026-12-26 (decision 44):** the owner accepted decision 44. Both legs of a `same_day` funding chain settle in the same tick, after `Spend`. Handoff `81` is ready for implementation.
 - **Amended 2026-12-26 (Stage 5 review):** Stage 5 was implemented in `4dec444`. The owner ruled that netting is a settlement-demand option, and that a `Load` is rejected when the instrument or the issuer cannot take it. Remediation handoff: `86-stage5-remediation-handoff.md`. Stage 5 was delivered with that remediation in `83cb572`.
 - **Amended 2026-12-27:** The owner accepted decisions 47 and 48 and asked to close ADR-0005 here. The retry and message rules are handoff `88`. Cadence and the funds-share calibration are handoff `89`. ADR-0005 closes when `89` is delivered. ADR-0007 is accepted and is not part of this close.
+- **Closed 2026-12-27:** Handoff `89` was delivered in `52a9612`. The starting targets Alpha `130` and Beta `78` measured a funds share of `0.1565` on `2026-02-01`. The owner confirmed Alpha `200` and Beta `120` at two loads a month. The shipped world measured `0.2411`. Open questions 7 and 8, and follow-ups 6, 10 and 11, stay outside this close.
 
 ## Context
 
@@ -192,7 +193,7 @@ Stage 5 — settlement (owner 2026-12-26):
 44. **A `same_day` chain finishes in the post-step pass of the tick in which it starts.** The pass repeats, in the existing payment order, until no demand that is due on that date and payable remains. A demand that accrues because an earlier demand in the chain was `paid` is paid in that same pass. `Spend` has already run, so a `Load` accepted in tick `T` is spendable from tick `T+1`. **Accepted by the owner 2026-12-26.**
 45. **Netting is a settlement-demand option.** `netting` on the demand decides whether it joins signed aggregation. The engine does not exclude demands by id. The shipped funding demands and `sd_mal_absorb` set `netting` false, so each is invoiced and paid for its own amount. **Owner, 2026-12-26.**
 46. **A `Load` is rejected when the instrument cannot take it.** If the issuer is not operational, the instrument is not accepting transact, or the instrument has no balance container, the `Load` fails and own funds do not leave. **Owner, 2026-12-26.** A later money-storage design may let the cash leave and withhold the balance credit. That is not this stage.
-47. **Load and Withdraw cadence is times per 30 ticks.** `loads_per_month` and `withdraws_per_month` replace `daily_load` and `daily_withdraw`. Each tick the active mass loads or withdraws the share `min(1, times / 30)`. The loading share closes that share of the gap to the target. **Owner, 2026-12-27.** Decision 26's daily rates are retired when handoff `89` is delivered.
+47. **Load and Withdraw cadence is times per 30 ticks.** `loads_per_month` and `withdraws_per_month` replace `daily_load` and `daily_withdraw`. Each tick the active mass loads or withdraws the share `min(1, times / 30)`. The loading share closes that share of the gap to the target. **Owner, 2026-12-27.** Decision 26's daily rates are retired. Handoff `89` delivered them in `52a9612`. The owner confirmed the default-world targets Alpha `200` and Beta `120` on 2026-12-27.
 48. **A failed payable is retried in a later round of the same pass only when its source balance has risen.** Failure messages are emitted when the condition starts and when it changes, not on every attempt. **Owner, 2026-12-27.**
 
 ### What is retired (decision 8)
@@ -274,4 +275,4 @@ Tick method order stays `["Onboard", "Transact"]` through all stages. `Onboard` 
 | 15 | Owner review of Stage 5 decision 44 | Project owner | Closed 2026-12-26: accepted |
 | 16 | Stage 5 remediation against handoff `86` | Claude | Closed 2026-12-26: delivered in `83cb572` |
 | 17 | Flood remediation against handoff `88` | Claude | Closed 2026-12-27: delivered in `b1aeb51` |
-| 18 | Load cadence and funds share against handoff `89` | Claude | Open. Delivery closes ADR-0005 |
+| 18 | Load cadence and funds share against handoff `89` | Claude | Closed 2026-12-27: delivered in `52a9612`. Owner confirmed Alpha `200` and Beta `120`. ADR-0005 closed. |
