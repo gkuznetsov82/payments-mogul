@@ -273,5 +273,5 @@ Tick method order stays `["Onboard", "Transact"]` through all stages. `Onboard` 
 | 14 | Owner review of Stage 5 decisions 41–43 | Project owner | Closed 2026-12-26: accepted |
 | 15 | Owner review of Stage 5 decision 44 | Project owner | Closed 2026-12-26: accepted |
 | 16 | Stage 5 remediation against handoff `86` | Claude | Closed 2026-12-26: delivered in `83cb572` |
-| 17 | Flood remediation against handoff `88` | Claude | Open |
-| 18 | Load cadence and funds share against handoff `89` | Claude | Open; starts after `88`. Delivery closes ADR-0005 |
+| 17 | Flood remediation against handoff `88` | Claude | Closed 2026-12-27: delivered in `b1aeb51` |
+| 18 | Load cadence and funds share against handoff `89` | Claude | Open. Delivery closes ADR-0005 |

@@ -1,6 +1,6 @@
 # Load Cadence and Funds Share Handoff
 
-**Status:** Specified. Starts when handoff `88` is delivered. This handoff closes ADR-0005. Owner ruling 2026-12-27.
+**Status:** Ready for implementation. Handoff `88` was delivered 2026-12-27 (`b1aeb51`). This handoff closes ADR-0005. Owner ruling 2026-12-27.
 **Binding level:** Process-binding handoff; behavior is governed by ADR-0005 decision 47 and chapters `31`, `32`, `40`, `41`, `50` and `52`.
 
 ## Problem
