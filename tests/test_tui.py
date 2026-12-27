@@ -3829,6 +3829,46 @@ async def test_h90_logs_detail_pane_shows_event_payload_or_notice():
 
 
 @pytest.mark.asyncio
+async def test_h90_logs_click_selects_the_clicked_line():
+    """Handoff 90 criterion 15 with the mouse: clicking a Logs line puts the
+    cursor on that line and the detail pane shows that line's payload, not
+    the newest one; shift+click extends the range to the clicked line."""
+    app = MogulApp(base_url="http://127.0.0.1:0")
+    app._start_sse_worker = lambda: None
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        app.query_one("#tabs", _Tabs).active = "tab-logs"
+        await pilot.pause()
+        _feed(app, _ev_opened(1), _ev_outcome(1), _ev_committed(1), _ev_opened(2))
+        await pilot.pause()
+        log = app.query_one("#event-log", _Log)
+        detail = app.query_one("#event-detail", _Static)
+        assert len(log.lines) == 4 and log.scroll_offset.y == 0
+        # Click offsets are relative to the widget; the log has a border, so
+        # content row r sits at widget row r + gutter.
+        gy = log.content_region.y - log.region.y
+        gx = log.content_region.x - log.region.x
+        # Row 1 is the action_outcome line.
+        await pilot.click("#event-log", offset=(gx + 2, gy + 1))
+        await pilot.pause()
+        assert log.cursor_line == 1
+        assert log.selection_anchor is None
+        text = str(detail.render())
+        assert text.startswith("action_outcome"), text
+        # Row 3 is the newest intake_opened line.
+        await pilot.click("#event-log", offset=(gx + 2, gy + 3))
+        await pilot.pause()
+        assert log.cursor_line == 3
+        assert str(detail.render()).startswith("tick_intake_window_opened")
+        # Shift+click extends the range from the cursor to the clicked line.
+        await pilot.click("#event-log", offset=(gx + 2, gy), shift=True)
+        await pilot.pause()
+        assert (log.cursor_line, log.selection_anchor) == (0, 3)
+        assert str(detail.render()).startswith("tick_intake_window_opened")
+        assert log.copy_text().count("\n") == 3
+
+
+@pytest.mark.asyncio
 async def test_h90_pipeline_books_accounts_detail_panes_still_show_payloads():
     """Handoff 90 criterion 18: the Pipeline, Books and Accounts detail panes
     still show the selected line's payload."""

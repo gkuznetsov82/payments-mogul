@@ -6,9 +6,9 @@ events — the scrollable widget consumes drag for scrolling, and terminals may
 also claim drag for their own selection ahead of Textual. Net effect: operators
 can't pick specific log lines with the mouse even though `ALLOW_SELECT=True`.
 
-`SelectableRichLog` is a keyboard-driven alternative: focus the log, press
-up/down (or j/k) to move a line cursor, shift+up/down to extend a range,
-ctrl+a to select all, escape to clear. The cursor / selected lines render in
+`SelectableRichLog` is the alternative: click a line (shift+click extends a
+range), or focus the log and press up/down (or j/k) to move a line cursor,
+shift+up/down to extend a range, ctrl+a to select all, escape to clear. The cursor / selected lines render in
 reverse-video so the active selection is unambiguous. `copy_text()` returns
 just the selected line(s) — not the whole buffer — so the app-level Ctrl+C
 handler can push a precise selection to the clipboard via OSC 52.
@@ -23,6 +23,7 @@ from __future__ import annotations
 
 from rich.style import Style
 from textual.binding import Binding
+from textual.events import Click
 from textual.geometry import Size
 from textual.message import Message
 from textual.reactive import reactive
@@ -33,6 +34,9 @@ from textual.widgets import RichLog
 class SelectableRichLog(RichLog):
     """RichLog with keyboard-driven line cursor + range selection.
 
+    Navigation:
+        click           put the cursor on the clicked line (clears range)
+        shift+click     extend selection to the clicked line
     Navigation (when focused):
         up / k          move cursor up 1 line (clears range)
         down / j        move cursor down 1 line (clears range)
@@ -166,7 +170,7 @@ class SelectableRichLog(RichLog):
             if 0 <= y < self.line_count:
                 self.refresh_line(y)
 
-    def _move_cursor(self, new_idx: int, extend: bool) -> None:
+    def _move_cursor(self, new_idx: int, extend: bool, *, scroll: bool = True) -> None:
         last = max(self.line_count - 1, 0)
         if last < 0:
             return
@@ -183,8 +187,9 @@ class SelectableRichLog(RichLog):
             self.selection_anchor = None
 
         self.cursor_line = new_idx
-        # Keep the cursor line in view.
-        self.scroll_to(y=max(0, new_idx - (self.size.height // 2) + 1), animate=False)
+        if scroll:
+            # Keep the cursor line in view.
+            self.scroll_to(y=max(0, new_idx - (self.size.height // 2) + 1), animate=False)
 
         # Repaint the old + new cursor lines (and the anchor gap, cheaply by
         # repainting the full visible region when a range changes).
@@ -193,6 +198,25 @@ class SelectableRichLog(RichLog):
         else:
             indices = {i for i in (prev_cursor, prev_anchor, new_idx) if i is not None}
             self._refresh_lines(*indices)
+
+    def on_click(self, event: Click) -> None:
+        """Put the cursor on the clicked line; shift+click extends the range.
+
+        The click also focuses the log, and focusing alone would put the
+        cursor on the last line (`_ensure_cursor`), so without this handler
+        the detail pane showed the newest event whatever line was clicked.
+        The view is not scrolled: the clicked line is already in view.
+        """
+        offset = event.get_content_offset(self)
+        if offset is None:
+            return
+        line = self.scroll_offset.y + offset.y
+        if not (0 <= line < self.line_count):
+            return
+        if event.shift:
+            self._ensure_cursor()
+        self._move_cursor(line, extend=event.shift, scroll=False)
+        event.stop()
 
     def action_cursor_up(self) -> None:
         cur = self._ensure_cursor()

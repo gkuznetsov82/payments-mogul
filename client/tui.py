@@ -512,7 +512,7 @@ class MogulApp(App):
                 f"{self.history_max_lines} lines · older entries are not held")
 
     def _log_hint(self, note: bool = True) -> Static:
-        text = ("[dim]Focus log → ↑/↓ move line · Shift+↑/↓ extend · "
+        text = ("[dim]Click a line or ↑/↓ to select · Shift+click / Shift+↑/↓ extend · "
                 "Ctrl+A all · Esc clear · Ctrl+C copy selection[/]")
         if note:
             text = f"[dim]{self._window_note()}[/]  " + text

@@ -52,6 +52,12 @@ a stage is not delivered while any audit check fails.
   unchanged apart from literal text. After drill-through the Obligations list
   takes focus (it also keeps the section switch from being undone by the
   focus notice of the clicked Messages button).
+- **Click selects a log line** (fix, 2026-12-27). Clicking a line of any log
+  list puts the cursor on that line and the detail pane shows that line's
+  payload; `Shift+click` extends the range. Before the fix a click only
+  focused the log, and focusing put the cursor on the newest line, so the
+  pane showed the newest event whatever line the operator clicked. The hint
+  above each log names the click.
 
 ### Agency Boundary Audit (ADR-0003)
 
