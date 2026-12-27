@@ -384,8 +384,12 @@ world:
       pop_count: 1000
       daily_onboard: 0.01
       daily_active: 0.10
-      daily_transact_count: 1.0
       daily_transact_amount: 10.0
+      spending_needs:
+        - { geography: "domestic", category: "grocery", presence: "in_person", share: 1.0, avg_ticket: 10.0 }
+      own_funds:
+        opening_amount: 100.0
+        daily_income: 10.0
       product_links:
         - vendor_id: "vendor_a"
           product_id: "prod_a_caller"

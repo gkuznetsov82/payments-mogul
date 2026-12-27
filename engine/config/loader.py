@@ -11,8 +11,14 @@ from pydantic import ValidationError
 
 from engine.config.models import (
     CTX_POP_OWN_FUNDS,
+    CTX_POP_PLACEHOLDER,
+    FUNDING_RAIL_ROLE,
     ISSUER_ROOT_INTENT_IDS,
     POP_ROOT_INTENT_IDS,
+    SD_LOAD_POP_TO_RAIL,
+    SD_LOAD_RAIL_TO_ISSUER,
+    SD_WITHDRAW_ISSUER_TO_RAIL,
+    SD_WITHDRAW_RAIL_TO_POP,
     PipelineProfileConfig,
     PipelineRoleBindings,
     PrototypeConfig,
@@ -137,17 +143,8 @@ def load_config_from_string(raw: str) -> tuple[PrototypeConfig, list[ConfigWarni
                     f"onboarded_count ({link.onboarded_count}) > pop_count ({pop.pop_count})",
                     "world.pops[].product_links[].onboarded_count",
                 )
-        # Spec 50 §Stage 4 §E_ONBOARDED_TOTAL_INVALID (ADR-0005 decision 29,
-        # exclusive onboarding): the rest of the Pop starts on MAL, so the
-        # links together cannot hold more than the Pop.
-        onboarded_total = sum(link.onboarded_count for link in pop.product_links)
-        if onboarded_total > pop.pop_count:
-            raise ConfigValidationError(
-                "E_ONBOARDED_TOTAL_INVALID",
-                f"Pop '{pop.pop_id}': onboarded_count over its product_links sums to "
-                f"{onboarded_total} > pop_count ({pop.pop_count})",
-                "world.pops[].product_links[].onboarded_count",
-            )
+        # Spec 50 §Stage 5: the Stage 4 rule on the sum of onboarded_count is
+        # retired with exclusive onboarding; each link is limited on its own.
 
     # Warnings
     if sim.intake_window_ms < 50:
@@ -370,6 +367,31 @@ def _validate_pipeline_contracts(cfg: PrototypeConfig) -> None:
             for i in prof.transaction_intents
         }
 
+        # Spec 50 §Stage 5 `E_POP_FUNDS_REF_INVALID`: `ctx.pop.own_funds` is
+        # retired and may appear nowhere. Checked first: a profile that still
+        # spells it is a Stage 3 profile, whatever else it gets wrong.
+        for prof in pipeline.pipeline_profiles:
+            for ref, where in _profile_own_funds_mentions(prof):
+                raise ConfigValidationError(
+                    "E_POP_FUNDS_REF_INVALID",
+                    f"Profile '{prof.pipeline_profile_id}' {where}: '{CTX_POP_OWN_FUNDS}' is retired "
+                    f"(ADR-0005 Stage 5); the Pop settles as the party '{CTX_POP_PLACEHOLDER}'",
+                    f"pipeline.pipeline_profiles[].{where}",
+                )
+
+        # Spec 50 §Stage 5: the funding settlement demands a world must
+        # declare, checked before any trigger they would dangle from.
+        _validate_funding_settlement(cfg, profiles_by_id)
+
+        # Spec 40 §Stage 5: a settlement demand id may be the trigger of a later
+        # demand (in any profile) or of an asset-transfer rule.
+        all_demand_ids: set[str] = {
+            d.settlement_demand_id
+            for prof in pipeline.pipeline_profiles
+            for seq in prof.settlement_demand_sequences
+            for d in seq.settlement_demands
+        }
+
         for prof in pipeline.pipeline_profiles:
 
             # Spec 50 §E_PIPELINE_CONTEXT_REF_INVALID: every `ctx.` reference
@@ -403,36 +425,9 @@ def _validate_pipeline_contracts(cfg: PrototypeConfig) -> None:
                         "pipeline.pipeline_profiles[].posting_rules[].destination_ledger_ref",
                     )
 
-            # Spec 50 §Stage 3 `E_POP_FUNDS_REF_INVALID`: `ctx.pop.own_funds` is
-            # allowed only as one side of a same_day asset-transfer rule.
-            for c in prof.value_container_construction:
-                if c.container_ref == CTX_POP_OWN_FUNDS:
-                    raise ConfigValidationError(
-                        "E_POP_FUNDS_REF_INVALID",
-                        f"Profile '{prof.pipeline_profile_id}': '{CTX_POP_OWN_FUNDS}' is a reserved "
-                        "asset-transfer endpoint and cannot be a container_ref",
-                        "pipeline.pipeline_profiles[].value_container_construction[].container_ref",
-                    )
             for r in prof.asset_transfer_rules:
-                where = (f"Profile '{prof.pipeline_profile_id}' asset_transfer_rules[{r.trigger_id}]")
-                if r.source_container_ref == CTX_POP_OWN_FUNDS and r.destination_container_ref == CTX_POP_OWN_FUNDS:
-                    raise ConfigValidationError(
-                        "E_POP_FUNDS_REF_INVALID",
-                        f"{where}: '{CTX_POP_OWN_FUNDS}' cannot be both source and destination",
-                        "pipeline.pipeline_profiles[].asset_transfer_rules[]",
-                    )
-                names_own_funds = CTX_POP_OWN_FUNDS in (r.source_container_ref, r.destination_container_ref)
-                if names_own_funds and r.value_date_policy != "same_day":
-                    raise ConfigValidationError(
-                        "E_POP_FUNDS_REF_INVALID",
-                        f"{where}: a rule that names '{CTX_POP_OWN_FUNDS}' must be same_day "
-                        f"(got '{r.value_date_policy}')",
-                        "pipeline.pipeline_profiles[].asset_transfer_rules[].value_date_policy",
-                    )
                 for side, ref in (("source_container_ref", r.source_container_ref),
                                   ("destination_container_ref", r.destination_container_ref)):
-                    if ref == CTX_POP_OWN_FUNDS:
-                        continue  # exempt from E_CONTAINER_REF_NOT_FOUND (spec 50 §Stage 3)
                     if ref not in container_refs:
                         raise ConfigValidationError(
                             "E_CONTAINER_REF_NOT_FOUND",
@@ -442,13 +437,6 @@ def _validate_pipeline_contracts(cfg: PrototypeConfig) -> None:
                         )
 
             for m in prof.ledger_value_container_map:
-                if m.container_ref == CTX_POP_OWN_FUNDS:
-                    raise ConfigValidationError(
-                        "E_POP_FUNDS_REF_INVALID",
-                        f"Profile '{prof.pipeline_profile_id}': ledger_value_container_map cannot "
-                        f"name '{CTX_POP_OWN_FUNDS}'",
-                        "pipeline.pipeline_profiles[].ledger_value_container_map[].container_ref",
-                    )
                 if m.ledger_ref not in ledger_refs:
                     raise ConfigValidationError(
                         "E_LEDGER_REF_NOT_FOUND",
@@ -485,15 +473,16 @@ def _validate_pipeline_contracts(cfg: PrototypeConfig) -> None:
                             )
                     seen_in_seq.add(fee.fee_id)
 
-            # Settlement-demand triggers (spec 40 §settlement_demand_sequences):
-            # may reference any intent/outgoing-intent id or a prior settlement
-            # demand in the same sequence.
+            # Settlement-demand triggers (spec 40 §settlement_demand_sequences,
+            # §Stage 5): may reference any intent/outgoing-intent id or any
+            # settlement demand id, of this or another profile.
             for seq in prof.settlement_demand_sequences:
                 seen_demand_ids: set[str] = set()
                 for demand in seq.settlement_demands:
                     valid_triggers = (
                         all_intent_ids
                         | all_outgoing_ids
+                        | all_demand_ids
                         | seen_demand_ids
                     )
                     for tid in demand.trigger_ids:
@@ -515,13 +504,6 @@ def _validate_pipeline_contracts(cfg: PrototypeConfig) -> None:
             pop_scoped_refs = {c.container_ref for c in prof.value_container_construction
                                if is_pop_scoped_pattern(c.path_pattern)}
             for policy in prof.settlement_payment_policies:
-                if policy.source_container_ref == CTX_POP_OWN_FUNDS:
-                    raise ConfigValidationError(
-                        "E_POP_FUNDS_REF_INVALID",
-                        f"Profile '{prof.pipeline_profile_id}': settlement_payment_policies cannot "
-                        f"name '{CTX_POP_OWN_FUNDS}'",
-                        "pipeline.pipeline_profiles[].settlement_payment_policies[].source_container_ref",
-                    )
                 if policy.source_container_ref not in container_refs:
                     raise ConfigValidationError(
                         "E_CONTAINER_REF_NOT_FOUND",
@@ -657,6 +639,145 @@ def _validate_pipeline_contracts(cfg: PrototypeConfig) -> None:
                             ".value_container_balances[].opening_amount",
                         )
 
+    # Spec 50 §Stage 5 `E_OPENING_CASH_SHORT`, once the opening balances
+    # themselves have been validated.
+    _validate_opening_cash(cfg, profiles_by_id)
+
+
+def _profile_own_funds_mentions(profile: PipelineProfileConfig) -> list[tuple[str, str]]:
+    """Every place a profile spells `ctx.pop.own_funds` (spec 50 §Stage 5)."""
+    out: list[tuple[str, str]] = []
+    for ref, where in _profile_role_references(profile):
+        if ref == CTX_POP_OWN_FUNDS:
+            out.append((ref, where))
+    for c in profile.value_container_construction:
+        if c.container_ref == CTX_POP_OWN_FUNDS or CTX_POP_OWN_FUNDS in c.path_pattern:
+            out.append((c.container_ref, f"value_container_construction[{c.container_ref}]"))
+    for l in profile.ledger_construction:
+        if CTX_POP_OWN_FUNDS in l.path_pattern:
+            out.append((l.ledger_ref, f"ledger_construction[{l.ledger_ref}].path_pattern"))
+    for r in profile.asset_transfer_rules:
+        if CTX_POP_OWN_FUNDS in (r.source_container_ref, r.destination_container_ref):
+            out.append((r.trigger_id, f"asset_transfer_rules[{r.trigger_id}]"))
+    for m in profile.ledger_value_container_map:
+        if m.container_ref == CTX_POP_OWN_FUNDS:
+            out.append((m.container_ref, "ledger_value_container_map[].container_ref"))
+    for policy in profile.settlement_payment_policies:
+        if policy.source_container_ref == CTX_POP_OWN_FUNDS:
+            out.append((policy.source_container_ref, "settlement_payment_policies[].source_container_ref"))
+    return out
+
+
+def _settlement_container_ref(profile: PipelineProfileConfig) -> Optional[str]:
+    """The container a profile pays settlement demands from: the source of its
+    `settlement_demand` payment policy, else its first container whose ref
+    names 'settlement' (the executor's own fallback)."""
+    for policy in profile.settlement_payment_policies:
+        if policy.applies_to_category == "settlement_demand":
+            return policy.source_container_ref
+    for c in profile.value_container_construction:
+        if "settlement" in c.container_ref.lower():
+            return c.container_ref
+    return None
+
+
+def _validate_funding_settlement(cfg: PrototypeConfig,
+                                 profiles_by_id: dict[str, PipelineProfileConfig]) -> None:
+    """Spec 50 §Stage 5: `E_FUNDING_RAIL_UNBOUND`, `E_POP_SETTLEMENT_INVALID`,
+    `E_OPENING_CASH_SHORT` for every instrument that holds balances."""
+    products_by_id: dict[str, list[tuple[VendorAgentConfig, ProductConfig]]] = {}
+    for vendor in cfg.world.vendor_agents:
+        for product in vendor.products:
+            products_by_id.setdefault(product.product_id, []).append((vendor, product))
+
+    def demand(profile: PipelineProfileConfig, demand_id: str):
+        for seq in profile.settlement_demand_sequences:
+            for d in seq.settlement_demands:
+                if d.settlement_demand_id == demand_id:
+                    return d
+        return None
+
+    for vendor in cfg.world.vendor_agents:
+        for product in vendor.products:
+            if not product.is_instrument or product.balance_container_ref is None:
+                continue
+            if product.pipeline_profile_id not in profiles_by_id:
+                continue  # E_PIPELINE_PROFILE_NOT_FOUND is raised by the binding checks
+            where = f"Vendor '{vendor.vendor_id}' product '{product.product_id}'"
+            rail_pid = product.bound_product_id(FUNDING_RAIL_ROLE)
+            if not rail_pid:
+                raise ConfigValidationError(
+                    "E_FUNDING_RAIL_UNBOUND",
+                    f"{where} has balance_container_ref '{product.balance_container_ref}' but "
+                    f"binds no '{FUNDING_RAIL_ROLE}' role; a Load is addressed to the rail (Stage 5)",
+                    "world.vendor_agents[].products[].pipeline_role_bindings.entity_roles.funding_rail_product",
+                )
+            issuer_profile = profiles_by_id.get(product.pipeline_profile_id or "")
+            rail_entries = products_by_id.get(rail_pid, [])
+            rail_profile = None
+            if rail_entries:
+                rail_profile = profiles_by_id.get(rail_entries[0][1].pipeline_profile_id or "")
+            # Spec 40 §Stage 5: the rail declares sd_load_pop_to_rail (debtor
+            # ctx.pop) and sd_withdraw_rail_to_pop (creditor ctx.pop); the
+            # issuer declares sd_load_rail_to_issuer and sd_withdraw_issuer_to_rail.
+            checks = [
+                (rail_profile, SD_LOAD_POP_TO_RAIL, "debtor_role", f"funding rail '{rail_pid}'"),
+                (rail_profile, SD_WITHDRAW_RAIL_TO_POP, "creditor_role", f"funding rail '{rail_pid}'"),
+                (issuer_profile, SD_LOAD_RAIL_TO_ISSUER, None, f"issuer product '{product.product_id}'"),
+                (issuer_profile, SD_WITHDRAW_ISSUER_TO_RAIL, None, f"issuer product '{product.product_id}'"),
+            ]
+            for profile, demand_id, pop_side, owner in checks:
+                d = demand(profile, demand_id) if profile is not None else None
+                if d is None:
+                    raise ConfigValidationError(
+                        "E_POP_SETTLEMENT_INVALID",
+                        f"{where}: the profile of the {owner} declares no settlement demand "
+                        f"'{demand_id}' (spec 40 §Stage 5)",
+                        "pipeline.pipeline_profiles[].settlement_demand_sequences[].settlement_demands[]",
+                    )
+                if pop_side is not None and getattr(d, pop_side) != CTX_POP_PLACEHOLDER:
+                    raise ConfigValidationError(
+                        "E_POP_SETTLEMENT_INVALID",
+                        f"{where}: settlement demand '{demand_id}' of the {owner} must name "
+                        f"'{CTX_POP_PLACEHOLDER}' as its {pop_side} (got '{getattr(d, pop_side)}')",
+                        f"pipeline.pipeline_profiles[].settlement_demand_sequences[].settlement_demands[].{pop_side}",
+                    )
+
+
+def _validate_opening_cash(cfg: PrototypeConfig,
+                           profiles_by_id: dict[str, PipelineProfileConfig]) -> None:
+    """Spec 50 §Stage 5 `E_OPENING_CASH_SHORT`: opening balances on links are
+    settled customer funds the issuer must already hold in its settlement
+    container."""
+    for vendor in cfg.world.vendor_agents:
+        for product in vendor.products:
+            if not product.is_instrument or product.balance_container_ref is None:
+                continue
+            issuer_profile = profiles_by_id.get(product.pipeline_profile_id or "")
+            opening_links = sum(
+                float(link.opening_balance)
+                for pop in cfg.world.pops
+                for link in pop.product_links
+                if (link.vendor_id, link.product_id) == (vendor.vendor_id, product.product_id)
+            )
+            if opening_links <= 0:
+                continue
+            settlement_ref = _settlement_container_ref(issuer_profile) if issuer_profile else None
+            bindings = product.pipeline_role_bindings
+            opening_cash = sum(
+                float(ob.opening_amount)
+                for ob in (bindings.value_container_balances if bindings else [])
+                if ob.container_ref == settlement_ref
+            )
+            if opening_cash + 1e-9 < opening_links:
+                raise ConfigValidationError(
+                    "E_OPENING_CASH_SHORT",
+                    f"Vendor '{vendor.vendor_id}' product '{product.product_id}': opening "
+                    f"settlement-container balance {opening_cash:.2f} is below the sum of "
+                    f"opening_balance on links to it ({opening_links:.2f})",
+                    "world.vendor_agents[].products[].pipeline_role_bindings.value_container_balances[]",
+                )
+
 
 # ---------------------------------------------------------------------------
 # Channel-directed spend validation set (spec 50, ADR-0005)
@@ -709,14 +830,17 @@ def _validate_channel_directed(cfg: PrototypeConfig, collected: list[ConfigWarni
                 ))
                 continue
             profile = profiles.get(product.pipeline_profile_id) if product.pipeline_profile_id else None
+            # Spec 50 §Stage 5 form: the credit is triggered by the rail's
+            # payment to the issuer, not by the Load intent.
             funded = profile is not None and any(
-                r.trigger_id == "Load" and r.destination_container_ref == product.balance_container_ref
+                r.trigger_id == SD_LOAD_RAIL_TO_ISSUER
+                and r.destination_container_ref == product.balance_container_ref
                 for r in profile.asset_transfer_rules)
             if not funded:
                 collected.append(ConfigWarning(
                     "W_BALANCE_NOT_FUNDED",
                     f"Vendor '{vendor.vendor_id}' product '{product.product_id}': no asset-transfer "
-                    f"rule triggered by Load credits balance container "
+                    f"rule triggered by {SD_LOAD_RAIL_TO_ISSUER} credits balance container "
                     f"'{product.balance_container_ref}'",
                 ))
     for pop in cfg.world.pops:
@@ -742,17 +866,37 @@ def _validate_channel_directed(cfg: PrototypeConfig, collected: list[ConfigWarni
                     "the Pop will never spend through it",
                 ))
             if link.known:
-                # Spec 50 §Stage 3: Onboard, Load and Withdraw are walked from the instrument.
+                # Spec 50 §Stage 3 / §Stage 5: Onboard and Withdraw are walked
+                # from the instrument; Load from the instrument's funding rail.
                 for root_id in ISSUER_ROOT_INTENT_IDS:
+                    start = key
+                    if root_id == "Load":
+                        rail_pid = instrument.bound_product_id(FUNDING_RAIL_ROLE)
+                        owners = [k for k in products if k[1] == rail_pid] if rail_pid else []
+                        if len(owners) != 1:
+                            continue
+                        start = owners[0]
                     walker.walk(
                         pop_id=pop.pop_id,
-                        channel=key,
+                        channel=start,
                         instrument=key,
                         root_id=root_id,
                     )
 
     for pop in cfg.world.pops:
         known_channels = [l for l in pop.channel_links if l.known]
+        # Spec 50 §Stage 5 `W_NEED_UNSERVED`: a need no known channel serves
+        # is absorbed by MAL.
+        for need in pop.spending_needs:
+            served = any(
+                products[(l.vendor_id, l.product_id)][1].serves(*need.key)
+                for l in known_channels if (l.vendor_id, l.product_id) in products)
+            if not served:
+                collected.append(ConfigWarning(
+                    "W_NEED_UNSERVED",
+                    f"Pop '{pop.pop_id}' spending need ({need.geography}, {need.category}, "
+                    f"{need.presence}) matches no channel's served_needs; it is absorbed by MAL",
+                ))
         if not known_channels:
             collected.append(ConfigWarning(
                 "W_POP_NO_CHANNEL_LINKS",

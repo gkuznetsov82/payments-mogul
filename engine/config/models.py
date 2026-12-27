@@ -57,10 +57,28 @@ ALL_POP_ROOT_INTENT_IDS = POP_ROOT_INTENT_IDS + ISSUER_ROOT_INTENT_IDS
 # path parties and never instruments.
 INSTRUMENT_PRODUCT_CLASSES = ("GenericProduct", "RetailPayment-Card-Prepaid")
 # Spec 33 §Stage 3: `{ctx.pop}` in a container path makes it context-scoped
-# (one balance per Pop); `ctx.pop.own_funds` is the reserved asset-transfer
-# endpoint for the Pop's own funds.
+# (one balance per Pop). Spec 33 §Stage 5 (ADR-0005 decision 37): `ctx.pop`
+# is also a settlement role, the Pop of the intent or demand. The Stage 3
+# asset-transfer endpoint `ctx.pop.own_funds` is retired; its spelling is kept
+# only so the loader can reject it with `E_POP_FUNDS_REF_INVALID`.
 CTX_POP_PLACEHOLDER = "ctx.pop"
 CTX_POP_OWN_FUNDS = "ctx.pop.own_funds"
+# Built-in container refs (spec 33 §Stage 5 §Settlement of funding and of MAL):
+# every Pop has one own-funds container; `MAL` has one sink container. The
+# world authors neither.
+POP_OWN_FUNDS_CONTAINER_REF = "pop_own_funds"
+MAL_SINK_CONTAINER_REF = "mal_sink_container"
+# Spec 31 §Stage 5 §Spending needs: the closed value sets of a need.
+NEED_GEOGRAPHIES = ("domestic", "overseas")
+NEED_PRESENCES = ("in_person", "e_com")
+# Spec 33 §Stage 5: the built-in settlement demand of `MAL` absorption.
+SD_MAL_ABSORB = "sd_mal_absorb"
+# Spec 40 §Stage 5: the funding settlement demands a Stage 5 world must declare.
+SD_LOAD_POP_TO_RAIL = "sd_load_pop_to_rail"
+SD_LOAD_RAIL_TO_ISSUER = "sd_load_rail_to_issuer"
+SD_WITHDRAW_ISSUER_TO_RAIL = "sd_withdraw_issuer_to_rail"
+SD_WITHDRAW_RAIL_TO_POP = "sd_withdraw_rail_to_pop"
+FUNDING_RAIL_ROLE = "funding_rail_product"
 # Spec 31 §Stage 4 §MarketAtLarge: defaults for the built-in `MAL` (Market At
 # Large) terminal sink when `world.mal` is absent.
 MAL_DEFAULT_ID = "MAL"
@@ -167,6 +185,74 @@ class PipelineRoleBindings(BaseModel):
         return v
 
 
+_MCC_RE = re.compile(r"^\d{4}$")
+
+
+class ServedNeedConfig(BaseModel):
+    """Spec 40 §Stage 5 `served_needs[]`: one need a channel serves."""
+    geography: str
+    category: str
+    presence: str
+
+    @field_validator("geography")
+    @classmethod
+    def known_geography(cls, v: str) -> str:
+        if v not in NEED_GEOGRAPHIES:
+            raise ValueError(
+                f"E_CHANNEL_NEEDS_INVALID: served_needs[].geography must be one of "
+                f"{NEED_GEOGRAPHIES}, got '{v}'"
+            )
+        return v
+
+    @field_validator("presence")
+    @classmethod
+    def known_presence(cls, v: str) -> str:
+        if v not in NEED_PRESENCES:
+            raise ValueError(
+                f"E_CHANNEL_NEEDS_INVALID: served_needs[].presence must be one of "
+                f"{NEED_PRESENCES}, got '{v}'"
+            )
+        return v
+
+    @property
+    def key(self) -> tuple[str, str, str]:
+        return (self.geography, self.category, self.presence)
+
+
+class CodingEntryConfig(BaseModel):
+    """Spec 40 §Stage 5 `coding_table` entry: the merchant category code and
+    the 3DS rate a channel writes on a spend of that category (ADR-0005
+    decision 34). Carried fields; not yet fee drivers."""
+    mcc: str
+    threeds_rate: float
+
+    @model_validator(mode="before")
+    @classmethod
+    def mcc_as_text(cls, data):
+        if isinstance(data, dict) and "mcc" in data and not isinstance(data["mcc"], bool):
+            data = dict(data)
+            data["mcc"] = str(data["mcc"])
+        return data
+
+    @field_validator("mcc")
+    @classmethod
+    def four_digits(cls, v: str) -> str:
+        if not _MCC_RE.match(v):
+            raise ValueError(
+                f"E_CHANNEL_NEEDS_INVALID: coding_table mcc must be four digits, got '{v}'"
+            )
+        return v
+
+    @field_validator("threeds_rate")
+    @classmethod
+    def rate_in_unit_interval(cls, v: float) -> float:
+        if not (0 <= v <= 1):
+            raise ValueError(
+                f"E_CHANNEL_NEEDS_INVALID: coding_table threeds_rate must be in [0, 1], got {v}"
+            )
+        return v
+
+
 class ProductConfig(BaseModel):
     product_id: str
     product_label: str
@@ -190,6 +276,10 @@ class ProductConfig(BaseModel):
     # product's profile that holds Pop balances. Instrument classes only;
     # cross-checked in the loader (E_BALANCE_CONTAINER_INVALID).
     balance_container_ref: Optional[str] = None
+    # ADR-0005 Stage 5 / spec 40 §Stage 5: the needs a channel serves and the
+    # table it codes spend with. Channel product config only; required there.
+    served_needs: Optional[list[ServedNeedConfig]] = None
+    coding_table: Optional[dict[str, CodingEntryConfig]] = None
 
     @field_validator("product_class")
     @classmethod
@@ -258,6 +348,24 @@ class ProductConfig(BaseModel):
                     f"message_pattern must be one of {CHANNEL_MESSAGE_PATTERNS}, "
                     f"got '{self.message_pattern}'"
                 )
+            # Spec 50 §Stage 5 `E_CHANNEL_NEEDS_INVALID`: a channel declares
+            # the needs it serves and a coding table with a `default` entry.
+            if self.served_needs is None:
+                raise ValueError(
+                    f"E_CHANNEL_NEEDS_INVALID: product '{self.product_id}' is a "
+                    "SinkChannelProduct and must declare served_needs (a list; empty "
+                    "means it serves no need)"
+                )
+            if not self.coding_table:
+                raise ValueError(
+                    f"E_CHANNEL_NEEDS_INVALID: product '{self.product_id}' is a "
+                    "SinkChannelProduct and must declare a coding_table with a 'default' entry"
+                )
+            if "default" not in self.coding_table:
+                raise ValueError(
+                    f"E_CHANNEL_NEEDS_INVALID: product '{self.product_id}' coding_table "
+                    "has no 'default' entry"
+                )
             if self.message_pattern == "dual_message":
                 if self.capture_delay_days is None:
                     raise ValueError(
@@ -285,6 +393,13 @@ class ProductConfig(BaseModel):
                     f"on SinkChannelProduct (product '{self.product_id}' is "
                     f"'{self.product_class}')"
                 )
+            for key in ("served_needs", "coding_table"):
+                if getattr(self, key) is not None:
+                    raise ValueError(
+                        f"E_CHANNEL_NEEDS_INVALID: {key} is only allowed on a "
+                        f"SinkChannelProduct (product '{self.product_id}' is "
+                        f"'{self.product_class}')"
+                    )
             for key in ("capture_delay_days", "capture_rate"):
                 if getattr(self, key) is not None:
                     raise ValueError(
@@ -298,6 +413,23 @@ class ProductConfig(BaseModel):
     def effective_capture_rate(self) -> float:
         """Spec 40 §Stage 2: `capture_rate` defaults to `1.0` for `dual_message`."""
         return 1.0 if self.capture_rate is None else float(self.capture_rate)
+
+    def serves(self, geography: str, category: str, presence: str) -> bool:
+        """Spec 31 §Stage 5 §SinkChannelProduct: whether the channel serves a need."""
+        return any(n.key == (geography, category, presence) for n in (self.served_needs or ()))
+
+    def coding_for(self, category: str) -> Optional[CodingEntryConfig]:
+        """The coding entry of a category, or the `default` entry (spec 31 §Stage 5)."""
+        if not self.coding_table:
+            return None
+        return self.coding_table.get(category) or self.coding_table.get("default")
+
+    def bound_product_id(self, role: str) -> Optional[str]:
+        """The product id a bound role of this product resolves to, if any."""
+        if self.pipeline_role_bindings is None:
+            return None
+        sel = self.pipeline_role_bindings.entity_roles.get(role)
+        return sel.product_id if sel is not None else None
 
     @property
     def is_instrument(self) -> bool:
@@ -339,6 +471,9 @@ class ProductLinkConfig(BaseModel):
     daily_load: float = 0.0
     daily_withdraw: float = 0.0
     opening_balance: float = 0.0
+    # Spec 40 §Stage 5 (ADR-0005 decision 35): share of active mass that
+    # becomes dormant each tick.
+    daily_attrition: float = 0.0
     load_target_amount_currency: Optional[str] = None
     opening_balance_currency: Optional[str] = None
 
@@ -372,6 +507,15 @@ class ProductLinkConfig(BaseModel):
         if not (0 <= v <= 1):
             raise ValueError(
                 f"E_RATE_OUT_OF_RANGE: product_links[].{info.field_name} must be in [0, 1], got {v}"
+            )
+        return v
+
+    @field_validator("daily_attrition")
+    @classmethod
+    def attrition_in_unit_interval(cls, v: float) -> float:
+        if not (0 <= v <= 1):
+            raise ValueError(
+                f"E_ATTRITION_OUT_OF_RANGE: product_links[].daily_attrition must be in [0, 1], got {v}"
             )
         return v
 
@@ -426,6 +570,71 @@ class ChannelLinkConfig(BaseModel):
         return v
 
 
+class SpendingNeedConfig(BaseModel):
+    """Spec 40 §Stage 5 `world.pops[].spending_needs[]` (ADR-0005 decision
+    32): one thing people pay for. Needs decide what is bought; loaded funds
+    decide which instrument pays. `avg_ticket` is a money-typed field."""
+    geography: str
+    category: str
+    presence: str
+    share: float
+    avg_ticket: float
+    avg_ticket_currency: Optional[str] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def coerce_money_fields(cls, data):
+        if isinstance(data, dict):
+            for key in ("geography", "category", "presence", "share", "avg_ticket"):
+                if key not in data:
+                    raise ValueError(f"E_SPENDING_NEEDS_INVALID: spending_needs[].{key} is required")
+            data = _coerce_money_field(data, "avg_ticket", "avg_ticket_currency")
+        return data
+
+    @field_validator("geography")
+    @classmethod
+    def known_geography(cls, v: str) -> str:
+        if v not in NEED_GEOGRAPHIES:
+            raise ValueError(
+                f"E_SPENDING_NEEDS_INVALID: geography must be one of {NEED_GEOGRAPHIES}, got '{v}'"
+            )
+        return v
+
+    @field_validator("presence")
+    @classmethod
+    def known_presence(cls, v: str) -> str:
+        if v not in NEED_PRESENCES:
+            raise ValueError(
+                f"E_SPENDING_NEEDS_INVALID: presence must be one of {NEED_PRESENCES}, got '{v}'"
+            )
+        return v
+
+    @field_validator("category")
+    @classmethod
+    def category_not_empty(cls, v: str) -> str:
+        if not v or not str(v).strip():
+            raise ValueError("E_SPENDING_NEEDS_INVALID: category must not be empty")
+        return v
+
+    @field_validator("share")
+    @classmethod
+    def share_in_unit_interval(cls, v: float) -> float:
+        if not (0 <= v <= 1):
+            raise ValueError(f"E_SPENDING_NEEDS_INVALID: share must be in [0, 1], got {v}")
+        return v
+
+    @field_validator("avg_ticket")
+    @classmethod
+    def ticket_positive(cls, v: float) -> float:
+        if v <= 0:
+            raise ValueError(f"E_SPENDING_NEEDS_INVALID: avg_ticket must be > 0, got {v}")
+        return v
+
+    @property
+    def key(self) -> tuple[str, str, str]:
+        return (self.geography, self.category, self.presence)
+
+
 class PopConfig(BaseModel):
     pop_id: str
     pop_label: str
@@ -433,8 +642,12 @@ class PopConfig(BaseModel):
     pop_count: int
     daily_onboard: float
     daily_active: float
-    daily_transact_count: float
+    # Spec 40 §Stage 5: the Pop's spend amount per active person per tick.
+    # `daily_transact_count` is retired; a need's count is its amount divided
+    # by `avg_ticket`.
     daily_transact_amount: float
+    # Spec 40 §Stage 5: required. Shares sum to 1.
+    spending_needs: list[SpendingNeedConfig]
     # Spec 31 §Pop config + spec 40 §pops + ADR-0003: Pop behavior knob for
     # `Return` generation as a share of accepted `Spend` volume. 0 disables
     # returns. Validated 0..1.
@@ -469,6 +682,11 @@ class PopConfig(BaseModel):
                     f"E_POP_OWN_FUNDS_INVALID: Pop '{data.get('pop_id', '?')}' must declare "
                     "own_funds (opening_amount, daily_income)"
                 )
+            if not data.get("spending_needs"):
+                raise ValueError(
+                    f"E_SPENDING_NEEDS_INVALID: Pop '{data.get('pop_id', '?')}' must declare "
+                    "a non-empty spending_needs list"
+                )
             data = _coerce_money_field(data, "daily_transact_amount", "daily_transact_amount_currency")
         return data
 
@@ -484,6 +702,8 @@ class PopConfig(BaseModel):
             prefix = f"product_links[{link.vendor_id}/{link.product_id}]"
             out.append((f"{prefix}.load_target_amount", link.load_target_amount_currency))
             out.append((f"{prefix}.opening_balance", link.opening_balance_currency))
+        for i, need in enumerate(self.spending_needs):
+            out.append((f"spending_needs[{i}].avg_ticket", need.avg_ticket_currency))
         return out
 
     @field_validator("pop_count")
@@ -500,11 +720,22 @@ class PopConfig(BaseModel):
             raise ValueError("E_RATE_OUT_OF_RANGE: rate must be in [0, 1]")
         return v
 
-    @field_validator("daily_transact_count", "daily_transact_amount")
+    @field_validator("daily_transact_amount")
     @classmethod
     def non_negative_txn(cls, v: float) -> float:
         if v < 0:
             raise ValueError("E_TXN_PARAM_INVALID: transact params must be >= 0")
+        return v
+
+    @field_validator("spending_needs")
+    @classmethod
+    def need_shares_sum_to_one(cls, v: list) -> list:
+        """Spec 50 §Stage 5 `E_SPENDING_NEEDS_INVALID`: shares sum to 1."""
+        total = sum(float(n.share) for n in v)
+        if abs(total - 1.0) > 1e-6:
+            raise ValueError(
+                f"E_SPENDING_NEEDS_INVALID: spending_needs shares sum to {total:.6f}, must be 1"
+            )
         return v
 
     @field_validator("refund_to_purchase_ratio")

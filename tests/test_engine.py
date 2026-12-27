@@ -10,6 +10,7 @@ from engine.config.loader import load_config
 from engine.simulation.engine import ControlCommand, EngineState, SimulationEngine
 
 VALID = Path(__file__).parent.parent / "configs" / "prototype_v0.yaml"
+V3_DEFAULT = Path(__file__).parent.parent / "configs" / "prototype_v3_runtime_example.yaml"
 
 
 def make_engine(config_path: Path | None = None) -> SimulationEngine:
@@ -231,29 +232,38 @@ async def test_onboard_then_transact_ordering():
     """Onboard runs before Transact within the same tick.
 
     Proof: pop starts at 0 onboarded. In tick 1, Onboard runs first and
-    updates onboarded_count. Transact then sees that stock and emits a Spend
-    for it. If the order were reversed, tick-1 transact would be empty (no
-    stock yet). The v0 config has no route to the instrument, so from Stage 3
-    (ADR-0005) that Spend is rejected with INSTRUMENT_NOT_ON_ROUTE; the
-    requested quantity it carries is the proof of the ordering.
+    updates onboarded_count. Transact then sees that stock and emits a Load
+    for it (Stage 5: the card's target balance times the newly onboarded
+    mass). If the order were reversed, tick-1 transact would be empty (no
+    stock yet). The v0 config has no balance container, so the default v3
+    world is used; its pacing is irrelevant in next_day mode.
     """
-    engine = make_engine()
+    engine = make_engine(V3_DEFAULT)
 
     snap1 = await run_tick_no_intake(engine)
     t1_outcomes = snap1["recent_outcomes"]
 
     t1_onboard = [o for o in t1_outcomes if o["action_type"] == "Onboard"]
-    t1_spend = [o for o in t1_outcomes if o["intent_kind"] == "Spend"]
+    t1_load = [o for o in t1_outcomes if o["intent_kind"] == "Load"]
 
     # Onboard must have run and accepted some stock
     assert any(o["accepted_pop_count"] > 0 for o in t1_onboard), "Expected onboard in tick 1"
 
     # Because Onboard ran first, Transact in the same tick sees stock > 0 and
-    # emits a Spend for it (rejected here: no route reaches the instrument).
-    assert t1_spend, "Expected a Spend in tick 1 (Onboard runs first so stock is available)"
-    assert all(o["successful_txn_count"] + o["failed_txn_count"] > 0 for o in t1_spend)
-    assert all(o["reason_code"] == "INSTRUMENT_NOT_ON_ROUTE" for o in t1_spend)
-    assert t1_outcomes.index(t1_onboard[0]) < t1_outcomes.index(t1_spend[0])
+    # emits a Load for it, addressed to the funding rail.
+    assert t1_load, "Expected a Load in tick 1 (Onboard runs first so stock is available)"
+    assert all(o["successful_txn_count"] + o["failed_txn_count"] > 0 for o in t1_load)
+    assert all(o["vendor_id"] == "vendor_funding_row" for o in t1_load)
+    assert t1_outcomes.index(t1_onboard[0]) < t1_outcomes.index(t1_load[0])
+
+    # The v0 world, with no balance container, onboards and spends nothing
+    # through the card: every need is absorbed by MAL out of own funds.
+    v0 = make_engine()
+    snap_v0 = await run_tick_no_intake(v0)
+    outs = snap_v0["recent_outcomes"]
+    assert any(o["action_type"] == "Onboard" and o["accepted_pop_count"] > 0 for o in outs)
+    assert not any(o["intent_kind"] == "Spend" for o in outs)
+    assert any(o["intent_kind"] == "Absorb" for o in outs)
 
 
 # ------------------------------------------------------------------ command_ack envelope (51-api-contract)

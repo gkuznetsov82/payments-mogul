@@ -1,19 +1,25 @@
-"""MarketAtLarge — the built-in `MAL` terminal sink (spec 31 §Stage 4
-contracts, spec 11 §MAL, ADR-0005 decisions 6, 29 and 30).
+"""MarketAtLarge — the built-in `MAL` terminal sink (spec 31 §Stage 4 and
+§Stage 5 contracts, spec 11 §MAL, ADR-0005 decisions 6, 29, 33 and 42).
 
 `MAL` (Market At Large) stands in for everything on the transacting side that
 the scenario does not simulate. It is a Mesa agent, exactly one per world,
 iterated after the vendors and before the Pops; its own turn does nothing.
-Each Pop hands it the spend of the population that is not on a resolved
-instrument at the end of its own `Transact()` (`AbsorbFromPop`), and that
-money leaves the world: `MAL` plugs into nothing, so no pipeline intent,
-fee, posting or transfer follows (spec 33 §Stage 4).
+Each Pop hands it the spend it absorbs at the end of its own `Transact()`
+(`AbsorbFromPop`): the needs no channel serves, and its share of wallet of
+every matched need (ADR-0005 decision 31). `MAL` plugs into nothing: no
+channel, no route, no spend event.
+
+Stage 5 (decision 42): absorption is a settlement demand, creditor `MAL`,
+debtor the Pop. `MAL` receives the payment in a built-in sink container and
+holds no share of population any more.
 
 `MAL` is not a vendor: it owns no products, has no gates, is addressed by no
 control command, and draws no random number.
 """
 
 from __future__ import annotations
+
+from typing import Optional
 
 import mesa
 
@@ -24,7 +30,7 @@ from engine.numeric import round_amount, round_count
 # Spec 50 §Stage 4 runtime reason codes: the outcome reason of spend absorbed by MAL.
 REASON_OK_MAL_ABSORBED = "OK_MAL_ABSORBED"
 # Spec 52 §Stage 4: the `intent_kind` of an absorbed-spend outcome. It is not a
-# root intent id: no intent is emitted (spec 33 §Stage 4).
+# root intent id: no intent is emitted (spec 33 §Stage 4, §Stage 5).
 ABSORB_INTENT_KIND = "Absorb"
 
 
@@ -40,12 +46,15 @@ class MarketAtLarge(mesa.Agent):
         # The committed tick's counters (spec 52 §Stage 4 `mal` object).
         self.tick_absorbed_txn_count: float = 0.0
         self.tick_absorbed_amount: float = 0.0
+        # Spec 33 §Stage 5: the built-in sink container that receives the
+        # settlement of absorbed spend. Bound by the executor.
+        self._store = None
+        self._container_ref: Optional[str] = None
 
     # ------------------------------------------------------------------ Mesa tick entrypoints
 
     def Onboard(self) -> None:
-        """Does nothing: population leaves `MAL` only when a Pop onboards to a
-        resolved instrument, and nothing returns it (spec 31 §Stage 4)."""
+        """Does nothing: `MAL` holds no population (spec 31 §Stage 5)."""
 
     def Transact(self) -> None:
         """Does nothing: absorption happens inside each Pop's `Transact()`."""
@@ -56,14 +65,27 @@ class MarketAtLarge(mesa.Agent):
         self.tick_absorbed_txn_count = 0.0
         self.tick_absorbed_amount = 0.0
 
+    # ------------------------------------------------------------------ container
+
+    def bind_store(self, store, container_ref: str) -> None:
+        self._store = store
+        self._container_ref = container_ref
+
+    @property
+    def container_balance(self) -> float:
+        """The balance of `MAL`'s sink container: absorbed spend whose
+        settlement demand has been paid."""
+        if self._store is None or self._container_ref is None:
+            return 0.0
+        return self._store.balance(self.mal_id, self._container_ref)
+
     # ------------------------------------------------------------------ absorption
 
-    def AbsorbFromPop(self, pop_id: str, pop_count: float, txn_count: float, amount: float) -> None:
-        """Spec 31 §Stage 4 §MarketAtLarge: accept the full quantity and add it
-        to the counters. No gate, no friction, no random draw. `pop_count` is
-        the Pop's population on `MAL` at the time of the call; it is part of
-        the contract's signature and is not stored (population on `MAL` is
-        derived from the Pops, never kept here)."""
+    def AbsorbFromPop(self, pop_id: str, txn_count: float, amount: float) -> None:
+        """Spec 31 §Stage 5 §MarketAtLarge: accept the quantity and add it to
+        the counters. No gate, no friction, no random draw. The settlement
+        demand that moves the money is accrued by the Pop's pass through the
+        executor (spec 33 §Stage 5)."""
         self.absorbed_txn_count += txn_count
         self.absorbed_amount += amount
         self.tick_absorbed_txn_count += txn_count
@@ -78,12 +100,9 @@ class MarketAtLarge(mesa.Agent):
                  count_mode: str = "half_up",
                  amount_scale_dp: int = 2,
                  amount_mode: str = "half_up") -> dict:
-        """Spec 52 §Stage 4: `mal_id`, `mal_label`, cumulative absorbed count and
-        amount, the same two for the committed tick, plus the population on
-        `MAL` and its share of all Pops (spec 60 §View A, Stage 4 row)."""
-        pops = getattr(self.model, "pops", {})
-        pop_total = sum(int(p.pop_count) for p in pops.values())
-        mal_count = sum(p.mal_count for p in pops.values())
+        """Spec 52 §Stage 4 and §Stage 5: `mal_id`, `mal_label`, cumulative
+        absorbed count and amount, the same two for the committed tick, the
+        sink container balance, and per-Pop rows. No population share."""
         return {
             "mal_id": self.mal_id,
             "mal_label": self.mal_label,
@@ -91,9 +110,7 @@ class MarketAtLarge(mesa.Agent):
             "absorbed_amount": round_amount(self.absorbed_amount, amount_scale_dp, amount_mode),
             "tick_absorbed_txn_count": round_count(self.tick_absorbed_txn_count, count_mode),
             "tick_absorbed_amount": round_amount(self.tick_absorbed_amount, amount_scale_dp, amount_mode),
-            "mal_count": round_count(mal_count, count_mode),
-            "pop_count": pop_total,
-            "population_share": (mal_count / pop_total) if pop_total > 0 else 0.0,
+            "container_balance": round_amount(self.container_balance, amount_scale_dp, amount_mode),
             "pops": {
                 pop_id: {
                     "absorbed_txn_count": round_count(row["absorbed_txn_count"], count_mode),

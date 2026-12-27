@@ -1,20 +1,27 @@
 """GenericPop — Mesa agent representing a stock-flow pop segment (spec 31,
-ADR-0003, ADR-0005 §GenericPop (channel-directed), §Stage 3 and §Stage 4
+ADR-0003, ADR-0005 §GenericPop (channel-directed), §Stage 3 and §Stage 5
 contracts).
 
-The Pop is the sole generator of root intents (ADR-0003). Under Stage 3 it
-emits five roots: `Onboard` in `Onboard()`; `Load`, `Spend`, `Return` and
-`Withdraw` in `Transact()`, in that order. It owns two kinds of money stock:
-its **own funds** (macroeconomic, fed by exogenous income) and, observed at
-the issuer, its **instrument balance** per instrument link (spec 32 §Consumer
-funds: two stocks, not one). The Pop never stores an instrument balance; it
-reads balance and available balance from the instrument product.
+The Pop is the sole generator of root intents (ADR-0003). It emits five
+roots: `Onboard` in `Onboard()`; `Load`, `Spend`, `Return` and `Withdraw` in
+`Transact()`, in that order. Its **own funds** are the balance of a built-in
+container (spec 33 §Stage 5); its **instrument balance** per link is observed
+at the issuer and never stored here (spec 32 §Consumer funds).
 
-Stage 4 adds `MAL` (Market At Large): the population that is not on a
-resolved instrument (`mal_count = pop_count − Σ onboarded_count`, derived)
-has its spend absorbed by `MAL` straight out of own funds at the end of
-`Transact()`, with no intent and no route behind it. Onboarding is exclusive:
-a unit of population is on `MAL` or on exactly one instrument.
+Stage 5 (share of wallet, ADR-0005 decisions 31–44):
+
+- A Pop may be onboarded to several instruments at once; each link's
+  `onboarded_count` is limited by `pop_count` on its own. Exclusive
+  onboarding and `MAL` mass are retired.
+- Spending needs decide what people pay for; loaded funds decide which
+  instrument pays. Each need is split across instruments and `MAL` in
+  proportion to funds, so its category mix is preserved.
+- A `Load` is addressed to the instrument's funding rail and settles through
+  settlement demands; the instrument balance rises only once the rail has
+  paid the issuer, in the post-step pass. `Spend` reads the balance as it
+  stands.
+- Per link, onboarded mass splits into active and dormant by `daily_attrition`.
+- `MAL` absorption is a settlement demand from the Pop to `MAL`.
 """
 
 from __future__ import annotations
@@ -25,14 +32,14 @@ import mesa
 
 from engine.agents.mal import ABSORB_INTENT_KIND, REASON_OK_MAL_ABSORBED
 from engine.agents.product import floor_amount
-from engine.config.models import PopConfig
+from engine.config.models import FUNDING_RAIL_ROLE, PopConfig, SpendingNeedConfig
 from engine.numeric import round_amount, round_count
 
 
 @dataclass
 class ProductLinkState:
     """An instrument the Pop holds (spec 31: `products` means instruments held),
-    with the Stage 3 funding parameters of the link."""
+    with the Stage 3 funding parameters and the Stage 5 stocks of the link."""
     vendor_id: str
     product_id: str
     known: bool
@@ -40,6 +47,10 @@ class ProductLinkState:
     load_target_amount: float = 0.0
     daily_load: float = 0.0
     daily_withdraw: float = 0.0
+    daily_attrition: float = 0.0
+    # Spec 31 §Stage 5: onboarded = active + dormant. Only active mass transacts.
+    active_count: float = 0.0
+    dormant_count: float = 0.0
 
 
 @dataclass
@@ -56,9 +67,9 @@ class ActionOutcome:
     tick_id: int
     action_type: str      # "Onboard" or "Transact"
     pop_id: str
-    vendor_id: str        # for Spend / Return: the channel's vendor; else the instrument's (spec 52);
-                          # `mal_id` for absorbed spend (spec 52 §Stage 4)
-    product_id: str | None  # for Spend / Return: the channel product; else the instrument; None for MAL
+    vendor_id: str        # Spend / Return: the channel's vendor; Load: the rail's;
+                          # Onboard / Withdraw: the instrument's; `mal_id` for absorbed spend
+    product_id: str | None  # the addressed product; None for MAL
     status: str           # "accepted", "rejected", "success", "failure"
     reason_code: str
     accepted_pop_count: float = 0.0
@@ -77,6 +88,11 @@ class ActionOutcome:
     # outcomes; counts and amounts are the authorized quantity under
     # `dual_message`. None on issuer-directed roots.
     message_pattern: str | None = None
+    # Spec 52 §Stage 5: the spending need of a Spend / Return, and of an
+    # absorbed need; absent on a funds-share absorption that covers several.
+    geography: str | None = None
+    category: str | None = None
+    presence: str | None = None
 
     def as_dict(self,
                 count_mode: str = "half_up",
@@ -105,6 +121,10 @@ class ActionOutcome:
             out["instrument_vendor_id"] = self.instrument_vendor_id
             out["instrument_product_id"] = self.instrument_product_id
             out["message_pattern"] = self.message_pattern
+        if self.category is not None:
+            out["geography"] = self.geography
+            out["category"] = self.category
+            out["presence"] = self.presence
         return out
 
 
@@ -116,20 +136,28 @@ class GenericPop(mesa.Agent):
         self.pop_count = cfg.pop_count
         self.daily_onboard = cfg.daily_onboard
         self.daily_active = cfg.daily_active
-        self.daily_transact_count = cfg.daily_transact_count
         self.daily_transact_amount = cfg.daily_transact_amount
+        # Spec 31 §Stage 5 §Spending needs, in authored order.
+        self.spending_needs: list[SpendingNeedConfig] = list(cfg.spending_needs)
         # Spec 31 §Pop config + ADR-0003 §3: `Return` generation is a Pop-owned
         # behavior knob: share of the accepted `Spend` per instrument and
         # channel pair, same tick.
         self.refund_to_purchase_ratio = cfg.refund_to_purchase_ratio
-        # Spec 31 §Stage 3 §GenericPop: own funds (`pop_count × opening_amount`
-        # at world start), income per unit per tick, and the income of the
-        # last tick for the `tick_committed` summary.
+        # Spec 31 §Stage 5 §GenericPop: own funds are the balance of the Pop's
+        # built-in container; the executor registers it at the opening amount
+        # and binds it here. Income credits it each tick.
         self.daily_income: float = float(cfg.own_funds.daily_income)
-        self.own_funds: float = float(cfg.pop_count) * float(cfg.own_funds.opening_amount)
+        self.opening_own_funds: float = float(cfg.pop_count) * float(cfg.own_funds.opening_amount)
+        self._funds_store = None
+        self._funds_ref: str | None = None
         self.last_income: float = 0.0
         sim = getattr(model, "cfg", None)
         self._amount_scale_dp: int = int(sim.simulation.amount_scale_dp) if sim is not None else 2
+        # Spec 52 §Stage 5: the funds split used for the committed tick's
+        # allocation: W, F, and B_i per instrument link.
+        self.last_wallet: dict = {"W": 0.0, "F": 0.0, "balances": {}}
+        # Pieces MAL absorbs this tick: (need or None, count, amount).
+        self._mal_pieces: list[tuple[SpendingNeedConfig | None, float, float]] = []
         # Instruments held: vendor_id -> product_id -> ProductLinkState
         self.products: dict[str, dict[str, ProductLinkState]] = {}
         for link in cfg.product_links:
@@ -141,6 +169,10 @@ class GenericPop(mesa.Agent):
                 load_target_amount=float(link.load_target_amount),
                 daily_load=float(link.daily_load),
                 daily_withdraw=float(link.daily_withdraw),
+                daily_attrition=float(link.daily_attrition),
+                # Spec 31 §Stage 5: active starts equal to onboarded_count.
+                active_count=float(link.onboarded_count),
+                dormant_count=0.0,
             )
         # Channels used: vendor_id -> product_id -> ChannelLinkState
         self.channels: dict[str, dict[str, ChannelLinkState]] = {}
@@ -151,6 +183,33 @@ class GenericPop(mesa.Agent):
                 known=clink.known,
                 spend_share=clink.spend_share,
             )
+
+    # ------------------------------------------------------------------ own funds (Stage 5)
+
+    def bind_funds_store(self, store, container_ref: str) -> None:
+        """Called by the executor once the Pop's own-funds container is registered."""
+        self._funds_store = store
+        self._funds_ref = container_ref
+
+    @property
+    def own_funds(self) -> float:
+        """Spec 31 §Stage 5: the balance of the Pop's own-funds container."""
+        if self._funds_store is None:
+            return self.opening_own_funds
+        return float(self._funds_store.balance(self.pop_id, self._funds_ref))
+
+    def _executor(self):
+        return getattr(self.model, "pipeline_executor", None)
+
+    def _reserved_own_funds(self) -> float:
+        """ADR-0005 decision 43: own funds promised to unpaid settlement
+        demands of which the Pop is debtor."""
+        executor = self._executor()
+        return float(executor.reserved_for_pop(self.pop_id)) if executor is not None else 0.0
+
+    def unreserved_own_funds(self) -> float:
+        """`F`: own funds minus the reserved amount, never negative."""
+        return max(0.0, self.own_funds - self._reserved_own_funds())
 
     # ------------------------------------------------------------------ helpers
 
@@ -181,34 +240,41 @@ class GenericPop(mesa.Agent):
         reader = getattr(product, "held_for_pop", None)
         return float(reader(self.pop_id)) if reader is not None else 0.0
 
-    def _active_links(self) -> list[ProductLinkState]:
-        """Known instrument links with onboarded stock, in sorted order."""
+    def _funding_rail(self, link: ProductLinkState) -> tuple[str, str] | None:
+        """Spec 40 §Stage 5: the `(vendor_id, product_id)` of the funding rail
+        bound as `funding_rail_product` on the instrument, if any."""
+        product = self._instrument_product(link.vendor_id, link.product_id)
+        rail_pid = product.bound_product_id(FUNDING_RAIL_ROLE) if product is not None else None
+        if not rail_pid:
+            return None
+        for vendor_id in sorted(self.model.vendors.keys()):
+            if rail_pid in self.model.vendors[vendor_id].products:
+                return (vendor_id, rail_pid)
+        return None
+
+    def _known_links(self) -> list[ProductLinkState]:
+        """Known instrument links whose vendor exists, in sorted order."""
         out: list[ProductLinkState] = []
         for vendor_id in sorted(self.products.keys()):
+            if vendor_id not in self.model.vendors:
+                continue
             for product_id in sorted(self.products[vendor_id].keys()):
                 link = self.products[vendor_id][product_id]
-                if link.known and link.onboarded_count > 0:
+                if link.known:
                     out.append(link)
         return out
 
+    def _active_links(self) -> list[ProductLinkState]:
+        """Known links with active (transacting) mass (spec 31 §Stage 5)."""
+        return [l for l in self._known_links() if l.active_count > 0]
+
     @property
     def resolved_count(self) -> float:
-        """Population on resolved instruments: `Σ onboarded_count` over every
-        instrument link (spec 31 §Stage 4 §GenericPop)."""
+        """`Σ onboarded_count` over every instrument link. With multi-provider
+        onboarding this may exceed `pop_count`."""
         return sum(link.onboarded_count
                    for products in self.products.values()
                    for link in products.values())
-
-    @property
-    def mal_count(self) -> float:
-        """Spec 32 §Stocks: `MAL` mass = `pop_count − Σ onboarded_count`.
-        Derived, never stored; never negative."""
-        return max(0.0, float(self.pop_count) - self.resolved_count)
-
-    @property
-    def resolved_share(self) -> float:
-        """`r = Σ onboarded_count / pop_count`, clamped to `[0, 1]`."""
-        return min(1.0, max(0.0, self.resolved_count / float(self.pop_count)))
 
     def _record(self, **kwargs) -> None:
         self.model.record_outcome(ActionOutcome(tick_id=self.model.steps, pop_id=self.pop_id, **kwargs))
@@ -216,47 +282,32 @@ class GenericPop(mesa.Agent):
     # ------------------------------------------------------------------ Onboard
 
     def Onboard(self) -> None:
-        """Mesa step entrypoint (spec 31 §Stage 3 and §Stage 4 §GenericPop
+        """Mesa step entrypoint (spec 31 §Stage 3 and §Stage 5 §GenericPop
         `Onboard()`): one `Onboard` root per known instrument link, addressed
         to the instrument and resolved along its route inside the call.
 
         Stock-flow contract (spec 31-agents §pops, spec 40 §pops):
         - `daily_onboard` is the share of `pop_count` attempting per tick, per link.
-        - **Exclusive onboarding** (ADR-0005 decision 29): the requests of one
-          call are limited by the `MAL` mass at the start of the call. If the
-          requests of all links together exceed it, each is scaled by the same
-          factor. `Σ onboarded_count <= pop_count` therefore holds at runtime.
-        - A request with zero count is not emitted; once `MAL` is empty the
-          Pop emits no onboarding traffic at all.
-        - Nothing lowers `onboarded_count`: a Pop does not offboard (ADR-0005
-          decision 27), and nothing returns population to `MAL`.
+        - Requests are limited **per link** to `pop_count − onboarded_count`
+          (ADR-0005 decision 7, end state): a Pop can be fully onboarded to
+          several instruments at once.
+        - Rejected mass is not offboarded (decision 36): it stays outside
+          `onboarded_count` and may apply again in a later tick.
+        - Nothing lowers `onboarded_count` (decision 27). Accepted mass joins
+          the active stock of the link (decision 35).
         """
         vendors = self.model.vendors
-        mal_mass = self.mal_count
-        if mal_mass <= 0:
-            return
-        requests: list[tuple[ProductLinkState, float]] = []
-        for vendor_id in sorted(self.products.keys()):
-            if vendor_id not in vendors:
+        for link in self._known_links():
+            remaining = max(0.0, float(self.pop_count) - link.onboarded_count)
+            requested = min(self.pop_count * self.daily_onboard, remaining)
+            if requested <= 0:
                 continue
-            for product_id in sorted(self.products[vendor_id].keys()):
-                link = self.products[vendor_id][product_id]
-                if not link.known:
-                    continue
-                requested = min(self.pop_count * self.daily_onboard, mal_mass)
-                if requested <= 0:
-                    continue
-                requests.append((link, requested))
-        total = sum(requested for _, requested in requests)
-        scale = (mal_mass / total) if total > mal_mass else 1.0
-        for link, requested in requests:
-            requested *= scale
             vendor = vendors[link.vendor_id]
             result = vendor.handle_onboard_from_pop(self.pop_id, link.product_id, "Onboard", requested)
-            # Never let the resolved population exceed `pop_count`: accepted
-            # <= requested <= the link's share of the MAL mass, so this only
-            # absorbs floating-point noise.
-            link.onboarded_count += min(result.accepted_pop_count, self.mal_count)
+            # accepted <= requested <= remaining; the min only absorbs float noise.
+            accepted = min(result.accepted_pop_count, remaining)
+            link.onboarded_count += accepted
+            link.active_count += accepted
             self._record(
                 action_type="Onboard",
                 vendor_id=link.vendor_id,
@@ -272,36 +323,37 @@ class GenericPop(mesa.Agent):
 
     # ------------------------------------------------------------------ Transact
 
-    def _channel_accepts(self, vendor_id: str, product_id: str, instrument_class: str) -> bool:
+    def _channel_product(self, vendor_id: str, product_id: str):
         vendor = self.model.vendors.get(vendor_id)
         if vendor is None:
-            return False
-        channel = vendor.products.get(product_id)
+            return None
+        return vendor.products.get(product_id)
+
+    def _channel_accepts(self, vendor_id: str, product_id: str, instrument_class: str) -> bool:
+        channel = self._channel_product(vendor_id, product_id)
         accepts = getattr(channel, "accepts_instrument_class", None)
         return bool(accepts is not None and accepts(instrument_class))
 
     def Transact(self) -> None:
-        """Mesa step entrypoint (spec 31 §Stage 3 §GenericPop `Transact()`), in
-        this fixed order (spec 30 §Tick order, spec 33 §Stage 3 Determinism):
+        """Mesa step entrypoint (spec 31 §Stage 5 §GenericPop), in this fixed
+        order (spec 30 §Tick order, ADR-0005 §Staging):
 
-        1. **Income.** `own_funds += pop_count × daily_income`. Then the two
-           limits of the tick are fixed from own funds at that moment (spec 31
-           §Stage 4, ADR-0005 decision 30): with `r = Σ onboarded_count /
-           pop_count`, the **load limit** is `own_funds × r` and the **MAL
-           limit** is `own_funds × (1 − r)`. Own funds are shared per capita
-           between resolved mass and `MAL` mass.
-        2. **Load pass.** For each instrument link with onboarded stock, a `Load`
-           for the gap to the target balance × `daily_load`; all loads of the
-           tick are scaled by one factor so that together they never exceed
-           the load limit.
-        3. **Spend pass.** `Spend` and `Return` exactly as in Stage 2. The Pop
-           does not cap its demand by the balance; the issuer does.
-        4. **Withdraw pass.** For each instrument link with onboarded stock and
-           `daily_withdraw > 0`, a `Withdraw` for available balance × `daily_withdraw`.
-        5. **MAL pass.** The spend of the population on `MAL`, at the Pop's own
-           activity and ticket parameters, capped by the MAL limit, is handed
-           to `MarketAtLarge.AbsorbFromPop` and leaves own funds. No intent,
-           no route, no `Return` (spec 33 §Stage 4).
+        1. **Income.** The container is credited `pop_count × daily_income`.
+        2. **Load pass.** For each instrument link with active stock, a `Load`
+           addressed to the instrument's funding rail for the gap to the
+           target balance × `daily_load`; the loads of the tick are scaled by
+           one factor so that together they never exceed the own funds not
+           reserved by unpaid demands. An accepted `Load` does not raise the
+           balance: the rail and the issuer settle in the post-step pass.
+        3. **Spend pass.** For each spending need, the funds split across
+           instruments and `MAL`; `Spend` and `Return` per instrument and
+           matching channel; the needs no channel serves go to `MAL`.
+        4. **Withdraw pass.** For each active link with `daily_withdraw > 0`,
+           a `Withdraw` to the issuer for available balance × `daily_withdraw`.
+        5. **Attrition.** Active mass moves to dormant by `daily_attrition`.
+        6. **MAL pass.** The absorbed pieces, capped by the unreserved own
+           funds, are handed to `MarketAtLarge.AbsorbFromPop` and accrue the
+           built-in demand `sd_mal_absorb` (paid in the post-step pass).
 
         ADR-0003 + ADR-0005: the Pop is the SOLE generator of root intents. It
         decides that a spend exists, its count and amount, the instrument used
@@ -309,80 +361,87 @@ class GenericPop(mesa.Agent):
         spend, and never calls a channel for `Load` or `Withdraw`.
         """
         self._income()
-        r = self.resolved_share
-        load_limit = self.own_funds * r
-        mal_limit = self.own_funds * (1.0 - r)
-        self._load_pass(load_limit)
+        self._load_pass()
         self._spend_pass()
         self._withdraw_pass()
-        self._mal_pass(mal_limit)
+        self._attrition_pass()
+        self._mal_pass()
 
     def _income(self) -> None:
         self.last_income = float(self.pop_count) * self.daily_income
-        self.own_funds += self.last_income
+        if self._funds_store is not None and self.last_income > 0:
+            self._funds_store.adjust(self.pop_id, self._funds_ref, self.last_income)
 
-    def _mal_pass(self, mal_limit: float) -> None:
-        """Spec 31 §Stage 4 §GenericPop `Transact()` changes, the MAL pass:
-        demand = `MAL mass × daily_active × (daily_transact_count, daily_transact_amount)`;
-        absorbed amount = `min(demand amount, MAL limit)`, the count scaled by
-        the same factor. A pass with zero demand records nothing. `MAL` makes
-        no draw and never rejects, so the absorbed quantity is final here."""
-        mass = self.mal_count
-        active = mass * self.daily_active
-        demand_txn = active * self.daily_transact_count
-        demand_amt = active * self.daily_transact_amount
-        if demand_txn <= 0 and demand_amt <= 0:
-            return
-        limit = max(0.0, min(mal_limit, self.own_funds))
-        if demand_amt > 0:
-            factor = min(1.0, limit / demand_amt)
-        else:
-            factor = 1.0
-        absorbed_amt = demand_amt * factor
-        absorbed_txn = demand_txn * factor
-        mal = self.model.mal
-        mal.AbsorbFromPop(self.pop_id, mass, absorbed_txn, absorbed_amt)
-        self.own_funds -= absorbed_amt
-        self._record(
-            action_type="Transact",
-            vendor_id=mal.mal_id,
-            product_id=None,
-            status="success",
-            reason_code=REASON_OK_MAL_ABSORBED,
-            successful_txn_count=absorbed_txn,
-            successful_total_amount=absorbed_amt,
-            intent_kind=ABSORB_INTENT_KIND,
-        )
+    # ------------------------------------------------------------------ load
 
-    def _load_pass(self, load_limit: float) -> None:
-        requests: list[tuple[ProductLinkState, float, float]] = []
+    def _load_pass(self) -> None:
+        requests: list[tuple[ProductLinkState, tuple[str, str], float, float]] = []
         for link in self._active_links():
             if link.daily_load <= 0 or link.load_target_amount <= 0:
                 continue
+            product = self._instrument_product(link.vendor_id, link.product_id)
+            if product is None or not getattr(product, "has_balance_container", False):
+                # Nothing can hold the load (W_INSTRUMENT_NO_BALANCE_CONTAINER).
+                continue
+            rail = self._funding_rail(link)
+            if rail is None:
+                continue
             available = self.available_balance(link.vendor_id, link.product_id)
+            # Spec 31 §Stage 5: `onboarded_count` sizes the target; only active
+            # mass loads.
             gap = max(0.0, link.onboarded_count * link.load_target_amount - available)
             amount = gap * link.daily_load
-            count = link.onboarded_count * link.daily_load
+            count = link.active_count * link.daily_load
             if amount <= 0:
                 continue
-            requests.append((link, count, amount))
+            requests.append((link, rail, count, amount))
         if not requests:
             return
-        total = sum(amount for _, _, amount in requests)
-        # Spec 31 §Stage 4: loads are limited to the resolved share of own
-        # funds (the load limit), not to the whole of own funds.
-        limit = max(0.0, min(load_limit, self.own_funds))
+        total = sum(amount for _, _, _, amount in requests)
+        # Spec 31 §Stage 5 Load pass: scaled to own funds not reserved by
+        # unpaid demands of which the Pop is debtor (decision 43).
+        limit = self.unreserved_own_funds()
         scale = 1.0
         if total > limit:
             scale = (limit / total) if total > 0 else 0.0
-        for link, count, amount in requests:
+        for link, rail, count, amount in requests:
             # Floor to the amount scale so the loads of a tick, once rounded
-            # for emission, never add up to more than the load limit.
+            # for emission, never add up to more than the limit.
             amount = floor_amount(amount * scale, self._amount_scale_dp)
             count = count * scale
             if amount <= 0:
                 continue
-            self._issuer_root("Load", link, count, amount)
+            self._rail_root(link, rail, count, amount)
+
+    def _rail_root(self, link: ProductLinkState, rail: tuple[str, str], count: float, amount: float) -> None:
+        """Spec 31 §Stage 5: `Load` goes to the funding rail bound on the
+        instrument, with the instrument in the context. The outcome names the
+        rail as `vendor_id` / `product_id` (spec 52 §Stage 5)."""
+        rail_vendor_id, rail_product_id = rail
+        vendor = self.model.vendors.get(rail_vendor_id)
+        if vendor is None:
+            return
+        result = vendor.handle_transact_from_pop(
+            self.pop_id, rail_product_id, "Load", (link.vendor_id, link.product_id),
+            count, count, amount,
+        )
+        self._record(
+            action_type="Transact",
+            vendor_id=rail_vendor_id,
+            product_id=rail_product_id,
+            status="success" if result.successful_txn_count > 0 else "failure",
+            reason_code=result.reason_code,
+            successful_txn_count=result.successful_txn_count,
+            failed_txn_count=result.failed_txn_count,
+            successful_total_amount=result.successful_total_amount,
+            failed_total_amount=result.failed_total_amount,
+            intent_kind="Load",
+            instrument_vendor_id=link.vendor_id,
+            instrument_product_id=link.product_id,
+            message_pattern=result.message_pattern,
+        )
+
+    # ------------------------------------------------------------------ withdraw + attrition
 
     def _withdraw_pass(self) -> None:
         for link in self._active_links():
@@ -390,14 +449,25 @@ class GenericPop(mesa.Agent):
                 continue
             available = self.available_balance(link.vendor_id, link.product_id)
             amount = floor_amount(available * link.daily_withdraw, self._amount_scale_dp)
-            count = link.onboarded_count * link.daily_withdraw
+            count = link.active_count * link.daily_withdraw
             if amount <= 0:
                 continue
             self._issuer_root("Withdraw", link, count, amount)
 
+    def _attrition_pass(self) -> None:
+        """Spec 31 §Stage 5 (ADR-0005 decision 35): once per tick, after
+        `Withdraw`, `active × daily_attrition` moves to dormant;
+        `onboarded_count` does not change. No resurrection."""
+        for link in self._known_links():
+            if link.daily_attrition <= 0 or link.active_count <= 0:
+                continue
+            moved = link.active_count * link.daily_attrition
+            link.active_count -= moved
+            link.dormant_count += moved
+
     def _issuer_root(self, intent_id: str, link: ProductLinkState, count: float, amount: float) -> None:
-        """`Load` / `Withdraw` go to the instrument's vendor with the instrument
-        as both `product_id` and `instrument` (spec 31 §Stage 3)."""
+        """`Withdraw` goes to the instrument's vendor with the instrument as
+        both `product_id` and `instrument` (spec 31 §Stage 3, §Stage 5)."""
         vendor = self.model.vendors.get(link.vendor_id)
         if vendor is None:
             return
@@ -421,63 +491,107 @@ class GenericPop(mesa.Agent):
             message_pattern=result.message_pattern,
         )
 
-    def _spend_pass(self) -> None:
-        """Spec 31 §GenericPop (channel-directed) §Transact(): for each
-        instrument link with onboarded stock, in sorted order:
+    # ------------------------------------------------------------------ spend (share of wallet)
 
-        1. Spend demand from `daily_active`, `daily_transact_count`,
-           `daily_transact_amount`.
-        2. For each known channel link, in sorted order, whose channel accepts
-           the instrument: a `Spend` root for `demand x spend_share`, handed to
-           the channel's vendor; the outcome is the accepted quantity for the
-           whole path.
-        3. If `refund_to_purchase_ratio > 0` and the Spend was accepted in part
-           or in full: a `Return` root for `accepted Spend x ratio`, same
-           instrument, same channel, same tick.
-
-        Share that falls on a channel which does not accept the instrument
-        generates no intent and is not redistributed.
-        """
-        vendors = self.model.vendors
-        ratio = float(self.refund_to_purchase_ratio)
-        for link in self._active_links():
-            instrument_class = self._instrument_class(link.vendor_id, link.product_id)
-            if instrument_class is None:
+    def _matching_channels(self, need: SpendingNeedConfig) -> list[ChannelLinkState]:
+        """Known channel links whose channel serves the need, in sorted order."""
+        out: list[ChannelLinkState] = []
+        for ch_vendor_id in sorted(self.channels.keys()):
+            if ch_vendor_id not in self.model.vendors:
                 continue
-            active_count = link.onboarded_count * self.daily_active
-            demand_txn = active_count * self.daily_transact_count
-            demand_amt = active_count * self.daily_transact_amount
-            for ch_vendor_id in sorted(self.channels.keys()):
-                ch_vendor = vendors.get(ch_vendor_id)
-                if ch_vendor is None:
+            for ch_product_id in sorted(self.channels[ch_vendor_id].keys()):
+                clink = self.channels[ch_vendor_id][ch_product_id]
+                if not clink.known or clink.spend_share <= 0:
                     continue
-                for ch_product_id in sorted(self.channels[ch_vendor_id].keys()):
-                    clink = self.channels[ch_vendor_id][ch_product_id]
-                    if not clink.known or clink.spend_share <= 0:
+                channel = self._channel_product(ch_vendor_id, ch_product_id)
+                serves = getattr(channel, "serves", None)
+                if serves is not None and serves(*need.key):
+                    out.append(clink)
+        return out
+
+    def _spend_pass(self) -> None:
+        """Spec 31 §Stage 5 §GenericPop, Spend after the Load pass:
+
+        1. Needs are product-agnostic; an instrument pays only if its
+           `active_count` is above zero.
+        2. Per need: amount = `pop_count × daily_active × daily_transact_amount
+           × share`; count = amount / `avg_ticket`.
+        3. Funds over instruments with active mass: `B_i` the available
+           balance, `F` the unreserved own funds, `W = Σ B_i + F`.
+        4. `W` zero: nothing is spent.
+        5. Each need is split by those funds: instrument `i` gets `need × B_i
+           / W`, `MAL` gets `need × F / W`.
+        6. The instrument's slice goes to the channels that serve the need
+           and accept the instrument, split by `spend_share`; `Return`
+           follows accepted `Spend` of the same need.
+        7. A need no channel serves goes to `MAL` in full.
+        The `MAL` pieces are capped and accrued in the MAL pass.
+        """
+        self._mal_pieces = []
+        links = self._active_links()
+        balances: dict[tuple[str, str], float] = {}
+        for link in links:
+            key = (link.vendor_id, link.product_id)
+            balances[key] = max(0.0, self.available_balance(*key))
+        F = self.unreserved_own_funds()
+        W = sum(balances.values()) + F
+        self.last_wallet = {"W": W, "F": F, "balances": balances}
+        if W <= 0:
+            return
+        ratio = float(self.refund_to_purchase_ratio)
+        funds_share_count = 0.0
+        funds_share_amount = 0.0
+        for need in self.spending_needs:
+            amount = float(self.pop_count) * self.daily_active * self.daily_transact_amount * float(need.share)
+            if amount <= 0:
+                continue
+            count = amount / float(need.avg_ticket)
+            persons = float(self.pop_count) * self.daily_active * float(need.share)
+            matching = self._matching_channels(need)
+            if not matching:
+                # Spec 31 §Stage 5 step 7: unmatched needs go to MAL in full.
+                self._mal_pieces.append((need, count, amount))
+                continue
+            for link in links:
+                key = (link.vendor_id, link.product_id)
+                share_i = balances[key] / W
+                if share_i <= 0:
+                    continue
+                instrument_class = self._instrument_class(*key)
+                if instrument_class is None:
+                    continue
+                for clink in matching:
+                    if not self._channel_accepts(clink.vendor_id, clink.product_id, instrument_class):
                         continue
-                    if not self._channel_accepts(ch_vendor_id, ch_product_id, instrument_class):
-                        continue
-                    share = float(clink.spend_share)
+                    factor = share_i * float(clink.spend_share)
                     self._spend_and_return(
-                        ch_vendor=ch_vendor,
-                        ch_product_id=ch_product_id,
-                        instrument=(link.vendor_id, link.product_id),
-                        requested_pop_count=active_count * share,
-                        requested_txn=demand_txn * share,
-                        requested_amt=demand_amt * share,
+                        ch_vendor=self.model.vendors[clink.vendor_id],
+                        ch_product_id=clink.product_id,
+                        instrument=key,
+                        need=need,
+                        requested_pop_count=persons * factor,
+                        requested_txn=count * factor,
+                        requested_amt=amount * factor,
                         refund_ratio=ratio,
                     )
+            if F > 0:
+                funds_share_count += count * F / W
+                funds_share_amount += amount * F / W
+        if funds_share_amount > 0:
+            self._mal_pieces.append((None, funds_share_count, funds_share_amount))
 
     def _spend_and_return(self, *, ch_vendor, ch_product_id: str,
-                          instrument: tuple[str, str], requested_pop_count: float,
+                          instrument: tuple[str, str], need: SpendingNeedConfig,
+                          requested_pop_count: float,
                           requested_txn: float, requested_amt: float,
                           refund_ratio: float) -> None:
         inst_vendor_id, inst_product_id = instrument
+        need_fields = dict(geography=need.geography, category=need.category, presence=need.presence)
         # Spend before Return for the same instrument and channel pair (spec 33
         # §Determinism).
         spend = ch_vendor.handle_transact_from_pop(
             self.pop_id, ch_product_id, "Spend", instrument,
-            requested_pop_count, requested_txn, requested_amt,
+            requested_pop_count, requested_txn, requested_amt, need=need.key,
         )
         self._record(
             action_type="Transact",
@@ -493,6 +607,7 @@ class GenericPop(mesa.Agent):
             instrument_vendor_id=inst_vendor_id,
             instrument_product_id=inst_product_id,
             message_pattern=spend.message_pattern,
+            **need_fields,
         )
         if refund_ratio <= 0 or spend.successful_txn_count <= 0:
             return
@@ -502,7 +617,7 @@ class GenericPop(mesa.Agent):
         ret_amt = float(spend.successful_total_amount) * refund_ratio
         ret = ch_vendor.handle_transact_from_pop(
             self.pop_id, ch_product_id, "Return", instrument,
-            requested_pop_count * refund_ratio, ret_txn, ret_amt,
+            requested_pop_count * refund_ratio, ret_txn, ret_amt, need=need.key,
         )
         self._record(
             action_type="Transact",
@@ -518,7 +633,54 @@ class GenericPop(mesa.Agent):
             instrument_vendor_id=inst_vendor_id,
             instrument_product_id=inst_product_id,
             message_pattern=ret.message_pattern,
+            **need_fields,
         )
+
+    # ------------------------------------------------------------------ MAL
+
+    def _mal_pass(self) -> None:
+        """Spec 31 §Stage 5 step 8: `MAL` absorbs `min(its total, F)`, the
+        count scaled by the same factor; each piece (an unserved need, or the
+        funds share of the matched needs) is one `action_outcome`
+        (`intent_kind = Absorb`, reason `OK_MAL_ABSORBED`). The total accrues
+        the built-in demand `sd_mal_absorb` (decision 42), paid from own
+        funds in the post-step pass. A pass with nothing to absorb records
+        nothing."""
+        pieces = self._mal_pieces
+        self._mal_pieces = []
+        total = sum(amount for _, _, amount in pieces)
+        if total <= 0:
+            return
+        F = self.unreserved_own_funds()
+        factor = min(1.0, F / total)
+        if factor <= 0:
+            return
+        mal = self.model.mal
+        absorbed_txn = absorbed_amt = 0.0
+        for need, count, amount in pieces:
+            amt = amount * factor
+            txn = count * factor
+            if amt <= 0:
+                continue
+            absorbed_txn += txn
+            absorbed_amt += amt
+            mal.AbsorbFromPop(self.pop_id, txn, amt)
+            self._record(
+                action_type="Transact",
+                vendor_id=mal.mal_id,
+                product_id=None,
+                status="success",
+                reason_code=REASON_OK_MAL_ABSORBED,
+                successful_txn_count=txn,
+                successful_total_amount=amt,
+                intent_kind=ABSORB_INTENT_KIND,
+                geography=need.geography if need is not None else None,
+                category=need.category if need is not None else None,
+                presence=need.presence if need is not None else None,
+            )
+        executor = self._executor()
+        if executor is not None and absorbed_amt > 0:
+            executor.accrue_mal_absorption(self.pop_id, absorbed_txn, absorbed_amt)
 
     # ------------------------------------------------------------------ snapshot
 
@@ -527,28 +689,39 @@ class GenericPop(mesa.Agent):
                  amount_scale_dp: int = 2,
                  amount_mode: str = "half_up") -> dict:
         """Emit pop snapshot per spec 40/52 numeric typing, with `channel_links`
-        next to `product_links` (spec 52 §Channel-directed spend fields) and the
-        Stage 3 fields: `own_funds`, and per link the instrument balance,
-        available balance, held amount and funding parameters."""
-        links = [
-            {
-                "vendor_id": link.vendor_id,
-                "product_id": link.product_id,
-                "known": link.known,
-                "onboarded_count": round_count(link.onboarded_count, count_mode),
-                "instrument_balance": round_amount(
-                    self.instrument_balance(link.vendor_id, link.product_id), amount_scale_dp, amount_mode),
-                "available_balance": round_amount(
-                    self.available_balance(link.vendor_id, link.product_id), amount_scale_dp, amount_mode),
-                "held_amount": round_amount(
-                    self.held_amount(link.vendor_id, link.product_id), amount_scale_dp, amount_mode),
-                "load_target_amount": round_amount(link.load_target_amount, amount_scale_dp, amount_mode),
-                "daily_load": link.daily_load,
-                "daily_withdraw": link.daily_withdraw,
-            }
-            for products in self.products.values()
-            for link in products.values()
-        ]
+        next to `product_links` (spec 52 §Channel-directed spend fields), the
+        Stage 3 fields (`own_funds`, balances per link) and the Stage 5
+        fields: `wallet_funds_total`, `mal_wallet_share`, and per link
+        `wallet_share`, `active_count`, `dormant_count`."""
+        W = float(self.last_wallet.get("W", 0.0))
+        F = float(self.last_wallet.get("F", 0.0))
+        balances = self.last_wallet.get("balances", {})
+        links = []
+        for products in self.products.values():
+            for link in products.values():
+                key = (link.vendor_id, link.product_id)
+                onboarded = round_count(link.onboarded_count, count_mode)
+                active = min(onboarded, round_count(link.active_count, count_mode))
+                links.append({
+                    "vendor_id": link.vendor_id,
+                    "product_id": link.product_id,
+                    "known": link.known,
+                    "onboarded_count": onboarded,
+                    # Spec 52 §Stage 5: onboarded = active + dormant on the wire too.
+                    "active_count": active,
+                    "dormant_count": onboarded - active,
+                    "instrument_balance": round_amount(
+                        self.instrument_balance(*key), amount_scale_dp, amount_mode),
+                    "available_balance": round_amount(
+                        self.available_balance(*key), amount_scale_dp, amount_mode),
+                    "held_amount": round_amount(
+                        self.held_amount(*key), amount_scale_dp, amount_mode),
+                    "load_target_amount": round_amount(link.load_target_amount, amount_scale_dp, amount_mode),
+                    "daily_load": link.daily_load,
+                    "daily_withdraw": link.daily_withdraw,
+                    "daily_attrition": link.daily_attrition,
+                    "wallet_share": (balances.get(key, 0.0) / W) if W > 0 else 0.0,
+                })
         channel_links = [
             {
                 "vendor_id": clink.vendor_id,
@@ -559,17 +732,14 @@ class GenericPop(mesa.Agent):
             for channels in self.channels.values()
             for clink in channels.values()
         ]
-        # Spec 52 §Stage 4: `mal_count` is emitted as the integer complement of
-        # the emitted `onboarded_count`s, so `mal_count + Σ onboarded_count ==
-        # pop_count` holds on the wire as well as internally.
-        mal_count = max(0, int(self.pop_count) - sum(l["onboarded_count"] for l in links))
         return {
             "pop_id": self.pop_id,
             "pop_label": self.pop_label,
             "pop_count": int(self.pop_count),
-            "mal_count": mal_count,
             "own_funds": round_amount(self.own_funds, amount_scale_dp, amount_mode),
             "daily_income": round_amount(self.daily_income, amount_scale_dp, amount_mode),
+            "wallet_funds_total": round_amount(W, amount_scale_dp, amount_mode),
+            "mal_wallet_share": (F / W) if W > 0 else 0.0,
             "product_links": links,
             "channel_links": channel_links,
         }

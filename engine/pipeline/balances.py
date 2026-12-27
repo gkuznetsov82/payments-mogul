@@ -216,6 +216,16 @@ class ContainerBalanceStore:
         c.scheduled_total -= amount
         return True, "OK"
 
+    def adjust(self, product_id: str, container_ref: str, amount: float,
+               pop_id: Optional[str] = None) -> None:
+        """Apply an immediate delta with no value date (spec 33 §Stage 5: income
+        and the opening amount credit the Pop's own-funds container from
+        outside the model)."""
+        c = self._containers.get((product_id, container_ref, pop_id))
+        if c is None:
+            return
+        c.current_balance += amount
+
     def credit(self,
                 product_id: str,
                 container_ref: str,

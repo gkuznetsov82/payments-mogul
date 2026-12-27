@@ -67,9 +67,27 @@ def _shipped_fixture_data() -> dict:
     return pyyaml.safe_load(FIXTURE.read_text(encoding="utf-8"))
 
 
+# Stage 5 (handoff 81): spend is one root per spending need. The Stage 1
+# tests reason about one Spend per tick and channel, so the Pop of these
+# worlds declares a single need whose avg_ticket (22.5 / 1.2) keeps the Stage 1
+# count: demand count = pop_count x daily_active x 1.2.
+ONE_NEED = {"geography": "domestic", "category": "grocery", "presence": "in_person",
+            "share": 1.0, "avg_ticket": 18.75}
+CHANNEL_NEEDS = {
+    "served_needs": [{"geography": "domestic", "category": "grocery", "presence": "in_person"}],
+    "coding_table": {"grocery": {"mcc": "5411", "threeds_rate": 0.0},
+                     "default": {"mcc": "5999", "threeds_rate": 0.2}},
+}
+
+
+def _txn_rate(pop) -> float:
+    """Transactions per active person per tick under the single need."""
+    return pop.daily_transact_amount / pop.spending_needs[0].avg_ticket
+
+
 def _single_message_world(data: dict) -> dict:
-    """Reduce the shipped Stage 2 fixture to its Stage 1 shape: one Pop, one
-    `single_message` card channel, same route."""
+    """Reduce the shipped fixture to its Stage 1 shape: one Pop with one
+    spending need, one `single_message` card channel, same route."""
     channel = next(p for v in data["world"]["vendor_agents"] for p in v["products"]
                    if p["product_id"] == CHANNEL[1])
     channel["message_pattern"] = "single_message"
@@ -78,6 +96,7 @@ def _single_message_world(data: dict) -> dict:
     data["world"]["vendor_agents"] = [v for v in data["world"]["vendor_agents"]
                                       if v["vendor_id"] != "vendor_qr_row"]
     data["world"]["pops"] = [p for p in data["world"]["pops"] if p["pop_id"] == "pop_main"]
+    data["world"]["pops"][0]["spending_needs"] = [dict(ONE_NEED)]
     return data
 
 
@@ -179,6 +198,7 @@ def _add_second_channel(data: dict, product_id: str = "prod_qr_acceptance",
             "product_class": "SinkChannelProduct",
             "accepted_instrument_classes": list(accepted),
             "message_pattern": "single_message",
+            **copy.deepcopy(CHANNEL_NEEDS),
             "pipeline_profile_id": "card_acceptance_pipeline",
             "pipeline_role_bindings": {
                 "entity_roles": {
@@ -368,11 +388,12 @@ def test_warning_channel_no_eligible_instrument(tmp_path):
 
 @pytest.mark.asyncio
 async def test_no_pipeline_section_pops_onboard_and_never_spend(tmp_path):
-    """Criterion 3 (as strengthened by Stage 3, spec 33 §Approval needs the
-    instrument): a config with no `pipeline` section loads with
-    W_SPEND_ROUTE_MISSES_INSTRUMENT. Its Pops onboard; every Spend is rejected
-    at the channel with INSTRUMENT_NOT_ON_ROUTE; nothing is recorded anywhere
-    and no intent event is emitted."""
+    """Criterion 3 (as changed by Stage 5, spec 31 §Stage 5): a config with
+    no `pipeline` section loads with W_SPEND_ROUTE_MISSES_INSTRUMENT. Its
+    Pops onboard; the instrument holds no balance, so its share of wallet is
+    zero and no Spend is addressed to the channel at all: every need is
+    absorbed by MAL out of own funds. Nothing is recorded on the route and
+    no intent event is emitted."""
     data = _yaml_data()
     del data["pipeline"]
     for v in data["world"]["vendor_agents"]:
@@ -380,7 +401,8 @@ async def test_no_pipeline_section_pops_onboard_and_never_spend(tmp_path):
             p.pop("pipeline_profile_id", None)
             p.pop("pipeline_role_bindings", None)
             p.pop("balance_container_ref", None)
-    _pop(data)["product_links"][0]["daily_load"] = 0.0
+    _pop(data)["product_links"][0].update({"daily_load": 0.0, "opening_balance": 0.0})
+    _pop(data)["own_funds"] = {"opening_amount": 10.0, "daily_income": 0.0}
     path = _write_tmp(tmp_path, data)
     cfg, warns = load_config(path)
     assert "W_SPEND_ROUTE_MISSES_INSTRUMENT" in {w.code for w in warns}
@@ -388,17 +410,16 @@ async def test_no_pipeline_section_pops_onboard_and_never_spend(tmp_path):
     eng = _engine_for(path)
     events = await _run_ticks(eng, 1)
     assert any(o["status"] == "accepted" for o in _outcomes_all(events, "Onboard"))
-    spends = _outcomes(events, "Spend")
-    assert spends and spends[0]["status"] == "failure"
-    assert spends[0]["reason_code"] == "INSTRUMENT_NOT_ON_ROUTE"
-    assert spends[0]["vendor_id"] == CHANNEL[0] and spends[0]["product_id"] == CHANNEL[1]
-    assert _outcomes(events, "Return") == []
+    assert _outcomes(events, "Spend") == [] and _outcomes(events, "Return") == []
+    absorbed = _outcomes_all(events, "Absorb")
+    assert absorbed and all(o["vendor_id"] == "MAL" and o["status"] == "success" for o in absorbed)
     snap = eng.build_snapshot()
     channel = snap["vendors"][CHANNEL[0]]["products"][CHANNEL[1]]
     issuer = snap["vendors"][ISSUER[0]]["products"][ISSUER[1]]
     assert channel["successful_transact_count"] == 0 and channel["authorized_transact_count"] == 0
     assert issuer["successful_transact_count"] == 0
     assert issuer["onboarded_pop_count"] > 0
+    assert snap["pops"]["pop_main"]["mal_wallet_share"] == 1.0
     assert _intents(events) == [], "no executable pipeline: no intent events"
 
 
@@ -537,9 +558,9 @@ async def test_fixed_issuer_friction_scales_pop_result_path_and_events(tmp_path)
     eng = _engine_for(_write_tmp(tmp_path, data))
     events = await _run_ticks(eng, 1)
     pop = eng.model.pops["pop_main"]
-    onboarded = pop.products[ISSUER[0]][ISSUER[1]].onboarded_count
-    active = onboarded * pop.daily_active
-    n = active * pop.daily_transact_count
+    # Stage 5: demand is sized by pop_count, not by the onboarded stock.
+    active = pop.pop_count * pop.daily_active
+    n = active * _txn_rate(pop)
     a = active * pop.daily_transact_amount
     assert n > 0
     spend = _outcomes(events, "Spend")[0]
@@ -763,7 +784,7 @@ async def test_spend_share_splits_demand_across_accepting_channels(tmp_path):
     spends = {o["product_id"]: o for o in _outcomes(events, "Spend")}
     assert set(spends) == {"prod_card_acceptance", "prod_qr_acceptance"}
     pop = eng.model.pops["pop_main"]
-    active = pop.products[ISSUER[0]][ISSUER[1]].onboarded_count * pop.daily_active
+    active = pop.pop_count * pop.daily_active
     demand_amt = active * pop.daily_transact_amount
     assert abs(_amount(spends["prod_card_acceptance"]["successful_total_amount"]) - 0.6 * demand_amt) < 0.01
     assert abs(_amount(spends["prod_qr_acceptance"]["successful_total_amount"]) - 0.4 * demand_amt) < 0.01
@@ -783,7 +804,7 @@ async def test_channel_not_accepting_the_instrument_gets_nothing_and_share_is_no
     spends = {o["product_id"]: o for o in _outcomes(events, "Spend")}
     assert set(spends) == {"prod_card_acceptance"}
     pop = eng.model.pops["pop_main"]
-    active = pop.products[ISSUER[0]][ISSUER[1]].onboarded_count * pop.daily_active
+    active = pop.pop_count * pop.daily_active
     demand_amt = active * pop.daily_transact_amount
     assert abs(_amount(spends["prod_card_acceptance"]["successful_total_amount"]) - 0.6 * demand_amt) < 0.01
     assert eng.build_snapshot()["vendors"]["vendor_qr_row"]["products"]["prod_qr_acceptance"][

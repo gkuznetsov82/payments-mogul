@@ -64,8 +64,18 @@ STAGE2_WARNING_CODES = {"W_SPEND_ROUTE_MISSES_INSTRUMENT", "W_CLEARING_ROUTE_MIS
 
 # ---------------------------------------------------------------- helpers
 
+# Stage 5 (handoff 81): spend is one root per spending need. The Stage 2
+# tests reason about one Spend and one Return per tick and channel, so
+# pop_main declares a single need whose avg_ticket (22.5 / 1.2) keeps the
+# Stage 2 count: demand count = pop_count x daily_active x 1.2.
+ONE_NEED = {"geography": "domestic", "category": "grocery", "presence": "in_person",
+            "share": 1.0, "avg_ticket": 18.75}
+
+
 def _fixture_data() -> dict:
-    return pyyaml.safe_load(FIXTURE.read_text(encoding="utf-8"))
+    data = pyyaml.safe_load(FIXTURE.read_text(encoding="utf-8"))
+    _pop(data)["spending_needs"] = [dict(ONE_NEED)]
+    return data
 
 
 def _vendor(data: dict, vendor_id: str) -> dict:
@@ -182,10 +192,12 @@ def _issuer(eng: SimulationEngine):
 
 
 def _demand(eng: SimulationEngine, pop_id: str = "pop_main") -> tuple[float, float]:
-    """Spend demand (count, amount) of the Pop for the next tick."""
+    """Spend demand (count, amount) of the Pop for the next tick. Stage 5:
+    sized by pop_count; the count is the amount over the need's avg_ticket."""
     pop = eng.model.pops[pop_id]
-    active = pop.products[ISSUER[0]][ISSUER[1]].onboarded_count * pop.daily_active
-    return active * pop.daily_transact_count, active * pop.daily_transact_amount
+    active = pop.pop_count * pop.daily_active
+    amount = active * pop.daily_transact_amount
+    return amount / pop.spending_needs[0].avg_ticket, amount
 
 
 # ================================================================ config and validation (1-4)
@@ -548,9 +560,11 @@ async def test_capture_rate_zero_releases_hold_and_runs_nothing(tmp_path):
     for key in ROUTE:
         assert _product_snap(eng, key)["successful_transact_count"] == 0
     spend2 = _outcomes(events2, "Spend", tick=2)[0]
-    # Only tick 2's hold remains: tick 1's was released in full by the zero clearing.
+    # Only tick 2's hold remains: tick 1's was released in full by the zero
+    # clearing (Stage 5 demand is sized by pop_count, so the two holds are
+    # equal in amount; the open authorization proves which one it is).
     assert abs(_issuer(eng).held_amount - _amount(spend2["successful_total_amount"])) < 0.01
-    assert abs(_issuer(eng).held_amount - held_t1) > 0.01
+    assert abs(_issuer(eng).held_amount - held_t1) < 0.01
     assert [a.ctx.root_tick_id for a in _channel(eng).open_authorizations] == [2]
 
 

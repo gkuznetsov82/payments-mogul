@@ -6,6 +6,179 @@ a stage is not delivered while any audit check fails.
 
 ---
 
+## ADR-0005 Stage 5 — Share of wallet
+
+**Handoff:** `docs/spec/81-share-of-wallet-stage5-handoff.md` (ADR-0005 decisions 7 and
+31–44; 32–44 reviewed by the owner 2026-12-26, 44 accepted 2026-12-26).
+**Delivered:** 2026-12-26.
+
+### What changed
+
+- **Multi-provider onboarding** (decision 7, end state). A Pop can be fully
+  onboarded to several instruments at once; `Onboard` requests are limited per
+  link to `pop_count − onboarded_count`. Exclusive onboarding, `MAL` mass and
+  `E_ONBOARDED_TOTAL_INVALID` are gone. Rejected mass is not offboarded: it
+  stays outside `onboarded_count` and may apply again (decision 36).
+- **Active and dormant stocks** (decision 35). Per link, `onboarded_count =
+  active_count + dormant_count`; `daily_attrition` moves active mass to
+  dormant once per tick, after `Withdraw`. Only active mass loads, spends and
+  withdraws; a link with no active mass receives no spend and keeps its
+  balance. `E_ATTRITION_OUT_OF_RANGE` guards the rate.
+- **Spending needs** (decision 32). `world.pops[].spending_needs[]` is
+  required (`geography`, `category`, `presence`, `share`, `avg_ticket`; shares
+  sum to 1, `E_SPENDING_NEEDS_INVALID`). Per need, amount = `pop_count ×
+  daily_active × daily_transact_amount × share` and count = amount /
+  `avg_ticket`; `daily_transact_count` is retired. Demand is sized by
+  `pop_count`, not by the onboarded stock.
+- **Share of wallet** (decision 31, amended). After the Load pass the Pop
+  reads `B_i` (available balance at each instrument with active mass) and
+  `F` (own funds less unpaid demands of which it is debtor); `W = Σ B_i + F`.
+  Each need is split `B_i / W` per instrument and `F / W` to `MAL`, so the
+  category mix of every need is preserved on every instrument. `W = 0`
+  spends nothing. An instrument's slice goes to the known channels whose
+  `served_needs` match the need and that accept the instrument, split by
+  `spend_share`; `Return` follows accepted `Spend` of the same need. A need
+  no channel serves goes wholly to `MAL` (decision 33, `W_NEED_UNSERVED`).
+  `MAL` absorbs `min(its total, F)`, count scaled by the same factor; each
+  piece is one `Absorb` outcome carrying the need when it is one.
+- **Merchant coding** (decision 34). A `SinkChannelProduct` declares
+  `served_needs[]` and a `coding_table` with a `default` entry
+  (`E_CHANNEL_NEEDS_INVALID`). The channel writes `mcc` and `threeds_rate` on
+  the intent context from the need's category and every later hop copies
+  them; the Pop's outcome does not carry them and no fee reads them yet. No
+  draw is made for 3DS.
+- **The Pop and `MAL` are settlement parties** (decisions 37 and 42). Every
+  Pop has one built-in own-funds container, credited by the opening amount and
+  by income from outside the model, and one built-in payment policy; `MAL`
+  has one built-in sink container. `ctx.pop` resolves to the Pop of an
+  intent or demand. `ctx.pop.own_funds` is retired and rejected anywhere
+  (`E_POP_FUNDS_REF_INVALID`).
+- **`Load` settles through the rail** (decisions 38, 39, 44). The Pop
+  addresses the `Load` to the instrument's bound `funding_rail_product`
+  (`E_FUNDING_RAIL_UNBOUND` without it); the rail is the origin, the
+  instrument is in the context, the rail bills the issuer. An accepted `Load`
+  accrues `sd_load_pop_to_rail` (creditor rail, debtor `ctx.pop`); when it is
+  paid, `sd_load_rail_to_issuer` (declared at the issuer, trigger
+  `sd_load_pop_to_rail`) accrues; when that is paid, the issuer's
+  asset-transfer rule triggered by `sd_load_rail_to_issuer` credits the Pop's
+  customer-funds row from its settlement container. Nothing credits a balance
+  before the rail has paid. The stand-in rail settles `same_day`: the
+  post-step pass repeats invoice emission and autopay until a round pays
+  nothing, so both legs settle in the tick of the load and the load is
+  spendable from the next tick. `Spend` reads the balance as it stands.
+- **`Withdraw` settles issuer → rail → Pop** (decisions 40 and 41). The
+  issuer accrues `sd_withdraw_issuer_to_rail` on an accepted `Withdraw` and
+  forwards the payout leg on which the rail bills `fee_funding_rail_withdraw`;
+  when the issuer has paid, its rule debits the customer-funds row and the
+  rail's `sd_withdraw_rail_to_pop` (trigger `sd_withdraw_issuer_to_rail`)
+  accrues; when the rail has paid, own funds rise.
+- **`MAL` absorption is a demand** (decision 42): the built-in `sd_mal_absorb`
+  (creditor `MAL`, debtor the Pop), paid from own funds into `MAL`'s sink
+  container in the same pass. `MAL` stays off every route.
+- **Reserved own funds** (decision 43). An unpaid demand of which the Pop is
+  debtor reserves that amount: the loads of a tick are scaled to the
+  unreserved own funds, and `F` in the wallet split excludes it.
+- **Validation** (spec 50 §Stage 5): `E_SPENDING_NEEDS_INVALID`,
+  `E_CHANNEL_NEEDS_INVALID`, `E_ATTRITION_OUT_OF_RANGE`,
+  `E_POP_FUNDS_REF_INVALID` (extended), `E_POP_SETTLEMENT_INVALID`,
+  `E_FUNDING_RAIL_UNBOUND`, `E_OPENING_CASH_SHORT`; `W_NEED_UNSERVED`;
+  `W_BALANCE_NOT_FUNDED` now looks for a rule triggered by
+  `sd_load_rail_to_issuer`. A settlement demand id is a valid trigger of a
+  later demand in any profile and of an asset-transfer rule.
+- **Conservation** (spec 32): every tick, Δ(every container, Pop own-funds
+  and `MAL` containers included) = income.
+- **Events and snapshots** (spec 52 §Stage 5): Pop entries lose `mal_count`
+  and gain `wallet_funds_total`, `mal_wallet_share` and, per link,
+  `wallet_share`, `active_count`, `dormant_count`, `daily_attrition`;
+  `transaction_intent_event` for a `Spend` / `Return` carries `geography`,
+  `category`, `presence` and, from the channel onward, `mcc`, `threeds_rate`;
+  `settlement_demand_event` carries `pop_id`; `Load` outcomes name the rail;
+  the `mal` snapshot object carries `container_balance` and no population
+  fields; channel snapshots list `served_needs`. The containers payload lists
+  the Pop and `MAL` containers with their party as `agent_id`.
+- **TUI** (spec 60 §View A, Stage 5): the Pop block shows `wallet=`,
+  `mal_share=` and, per instrument, `active=`, `dormant=`, `share=`; the
+  `MAL` row shows no population and a `sink_balance=`; a spend line in the
+  pipeline log shows `need=category/presence/geography` and `mcc=` once
+  coded; a `Load` outcome line names the rail (`at=vendor/product`).
+- **Configs.** `configs/prototype_v3_runtime_example.yaml`: a second issuer
+  (Vendor Beta) on the same scheme, processor and rail; four spending needs,
+  the overseas travel need served by no channel; `served_needs` and a
+  `coding_table` on the merchant channel; the Stage 5 demands at the rail and
+  the issuer profile; `daily_attrition` on both links. From a cold start both
+  cards and `MAL` receive spend from tick 2 and each need keeps its mix.
+  `tests/fixtures/v3_pipeline_full.yaml`: the same demands and coding; the
+  Pops start with settled opening balances and no own funds, so the Stage 1
+  and 2 tests keep their quantities (each pop_main need has `avg_ticket`
+  22.5 / 1.2). `prototype_v0.yaml` and the v2 example gain one need each.
+
+### Implementation choices worth knowing
+
+- The built-in containers share the `ContainerBalanceStore`, keyed by the
+  party's id as `product_id` (`pop_own_funds`, `mal_sink_container`). The
+  Pop's `own_funds` is a property over the store; income is an immediate
+  adjustment, not a transfer event.
+- Demand-triggered items run at the products of the accruing chain (its
+  instrument, origin, issuing product and the products bound in the
+  instrument's `entity_roles`), with the chain's intent context, so two
+  issuers on one rail never run each other's follow-ups. Opposite demands
+  that net to zero in one invoice are treated as settled: their follow-ups
+  run at emission.
+- A key re-emitted on the same date (a same-day follow-up) gets an invoice
+  id suffix `_rN`. The settlement pass is capped at 64 rounds and emits an
+  operator message if it hits the cap.
+- The `Load` request count is `active_count × daily_load`; the target gap is
+  sized by `onboarded_count` (spec 31 §Stage 5, "onboarded_count still sizes
+  the Load target"). A Pop skips a `Load` for an instrument with no balance
+  container or no bound rail.
+- A short balance is served in need order, not apportioned across needs
+  (ADR-0005 known simplification): later needs of the tick decline with
+  `INSUFFICIENT_BALANCE` while earlier ones pass in full.
+- Criterion 13 of the handoff ("raising one instrument's target lowers the
+  other instrument's share") holds when own funds are modest next to the
+  balances. With large unloaded own funds the higher target drains `F`
+  faster than it raises `W`, and the other card's share of realised spend
+  can edge up while `MAL`'s falls. The split is `B_i / W` as decision 31
+  states; the test uses a world where `F` is small.
+
+### Retired (no flag, no fallback)
+
+- Exclusive onboarding and `MAL` mass (`GenericPop.mal_count`,
+  `resolved_share`, the onboard limit by `MAL` mass, `E_ONBOARDED_TOTAL_INVALID`,
+  the snapshot `mal_count`, `pop_count`, `population_share` fields).
+- The Stage 4 load limit and `MAL` limit; the per-instrument spend demand
+  from `onboarded_count`; the single `daily_transact_count` /
+  `daily_transact_amount` demand.
+- `ctx.pop.own_funds`, the `_OwnFundsEndpoint`, and every asset-transfer rule
+  that named it; the rule that an accepted `Load` credits the balance in the
+  same `Transact()`; `Load` routed through the issuer (`Load-Funding`).
+- `MAL` absorption that reduced own funds with no settlement demand.
+- Tests asserting any of the above: `tests/test_market_at_large.py` keeps
+  only the `MAL` contracts that survive Stage 5; the Stage 1–3 files were
+  migrated to one spending need per world, `pop_count`-sized demand and the
+  rail-settled `Load`.
+
+### Known Stage 5 simplifications (from ADR-0005 §Consequences)
+
+- Funding is same-day over one stand-in rail; a short balance is served in
+  need order; the instrument balance is one stock per Pop segment; `MAL` has
+  no attractiveness model; no offboarding and no resurrection of dormant mass;
+  MCC and 3DS are carried, not priced.
+
+### Agency Boundary Audit (ADR-0003)
+
+| # | Check | Result | Evidence |
+|---|---|---|---|
+| 1 | **Static boundary**: no pipeline module contains intent-generation behavior rules (ratios, synthetic intent creation, behavior branching). | Pass | Spending needs, the wallet split, attrition and the `MAL` pieces live in `engine/agents/pop.py`. `engine/pipeline/executor.py` gained settlement mechanics only (parties, demand-triggered items, the repeating pass); it creates no intent and reads no Pop behaviour knob (`tests/test_share_of_wallet.py::test_unmatched_need_is_absorbed_in_full_and_never_enters_the_pipeline`, `::test_mal_absorption_is_a_settlement_demand_paid_from_own_funds`). |
+| 2 | **Contract**: Pop contract sections remain the sole authority for intent generation. | Pass | `31-agents.md` §Stage 5 §GenericPop defines needs, the split, the Load pass and attrition; the channel's `coding_table` is transport metadata (decision 34), applied in `PipelineExecutor.route_root` after the Pop has decided the spend; `MAL` adjudicates nothing. |
+| 3 | **Config**: behavior-generation knobs sit under Pop config; pipeline config carries no behavior coefficients. | Pass | `spending_needs[]`, `daily_attrition`, `load_target_amount`, `daily_load`, `daily_withdraw`, `own_funds` are Pop / link config. `served_needs` and `coding_table` are channel product config and select or label, never size, a spend. Profiles gained settlement demands and transfer triggers only (`::test_pop_outcome_and_fees_do_not_depend_on_coding`). |
+| 4 | **Test**: tests demonstrate Pop-originated intent generation and pipeline non-generation. | Pass | `::test_need_requested_amount_and_count`, `::test_funds_split_30_70_keeps_each_need_mix_on_both_instruments`, `::test_mal_receives_its_funds_share_of_every_matched_need`, `::test_return_follows_accepted_spend_of_the_same_need`, `::test_load_is_not_spendable_in_its_own_tick`. |
+| 5 | **Regression**: no new event implies pipeline-authored economic intent creation. | Pass | Every `transaction_intent_event` still carries one of the five Pop root kinds; the new settlement events (`sd_load_*`, `sd_withdraw_*`, `sd_mal_absorb`) are consequences of accepted roots, carry the Pop of their chain and create no spend (`::test_load_settles_pop_to_rail_then_rail_to_issuer_then_credits_the_row`, `::test_withdraw_chain_issuer_to_rail_then_rail_to_pop`, `::test_snapshots_and_events_carry_stage5_fields`). |
+
+Full suite at delivery: 480 passed.
+
+---
+
 ## ADR-0005 Stage 4 — Market At Large
 
 **Handoff:** `docs/spec/80-market-at-large-stage4-handoff.md` (ADR-0005 decisions 6, 7,

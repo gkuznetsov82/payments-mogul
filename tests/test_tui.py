@@ -2382,10 +2382,11 @@ async def test_tui_view_a_shows_stage3_additions_and_accounts_rows_per_pop():
 
 @pytest.mark.asyncio
 async def test_tui_view_a_shows_mal_row_apart_from_the_roster_and_not_as_a_target():
-    """Spec 60 §View A additions, Stage 4 (handoff 80 criteria 14 and 22): a
+    """Spec 60 §View A additions, Stages 4 and 5 (handoff 81 criterion 33): a
     MAL (Market At Large) row is shown apart from the vendor roster with its
-    population share and absorbed spend; it has no gates, is not a command
-    target, and the Pop block shows the population on MAL."""
+    absorbed spend and sink balance, and no population share; it has no gates
+    and is not a command target. The Pop block shows share of wallet per
+    instrument and for MAL, and active and dormant counts per instrument."""
     from textual.widgets import Static
     app = MogulApp(base_url="http://127.0.0.1:0")
     async with app.run_test(size=(160, 40)) as pilot:
@@ -2413,17 +2414,20 @@ async def test_tui_view_a_shows_mal_row_apart_from_the_roster_and_not_as_a_targe
             "pops": {
                 "pop_main": {
                     "pop_id": "pop_main", "pop_label": "Main Pop Segment", "pop_count": 10000,
-                    "mal_count": 8766,
                     "own_funds": {"amount": "2597124.90", "currency": "USD"},
                     "daily_income": {"amount": "30.00", "currency": "USD"},
+                    "wallet_funds_total": {"amount": "2687124.90", "currency": "USD"},
+                    "mal_wallet_share": 0.9665,
                     "product_links": [{
                         "vendor_id": "vendor_alpha", "product_id": "prod_prepaid_alpha",
                         "known": True, "onboarded_count": 1234,
+                        "active_count": 1200, "dormant_count": 34,
                         "instrument_balance": {"amount": "99000.00", "currency": "USD"},
                         "available_balance": {"amount": "90000.00", "currency": "USD"},
                         "held_amount": {"amount": "9000.00", "currency": "USD"},
                         "load_target_amount": {"amount": "100.00", "currency": "USD"},
-                        "daily_load": 0.25, "daily_withdraw": 0.0,
+                        "daily_load": 0.25, "daily_withdraw": 0.0, "daily_attrition": 0.01,
+                        "wallet_share": 0.0335,
                     }],
                     "channel_links": [],
                 },
@@ -2434,7 +2438,7 @@ async def test_tui_view_a_shows_mal_row_apart_from_the_roster_and_not_as_a_targe
                 "absorbed_amount": {"amount": "247900.37", "currency": "USD"},
                 "tick_absorbed_txn_count": 4208,
                 "tick_absorbed_amount": {"amount": "78895.10", "currency": "USD"},
-                "mal_count": 8766, "pop_count": 10000, "population_share": 0.8766,
+                "container_balance": {"amount": "247900.37", "currency": "USD"},
                 "pops": {"pop_main": {"absorbed_txn_count": 13221,
                                       "absorbed_amount": {"amount": "247900.37", "currency": "USD"}}},
             },
@@ -2444,15 +2448,18 @@ async def test_tui_view_a_shows_mal_row_apart_from_the_roster_and_not_as_a_targe
         await pilot.pause()
         vendors = str(app.query_one("#vendor-info", Static).render())
         assert "Market At Large (MAL)" in vendors
-        assert "population=8,766/10,000 (87.7%)" in vendors
+        assert "population=" not in vendors, "Stage 5: the MAL row shows no population share"
         assert "absorbed=13,221/247,900.37 USD" in vendors
         assert "tick=4,208/78,895.10 USD" in vendors
+        assert "sink_balance=247,900.37 USD" in vendors
         assert "no gates" in vendors
         # Apart from the roster: the MAL row comes after the last vendor, separated by a blank line.
         assert vendors.index("Alpha Prepaid Card") < vendors.index("Market At Large")
         assert "\n\n" in vendors
         pops = str(app.query_one("#pop-info", Static).render())
-        assert "on_mal=8,766" in pops
+        assert "on_mal" not in pops
+        assert "mal_share=96.7%" in pops and "wallet=2,687,124.90 USD" in pops
+        assert "active=1,200" in pops and "dormant=34" in pops and "share=3.4%" in pops
         # Criterion 14: MAL is in no command target list.
         assert all(vid != "MAL" for vid, _, _ in app._agent_targets)
         assert app._agent_targets == [("vendor_alpha", "prod_prepaid_alpha", "Alpha / Alpha Prepaid Card")]

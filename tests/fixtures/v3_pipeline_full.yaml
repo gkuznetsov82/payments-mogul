@@ -1,11 +1,20 @@
 config_version: "v0"
 
-# Hermetic pipeline test fixture: ADR-0005 Stage 2 topology with no pacing,
+# Hermetic pipeline test fixture: ADR-0005 Stage 5 topology with no pacing,
 # zero friction and distinct invoice issue vs payment due dates. Two channels
 # share one profile that carries all six channel message entries:
 #   pop_main --Spend / Return--> card channel (dual_message, capture_delay_days 1)
 #   pop_qr   --Spend / Return--> QR channel   (single_message)
-# Both route Channel --> Acquirer --> Scheme --> Processor --> Issuer.
+# Both route Channel --> Acquirer --> Scheme --> Processor --> Issuer. Loads go
+# to the funding rail and settle rail -> issuer; withdrawals settle issuer ->
+# rail -> Pop (spec 33 §Stage 5).
+#
+# Both Pops start with NO own funds and an ample settled opening balance on
+# the card, so that every spending need flows through the instrument (share
+# of wallet 1.0) and the quantities of the Stage 1 and Stage 2 tests stay
+# exact: each pop_main need has avg_ticket 18.75 = 22.5 / 1.2, so the count
+# over its needs is active x 1.2 as before. Tests that exercise own funds,
+# loads and MAL set `own_funds` and `opening_balance` themselves.
 
 scenario:
   id: "prototype_vendor_pop_v1"
@@ -330,12 +339,15 @@ pipeline:
       settlement_payment_policies: []
       ledger_value_container_map: []
 
-    # Funding rail (Rest-of-World sink, Stage 3). Terminal for the funding and
-    # payout legs; bills the issuer per load through ctx.instrument. The money
-    # itself moves same-day between the Pop's own funds and its balance at the
-    # issuer and does not rest here (ADR-0005 decision 28).
+    # Funding rail (Rest-of-World sink, Stage 5): the Pop addresses its Load
+    # here and pays the rail (sd_load_pop_to_rail); the rail then pays the
+    # issuer (sd_load_rail_to_issuer, declared at the issuer). On a Withdraw
+    # the rail bills the issuer on the payout leg and pays the Pop once the
+    # issuer has paid it (sd_withdraw_rail_to_pop). Same-day dates.
     - pipeline_profile_id: "funding_rail_pipeline"
-      transaction_intents: []
+      transaction_intents:
+        - intent_id: "Load"
+          destinations: []
       ledger_construction:
         - ledger_ref: "rail_fee_receivable"
           path_pattern: "[Receivables][{self_product}][From-{ctx.instrument}]"
@@ -354,7 +366,7 @@ pipeline:
         - sequence_id: "funding_rail_fee_sequence"
           fees:
             - fee_id: "fee_funding_rail_load"
-              trigger_ids: ["Load-Funding"]
+              trigger_ids: ["Load"]
               beneficiary_role: "self_agent"
               beneficiary_product_role: "self_product"
               payer_role: "ctx.instrument"
@@ -368,27 +380,56 @@ pipeline:
               count_cost:
                 amount: 0.10
                 currency: "USD"
-      settlement_demand_sequences: []
-      settlement_payment_policies: []
+            - fee_id: "fee_funding_rail_withdraw"
+              trigger_ids: ["Withdraw-Payout"]
+              beneficiary_role: "self_agent"
+              beneficiary_product_role: "self_product"
+              payer_role: "ctx.instrument"
+              invoice_issue_date_policy: "next_month_day_plus_x"
+              invoice_issue_date_offset_days: 0
+              payment_due_date_policy: "next_month_day_plus_x"
+              payment_due_date_offset_days: 5
+              settlement_value_date_policy: "next_month_day_plus_x"
+              settlement_value_date_offset_days: 5
+              settlement_trigger_event: "invoice_transaction_event"
+              count_cost:
+                amount: 0.15
+                currency: "USD"
+      settlement_demand_sequences:
+        - sequence_id: "funding_rail_settlement_sequence"
+          settlement_demands:
+            - settlement_demand_id: "sd_load_pop_to_rail"
+              trigger_ids: ["Load"]
+              creditor_role: "self_agent"
+              debtor_role: "ctx.pop"
+              invoice_category: "settlement_demand"
+              invoice_issue_date_policy: "same_day"
+              invoice_issue_date_offset_days: 0
+              payment_due_date_policy: "same_day"
+              payment_due_date_offset_days: 0
+              amount_percentage: 1.0
+            - settlement_demand_id: "sd_withdraw_rail_to_pop"
+              trigger_ids: ["sd_withdraw_issuer_to_rail"]
+              creditor_role: "ctx.pop"
+              debtor_role: "self_agent"
+              invoice_category: "settlement_demand"
+              invoice_issue_date_policy: "same_day"
+              invoice_issue_date_offset_days: 0
+              payment_due_date_policy: "same_day"
+              payment_due_date_offset_days: 0
+              amount_percentage: 1.0
+      settlement_payment_policies:
+        - applies_to_category: "settlement_demand"
+          source_container_ref: "rail_settlement_container"
+          auto_pay_enabled: true
+          hold_default: false
       ledger_value_container_map: []
 
-    # Issuer (Vendor Alpha). Terminal for spend; routes Load / Withdraw to the
-    # funding rail and Onboard to the processor (Stage 3).
+    # Issuer (Vendor Alpha). Terminal for spend; routes Withdraw to the
+    # funding rail and Onboard to the processor. Stage 5: the customer-funds
+    # row moves on the funding settlement demands, not on the Load intent.
     - pipeline_profile_id: "prepaid_card_pipeline"
       transaction_intents:
-        # Stage 3 issuer-directed roots (spec 33 §Stage 3): Load and Withdraw
-        # hand one synchronous leg to the funding rail; Onboard hands the
-        # card-issue leg to the processor. Spend reaches this product from the
-        # processor and is terminal here.
-        - intent_id: "Load"
-          destinations:
-            - destination_role: "funding_rail_product"
-              outgoing_intent_id: "Load-Funding"
-              value_date_policy: "same_day"
-              value_date_offset_days: 0
-              amount_basis: "transaction_intent_amount"
-              currency_mode: "inherit"
-              routing_completion_mode: "synchronous"
         - intent_id: "Withdraw"
           destinations:
             - destination_role: "funding_rail_product"
@@ -430,17 +471,16 @@ pipeline:
         - container_ref: "settlement_funds_container"
           path_pattern: "[Container][{product_role}][Settlement]"
       asset_transfer_rules:
-        # Stage 3 (spec 33 §Money movements at the issuer): Load moves the
-        # Pop's own funds into its balance; Withdraw moves them back. Both are
-        # same-day and all-or-nothing; own funds never go below zero.
-        - trigger_id: "Load"
-          source_container_ref: "ctx.pop.own_funds"
+        # Stage 5 (spec 33 §Stage 5): credit the Pop's row when the rail has
+        # paid the issuer; debit it when the issuer has paid the rail.
+        - trigger_id: "sd_load_rail_to_issuer"
+          source_container_ref: "settlement_funds_container"
           destination_container_ref: "customer_funds_container"
           amount_basis: "transaction_intent_amount"
           value_date_policy: "same_day"
-        - trigger_id: "Withdraw"
+        - trigger_id: "sd_withdraw_issuer_to_rail"
           source_container_ref: "customer_funds_container"
-          destination_container_ref: "ctx.pop.own_funds"
+          destination_container_ref: "settlement_funds_container"
           amount_basis: "transaction_intent_amount"
           value_date_policy: "same_day"
         - trigger_id: "Purchase-Clearing-Issuer"
@@ -472,7 +512,29 @@ pipeline:
               settlement_value_date_offset_days: 0
               settlement_trigger_event: "invoice_transaction_event"
               amount_percentage: 0.02
-      settlement_demand_sequences: []
+      settlement_demand_sequences:
+        - sequence_id: "issuer_funding_settlement_sequence"
+          settlement_demands:
+            - settlement_demand_id: "sd_load_rail_to_issuer"
+              trigger_ids: ["sd_load_pop_to_rail"]
+              creditor_role: "self_agent"
+              debtor_role: "funding_rail_product"
+              invoice_category: "settlement_demand"
+              invoice_issue_date_policy: "same_day"
+              invoice_issue_date_offset_days: 0
+              payment_due_date_policy: "same_day"
+              payment_due_date_offset_days: 0
+              amount_percentage: 1.0
+            - settlement_demand_id: "sd_withdraw_issuer_to_rail"
+              trigger_ids: ["Withdraw"]
+              creditor_role: "funding_rail_product"
+              debtor_role: "self_agent"
+              invoice_category: "settlement_demand"
+              invoice_issue_date_policy: "same_day"
+              invoice_issue_date_offset_days: 0
+              payment_due_date_policy: "same_day"
+              payment_due_date_offset_days: 0
+              amount_percentage: 1.0
       settlement_payment_policies:
         - applies_to_category: "fee"
           source_container_ref: "settlement_funds_container"
@@ -516,8 +578,9 @@ world:
               cardholder_counterparty: { agent_id: "vendor_alpha" }
             default_product_role: "product_role"
             value_container_balances:
+              # Covers the settled opening balances of both Pops (E_OPENING_CASH_SHORT).
               - container_ref: "settlement_funds_container"
-                opening_amount: 1000000.00
+                opening_amount: 10000000.00
                 currency: "USD"
     - vendor_id: "vendor_merchants_row"
       vendor_label: "Card-Accepting Merchants (RoTW)"
@@ -530,6 +593,15 @@ world:
           message_pattern: "dual_message"
           capture_delay_days: 1
           capture_rate: 1.0
+          served_needs:
+            - { geography: "domestic", category: "grocery", presence: "in_person" }
+            - { geography: "domestic", category: "fnb", presence: "in_person" }
+            - { geography: "domestic", category: "shopping", presence: "e_com" }
+          coding_table:
+            grocery: { mcc: "5411", threeds_rate: 0.0 }
+            fnb: { mcc: "5812", threeds_rate: 0.0 }
+            shopping: { mcc: "5999", threeds_rate: 0.6 }
+            default: { mcc: "5999", threeds_rate: 0.2 }
           pipeline_profile_id: "card_acceptance_pipeline"
           pipeline_role_bindings:
             entity_roles:
@@ -546,6 +618,13 @@ world:
           product_class: "SinkChannelProduct"
           accepted_instrument_classes: ["RetailPayment-Card-Prepaid"]
           message_pattern: "single_message"
+          served_needs:
+            - { geography: "domestic", category: "grocery", presence: "in_person" }
+            - { geography: "domestic", category: "fnb", presence: "in_person" }
+            - { geography: "domestic", category: "shopping", presence: "e_com" }
+          coding_table:
+            grocery: { mcc: "5411", threeds_rate: 0.0 }
+            default: { mcc: "5999", threeds_rate: 0.1 }
           pipeline_profile_id: "card_acceptance_pipeline"
           pipeline_role_bindings:
             entity_roles:
@@ -612,17 +691,22 @@ world:
       pop_count: 10000
       daily_onboard: 0.05
       daily_active: 0.40
-      daily_transact_count: 1.2
       daily_transact_amount:
         amount: 22.5
         currency: "USD"
       # ADR-0003 §3 + spec 31 §Pop config: Pop owns Return generation.
       refund_to_purchase_ratio: 0.01
-      # Stage 3: generous own funds and a full daily load, so that spend is
-      # not balance-limited unless a test makes it so.
+      # Stage 5: three needs, all served by the card channel, each with
+      # avg_ticket 18.75 so the need counts sum to active x 1.2.
+      spending_needs:
+        - { geography: "domestic", category: "grocery", presence: "in_person", share: 0.5, avg_ticket: 18.75 }
+        - { geography: "domestic", category: "fnb", presence: "in_person", share: 0.3, avg_ticket: 18.75 }
+        - { geography: "domestic", category: "shopping", presence: "e_com", share: 0.2, avg_ticket: 18.75 }
+      # No own funds: the whole wallet is the settled card balance below, so
+      # spend reaches the instrument in full and nothing goes to MAL.
       own_funds:
-        opening_amount: 1000.00
-        daily_income: 50.00
+        opening_amount: 0.0
+        daily_income: 0.0
       product_links:
         - vendor_id: "vendor_alpha"
           product_id: "prod_prepaid_alpha"
@@ -631,7 +715,7 @@ world:
           load_target_amount: 100.00
           daily_load: 1.0
           daily_withdraw: 0.0
-          opening_balance: 0.0
+          opening_balance: 5000000.0
       channel_links:
         - vendor_id: "vendor_merchants_row"
           product_id: "prod_card_acceptance"
@@ -644,14 +728,16 @@ world:
       pop_count: 2000
       daily_onboard: 0.05
       daily_active: 0.40
-      daily_transact_count: 1.0
       daily_transact_amount:
         amount: 10.0
         currency: "USD"
       refund_to_purchase_ratio: 0.01
+      # One need, avg_ticket 10: the count is active x 1.0.
+      spending_needs:
+        - { geography: "domestic", category: "grocery", presence: "in_person", share: 1.0, avg_ticket: 10.0 }
       own_funds:
-        opening_amount: 500.00
-        daily_income: 20.00
+        opening_amount: 0.0
+        daily_income: 0.0
       product_links:
         - vendor_id: "vendor_alpha"
           product_id: "prod_prepaid_alpha"
@@ -660,7 +746,7 @@ world:
           load_target_amount: 50.00
           daily_load: 1.0
           daily_withdraw: 0.0
-          opening_balance: 0.0
+          opening_balance: 500000.0
       channel_links:
         - vendor_id: "vendor_qr_row"
           product_id: "prod_qr_acceptance"

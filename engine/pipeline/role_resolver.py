@@ -13,6 +13,9 @@ the intent being processed instead of from the bindings:
     ctx.instrument.<role>   <role> as bound in the instrument product's entity_roles
     ctx.upstream            the product that handed the intent to this product
     ctx.origin              the product that received the root from the Pop
+    ctx.pop                 the Pop of the intent, as a settlement party
+                            (ADR-0005 decision 37); `{ctx.pop}` in a path is
+                            the Pop's id
 
 A resolver is built per (product, intent) so the existing `resolve` /
 `expand_path` call sites need no extra argument.
@@ -41,8 +44,10 @@ _ROLE_NAME_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
 CTX_INSTRUMENT = "ctx.instrument"
 CTX_UPSTREAM = "ctx.upstream"
 CTX_ORIGIN = "ctx.origin"
-# Spec 33 §Stage 3: `{ctx.pop}` is a path placeholder (the Pop of the intent);
-# `ctx.pop.own_funds` is an asset-transfer endpoint. Neither is a party.
+# Spec 33 §Stage 3: `{ctx.pop}` is a path placeholder (the Pop of the intent).
+# Spec 33 §Stage 5: `ctx.pop` is also a settlement role, creditor or debtor of
+# a settlement demand. `ctx.pop.own_funds` is retired (spec 50 §Stage 5
+# `E_POP_FUNDS_REF_INVALID`) and is no longer a context reference.
 CTX_POP = CTX_POP_PLACEHOLDER
 CTX_POP_FUNDS = CTX_POP_OWN_FUNDS
 
@@ -68,8 +73,11 @@ def context_ref_error(ref: str) -> Optional[str]:
     begins with `ctx.` but is not an allowed context reference, else None."""
     if not is_context_ref(ref):
         return None
-    if ref in (CTX_INSTRUMENT, CTX_UPSTREAM, CTX_ORIGIN, CTX_POP, CTX_POP_FUNDS):
+    if ref in (CTX_INSTRUMENT, CTX_UPSTREAM, CTX_ORIGIN, CTX_POP):
         return None
+    if ref == CTX_POP_FUNDS:
+        return (f"'{ref}' is retired (ADR-0005 Stage 5): the Pop is a settlement party "
+                f"named '{CTX_POP}'")
     prefix = CTX_INSTRUMENT + "."
     if ref.startswith(prefix):
         role = ref[len(prefix):]
@@ -77,7 +85,7 @@ def context_ref_error(ref: str) -> Optional[str]:
             return None
         return f"'{ref}' is not a valid ctx.instrument.<role> reference"
     return (f"'{ref}' is not one of ctx.instrument, ctx.instrument.<role>, "
-            f"ctx.upstream, ctx.origin, ctx.pop, ctx.pop.own_funds")
+            f"ctx.upstream, ctx.origin, ctx.pop")
 
 
 def instrument_role_of(ref: str) -> Optional[str]:
@@ -161,16 +169,15 @@ class RoleResolver:
         err = context_ref_error(ref)
         if err is not None:
             raise ContextResolutionError(err)
-        if ref in (CTX_POP, CTX_POP_FUNDS):
-            raise ContextResolutionError(
-                f"{ref!r} is not a party reference: '{{ctx.pop}}' is a path placeholder and "
-                f"'ctx.pop.own_funds' an asset-transfer endpoint"
-            )
         ctx = self.ctx
         if ctx is None:
             raise ContextResolutionError(
                 f"context reference {ref!r} used where no intent context is available"
             )
+        if ref == CTX_POP:
+            # Spec 33 §Stage 5: the Pop as a settlement party. It owns no
+            # product; payments reach its built-in own-funds container.
+            return ResolvedRole(role=ref, agent_id=ctx.pop_id, product_id=None)
         if ref == CTX_INSTRUMENT:
             return ResolvedRole(role=ref, agent_id=ctx.instrument_vendor_id,
                                 product_id=ctx.instrument_product_id)

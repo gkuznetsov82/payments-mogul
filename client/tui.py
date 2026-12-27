@@ -920,9 +920,16 @@ class MogulApp(App):
                     f"txn={self._fmt_count(data.get('successful_txn_count', 0))} "
                     f"amt={self._fmt_amount(data.get('successful_total_amount', 0))}"
                 )
+            # Spec 60 §View A additions, Stage 5: a Load line names the funding
+            # rail it is addressed to; a spend line shows its need.
+            kind = data.get("intent_kind") or atype
+            target = (f" at={data.get('vendor_id')}/{data.get('product_id')}"
+                      if data.get("product_id") else "")
+            need = (f" need={data.get('category')}/{data.get('presence')}/{data.get('geography')}"
+                    if data.get("category") else "")
             self._log_line(
-                f"[{color}]{atype}[/] T{data.get('tick_id')} "
-                f"pop={data.get('pop_id')} {detail} [{data.get('reason_code')}]"
+                f"[{color}]{kind}[/] T{data.get('tick_id')} "
+                f"pop={data.get('pop_id')}{target}{need} {detail} [{data.get('reason_code')}]"
             )
         elif event_type == "tick_user_inputs_processed":
             n = data.get("command_count", 0)
@@ -937,6 +944,13 @@ class MogulApp(App):
             # clearing) tells a purchase authorization from its clearing.
             kind = data.get("message_kind")
             kind_tag = f" kind={kind}" if kind else ""
+            # Spec 60 §View A additions, Stage 5: a spend line shows category,
+            # presence and geography, and the MCC once the channel has coded it.
+            if data.get("category"):
+                kind_tag += (f" need={data.get('category')}/{data.get('presence')}/"
+                             f"{data.get('geography')}")
+            if data.get("mcc"):
+                kind_tag += f" mcc={data.get('mcc')} 3ds={data.get('threeds_rate')}"
             # Spec 33 §Transaction-intent log visibility: show original_incoming
             # and routed_outgoing distinctly, with shared root_intent_id column.
             if stage == "original_incoming":
@@ -1210,19 +1224,20 @@ class MogulApp(App):
         # Spec 60 §View A additions, Stage 4: the MAL (Market At Large) row is
         # shown apart from the vendor roster, with its population share and
         # absorbed spend. It has no gates and no drill-down.
+        # Spec 60 §View A additions, Stage 5: the row no longer shows a
+        # population share; MAL competes through share of wallet (shown per
+        # Pop) and holds what it absorbed in its sink container.
         mal = snap.get("mal")
         if mal:
-            share = float(mal.get("population_share", 0.0) or 0.0)
             vendor_lines.append("")
             vendor_lines.append(
                 f"[bold]{mal.get('mal_label', 'Market At Large')}[/] ({mal.get('mal_id', 'MAL')})  "
                 f"terminal sink, no gates  "
-                f"population={self._fmt_count(mal.get('mal_count', 0))}/"
-                f"{self._fmt_count(mal.get('pop_count', 0))} ({share * 100:.1f}%)  "
                 f"absorbed={self._fmt_count(mal.get('absorbed_txn_count', 0))}/"
                 f"{self._fmt_amount(mal.get('absorbed_amount', 0))}  "
                 f"tick={self._fmt_count(mal.get('tick_absorbed_txn_count', 0))}/"
-                f"{self._fmt_amount(mal.get('tick_absorbed_amount', 0))}"
+                f"{self._fmt_amount(mal.get('tick_absorbed_amount', 0))}  "
+                f"sink_balance={self._fmt_amount(mal.get('container_balance', 0))}"
             )
         self.query_one("#vendor-info", Static).update("\n".join(vendor_lines) or "No vendors")
 
@@ -1240,17 +1255,25 @@ class MogulApp(App):
                     f"(count={self._fmt_count(pdata['pop_count'])})")
             if "own_funds" in pdata:
                 head += f"  own_funds={self._fmt_amount(pdata['own_funds'])}"
-            if "mal_count" in pdata:
-                head += f"  on_mal={self._fmt_count(pdata['mal_count'])}"
+            # Spec 60 §View A additions, Stage 5: share of wallet for MAL.
+            if "mal_wallet_share" in pdata:
+                head += (f"  wallet={self._fmt_amount(pdata.get('wallet_funds_total', 0))}  "
+                         f"mal_share={float(pdata['mal_wallet_share'] or 0.0) * 100:.1f}%")
             pop_lines.append(head)
             for link in pdata.get("product_links", []):
                 if link["known"]:
                     line = (f"  → {link['vendor_id']}/{link['product_id']}  "
                             f"onboarded={self._fmt_count(link['onboarded_count'])}")
+                    # Stage 5: active and dormant counts, share of wallet.
+                    if "active_count" in link:
+                        line += (f"  active={self._fmt_count(link['active_count'])}  "
+                                 f"dormant={self._fmt_count(link.get('dormant_count', 0))}")
                     if "instrument_balance" in link:
                         line += (f"  balance={self._fmt_amount(link['instrument_balance'])}  "
                                  f"available={self._fmt_amount(link['available_balance'])}  "
                                  f"held={self._fmt_amount(link.get('held_amount', 0))}")
+                    if "wallet_share" in link:
+                        line += f"  share={float(link['wallet_share'] or 0.0) * 100:.1f}%"
                     pop_lines.append(line)
         self.query_one("#pop-info", Static).update("\n".join(pop_lines) or "No pops")
 

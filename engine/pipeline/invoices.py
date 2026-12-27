@@ -121,3 +121,6 @@ class SettlementDemandAccrual:
     invoice_issue_date: _date_t
     payment_due_date: _date_t
     status: str                     # "accrued"
+    # Spec 52 §Stage 5: the Pop of the chain that accrued the demand (the
+    # context the demand's follow-ups run in), None for demands with no Pop.
+    pop_id: Optional[str] = None

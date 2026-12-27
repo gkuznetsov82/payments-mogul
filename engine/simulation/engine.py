@@ -923,9 +923,10 @@ class SimulationEngine:
                     for key in list(p.keys()):
                         if key.endswith("_amount") and isinstance(p[key], (int, float)):
                             p[key] = self._amount_payload(p[key])
-            # Spec 52 §Stage 3 Pop fields: own funds and per-link balances.
+            # Spec 52 §Stage 3 / §Stage 5 Pop fields: own funds, the wallet
+            # total and per-link balances (shares stay floats).
             for pid, pop in snap.get("pops", {}).items():
-                for key in ("own_funds", "daily_income"):
+                for key in ("own_funds", "daily_income", "wallet_funds_total"):
                     if isinstance(pop.get(key), (int, float)):
                         pop[key] = self._amount_payload(pop[key])
                 for link in pop.get("product_links", []):
@@ -933,10 +934,10 @@ class SimulationEngine:
                                 "load_target_amount"):
                         if isinstance(link.get(key), (int, float)):
                             link[key] = self._amount_payload(link[key])
-            # Spec 52 §Stage 4 `mal` object: absorbed amounts, in total, for
-            # the tick and per Pop.
+            # Spec 52 §Stage 4 / §Stage 5 `mal` object: absorbed amounts, in
+            # total, for the tick and per Pop, and the sink container balance.
             mal = snap.get("mal", {})
-            for key in ("absorbed_amount", "tick_absorbed_amount"):
+            for key in ("absorbed_amount", "tick_absorbed_amount", "container_balance"):
                 if isinstance(mal.get(key), (int, float)):
                     mal[key] = self._amount_payload(mal[key])
             for row in mal.get("pops", {}).values():
@@ -956,6 +957,10 @@ class SimulationEngine:
                 if pid in vendor.products:
                     agent_id = vid
                     break
+            # Spec 33 §Stage 5: the built-in containers of a Pop and of MAL
+            # are owned by that party; their ids double as product ids.
+            if agent_id is None and (pid in self.model.pops or pid == self.model.mal.mal_id):
+                agent_id = pid
             containers_payload.append({
                 "agent_id": agent_id,
                 "product_id": pid,

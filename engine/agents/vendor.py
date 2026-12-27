@@ -18,6 +18,9 @@ from engine.pipeline.intents import IntentContext
 REASON_VENDOR_NOT_OPERATIONAL = "VENDOR_NOT_OPERATIONAL"
 REASON_PRODUCT_NOT_FOUND = "PRODUCT_NOT_FOUND"
 REASON_INSTRUMENT_NOT_FOUND = "INSTRUMENT_NOT_FOUND"
+# Spec 31 §Stage 5: a `Load` is addressed to the funding rail bound on the
+# instrument; a rail that is not that product refuses it.
+REASON_NOT_FUNDING_RAIL = "NOT_FUNDING_RAIL_OF_INSTRUMENT"
 
 
 class VendorAgent(mesa.Agent):
@@ -116,15 +119,18 @@ class VendorAgent(mesa.Agent):
         requested_pop_count: float,
         requested_txn_count: float,
         requested_total_amount: float,
+        need: tuple[str, str, str] | None = None,
     ) -> TransactDecisionResult:
-        """Spec 31 §VendorAgent (channel-directed), unchanged signature.
+        """Spec 31 §VendorAgent (channel-directed).
 
         `product_id` is the product the Pop addresses: a channel for `Spend`
-        / `Return`, the instrument itself for `Load` / `Withdraw` (Stage 3).
-        `intent_id` is the Pop-emitted root id, `instrument` the
-        `(vendor_id, product_id)` the Pop pays with. Returns the accepted
-        quantity for the whole synchronous path (spec 33 §Acceptance ratio):
-        under `dual_message` that is the authorized quantity.
+        / `Return`, the instrument itself for `Withdraw` (Stage 3), the
+        instrument's funding rail for `Load` (Stage 5). `intent_id` is the
+        Pop-emitted root id, `instrument` the `(vendor_id, product_id)` the
+        Pop pays with, `need` the `(geography, category, presence)` of a
+        `Spend` / `Return` (Stage 5). Returns the accepted quantity for the
+        whole synchronous path (spec 33 §Acceptance ratio): under
+        `dual_message` that is the authorized quantity.
         """
         product = self.products.get(product_id)
         if product is None:
@@ -132,6 +138,9 @@ class VendorAgent(mesa.Agent):
                 requested_txn_count, requested_total_amount, REASON_PRODUCT_NOT_FOUND
             )
         pattern = getattr(product, "message_pattern", None)
+        if intent_id == "Load":
+            return self._route_load(pop_id, product, instrument,
+                                    requested_txn_count, requested_total_amount)
         if intent_id in ISSUER_ROOT_INTENT_IDS:
             rejection = product.pop_root_rejection(intent_id, product.product_class)
             if rejection is not None:
@@ -160,6 +169,9 @@ class VendorAgent(mesa.Agent):
             instrument_product_id=inst_product_id,
             origin_vendor_id=self.vendor_id,
             origin_product_id=product_id,
+            geography=need[0] if need else None,
+            category=need[1] if need else None,
+            presence=need[2] if need else None,
         )
         # The whole synchronous route is resolved inside this call (spec 30
         # §Tick order for channel-directed spend). Without an executable
@@ -168,6 +180,39 @@ class VendorAgent(mesa.Agent):
         return self._executor().route_root(
             origin_vendor=self,
             origin_product=product,
+            ctx=ctx,
+            requested_txn_count=requested_txn_count,
+            requested_total_amount=requested_total_amount,
+        )
+
+    def _route_load(self, pop_id: str, rail: GenericProduct, instrument: tuple[str, str],
+                    requested_txn_count: float,
+                    requested_total_amount: float) -> TransactDecisionResult:
+        """Spec 33 §Stage 5: a `Load` is addressed to the instrument's funding
+        rail. The rail is the origin; the instrument is named in the context
+        so the rail's rules can bill it and name it as a settlement party.
+        The Pop is debtor to the rail for the accepted amount; the instrument
+        balance does not move here."""
+        inst_vendor_id, inst_product_id = instrument
+        inst_vendor = self.model.vendors.get(inst_vendor_id)
+        inst_product = inst_vendor.products.get(inst_product_id) if inst_vendor else None
+        if inst_product is None:
+            return TransactDecisionResult.rejected(
+                requested_txn_count, requested_total_amount, REASON_INSTRUMENT_NOT_FOUND)
+        if inst_product.bound_product_id("funding_rail_product") != rail.product_id:
+            return TransactDecisionResult.rejected(
+                requested_txn_count, requested_total_amount, REASON_NOT_FUNDING_RAIL)
+        ctx = IntentContext(
+            root_kind="Load",
+            pop_id=pop_id,
+            instrument_vendor_id=inst_vendor_id,
+            instrument_product_id=inst_product_id,
+            origin_vendor_id=self.vendor_id,
+            origin_product_id=rail.product_id,
+        )
+        return self._executor().route_root(
+            origin_vendor=self,
+            origin_product=rail,
             ctx=ctx,
             requested_txn_count=requested_txn_count,
             requested_total_amount=requested_total_amount,

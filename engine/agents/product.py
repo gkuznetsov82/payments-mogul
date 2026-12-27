@@ -209,6 +209,14 @@ class GenericProduct:
             return 0.0
         return self._balance_store.total_balance(self.product_id, self.balance_container_ref)
 
+    def bound_product_id(self, role: str) -> Optional[str]:
+        """Spec 40 §Stage 5: the product a bound role of this instrument names
+        (the funding rail is `funding_rail_product`)."""
+        if self.cfg_role_bindings is None:
+            return None
+        sel = self.cfg_role_bindings.entity_roles.get(role)
+        return sel.product_id if sel is not None else None
+
     # ------------------------------------------------------------------ Pop-origin roots
 
     def pop_root_rejection(self, intent_id: str, instrument_class: str) -> Optional[str]:
@@ -463,9 +471,29 @@ class SinkChannelProduct(_FrictionMixin, SinkProduct):
         self.capture_rate: float = cfg.effective_capture_rate
         # root_intent_id -> OpenAuthorization (spec 31 §SinkChannelProduct state).
         self._open_authorizations: dict[str, OpenAuthorization] = {}
+        # Spec 31 §Stage 5 §SinkChannelProduct: the needs the channel serves
+        # and the table it codes spend with (ADR-0005 decisions 32-34).
+        self._served_needs: frozenset[tuple[str, str, str]] = frozenset(
+            n.key for n in (cfg.served_needs or ()))
+        self._coding_table = dict(cfg.coding_table or {})
 
     def accepts_instrument_class(self, instrument_class: str) -> bool:
         return instrument_class in self.accepted_instrument_classes
+
+    def serves(self, geography: str, category: str, presence: str) -> bool:
+        """Spec 31 §Stage 5: a channel with no `served_needs` matches nothing."""
+        return (geography, category, presence) in self._served_needs
+
+    @property
+    def served_needs(self) -> list[tuple[str, str, str]]:
+        return sorted(self._served_needs)
+
+    def coding_for(self, category: str):
+        """The coding entry (`mcc`, `threeds_rate`) for a category, or the
+        `default` entry when the category is absent from the table."""
+        if not self._coding_table:
+            return None
+        return self._coding_table.get(category) or self._coding_table.get("default")
 
     def pop_root_rejection(self, intent_id: str, instrument_class: str) -> Optional[str]:
         if intent_id not in POP_ROOT_INTENT_IDS:
@@ -561,6 +589,9 @@ class SinkChannelProduct(_FrictionMixin, SinkProduct):
             sum(a.authorized_txn_count for a in refunds), count_mode)
         snap["open_refund_authorization_amount"] = round_amount(
             sum(a.authorized_amount for a in refunds), amount_scale_dp, amount_mode)
+        # Spec 52 §Stage 5: the needs a channel serves.
+        snap["served_needs"] = [
+            {"geography": g, "category": c, "presence": p} for g, c, p in self.served_needs]
         return snap
 
 

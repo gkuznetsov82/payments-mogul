@@ -138,6 +138,12 @@ world:
           accepted_instrument_classes: ["RetailPayment-Card-Prepaid"]
           # Stage 2: message_pattern is required on every channel (no default).
           message_pattern: "single_message"
+          # Stage 5: the needs a channel serves and the coding it writes.
+          served_needs:
+            - { geography: "domestic", category: "grocery", presence: "in_person" }
+          coding_table:
+            grocery: { mcc: "5411", threeds_rate: 0.0 }
+            default: { mcc: "5999", threeds_rate: 0.2 }
 
   pops:
     - pop_id: "pop_main"
@@ -146,10 +152,16 @@ world:
       pop_count: 10000
       daily_onboard: 0.03
       daily_active: 0.40
-      daily_transact_count: 1.2
       daily_transact_amount:
         amount: 22.5
         currency: "USD"
+      # Stage 5: spending needs (shares sum to 1); a need's count is amount / avg_ticket.
+      spending_needs:
+        - geography: "domestic"
+          category: "grocery"
+          presence: "in_person"
+          share: 1.0
+          avg_ticket: { amount: 18.75, currency: "USD" }
       # Stage 3: own funds are required on every Pop. Without a pipeline the
       # instrument has no balance container, so this Pop onboards but never
       # loads or spends (W_INSTRUMENT_NO_BALANCE_CONTAINER, W_POP_NEVER_LOADS).

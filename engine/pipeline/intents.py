@@ -48,6 +48,15 @@ class IntentContext:
     upstream_product_id: Optional[str] = None
     message_kind: Optional[str] = None
     root_tick_id: Optional[int] = None
+    # Spec 33 §Stage 5: the spending need of a `Spend` / `Return`, set by the
+    # Pop (geography, category, presence), and the merchant coding the channel
+    # adds when it forwards the spend (`mcc`, `threeds_rate`). Later hops copy
+    # both unchanged; pipeline config cannot alter them.
+    geography: Optional[str] = None
+    category: Optional[str] = None
+    presence: Optional[str] = None
+    mcc: Optional[str] = None
+    threeds_rate: Optional[float] = None
 
     def with_upstream(self, vendor_id: str, product_id: str) -> "IntentContext":
         """Context for the next hop: everything copied, only upstream replaced."""
@@ -57,6 +66,16 @@ class IntentContext:
         """Context for a channel message of this root (spec 33 §Channel messages)."""
         return replace(self, message_kind=message_kind,
                        root_tick_id=self.root_tick_id if root_tick_id is None else root_tick_id)
+
+    def with_coding(self, mcc: Optional[str], threeds_rate: Optional[float]) -> "IntentContext":
+        """Context once the channel has coded the spend (ADR-0005 decision 34)."""
+        return replace(self, mcc=mcc, threeds_rate=threeds_rate)
+
+    @property
+    def need_key(self) -> Optional[tuple[str, str, str]]:
+        if self.geography is None or self.category is None or self.presence is None:
+            return None
+        return (self.geography, self.category, self.presence)
 
     @property
     def is_purchase(self) -> bool:
@@ -108,6 +127,16 @@ class IntentContext:
             fields["message_kind"] = self.message_kind
         if self.root_tick_id is not None:
             fields["root_tick_id"] = self.root_tick_id
+        # Spec 52 §Stage 5: the need on a Spend / Return, and the channel's
+        # coding from the channel onward.
+        if self.need_key is not None:
+            fields["geography"] = self.geography
+            fields["category"] = self.category
+            fields["presence"] = self.presence
+        if self.mcc is not None:
+            fields["mcc"] = self.mcc
+        if self.threeds_rate is not None:
+            fields["threeds_rate"] = self.threeds_rate
         return fields
 
 

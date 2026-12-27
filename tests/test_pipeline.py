@@ -342,7 +342,8 @@ async def test_sink_product_rejects_pop_origin_traffic():
     channel = SinkChannelProduct(
         ProductConfig(product_id="ch", product_label="Channel", product_class="SinkChannelProduct",
                       accepted_instrument_classes=["RetailPayment-Card-Prepaid"],
-                      message_pattern="single_message"),
+                      message_pattern="single_message",
+                      served_needs=[], coding_table={"default": {"mcc": "5999", "threeds_rate": 0.2}}),
         owner_vendor_id="v", accepting_onboard=True, accepting_transact=True)
     assert channel.pop_root_rejection("Spend", "RetailPayment-Card-Prepaid") is None
     assert channel.pop_root_rejection("Return", "RetailPayment-Card-Prepaid") is None
@@ -392,11 +393,13 @@ async def test_v4_sync_same_day_success_emits_executed_root_and_legs():
     await eng._run_one_tick(next_day_mode=True)
     events = await _drain(q)
     intents = [e["data"] for e in events if e["event"] == "transaction_intent_event"]
-    # Original_incoming for the Spend root: one per Pop (the fixture has a
-    # Pop at a dual-message channel and one at a single-message channel).
+    # Original_incoming for the Spend root: one per Pop and spending need
+    # (Stage 5): pop_main has three needs at a dual-message channel, pop_qr
+    # one at a single-message channel.
     originals = [i for i in intents if i["intent_stage"] == "original_incoming"
                  and i["intent_id"] == "Spend"]
-    assert len(originals) == 2, originals
+    assert len(originals) == 4, originals
+    assert {o["pop_id"] for o in originals} == {"pop_main", "pop_qr"}
     for original in originals:
         assert original["status"] == "executed"
         assert original["reason_code"] == "OK"
@@ -623,7 +626,7 @@ async def test_v4_async_failure_does_not_flip_root(tmp_path):
 # ---- (4) invoice aggregation -----------------------------------------------
 
 @pytest.mark.asyncio
-async def test_v4_fee_invoice_aggregation_by_issue_date():
+async def test_v4_fee_invoice_aggregation_by_issue_date(tmp_path):
     """Spec 33 §Invoice and settlement lifecycle + spec 40 §Lifecycle date
     semantics: invoices aggregate all fees of same type/recipient/payer by
     `invoice_issue_date` (not payment_due_date).
@@ -632,7 +635,16 @@ async def test_v4_fee_invoice_aggregation_by_issue_date():
     with offset 0 → issue date is 2026-02-01 for all January accruals. Payment
     due date is offset 5 → 2026-02-06. Aggregation key = issue_date.
     """
-    eng = _engine()
+    # Own funds and no settled opening balance, so that the Pops load every
+    # tick and the rail's load fee accrues too.
+    data = _yaml_data()
+    for pop in data["world"]["pops"]:
+        pop["own_funds"] = {"opening_amount": 20.0, "daily_income": 5.0}
+        pop["product_links"][0]["opening_balance"] = 0.0
+    path = _write_tmp(tmp_path, data)
+    cfg, _ = load_config(path)
+    eng = SimulationEngine(cfg, config_path=path)
+    eng.state_from_idle()
     q = eng.subscribe()
     issue_date = "2026-02-01"
     all_events: list[dict] = []
@@ -864,8 +876,13 @@ async def test_v4_insufficient_funds_all_or_nothing_and_operator_message():
     # $0 so the first payable demand will fail. From Stage 3 the cleared
     # purchases themselves fund the settlement container, so the issuer is
     # given a sweep rule that moves every cleared purchase on to its own
-    # funds at once, leaving the scheme's demand short.
+    # funds at once, leaving the scheme's demand short. Stage 5: with no
+    # opening cash the Pops cannot start with settled balances
+    # (E_OPENING_CASH_SHORT); they load from own funds instead.
     data = _yaml_data()
+    for pop in data["world"]["pops"]:
+        pop["own_funds"] = {"opening_amount": 100.0, "daily_income": 50.0}
+        pop["product_links"][0]["opening_balance"] = 0.0
     # Clear opening balances so settlement_funds_container starts at 0.
     alpha = data["world"]["vendor_agents"][0]
     alpha["products"][0]["pipeline_role_bindings"]["value_container_balances"] = [
@@ -1014,24 +1031,27 @@ async def test_v4_opening_balances_respected_in_autopay():
     eng = _engine()
     bs = eng._pipeline_executor.balance_store
     # Initial balance per fixture: the issuer's own settlement funds are
-    # seeded; customer funds start at zero per Pop (Stage 3: no seed).
+    # seeded; the Pop's customer funds start at the link's settled opening
+    # balance (Stage 5 fixture: 5,000,000).
     start_settlement = bs.balance("prod_prepaid_alpha", "settlement_funds_container")
     assert start_settlement > 0
-    assert bs.balance("prod_prepaid_alpha", "customer_funds_container", pop_id="pop_main") == 0.0
+    start_customer = bs.balance("prod_prepaid_alpha", "customer_funds_container", pop_id="pop_main")
+    assert start_customer == 5000000.0
     q = eng.subscribe()
     for _ in range(10):
         await eng._run_one_tick(next_day_mode=True)
     events = await _drain(q)
     # Customer funds are balance-enforced (spec 73 §R2): the Pop's balance is
-    # exactly its loads less the purchase clearings plus the refund credits.
+    # exactly its opening balance plus settled loads less the purchase
+    # clearings plus the refund credits.
     xfers = [e["data"] for e in events if e["event"] == "value_transfer_event"
              and e["data"]["status"] == "executed" and e["data"].get("pop_id") == "pop_main"]
-    loaded = sum(float(t["amount"]["amount"]) for t in xfers if t["trigger_id"] == "Load")
+    loaded = sum(float(t["amount"]["amount"]) for t in xfers if t["trigger_id"] == "sd_load_rail_to_issuer")
     debited = sum(float(t["amount"]["amount"]) for t in xfers if t["trigger_id"] == "Purchase-Clearing-Issuer")
     credited = sum(float(t["amount"]["amount"]) for t in xfers if t["trigger_id"] == "Refund-Clearing-Issuer")
     end_customer = bs.balance("prod_prepaid_alpha", "customer_funds_container", pop_id="pop_main")
-    assert loaded > 0 and debited > 0
-    assert abs(end_customer - (loaded - debited + credited)) < 0.02
+    assert debited > 0
+    assert abs(end_customer - (start_customer + loaded - debited + credited)) < 0.02
     # At least one payable demand must have settled (proving autopay drew funds).
     paid = [e for e in events
             if e["event"] == "settlement_resolution_event"
@@ -1195,6 +1215,12 @@ async def test_v4_non_payment_transfer_emits_failed_when_insufficient_funds(tmp_
     out of a settlement container opened at $0: the transfer must fail with a
     reason and not mutate balances."""
     data = _yaml_data()
+    # Stage 5: no opening cash means no settled opening balances; the Pops
+    # load from own funds in tick 1 and spend from tick 2. The QR Pop's
+    # single-message spend clears in its own tick, so its sweep is the case.
+    for pop in data["world"]["pops"]:
+        pop["own_funds"] = {"opening_amount": 100.0, "daily_income": 50.0}
+        pop["product_links"][0]["opening_balance"] = 0.0
     alpha = data["world"]["vendor_agents"][0]
     alpha["products"][0]["pipeline_role_bindings"]["value_container_balances"] = [
         {"container_ref": "settlement_funds_container", "opening_amount": 0,
@@ -1223,7 +1249,10 @@ async def test_v4_non_payment_transfer_emits_failed_when_insufficient_funds(tmp_
         bs = eng._pipeline_executor.balance_store
         assert bs.balance("prod_prepaid_alpha", "settlement_funds_container") == 0.0
         q = eng.subscribe()
-        await eng._run_one_tick(next_day_mode=True)
+        await eng._run_one_tick(next_day_mode=True)   # loads settle; nothing spendable yet
+        assert bs.balance("prod_prepaid_alpha", "settlement_funds_container") == pytest.approx(0.0, abs=0.01), \
+            "the rail's payment passed through settlement into the customer rows"
+        await eng._run_one_tick(next_day_mode=True)   # the QR Pop spends and clears
         events = await _drain(q)
         # The fee sweep runs against the empty settlement container — failed.
         sweeps = [e["data"] for e in events
@@ -1237,17 +1266,17 @@ async def test_v4_non_payment_transfer_emits_failed_when_insufficient_funds(tmp_
         # reached own funds, and settlement holds exactly the purchase
         # clearings that did execute.
         assert bs.balance("prod_prepaid_alpha", "own_funds_container") == 0.0
-        executed = sum(float(t["amount"]["amount"]) for e in events
-                       if e["event"] == "value_transfer_event"
-                       for t in [e["data"]]
-                       if t["status"] == "executed" and t["product_id"] == "prod_prepaid_alpha"
-                       and t["destination_container_ref"] == "settlement_funds_container")
-        refunded = sum(float(t["amount"]["amount"]) for e in events
-                       if e["event"] == "value_transfer_event"
-                       for t in [e["data"]]
-                       if t["status"] == "executed" and t["product_id"] == "prod_prepaid_alpha"
-                       and t["source_container_ref"] == "settlement_funds_container")
-        assert abs(bs.balance("prod_prepaid_alpha", "settlement_funds_container") - (executed - refunded)) < 0.02
+        inflow = sum(float(t["amount"]["amount"]) for e in events
+                     if e["event"] == "value_transfer_event"
+                     for t in [e["data"]]
+                     if t["status"] == "executed" and t["destination_product_id"] == "prod_prepaid_alpha"
+                     and t["destination_container_ref"] == "settlement_funds_container")
+        outflow = sum(float(t["amount"]["amount"]) for e in events
+                      if e["event"] == "value_transfer_event"
+                      for t in [e["data"]]
+                      if t["status"] == "executed" and t["source_product_id"] == "prod_prepaid_alpha"
+                      and t["source_container_ref"] == "settlement_funds_container")
+        assert abs(bs.balance("prod_prepaid_alpha", "settlement_funds_container") - (inflow - outflow)) < 0.02
     finally:
         os.unlink(path)
 
@@ -1381,13 +1410,13 @@ async def test_v4_snapshot_includes_authoritative_container_balances():
                      "current_balance", "opening_balance",
                      "scheduled_total", "currency"):
         assert required in sample, f"missing {required} in {sample}"
-    # vendor_alpha's settlement_funds_container is opened at 1M (test fixture).
+    # vendor_alpha's settlement_funds_container is opened at 10M (test fixture).
     by_key = {(c["product_id"], c["container_ref"]): c for c in containers}
     alpha_settlement = by_key.get(("prod_prepaid_alpha", "settlement_funds_container"))
     assert alpha_settlement is not None
     assert alpha_settlement["agent_id"] == "vendor_alpha"
-    assert alpha_settlement["opening_balance"] == 1000000.0
-    assert alpha_settlement["current_balance"] == 1000000.0
+    assert alpha_settlement["opening_balance"] == 10000000.0
+    assert alpha_settlement["current_balance"] == 10000000.0
 
 
 @pytest.mark.asyncio
