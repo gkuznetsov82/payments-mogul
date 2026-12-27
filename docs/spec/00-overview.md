@@ -103,7 +103,7 @@ _Still to add: MDR, interchange and other fee terms, with **`21-fee-economics.md
 
 - **`70-test-strategy.md`** — Property tests on economics, golden scenarios, API contract tests, UI smoke scope.
 - **`71-implementation-roadmap.md`** — Phases and explicit “done” per phase.
-- **`72-adr/`** — Architecture Decision Records for costly-to-reverse choices only. `0007` (non-payment consequences) is proposed and awaits owner review.
+- **`72-adr/`** — Architecture Decision Records for costly-to-reverse choices only. `0007` (non-payment consequences) is parked.
 - **`73-transaction-pipeline-handoff.md`** — RACI boundaries and prioritized implementation handoff backlog for transaction pipeline delivery.
 - **`74-world-builder-config-designer.md`** — Standalone World Builder (`v0_viewer`) product and contract spec for YAML validate/normalize/visualize/export flow.
 - **`75-world-builder-handoff.md`** — RACI boundaries and prioritized implementation handoff backlog for World Builder delivery.
@@ -120,7 +120,7 @@ _Still to add: MDR, interchange and other fee terms, with **`21-fee-economics.md
 - **`86-stage5-remediation-handoff.md`** — Remediation handoff after the Stage 5 delivery: settlement-demand `netting`, a `Load` rejected when the instrument cannot take it, and a settlement pass with no fixed round cap.
 - **`87-tui-message-flood-and-fee-funding-review-handoff.md`** — Review note from implementation to architecture (2026-12-26). The owner ruled on 2026-12-27. The note itself is not a contract.
 - **`88-settlement-message-flood-handoff.md`** — Handoff for the settlement retry rule, non-repeating failure messages, and issuer own funds opening at 15,000.
-- **`89-load-cadence-and-funds-share-handoff.md`** — Handoff for `loads_per_month` and `withdraws_per_month`, and for a default world that holds about 25% of wallet funds on the cards on the first day of month 2. Starts after `88` and ADR-0006 Stage 1.
+- **`89-load-cadence-and-funds-share-handoff.md`** — Handoff for `loads_per_month` and `withdraws_per_month`, and for a default world that holds about 25% of wallet funds on the cards on the first day of month 2. Starts after `88`. Delivery closes ADR-0005.
 
 ### Ideation notes (non-authoritative)
 

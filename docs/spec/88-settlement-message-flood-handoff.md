@@ -1,6 +1,6 @@
 # Settlement Message Flood Handoff
 
-**Status:** Ready for implementation. Owner ruling 2026-12-27 on review note `87`.
+**Status:** Ready for implementation. Owner ruling 2026-12-27 on review note `87`. First of the two handoffs that close ADR-0005.
 **Binding level:** Process-binding handoff; behavior is governed by ADR-0005 decision 48 and chapters `33`, `40` and `52`.
 
 ## Problem
@@ -43,7 +43,7 @@ Read first:
 
 - Load cadence and the funds-share calibration (handoff `89`).
 - Bounding the TUI message list (handoff `82`).
-- Non-payment consequences (ADR-0007).
+- ADR-0006 and ADR-0007.
 
 ## Escalation
 

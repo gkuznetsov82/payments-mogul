@@ -1,6 +1,6 @@
 # Load Cadence and Funds Share Handoff
 
-**Status:** Specified. Starts when handoff `88` is delivered and ADR-0006 Stage 1 (`82`) is delivered. Owner ruling 2026-12-27.
+**Status:** Specified. Starts when handoff `88` is delivered. This handoff closes ADR-0005. Owner ruling 2026-12-27.
 **Binding level:** Process-binding handoff; behavior is governed by ADR-0005 decision 47 and chapters `31`, `32`, `40`, `41`, `50` and `52`.
 
 ## Problem
@@ -43,8 +43,8 @@ Read first:
 ## Out of scope
 
 - Holding the 25% funds share after month 2. Income above spend demand still grows own funds.
-- Non-payment consequences (ADR-0007).
 - Provider attractiveness.
+- ADR-0006 and ADR-0007.
 
 ## Escalation
 
@@ -52,7 +52,7 @@ If the specs conflict, or a criterion cannot be met without a behavior the specs
 
 ## Prompt for Claude
 
-Implement `docs/spec/89-load-cadence-and-funds-share-handoff.md` after handoff `88` and ADR-0006 Stage 1 are delivered. Read `CLAUDE.md` and the chapters listed under Read first before changing code.
+Implement `docs/spec/89-load-cadence-and-funds-share-handoff.md` after handoff `88` is delivered. Read `CLAUDE.md` and the chapters listed under Read first before changing code.
 
 Replace `daily_load` and `daily_withdraw` with `loads_per_month` and `withdraws_per_month`. Each tick the active mass loads or withdraws `min(1, times / 30)`. The loading share closes that share of the gap to the target. Ship `loads_per_month` `2` and `withdraws_per_month` `0` on the default instrument links, with load targets Alpha `130` and Beta `78`.
 

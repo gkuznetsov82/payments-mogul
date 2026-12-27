@@ -1,21 +1,23 @@
 # ADR 0007: Non-Payment Consequences
 
-- **Status:** Proposed
+- **Status:** Parked
 - **Date:** 2026-12-27
 - **Builds on:** ADR-0005 (settlement parties and gates)
-- **Acceptance:** The owner chose the package on 2026-12-27. The decisions below are architect-derived and await owner review. No handoff is ready until that review.
+- **Acceptance:** Parked by the owner on 2026-12-27, to be discussed separately. It is not part of closing ADR-0005. No handoff is ready.
 
 ## Context
 
 An unpaid fee or settlement demand stays open and is retried. The creditor does not warn the debtor, and does not stop serving the party that is late. The owner asked for tiered consequences: a reminder of the aggregate amount owed, a warning of when service will cease, and a stop of transactions for the late party. A processor may wait longer than a scheme. A scheme may also act when the overdue amount exceeds a threshold.
 
-This ADR starts after handoff `89` and ADR-0006 Stage 1. It is not part of the message-flood fix.
+This ADR is parked. It is not part of closing ADR-0005.
 
 ## Decision
 
-### Owner decisions (2026-12-27)
+### Draft for the later discussion
 
-1. **Non-payment consequences are their own ADR.** They follow the flood remediation and ADR-0006 Stage 1.
+The owner has not closed decisions on this ADR.
+
+1. **Non-payment consequences are their own ADR.**
 2. **A service stop applies only to the party that is late.** Other counterparties of the same creditor continue.
 
 ### Architect-derived decisions (await owner review)

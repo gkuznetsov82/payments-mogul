@@ -14,8 +14,8 @@
 - **Amended 2026-12-26 (settlement ruling):** the owner ruled that the Pop settles like any other agent. Decisions 37–40. Decisions 23 and 28 are retired when Stage 5 is delivered. The ruling is factored into Stage 5, handoff `81`.
 - **Amended 2026-12-26 (settlement review):** the owner accepted decisions 41–43.
 - **Amended 2026-12-26 (decision 44):** the owner accepted decision 44. Both legs of a `same_day` funding chain settle in the same tick, after `Spend`. Handoff `81` is ready for implementation.
-- **Amended 2026-12-26 (Stage 5 review):** Stage 5 was implemented in `4dec444`. The owner ruled that netting is a settlement-demand option, and that a `Load` is rejected when the instrument or the issuer cannot take it. Remediation handoff: `86-stage5-remediation-handoff.md`. Stage 5 is not recorded as delivered until that handoff is delivered.
-- **Amended 2026-12-27:** Stage 5 and its remediation were delivered (`83cb572`). The owner accepted decisions 47 and 48. Cadence is handoff `89`. The retry and message rules are handoff `88`.
+- **Amended 2026-12-26 (Stage 5 review):** Stage 5 was implemented in `4dec444`. The owner ruled that netting is a settlement-demand option, and that a `Load` is rejected when the instrument or the issuer cannot take it. Remediation handoff: `86-stage5-remediation-handoff.md`. Stage 5 was delivered with that remediation in `83cb572`.
+- **Amended 2026-12-27:** The owner accepted decisions 47 and 48 and asked to close ADR-0005 here. The retry and message rules are handoff `88`. Cadence and the funds-share calibration are handoff `89`. ADR-0005 closes when `89` is delivered. ADR-0007 is parked.
 
 ## Context
 
@@ -265,11 +265,13 @@ Tick method order stays `["Onboard", "Transact"]` through all stages. `Onboard` 
 | 6 | Interchange and merchant discount in `21-fee-economics.md` | Architect | Open |
 | 7 | Rewrite the pre-ADR narrative in `31`, `33` and `40` so those chapters describe the Stage 1 path | Architect | Closed 2026-12-25 |
 | 8 | Owner review of decisions 16–31 | Project owner | Closed 2026-12-24: all reviewed; 16 and 27 changed |
-| 9 | Implementation of Stages 2–5 against handoffs `78`–`81`, in order | Claude | Stages 2 and 3 delivered 2026-12-25 (`3d5f639`, `b26bbdd`). Stage 4 delivered 2026-12-26 (`5a1e287`). Stage 5 implemented in `4dec444`; remediation handoff `86` is open |
-| 10 | Specify issuer offboarding with dormancy and profitability rules | Architect | Open; not scheduled. Stage 5 covers attrition only. Denied onboarding is not offboarding. |
+| 9 | Implementation of Stages 2–5 against handoffs `78`–`81`, in order | Claude | Closed 2026-12-26: Stage 5 and remediation `86` delivered in `83cb572` |
+| 10 | Specify issuer offboarding with dormancy and profitability rules | Architect | Open; not scheduled. Outside the ADR-0005 close. |
 | 12 | Owner review of Stage 5 decisions 34–36 | Project owner | Closed 2026-12-26: 34 and 35 accepted; 36 corrected |
-| 11 | Actual funding rails in place of the single stand-in sink; promote from the ideation note when scheduled | Architect | Open; future release |
+| 11 | Actual funding rails in place of the single stand-in sink; promote from the ideation note when scheduled | Architect | Open; future release. Outside the ADR-0005 close. |
 | 13 | Owner ruling on the funding-rail exception (decisions 23 and 28) and on the order against Stage 5 and ADR-0006 | Project owner | Closed 2026-12-26: Pop settles with the rail, rail settles with the issuer; factored into Stage 5 |
 | 14 | Owner review of Stage 5 decisions 41–43 | Project owner | Closed 2026-12-26: accepted |
 | 15 | Owner review of Stage 5 decision 44 | Project owner | Closed 2026-12-26: accepted |
-| 16 | Stage 5 remediation against handoff `86` | Claude | Open |
+| 16 | Stage 5 remediation against handoff `86` | Claude | Closed 2026-12-26: delivered in `83cb572` |
+| 17 | Flood remediation against handoff `88` | Claude | Open |
+| 18 | Load cadence and funds share against handoff `89` | Claude | Open; starts after `88`. Delivery closes ADR-0005 |

@@ -1,6 +1,6 @@
 # TUI Message Flood and Issuer Fee Funding — Review Note for ADR-0006
 
-**Status:** Ruled by the owner on 2026-12-27. The flood rules and the issuer opening float are in handoff `88`. The Messages bound is in handoff `82`. Load cadence and the funds-share calibration are in handoff `89`. Non-payment consequences are ADR-0007. This note itself is not a contract. Raised by the project owner with the implementation agent on 2026-12-26, after ADR-0005 Stage 5 and its remediation (`86`) were delivered (`83cb572`).
+**Status:** Ruled by the owner on 2026-12-27. The flood rules and the issuer opening float are in handoff `88`. Load cadence and the funds-share calibration are in handoff `89`, which closes ADR-0005. The Messages bound stays with ADR-0006. Non-payment consequences are parked in ADR-0007. This note itself is not a contract. Raised by the project owner with the implementation agent on 2026-12-26, after ADR-0005 Stage 5 and its remediation (`86`) were delivered (`83cb572`).
 **Direction:** Implementation → architecture. This note records what was observed in a long run of the default world, what the engine actually does, and the decisions the architect should take before or within ADR-0006 (handoffs `82`–`84`). It changes no contract. The implementation agent will change runtime behaviour on the items below only against a numbered spec or handoff.
 **Binding level:** Non-binding review note. Behaviour stays governed by ADR-0005, ADR-0006 and chapters `33`, `40`, `41`, `52` and `60` as they stand today.
 
