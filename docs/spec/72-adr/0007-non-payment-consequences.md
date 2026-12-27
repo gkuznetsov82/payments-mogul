@@ -1,9 +1,9 @@
 # ADR 0007: Non-Payment Consequences
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-27
 - **Builds on:** ADR-0005 (settlement parties and gates)
-- **Acceptance:** Parked by the owner on 2026-12-27, then reopened the same day. The owner accepted decisions 1–7, added decisions 8–10, answered the five open questions as decisions 11–15, and kept money storage out of this ADR. Decisions 16–17 are architect-derived and await owner review. No handoff is ready. Numbered chapters stay unchanged until that handoff.
+- **Acceptance:** Parked by the owner on 2026-12-27, then reopened the same day. The owner accepted decisions 1–7, added decisions 8–10, answered the five open questions as decisions 11–15, accepted derived decisions 16–17, and kept money storage out of this ADR. No handoff is ready. Numbered chapters stay unchanged until that handoff.
 
 ## Context
 
@@ -30,11 +30,8 @@ Money storage is a separate later discussion. It is not part of this ADR.
 13. **The operator may lift `disable_tx` with `EnableTx`.** If the sequence fires again, that debtor is disabled again.
 14. **Penalty invoices stay distinct.** They do not enter the unpaid aggregate, and they do not start or advance a non-payment sequence.
 15. **A penalty step authors whether it continues to fire** while the originating unpaid amount remains due. One authored use is a monthly interest charge for as long as that amount remains due.
-
-### Architect-derived decisions (await owner review)
-
-16. **After `EnableTx`, a `disable_tx` step fires again on a later tick** when its time and amount conditions still hold. That is how the sequence disables the debtor again.
-17. **A continuing penalty uses the existing date-policy tokens for its recurrence**, counted from the previous penalty fire or from `payment_due_date` as the step authors. Recurrence stops when the originating unpaid aggregate is paid. The penalty invoices themselves stay outside that aggregate (decision 14).
+16. **After `EnableTx`, a `disable_tx` step fires again on a later tick** when its time and amount conditions still hold. That is how the sequence disables the debtor again. **Accepted by the owner 2026-12-27.**
+17. **A continuing penalty uses the existing date-policy tokens for its recurrence**, counted from the previous penalty fire or from `payment_due_date` as the step authors. Recurrence stops when the originating unpaid aggregate is paid. The penalty invoices themselves stay outside that aggregate (decision 14). **Accepted by the owner 2026-12-27.**
 
 ### Out of scope
 
@@ -42,7 +39,7 @@ Money storage is a separate later discussion. It is not part of this ADR.
 
 ## Open questions
 
-None remaining from the 2026-12-27 discussion. Decisions 16–17 await owner review before a handoff.
+None.
 
 ## Consequences
 

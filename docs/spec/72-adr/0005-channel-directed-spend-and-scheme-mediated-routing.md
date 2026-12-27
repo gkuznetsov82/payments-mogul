@@ -15,7 +15,7 @@
 - **Amended 2026-12-26 (settlement review):** the owner accepted decisions 41–43.
 - **Amended 2026-12-26 (decision 44):** the owner accepted decision 44. Both legs of a `same_day` funding chain settle in the same tick, after `Spend`. Handoff `81` is ready for implementation.
 - **Amended 2026-12-26 (Stage 5 review):** Stage 5 was implemented in `4dec444`. The owner ruled that netting is a settlement-demand option, and that a `Load` is rejected when the instrument or the issuer cannot take it. Remediation handoff: `86-stage5-remediation-handoff.md`. Stage 5 was delivered with that remediation in `83cb572`.
-- **Amended 2026-12-27:** The owner accepted decisions 47 and 48 and asked to close ADR-0005 here. The retry and message rules are handoff `88`. Cadence and the funds-share calibration are handoff `89`. ADR-0005 closes when `89` is delivered. ADR-0007 is in discussion and is not part of this close.
+- **Amended 2026-12-27:** The owner accepted decisions 47 and 48 and asked to close ADR-0005 here. The retry and message rules are handoff `88`. Cadence and the funds-share calibration are handoff `89`. ADR-0005 closes when `89` is delivered. ADR-0007 is accepted and is not part of this close.
 
 ## Context
 
