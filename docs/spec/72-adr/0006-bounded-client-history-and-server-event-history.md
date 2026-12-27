@@ -3,7 +3,8 @@
 - **Status:** Accepted
 - **Date:** 2026-12-25
 - **Builds on:** ADR-0001 (SSE transport), ADR-0002 (queryable debug observability store)
-- **Acceptance:** Decisions 1–5 were stated by the project owner on 2026-12-25. Decisions 6–16 were derived by the architect to make them expressible and **await owner review**.
+- **Acceptance:** Decisions 1–5 were stated by the project owner on 2026-12-25. Decisions 6–16 were derived by the architect to make them expressible.
+- **Amended 2026-12-25:** the owner reviewed decisions 6–16 and accepted them as written.
 
 ## Context
 
@@ -42,7 +43,7 @@ Server side:
    - Stage 2 — server event history store, history endpoint and snapshot additions (`83-event-history-store-stage2-handoff.md`).
    - Stage 3 — the TUI reads history from the server (`84-tui-history-browse-stage3-handoff.md`).
 
-### Architect-derived decisions (await owner review)
+### Architect-derived decisions (owner-reviewed 2026-12-25)
 
 6. **The depth is counted in ticks, backed by a line cap.**
    - The window is the last `N` ticks. When tick `T` commits, entries of ticks `<= T - N` are dropped.
@@ -126,7 +127,7 @@ Normative wording lives in `30-architecture.md`, `33-transaction-pipeline.md`, `
 
 | # | Follow-up | Owner | Status |
 |---|---|---|---|
-| 1 | Owner review of decisions 6–16 | Project owner | Open |
+| 1 | Owner review of decisions 6–16 | Project owner | Closed 2026-12-25. The owner accepted the decisions as written. |
 | 2 | Deliver Stage 1 (`82`) | Claude | Open |
 | 3 | Deliver Stage 2 (`83`), after Stage 1 of ADR-0005 is committed | Claude | Open |
 | 4 | Deliver Stage 3 (`84`) | Claude | Open |

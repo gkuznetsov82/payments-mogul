@@ -1,6 +1,6 @@
 # Event History Store Stage 2 Handoff
 
-**Status:** Specified. Starts when Stage 1 of **ADR-0006** (`82`) is delivered **and** Stage 1 of **ADR-0005** (`77`) is committed. Decisions 10–14 of ADR-0006 await owner review.
+**Status:** Specified. Starts when Stage 1 of **ADR-0006** (`82`) is delivered **and** Stage 1 of **ADR-0005** (`77`) is committed. The owner reviewed decisions 10–14 on 2026-12-25.
 **Binding level:** Process-binding handoff; behavior is governed by chapters `30`, `33`, `40`, `51`, `52` and `60`.
 
 ## Problem

@@ -1,6 +1,6 @@
 # TUI Bounded History Stage 1 Handoff
 
-**Status:** Ready for implementation once the owner has reviewed decisions 6–9 of **ADR-0006** (accepted 2026-12-25), on which this stage rests.
+**Status:** Ready for implementation. **ADR-0006** was accepted on 2026-12-25, and the owner reviewed decisions 6–9 the same day.
 **Binding level:** Process-binding handoff; behavior is governed by chapters `12`, `52` and `60`.
 
 ## Problem

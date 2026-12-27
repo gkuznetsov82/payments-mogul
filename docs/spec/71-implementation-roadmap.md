@@ -81,9 +81,9 @@ This track bounds what the TUI holds and moves recent history to the server. It 
 
 | Stage | Delivers | Handoff | Starts when |
 |---|---|---|---|
-| 1 | TUI holds a window of recent ticks; display work no longer grows with the run. The Messages list is bounded by the line cap | `82-tui-bounded-history-stage1-handoff.md` | Owner has reviewed decisions 6–9 |
-| 2 | Server event history store, `GET /history/events`, snapshot carries open obligations and totals | `83-event-history-store-stage2-handoff.md` | Stage 1 delivered, Stage 1 of ADR-0005 committed, owner has reviewed decisions 10–14 |
-| 3 | TUI fills its window on connect and steps back through older ticks | `84-tui-history-browse-stage3-handoff.md` | Stage 2 delivered, owner has reviewed decisions 15–16 |
+| 1 | TUI holds a window of recent ticks; display work no longer grows with the run. The Messages list is bounded by the line cap | `82-tui-bounded-history-stage1-handoff.md` | Ready. Decisions 6–9 reviewed 2026-12-25 |
+| 2 | Server event history store, `GET /history/events`, snapshot carries open obligations and totals | `83-event-history-store-stage2-handoff.md` | Stage 1 delivered, and Stage 1 of ADR-0005 committed. Decisions 10–14 reviewed 2026-12-25 |
+| 3 | TUI fills its window on connect and steps back through older ticks | `84-tui-history-browse-stage3-handoff.md` | Stage 2 delivered. Decisions 15–16 reviewed 2026-12-25 |
 
 Done, for each stage:
 

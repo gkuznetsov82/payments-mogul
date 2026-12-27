@@ -1,6 +1,6 @@
 # TUI History Browse Stage 3 Handoff
 
-**Status:** Specified. Starts when Stage 2 of **ADR-0006** (`83`) is delivered. Decisions 15–16 of ADR-0006 await owner review.
+**Status:** Specified. Starts when Stage 2 of **ADR-0006** (`83`) is delivered. The owner reviewed decisions 15–16 on 2026-12-25.
 **Binding level:** Process-binding handoff; behavior is governed by chapters `51`, `52` and `60`.
 
 ## Problem
