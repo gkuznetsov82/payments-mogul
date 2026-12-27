@@ -379,12 +379,10 @@ class GenericPop(mesa.Agent):
         for link in self._active_links():
             if link.daily_load <= 0 or link.load_target_amount <= 0:
                 continue
-            product = self._instrument_product(link.vendor_id, link.product_id)
-            if product is None or not getattr(product, "has_balance_container", False):
-                # Nothing can hold the load (W_INSTRUMENT_NO_BALANCE_CONTAINER).
-                continue
             rail = self._funding_rail(link)
             if rail is None:
+                # No rail bound on the instrument: nothing to address the Load
+                # to (E_FUNDING_RAIL_UNBOUND covers instruments with a balance).
                 continue
             available = self.available_balance(link.vendor_id, link.product_id)
             # Spec 31 §Stage 5: `onboarded_count` sizes the target; only active

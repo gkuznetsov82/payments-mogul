@@ -1217,3 +1217,170 @@ def test_world_builder_accepts_stage5_worlds(path):
     assert all(p.spending_needs for p in cfg.world.pops)
     report = analyze_yaml_string(body)
     assert report.unresolved_refs == [], [d.to_dict() for d in report.unresolved_refs]
+
+
+# ================================================================ remediation (handoff 86, criteria 1-9)
+
+def _no_spend(data: dict) -> dict:
+    """Spend off, so that MAL takes nothing and own funds move only by funding."""
+    _pop(data)["daily_active"] = 0.0
+    return data
+
+
+@pytest.mark.asyncio
+async def test_funding_demands_are_not_netted_and_netting_demands_still_net(tmp_path):
+    """Handoff 86 criteria 1 and 2 (ADR-0005 decision 45)."""
+    # A load and a withdrawal of equal amounts through the same rail in the
+    # same tick: 500 onboarded x target 200 - 50,000 opening = 50,000 to load;
+    # 50,000 x daily_withdraw 1.0 to withdraw.
+    data = _no_spend(_dual_world(opening_balance=50000.0, load_target_amount=200.0, daily_withdraw=1.0))
+    _own_funds(data, 10.0, 0.0)
+    eng = _engine_for(_write(tmp_path, data))
+    events = await _run_ticks(eng, 1)
+    load = _sum_amount(_outcomes(events, "Load", tick=1))
+    withdraw = _sum_amount(_outcomes(events, "Withdraw", tick=1))
+    assert load == pytest.approx(50000.0, abs=0.01) and withdraw == pytest.approx(load, abs=0.01)
+    demands = {d["settlement_demand_id"]: d for d in _events(events, "settlement_demand_event", tick=1)}
+    assert all(demands[k]["netting"] is False for k in ("sd_load_pop_to_rail", "sd_withdraw_rail_to_pop",
+                                                      "sd_load_rail_to_issuer", "sd_withdraw_issuer_to_rail"))
+    invoices = _events(events, "invoice_transaction_event", tick=1, invoice_category="settlement_demand")
+    by_demand = {i["settlement_demand_id"]: i for i in invoices}
+    assert {"sd_load_pop_to_rail", "sd_withdraw_rail_to_pop"} <= set(by_demand)
+    for did in ("sd_load_pop_to_rail", "sd_withdraw_rail_to_pop"):
+        inv = by_demand[did]
+        assert inv["payable"] is True and inv["component_count"] == 1
+        assert _amount(inv["amount"]) == pytest.approx(50000.0, abs=0.01), "its own amount, not the net"
+    assert not any(i["settlement_status"] == "netted_internal" for i in invoices)
+    paid = {r["settlement_demand_id"]: r for r in _events(events, "settlement_resolution_event", tick=1)}
+    for did in ("sd_load_pop_to_rail", "sd_load_rail_to_issuer", "sd_withdraw_issuer_to_rail", "sd_withdraw_rail_to_pop"):
+        assert paid[did]["final_status"] == "paid" and _amount(paid[did]["settled_amount"]) == pytest.approx(50000.0, abs=0.01)
+    # Own funds fell by the load and rose by the withdrawal; the balance rose
+    # by the load and fell by the withdrawal, each when its own chain paid.
+    assert _pop_agent(eng).own_funds == pytest.approx(100000.0, abs=0.02)
+    assert _balance(eng) == pytest.approx(50000.0, abs=0.02)
+    credits = _events(events, "value_transfer_event", tick=1, trigger_id="sd_load_rail_to_issuer")
+    debits = _events(events, "value_transfer_event", tick=1, trigger_id="sd_withdraw_issuer_to_rail")
+    assert len(credits) == 1 and len(debits) == 1
+    assert _amount(credits[0]["amount"]) == _amount(debits[0]["amount"]) == pytest.approx(50000.0, abs=0.01)
+
+    # Netting demands still net within their grouping tuple: the scheme's
+    # purchase and refund demands of one clearing day become one invoice.
+    data = _dual_world()
+    _pop(data)["refund_to_purchase_ratio"] = 0.05
+    eng2 = _engine_for(_write(tmp_path, data, "b.yaml"))
+    ev = await _run_ticks(eng2, 4)   # the fixture issues the scheme invoice on the next working day
+    scheme = [d for d in _events(ev, "settlement_demand_event", tick=2)
+              if d["settlement_demand_id"] in ("sd_scheme_purchase_clearing", "sd_scheme_refund_clearing")]
+    assert scheme and all(d["netting"] is True for d in scheme)
+    purchase = sum(_amount(d["amount"]) for d in scheme if d["settlement_demand_id"] == "sd_scheme_purchase_clearing")
+    refund = sum(_amount(d["amount"]) for d in scheme if d["settlement_demand_id"] == "sd_scheme_refund_clearing")
+    assert purchase > refund > 0
+    netted = [i for i in _events(ev, "invoice_transaction_event", invoice_category="settlement_demand")
+              if {i["creditor_agent_id"], i["debtor_agent_id"]} == {SCHEME[0], ISSUER[0]}
+              and set(i["component_tick_ids"]) == {2}]
+    assert len(netted) == 1 and netted[0]["component_count"] == len(scheme)
+    assert _amount(netted[0]["amount"]) == pytest.approx(purchase - refund, abs=0.02)
+
+
+@pytest.mark.asyncio
+async def test_load_is_rejected_when_the_instrument_cannot_take_it(tmp_path):
+    """Handoff 86 criteria 3, 4, 5 and 6 (ADR-0005 decision 46)."""
+    # 3: CloseTransacting on the instrument.
+    data = _no_spend(_dual_world(opening_balance=0.0))
+    _own_funds(data, 10.0, 0.0)
+    eng = _engine_for(_write(tmp_path, data, "closed.yaml"))
+    _issuer(eng).close_transacting()
+    events = await _run_ticks(eng, 1)
+    load = _outcomes(events, "Load", tick=1)[0]
+    assert load["status"] == "failure" and load["reason_code"] == "TRANSACT_CLOSED"
+    assert _events(events, "settlement_demand_event", settlement_demand_id="sd_load_pop_to_rail") == []
+    assert _pop_agent(eng).own_funds == 100000.0 and _balance(eng) == 0.0
+
+    # 4: an issuer that is not operational (the Pop starts onboarded, since
+    # the same gate refuses onboarding).
+    data = _no_spend(_dual_world(opening_balance=0.0, onboarded_count=1000))
+    _own_funds(data, 10.0, 0.0)
+    _pop(data)["daily_onboard"] = 0.0
+    _vendor(data, ISSUER[0])["operational"] = False
+    eng = _engine_for(_write(tmp_path, data, "offline.yaml"))
+    events = await _run_ticks(eng, 1)
+    load = _outcomes(events, "Load", tick=1)[0]
+    assert load["status"] == "failure" and load["reason_code"] == "VENDOR_NOT_OPERATIONAL"
+    assert _events(events, "settlement_demand_event", settlement_demand_id="sd_load_pop_to_rail") == []
+    assert _pop_agent(eng).own_funds == 100000.0
+
+    # 5: no balance container.
+    data = _no_spend(_dual_world(opening_balance=0.0))
+    _own_funds(data, 10.0, 0.0)
+    del _product(data, *ISSUER)["balance_container_ref"]
+    eng = _engine_for(_write(tmp_path, data, "nocontainer.yaml"))
+    events = await _run_ticks(eng, 1)
+    load = _outcomes(events, "Load", tick=1)[0]
+    assert load["status"] == "failure" and load["reason_code"] == "NO_BALANCE_CONTAINER"
+    assert _pop_agent(eng).own_funds == 100000.0
+
+    # 6: the rail's own gate still applies.
+    data = _no_spend(_dual_world(opening_balance=0.0))
+    _own_funds(data, 10.0, 0.0)
+    eng = _engine_for(_write(tmp_path, data, "rail.yaml"))
+    eng.model.vendors[RAIL[0]].products[RAIL[1]].close_transacting()
+    events = await _run_ticks(eng, 1)
+    load = _outcomes(events, "Load", tick=1)[0]
+    assert load["status"] == "failure" and load["reason_code"] == "TRANSACT_CLOSED"
+    assert _pop_agent(eng).own_funds == 100000.0
+    # With every gate open the same world loads and settles both legs in the tick.
+    eng = _engine_for(_write(tmp_path, data, "open.yaml"))
+    events = await _run_ticks(eng, 1)
+    assert _outcomes(events, "Load", tick=1)[0]["status"] == "success"
+    assert _balance(eng) == pytest.approx(50000.0, abs=0.01)
+
+
+@pytest.mark.asyncio
+async def test_settlement_pass_has_no_round_cap_and_stops_on_a_cycle(tmp_path):
+    """Handoff 86 criteria 7 and 8."""
+    import engine.pipeline.executor as executor_module
+    src = inspect.getsource(executor_module)
+    assert "_MAX_SETTLEMENT_ROUNDS" not in src and "settlement_rounds_exhausted" not in src
+    # A normal load and withdrawal chain finishes in the tick with no operator message.
+    data = _no_spend(_dual_world(opening_balance=50000.0, load_target_amount=200.0, daily_withdraw=0.5))
+    _own_funds(data, 10.0, 0.0)
+    eng = _engine_for(_write(tmp_path, data))
+    events = await _run_ticks(eng, 1)
+    assert _events(events, "operator_message_event") == []
+    paid = {r["settlement_demand_id"] for r in _events(events, "settlement_resolution_event", tick=1)
+            if r["final_status"] == "paid"}
+    assert {"sd_load_pop_to_rail", "sd_load_rail_to_issuer", "sd_withdraw_issuer_to_rail",
+            "sd_withdraw_rail_to_pop"} <= paid
+    ev2 = await _run_ticks(eng, 1)
+    assert _balance(eng) > 0 and _events(ev2, "operator_message_event") == []
+
+    # Demands that trigger one another: the rail re-accrues the Pop's demand
+    # whenever the issuer has been paid. The pass stops as soon as a demand
+    # paid earlier in the pass is paid again, and says so.
+    data = _no_spend(_dual_world(opening_balance=0.0))
+    _own_funds(data, 100.0, 0.0)
+    _demand_cfg(data, "funding_rail_pipeline", "sd_load_pop_to_rail")["trigger_ids"] = [
+        "Load", "sd_load_rail_to_issuer"]
+    eng = _engine_for(_write(tmp_path, data, "cycle.yaml"))
+    events = await _run_ticks(eng, 1)
+    msgs = _events(events, "operator_message_event", tick=1, message_type="settlement_cycle_detected")
+    assert len(msgs) == 1 and "sd_load_pop_to_rail" in msgs[0]["body"]
+    pop_to_rail = [r for r in _events(events, "settlement_resolution_event", tick=1)
+                   if r["settlement_demand_id"] == "sd_load_pop_to_rail"]
+    assert len(pop_to_rail) == 2, "paid once, re-triggered, paid again, then stopped"
+
+
+def test_netting_must_be_a_boolean(tmp_path):
+    """Handoff 86 criterion 9: E_NETTING_INVALID."""
+    data = _dual_world()
+    _demand_cfg(data, "funding_rail_pipeline", "sd_load_pop_to_rail")["netting"] = "yes"
+    assert _error_code(tmp_path, data) == "E_NETTING_INVALID"
+    data = _dual_world()
+    _demand_cfg(data, "prepaid_card_pipeline", "sd_load_rail_to_issuer")["netting"] = 0
+    assert _error_code(tmp_path, data) == "E_NETTING_INVALID"
+    data = _dual_world()
+    del _demand_cfg(data, "funding_rail_pipeline", "sd_load_pop_to_rail")["netting"]
+    cfg, _ = load_config(_write(tmp_path, data, "default.yaml"))
+    rail = next(p for p in cfg.pipeline.pipeline_profiles if p.pipeline_profile_id == "funding_rail_pipeline")
+    assert next(d for s in rail.settlement_demand_sequences for d in s.settlement_demands
+                if d.settlement_demand_id == "sd_load_pop_to_rail").netting is True

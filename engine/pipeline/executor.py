@@ -85,10 +85,6 @@ from engine.pipeline.value_dates import resolve_value_date
 
 
 _INTENT_NS = uuid.UUID("00000000-0000-0000-0000-000000000033")  # spec 33 namespace
-# ADR-0005 decision 44: the post-step pass repeats while payments keep
-# accruing same-day follow-ups. A cycle of demands triggering one another
-# would never settle; the pass stops after this many rounds.
-_MAX_SETTLEMENT_ROUNDS = 64
 
 
 # --------------------------------------------------------------------------- internal plans
@@ -327,6 +323,9 @@ class PipelineExecutor:
         # Invoice ids repeat their aggregation key; a key re-emitted on the same
         # date (a same-day follow-up demand) gets a round suffix.
         self._invoice_id_counts: dict[str, int] = {}
+        # Per-demand serial for demands with `netting` false, which get a
+        # group of their own (spec 40 §Refund/purchase netting direction rule).
+        self._unnetted_serial: int = 0
         # Spec 33 §Stage 3 §Instrument balance: the instrument reads its Pop
         # balances from the store; it keeps no copy.
         for vendor in self.model.vendors.values():
@@ -453,6 +452,7 @@ class PipelineExecutor:
             payment_due_date=simulation_date,
             status="accrued",
             pop_id=pop_id,
+            netting=False,
         )
         self._emit_settlement_demand(demand)
         self._queue_settlement_demand_component(
@@ -656,8 +656,12 @@ class PipelineExecutor:
         Stage 5 (ADR-0005 decision 44): invoice emission and autopay repeat,
         in the existing payment order, until a round pays nothing. A demand
         that accrues because an earlier demand was paid (a same-day follow-up)
-        is therefore paid in this same pass. The built-in settlement of Pops
-        and `MAL` runs in every world, with or without an executable pipeline.
+        is therefore paid in this same pass. The pass has no fixed round cap;
+        if a round pays a demand id that an earlier round of this pass already
+        paid, the demands are triggering one another in a cycle (spec 33
+        §Stage 5): the pass stops and emits an operator message. The built-in
+        settlement of Pops and `MAL` runs in every world, with or without an
+        executable pipeline.
         """
         self._tick_id = tick_id
         self._simulation_date = simulation_date
@@ -668,7 +672,8 @@ class PipelineExecutor:
         if self.is_runtime:
             self._resolve_pending_async(tick_id, simulation_date)
 
-        for _round in range(_MAX_SETTLEMENT_ROUNDS):
+        paid_in_pass: set[str] = set()
+        while True:
             # 2. Emit invoices whose invoice_issue_date == simulation_date
             # (spec 40 §Lifecycle date semantics: aggregation key is invoice_issue_date).
             self._emit_due_invoices(tick_id, simulation_date)
@@ -676,19 +681,22 @@ class PipelineExecutor:
             # 3. Autopay pass for payable invoices whose payment_due_date has
             # arrived, deterministic ordering per spec 40 §Container balance
             # handling. Transfer-backed resolution per spec 33.
-            paid = self._attempt_autopay(tick_id, simulation_date)
-            if paid == 0:
+            paid_now = self._attempt_autopay(tick_id, simulation_date)
+            if not paid_now:
                 break
-        else:
-            self._emit_operator_message(
-                severity="warning",
-                message_type="settlement_rounds_exhausted",
-                agent_id="",
-                body=(f"settlement pass stopped after {_MAX_SETTLEMENT_ROUNDS} rounds; "
-                      "demands keep triggering one another"),
-                tick_id=tick_id,
-                simulation_date=simulation_date,
-            )
+            repeated = sorted(paid_now & paid_in_pass)
+            if repeated:
+                self._emit_operator_message(
+                    severity="warning",
+                    message_type="settlement_cycle_detected",
+                    agent_id="",
+                    body=(f"settlement pass stopped: demand(s) {repeated} were paid again in "
+                          "the same pass; the demands trigger one another in a cycle"),
+                    tick_id=tick_id,
+                    simulation_date=simulation_date,
+                )
+                break
+            paid_in_pass |= paid_now
 
     # ------------------------------------------------------------------ root routing (ADR-0005)
 
@@ -1494,6 +1502,7 @@ class PipelineExecutor:
             payment_due_date=due_date,
             status="accrued",
             pop_id=resolver.ctx.pop_id if resolver.ctx is not None else None,
+            netting=bool(dcfg.netting),
         )
 
     def _emit_settlement_demand(self, d: SettlementDemandAccrual) -> None:
@@ -1521,6 +1530,7 @@ class PipelineExecutor:
             "status": d.status,
             # Spec 52 §Stage 5: the Pop of the demand, when there is one.
             "pop_id": d.pop_id,
+            "netting": d.netting,
         })
 
     def _maybe_post(self,
@@ -1757,6 +1767,8 @@ class PipelineExecutor:
         agent-pair + invoice_issue_date + issuer product scope. Canonical
         direction: +amount if creditor == lexically-lower agent id. Each
         accrual is kept as a component with its context (spec 33 §Stage 5).
+        A demand with `netting` false (ADR-0005 decision 45) gets a group of
+        its own and is invoiced and paid for its own amount.
         """
         a, b = sorted([demand.creditor_agent_id, demand.debtor_agent_id])
         creditor_is_a = (demand.creditor_agent_id == a)
@@ -1781,12 +1793,13 @@ class PipelineExecutor:
             demand.pipeline_profile_id,
             issuing_product_id,
         )
+        invoice_id = f"inv_sd_{demand.pipeline_profile_id}_{a}_vs_{b}_{issue_date_iso}"
+        if not demand.netting:
+            self._unnetted_serial += 1
+            key = key + ("unnetted", demand.settlement_demand_id, self._unnetted_serial)
+            invoice_id = f"{invoice_id}_{demand.settlement_demand_id}_{self._unnetted_serial}"
         group = self._demand_invoice_groups.get(key)
         if group is None:
-            invoice_id = (
-                f"inv_sd_{demand.pipeline_profile_id}_"
-                f"{a}_vs_{b}_{issue_date_iso}"
-            )
             group = _DemandInvoiceGroup(
                 key=key,
                 invoice_id=invoice_id,
@@ -2060,10 +2073,18 @@ class PipelineExecutor:
         transfer executes for settled amount. Insufficient funds → failed
         resolution with full residual (all-or-nothing, spec 40).
 
-        Returns the number of invoices paid in this pass (spec 33 §Stage 5:
-        the post-step pass repeats while payments keep being made).
+        Returns the settlement demand ids paid in this round (a fee invoice
+        counts as its invoice id), so the post-step pass can repeat while
+        payments keep being made and detect a demand paid twice (spec 33
+        §Stage 5).
         """
-        paid = 0
+        paid: set[str] = set()
+
+        def ids_of(p: _OpenPayable) -> set[str]:
+            if p.invoice_category == "settlement_demand":
+                return set(p.component_settlement_demand_ids) or {p.settlement_demand_id or p.invoice_id}
+            return {p.invoice_id}
+
         # 1) Honor operator `pay_now` requests regardless of due date.
         pay_now_ids = sorted(self._pending_pay_now & self._open_payables.keys())
         self._pending_pay_now.clear()
@@ -2073,7 +2094,7 @@ class PipelineExecutor:
                 continue
             if self._execute_payment(payable, tick_id, simulation_date,
                                      reason="operator_pay_now"):
-                paid += 1
+                paid |= ids_of(payable)
 
         # 2) Due-today autopay: collect payables whose payment_due_date <=
         # simulation_date AND not on hold AND not already resolved.
@@ -2110,7 +2131,7 @@ class PipelineExecutor:
         ))
         for payable in due_payables:
             if self._execute_payment(payable, tick_id, simulation_date, reason="autopay"):
-                paid += 1
+                paid |= ids_of(payable)
         return paid
 
     def _execute_payment(self,

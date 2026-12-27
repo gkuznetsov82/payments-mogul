@@ -408,6 +408,8 @@ pipeline:
               payment_due_date_policy: "same_day"
               payment_due_date_offset_days: 0
               amount_percentage: 1.0
+              # Stage 5 remediation (ADR-0005 decision 45): paid for its own amount.
+              netting: false
             - settlement_demand_id: "sd_withdraw_rail_to_pop"
               trigger_ids: ["sd_withdraw_issuer_to_rail"]
               creditor_role: "ctx.pop"
@@ -418,6 +420,8 @@ pipeline:
               payment_due_date_policy: "same_day"
               payment_due_date_offset_days: 0
               amount_percentage: 1.0
+              # Stage 5 remediation (ADR-0005 decision 45): paid for its own amount.
+              netting: false
       settlement_payment_policies:
         - applies_to_category: "settlement_demand"
           source_container_ref: "rail_settlement_container"
@@ -525,6 +529,8 @@ pipeline:
               payment_due_date_policy: "same_day"
               payment_due_date_offset_days: 0
               amount_percentage: 1.0
+              # Stage 5 remediation (ADR-0005 decision 45): paid for its own amount.
+              netting: false
             - settlement_demand_id: "sd_withdraw_issuer_to_rail"
               trigger_ids: ["Withdraw"]
               creditor_role: "funding_rail_product"
@@ -535,6 +541,8 @@ pipeline:
               payment_due_date_policy: "same_day"
               payment_due_date_offset_days: 0
               amount_percentage: 1.0
+              # Stage 5 remediation (ADR-0005 decision 45): paid for its own amount.
+              netting: false
       settlement_payment_policies:
         - applies_to_category: "fee"
           source_container_ref: "settlement_funds_container"

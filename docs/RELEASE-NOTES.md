@@ -6,6 +6,62 @@ a stage is not delivered while any audit check fails.
 
 ---
 
+## ADR-0005 Stage 5 remediation — netting option, Load gates, uncapped settlement pass
+
+**Handoff:** `docs/spec/86-stage5-remediation-handoff.md` (ADR-0005 decisions 45 and 46,
+owner 2026-12-26; decision 44 restated). Stage 5 counts as delivered with this remediation.
+**Delivered:** 2026-12-26.
+
+### What changed
+
+- **`netting` on settlement demands** (decision 45; spec 40
+  §settlement_demand_sequences, §Refund/purchase netting direction rule).
+  `settlement_demands[].netting` defaults to `true`: the demand joins the
+  signed aggregation of the other `netting` demands in its grouping tuple.
+  With `netting` false the demand gets an invoice of its own and is paid for
+  its own amount. The engine decides this from the option alone, never from
+  the demand id. The shipped funding demands (`sd_load_pop_to_rail`,
+  `sd_load_rail_to_issuer`, `sd_withdraw_issuer_to_rail`,
+  `sd_withdraw_rail_to_pop`) and the built-in `sd_mal_absorb` set it false;
+  purchase and refund demands keep the default and still net.
+  `settlement_demand_event` carries `netting`. `E_NETTING_INVALID` rejects a
+  non-boolean value.
+- **A `Load` the instrument cannot take is rejected** (decision 46; spec 33
+  §Stage 5). Before the rail routes it, the `Load` fails with
+  `VENDOR_NOT_OPERATIONAL` when the issuer is offline, `TRANSACT_CLOSED` when
+  the instrument is not accepting transact, or `NO_BALANCE_CONTAINER` when it
+  has no balance container. No `sd_load_pop_to_rail` accrues and own funds do
+  not move. The rail's own gates still apply on the route. The Pop no longer
+  skips such loads silently; it emits them and records the rejection.
+- **The settlement pass has no fixed round cap** (decision 44; spec 33
+  §Stage 5). The post-step pass repeats invoice emission and autopay until a
+  round pays nothing. If a round pays a demand id that an earlier round of
+  the same pass already paid, the demands trigger one another in a cycle:
+  the pass stops and emits `operator_message_event` with
+  `message_type = settlement_cycle_detected`.
+- **Criterion 13 of handoff `81`** was corrected in the spec; the engine is
+  unchanged there.
+
+### Retired (no flag, no fallback)
+
+- Netting of the funding demands by aggregation; the 64-round cap and the
+  `settlement_rounds_exhausted` message; the Pop's silent skip of a `Load` to
+  an instrument without a balance container.
+
+### Agency Boundary Audit (ADR-0003)
+
+| # | Check | Result | Evidence |
+|---|---|---|---|
+| 1 | **Static boundary**: no pipeline module contains intent-generation behavior rules. | Pass | The changes are settlement mechanics (`netting` grouping, uncapped pass with cycle detection) and gate checks on an already-decided `Load` (`VendorAgent._route_load`); `engine/pipeline/executor.py` creates no intent. |
+| 2 | **Contract**: Pop contract sections remain the sole authority for intent generation. | Pass | The Pop still decides every `Load`; the issuer's gates adjudicate it (spec 31 §Control gates), as they adjudicate every root. |
+| 3 | **Config**: behavior-generation knobs sit under Pop config; pipeline config carries no behavior coefficients. | Pass | `netting` is a settlement option on the demand, not a volume or ratio; no Pop knob changed. |
+| 4 | **Test**: tests demonstrate Pop-originated intent generation and pipeline non-generation. | Pass | `tests/test_share_of_wallet.py::test_funding_demands_are_not_netted_and_netting_demands_still_net`, `::test_load_is_rejected_when_the_instrument_cannot_take_it`, `::test_settlement_pass_has_no_round_cap_and_stops_on_a_cycle`. |
+| 5 | **Regression**: no new event implies pipeline-authored economic intent creation. | Pass | The only new event is an operator message on a settlement cycle; invoices and resolutions are consequences of accepted roots as before. |
+
+Full suite at delivery: 484 passed.
+
+---
+
 ## ADR-0005 Stage 5 — Share of wallet
 
 **Handoff:** `docs/spec/81-share-of-wallet-stage5-handoff.md` (ADR-0005 decisions 7 and

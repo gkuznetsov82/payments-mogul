@@ -532,9 +532,10 @@ async def test_closed_funding_rail_rejects_the_load_and_moves_nothing(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_instrument_without_balance_container_gets_no_load_and_no_spend(tmp_path):
-    """Criterion 9, Stage 5 form: nothing can hold the load and the card's
-    share of wallet is zero, so the Pop emits neither Load nor Spend for it;
+async def test_instrument_without_balance_container_rejects_the_load_and_gets_no_spend(tmp_path):
+    """Criterion 9, Stage 5 form (handoff 86 criterion 5): nothing can hold
+    the load, so the rail rejects it with NO_BALANCE_CONTAINER and no demand
+    accrues; the card's share of wallet is zero, so no Spend is emitted and
     the whole wallet is MAL's."""
     data = _dual_world(opening_balance=0.0)
     _own_funds(data, 10.0, 0.0)
@@ -544,8 +545,10 @@ async def test_instrument_without_balance_container_gets_no_load_and_no_spend(tm
     assert "W_INSTRUMENT_NO_BALANCE_CONTAINER" in {w.code for w in warns}
     eng = _engine_for(path)
     events = await _run_ticks(eng, 2)
-    assert _outcomes(events, "Load") == [] and _outcomes(events, "Spend") == []
-    assert _intents(events, root_kind="Load") == [] and _intents(events, root_kind="Spend") == []
+    loads = _outcomes(events, "Load")
+    assert loads and all(o["status"] == "failure" and o["reason_code"] == "NO_BALANCE_CONTAINER" for o in loads)
+    assert _events(events, "settlement_demand_event", settlement_demand_id="sd_load_pop_to_rail") == []
+    assert _outcomes(events, "Spend") == [] and _intents(events, root_kind="Spend") == []
     assert _absorbed(events, tick=1) == pytest.approx(DEMAND, abs=0.01)
     assert eng.build_snapshot()["pops"]["pop_main"]["mal_wallet_share"] == 1.0
 

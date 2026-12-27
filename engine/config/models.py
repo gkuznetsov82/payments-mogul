@@ -1498,11 +1498,27 @@ class SettlementDemandConfig(BaseModel):
     invoice_issue_date_offset_days: Optional[int] = None
     payment_due_date_policy: str
     payment_due_date_offset_days: Optional[int] = None
+    # Spec 40 §settlement_demand_sequences (ADR-0005 decision 45): when true
+    # the demand joins the signed aggregation of the other netting demands in
+    # its grouping tuple; when false it is invoiced and paid for its own
+    # amount. The engine never decides this from the demand id.
+    netting: bool = True
     # Amount drivers (spec 40): amount_percentage primary; formula_ref accepted
     # in schema but not runtime-expanded in this iteration.
     amount_percentage: Optional[float] = None
     count_cost: Optional[FeeAmountInput] = None
     formula_ref: Optional[str] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def netting_is_boolean(cls, data):
+        """Spec 50 §Stage 5 `E_NETTING_INVALID`: `netting`, when present, is a boolean."""
+        if isinstance(data, dict) and "netting" in data and not isinstance(data["netting"], bool):
+            raise ValueError(
+                f"E_NETTING_INVALID: settlement_demands[].netting must be a boolean, "
+                f"got {data['netting']!r} on '{data.get('settlement_demand_id', '?')}'"
+            )
+        return data
 
     @field_validator("invoice_category")
     @classmethod

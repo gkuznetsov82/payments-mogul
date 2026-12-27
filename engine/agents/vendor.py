@@ -5,6 +5,7 @@ from __future__ import annotations
 import mesa
 
 from engine.agents.product import (
+    REASON_NO_BALANCE_CONTAINER,
     GenericProduct,
     OnboardDecisionResult,
     SinkChannelProduct,
@@ -202,6 +203,21 @@ class VendorAgent(mesa.Agent):
         if inst_product.bound_product_id("funding_rail_product") != rail.product_id:
             return TransactDecisionResult.rejected(
                 requested_txn_count, requested_total_amount, REASON_NOT_FUNDING_RAIL)
+        # Spec 33 §Stage 5 (ADR-0005 decision 46): the Load is rejected, and no
+        # demand accrues, when the instrument cannot take it: its issuer is
+        # not operational, it is not accepting transact, or it has no balance
+        # container. The rail's own gates apply on the route below.
+        issuer_gate = inst_vendor.gate_reason()
+        if issuer_gate is not None:
+            return TransactDecisionResult.rejected(
+                requested_txn_count, requested_total_amount, issuer_gate)
+        product_gate = inst_product.gate_reason()
+        if product_gate is not None:
+            return TransactDecisionResult.rejected(
+                requested_txn_count, requested_total_amount, product_gate)
+        if not inst_product.has_balance_container:
+            return TransactDecisionResult.rejected(
+                requested_txn_count, requested_total_amount, REASON_NO_BALANCE_CONTAINER)
         ctx = IntentContext(
             root_kind="Load",
             pop_id=pop_id,

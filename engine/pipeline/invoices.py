@@ -124,3 +124,5 @@ class SettlementDemandAccrual:
     # Spec 52 §Stage 5: the Pop of the chain that accrued the demand (the
     # context the demand's follow-ups run in), None for demands with no Pop.
     pop_id: Optional[str] = None
+    # Spec 40 §settlement_demand_sequences `netting` (ADR-0005 decision 45).
+    netting: bool = True
