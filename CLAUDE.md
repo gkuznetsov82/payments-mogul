@@ -21,6 +21,7 @@ This project uses a strict separation of responsibilities:
   - Acts as **System Architect + Business Analyst** only.
   - Owns requirements analysis, spec authoring/refinement, versioning strategy, and acceptance criteria definition.
   - Must **not** implement runtime/code/config changes.
+  - Must **not** run tests. Delivery review reads the handoff, the specs, the code, and the implementer's recorded test and measurement results.
   - Must **not** propose implementation task breakdowns unless explicitly requested for Claude handoff.
 - **Claude**
   - Owns all software implementation work: code, config wiring, tests, and runtime behavior changes.
@@ -359,7 +360,7 @@ tests/
 - Pricing fees from MCC or 3DS (carried fields only); a simulated 3DS challenge, tokenization, acquirer miscoding; an attractiveness parameter for `MAL`; `MAL` in fees or ledgers; refunds of absorbed spend; more than one `MAL`; a second scheme or processor; player control of the second issuer
 - Actual funding rails and a rail whose dates are later than `same_day` (the stand-in rail stays), value-dated funding, interest, overdraft, a spread of balances within a Pop segment (ADR-0005 open question 7); an issuer policy that credits a balance before the rail has paid
 - Fee calculations and ledger postings (`21-fee-economics.md` later stages)
-- Server event history store, history endpoint and TUI history browsing (ADR-0006 Stages 2–3 — implement only from handoffs `83` and `84`, in order)
+- Server event history store, history endpoint and TUI history browsing (ADR-0006 Stage 1, handoff `82`, is delivered. Stages 2–3 — implement only from handoffs `83` and `84`, in order. `83` is ready)
 - Normal vs debug play-mode switch and interactive debug-window controls (spec `30`)
 - Speed multiplier UI (1×/2×/3× hook exists in engine; TUI buttons not wired)
 - Multi-scenario support beyond `prototype_vendor_pop_v1`
@@ -379,4 +380,4 @@ Current ADRs:
 - `0003` — Agent-owned transaction-intent generation; release audit gate
 - `0004` — Pause completes the current tick; intake freeze removed
 - `0005` — Channel-directed spend and scheme-mediated routing. Closed 2026-12-27 after handoffs `88` and `89`. Pops spend at channels; spend reaches the issuer via acquirer, scheme and processor. Replaces the pop→issuer transact path in place, with no schema gate. Delivered in five stages, strictly in order, one handoff each under `docs/spec/`: `77-channel-routing-stage1-handoff.md` (delivered), `78-message-patterns-stage2-handoff.md` (delivered), `79-funding-and-balances-stage3-handoff.md` (delivered), `80-market-at-large-stage4-handoff.md` (`MAL` = Market At Large; delivered), `81-share-of-wallet-stage5-handoff.md` (delivered). Flood remediation `88` and load cadence `89` are delivered.
-- `0006` — Bounded client history and server event history. The TUI holds a window of recent ticks (default from `debug_history_default_ticks`, `--history-ticks` override) and keeps balances and totals whatever the depth; the server keeps `debug_history_max_ticks` ticks of stream events and serves them through `GET /history/events`. No client-side database. Delivered in three stages, in order, one handoff each under `docs/spec/`: `82-tui-bounded-history-stage1-handoff.md` (client only), `83-event-history-store-stage2-handoff.md` (after Stage 1 of ADR-0005 is committed), `84-tui-history-browse-stage3-handoff.md`. The owner reviewed decisions 6–16 on 2026-12-25. A stage starts when the handoff before it is delivered.
+- `0006` — Bounded client history and server event history. The TUI holds a window of recent ticks (Stage 1 default `7`; from Stage 2 the default comes from `debug_history_default_ticks`, `--history-ticks` override) and keeps balances and totals whatever the depth; the server keeps `debug_history_max_ticks` ticks of stream events and serves them through `GET /history/events`. No client-side database. Delivered in three stages, in order, one handoff each under `docs/spec/`: `82-tui-bounded-history-stage1-handoff.md` (delivered 2026-12-27, `05b800c`), `83-event-history-store-stage2-handoff.md` (ready), `84-tui-history-browse-stage3-handoff.md`. The owner reviewed decisions 6–16 on 2026-12-25. A stage starts when the handoff before it is delivered. Handoff `90` (TUI section layout) is delivered in the same commit as `82`.

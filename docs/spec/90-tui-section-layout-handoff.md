@@ -1,6 +1,6 @@
 # TUI Section Layout Handoff
 
-**Status:** Ready for implementation after handoff **`82`** is delivered. The owner confirmed the layout in **`60-screen-specs.md`** §Section layout and §Selected-row detail on 2026-12-27.
+**Status:** Delivered 2026-12-27 (`05b800c`), with handoff `82`. The owner confirmed the layout in **`60-screen-specs.md`** §Section layout and §Selected-row detail on 2026-12-27. Two readings accepted at review: on Accounts / Balances a Pop filter keeps the product's own containers visible, and World / Summary shows the last tick's income, loaded, withdrawn and absorbed figures from `tick_committed`.
 **Binding level:** Process-binding handoff; behavior is governed by chapters `12` and `60`.
 
 ## Problem

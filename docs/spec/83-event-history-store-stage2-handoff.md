@@ -1,6 +1,6 @@
 # Event History Store Stage 2 Handoff
 
-**Status:** Specified. Starts when Stage 1 of **ADR-0006** (`82`) is delivered **and** Stage 1 of **ADR-0005** (`77`) is committed. The owner reviewed decisions 10–14 on 2026-12-25.
+**Status:** Ready for implementation. Stage 1 of **ADR-0006** (`82`) was delivered on 2026-12-27 (`05b800c`), and Stage 1 of **ADR-0005** (`77`) is committed. The owner reviewed decisions 10–14 on 2026-12-25.
 **Binding level:** Process-binding handoff; behavior is governed by chapters `30`, `33`, `40`, `51`, `52` and `60`.
 
 ## Problem
@@ -42,21 +42,25 @@ Do not keep the old tables beside the new store, and do not add a flag that sele
 - Validation of `debug_history_*`. No config key and no error code is added.
 - Tick lifecycle, command semantics and pause semantics.
 - Determinism: same seed, config and command stream give the same trajectory, with the same `seq` for every event.
+- The Stage 1 window, line cap, literal text and display rules (handoff `82`), and the section layout, scope selectors and detail panes (handoff `90`). Stage 2 changes the TUI only for criteria 23–25.
 
-## Notes on the current engine
+## Notes on the current engine and client
 
-Observations from reading `engine/`, offered as orientation. They are not requirements.
+Observations from reading `engine/` and `client/`, offered as orientation. They are not requirements.
 
-- `SimulationEngine._emit` is the single point through which every stream event passes.
-- `SimulationEngine._buffer_pipeline_event` writes pipeline events to `PipelineStore` during the step, before they are emitted after it.
-- The store is created as `PipelineStore(":memory:")` and re-created on world reload (`engine/simulation/engine.py`, near the reload path).
-- `tests/test_pipeline.py` reads `eng._pipeline_store` in one place.
-- `_pause_boundary_tick_id` already returns "the in-progress tick, else the next one"; the record rule in `52` needs "the in-progress tick, else the last committed one".
+- `SimulationEngine._emit` is the single point through which every stream event passes. The envelope today is `{event, data}`.
+- `SimulationEngine._buffer_pipeline_event` writes pipeline events to `PipelineStore` during the step, before they are emitted after the step. Recording history at emit time keeps `seq` in stream order.
+- The pipeline store is created as `PipelineStore(":memory:")` only when the config has a runtime pipeline, and it is re-created on world reload. The event history store belongs to every world, including one with no pipeline.
+- `tests/test_pipeline.py` `test_pipeline_sqlite_store_records_events` is the test that reads `eng._pipeline_store`.
+- `_pause_boundary_tick_id` already returns "the in-progress tick, else the next one". The record rule in `52` needs "the in-progress tick, else the last committed one".
 - The engine keeps no ledger totals. Postings exist only as emitted events.
-- `ContainerBalanceStore.snapshot()` feeds `containers[]`. It has no movement totals.
-- `PipelineExecutor` holds the open payables that autopay walks (`_open_payables`, each with a `resolved` flag) and the hold set (`_holds`).
-- `build_snapshot` assembles the `config` block.
-- At the default config a tick produces about 37 events and about 30 KB of recorded payload.
+- `ContainerBalanceStore.snapshot()` feeds `containers[]`. A row carries `product_id`, `container_ref`, `pop_id`, `path`, `currency`, `is_sink`, `current_balance`, `opening_balance`, `scheduled_total` and `scheduled_count`. It has no movement totals.
+- `PipelineExecutor` holds the open payables that autopay walks (`_open_payables`) and the hold set (`_holds`).
+- `build_snapshot` assembles the `config` block. It does not yet carry `debug_history_default_ticks` or `debug_history_max_ticks`. The shipped default config sets them to `7` and `30`.
+- The Stage 1 replay of the default config recorded about 272 events per tick, and 123,971 events over 455 ticks (ADR-0006 follow-up 5). The earlier figure of about 37 events per tick is from before ADR-0005.
+- The TUI starts with depth `7` unless `--history-ticks` is given (`client/tui.py`). Stage 2 takes an omitted flag from the first snapshot, and clamps a depth above `debug_history_max_ticks`.
+- The TUI does not call `/history/events`. Stage 3 adds that read.
+- A click on a log line selects that line, and `Shift+click` extends the range (`0c04ba7`). Stage 2 keeps that.
 
 ## Acceptance criteria
 
@@ -96,9 +100,9 @@ Observations from reading `engine/`, offered as orientation. They are not requir
 
 ### TUI
 
-23. Without `--history-ticks`, the TUI uses `config.debug_history_default_ticks` from the first snapshot.
+23. Without `--history-ticks`, the TUI uses `config.debug_history_default_ticks` from the first snapshot. An explicit `--history-ticks` stays the depth, subject to criterion 24.
 24. A depth above `config.debug_history_max_ticks` is clamped to it, and the clamp is logged once.
-25. The TUI accepts the `seq` field and the new snapshot fields without error. It does not yet use them for anything else.
+25. The TUI accepts the `seq` field and the new snapshot fields without error. It does not yet use them for anything else. The Stage 1 window and the handoff `90` layout stay as delivered.
 
 ### Delivery
 
@@ -119,3 +123,11 @@ Observations from reading `engine/`, offered as orientation. They are not requir
 ## Escalation
 
 If the specs conflict, or a criterion cannot be met without a behavior the specs do not describe, stop and return a clarification request that names the chapter and section. Do not resolve it in code.
+
+## Prompt for Claude
+
+Implement `docs/spec/83-event-history-store-stage2-handoff.md`. Read `CLAUDE.md` and the chapters listed under Read first before changing code.
+
+Replace the per-family pipeline tables with an event history store that records every stream event in full, with `seq`. Retain `debug_history_max_ticks` ticks. Add `GET /history/events`. Add the snapshot fields in `52` §Event history. Point the TUI default depth and the clamp at the snapshot. Do not make the TUI read history; that is handoff `84`.
+
+Keep the Stage 1 window, the handoff `90` layout, and click-to-select on the log lines. Commit the work to `main` and push `origin/main`. If a criterion needs behavior these specs do not describe, stop and name the chapter and section.

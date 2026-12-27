@@ -1,6 +1,6 @@
 # TUI Bounded History Stage 1 Handoff
 
-**Status:** Ready for implementation. **ADR-0006** was accepted on 2026-12-25, and the owner reviewed decisions 6–9 the same day.
+**Status:** Delivered 2026-12-27 (`05b800c`), with handoff `90`. **ADR-0006** was accepted on 2026-12-25, and the owner reviewed decisions 6–9 the same day. The architect review accepted the recorded reference replay in ADR-0006 follow-up 5 and the delivery note of 530 passed. Opening Pipeline still takes about 2.5 seconds; that cost is the window, and it does not grow with the run.
 **Binding level:** Process-binding handoff; behavior is governed by chapters `12`, `52` and `60`.
 
 ## Problem
