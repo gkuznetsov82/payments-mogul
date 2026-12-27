@@ -63,7 +63,7 @@ The measurements in ADR-0006 came from this method. It is a suggested basis for 
 1. With depth `N`, after tick `T` commits, no list line and no detail payload of a tick `<= T - N` is held. This holds for the Logs, Pipeline, Books and Accounts lists.
 2. No list ever holds more lines than the line cap.
 3. An obligation that is payable and not settled as `paid` stays listed and actionable after its issue tick leaves the window. It leaves once the tick that closed it is outside the window.
-4. An unread message stays listed after its tick leaves the window. A message marked read leaves once its tick is outside the window.
+4. An unread message stays listed after its tick leaves the window. A message marked read leaves once its tick is outside the window. The Messages list never holds more lines than the line cap; when the cap is reached, the oldest messages leave first, unread or not.
 5. Container balances, the Books totals and the Accounts movement totals are the same as with an unlimited window.
 6. Each windowed list states the depth and that older entries are not held.
 

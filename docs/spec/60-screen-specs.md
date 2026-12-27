@@ -202,7 +202,7 @@ This prototype UI remains text-first and does not require graphical chart render
 - **Open obligation.** An invoice that is payable and has no settlement with `final_status = paid`.
   - It is never dropped by the window or by the cap.
   - A closed obligation belongs to the tick that closed it: the tick of the `paid` settlement, or the issue tick when `payable = false`.
-- **Unread message.** Never dropped by the window; dropped by the cap only. A read message belongs to the tick in which it arrived.
+- **Unread message.** Never dropped by the window; dropped by the cap only, oldest first. The Messages list is bounded by that cap. A read message belongs to the tick in which it arrived.
 - **Detail payloads** are dropped together with their lines.
 - A world reset (restart, reload, reconnect after `server_shutdown`) still clears everything, as before.
 

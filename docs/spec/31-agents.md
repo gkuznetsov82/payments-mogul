@@ -412,8 +412,8 @@ Additional properties:
 - `daily_income` (`amount` per unit of `pop_count`) - Exogenous income added every tick.
 - Per instrument link (`ProductLinkState`):
   - `load_target_amount` (`amount` per onboarded unit) - Available balance the Pop aims to keep at the instrument.
-  - `daily_load` (`float`, `0..1`) - Share of the gap to the target that the Pop loads per tick.
-  - `daily_withdraw` (`float`, `0..1`, default `0`) - Share of the available balance that the Pop withdraws per tick.
+  - `loads_per_month` (`number`, `>= 0`, default `0`) - How many times per 30 ticks the active mass loads. The daily loading share is `min(1, loads_per_month / 30)`.
+  - `withdraws_per_month` (`number`, `>= 0`, default `0`) - How many times per 30 ticks the active mass withdraws. The daily withdrawing share is `min(1, withdraws_per_month / 30)`.
   - `opening_balance` (`amount`, default `0`) - The Pop's balance at the instrument at world start.
 
 The Pop does not store instrument balances. It reads balance and available balance from the issuer (**`33-transaction-pipeline.md`** §Instrument balance).
@@ -426,21 +426,24 @@ The Pop does not store instrument balances. It reads balance and available balan
 
 **A Pop does not offboard.** It leaves an instrument quietly:
 
-- it loads less (`daily_load`, `load_target_amount`) and withdraws its balance (`daily_withdraw`);
+- it loads less (`loads_per_month`, `load_target_amount`) and withdraws its balance (`withdraws_per_month`);
 - from Stage 5, its spend moves to wherever it loads;
 - its `onboarded_count` does not fall. Those customers stay on the issuer's books, dormant. Nothing removes them until issuer offboarding is specified.
 
-`Transact()`, in this order:
+`Transact()`, in this order. The load and withdraw cadence below applies when handoff `89` is delivered. Until then the Stage 3 daily rates remain the runtime contract.
 
 1. **Income.** `own_funds += pop_count × daily_income`.
-2. **Load pass.** For each instrument link with onboarded stock:
+2. **Load pass.** For each instrument link with active stock:
    - gap = `max(0, onboarded_count × load_target_amount − available balance)`,
-   - requested amount = `gap × daily_load`; requested count = `onboarded_count × daily_load`.
+   - loading share = `min(1, loads_per_month / 30)`,
+   - requested amount = `gap × loading share`; requested count = `active_count × loading share`.
+   - The share stands for customers who load on different days. The mass that loads on a tick closes that share of the gap, which is the aggregate form of those customers restoring the target.
    - If the requested amounts of all links together exceed `own_funds`, every request (amount and count) is scaled by the same factor so that they add up to `own_funds`.
    - A `Load` with zero amount is not emitted.
 3. **Spend pass.** `Spend` and `Return` exactly as in Stage 2. The Pop does not cap its demand by the balance; the issuer does.
-4. **Withdraw pass.** For each instrument link with onboarded stock and `daily_withdraw > 0`:
-   - requested amount = `available balance × daily_withdraw`; requested count = `onboarded_count × daily_withdraw`.
+4. **Withdraw pass.** For each instrument link with active stock and `withdraws_per_month > 0`:
+   - withdrawing share = `min(1, withdraws_per_month / 30)`,
+   - requested amount = `available balance × withdrawing share`; requested count = `active_count × withdrawing share`.
    - A `Withdraw` with zero amount is not emitted.
 
 `Load` and `Withdraw` go through `VendorAgent.HandleTransactFromPop(...)` on the instrument's vendor, with the instrument as both `product_id` and `instrument`.

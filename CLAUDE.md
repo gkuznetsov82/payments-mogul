@@ -182,7 +182,8 @@ These codes must be returned exactly as written. Do not rename or add prefixes.
 | `E_WORLD_MISSING_POP` | no `pops` entries |
 | `E_LINK_TARGET_MISSING` | `product_links[]` references unknown `(vendor_id, product_id)` |
 | `E_POP_COUNT_INVALID` | `pop_count <= 0` |
-| `E_RATE_OUT_OF_RANGE` | `daily_onboard`, `daily_active`, `product_links[].daily_load` or `daily_withdraw` outside `[0, 1]` |
+| `E_RATE_OUT_OF_RANGE` | `daily_onboard` or `daily_active` outside `[0, 1]` |
+| `E_FUNDING_CADENCE_INVALID` | `product_links[].loads_per_month` or `withdraws_per_month` is negative |
 | `E_TXN_PARAM_INVALID` | `daily_transact_amount < 0` (`daily_transact_count` is retired) |
 | `E_ONBOARDED_COUNT_INVALID` | `onboarded_count < 0` or `> pop_count` |
 | `E_FRICTION_RANGE_INVALID` | friction `min > max` or either outside `[0, 1]` |

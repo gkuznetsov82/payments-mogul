@@ -15,6 +15,7 @@
 - **Amended 2026-12-26 (settlement review):** the owner accepted decisions 41–43.
 - **Amended 2026-12-26 (decision 44):** the owner accepted decision 44. Both legs of a `same_day` funding chain settle in the same tick, after `Spend`. Handoff `81` is ready for implementation.
 - **Amended 2026-12-26 (Stage 5 review):** Stage 5 was implemented in `4dec444`. The owner ruled that netting is a settlement-demand option, and that a `Load` is rejected when the instrument or the issuer cannot take it. Remediation handoff: `86-stage5-remediation-handoff.md`. Stage 5 is not recorded as delivered until that handoff is delivered.
+- **Amended 2026-12-27:** Stage 5 and its remediation were delivered (`83cb572`). The owner accepted decisions 47 and 48. Cadence is handoff `89`. The retry and message rules are handoff `88`.
 
 ## Context
 
@@ -191,6 +192,8 @@ Stage 5 — settlement (owner 2026-12-26):
 44. **A `same_day` chain finishes in the post-step pass of the tick in which it starts.** The pass repeats, in the existing payment order, until no demand that is due on that date and payable remains. A demand that accrues because an earlier demand in the chain was `paid` is paid in that same pass. `Spend` has already run, so a `Load` accepted in tick `T` is spendable from tick `T+1`. **Accepted by the owner 2026-12-26.**
 45. **Netting is a settlement-demand option.** `netting` on the demand decides whether it joins signed aggregation. The engine does not exclude demands by id. The shipped funding demands and `sd_mal_absorb` set `netting` false, so each is invoiced and paid for its own amount. **Owner, 2026-12-26.**
 46. **A `Load` is rejected when the instrument cannot take it.** If the issuer is not operational, the instrument is not accepting transact, or the instrument has no balance container, the `Load` fails and own funds do not leave. **Owner, 2026-12-26.** A later money-storage design may let the cash leave and withhold the balance credit. That is not this stage.
+47. **Load and Withdraw cadence is times per 30 ticks.** `loads_per_month` and `withdraws_per_month` replace `daily_load` and `daily_withdraw`. Each tick the active mass loads or withdraws the share `min(1, times / 30)`. The loading share closes that share of the gap to the target. **Owner, 2026-12-27.** Decision 26's daily rates are retired when handoff `89` is delivered.
+48. **A failed payable is retried in a later round of the same pass only when its source balance has risen.** Failure messages are emitted when the condition starts and when it changes, not on every attempt. **Owner, 2026-12-27.**
 
 ### What is retired (decision 8)
 

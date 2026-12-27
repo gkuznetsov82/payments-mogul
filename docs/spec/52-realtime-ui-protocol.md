@@ -173,7 +173,7 @@ Stages 2 and 3 were delivered on 2026-12-25 and their fields are required. Stage
 - `transaction_intent_event` is emitted for `Onboard`, `Load` and `Withdraw` and their legs, with `message_kind` absent.
 - `state_snapshot` Pop entries must include:
   - `own_funds` (money object),
-  - per `product_links[]` entry: `instrument_balance`, `available_balance`, `held_amount`, and the link parameters `load_target_amount`, `daily_load`, `daily_withdraw`.
+  - per `product_links[]` entry: `instrument_balance`, `available_balance`, `held_amount`, and the link parameters `load_target_amount`, `loads_per_month`, `withdraws_per_month`.
 - `state_snapshot` instrument product entries must include `customer_balance_amount`.
 - Container balance payloads for a context-scoped container carry `pop_id`, one row per Pop.
 - `tick_committed` summary must report, per tick: income, loaded amount, withdrawn amount.
@@ -208,6 +208,7 @@ Stages 2 and 3 were delivered on 2026-12-25 and their fields are required. Stage
   - auto-pay skipped because item is on hold,
   - auto-pay failure (insufficient funds / missing container mapping),
   - unsolicited advisement with no mapping.
+- A failure or a hold skip emits its message when that condition first holds for the invoice. The same message is emitted again only when the condition changes: a different reason, a different residual, or the item leaving that condition. A later round of the same tick, and a later tick in which the same condition continues, do not emit it again. Every payment attempt still emits its `settlement_resolution_event`.
 - Operator action acknowledgements (`operator_action_ack_event`) must reference underlying entity IDs and action type (`pay_now`, `hold`, `release_hold`).
 - Operator actions are not bound to `message_id`; they are bound to `invoice_id` / `settlement_demand_id`.
 - Action acknowledgement payload must indicate which entity key was used (`invoice_id` or `settlement_demand_id`) and whether target resolution succeeded.

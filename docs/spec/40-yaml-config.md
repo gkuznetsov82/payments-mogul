@@ -1071,8 +1071,8 @@ world:
   - `daily_income` (`number` or money object, `>= 0`) - per unit of `pop_count`, per tick.
 - `product_links[]` additions:
   - `load_target_amount` (`number` or money object, `>= 0`, default `0`) - per onboarded unit.
-  - `daily_load` (`float`, `0..1`, default `0`).
-  - `daily_withdraw` (`float`, `0..1`, default `0`).
+  - `loads_per_month` (`number`, `>= 0`, default `0`) - loads per active unit per 30 ticks. `daily_load` is retired.
+  - `withdraws_per_month` (`number`, `>= 0`, default `0`) - withdrawals per active unit per 30 ticks. `daily_withdraw` is retired.
   - `opening_balance` (`number` or money object, `>= 0`, default `0`) - total for the link.
 
 Money-typed Pop fields follow the rule of `daily_transact_amount`: a scalar is in `money.default_currency`; a money object must name that currency.
@@ -1081,7 +1081,7 @@ Money-typed Pop fields follow the rule of `daily_transact_amount`: a scalar is i
 
 - `balance_container_ref` (`string`, optional) - for instrument classes only. Must name a context-scoped container of the product's profile.
 
-There is no key for leaving an instrument. A Pop leaves quietly through `daily_load` and `daily_withdraw`. Offboarding by the issuer is not specified yet (**ADR-0005**, open question 8).
+There is no key for leaving an instrument. A Pop leaves quietly through `loads_per_month` and `withdraws_per_month`. Offboarding by the issuer is not specified yet (**ADR-0005**, open question 8).
 
 `pipeline.pipeline_profiles[]` changes:
 
@@ -1097,6 +1097,7 @@ Removed from the shipped configs:
 
 - The opening balance of the issuer's customer-funds container. Customer funds now come only from `Load` and from `opening_balance` on Pop links.
 - The issuer's settlement-funds opening balance stays: it is the issuer's own money.
+- Each issuer's `own_funds_container` opens at `15000.00`. Fees are paid from that container. The settlement container does not pay fees.
 
 Illustrative fragment:
 
@@ -1184,8 +1185,8 @@ world:
           known: true
           onboarded_count: 0
           load_target_amount: 100.00
-          daily_load: 0.25
-          daily_withdraw: 0.0
+          loads_per_month: 2
+          withdraws_per_month: 0
           opening_balance: 0.0
 ```
 
@@ -1216,7 +1217,7 @@ All amounts in this fragment are placeholders. Calibration notes are in **`41-ba
 - `world.vendor_agents[].products[]`, for `SinkChannelProduct` only:
   - `served_needs[]` - `geography`, `category`, `presence`
   - `coding_table` - map of category to `{ mcc, threeds_rate }`, and a required `default` entry. `mcc` is four digits. `threeds_rate` is in `[0, 1]`.
-- `load_target_amount` and `daily_load` decide how much of the Pop's funds each instrument can win.
+- `load_target_amount` and `loads_per_month` decide how much of the Pop's funds each instrument can win.
 - Each Pop has one built-in own-funds container and a built-in payment policy sourced from it. The world does not author a Pop profile. `ctx.pop.own_funds` is retired.
 - An instrument with a `balance_container_ref` binds `funding_rail_product` in its `entity_roles`.
 - The funding-rail profile declares a settlement container, a payment policy sourced from it, `sd_load_pop_to_rail`, and `sd_withdraw_rail_to_pop`. `Load` is addressed to the rail. The issuer no longer forwards `Load`.

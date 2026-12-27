@@ -48,7 +48,15 @@ This track reshapes the consumer flow of `prototype_vendor_pop_v1` in five stage
 | 2 | Authorization and clearing as channel message patterns; holds at the issuer | `78-message-patterns-stage2-handoff.md` | Delivered 2026-12-25 |
 | 3 | Pop own funds and income; instrument balances that limit spend; `Load`, `Withdraw`; onboarding in the pipeline | `79-funding-and-balances-stage3-handoff.md` | Delivered 2026-12-25 |
 | 4 | `MAL` (Market At Large) with exclusive onboarding | `80-market-at-large-stage4-handoff.md` | Delivered 2026-12-26 |
-| 5 | Multi-provider onboarding; spending needs; share of wallet; merchant coding; active and dormant stocks; funding and `MAL` settlement | `81-share-of-wallet-stage5-handoff.md`, remediation `86-stage5-remediation-handoff.md` | Implemented `4dec444`. Remediation handoff `86` is ready |
+| 5 | Multi-provider onboarding; spending needs; share of wallet; merchant coding; active and dormant stocks; funding and `MAL` settlement | `81-share-of-wallet-stage5-handoff.md`, remediation `86-stage5-remediation-handoff.md` | Delivered 2026-12-26 (`83cb572`) |
+
+After Stage 5, in this order:
+
+| Step | Delivers | Handoff | Starts when |
+|---|---|---|---|
+| Flood remediation | One retry rule for a failed payable; failure messages that do not repeat while the failure is unchanged; issuer own funds open at 15,000 | `88-settlement-message-flood-handoff.md` | Ready |
+| Load cadence and funds share | `loads_per_month` and `withdraws_per_month`; default world holds about 25% of wallet funds on the cards on the first day of month 2 | `89-load-cadence-and-funds-share-handoff.md` | Handoff `88` delivered, and ADR-0006 Stage 1 delivered |
+| Non-payment consequences | Tiered creditor reactions to unpaid fees and settlement demands | ADR-0007 | Handoff `89` delivered; ADR-0007 accepted |
 
 Done, for each stage:
 
@@ -72,7 +80,7 @@ This track bounds what the TUI holds and moves recent history to the server. It 
 
 | Stage | Delivers | Handoff | Starts when |
 |---|---|---|---|
-| 1 | TUI holds a window of recent ticks; display work no longer grows with the run | `82-tui-bounded-history-stage1-handoff.md` | Owner has reviewed decisions 6–9 |
+| 1 | TUI holds a window of recent ticks; display work no longer grows with the run. The Messages list is bounded by the line cap | `82-tui-bounded-history-stage1-handoff.md` | Handoff `88` delivered, and the owner has reviewed decisions 6–9 |
 | 2 | Server event history store, `GET /history/events`, snapshot carries open obligations and totals | `83-event-history-store-stage2-handoff.md` | Stage 1 delivered, Stage 1 of ADR-0005 committed, owner has reviewed decisions 10–14 |
 | 3 | TUI fills its window on connect and steps back through older ticks | `84-tui-history-browse-stage3-handoff.md` | Stage 2 delivered, owner has reviewed decisions 15–16 |
 

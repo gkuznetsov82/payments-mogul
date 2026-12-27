@@ -31,17 +31,19 @@ Keys: **`40-yaml-config.md`**. Formulas: **`32-variables-stocks-flows.md`**. Val
 | `own_funds.opening_amount` | Pop | amount per pop unit | `>= 0` | Starting wealth | `0`: the first loads wait for income |
 | `own_funds.daily_income` | Pop | amount per pop unit per tick | `>= 0` | The macroeconomic ceiling on everything a Pop can load or spend | `0`: own funds only fall; spend dies out |
 | `load_target_amount` | Pop instrument link | amount per onboarded unit | `>= 0` | How much a customer keeps on the instrument | `0`: never loads. Very high: own funds drain into the instrument |
-| `daily_load` | Pop instrument link | share per tick | `0..1` | How fast the gap to the target closes | `1`: tops up fully every tick |
-| `daily_withdraw` | Pop instrument link | share per tick | `0..1` | Leakage of balance back to own funds | High values fight `daily_load` and churn the funding rail |
+| `loads_per_month` | Pop instrument link | times per 30 ticks | `>= 0` | How often active customers load. The daily share is `min(1, loads_per_month / 30)` | `0`: never loads. `30` or more: the whole active mass loads every tick |
+| `withdraws_per_month` | Pop instrument link | times per 30 ticks | `>= 0` | How often active customers withdraw. The daily share is `min(1, withdraws_per_month / 30)` | High values fight loading and churn the funding rail |
 
 Calibration notes:
 
 - Income against demand. Per pop unit, spend demand per tick is `daily_active × daily_transact_amount`. If `daily_income` is above it, own funds grow without bound. If below, spend is income-limited and issuers see declines for insufficient balance.
 - Target against demand. `load_target_amount` below one tick's demand per onboarded unit makes balance the binding limit on spend.
-- Leaving quietly. A Pop leaves an instrument through `daily_load` of zero and `daily_withdraw` above zero. From Stage 5, `daily_attrition` also moves active customers to dormant. Denied onboarding returns to those who have not onboarded and may apply again.
+- Leaving quietly. A Pop leaves an instrument through `loads_per_month` of zero and `withdraws_per_month` above zero. From Stage 5, `daily_attrition` also moves active customers to dormant. Denied onboarding returns to those who have not onboarded and may apply again.
 - Decline signal. Declines for insufficient balance start only when a segment's whole available balance is below one tick's demand. With a target of several ticks of demand, they appear late and abruptly.
 - Stage 4. `MAL` can absorb at most its per-capita share of own funds per tick. With income above demand, own funds accumulate on the `MAL` side as well.
-- Stage 5. Share of wallet is the ratio of loaded balance to all funds, applied inside each spending need. `load_target_amount` and `daily_load` are the levers a provider's attractiveness will act on later. Need shares set the mix of what is bought; they do not choose the instrument. A load raises the balance only after the rail has paid the issuer.
+- Stage 5. Share of wallet is the ratio of loaded balance to all funds, applied inside each spending need. `load_target_amount` and the load cadence are the levers a provider's attractiveness will act on later. Need shares set the mix of what is bought; they do not choose the instrument. A load raises the balance only after the rail has paid the issuer.
+- Issuer fee money. Each issuer opens `own_funds_container` at `15000`. That balance pays fee invoices. It is a starting float, not a revenue line.
+- Funds share. The default world is calibrated so that, on the first day of the second simulation month, instrument balances are about 25% of wallet funds `W`. Spend share follows that funds share. Income above spend demand still grows own funds, so the funds share falls after that date unless a later calibration changes income or the targets.
 
 ---
 

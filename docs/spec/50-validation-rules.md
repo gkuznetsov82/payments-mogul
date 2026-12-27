@@ -158,7 +158,8 @@ Hard errors:
 |---|---|
 | `E_POP_OWN_FUNDS_INVALID` | `own_funds` missing on a Pop, or `opening_amount` or `daily_income` negative. |
 | `E_POP_LINK_AMOUNT_INVALID` | `load_target_amount` or `opening_balance` negative. |
-| `E_RATE_OUT_OF_RANGE` | Extended: `daily_load` or `daily_withdraw` outside `[0, 1]`. |
+| `E_RATE_OUT_OF_RANGE` | `daily_onboard` or `daily_active` outside `[0, 1]`. When handoff `89` is delivered, `daily_load` and `daily_withdraw` are retired and are not accepted. |
+| `E_FUNDING_CADENCE_INVALID` | When handoff `89` is delivered: `loads_per_month` or `withdraws_per_month` is negative. |
 | `E_AMOUNT_CURRENCY_WITHOUT_MONEY` | Extended: any money-typed Pop field authored as a money object while `money.default_currency` is not set. |
 | `E_AMOUNT_CURRENCY_MISMATCH` | Extended: the currency of any money-typed Pop field differs from `money.default_currency`. |
 | `E_BALANCE_CONTAINER_INVALID` | `balance_container_ref` on a product that is not an instrument class; or naming a container not defined in the product's profile; or naming a container that is not context-scoped. |
@@ -175,7 +176,7 @@ Warnings:
 |---|---|
 | `W_INSTRUMENT_NO_BALANCE_CONTAINER` | An instrument product has no `balance_container_ref`. Pops can onboard to it but can neither load nor spend. |
 | `W_BALANCE_NOT_FUNDED` | Stage 3 and Stage 4: an instrument has a balance container, but no asset-transfer rule triggered by `Load` credits it. Stage 5 replaces this: the warning is returned when no asset-transfer rule triggered by `sd_load_rail_to_issuer` credits the balance container. |
-| `W_POP_NEVER_LOADS` | A known instrument link has `opening_balance` of zero and either `daily_load` or `load_target_amount` of zero. The Pop will never spend through it. |
+| `W_POP_NEVER_LOADS` | A known instrument link has `opening_balance` of zero and either `load_target_amount` of zero, or a zero load cadence (`daily_load` until handoff `89`, `loads_per_month` from that handoff). The Pop will never spend through it. |
 | `W_SPEND_ROUTE_MISSES_INSTRUMENT` | Meaning strengthened: every `Spend` on that route is rejected at run time (`INSTRUMENT_NOT_ON_ROUTE`). |
 
 Runtime reason codes introduced:
