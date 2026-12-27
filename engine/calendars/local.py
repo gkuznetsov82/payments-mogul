@@ -15,7 +15,7 @@ from __future__ import annotations
 from datetime import date as _date_t
 from pathlib import Path
 
-import yaml
+from engine import yamlio
 
 
 class LocalHolidaySource:
@@ -27,7 +27,7 @@ class LocalHolidaySource:
         p = Path(path)
         if not p.exists():
             raise FileNotFoundError(f"local holiday file not found: {p}")
-        data = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+        data = yamlio.load(p.read_text(encoding="utf-8")) or {}
         by_cal: dict[str, set[_date_t]] = {}
         for entry in data.get("calendars") or []:
             cid = entry.get("calendar_id")

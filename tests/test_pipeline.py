@@ -24,6 +24,8 @@ from pathlib import Path
 import pytest
 import yaml as pyyaml
 
+from engine import yamlio
+
 from engine.config.loader import ConfigValidationError, load_config
 from engine.pipeline.value_dates import resolve_value_date
 from engine.simulation.engine import SimulationEngine
@@ -35,13 +37,15 @@ FIXTURE = Path(__file__).parent / "fixtures" / "v3_pipeline_full.yaml"
 
 # ---------------------------------------------------------------- helpers
 
-async def _drain(q: asyncio.Queue, timeout: float = 0.1) -> list[dict]:
-    out = []
+async def _drain(q: asyncio.Queue, timeout: float = 0.0) -> list[dict]:
+    """Every envelope already queued. The tick that produced them was awaited
+    to the end and the queue is unbounded, so nothing is still in flight;
+    waiting on a timeout only made each call cost the timeout."""
+    out: list[dict] = []
     while True:
         try:
-            ev = await asyncio.wait_for(q.get(), timeout=timeout)
-            out.append(ev)
-        except asyncio.TimeoutError:
+            out.append(q.get_nowait())
+        except asyncio.QueueEmpty:
             return out
 
 
@@ -53,12 +57,12 @@ def _engine() -> SimulationEngine:
 
 
 def _yaml_data() -> dict:
-    return pyyaml.safe_load(FIXTURE.read_text(encoding="utf-8"))
+    return yamlio.load(FIXTURE.read_text(encoding="utf-8"))
 
 
 def _write_tmp(tmp_path, data: dict) -> Path:
     p = tmp_path / "cfg.yaml"
-    p.write_text(pyyaml.dump(data))
+    p.write_text(yamlio.dump(data))
     return p
 
 
@@ -1577,22 +1581,3 @@ async def test_adr0003_determinism_pop_owned_refund():
     a = await run()
     b = await run()
     assert a == b, "Pop-owned refund derivation must be deterministic"
-
-
-# ---------------------------------------------------------------- SQLite store
-
-@pytest.mark.asyncio
-async def test_pipeline_sqlite_store_records_events():
-    """Pipeline events must land in the engine's SQLite observability store."""
-    eng = _engine()
-    await eng._run_one_tick(next_day_mode=True)
-    store = eng._pipeline_store
-    assert store is not None
-    intents = store.list("intents")
-    fees = store.list("fees")
-    postings = store.list("postings")
-    transfers = store.list("transfers")
-    assert intents, "intents table should have rows"
-    assert fees, "fees table should have rows"
-    assert postings, "postings table should have rows"
-    assert transfers, "transfers table should have rows"

@@ -20,7 +20,7 @@ import copy
 from pathlib import Path
 
 import pytest
-import yaml as pyyaml
+from engine import yamlio
 
 from engine.config.loader import ConfigValidationError, load_config
 from engine.simulation.engine import SimulationEngine
@@ -73,7 +73,7 @@ ONE_NEED = {"geography": "domestic", "category": "grocery", "presence": "in_pers
 
 
 def _fixture_data() -> dict:
-    data = pyyaml.safe_load(FIXTURE.read_text(encoding="utf-8"))
+    data = yamlio.load(FIXTURE.read_text(encoding="utf-8"))
     _pop(data)["spending_needs"] = [dict(ONE_NEED)]
     return data
 
@@ -116,7 +116,7 @@ def _single_world() -> dict:
 
 def _write(tmp_path, data: dict, name: str = "cfg.yaml") -> Path:
     p = tmp_path / name
-    p.write_text(pyyaml.dump(data), encoding="utf-8")
+    p.write_text(yamlio.dump(data), encoding="utf-8")
     return p
 
 
@@ -127,12 +127,15 @@ def _engine_for(path: Path) -> SimulationEngine:
     return eng
 
 
-async def _drain(q: asyncio.Queue, timeout: float = 0.1) -> list[dict]:
-    out = []
+async def _drain(q: asyncio.Queue, timeout: float = 0.0) -> list[dict]:
+    """Every envelope already queued. The tick that produced them was awaited
+    to the end and the queue is unbounded, so nothing is still in flight;
+    waiting on a timeout only made each call cost the timeout."""
+    out: list[dict] = []
     while True:
         try:
-            out.append(await asyncio.wait_for(q.get(), timeout=timeout))
-        except asyncio.TimeoutError:
+            out.append(q.get_nowait())
+        except asyncio.QueueEmpty:
             return out
 
 
@@ -927,7 +930,7 @@ def test_no_shipped_file_depends_on_retired_behavior():
     the default world triggers money movement and charges on clearing ids only."""
     for path in (DEFAULT_CONFIG, FIXTURE, ROOT / "configs" / "prototype_v0.yaml",
                  ROOT / "configs" / "prototype_v2_foundations_example.yaml"):
-        data = pyyaml.safe_load(path.read_text(encoding="utf-8"))
+        data = yamlio.load(path.read_text(encoding="utf-8"))
         for v in data["world"]["vendor_agents"]:
             for p in v["products"]:
                 if p["product_class"] == "SinkChannelProduct":

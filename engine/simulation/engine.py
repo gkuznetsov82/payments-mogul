@@ -25,9 +25,13 @@ from engine.config.loader import ConfigValidationError, load_config
 from engine.config.models import PrototypeConfig
 from engine.money import CurrencyCatalog
 from engine.numeric import round_amount, round_count
-from engine.pipeline.executor import PipelineExecutor, cfg_pipeline_runtime
-from engine.pipeline.store import PipelineStore
+from engine.pipeline.executor import PipelineExecutor
 from engine.scenario import ScenarioDates
+from engine.simulation.history import (
+    UNRECORDED_EVENTS,
+    EventHistoryStore,
+    SnapshotAccumulator,
+)
 from engine.simulation.model import PaymentsMogulModel
 
 
@@ -110,9 +114,15 @@ class SimulationEngine:
             self._calendar_registry = CalendarRegistry.from_config(cfg)
             self._region_registry = RegionRegistry.from_config(cfg, self._calendar_registry)
         self._pending_pipeline_events: list[dict] = []
-        self._pipeline_store: PipelineStore | None = None
-        if cfg_pipeline_runtime(cfg):
-            self._pipeline_store = PipelineStore(":memory:")
+        # ADR-0006 Stage 2 (spec 52 §Event history): every stream envelope
+        # carries `seq`, counted from 1 per world generation; every emitted
+        # event except the lifecycle ones is recorded in full in the event
+        # history store, which belongs to every world, pipeline or not. The
+        # accumulator keeps the snapshot additions (open obligations, ledger
+        # and movement totals) from the emitted events since tick 0.
+        self._seq: int = 0
+        self.history: EventHistoryStore = EventHistoryStore()
+        self._snapshot_state: SnapshotAccumulator = SnapshotAccumulator()
         # ADR-0005: routing runs inside the Pops' Transact() calls, so the
         # agents reach the executor through the model. The executor exists for
         # every config; without an executable pipeline it treats the channel
@@ -141,11 +151,9 @@ class SimulationEngine:
             return None
 
     def _buffer_pipeline_event(self, event_type: str, data: dict) -> None:
-        """Pipeline executor pushes here; engine drains to SSE after tick commit
-        and persists to the SQLite observability store (ADR-0002)."""
+        """Pipeline executor pushes here; the engine emits after the step, in
+        order, and the emit path records each event (ADR-0006 Stage 2)."""
         self._pending_pipeline_events.append({"event": event_type, "data": data})
-        if self._pipeline_store is not None:
-            self._pipeline_store.record(event_type, data)
 
     @staticmethod
     def _load_currency_catalog(cfg: PrototypeConfig,
@@ -189,6 +197,16 @@ class SimulationEngine:
     # active, all externally-visible amount-bearing fields must be money objects
     # `{amount, currency}`. v0 configs (no `money` section) keep scalar floats.
 
+    def _money_payload(self, amount, currency: str | None):
+        """Like `_amount_payload`, labelled with the given currency when it
+        is known (a ledger or container may not be in the default currency)."""
+        sim = self.cfg.simulation
+        scaled = round_amount(float(amount or 0), sim.amount_scale_dp, sim.amount_rounding_mode)
+        if self.money_object_mode and (currency or self.default_currency):
+            fmt = f"{{:.{sim.amount_scale_dp}f}}"
+            return {"amount": fmt.format(scaled), "currency": currency or self.default_currency}
+        return scaled
+
     def _amount_payload(self, amount):
         """Convert an internal scalar amount to the wire shape for this engine.
 
@@ -231,9 +249,36 @@ class SimulationEngine:
             pass
 
     async def _emit(self, event_type: str, data: dict) -> None:
-        envelope = {"event": event_type, "data": data}
+        # Spec 52 §Sequence numbers: `seq` rises by one per emitted event, in
+        # emission order, and starts at 1 for each world generation.
+        self._seq += 1
+        envelope = {"event": event_type, "data": data, "seq": self._seq}
+        # Spec 52 §History store: every event but the lifecycle ones is
+        # recorded in full, under the payload's tick, else the in-progress
+        # tick, else the last committed one. Recording never touches the
+        # simulation.
+        if event_type not in UNRECORDED_EVENTS:
+            self.history.record(self._seq, self._history_tick_id(data), event_type, data)
+            self._snapshot_state.on_event(event_type, data)
         for q in list(self._subscribers):
             await q.put(envelope)
+
+    def _history_tick_id(self, data: dict) -> int:
+        tick = data.get("tick_id") if isinstance(data, dict) else None
+        if isinstance(tick, int) and not isinstance(tick, bool):
+            return tick
+        if self._in_progress_tick_id is not None:
+            return self._in_progress_tick_id
+        return self.tick_id
+
+    @property
+    def world_generation(self) -> int:
+        return self._world_generation
+
+    @property
+    def last_event_seq(self) -> int:
+        """The `seq` of the last event emitted (spec 52 §Sequence numbers)."""
+        return self._seq
 
     # ------------------------------------------------------------------ control API
 
@@ -586,6 +631,11 @@ class SimulationEngine:
         self._next_day_event.clear()
         self._world_generation = next_gen
         self.state = EngineState.PAUSED
+        # Spec 52 §History store: the store belongs to one world generation
+        # and `seq` starts again at 1; the snapshot additions start over.
+        self._seq = 0
+        self.history.clear()
+        self._snapshot_state.clear()
         # Re-resolve v2 runtime context after reload (spec 40).
         self._scenario_dates = ScenarioDates.from_config(
             cfg.scenario.start_date if cfg.scenario.start_date else None
@@ -600,11 +650,6 @@ class SimulationEngine:
         if cfg.calendars:
             self._calendar_registry = CalendarRegistry.from_config(cfg)
             self._region_registry = RegionRegistry.from_config(cfg, self._calendar_registry)
-        if self._pipeline_store is not None:
-            self._pipeline_store.close()
-            self._pipeline_store = None
-        if cfg_pipeline_runtime(cfg):
-            self._pipeline_store = PipelineStore(":memory:")
         # A world restart clears open authorizations and holds with the
         # agents, and every executor state with the executor (criterion 22).
         self._pipeline_executor = PipelineExecutor(
@@ -844,6 +889,9 @@ class SimulationEngine:
             "speed_multiplier": self.speed_multiplier,
             **summary,
         })
+        # Spec 52 §History store, retention: when tick T commits, records of
+        # ticks <= T - debug_history_max_ticks are removed.
+        self.history.prune(self.tick_id - sim.debug_history_max_ticks)
         await self._emit("state_snapshot", self.build_snapshot())
 
     def _apply_command(self, cmd: ControlCommand) -> None:
@@ -961,6 +1009,9 @@ class SimulationEngine:
             # are owned by that party; their ids double as product ids.
             if agent_id is None and (pid in self.model.pops or pid == self.model.mal.mal_id):
                 agent_id = pid
+            # Spec 52 §Snapshot additions: movement totals over every
+            # non-failed value_transfer_event of the world generation.
+            movement = self._snapshot_state.movement_total(pid, entry["path"])
             containers_payload.append({
                 "agent_id": agent_id,
                 "product_id": pid,
@@ -974,7 +1025,22 @@ class SimulationEngine:
                 "opening_balance": entry["opening_balance"],
                 "scheduled_total": entry["scheduled_total"],
                 "scheduled_count": entry["scheduled_count"],
+                "movement_net": self._money_payload(movement.net_amount, entry["currency"]),
+                "movement_count": int(movement.movement_count),
             })
+        # Spec 52 §Snapshot additions: ledger totals per (product_id,
+        # ledger_ref) over every posting_entry_event of the world generation,
+        # and the open obligations with their hold state and last settlement.
+        ledgers_payload = [{
+            "product_id": total.product_id,
+            "ledger_ref": total.ledger_ref,
+            "path": total.path,
+            "currency": total.currency or self.default_currency,
+            "net_amount": self._money_payload(total.net_amount, total.currency),
+            "posting_count": int(total.posting_count),
+        } for total in self._snapshot_state.ledger_totals()]
+        obligations_payload = self._snapshot_state.open_obligations(
+            self._pipeline_executor.held_invoice_ids)
         return {
             "tick_id": self.tick_id,
             "engine_state": self.state.value,
@@ -999,7 +1065,14 @@ class SimulationEngine:
                 "amount_scale_dp": sim.amount_scale_dp,
                 "amount_rounding_mode": sim.amount_rounding_mode,
                 "count_rounding_mode": sim.count_rounding_mode,
+                # Spec 40 §Simulation and observability (ADR-0006 Stage 2).
+                "debug_history_default_ticks": sim.debug_history_default_ticks,
+                "debug_history_max_ticks": sim.debug_history_max_ticks,
             },
+            # Spec 52 §Snapshot additions.
+            "last_event_seq": self._seq,
+            "obligations": obligations_payload,
+            "ledgers": ledgers_payload,
             "containers": containers_payload,
             **snap,
             "recent_outcomes": list(self._recent_outcomes[-20:]),

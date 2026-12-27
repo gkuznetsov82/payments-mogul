@@ -20,7 +20,7 @@ import asyncio
 from pathlib import Path
 
 import pytest
-import yaml as pyyaml
+from engine import yamlio
 
 from engine.config.loader import load_config
 from engine.simulation.engine import SimulationEngine
@@ -39,7 +39,7 @@ SETTLEMENT = "settlement_funds_container"
 # ---------------------------------------------------------------- helpers
 
 def _fixture_data() -> dict:
-    return pyyaml.safe_load(FIXTURE.read_text(encoding="utf-8"))
+    return yamlio.load(FIXTURE.read_text(encoding="utf-8"))
 
 
 def _vendor(data: dict, vendor_id: str) -> dict:
@@ -92,7 +92,7 @@ def _dual_world() -> dict:
 
 def _write(tmp_path, data: dict, name: str = "cfg.yaml") -> Path:
     p = tmp_path / name
-    p.write_text(pyyaml.dump(data), encoding="utf-8")
+    p.write_text(yamlio.dump(data), encoding="utf-8")
     return p
 
 
@@ -103,12 +103,15 @@ def _engine_for(path: Path) -> SimulationEngine:
     return eng
 
 
-async def _drain(q: asyncio.Queue, timeout: float = 0.1) -> list[dict]:
-    out = []
+async def _drain(q: asyncio.Queue, timeout: float = 0.0) -> list[dict]:
+    """Every envelope already queued. The tick that produced them was awaited
+    to the end and the queue is unbounded, so nothing is still in flight;
+    waiting on a timeout only made each call cost the timeout."""
+    out: list[dict] = []
     while True:
         try:
-            out.append(await asyncio.wait_for(q.get(), timeout=timeout))
-        except asyncio.TimeoutError:
+            out.append(q.get_nowait())
+        except asyncio.QueueEmpty:
             return out
 
 
@@ -282,7 +285,7 @@ def test_issuers_open_own_funds_at_15000_and_pay_fees_from_them():
 async def test_default_world_pays_its_first_fee_invoices_from_own_funds(tmp_path):
     """Criterion 6 at run time: the first monthly fee invoices of the default
     world are paid out of the issuers' own funds, with no failure message."""
-    data = pyyaml.safe_load(DEFAULT_CONFIG.read_text(encoding="utf-8"))
+    data = yamlio.load(DEFAULT_CONFIG.read_text(encoding="utf-8"))
     data["simulation"]["tick_wall_clock_base_ms"] = 0
     data["simulation"]["intake_window_ms"] = 1
     eng = _engine_for(_write(tmp_path, data))
@@ -305,7 +308,7 @@ async def test_the_pre_88_default_world_no_longer_floods(tmp_path):
     tick 36 and, before this change, emitted 9 to 18 critical messages per
     tick (444 by tick 75). Now each failing invoice is reported once, and the
     failed attempts stay visible as settlement resolutions."""
-    data = pyyaml.safe_load(DEFAULT_CONFIG.read_text(encoding="utf-8"))
+    data = yamlio.load(DEFAULT_CONFIG.read_text(encoding="utf-8"))
     data["simulation"]["tick_wall_clock_base_ms"] = 0
     data["simulation"]["intake_window_ms"] = 1
     for key in (ISSUER, ("vendor_beta", "prod_prepaid_beta")):

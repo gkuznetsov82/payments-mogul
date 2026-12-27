@@ -17,7 +17,7 @@ import asyncio
 from pathlib import Path
 
 import pytest
-import yaml as pyyaml
+from engine import yamlio
 
 from engine.config.loader import ConfigValidationError, load_config
 from engine.simulation.engine import SimulationEngine
@@ -33,7 +33,7 @@ ISSUER = ("vendor_alpha", "prod_prepaid_alpha")
 # ---------------------------------------------------------------- helpers
 
 def _fixture_data() -> dict:
-    return pyyaml.safe_load(FIXTURE.read_text(encoding="utf-8"))
+    return yamlio.load(FIXTURE.read_text(encoding="utf-8"))
 
 
 def _pop(data: dict, pop_id: str = "pop_main") -> dict:
@@ -60,7 +60,7 @@ def _dual_world(**link_overrides) -> dict:
 
 def _write(tmp_path, data: dict, name: str = "cfg.yaml") -> Path:
     p = tmp_path / name
-    p.write_text(pyyaml.dump(data), encoding="utf-8")
+    p.write_text(yamlio.dump(data), encoding="utf-8")
     return p
 
 
@@ -77,12 +77,15 @@ def _error_code(tmp_path, data: dict) -> str:
     return exc.value.code
 
 
-async def _drain(q: asyncio.Queue, timeout: float = 0.1) -> list[dict]:
-    out = []
+async def _drain(q: asyncio.Queue, timeout: float = 0.0) -> list[dict]:
+    """Every envelope already queued. The tick that produced them was awaited
+    to the end and the queue is unbounded, so nothing is still in flight;
+    waiting on a timeout only made each call cost the timeout."""
+    out: list[dict] = []
     while True:
         try:
-            out.append(await asyncio.wait_for(q.get(), timeout=timeout))
-        except asyncio.TimeoutError:
+            out.append(q.get_nowait())
+        except asyncio.QueueEmpty:
             return out
 
 
@@ -215,7 +218,7 @@ async def test_default_world_cards_hold_about_a_quarter_of_the_wallet_on_the_fir
     """Criterion 5: the sum of the instruments' `wallet_share` (the allocation
     share B_i / W of the tick dated 2026-02-01, not the snapshot available
     balance) is between 0.22 and 0.28."""
-    data = pyyaml.safe_load(DEFAULT_CONFIG.read_text(encoding="utf-8"))
+    data = yamlio.load(DEFAULT_CONFIG.read_text(encoding="utf-8"))
     data["simulation"]["tick_wall_clock_base_ms"] = 0
     data["simulation"]["intake_window_ms"] = 1
     assert data["scenario"]["start_date"] == "2026-01-01"

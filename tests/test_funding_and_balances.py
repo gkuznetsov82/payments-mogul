@@ -30,7 +30,7 @@ import copy
 from pathlib import Path
 
 import pytest
-import yaml as pyyaml
+from engine import yamlio
 
 from engine.config.loader import ConfigValidationError, load_config
 from engine.simulation.engine import SimulationEngine
@@ -67,7 +67,7 @@ DEMAND = 10000 * 0.40 * 22.5
 # ---------------------------------------------------------------- helpers
 
 def _fixture_data() -> dict:
-    data = pyyaml.safe_load(FIXTURE.read_text(encoding="utf-8"))
+    data = yamlio.load(FIXTURE.read_text(encoding="utf-8"))
     _pop(data)["spending_needs"] = [dict(ONE_NEED)]
     return data
 
@@ -141,7 +141,7 @@ def _add_second_card(data: dict, pop_id: str = "pop_main", **link_overrides) -> 
 
 def _write(tmp_path, data: dict, name: str = "cfg.yaml") -> Path:
     p = tmp_path / name
-    p.write_text(pyyaml.dump(data), encoding="utf-8")
+    p.write_text(yamlio.dump(data), encoding="utf-8")
     return p
 
 
@@ -152,12 +152,15 @@ def _engine_for(path: Path) -> SimulationEngine:
     return eng
 
 
-async def _drain(q: asyncio.Queue, timeout: float = 0.1) -> list[dict]:
-    out = []
+async def _drain(q: asyncio.Queue, timeout: float = 0.0) -> list[dict]:
+    """Every envelope already queued. The tick that produced them was awaited
+    to the end and the queue is unbounded, so nothing is still in flight;
+    waiting on a timeout only made each call cost the timeout."""
+    out: list[dict] = []
     while True:
         try:
-            out.append(await asyncio.wait_for(q.get(), timeout=timeout))
-        except asyncio.TimeoutError:
+            out.append(q.get_nowait())
+        except asyncio.QueueEmpty:
             return out
 
 
@@ -936,7 +939,7 @@ async def test_customer_funds_have_no_opening_balance_and_nothing_is_spent_befor
     eng = SimulationEngine(cfg); eng.state_from_idle()
     rows = [c for c in eng.build_snapshot()["containers"] if c["container_ref"] == CUSTOMER_FUNDS]
     assert rows and all(c["opening_balance"] == 0.0 and c["current_balance"] == 0.0 for c in rows)
-    data = pyyaml.safe_load(DEFAULT_CONFIG.read_text(encoding="utf-8"))
+    data = yamlio.load(DEFAULT_CONFIG.read_text(encoding="utf-8"))
     data["simulation"]["tick_wall_clock_base_ms"] = 0
     data["simulation"]["intake_window_ms"] = 1
     for link in _pop(data)["product_links"]:

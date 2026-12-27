@@ -2912,7 +2912,8 @@ def test_h82_history_options_defaults_and_usage_errors():
     set depth and cap, default 7 and 2000; a value below 1 or not an integer
     is a usage error at startup; the usage text names both options."""
     args = tui_module.parse_args([])
-    assert args.history_ticks == 7 and args.history_max_lines == 2000
+    # Handoff 83 criterion 23: no flag means "take the server's default".
+    assert args.history_ticks is None and args.history_max_lines == 2000
     args = tui_module.parse_args(["--history-ticks", "12", "--history-max-lines", "300"])
     assert args.history_ticks == 12 and args.history_max_lines == 300
     for bad in (["--history-ticks", "0"], ["--history-ticks", "-3"], ["--history-ticks", "2.5"],
@@ -3003,27 +3004,31 @@ def _median_around(times: dict[int, float], tick: int, width: int = 5) -> float:
     return statistics.median(times[t] for t in range(tick - width + 1, tick + 1))
 
 
+LATE_TICK = 152  # well past the point where a 7-tick window has saturated; like 20 it is
+                 # 2 mod 3, so both windows hold the same number of the every-third-tick messages
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scheme_creditor", [False, True],
                          ids=["default-selection", "vendor_scheme-creditor"])
 async def test_h82_work_per_tick_and_first_show_are_bounded(scheme_creditor):
-    """Handoff 82 criteria 9, 10 and 11: on a stream of 455 ticks with the
-    default depth, the time to handle one tick at tick 455 is at most twice
+    """Handoff 82 criteria 9, 10 and 11: on a stream of 152 ticks with the
+    default depth, the time to handle one tick at tick 152 is at most twice
     the time at tick 20, and so is the time to show each of Pipeline, Books,
     Accounts and Logs for the first time; also with `vendor_scheme` selected
     as creditor in Obligations. Medians over the five ticks ending at 20 and
-    455 keep single-sample jitter out; a 50 ms floor keeps timer granularity
+    152 keep single-sample jitter out; a 50 ms floor keeps timer granularity
     out. The unbounded client failed this by seconds (ADR-0006 §Context)."""
     late = MogulApp(base_url="http://127.0.0.1:0")
     late._start_sse_worker = lambda: None  # no reconnect-loop notices in the timing
     async with late.run_test(size=(120, 36)) as pilot:
         await pilot.pause()
-        times = await _replay(late, pilot, 455, scheme_creditor=scheme_creditor)
+        times = await _replay(late, pilot, LATE_TICK, scheme_creditor=scheme_creditor)
         held_late = {lid: late.query_one(f"#{lid}", _Log).held_line_count
                      for lid in ("pipeline-log", "books-log", "accounts-log", "event-log")}
         show_late = await _time_first_show(late, pilot)
         # The window holds what it should and nothing more.
-        assert all(min(_entry_ticks(late, lid)) >= 455 - 7 + 1
+        assert all(min(_entry_ticks(late, lid)) >= LATE_TICK - 7 + 1
                    for lid in ("pipeline-log", "books-log", "accounts-log", "event-log"))
         assert len(late._invoices) <= 2 * (7 + 1) + 2
     early = MogulApp(base_url="http://127.0.0.1:0")
@@ -3035,12 +3040,12 @@ async def test_h82_work_per_tick_and_first_show_are_bounded(scheme_creditor):
                       for lid in ("pipeline-log", "books-log", "accounts-log", "event-log")}
         show_early = await _time_first_show(early, pilot)
     t20 = _median_around(times, 20)
-    t455 = _median_around(times, 455)
-    assert t455 <= 2 * t20 + 0.05, f"tick handling grew: t20={t20:.4f}s t455={t455:.4f}s"
+    t455 = _median_around(times, LATE_TICK)
+    assert t455 <= 2 * t20 + 0.05, f"tick handling grew: t20={t20:.4f}s t{LATE_TICK}={t455:.4f}s"
     # The window holds the same lines at both points, so the work of a first
     # show is the same; the timings confirm it within the scheduler's spikes
     # (single samples of 0.3-0.5 s show occasional 1 s outliers on Windows,
-    # at tick 20 as at tick 455).
+    # at tick 20 as at tick LATE_TICK).
     assert held_late == held_early, (held_early, held_late)
     for section in show_early:
         assert show_late[section] <= 2 * show_early[section] + 0.5, (
@@ -3896,3 +3901,162 @@ async def test_h90_pipeline_books_accounts_detail_panes_still_show_payloads():
             if detail_id == "accounts-detail":
                 assert "source_agent_id: vendor_alpha" in text
                 assert "destination_agent_id: vendor_scheme" in text
+
+
+# ---------------------------------------------------------------- handoff 83 (ADR-0006 Stage 2), TUI criteria 23–25
+
+def _h83_snapshot(tick: int = 1, *, default_ticks: int = 4, max_ticks: int = 30,
+                  generation: int = 0, **extra) -> dict:
+    snap = _h_snapshot(tick, generation=generation)
+    snap["config"] = {**snap["config"], "debug_history_default_ticks": default_ticks,
+                      "debug_history_max_ticks": max_ticks}
+    snap.update(extra)
+    return snap
+
+
+def _notes(app: MogulApp) -> list[str]:
+    return [str(w.render()) for w in app.query(".window-note")]
+
+
+@pytest.mark.asyncio
+async def test_h83_default_depth_comes_from_the_snapshot_and_a_flag_stays():
+    """Handoff 83 criterion 23: without `--history-ticks` the depth is
+    `config.debug_history_default_ticks` of the first snapshot; an explicit
+    depth stays."""
+    app = MogulApp(base_url="http://127.0.0.1:0")
+    app._start_sse_worker = lambda: None
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        assert all("last 7 ticks" in n for n in _notes(app)) and _notes(app)
+        _feed(app, {"event": "state_snapshot", "seq": 1, "data": _h83_snapshot(1, default_ticks=4)})
+        await pilot.pause()
+        assert app.history_ticks == 4
+        assert _notes(app) and all("last 4 ticks" in n for n in _notes(app))
+        # A later snapshot with the same settings changes nothing; the window
+        # drops entries older than 4 ticks.
+        for t in range(1, 7):
+            _feed(app, _ev_opened(t), _ev_committed(t),
+                  {"event": "state_snapshot", "seq": 1, "data": _h83_snapshot(t, default_ticks=4)})
+        await pilot.pause()
+        assert app.history_ticks == 4
+        ticks = sorted({e["tick"] for e in app._log_payloads["event-log"]})
+        assert ticks == [3, 4, 5, 6]
+        assert not any("clamped" in (e.get("text") or "") for e in app._log_payloads["event-log"])
+
+    explicit = MogulApp(base_url="http://127.0.0.1:0", history_ticks=12)
+    explicit._start_sse_worker = lambda: None
+    async with explicit.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        _feed(explicit, {"event": "state_snapshot", "seq": 1, "data": _h83_snapshot(1, default_ticks=4)})
+        await pilot.pause()
+        assert explicit.history_ticks == 12
+        assert all("last 12 ticks" in n for n in _notes(explicit))
+
+
+@pytest.mark.asyncio
+async def test_h83_depth_above_the_server_max_is_clamped_and_logged_once():
+    """Handoff 83 criterion 24: a depth above `config.debug_history_max_ticks`
+    is clamped to it and the clamp is logged once, for an explicit depth and
+    for a server default (which the server itself keeps within the max)."""
+    app = MogulApp(base_url="http://127.0.0.1:0", history_ticks=50)
+    app._start_sse_worker = lambda: None
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        _feed(app, {"event": "state_snapshot", "seq": 1, "data": _h83_snapshot(1, default_ticks=7, max_ticks=30)})
+        await pilot.pause()
+        assert app.history_ticks == 30
+        assert all("last 30 ticks" in n for n in _notes(app))
+        clamp_lines = [e for e in app._log_payloads["event-log"]
+                       if e["event"] is None and "clamped" in e["text"]]
+        assert len(clamp_lines) == 1
+        assert "50" in clamp_lines[0]["text"] and "30" in clamp_lines[0]["text"]
+        _feed(app, {"event": "state_snapshot", "seq": 2, "data": _h83_snapshot(2, default_ticks=7, max_ticks=30)})
+        await pilot.pause()
+        assert app.history_ticks == 30
+        assert len([e for e in app._log_payloads["event-log"]
+                    if e["event"] is None and "clamped" in e["text"]]) == 1
+        # The clamp is shown once in the Logs detail as a client notice.
+        app.query_one("#tabs", _Tabs).active = "tab-logs"
+        await pilot.pause()
+        log = app.query_one("#event-log", _Log)
+        log.focus()
+        log.action_cursor_home()
+        await pilot.pause()
+        text = str(app.query_one("#event-detail", _Static).render())
+        assert "client notice" in text and "clamped" in text
+
+
+@pytest.mark.asyncio
+async def test_h83_seq_and_new_snapshot_fields_are_accepted_and_the_layout_stays():
+    """Handoff 83 criterion 25: envelopes with `seq` and snapshots with
+    `last_event_seq`, `obligations`, `ledgers` and container movement totals
+    are handled without error; the Stage 1 window and the handoff 90 layout
+    stay as delivered, and the TUI does not read history yet."""
+    app = MogulApp(base_url="http://127.0.0.1:0")
+    app._start_sse_worker = lambda: None
+    calls: list[str] = []
+
+    class _Http:
+        async def get(self, url, *a, **k):
+            calls.append(url)
+            raise AssertionError("Stage 2 TUI must not read history")
+
+        async def post(self, url, *a, **k):
+            calls.append(url)
+            return type("R", (), {"status_code": 200, "json": lambda self: {}})()
+
+        async def aclose(self):
+            pass
+
+    app._http = _Http()  # type: ignore[assignment]
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        containers = [{"agent_id": "issuer_alpha", "product_id": "card_a",
+                       "container_ref": "settlement", "pop_id": None,
+                       "path": "[Funds][Settlement][card_a]", "currency": "USD",
+                       "is_sink": False, "current_balance": 100.0, "opening_balance": 100.0,
+                       "scheduled_total": 0.0, "scheduled_count": 0,
+                       "movement_net": _usd(3), "movement_count": 1}]
+        snap = _h83_snapshot(
+            1, default_ticks=3,
+            last_event_seq=41,
+            obligations=[{"invoice_id": "inv-1", "payable": True, "on_hold": False,
+                          "last_resolution": None, "amount": _usd(10),
+                          "creditor_agent_id": "issuer_alpha", "debtor_agent_id": "merchants"}],
+            ledgers=[{"product_id": "card_a", "ledger_ref": "customer_funds",
+                      "path": "[Funds][card_a][Customer]", "currency": "USD",
+                      "net_amount": _usd(-5), "posting_count": 2}],
+            containers=containers,
+        )
+        envelopes = [{"event": "state_snapshot", "data": snap, "seq": 42}]
+        seq = 43
+        for t in (1, 2, 3, 4, 5):
+            for ev in (_ev_opened(t), _ev_outcome(t), _ev_committed(t)):
+                envelopes.append({**ev, "seq": seq})
+                seq += 1
+            envelopes.append({"event": "state_snapshot", "seq": seq,
+                              "data": _h83_snapshot(t, default_ticks=3, last_event_seq=seq - 1,
+                                                    obligations=[], ledgers=[],
+                                                    containers=containers)})
+            seq += 1
+        _feed(app, *envelopes)
+        await pilot.pause()
+        assert app.history_ticks == 3
+        # Stage 1 window: only the last 3 ticks are held.
+        assert sorted({e["tick"] for e in app._log_payloads["event-log"]}) == [3, 4, 5]
+        # Handoff 90 layout: the sections and sub-tabs are all there.
+        tabs = app.query_one("#tabs", _Tabs)
+        for section, (sub_id, panes) in tui_module.MogulApp.SECTION_SUBTABS.items():
+            sub = app.query_one(f"#{sub_id}", _Tabs)
+            assert sub.active == panes[0]
+        for section in ("tab-world", "tab-pipeline", "tab-books", "tab-accounts",
+                        "tab-obligations", "tab-messages", "tab-logs"):
+            tabs.active = section
+            await pilot.pause()
+            assert tabs.active == section
+        # The accounts tree still renders the container row from the snapshot.
+        tabs.active = "tab-accounts"
+        await pilot.pause()
+        assert "[Funds][Settlement][card_a]" in str(app.query_one("#accounts-tree", _Static).render())
+        # Nothing was read from the server.
+        assert not any("history" in c for c in calls)

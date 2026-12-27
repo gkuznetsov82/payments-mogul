@@ -6,6 +6,84 @@ a stage is not delivered while any audit check fails.
 
 ---
 
+## Event history store and endpoint, ADR-0006 Stage 2 (handoff 83)
+
+**Handoff:** `docs/spec/83-event-history-store-stage2-handoff.md` (spec 30 §Event
+history store, spec 51 §Event history query, spec 52 §Event history, spec 40
+§Simulation and observability, spec 60 §TUI history window "Depth").
+**Delivered:** 2026-12-27 (`engine/simulation/history.py`, `engine/simulation/engine.py`,
+`engine/api/server.py`, `client/tui.py`, `tests/test_event_history.py`, `tests/test_tui.py`).
+
+### What changed
+
+- **`seq` on every stream envelope** (spec 52 §Sequence numbers). The envelope is
+  `{event, data, seq}`; `seq` is `1` for the first event of a world generation
+  and rises by one per emitted event, in emission order. `state_snapshot`
+  carries `last_event_seq`, the `seq` of the event before it. A world reload
+  starts again at `1` with `world_restarted`.
+- **Event history store** (spec 30 §Event history store, spec 52 §History store).
+  `EventHistoryStore` records every emitted event except `state_snapshot`,
+  `server_shutdown`, `world_restarting`, `world_restarted` and
+  `world_restart_failed`, with `seq`, `tick_id`, the event name and the whole
+  payload as the stream sent it. The record's tick is the payload's `tick_id`,
+  else the in-progress tick, else the last committed one. It is embedded
+  (SQLite, in memory), belongs to every world (pipeline or not) and to one
+  generation, and is emptied on reload. When tick `T` commits, records of
+  ticks `<= T - debug_history_max_ticks` are removed. Nothing in the
+  simulation reads it; a run read heavily has the same trajectory and `seq`s.
+- **`GET /history/events`** (spec 51 §Event history query). Optional `from_tick`,
+  `to_tick`, repeatable `event`, `product_id`, `after_seq`, `limit` (1..5000,
+  default 500). Returns `world_generation`, `retained_from_tick` /
+  `retained_to_tick` (null when empty), `events` ordered by `seq`, and
+  `next_after_seq` for paging. A range outside retention returns `200` with
+  the retained part. Invalid parameters return `400` with `rejection_reason`
+  `invalid_tick_range`, `invalid_limit` or `invalid_cursor`. Read-only.
+- **Snapshot additions** (spec 52 §Snapshot additions), in `state_snapshot` and
+  `GET /snapshot` alike: `config.debug_history_default_ticks` and
+  `config.debug_history_max_ticks`; `last_event_seq`; `obligations[]`, every
+  payable invoice without a `paid` settlement, with the fields of its
+  `invoice_transaction_event`, `on_hold` and `last_resolution`; `ledgers[]`,
+  one entry per `(product_id, ledger_ref)` posted to with `path`, `currency`,
+  `net_amount` (postings in minus postings out since tick 0) and
+  `posting_count`; and `movement_net` / `movement_count` on every
+  `containers[]` row over the non-failed `value_transfer_event`s since tick 0.
+  Counts are integers and amounts are at `amount_scale_dp`. A world without a
+  runtime pipeline has `obligations` and `ledgers` present and empty.
+- **Retired:** the per-family tables of `engine/pipeline/store.py` (`intents`,
+  `fees`, `postings`, `transfers`, `invoices`, `settlements`). The module is
+  gone; the one test that read it is replaced by `tests/test_event_history.py`.
+- **TUI depth** (spec 60 §Depth, Stage 2). Without `--history-ticks` the depth
+  is `config.debug_history_default_ticks` from the first snapshot (the Stage 1
+  default `7` stands in until it arrives). A depth above
+  `config.debug_history_max_ticks`, explicit or default, is clamped to it and
+  the clamp is logged once as a client notice. The window notes follow the
+  depth. The TUI accepts `seq` and the new snapshot fields and does not use
+  them yet; it does not read `/history/events` (Stage 3, handoff `84`). The
+  Stage 1 window, the handoff `90` layout and click-to-select are unchanged.
+- **Test-suite time.** Profiling showed the pure-Python YAML parser as the
+  main cost of the engine tests (about 0.1 s per config load and 0.05 s per
+  dump, hundreds of times). `engine/yamlio.py` now routes every YAML load and
+  dump in the engine and the tests through PyYAML's libyaml bindings when
+  they are installed (ten times faster, same data). The engine test files
+  also drained the event queue by waiting on a 0.1 s timeout after every
+  tick; they now take what is queued without waiting. The TUI performance
+  test replays 152 ticks instead of 455 (both are 2 mod 3, so the two
+  windows hold the same every-third-tick messages).
+
+### Agency Boundary Audit (ADR-0003)
+
+| # | Check | Result | Evidence |
+|---|---|---|---|
+| 1 | **Static boundary**: no pipeline module contains intent-generation behavior rules. | Pass | The store and the accumulator read emitted events only; `engine/pipeline/executor.py` gains one read-only property (`held_invoice_ids`). |
+| 2 | **Contract**: Pop contract sections remain the sole authority for intent generation. | Pass | Spec 31 untouched; no agent code changes. |
+| 3 | **Config**: behavior-generation knobs sit under Pop config; pipeline config carries no behavior coefficients. | Pass | No config key added; `debug_history_*` validation unchanged. |
+| 4 | **Test**: tests demonstrate Pop-originated intent generation and pipeline non-generation. | Pass | `tests/test_event_history.py` (criteria 1–22, determinism under heavy reads); `tests/test_tui.py` `test_h83_*` (criteria 23–25). |
+| 5 | **Regression**: no new event implies pipeline-authored economic intent creation. | Pass | No new event; `seq` and the snapshot additions describe emitted events. |
+
+Full suite at delivery: 566 passed. The 470 engine and API tests take about 48 s (120 s before this delivery); `tests/test_tui.py` (96 tests) takes about 5 minutes on its own, of which the two performance replays are about 47 s (117 s before); the rest is Textual's headless app start of about 1 s per test. Do not run `tests/test_tui.py` beside another pytest process.
+
+---
+
 ## TUI section layout and selected-row detail (handoff 90)
 
 **Handoff:** `docs/spec/90-tui-section-layout-handoff.md` (spec 60 §Section layout and

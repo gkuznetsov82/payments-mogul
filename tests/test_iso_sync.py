@@ -8,7 +8,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-import yaml as pyyaml
+from engine import yamlio
 
 from tools.sync_iso4217 import (
     diff_against_existing,
@@ -164,7 +164,7 @@ def test_render_yaml_is_deterministic_and_sorted():
     historical = parse_list_three(LIST_THREE_XML)
     merged = merge(current, historical)
     out = render_yaml(merged)
-    parsed = pyyaml.safe_load(out)
+    parsed = yamlio.load(out)
     codes = [e["code"] for e in parsed["currencies"]]
     assert codes == sorted(codes)
 

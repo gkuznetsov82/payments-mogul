@@ -19,7 +19,7 @@ from datetime import date as _date_t, datetime as _datetime_t, timezone
 from decimal import Decimal
 from pathlib import Path
 
-import yaml
+from engine import yamlio
 
 from engine.fx.rates import FXLookupError, FXRate
 
@@ -39,7 +39,7 @@ class LocalFXSource:
             raise FXLookupError(f"FX local file not found: {p}")
         text = p.read_text(encoding="utf-8")
         if fmt == "yaml":
-            data = yaml.safe_load(text)
+            data = yamlio.load(text)
             items = (data or {}).get("rates") or []
         elif fmt == "json":
             data = json.loads(text)

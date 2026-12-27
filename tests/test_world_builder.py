@@ -16,7 +16,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-import yaml
+from engine import yamlio
 from fastapi.testclient import TestClient
 
 from engine.world_builder.analyze import PipelineAggregate, analyze_yaml_string
@@ -171,7 +171,7 @@ def test_normalize_reorders_vendors_by_id() -> None:
     """Canonical ordering: vendor_agents are sorted by vendor_id."""
     body = VALID_V3.read_text(encoding="utf-8")
     rep = normalize_yaml_string(body)
-    parsed = yaml.safe_load(rep.normalized_yaml)
+    parsed = yamlio.load(rep.normalized_yaml)
     vendor_ids = [v["vendor_id"] for v in parsed["world"]["vendor_agents"]]
     assert vendor_ids == sorted(vendor_ids), vendor_ids
 
@@ -180,7 +180,7 @@ def test_normalize_top_level_key_order() -> None:
     """Top-level keys appear in the canonical order defined by the normalizer."""
     body = VALID_V3.read_text(encoding="utf-8")
     rep = normalize_yaml_string(body)
-    parsed = yaml.safe_load(rep.normalized_yaml)
+    parsed = yamlio.load(rep.normalized_yaml)
     keys = list(parsed.keys())
     # config_version is always first; scenario before simulation; world before
     # control_defaults; pipeline appears before world per canonical order.

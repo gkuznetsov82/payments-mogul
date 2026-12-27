@@ -18,7 +18,7 @@ import inspect
 from pathlib import Path
 
 import pytest
-import yaml as pyyaml
+from engine import yamlio
 
 from engine.agents.mal import MarketAtLarge
 from engine.agents.pop import GenericPop
@@ -46,7 +46,7 @@ ROUTING_EVENTS = {"transaction_intent_event", "fee_accrual_event", "posting_entr
 # ---------------------------------------------------------------- helpers
 
 def _fixture_data() -> dict:
-    return pyyaml.safe_load(FIXTURE.read_text(encoding="utf-8"))
+    return yamlio.load(FIXTURE.read_text(encoding="utf-8"))
 
 
 def _product(data: dict, vendor_id: str, product_id: str) -> dict:
@@ -80,7 +80,7 @@ def _with_own_funds(data: dict, opening: float, income: float = 0.0) -> dict:
 
 def _write(tmp_path, data: dict, name: str = "cfg.yaml") -> Path:
     p = tmp_path / name
-    p.write_text(pyyaml.dump(data), encoding="utf-8")
+    p.write_text(yamlio.dump(data), encoding="utf-8")
     return p
 
 
@@ -97,12 +97,15 @@ def _error_code(tmp_path, data: dict) -> str:
     return exc.value.code
 
 
-async def _drain(q: asyncio.Queue, timeout: float = 0.1) -> list[dict]:
-    out = []
+async def _drain(q: asyncio.Queue, timeout: float = 0.0) -> list[dict]:
+    """Every envelope already queued. The tick that produced them was awaited
+    to the end and the queue is unbounded, so nothing is still in flight;
+    waiting on a timeout only made each call cost the timeout."""
+    out: list[dict] = []
     while True:
         try:
-            out.append(await asyncio.wait_for(q.get(), timeout=timeout))
-        except asyncio.TimeoutError:
+            out.append(q.get_nowait())
+        except asyncio.QueueEmpty:
             return out
 
 
@@ -160,7 +163,7 @@ def _total_money(eng: SimulationEngine) -> float:
 
 def test_world_without_mal_section_uses_defaults_and_authored_values_win(tmp_path):
     cfg, _ = load_config(FIXTURE)
-    assert "mal" not in pyyaml.safe_load(FIXTURE.read_text(encoding="utf-8"))["world"]
+    assert "mal" not in yamlio.load(FIXTURE.read_text(encoding="utf-8"))["world"]
     assert (cfg.world.mal.mal_id, cfg.world.mal.mal_label) == ("MAL", "Market At Large")
     eng = SimulationEngine(cfg)
     assert isinstance(eng.model.mal, MarketAtLarge)
@@ -420,9 +423,9 @@ def test_world_builder_accepts_an_authored_mal_name(path, tmp_path):
         analyze_yaml_string, normalize_yaml_string, validate_yaml_string,
     )
     bodies = [path.read_text(encoding="utf-8")]
-    data = pyyaml.safe_load(bodies[0])
+    data = yamlio.load(bodies[0])
     data["world"]["mal"] = {"mal_id": "market", "mal_label": "The market"}
-    bodies.append(pyyaml.dump(data))
+    bodies.append(yamlio.dump(data))
     for body in bodies:
         validation = validate_yaml_string(body).to_dict()
         assert validation["errors"] == [], validation["errors"]

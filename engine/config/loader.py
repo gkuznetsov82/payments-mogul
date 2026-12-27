@@ -7,6 +7,8 @@ from pathlib import Path
 from typing import Optional
 
 import yaml
+
+from engine import yamlio
 from pydantic import ValidationError
 
 from engine.config.models import (
@@ -77,7 +79,7 @@ def load_config_from_string(raw: str) -> tuple[PrototypeConfig, list[ConfigWarni
     requiring filesystem materialisation. Behaviour is otherwise identical.
     """
     try:
-        data = yaml.safe_load(raw)
+        data = yamlio.load(raw)
     except yaml.YAMLError as exc:
         raise ConfigValidationError("E_YAML_PARSE", str(exc))
 

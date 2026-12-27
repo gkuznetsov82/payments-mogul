@@ -19,6 +19,8 @@ from pydantic import BaseModel
 
 from engine.config.loader import ConfigValidationError, load_config
 from engine.simulation.engine import ControlCommand, SimulationEngine
+from engine.simulation.history import DEFAULT_LIMIT as HISTORY_DEFAULT_LIMIT
+from engine.simulation.history import MAX_LIMIT as HISTORY_MAX_LIMIT
 
 # Patch uvicorn loggers to include timestamps
 logging.config.dictConfig({
@@ -124,6 +126,56 @@ async def health():
 @app.get("/snapshot")
 async def snapshot():
     return get_engine().build_snapshot()
+
+
+# ------------------------------------------------------------------ event history (ADR-0006 Stage 2)
+
+def _history_int(raw: str | None, reason: str, *, minimum: int = 0,
+                 maximum: int | None = None) -> int | None:
+    """Parse one optional integer query parameter; a value that is not an
+    integer or is out of bounds is rejected with `reason` (spec 51 §Event
+    history query)."""
+    if raw is None or raw == "":
+        return None
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        raise HTTPException(400, {"rejection_reason": reason})
+    if value < minimum or (maximum is not None and value > maximum):
+        raise HTTPException(400, {"rejection_reason": reason})
+    return value
+
+
+@app.get("/history/events")
+async def history_events(request: Request):
+    """Recorded stream events of the current world generation (spec 51 §Event
+    history query, spec 52 §History store). Read-only: never queued for a tick."""
+    engine = get_engine()
+    params = request.query_params
+    from_tick = _history_int(params.get("from_tick"), "invalid_tick_range")
+    to_tick = _history_int(params.get("to_tick"), "invalid_tick_range")
+    if from_tick is not None and to_tick is not None and to_tick < from_tick:
+        raise HTTPException(400, {"rejection_reason": "invalid_tick_range"})
+    after_seq = _history_int(params.get("after_seq"), "invalid_cursor")
+    limit = _history_int(params.get("limit"), "invalid_limit",
+                         minimum=1, maximum=HISTORY_MAX_LIMIT)
+    event_names = params.getlist("event") or None
+    product_id = params.get("product_id")
+    page = engine.history.query(
+        from_tick=from_tick,
+        to_tick=to_tick,
+        events=event_names,
+        product_id=product_id,
+        after_seq=after_seq,
+        limit=limit if limit is not None else HISTORY_DEFAULT_LIMIT,
+    )
+    return {
+        "world_generation": engine.world_generation,
+        "retained_from_tick": page.retained_from_tick,
+        "retained_to_tick": page.retained_to_tick,
+        "events": page.events,
+        "next_after_seq": page.next_after_seq,
+    }
 
 
 @app.post("/control/pause")

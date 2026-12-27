@@ -19,7 +19,7 @@ import inspect
 from pathlib import Path
 
 import pytest
-import yaml as pyyaml
+from engine import yamlio
 
 from engine.agents.mal import MarketAtLarge
 from engine.agents.pop import GenericPop
@@ -60,7 +60,7 @@ NEED_SHARES = {"grocery": 0.5, "fnb": 0.3, "shopping": 0.2}
 # ---------------------------------------------------------------- helpers
 
 def _fixture_data() -> dict:
-    return pyyaml.safe_load(FIXTURE.read_text(encoding="utf-8"))
+    return yamlio.load(FIXTURE.read_text(encoding="utf-8"))
 
 
 def _vendor(data: dict, vendor_id: str) -> dict:
@@ -137,7 +137,7 @@ def _own_funds(data: dict, opening: float, income: float, pop_id: str = "pop_mai
 
 def _write(tmp_path, data: dict, name: str = "cfg.yaml") -> Path:
     p = tmp_path / name
-    p.write_text(pyyaml.dump(data), encoding="utf-8")
+    p.write_text(yamlio.dump(data), encoding="utf-8")
     return p
 
 
@@ -154,12 +154,15 @@ def _error_code(tmp_path, data: dict) -> str:
     return exc.value.code
 
 
-async def _drain(q: asyncio.Queue, timeout: float = 0.1) -> list[dict]:
-    out = []
+async def _drain(q: asyncio.Queue, timeout: float = 0.0) -> list[dict]:
+    """Every envelope already queued. The tick that produced them was awaited
+    to the end and the queue is unbounded, so nothing is still in flight;
+    waiting on a timeout only made each call cost the timeout."""
+    out: list[dict] = []
     while True:
         try:
-            out.append(await asyncio.wait_for(q.get(), timeout=timeout))
-        except asyncio.TimeoutError:
+            out.append(q.get_nowait())
+        except asyncio.QueueEmpty:
             return out
 
 
@@ -1023,7 +1026,7 @@ def test_fixture_has_the_stage5_shape():
 @pytest.mark.asyncio
 async def test_default_world_splits_each_need_across_both_cards_and_mal(tmp_path):
     """Criterion 30 (scenario completion condition of spec 11, Stage 5)."""
-    data = pyyaml.safe_load(DEFAULT_CONFIG.read_text(encoding="utf-8"))
+    data = yamlio.load(DEFAULT_CONFIG.read_text(encoding="utf-8"))
     data["simulation"]["tick_wall_clock_base_ms"] = 0
     data["simulation"]["intake_window_ms"] = 1
     eng = _engine_for(_write(tmp_path, data))

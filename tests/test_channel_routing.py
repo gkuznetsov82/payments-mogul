@@ -23,7 +23,7 @@ import tempfile
 from pathlib import Path
 
 import pytest
-import yaml as pyyaml
+from engine import yamlio
 
 from engine.config.loader import ConfigValidationError, load_config
 from engine.simulation.engine import SimulationEngine
@@ -64,7 +64,7 @@ NEW_WARNING_CODES = {"W_POP_NO_CHANNEL_LINKS", "W_CHANNEL_NO_ELIGIBLE_INSTRUMENT
 # ---------------------------------------------------------------- helpers
 
 def _shipped_fixture_data() -> dict:
-    return pyyaml.safe_load(FIXTURE.read_text(encoding="utf-8"))
+    return yamlio.load(FIXTURE.read_text(encoding="utf-8"))
 
 
 # Stage 5 (handoff 81): spend is one root per spending need. The Stage 1
@@ -106,12 +106,12 @@ def _yaml_data() -> dict:
 
 _STAGE1_DIR = Path(tempfile.mkdtemp(prefix="pm_stage1_"))
 STAGE1_FIXTURE = _STAGE1_DIR / "v3_single_message.yaml"
-STAGE1_FIXTURE.write_text(pyyaml.dump(_yaml_data()), encoding="utf-8")
+STAGE1_FIXTURE.write_text(yamlio.dump(_yaml_data()), encoding="utf-8")
 
 
 def _write_tmp(tmp_path, data: dict, name: str = "cfg.yaml") -> Path:
     p = tmp_path / name
-    p.write_text(pyyaml.dump(data), encoding="utf-8")
+    p.write_text(yamlio.dump(data), encoding="utf-8")
     return p
 
 
@@ -139,12 +139,15 @@ def _engine_for(path: Path) -> SimulationEngine:
     return eng
 
 
-async def _drain(q: asyncio.Queue, timeout: float = 0.1) -> list[dict]:
-    out = []
+async def _drain(q: asyncio.Queue, timeout: float = 0.0) -> list[dict]:
+    """Every envelope already queued. The tick that produced them was awaited
+    to the end and the queue is unbounded, so nothing is still in flight;
+    waiting on a timeout only made each call cost the timeout."""
+    out: list[dict] = []
     while True:
         try:
-            out.append(await asyncio.wait_for(q.get(), timeout=timeout))
-        except asyncio.TimeoutError:
+            out.append(q.get_nowait())
+        except asyncio.QueueEmpty:
             return out
 
 

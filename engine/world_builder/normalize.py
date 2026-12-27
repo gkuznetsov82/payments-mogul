@@ -21,6 +21,8 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Optional
 
 import yaml
+
+from engine import yamlio
 from pydantic import ValidationError
 
 from engine.config.loader import (
@@ -147,7 +149,7 @@ def normalize_yaml_string(yaml_text: str) -> NormalizationReport:
     """
     # Parse + validate first; normalization is only meaningful for valid configs.
     try:
-        parsed = yaml.safe_load(yaml_text)
+        parsed = yamlio.load(yaml_text)
     except yaml.YAMLError as exc:
         return NormalizationReport(
             valid=False,

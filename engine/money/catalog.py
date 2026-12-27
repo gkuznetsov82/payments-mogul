@@ -14,7 +14,7 @@ from datetime import date as _date_t
 from pathlib import Path
 from typing import Iterable, Optional
 
-import yaml
+from engine import yamlio
 
 from engine.money.money import Currency
 
@@ -44,7 +44,7 @@ class CurrencyCatalog:
             raise CurrencyCatalogError(f"catalog file not found: {p}")
         text = p.read_text(encoding="utf-8")
         if fmt == "yaml":
-            data = yaml.safe_load(text)
+            data = yamlio.load(text)
         elif fmt == "json":
             data = json.loads(text)
         else:

@@ -279,6 +279,14 @@ A `product_links[]` / `channel_links[]` entry naming `mal_id` as its vendor fail
 
 ---
 
+## Event history (ADR-0006 Stage 2, spec 30/51/52)
+
+- Every stream envelope is `{event, data, seq}`. `seq` starts at `1` per world generation and rises by one per emitted event; `state_snapshot.last_event_seq` is the `seq` of the event before it. `SimulationEngine._emit` is the single point that numbers, records and delivers.
+- `simulation.debug_history_max_ticks` is the number of committed ticks of stream events the server retains in `EventHistoryStore` (plus the in-progress tick); records of ticks `<= T - max` are removed when tick `T` commits. It is also the largest depth a client may hold. `simulation.debug_history_default_ticks` is the depth a client uses when `--history-ticks` is not given. Both are in the snapshot `config` block. Their validation (`E_DEBUG_WINDOW_INVALID`) is unchanged.
+- Recorded: every event except `state_snapshot`, `server_shutdown`, `world_restarting`, `world_restarted`, `world_restart_failed`, with the whole payload. A record's tick is the payload's `tick_id`, else the in-progress tick, else the last committed one. The store is in memory, scoped to one generation, emptied on reload, and read only through `GET /history/events`. Nothing in the simulation reads it.
+- The snapshot carries `obligations[]` (payable invoices without a `paid` settlement, with `on_hold` and `last_resolution`), `ledgers[]` (net and count per `(product_id, ledger_ref)` since tick 0) and `movement_net` / `movement_count` per container row, all accumulated by `SnapshotAccumulator` from emitted events.
+- The TUI (Stage 2) takes its default depth from the snapshot and clamps to the max; it does not read history until handoff `84`.
+
 ## Numeric typing contract (40/51/52)
 
 - **Counts** (persons, transactions) are emitted to all externally-visible channels (events, snapshots, API payloads) as **integers**, rounded from raw rate-derived floats using `simulation.count_rounding_mode` (v0 default `half_up`).
@@ -324,13 +332,15 @@ engine/
     intents.py      # TransactionIntent, IntentContext (message_kind, root_tick_id, need fields, mcc / threeds_rate)
     role_resolver.py# bound roles + ctx.* context references ({ctx.pop} placeholder, ctx.pop party), path expansion
     balances.py     # ContainerBalanceStore keyed (product_id, container_ref, pop_id)
-    fees.py, invoices.py, postings.py, transfers.py, value_dates.py, store.py
+    fees.py, invoices.py, postings.py, transfers.py, value_dates.py
   simulation/
     model.py        # PaymentsMogulModel (mesa.Model) — simulation core; iterates vendors, MAL, Pops
-    engine.py       # SimulationEngine — async orchestrator, SSE, intake window
+    engine.py       # SimulationEngine — async orchestrator, SSE (`seq` per envelope), intake window, event history recording and retention, snapshot additions
+    history.py      # EventHistoryStore (ADR-0006 Stage 2): in-memory SQLite record of every stream event with seq, paged/filtered reads, pruning; SnapshotAccumulator: open obligations, ledger and container movement totals from emitted events
   api/
-    server.py       # FastAPI app, REST routes, SSE /events endpoint
+    server.py       # FastAPI app, REST routes, GET /history/events, SSE /events endpoint
   world_builder/    # validate / normalize / analyze service + bundled UI
+  yamlio.py         # YAML load/dump through libyaml when installed (ten times faster, same data); every YAML call in engine/ and tests/ goes through it
 configs/
   prototype_v3_runtime_example.yaml   # server default; ADR-0005 Stage 5 topology (two issuers, dual-message channel with served needs and coding, funding rail settling with the Pop and the issuers, 6 profiles, four spending needs of which one is unserved)
   prototype_v0.yaml                   # no pipeline; Pops onboard and never spend through the card (no balance container: every need is absorbed by MAL)
@@ -360,7 +370,7 @@ tests/
 - Pricing fees from MCC or 3DS (carried fields only); a simulated 3DS challenge, tokenization, acquirer miscoding; an attractiveness parameter for `MAL`; `MAL` in fees or ledgers; refunds of absorbed spend; more than one `MAL`; a second scheme or processor; player control of the second issuer
 - Actual funding rails and a rail whose dates are later than `same_day` (the stand-in rail stays), value-dated funding, interest, overdraft, a spread of balances within a Pop segment (ADR-0005 open question 7); an issuer policy that credits a balance before the rail has paid
 - Fee calculations and ledger postings (`21-fee-economics.md` later stages)
-- Server event history store, history endpoint and TUI history browsing (ADR-0006 Stage 1, handoff `82`, is delivered. Stages 2–3 — implement only from handoffs `83` and `84`, in order. `83` is ready)
+- TUI history browsing: fill on connect, **Older** / **Live**, Obligations and totals taken from the snapshot (ADR-0006 Stage 3 — implement only from handoff `84`; Stages 1–2, handoffs `82` and `83`, are delivered). A file-backed history store, date or agent filters and download formats on `GET /history/events`, a runtime control for retention (ADR-0006 open questions)
 - Normal vs debug play-mode switch and interactive debug-window controls (spec `30`)
 - Speed multiplier UI (1×/2×/3× hook exists in engine; TUI buttons not wired)
 - Multi-scenario support beyond `prototype_vendor_pop_v1`
@@ -380,4 +390,4 @@ Current ADRs:
 - `0003` — Agent-owned transaction-intent generation; release audit gate
 - `0004` — Pause completes the current tick; intake freeze removed
 - `0005` — Channel-directed spend and scheme-mediated routing. Closed 2026-12-27 after handoffs `88` and `89`. Pops spend at channels; spend reaches the issuer via acquirer, scheme and processor. Replaces the pop→issuer transact path in place, with no schema gate. Delivered in five stages, strictly in order, one handoff each under `docs/spec/`: `77-channel-routing-stage1-handoff.md` (delivered), `78-message-patterns-stage2-handoff.md` (delivered), `79-funding-and-balances-stage3-handoff.md` (delivered), `80-market-at-large-stage4-handoff.md` (`MAL` = Market At Large; delivered), `81-share-of-wallet-stage5-handoff.md` (delivered). Flood remediation `88` and load cadence `89` are delivered.
-- `0006` — Bounded client history and server event history. The TUI holds a window of recent ticks (Stage 1 default `7`; from Stage 2 the default comes from `debug_history_default_ticks`, `--history-ticks` override) and keeps balances and totals whatever the depth; the server keeps `debug_history_max_ticks` ticks of stream events and serves them through `GET /history/events`. No client-side database. Delivered in three stages, in order, one handoff each under `docs/spec/`: `82-tui-bounded-history-stage1-handoff.md` (delivered 2026-12-27, `05b800c`), `83-event-history-store-stage2-handoff.md` (ready), `84-tui-history-browse-stage3-handoff.md`. The owner reviewed decisions 6–16 on 2026-12-25. A stage starts when the handoff before it is delivered. Handoff `90` (TUI section layout) is delivered in the same commit as `82`.
+- `0006` — Bounded client history and server event history. The TUI holds a window of recent ticks (Stage 1 default `7`; from Stage 2 the default comes from `debug_history_default_ticks`, `--history-ticks` override) and keeps balances and totals whatever the depth; the server keeps `debug_history_max_ticks` ticks of stream events and serves them through `GET /history/events`. No client-side database. Delivered in three stages, in order, one handoff each under `docs/spec/`: `82-tui-bounded-history-stage1-handoff.md` (delivered 2026-12-27, `05b800c`), `83-event-history-store-stage2-handoff.md` (delivered 2026-12-27), `84-tui-history-browse-stage3-handoff.md`. The owner reviewed decisions 6–16 on 2026-12-25. A stage starts when the handoff before it is delivered. Handoff `90` (TUI section layout) is delivered in the same commit as `82`.

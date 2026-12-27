@@ -11,6 +11,8 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Optional
 
 import yaml
+
+from engine import yamlio
 from pydantic import ValidationError
 
 from engine.config.loader import (
@@ -158,7 +160,7 @@ def validate_yaml_string(yaml_text: str) -> ValidationReport:
     """
     # Step 1: parse safely. Surfaced as a single E_YAML_PARSE diagnostic on failure.
     try:
-        parsed = yaml.safe_load(yaml_text)
+        parsed = yamlio.load(yaml_text)
     except yaml.YAMLError as exc:
         return ValidationReport(
             valid=False,

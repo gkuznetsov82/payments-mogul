@@ -2555,6 +2555,12 @@ class PipelineExecutor:
             "rejection_reason": rejection_reason,
         }
 
+    @property
+    def held_invoice_ids(self) -> frozenset[str]:
+        """Invoices an operator hold is placed on (spec 52 §Snapshot
+        additions, `on_hold`)."""
+        return frozenset(self._holds)
+
     def request_hold(self, entity_type: str, entity_id: str) -> dict:
         """Operator action: hold on invoice_id / settlement_demand_id."""
         payable, target_key, reason = self._resolve_action_target(entity_type, entity_id)

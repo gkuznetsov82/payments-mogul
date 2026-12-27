@@ -4,9 +4,13 @@ Usage:
     python -m client.tui [--url http://localhost:8000]
                          [--history-ticks N] [--history-max-lines N]
 
-    --history-ticks N       depth of the history window in ticks (integer >= 1,
-                            default 7). When tick T commits, every windowed
-                            entry of a tick <= T - N is dropped (ADR-0006).
+    --history-ticks N       depth of the history window in ticks (integer >= 1;
+                            default: the server's debug_history_default_ticks
+                            from the snapshot; a depth above its
+                            debug_history_max_ticks is clamped, and the clamp
+                            is logged once). When tick T commits, every
+                            windowed entry of a tick <= T - N is dropped
+                            (ADR-0006).
     --history-max-lines N   line cap per list (integer >= 1, default 2000).
                             When the cap is reached the oldest lines go first,
                             even inside the window.
@@ -382,17 +386,28 @@ class MogulApp(App):
     }
 
     def __init__(self, base_url: str,
-                 history_ticks: int = DEFAULT_HISTORY_TICKS,
+                 history_ticks: int | None = None,
                  history_max_lines: int = DEFAULT_HISTORY_MAX_LINES) -> None:
         super().__init__()
         self.base_url = base_url
         self._http = httpx.AsyncClient(base_url=base_url, timeout=5.0)
-        # Spec 60 §TUI history window (ADR-0006 Stage 1): depth in ticks and
-        # the line cap per list. Both are fixed for the session.
-        if int(history_ticks) < 1 or int(history_max_lines) < 1:
-            raise ValueError("history_ticks and history_max_lines must be >= 1")
-        self.history_ticks: int = int(history_ticks)
+        # Spec 60 §TUI history window §Depth (ADR-0006 Stages 1 and 2): the
+        # depth in ticks and the line cap per list. An explicit depth stays
+        # the depth; without one the default is the server's
+        # `config.debug_history_default_ticks` from the first snapshot (until
+        # then the Stage 1 default stands in). Either is clamped to
+        # `config.debug_history_max_ticks`, and the clamp is logged once.
+        if history_ticks is not None and int(history_ticks) < 1:
+            raise ValueError("history_ticks must be >= 1")
+        if int(history_max_lines) < 1:
+            raise ValueError("history_max_lines must be >= 1")
+        self._requested_history_ticks: int | None = (
+            int(history_ticks) if history_ticks is not None else None)
+        self.history_ticks: int = (self._requested_history_ticks
+                                   if self._requested_history_ticks is not None
+                                   else DEFAULT_HISTORY_TICKS)
         self.history_max_lines: int = int(history_max_lines)
+        self._clamp_logged: tuple[int, int] | None = None
         # The tick a line with no tick of its own belongs to: the tick that
         # was current when it was written.
         self._current_tick: int = 0
@@ -511,12 +526,60 @@ class MogulApp(App):
         return (f"Window: last {self.history_ticks} ticks, at most "
                 f"{self.history_max_lines} lines · older entries are not held")
 
-    def _log_hint(self, note: bool = True) -> Static:
-        text = ("[dim]Click a line or ↑/↓ to select · Shift+click / Shift+↑/↓ extend · "
+    def _log_hint_text(self) -> str:
+        return (f"[dim]{self._window_note()}[/]  "
+                "[dim]Click a line or ↑/↓ to select · Shift+click / Shift+↑/↓ extend · "
                 "Ctrl+A all · Esc clear · Ctrl+C copy selection[/]")
-        if note:
-            text = f"[dim]{self._window_note()}[/]  " + text
-        return Static(text, classes="log-hint window-note")
+
+    def _log_hint(self) -> Static:
+        return Static(self._log_hint_text(), classes="log-hint window-note")
+
+    def _obligations_note_text(self) -> str:
+        return (f"[dim]Invoices (fee + settlement_demand) · open obligations are "
+                f"kept until closed · closed ones: {_e(self._window_note())}[/]")
+
+    def _messages_note_text(self) -> str:
+        return (f"[dim]Unread messages are kept until read · read ones: "
+                f"{_e(self._window_note())}[/]")
+
+    def _refresh_window_notes(self) -> None:
+        """Spec 60 §Depth: each windowed list states the depth; when the depth
+        changes (set from the snapshot or clamped) the notes follow."""
+        for note in self.query(".window-note"):
+            if not isinstance(note, Static):
+                continue
+            if note.has_class("log-hint"):
+                note.update(self._log_hint_text())
+            elif note.has_class("obligations-note"):
+                note.update(self._obligations_note_text())
+            elif note.has_class("messages-note"):
+                note.update(self._messages_note_text())
+
+    def _apply_history_settings(self, cfg: dict) -> None:
+        """Spec 60 §Depth, Stage 2: without `--history-ticks` the depth is
+        `config.debug_history_default_ticks`; a depth above
+        `config.debug_history_max_ticks` is clamped to it and the clamp is
+        logged once."""
+        def _int(value) -> int | None:
+            return value if isinstance(value, int) and not isinstance(value, bool) and value >= 1 else None
+        default = _int(cfg.get("debug_history_default_ticks"))
+        maximum = _int(cfg.get("debug_history_max_ticks"))
+        if self._requested_history_ticks is not None:
+            depth = self._requested_history_ticks
+        elif default is not None:
+            depth = default
+        else:
+            depth = self.history_ticks
+        if maximum is not None and depth > maximum:
+            if self._clamp_logged != (depth, maximum):
+                self._clamp_logged = (depth, maximum)
+                self._log_line(
+                    f"[yellow]history depth[/] {depth} ticks exceeds the server's "
+                    f"debug_history_max_ticks {maximum}; clamped to {maximum}")
+            depth = maximum
+        if depth != self.history_ticks:
+            self.history_ticks = depth
+            self._refresh_window_notes()
 
     def _detail_pane(self, widget_id: str) -> VerticalScroll:
         return VerticalScroll(
@@ -697,11 +760,8 @@ class MogulApp(App):
                             value="issued",
                             allow_blank=False,
                         )
-                    yield Static(
-                        f"[dim]Invoices (fee + settlement_demand) · open obligations are "
-                        f"kept until closed · closed ones: {_e(self._window_note())}[/]",
-                        classes="window-note",
-                    )
+                    yield Static(self._obligations_note_text(),
+                                 classes="window-note obligations-note")
                     # Spec 60 §View E + spec 73 §R6: scrollable list of
                     # rows with selected-row highlight; status color tags.
                     # Buttons stay disabled until a payable entity is selected.
@@ -750,11 +810,8 @@ class MogulApp(App):
                             value="all",
                             allow_blank=False,
                         )
-                    yield Static(
-                        f"[dim]Unread messages are kept until read · read ones: "
-                        f"{_e(self._window_note())}[/]",
-                        classes="window-note",
-                    )
+                    yield Static(self._messages_note_text(),
+                                 classes="window-note messages-note")
                     yield ListView(id="messages-list")
                     with Horizontal(classes="messages-actions-row"):
                         # Spec 73 §R7: controls are selection-scoped + disabled
@@ -1531,6 +1588,7 @@ class MogulApp(App):
         status.default_currency = snap.get("default_currency") or ""
 
         cfg = snap.get("config", {})
+        self._apply_history_settings(cfg)
         if "intake_window_ms" in cfg:
             # Only seed the total if we're not already tracking a live countdown
             if self._intake_countdown_ms == 0:
@@ -3171,10 +3229,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Payments Mogul TUI Client")
     parser.add_argument("--url", default=BASE_URL, help="Engine base URL")
     parser.add_argument(
-        "--history-ticks", type=_positive_int, default=DEFAULT_HISTORY_TICKS,
+        "--history-ticks", type=_positive_int, default=None,
         metavar="N",
-        help=(f"depth of the history window in ticks (integer >= 1, default "
-              f"{DEFAULT_HISTORY_TICKS}); entries of ticks older than N are dropped"),
+        help=("depth of the history window in ticks (integer >= 1; default: the "
+              "server's debug_history_default_ticks from the snapshot; a depth above "
+              "its debug_history_max_ticks is clamped); entries of ticks older than N "
+              "are dropped"),
     )
     parser.add_argument(
         "--history-max-lines", type=_positive_int, default=DEFAULT_HISTORY_MAX_LINES,

@@ -19,6 +19,8 @@ from typing import Any, Optional
 
 import yaml
 
+from engine import yamlio
+
 from engine.world_builder.validation import (
     Diagnostic,
     validate_yaml_string,
@@ -1231,7 +1233,7 @@ def analyze_yaml_string(yaml_text: str) -> AnalysisReport:
     (spec 74 §Failure behavior).
     """
     try:
-        parsed = yaml.safe_load(yaml_text)
+        parsed = yamlio.load(yaml_text)
     except yaml.YAMLError as exc:
         return AnalysisReport(
             valid=False,

@@ -11,7 +11,7 @@ from decimal import Decimal
 from pathlib import Path
 
 import pytest
-import yaml as pyyaml
+from engine import yamlio
 
 from engine.calendars import CalendarRegistry, RegionRegistry
 from engine.calendars.local import LocalHolidaySource
@@ -59,12 +59,12 @@ def test_v0_config_still_loads_without_v2_sections():
 # ---------------------------------------------------------------- referential integrity
 
 def _v2_data() -> dict:
-    return pyyaml.safe_load(V2_VALID.read_text(encoding="utf-8"))
+    return yamlio.load(V2_VALID.read_text(encoding="utf-8"))
 
 
 def _write_tmp(tmp_path, data: dict) -> Path:
     p = tmp_path / "cfg.yaml"
-    p.write_text(pyyaml.dump(data))
+    p.write_text(yamlio.dump(data))
     return p
 
 
@@ -349,7 +349,7 @@ def test_scenario_dates_invalid():
 
 def test_acceptance_fixtures_money_check():
     """Re-validate fixture #1 against the live Money primitive."""
-    fixtures = pyyaml.safe_load(V2_FIXTURES.read_text(encoding="utf-8"))
+    fixtures = yamlio.load(V2_FIXTURES.read_text(encoding="utf-8"))
     case = next(c for c in fixtures["checks"] if c["id"] == "money_minor_unit_enforced")
     cat = CurrencyCatalog.from_file(CCY_SAMPLE)
     cur = cat.get(case["input"]["currency"])
@@ -359,7 +359,7 @@ def test_acceptance_fixtures_money_check():
 
 
 def test_acceptance_fixtures_fx_local_check():
-    fixtures = pyyaml.safe_load(V2_FIXTURES.read_text(encoding="utf-8"))
+    fixtures = yamlio.load(V2_FIXTURES.read_text(encoding="utf-8"))
     case = next(c for c in fixtures["checks"] if c["id"] == "fx_historical_local_lookup")
     src = LocalFXSource.from_file(FX_SAMPLE)
     rate = src.get_rate(_date_t.fromisoformat(case["input"]["date"]),
@@ -375,13 +375,15 @@ import asyncio  # noqa: E402  (need this for the async tests below)
 from engine.simulation.engine import EngineState, SimulationEngine  # noqa: E402
 
 
-async def _drain(q: asyncio.Queue, timeout: float = 0.1) -> list[dict]:
-    out = []
+async def _drain(q: asyncio.Queue, timeout: float = 0.0) -> list[dict]:
+    """Every envelope already queued. The tick that produced them was awaited
+    to the end and the queue is unbounded, so nothing is still in flight;
+    waiting on a timeout only made each call cost the timeout."""
+    out: list[dict] = []
     while True:
         try:
-            ev = await asyncio.wait_for(q.get(), timeout=timeout)
-            out.append(ev)
-        except asyncio.TimeoutError:
+            out.append(q.get_nowait())
+        except asyncio.QueueEmpty:
             return out
 
 
@@ -498,10 +500,10 @@ def test_pop_daily_transact_amount_money_object_form_accepted(tmp_path):
 
 
 def test_pop_daily_transact_amount_currency_must_match_default(tmp_path):
-    data = pyyaml.safe_load(V2_VALID.read_text(encoding="utf-8"))
+    data = yamlio.load(V2_VALID.read_text(encoding="utf-8"))
     data["world"]["pops"][0]["daily_transact_amount"] = {"amount": 22.5, "currency": "EUR"}
     p = tmp_path / "cfg.yaml"
-    p.write_text(pyyaml.dump(data))
+    p.write_text(yamlio.dump(data))
     with pytest.raises(ConfigValidationError) as exc:
         load_config(p)
     assert exc.value.code == "E_AMOUNT_CURRENCY_MISMATCH"
