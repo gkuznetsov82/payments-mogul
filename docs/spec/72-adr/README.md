@@ -10,7 +10,7 @@ Short ADRs for costly-to-reverse choices. Keep one decision per file.
 
 Use `NNNN-title-in-kebab-case.md` (e.g., `0001-mesa-as-abm-engine.md`).
 
-Current ADRs: `0001` SSE, `0002` pipeline `v3_runtime`, `0003` agent-owned intents, `0004` pause completes the tick, `0005` channel-directed spend, `0006` bounded client history, `0007` non-payment consequences (parked).
+Current ADRs: `0001` SSE, `0002` pipeline `v3_runtime`, `0003` agent-owned intents, `0004` pause completes the tick, `0005` channel-directed spend, `0006` bounded client history, `0007` non-payment consequences (proposed; no handoff ready).
 
 ## Template (copy into new ADR)
 
