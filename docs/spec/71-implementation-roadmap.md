@@ -96,3 +96,15 @@ Relation to the consumer payment flow track:
 - Stage 1 and Stage 3 change the client only and do not wait for any stage of ADR-0005.
 - Stage 2 changes the engine and waits only for Stage 1 of ADR-0005 to be committed.
 - Later stages of ADR-0005 add event and snapshot fields. The history store keeps whole payloads and needs no change for them.
+
+---
+
+## TUI section layout
+
+This step is separate from the client history track. It changes the client only.
+
+| Step | Delivers | Handoff | Starts when |
+|---|---|---|---|
+| Section layout | Sub-tabs and scope selectors on World, Books and Accounts; detail panes on Obligations, Messages and Logs | `90-tui-section-layout-handoff.md` | The owner confirms the layout in `60` §Section layout and §Selected-row detail, and handoff `82` is delivered |
+
+Done when every acceptance criterion of the handoff is met and covered by tests, and the full test suite passes.

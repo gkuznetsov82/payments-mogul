@@ -67,3 +67,9 @@ Specs in this folder define *what* to build; implementation should match these d
 | `82-tui-bounded-history-stage1-handoff.md` | Stage 1 handoff: bounded history in the TUI (ADR-0006) |
 | `83-event-history-store-stage2-handoff.md` | Stage 2 handoff: server event history store and endpoint (ADR-0006; after `82`) |
 | `84-tui-history-browse-stage3-handoff.md` | Stage 3 handoff: the TUI reads history from the server (ADR-0006; after `83`) |
+| `85-funding-rail-settlement-review-handoff.md` | Review note: funding-rail settlement (not a contract) |
+| `86-stage5-remediation-handoff.md` | Stage 5 remediation handoff |
+| `87-tui-message-flood-and-fee-funding-review-handoff.md` | Review note: message flood and fee funding (not a contract) |
+| `88-settlement-message-flood-handoff.md` | Settlement retry and message flood handoff |
+| `89-load-cadence-and-funds-share-handoff.md` | Load cadence and funds-share handoff |
+| `90-tui-section-layout-handoff.md` | TUI section layout and selected-row detail handoff |

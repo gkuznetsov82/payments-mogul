@@ -17,6 +17,7 @@ Information architecture and interaction design for the industrial / command-cen
 - **Next Day** — While **paused**, advances **exactly one tick** (one simulated day), then **returns to paused**. Does **not** start continuous play; **speed** multipliers do **not** apply between **Next Day** presses (**`30-architecture.md`**). Typically **enabled only when paused** (disabled or no-op while continuous play is active—pick one in implementation and document in ADR if needed).
 - **Speed** — **1×**, **2×**, **3×** (or equivalent labels) for **continuous** advance after **Resume**; maps to wall-clock pacing **between** ticks; base interval is **configurable** (**`30-architecture.md`**).
 - **History window** — The client shows a bounded window of recent events and keeps balances and totals whatever the depth. The depth is set when the client starts; older ticks are read from the server on request. A control to change the depth during a session stays **deferred** (**ADR-0006**, **`60-screen-specs.md`** §TUI history window).
+- **Section layout** — World, Books and Accounts split their content into sub-tabs, with a scope selector where a list grows with the world. Obligations, Messages and Logs show the selected row in a detail pane, as Pipeline, Books and Accounts already do (**`60-screen-specs.md`** §Section layout, §Selected-row detail).
 - **Reload config + restart world** — Provide explicit control to request server config re-read and world restart; UI should show in-progress restart state and replace displayed world state only after confirmed restart completion event/snapshot.
 - **Shutdown server** — Provide explicit control to request graceful server shutdown; UI should show shutdown-pending/offline state after `server_shutdown` event and follow reconnect policy when `will_restart=true`.
 - **Reconnect client** — Whenever the TUI has no live event stream, provide an explicit control to connect again without leaving the client. This covers the halted "server offline" state and the wait between automatic retries. **Reconnect** is a client-session action: it starts no server and sends no control command (**`52-realtime-ui-protocol.md`**, **`60-screen-specs.md`**).
@@ -89,6 +90,7 @@ Information architecture and interaction design for the industrial / command-cen
   - `Ledger` (ledger/value-container/reconciliation),
   - `Controls` (command interactions),
   - `Logs` (command/outcome/event stream).
+- World, Books and Accounts use sub-tabs inside the section. Sub-tabs do not add primary sections and do not change `F1`–`F7` (**`60-screen-specs.md`** §Section layout).
 - Interaction objective: an operator can trace one transaction path from intent creation through fee accrual to posting/transfer and invoice settlement without leaving the TUI.
 - Expert workflow priority:
   - fast keyboard section switching,

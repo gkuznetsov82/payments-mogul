@@ -74,7 +74,7 @@ Each applies when its stage is delivered. Field sources: **`52-realtime-ui-proto
 - **Stage 4:** a `MAL` (Market At Large) row is shown apart from the vendor roster, with its population share and absorbed spend; it has no gates and no drill-down.
 - **Stage 5:** Pop block shows share of wallet per instrument and for `MAL`; the `MAL` row no longer shows a population share. Per instrument, the Pop block shows active and dormant counts. A spend line in the pipeline log shows category, presence and geography, and MCC once the channel has coded it. The Obligations view lists the Stage 5 funding and `MAL` settlement demands. A `Load` line names the funding rail.
 
-No stage adds a view or a key binding.
+No stage of ADR-0005 adds a view or a key binding. Section layout for a growing world is **§Section layout**.
 
 ### View B — Pipeline activity (fees / transactions / value transfers)
 
@@ -142,14 +142,15 @@ No stage adds a view or a key binding.
   - `issued` and `received` lists must be available from both perspectives where data exists,
   - list must be vertically scrollable with consistent styling semantics used in other movement/event views (status color tags, selected-row highlight),
   - list rows must support horizontal overflow handling (horizontal scroll or equivalent) for long IDs/details without truncating critical identifiers,
-  - if no actionable entity is selected, obligation action controls must be visibly disabled.
+  - if no actionable entity is selected, obligation action controls must be visibly disabled,
+  - selected-row detail pane with the full invoice payload and its latest settlement, as in **§Selected-row detail**.
 
 ### View F — Messages
 
 - Purpose: operator attention queue for informational/warning/critical system messages.
 - Required blocks:
   - message list with `message_id`, `severity`, `message_type`, `agent_id`, timestamp, and correlation fields (`invoice_id` / `settlement_demand_id` when present),
-  - message detail panel for selected item.
+  - message detail panel for the selected item, as in **§Selected-row detail**.
 - Required filters:
   - severity,
   - agent,
@@ -250,7 +251,7 @@ This prototype UI remains text-first and does not require graphical chart render
   - minimum visible event list height: `12` rows,
   - must be vertically scrollable.
 - **Structured detail pane requirement:**
-  - Logs/Pipeline/Books/Accounts event lists must support selected-row detail rendering in a dedicated pane/region.
+  - Logs, Pipeline, Books, Accounts, Obligations and Messages lists must support selected-row detail rendering in a dedicated pane/region (**§Selected-row detail**).
   - Compact row text should prioritize scanability; full payload should be available only in the detail pane.
 
 ### Responsive behavior by viewport
@@ -284,3 +285,82 @@ This prototype UI remains text-first and does not require graphical chart render
   - `<amount> <currency>`, or
   - money-object equivalent formatting.
 - Scalar-amount fallback behavior is intentionally not part of v2 foundations; realtime/API payloads must provide money-object currency context.
+
+---
+
+## Section layout
+
+**Binding:** required when handoff **`90`** is delivered. Applies to the TUI at every viewport class. Primary sections and their `F1`–`F7` bindings stay as in **§Minimum navigation contract**.
+
+As the world grows, World, Books and Accounts must not present every vendor, Pop, ledger and container in one scroll. Each of those sections is split into sub-tabs. A sub-tab shows one kind of content. A scope selector limits a list to one vendor, product or Pop when the list would otherwise grow with the world.
+
+### Sub-tabs
+
+- A section with sub-tabs shows a sub-tab bar under the section title. One sub-tab is active. The others are hidden, not merely scrolled out of view.
+- The active sub-tab of each section is kept for the client session. Leaving the section and returning shows the same sub-tab.
+- `Shift+Left` and `Shift+Right` move to the previous and next sub-tab of the active section. Both are listed in the footer while that section is active. The sub-tab bar is also keyboard reachable.
+- A world reset returns every section to its first sub-tab and clears every scope selector.
+
+| Section | Sub-tabs, in order | First sub-tab |
+|---|---|---|
+| World | Summary, Agents, Pops, Controls | Summary |
+| Books | Ledgers, Movements | Ledgers |
+| Accounts | Balances, Movements | Balances |
+
+Pipeline, Obligations, Messages and Logs have no sub-tabs.
+
+### Scope selectors
+
+A scope selector is a dropdown built from the current snapshot. Its options are the ids the snapshot carries. No vendor, product or Pop id is fixed in the client.
+
+- **World / Agents.** Selector: one vendor, or `MAL`. Default: the first vendor id in sort order. The sub-tab shows that vendor's label, operational flag and product rows, or the `MAL` row. It does not show the other vendors.
+- **World / Pops.** Selector: one Pop. Default: the first Pop id in sort order. The sub-tab shows that Pop and its instrument links.
+- **World / Summary.** No selector. World totals, simulation context and the `MAL` row.
+- **World / Controls.** The existing agent-target selector and the gate buttons. No second selector.
+- **Books / Ledgers** and **Accounts / Balances.** Selector: `All`, or one product. Default: the first product id in sort order. `All` shows every product, grouped as today. One product shows only that product's rows.
+- **Accounts / Balances**, when the selected product has containers scoped to a Pop. A second selector: `All Pops`, or one Pop. Default: the first Pop id that has a row on that product. `All Pops` shows every Pop row of that product. A product with no Pop-scoped container has no second selector.
+- **Movements** sub-tabs have no scope selector. The movement list stays the windowed log of that section.
+
+A selector whose current value disappears from the snapshot moves to its default. Changing a selector refreshes that sub-tab at once.
+
+### What each World sub-tab shows
+
+The fields are those already required by **View A**, including the ADR-0005 stage additions. This section only says which sub-tab shows them.
+
+- **Summary:** simulation context; world totals the snapshot supports (population, onboarded, and the tick's income, loaded, withdrawn and absorbed amounts when those fields are present); the `MAL` row.
+- **Agents:** the selected vendor or `MAL`, with the per-product rows of View A.
+- **Pops:** the selected Pop, with own funds, share of wallet, and per instrument the balance, available balance, held amount, active count, dormant count and wallet share.
+- **Controls:** the target selector and Open/Close Onboarding and Transacting. The gate commands still require an explicit target.
+
+### Books and Accounts
+
+- **Ledgers** shows the ledger hierarchy of View C for the selected scope. **Movements** shows the posting list and its detail pane.
+- **Balances** shows the container hierarchy of View D for the selected scope, with authoritative `current_balance` separate from `movement_net`. **Movements** shows the transfer list and its detail pane.
+- The running totals themselves are unchanged. A scope selector hides rows. It does not drop them.
+
+---
+
+## Selected-row detail
+
+**Binding:** required when handoff **`90`** is delivered.
+
+Every list the operator can select has a detail pane in the same section. The pane shows the full record of the selected row. The row text stays compact.
+
+| Section | Selected row | Detail pane shows |
+|---|---|---|
+| Pipeline | One log line | The event name and every field of that event's payload |
+| Books / Movements | One posting or settlement line | The same, for that line's payload |
+| Accounts / Movements | One transfer line | The same, including source and destination owner |
+| Logs | One log line | The event name and every payload field when the line came from a stream event. A client notice with no stream payload shows the line text and states that it has no event payload |
+| Obligations | One invoice | Every field of the invoice, and the latest settlement for that invoice when one exists |
+| Messages | One message | Every field of the message, including `body`, `read` and the correlation ids |
+
+Rules:
+
+- With no row selected, the pane says that no row is selected.
+- Fields are listed in a stable order, one field per line, as `key: value`. Nested values are shown in full.
+- Payload text is shown literally. Brackets and other characters are never treated as markup.
+- Selecting another row replaces the pane. A refresh that keeps the same selected row keeps the pane on that row.
+- When the selected row leaves the list, the selection clears and the pane returns to no selection.
+- The Obligations pane does not replace the action buttons. The buttons still act on the selected invoice. The Messages pane does not add payment actions.
+- The pane is vertically scrollable when the record is taller than the pane.

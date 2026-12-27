@@ -121,6 +121,7 @@ _Still to add: MDR, interchange and other fee terms, with **`21-fee-economics.md
 - **`87-tui-message-flood-and-fee-funding-review-handoff.md`** — Review note from implementation to architecture (2026-12-26). The owner ruled on 2026-12-27. The note itself is not a contract.
 - **`88-settlement-message-flood-handoff.md`** — Handoff for the settlement retry rule, non-repeating failure messages, and issuer own funds opening at 15,000.
 - **`89-load-cadence-and-funds-share-handoff.md`** — Handoff for `loads_per_month` and `withdraws_per_month`, and for a default world that holds about 25% of wallet funds on the cards on the first day of month 2. Starts after `88`. Delivery closes ADR-0005.
+- **`90-tui-section-layout-handoff.md`** — Handoff for TUI sub-tabs and scope selectors on World, Books and Accounts, and for detail panes on Obligations, Messages and Logs. Starts after the owner confirms the layout and handoff `82` is delivered.
 
 ### Ideation notes (non-authoritative)
 
