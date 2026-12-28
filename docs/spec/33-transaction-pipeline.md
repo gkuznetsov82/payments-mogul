@@ -604,7 +604,7 @@ Stage 5 replaces the Stage 3 asset transfers that name `ctx.pop.own_funds`, and 
 - A step fires only when its date, counted from `payment_due_date` of the oldest invoice in that aggregate, has been reached. When the step also authors `overdue_amount`, the aggregate must also be above that amount. Both criteria must hold.
 - Contracts are evaluated in stable order of `(product_id, contract id)`, steps in authored order, debtors in stable id order.
 - `warning` emits one `operator_message_event` with `message_type` `non_payment_warning`, severity `warning`, the authored `text`, and the aggregate still owed. The same step does not emit that message again while that aggregate remains unpaid. After the aggregate is paid, a later unpaid episode may fire the step again.
-- `penalty` issues one fee invoice from the creditor to the debtor. The invoice is issued on the fire date. Its due date uses the originating contract's `payment_due_date_policy` and offset. The debtor pays it with the fee payment policy. The amount is `amount_percentage` of the unpaid aggregate, `fixed_amount`, or the sum of the two, as the step authors.
+- `penalty` issues one fee invoice from the creditor to the debtor. The invoice is issued on the fire date. Its due date uses the originating contract's `payment_due_date_policy` and offset. A product debtor pays it with the fee payment policy. A Pop debtor pays it from own funds, unreserved claim first, then unreserved cash. The creditor product receives a Pop penalty in the cash container that product already uses for fee receipts. The amount is `amount_percentage` of the unpaid aggregate, `fixed_amount`, or the sum of the two, as the step authors.
 - When `continue_while_unpaid` is false, a penalty step fires once per unpaid episode. When it is true, the step fires again on its recurrence date while the originating aggregate remains unpaid. Recurrence uses the existing date-policy tokens, counted from the previous penalty fire or from `payment_due_date`, as the step authors. Recurrence stops when the originating aggregate is paid.
 - `disable_tx` closes the creditor product's gate for that debtor only. It does not change `accepting_transact`.
 - A payment that settles the overdue aggregate of that `disable_tx` is accepted even when the gate is closed. Other services stay refused for that counterparty.
@@ -629,7 +629,7 @@ Stage 5 replaces the Stage 3 asset transfers that name `ctx.pop.own_funds`, and 
 - Path sinks and the stand-in rail keep cash vaults in this delivery.
 - The retry rule of handoff `88` is unchanged: a failed payable is retried in a later round only when its source balance has risen. For a claim, the source balance is the claim the holder can pay from. A claim movement refused because the custodian cannot act is retried on a later tick, and in a later round of the same pass when the custodian can act again.
 - An unpaid banked Load reserves the Pop of the demand, including when the custodian and the rail share a vendor.
-- Non-payment evaluation still runs after the settlement pass. A penalty is paid with the debtor's fee payment policy, which may now be a claim.
+- Non-payment evaluation still runs after the settlement pass. A product debtor pays a penalty with the fee payment policy, which may now be a claim. A Pop debtor pays a penalty from own funds, unreserved claim first, then unreserved cash. The creditor product receives that Pop penalty in the cash container it already uses for fee receipts.
 
 ---
 

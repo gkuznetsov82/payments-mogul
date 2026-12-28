@@ -256,7 +256,7 @@ Hard errors, binding when handoff `92` is delivered:
 | `E_CUSTOMER_FUNDS_CASH_MISSING` | An issuer instrument has a balance container and its profile does not declare `customer_funds_cash_container`. |
 | `E_CUSTODIAN_DEPOSIT_CONTAINER_INVALID` | A `CustodianProduct` profile does not declare exactly one context-scoped deposit container. |
 | `E_CUSTODIAN_CASH_MISSING` | A `CustodianProduct` profile does not declare a cash container, or that container is context-scoped. |
-| `E_POP_CLAIM_OPENING_INVALID` | A Pop binds a custodian and `cash_share` is below `1`, and the custodian has no opening row for `(pop_id, claim_ref)`, or that row's `opening_amount` is not the non-cash share of `opening_amount × pop_count`, or the row omits `currency`. |
+| `E_POP_CLAIM_OPENING_INVALID` | A Pop binds a custodian and `cash_share` is below `1`, and the custodian has no product-level `deposit_opening_balances[]` row for `(pop_id, claim_ref)`, or that row's `opening_amount` is not `(1 - cash_share) × own_funds.opening_amount × pop_count`, or the row omits `currency`. |
 | `E_LOAD_FUNDING_UNTRIGGERED` | A rail that can receive `Load-Funding` does not list `Load-Funding` in the `trigger_ids` of `sd_load_pop_to_rail`, or of `fee_funding_rail_load` when that fee is present. |
 | `E_PIPELINE_CONTEXT_REF_INVALID` | Extended: `load_payer` outside `sd_load_pop_to_rail.debtor_role`, or `ctx.holder` outside a `path_pattern`. |
 

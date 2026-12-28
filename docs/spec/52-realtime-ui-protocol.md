@@ -95,7 +95,7 @@ To support pipeline/ledger observability sections in **`60-screen-specs.md`**, s
   - settlement-demand accrual details with explicit creditor/debtor roles and amount.
   - if issuer is debtor, counterparty recipient view must represent receivable expectation while payment execution remains debtor-side.
 - `value_transfer_event`
-  - source/destination container refs, amount, value date policy + resolved date, execution status.
+  - `transfer_id`, source/destination container refs, amount, value date policy + resolved date, execution status.
   - must include source/destination ownership context for correct Accounts attribution:
     - `source_product_id`, optional `source_agent_id`,
     - `destination_product_id`, optional `destination_agent_id`.
@@ -111,6 +111,7 @@ To support pipeline/ledger observability sections in **`60-screen-specs.md`**, s
 - `settlement_resolution_event`
   - emitted after invoice handling with final settlement outcome (`paid` or `failed`) and residual amount.
   - `final_status=paid` must only occur when transfer execution succeeded for settled amount.
+  - `transfer_ids` (`array` of strings) - the `transfer_id` of every cash movement of that payment. A one-leg payment has one id. The singular resolution `transfer_id` is retired.
 
 Event payloads should include consistent correlation keys for cross-view drill-down:
 
@@ -207,8 +208,8 @@ Stages 2 and 3 were delivered on 2026-12-25 and their fields are required. Stage
 
 - `state_snapshot` Pop entries keep `own_funds` as cash plus claims, and add `cash_in_hand` and `bank_claim`.
 - Container rows for a `{ctx.holder}` container carry `holder_id` and `claim_ref`. For a Pop claim, `holder_id` is the `pop_id` and `pop_id` remains populated. For an issuer claim, `holder_id` is the issuer instrument `product_id` and `pop_id` is null. `claim_ref` is the holder's reference. Those two fields are the claim identity. A path may also contain `claim_ref`.
-- A two-stock payment emits one `settlement_resolution_event` and one `value_transfer_event` per cash leg. The resolution names those transfer ids. A backing-cash movement emits its own `value_transfer_event`.
-- For a claim row, `destination_product_id` is the custodian product and `destination_agent_id` is the custodian vendor, on every code path that moves that row.
+- A two-stock payment emits one `settlement_resolution_event` and one `value_transfer_event` per cash leg. The resolution `transfer_ids` lists those `transfer_id` values, claim backing cash first, then `pop_cash`. A backing-cash movement emits its own `value_transfer_event`.
+- When a claim row is a transfer end, that end carries `holder_id` and `claim_ref`. Its product id is the custodian product and its agent id is the custodian vendor, on every code path that moves that row.
 - A custodian refusal uses the existing gate reason or payment-failure message. No new operator message type is added.
 - A `Load` outcome names the custodian as `vendor_id` / `product_id` when the Pop has a custodian, and the instrument as `instrument_vendor_id` / `instrument_product_id`.
 - `containers[]` includes custodian cash, deposit rows, Pop `pop_cash`, and issuer `customer_funds_cash_container`.

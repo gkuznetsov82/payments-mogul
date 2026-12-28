@@ -621,7 +621,7 @@ Additional Stage 5 config:
 - A refused intent uses reason `COUNTERPARTY_TX_DISABLED`. A dual-message clearing that is refused for that reason stays open and is retried on a later tick, as a clearing stopped by a gate already does.
 - Paying the unpaid aggregate of the originating contract lifts a sequence `disable_tx` for that debtor. That aggregate counts only overdue invoices (spec `33`). `EnableTx` also lifts it. On a later tick, if the `disable_tx` step's time and amount conditions still hold, the sequence closes the gate again.
 - A payment that settles that overdue aggregate is accepted even when the gate is closed, so the payment can lift it. Other services of that product stay refused for that counterparty.
-- For `sd_load_pop_to_rail`, the non-payment debtor is the Pop of the demand, even when `load_payer` resolved to the custodian.
+- For `sd_load_pop_to_rail`, the non-payment debtor is the Pop of the demand, even when `load_payer` resolved to the custodian. The Pop pays a penalty of that contract from own funds, unreserved claim first, then unreserved cash. The rail receives that penalty in the cash container it already uses for fee receipts.
 - `MAL` is not addressable by `DisableTx` or `EnableTx`.
 
 ## Money storage (ADR-0008, handoff `92`)
@@ -643,7 +643,7 @@ Additional Stage 5 config:
 - `own_funds.claim_ref` (`string`, default `own_funds`) - the Pop's reference for its claim at the custodian.
 - Income still enters from outside the model. It is split by `cash_share`.
 - Payments from own funds draw the unreserved claim first, then unreserved cash. The claim leg is `min(unreserved claim, amount due)` in internal float precision. The cash leg is the remainder. The two legs sum to the amount due.
-- When a custodian is bound and `cash_share` is below `1`, the Pop opens with the custodian row for `(pop_id, claim_ref)`. That row's opening amount is the non-cash share of `opening_amount × pop_count`.
+- When a custodian is bound and `cash_share` is below `1`, the Pop opens with the custodian row for `(pop_id, claim_ref)`. That row's opening amount is `(1 - cash_share) × own_funds.opening_amount × pop_count`.
 - When a custodian is bound, `Load` is addressed to that custodian product. The instrument stays in the intent context. The bank pays the funding rail. When no custodian is bound, `Load` is addressed to the rail and paid from cash.
 - A successful `Withdraw` credits the bank claim when a custodian is bound, and cash otherwise.
 - `MAL` absorption is paid from own funds by the same draw order.

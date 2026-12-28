@@ -483,6 +483,7 @@ Role resolution is owned by the product instance so the same pipeline profile ca
     - `container_ref` (`string`) - must reference `value_container_construction[].container_ref` for the product profile
     - `opening_amount` (`number`, `>= 0` for non-sink products)
     - `currency` (`string`, ISO 4217 alpha-3)
+  - optional `deposit_opening_balances` (`array[object]`) - ADR-0008, `CustodianProduct` only. Authored on the product, beside `pipeline_role_bindings`. Each row: `holder_id`, `claim_ref`, `opening_amount`, `currency`.
 
 All role placeholders in pipeline path patterns and routing destinations must be resolvable from this mapping.
 
@@ -1272,14 +1273,14 @@ This section replaces the Stage 3 path placeholder `{ctx.pop}`, the Stage 3 and 
 - The holder of an issuer claim is the issuer instrument `product_id`.
 - A payment policy that pays a claim authors `source_claim` (`object`: `custodian_role`, `claim_ref`) and omits `source_container_ref`. `custodian_role` resolves to a `CustodianProduct`. The claim paid is the paying holder's row for that `claim_ref`.
 - An asset-transfer rule may name `source_claim` or `destination_claim` with the same shape. The holder is the product that owns the rule.
-- Claim opening rows are authored on the custodian product as `deposit_opening_balances[]`, beside `pipeline_role_bindings`: `holder_id`, `claim_ref`, `opening_amount`, `currency`. Correspondent cash opening is authored on the custodian cash container in `value_container_balances` and must be at least the sum of those rows.
+- Claim opening rows are authored on the custodian product as `deposit_opening_balances[]`, beside `pipeline_role_bindings`: `holder_id`, `claim_ref`, `opening_amount`, `currency`. The loader reads claim openings only from that product-level array. A claim opening authored only under `value_container_balances` or `pipeline_role_bindings` is not read. Correspondent cash opening is authored on the custodian cash container in `value_container_balances` and must be at least the sum of those rows.
 - A `CustodianProduct` profile declares a cash container.
-- When a Pop binds a custodian and `cash_share` is below `1`, the custodian authors an opening row for `(pop_id, claim_ref)` whose `opening_amount` equals the non-cash share of `opening_amount × pop_count`.
+- When a Pop binds a custodian and `cash_share` is below `1`, the custodian authors an opening row for `(pop_id, claim_ref)` whose `opening_amount` equals `(1 - cash_share) × own_funds.opening_amount × pop_count`.
 - A rail profile that can receive `Load-Funding` lists `Load-Funding` in the `trigger_ids` of `sd_load_pop_to_rail` and of `fee_funding_rail_load` when that fee is present.
 - Issuer vault openings for settlement and fees are retired in the shipped world. Shipped settlement claim opening stays `10000000.00`. Shipped fee claim opening stays `15000.00`. Issuer `customer_funds_cash_container` opens at the sum of `opening_balance` on links to that instrument.
 - `world.vendor_agents[].products[].deposit_opening_balances[]` is allowed only on a `CustodianProduct`.
 - The shipped default world includes vendor `vendor_proto_bank` and product `prod_proto_bank_deposits`. The engine does not require those ids. A world may replace them.
-- Shipped Pop `cash_share` is `0.20`. Opening amount and daily income stay `200` and `30` per pop unit. Shipped Pop `claim_ref` is `own_funds`. A Pop claim opening is the non-cash share of `opening_amount × pop_count`, authored as a row with that Pop's `holder_id` and `claim_ref`.
+- Shipped Pop `cash_share` is `0.20`. Opening amount and daily income stay `200` and `30` per pop unit. Shipped Pop `claim_ref` is `own_funds`. A Pop claim opening is `(1 - cash_share) × own_funds.opening_amount × pop_count`, authored as a row with that Pop's `holder_id` and `claim_ref`.
 - A banked `Load` is addressed to the Pop's custodian. The custodian profile forwards `Load-Funding` to `ctx.instrument.funding_rail_product`. The rail profile accepts `Load` and `Load-Funding`. `Load-Funding` is not a reserved outgoing id.
 - `sd_load_pop_to_rail.debtor_role` is `load_payer` when any Pop binds a custodian, and `ctx.pop` when none does. Runtime resolves `load_payer` to `ctx.origin` when that origin is a `CustodianProduct`, and to `ctx.pop` otherwise.
 - `E_OPENING_CASH_SHORT` compares the issuer's `customer_funds_cash_container` opening amount to the sum of `opening_balance` on links to that instrument.
