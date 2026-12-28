@@ -204,10 +204,9 @@ async def test_contract_without_sequence_has_no_consequences():
     assert DISABLED not in {d["reason_code"] for d in _events(events, "transaction_intent_event")}
 
 
-@pytest.mark.parametrize("path", [DEFAULT_CONFIG, FIXTURE])
-def test_shipped_default_and_fixture_author_no_sequence(path):
-    """Criterion 10: both still load and author no sequence."""
-    cfg, _ = load_config(path)
+def test_pipeline_fixture_authors_no_sequence():
+    """Criterion 10: the fixture still loads and authors no sequence."""
+    cfg, _ = load_config(FIXTURE)
     for prof in cfg.pipeline.pipeline_profiles:
         for seq in prof.fee_sequences:
             assert all(f.non_payment_sequence is None for f in seq.fees)
@@ -215,6 +214,25 @@ def test_shipped_default_and_fixture_author_no_sequence(path):
             assert all(d.non_payment_sequence is None for d in seq.settlement_demands)
     eng = SimulationEngine(cfg)
     assert eng._pipeline_executor._non_payment_contracts == []
+
+
+def test_shipped_default_authors_late_payment_terms():
+    """Owner instruction, 2026-12-27 (after handoff 91): the default world
+    ships late-payment terms on processor and scheme contracts. Every
+    authored sequence is indexed and carries a penalty and a disable_tx."""
+    cfg, _ = load_config(DEFAULT_CONFIG)
+    authored = []
+    for prof in cfg.pipeline.pipeline_profiles:
+        for seq in prof.fee_sequences:
+            authored += [f for f in seq.fees if f.non_payment_sequence]
+        for seq in prof.settlement_demand_sequences:
+            authored += [d for d in seq.settlement_demands if d.non_payment_sequence]
+    contracts = SimulationEngine(cfg)._pipeline_executor._non_payment_contracts
+    assert authored and len(contracts) == len(authored)
+    assert {c.category for c in contracts} == {"fee", "settlement_demand"}
+    for contract in authored:
+        kinds = [s.event_type for s in contract.non_payment_sequence]
+        assert "penalty" in kinds and "disable_tx" in kinds
 
 
 # ================================================================ criterion 2

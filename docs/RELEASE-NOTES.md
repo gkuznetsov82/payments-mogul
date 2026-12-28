@@ -6,6 +6,37 @@ a stage is not delivered while any audit check fails.
 
 ---
 
+## Late-payment terms on the default world (owner instruction, 2026-12-27)
+
+Config only; no engine change. `configs/prototype_v3_runtime_example.yaml` now
+authors `non_payment_sequence` on five contracts. This replaces the statement
+in the handoff 91 entry below, and in spec 33 §Non-payment consequences, that
+the shipped default config authors no sequence. The pipeline fixture still
+authors none.
+
+- **Processor fees** (`fee_processor_services`, `fee_processor_card_issue`) and
+  **scheme fees** (`fee_scheme_access`, `fee_scheme_access_refund`): a warning
+  on the day after the due date; interest of 10% a year on the unpaid
+  aggregate, charged monthly in arrears (`amount_percentage: 0.008333`, first
+  on the due day of the next month, recurring on the `payment_due_date`
+  series); `disable_tx` when still unpaid at the end of the 20th working day.
+- **Scheme settlement** (`sd_scheme_purchase_clearing`), all steps only while
+  more than 1000 USD is unpaid: a warning and a one-off 500 USD charge on the
+  due date; `disable_tx` when still unpaid after 10 working days.
+- The interest is simple, not compound: penalty invoices are never part of the
+  unpaid aggregate.
+- The 500 USD charge is once per unpaid episode of an issuer, not once per
+  invoice: several missed invoices in one episode draw one charge.
+- The default world configures no calendar, so `next_working_day_plus_x`
+  counts calendar days there.
+- With the shipped opening balances no step fires in the first months; the
+  trajectories the other tests read are unchanged.
+- `tests/test_non_payment_consequences.py`: the criterion-10 test now covers
+  the fixture alone, and a new test checks that every sequence of the default
+  world is indexed and carries a penalty and a `disable_tx`.
+- Engine and API suite: 518 passed with the shipped `15000.00` opening
+  balances.
+
 ## Non-payment consequences, ADR-0007 (handoff 91)
 
 **Handoff:** `docs/spec/91-non-payment-consequences-handoff.md` (ADR-0007 decisions 1–17;

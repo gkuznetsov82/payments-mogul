@@ -204,6 +204,29 @@ pipeline:
                 amount: 0.01
                 currency: "USD"
               amount_percentage: 0.0015
+              # ADR-0007 late-payment terms. Interest is 10% a year on the unpaid
+              # aggregate, charged monthly in arrears (0.10 / 12 a month) from the
+              # due date; service to the debtor stops when the fee is still unpaid
+              # at the end of the 20th working day after the due date.
+              non_payment_sequence:
+                - event_type: "warning"
+                  date_policy: "next_working_day_plus_x"
+                  date_offset_days: 0
+                  text: "Scheme access fee is overdue. Late-payment interest of 10% a year accrues monthly, and service stops after 20 working days unpaid."
+                - event_type: "penalty"
+                  date_policy: "next_month_day_plus_x"
+                  date_offset_days: 5
+                  text: "Late-payment interest, 10% a year, charged monthly."
+                  penalty_fee_id: "fee_scheme_access_late_interest"
+                  amount_percentage: 0.008333
+                  continue_while_unpaid: true
+                  recurrence_date_policy: "next_month_day_plus_x"
+                  recurrence_date_offset_days: 5
+                  recurrence_anchor: "payment_due_date"
+                - event_type: "disable_tx"
+                  date_policy: "next_working_day_plus_x"
+                  date_offset_days: 19
+                  text: "Scheme access fee unpaid for 20 working days: service stopped."
             - fee_id: "fee_scheme_access_refund"
               trigger_ids: ["Refund-Clearing-Scheme"]
               beneficiary_role: "self_agent"
@@ -219,6 +242,29 @@ pipeline:
               count_cost:
                 amount: 0.01
                 currency: "USD"
+              # ADR-0007 late-payment terms. Interest is 10% a year on the unpaid
+              # aggregate, charged monthly in arrears (0.10 / 12 a month) from the
+              # due date; service to the debtor stops when the fee is still unpaid
+              # at the end of the 20th working day after the due date.
+              non_payment_sequence:
+                - event_type: "warning"
+                  date_policy: "next_working_day_plus_x"
+                  date_offset_days: 0
+                  text: "Scheme refund fee is overdue. Late-payment interest of 10% a year accrues monthly, and service stops after 20 working days unpaid."
+                - event_type: "penalty"
+                  date_policy: "next_month_day_plus_x"
+                  date_offset_days: 5
+                  text: "Late-payment interest, 10% a year, charged monthly."
+                  penalty_fee_id: "fee_scheme_access_refund_late_interest"
+                  amount_percentage: 0.008333
+                  continue_while_unpaid: true
+                  recurrence_date_policy: "next_month_day_plus_x"
+                  recurrence_date_offset_days: 5
+                  recurrence_anchor: "payment_due_date"
+                - event_type: "disable_tx"
+                  date_policy: "next_working_day_plus_x"
+                  date_offset_days: 19
+                  text: "Scheme refund fee unpaid for 20 working days: service stopped."
       settlement_demand_sequences:
         - sequence_id: "scheme_settlement_demand_sequence"
           settlement_demands:
@@ -232,6 +278,28 @@ pipeline:
               payment_due_date_policy: "next_working_day_plus_x"
               payment_due_date_offset_days: 0
               amount_percentage: 1.0
+              # ADR-0007 missed-settlement terms. They apply while more than
+              # 1000 USD of due settlement is unpaid: a 500 USD charge once per
+              # unpaid episode on the due date, and processing for the debtor
+              # stops when it is still unpaid after 10 working days.
+              non_payment_sequence:
+                - event_type: "warning"
+                  date_policy: "same_day"
+                  overdue_amount: 1000.00
+                  text: "Scheme settlement missed. A 500 USD charge applies, and processing stops after 10 working days unpaid."
+                - event_type: "penalty"
+                  date_policy: "same_day"
+                  overdue_amount: 1000.00
+                  text: "Missed-settlement charge."
+                  penalty_fee_id: "fee_scheme_missed_settlement"
+                  fixed_amount:
+                    amount: 500.00
+                    currency: "USD"
+                - event_type: "disable_tx"
+                  date_policy: "next_working_day_plus_x"
+                  date_offset_days: 10
+                  overdue_amount: 1000.00
+                  text: "Scheme settlement unpaid for more than 10 working days: processing stopped."
             # Refund direction: the scheme owes the issuer the refunded volume;
             # opposite directions net on the same issue date.
             - settlement_demand_id: "sd_scheme_refund_clearing"
@@ -322,6 +390,29 @@ pipeline:
               count_cost:
                 amount: 0.03
                 currency: "USD"
+              # ADR-0007 late-payment terms. Interest is 10% a year on the unpaid
+              # aggregate, charged monthly in arrears (0.10 / 12 a month) from the
+              # due date; service to the debtor stops when the fee is still unpaid
+              # at the end of the 20th working day after the due date.
+              non_payment_sequence:
+                - event_type: "warning"
+                  date_policy: "next_working_day_plus_x"
+                  date_offset_days: 0
+                  text: "Processor services fee is overdue. Late-payment interest of 10% a year accrues monthly, and service stops after 20 working days unpaid."
+                - event_type: "penalty"
+                  date_policy: "next_month_day_plus_x"
+                  date_offset_days: 5
+                  text: "Late-payment interest, 10% a year, charged monthly."
+                  penalty_fee_id: "fee_processor_services_late_interest"
+                  amount_percentage: 0.008333
+                  continue_while_unpaid: true
+                  recurrence_date_policy: "next_month_day_plus_x"
+                  recurrence_date_offset_days: 5
+                  recurrence_anchor: "payment_due_date"
+                - event_type: "disable_tx"
+                  date_policy: "next_working_day_plus_x"
+                  date_offset_days: 19
+                  text: "Processor services fee unpaid for 20 working days: service stopped."
             # Stage 3: the processor bills the issuer once per onboarded unit
             # on the card-issue leg of Onboard (count-based driver; the
             # Onboard amount is zero).
@@ -340,6 +431,29 @@ pipeline:
               count_cost:
                 amount: 0.50
                 currency: "USD"
+              # ADR-0007 late-payment terms. Interest is 10% a year on the unpaid
+              # aggregate, charged monthly in arrears (0.10 / 12 a month) from the
+              # due date; service to the debtor stops when the fee is still unpaid
+              # at the end of the 20th working day after the due date.
+              non_payment_sequence:
+                - event_type: "warning"
+                  date_policy: "next_working_day_plus_x"
+                  date_offset_days: 0
+                  text: "Processor card-issue fee is overdue. Late-payment interest of 10% a year accrues monthly, and service stops after 20 working days unpaid."
+                - event_type: "penalty"
+                  date_policy: "next_month_day_plus_x"
+                  date_offset_days: 5
+                  text: "Late-payment interest, 10% a year, charged monthly."
+                  penalty_fee_id: "fee_processor_card_issue_late_interest"
+                  amount_percentage: 0.008333
+                  continue_while_unpaid: true
+                  recurrence_date_policy: "next_month_day_plus_x"
+                  recurrence_date_offset_days: 5
+                  recurrence_anchor: "payment_due_date"
+                - event_type: "disable_tx"
+                  date_policy: "next_working_day_plus_x"
+                  date_offset_days: 19
+                  text: "Processor card-issue fee unpaid for 20 working days: service stopped."
       settlement_demand_sequences: []
       settlement_payment_policies: []
       ledger_value_container_map: []
