@@ -611,7 +611,7 @@ Additional Stage 5 config:
 
 ## Non-payment consequences (ADR-0007, handoff `91`)
 
-**Binding** when handoff `91` is delivered. Decisions: **`72-adr/0007-non-payment-consequences.md`**. Pipeline timing and invoice rules: **`33-transaction-pipeline.md`**. Config: **`40-yaml-config.md`**.
+**Binding.** Handoff `91` was delivered on 2026-12-27. Decisions: **`72-adr/0007-non-payment-consequences.md`**. Pipeline timing and invoice rules: **`33-transaction-pipeline.md`**. Config: **`40-yaml-config.md`**.
 
 - A creditor product may author a non-payment sequence on each fee contract and each settlement-demand contract it issues. An omitted sequence means that contract has no non-payment consequences.
 - `DisableTx(vendor_id, product_id, counterparty_id)` and `EnableTx(vendor_id, product_id, counterparty_id)` are control commands. They change the per-counterparty gate of that product. They do not change `accepting_transact`. They follow the intake-window timing of the other agent commands.
@@ -619,7 +619,7 @@ Additional Stage 5 config:
 - On a scheme or processor product, the counterparty of a routed intent is the issuer of `ctx.instrument`. On a funding-rail product, the counterparty of a `Load` is the Pop, and the counterparty of a `Withdraw` leg is the issuer. On an issuer instrument, the counterparty of `Onboard`, `Load` and `Withdraw` is the Pop.
 - If a processor has disabled a past-due issuer, every root that routes through that processor for that issuer is refused, including `Spend`, `Return`, their clearing, and `Onboard`.
 - A refused intent uses reason `COUNTERPARTY_TX_DISABLED`. A dual-message clearing that is refused for that reason stays open and is retried on a later tick, as a clearing stopped by a gate already does.
-- Paying the unpaid aggregate of the originating contract lifts a sequence `disable_tx` for that debtor. `EnableTx` also lifts it. On a later tick, if the `disable_tx` step's time and amount conditions still hold, the sequence closes the gate again.
+- Paying the unpaid aggregate of the originating contract lifts a sequence `disable_tx` for that debtor. That aggregate counts only overdue invoices (spec `33`). `EnableTx` also lifts it. On a later tick, if the `disable_tx` step's time and amount conditions still hold, the sequence closes the gate again.
 - `MAL` is not addressable by `DisableTx` or `EnableTx`.
 
 ---

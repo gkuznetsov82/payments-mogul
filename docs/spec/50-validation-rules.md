@@ -223,7 +223,7 @@ Runtime reason codes introduced:
 
 ## Non-payment consequences validation set (ADR-0007)
 
-Hard errors, required when handoff `91` is delivered:
+Hard errors, binding since handoff `91` was delivered on 2026-12-27:
 
 | Code | Condition |
 |---|---|

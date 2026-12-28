@@ -1,6 +1,6 @@
 # Non-Payment Consequences Handoff
 
-**Status:** Ready for implementation. ADR-0006 is closed. ADR-0007 decisions 1–17 were accepted by the owner on 2026-12-27. This handoff starts now.
+**Status:** Delivered 2026-12-27 (`e97a0dc`). The architect review accepted the delivery after the owner ruled that only overdue invoices count in the unpaid aggregate (ADR-0007 decision 18) and accepted the engine implementation. ADR-0006 is closed. ADR-0007 decisions 1–17 were accepted by the owner on 2026-12-27.
 **Binding level:** Process-binding handoff; behavior is governed by ADR-0007 and chapters `31`, `33`, `40`, `50`, `51`, `52` and `60`.
 
 ## Problem
@@ -13,7 +13,7 @@ An unpaid fee or settlement demand stays open and is retried. The creditor does 
 - Steps `warning`, `penalty` and `disable_tx`, with date policy from `payment_due_date`, optional `overdue_amount`, and authored `text`.
 - When both time and amount criteria are present, both must hold.
 - Evaluation after the post-step settlement pass.
-- Unpaid aggregate per creditor product, contract and debtor, excluding penalty invoices.
+- Unpaid aggregate per creditor product, contract and debtor, excluding penalty invoices. Only overdue invoices count (ADR-0007 decision 18).
 - `warning` emits one `non_payment_warning` message per unpaid episode.
 - `penalty` issues a distinct fee invoice: percentage of the unpaid aggregate, fixed amount, or the sum of the two. `continue_while_unpaid` may repeat it while the originating aggregate remains due.
 - `disable_tx` closes a per-counterparty gate. It stops the service that creditor delivers to that debtor. Other counterparties continue. `accepting_transact` is unchanged.

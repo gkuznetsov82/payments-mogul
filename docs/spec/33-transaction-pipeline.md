@@ -597,11 +597,11 @@ Stage 5 replaces the Stage 3 asset transfers that name `ctx.pop.own_funds`, and 
 
 ## Non-payment consequences (ADR-0007, handoff `91`)
 
-**Binding** when handoff `91` is delivered. Decisions: **`72-adr/0007-non-payment-consequences.md`**.
+**Binding.** Handoff `91` was delivered on 2026-12-27. Decisions: **`72-adr/0007-non-payment-consequences.md`**.
 
 - After the post-step settlement pass of tick `T`, the engine evaluates each authored non-payment sequence. A payment that lands on that tick is counted before any step fires.
-- The unpaid aggregate of a contract is the sum of residuals of its unpaid payable invoices, for one creditor product and one debtor. Penalty invoices are excluded from that aggregate and do not start or advance a sequence.
-- A step fires only when its date, counted from `payment_due_date` of the oldest unpaid invoice in that aggregate, has been reached. When the step also authors `overdue_amount`, the aggregate must also be above that amount. Both criteria must hold.
+- The unpaid aggregate of a contract is the sum of residuals of its unpaid payable invoices whose `payment_due_date` has been reached, for one creditor product and one debtor. An invoice that is issued and not yet due is outside that aggregate. Penalty invoices are excluded from that aggregate and do not start or advance a sequence. The owner ruled on 2026-12-27 that only overdue invoices count (ADR-0007 decision 18).
+- A step fires only when its date, counted from `payment_due_date` of the oldest invoice in that aggregate, has been reached. When the step also authors `overdue_amount`, the aggregate must also be above that amount. Both criteria must hold.
 - Contracts are evaluated in stable order of `(product_id, contract id)`, steps in authored order, debtors in stable id order.
 - `warning` emits one `operator_message_event` with `message_type` `non_payment_warning`, severity `warning`, the authored `text`, and the aggregate still owed. The same step does not emit that message again while that aggregate remains unpaid. After the aggregate is paid, a later unpaid episode may fire the step again.
 - `penalty` issues one fee invoice from the creditor to the debtor. The invoice is issued on the fire date. Its due date uses the originating contract's `payment_due_date_policy` and offset. The debtor pays it with the fee payment policy. The amount is `amount_percentage` of the unpaid aggregate, `fixed_amount`, or the sum of the two, as the step authors.

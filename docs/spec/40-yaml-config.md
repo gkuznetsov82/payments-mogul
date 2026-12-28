@@ -412,7 +412,7 @@ This section formalizes transaction-pipeline config contracts. Binding depends o
       - `event_type` (`warning` | `penalty` | `disable_tx`)
       - `date_policy` and `date_offset_days` - same tokens and `plus_x` rule as `value_date_policy`, counted from `payment_due_date`
       - `text` (`string`, non-empty)
-      - optional `overdue_amount` (`amount`, `> 0`) - the step also requires the unpaid aggregate to be above this amount
+      - optional `overdue_amount` (`amount`, `> 0`) - the step also requires the unpaid aggregate to be above this amount. The aggregate counts only unpaid payable invoices whose `payment_due_date` has been reached (spec `33`)
       - penalty steps also carry `penalty_fee_id` (`string`), at least one of `amount_percentage` (`> 0`) and `fixed_amount` (`{amount, currency}`), optional `continue_while_unpaid` (boolean, default `false`), and when that flag is true: `recurrence_date_policy`, `recurrence_date_offset_days`, and `recurrence_anchor` (`previous_fire` | `payment_due_date`)
   - `settlement_demand_sequences` (`array[object]`) - ordered settlement-demand accrual execution:
   - `sequence_id` (`string`)
@@ -1238,6 +1238,7 @@ All amounts in this fragment are placeholders. Calibration notes are in **`41-ba
 ### Non-payment consequences (ADR-0007)
 
 - `non_payment_sequence` is optional on each fee and each settlement demand. The shipped default config and the pipeline fixture omit it.
+- The unpaid aggregate of a contract counts only unpaid payable invoices whose `payment_due_date` has been reached (spec `33`, ADR-0007 decision 18).
 - A penalty step's `fixed_amount.currency` must be the world's `money.default_currency` when that is set.
 - `penalty_fee_id` must not collide with a `fee_id` or `settlement_demand_id` in the same profile.
 

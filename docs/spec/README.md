@@ -73,4 +73,4 @@ Specs in this folder define *what* to build; implementation should match these d
 | `88-settlement-message-flood-handoff.md` | Settlement retry and message flood handoff |
 | `89-load-cadence-and-funds-share-handoff.md` | Load cadence and funds-share handoff |
 | `90-tui-section-layout-handoff.md` | TUI section layout and selected-row detail handoff (delivered) |
-| `91-non-payment-consequences-handoff.md` | Non-payment consequences handoff (ADR-0007; ready) |
+| `91-non-payment-consequences-handoff.md` | Non-payment consequences handoff (ADR-0007; delivered) |

@@ -200,7 +200,7 @@ Stages 2 and 3 were delivered on 2026-12-25 and their fields are required. Stage
 
 ### Non-payment consequences (ADR-0007)
 
-- `operator_message_event` for a `warning` step uses `message_type` `non_payment_warning`, severity `warning`, and carries the authored `text` and the unpaid aggregate as a money object.
+- `operator_message_event` for a `warning` step uses `message_type` `non_payment_warning`, severity `warning`, and carries the authored `text` and the unpaid aggregate as a money object. That aggregate counts only overdue invoices (spec `33`).
 - `state_snapshot` product entries include `disabled_counterparties`: the counterparty ids whose gate is closed on that product. The list is empty when none are closed.
 - A refused intent carries reason `COUNTERPARTY_TX_DISABLED`.
 - Penalty invoices appear as ordinary fee invoices. They are not marked as part of the originating contract's unpaid aggregate.
