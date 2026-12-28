@@ -63,7 +63,6 @@ from engine.agents.product import (
     OpenAuthorization,
     SinkChannelProduct,
     TransactDecisionResult,
-    floor_amount,
 )
 from engine.calendars.calendar import Calendar
 from engine.config.models import (
@@ -245,6 +244,9 @@ class _OpenPayable:
     # failure. Reset at the start of every tick's pass.
     failed_in_pass: bool = False
     failure_source_balance: Optional[float] = None
+    # ADR-0008 decision 63: the failure was a custodian that could not act.
+    # Such a payable is attempted again once the custodian can.
+    failed_on_gate: bool = False
     # ADR-0007: the product whose profile authored the contract, and whether
     # this invoice is a penalty. A penalty invoice is outside every unpaid
     # aggregate and starts or advances no sequence (decision 14).
@@ -338,6 +340,20 @@ class _DemandInvoiceGroup:
     funding_debtor_id: Optional[str] = None
 
 
+@dataclass
+class _PendingTransfer:
+    """An asset-transfer rule whose claim end a custodian refused (spec 31
+    §CustodianProduct, ADR-0008 decision 63). Nothing moved. It is attempted
+    again at the start of every later tick and in every later round of the
+    settlement pass, and executes the first time the custodian can act."""
+    source: "_Endpoint"
+    destination: "_Endpoint"
+    amount: float
+    value_date: _date_t
+    reason: str
+    event: AssetTransfer
+
+
 @dataclass(frozen=True)
 class _Custodian:
     """A `CustodianProduct` as the executor uses it (spec 31 §Money storage):
@@ -408,6 +424,8 @@ class PipelineExecutor:
         self._custodians: dict[str, _Custodian] = {}
         self._customer_cash: dict[str, str] = {}
         self._pop_claims: dict[str, _Part] = {}
+        # Asset transfers a custodian refused, in the order they were refused.
+        self._pending_transfers: list[_PendingTransfer] = []
         if self.is_runtime:
             self._register_opening_balances()
         self._register_custodians()
@@ -436,8 +454,8 @@ class PipelineExecutor:
         """Spec 40 §Money storage: every `CustodianProduct` with a profile
         gets its cash container and one deposit row per opening row
         (`deposit_opening_balances[]`), per claim a product declares at it
-        (`claims[]`) and per Pop that binds it. Runs in every world: custody
-        does not need an executable pipeline."""
+        (`claims[]`) and per Pop that binds it. A world without a `pipeline`
+        section has no profile, so no custodian is registered there."""
         if self.cfg.pipeline is None:
             return
         profiles = {p.pipeline_profile_id: p for p in self.cfg.pipeline.pipeline_profiles}
@@ -472,7 +490,8 @@ class PipelineExecutor:
                     self._ensure_claim_row(
                         custodian, row.holder_id, row.claim_ref,
                         round_amount(float(row.opening_amount), sim.amount_scale_dp,
-                                     sim.amount_rounding_mode))
+                                     sim.amount_rounding_mode),
+                        currency=row.currency)
         for vendor in self.cfg.world.vendor_agents:
             for product in vendor.products:
                 for claim in product.claims:
@@ -519,11 +538,12 @@ class PipelineExecutor:
         return f"{base}[{claim_ref}]"
 
     def _ensure_claim_row(self, custodian: _Custodian, holder_id: str, claim_ref: str,
-                          opening_amount: float = 0.0) -> None:
+                          opening_amount: float = 0.0,
+                          currency: Optional[str] = None) -> None:
         self.balance_store.register(
             product_id=custodian.product_id, container_ref=custodian.deposit_ref,
             path=self._claim_path(custodian, holder_id, claim_ref),
-            currency=self.default_currency, is_sink=False,
+            currency=currency or self.default_currency, is_sink=False,
             opening_amount=opening_amount, holder_id=holder_id, claim_ref=claim_ref)
 
     def _claim_part(self, custodian: _Custodian, holder_id: str, claim_ref: str) -> "_Part":
@@ -588,6 +608,13 @@ class PipelineExecutor:
         mal = getattr(self.model, "mal", None)
         return mal is not None and agent_id == mal.mal_id
 
+    def _is_funding_rail_of(self, product: GenericProduct, ctx: IntentContext) -> bool:
+        """Whether `product` is the funding rail the instrument of `ctx` binds
+        (`funding_rail_product`, spec 40 §Stage 5)."""
+        bindings = self._bindings_index.get(ctx.instrument)
+        sel = bindings.entity_roles.get(FUNDING_RAIL_ROLE) if bindings is not None else None
+        return bool(sel is not None and sel.product_id == product.product_id)
+
     def _is_custodian_product(self, vendor_id: str, product_id: str) -> bool:
         vendor = self.model.vendors.get(vendor_id)
         product = vendor.products.get(product_id) if vendor is not None else None
@@ -631,10 +658,19 @@ class PipelineExecutor:
     def _endpoint_balance(self, endpoint: "_Endpoint") -> float:
         return sum(self.balance_store.balance(*part.key) for part in endpoint.parts)
 
-    def _custodian_gate_reason(self, part: "_Part") -> Optional[str]:
-        """Spec 31 §CustodianProduct: a closed, non-operational or
-        counterparty-disabled custodian refuses an instruction to pay from a
-        claim. The gates are the ordinary vendor and product gates."""
+    def _custodian_gate_reason(self, part: "_Part",
+                               payable: Optional[_OpenPayable] = None) -> Optional[str]:
+        """Spec 31 §CustodianProduct (ADR-0008 decision 63): a closed,
+        non-operational or counterparty-disabled custodian refuses every
+        movement of a claim it holds: a payment from it, a credit to it, and
+        either end of an asset-transfer rule. The gates are the ordinary
+        vendor and product gates. The counterparty of a Pop's claim is the
+        Pop; of a product's claim, that product and the vendor that owns it.
+
+        `payable`: the invoice this movement pays. A payment that settles the
+        overdue aggregate behind a sequence `disable_tx` of this custodian is
+        accepted although that gate is closed, so that paying can lift it
+        (spec 31 §Non-payment consequences, decision 66)."""
         if part.custodian is None:
             return None
         vendor = self.model.vendors.get(part.custodian[0])
@@ -645,22 +681,84 @@ class PipelineExecutor:
         if reason is not None:
             return reason
         holder = part.holder_id or ""
-        counterparty = holder if self._is_pop(holder) else (
-            _vendor_of_product(self.model, holder) or holder)
-        if product.is_tx_disabled(counterparty):
+        counterparties = [holder]
+        if not self._is_pop(holder):
+            owner = _vendor_of_product(self.model, holder)
+            if owner:
+                counterparties.append(owner)
+        for counterparty in counterparties:
+            if not product.is_tx_disabled(counterparty):
+                continue
+            if payable is not None and product.tx_disabled_only_by(
+                    counterparty, self._overdue_aggregate_keys(payable)):
+                continue
             return REASON_COUNTERPARTY_TX_DISABLED
         return None
 
+    def _overdue_aggregate_keys(self, payable: _OpenPayable) -> set[tuple]:
+        """The unpaid-aggregate keys (spec 33 §Non-payment consequences) an
+        open invoice belongs to today: one per contract that authors a
+        sequence, when the invoice is of that contract and its due date has
+        been reached."""
+        _tick_id, simulation_date = self._current_tick()
+        if payable.resolved or payable.payment_due_date > simulation_date:
+            return set()
+        return {self._aggregate_key(contract, payable)
+                for contract in self._non_payment_contracts
+                if self._payable_of_contract(payable, contract)}
+
+    def pop_claim_payable(self, pop_id: str) -> bool:
+        """Whether the Pop's custodian can pay from the Pop's claim now (spec
+        31 §Custody: a claim counts in `F` only when its custodian can act).
+        False for an unbanked Pop."""
+        claim = self._pop_claims.get(pop_id)
+        return claim is not None and self._custodian_gate_reason(claim) is None
+
+    def _payer_endpoint(self, payable: _OpenPayable) -> Optional["_Endpoint"]:
+        """The stocks a payment of `payable` may draw now. A Pop that pays as
+        the party of the invoice keeps paying from cash when its custodian
+        cannot act (decision 67): the blocked claim is left out. A banked
+        `Load` is the custodian's own instruction and fails with it."""
+        source = payable.payer_source
+        if source is None or source.pop_id is None or payable.funding_pop_id is not None:
+            return source
+        if len(source.parts) < 2:
+            return source
+        open_parts = tuple(part for part in source.parts
+                           if self._custodian_gate_reason(part, payable) is None)
+        if not open_parts or len(open_parts) == len(source.parts):
+            return source
+        return _Endpoint(open_parts, pop_id=source.pop_id)
+
+    def _movement_gate_reason(self, source: Optional["_Endpoint"],
+                              destination: Optional["_Endpoint"],
+                              payable: Optional[_OpenPayable] = None) -> Optional[str]:
+        """The custodian gate over both ends of a movement: every stock it
+        may draw and the stock it credits."""
+        parts = list(source.parts) if source is not None else []
+        if destination is not None:
+            parts.append(destination.parts[0])
+        for part in parts:
+            reason = self._custodian_gate_reason(part, payable)
+            if reason is not None:
+                return reason
+        return None
+
     def _debit_endpoint(self, endpoint: "_Endpoint", amount: float, value_date: _date_t,
-                        simulation_date: _date_t,
-                        reason: str) -> tuple[bool, str, list[tuple["_Part", float]]]:
+                        simulation_date: _date_t, reason: str,
+                        payable: Optional[_OpenPayable] = None,
+                        ) -> tuple[bool, str, list[tuple["_Part", float]]]:
         """Draw `amount` from the endpoint, all-or-nothing. Parts are drawn in
-        order, each for what it holds, the last for the remainder (spec 33
+        order, each for all it holds, the last for the remainder (spec 33
         §Money storage: claim first, then cash). A claim falls together with
         the custodian cash behind it, and only if the custodian can act.
-        Returns `(executed, reason, draws)`; nothing moves on failure."""
+        Returns `(executed, reason, draws)`; nothing moves on failure.
+
+        An earlier part gives its whole float balance, not a rounded one: the
+        payment fails only when the parts together cannot cover the amount
+        (spec 33 §Money storage), so no part may keep back a fraction of a
+        cent that the last part then lacks."""
         store = self.balance_store
-        scale = self.cfg.simulation.amount_scale_dp
         draws: list[tuple[_Part, float]] = []
         remaining = float(amount)
         last = len(endpoint.parts) - 1
@@ -670,12 +768,12 @@ class PipelineExecutor:
             else:
                 row = store.get(*part.key)
                 held = max(0.0, row.current_balance) if row is not None else 0.0
-                take = floor_amount(min(held, remaining), scale)
-            if take > 0.0:
+                take = min(held, remaining)
+            if take > _MONEY_EPS:
                 draws.append((part, take))
                 remaining -= take
         for part, take in draws:
-            gate = self._custodian_gate_reason(part)
+            gate = self._custodian_gate_reason(part, payable)
             if gate is not None:
                 return False, gate, []
             ok, why = store.can_debit(*part.key[:2], take, value_date, simulation_date,
@@ -710,17 +808,6 @@ class PipelineExecutor:
                                       simulation_date=simulation_date, reason=reason)
         return part
 
-    def pop_cash_of(self, pop_id: str) -> float:
-        return self.balance_store.balance(pop_id, POP_CASH_CONTAINER_REF)
-
-    def pop_claim_of(self, pop_id: str) -> float:
-        claim = self._pop_claims.get(pop_id)
-        return self.balance_store.balance(*claim.key) if claim is not None else 0.0
-
-    def own_funds_of(self, pop_id: str) -> float:
-        """Spec 32 §Money storage: cash-in-hand plus the claim at the custodian."""
-        return self.pop_cash_of(pop_id) + self.pop_claim_of(pop_id)
-
     def reserved_for_pop(self, pop_id: str) -> float:
         """Spec 33 §Stage 5 (ADR-0005 decision 43): own funds promised to
         unpaid settlement demands of which the Pop is debtor: emitted payable
@@ -736,13 +823,17 @@ class PipelineExecutor:
                 reserved += float(payable.amount)
         for group in self._demand_invoice_groups.values():
             if group.funding_pop_id == pop_id:
-                debtor = group.funding_debtor_id
+                # A funded group holds only the banked `Load` demands of this
+                # Pop. Read the amounts from the components: the signed total
+                # cannot say who owes when the custodian and the rail belong
+                # to one vendor.
+                owed = sum(comp.amount for comp in group.components
+                           if comp.debtor_agent_id == group.funding_debtor_id)
             elif pop_id in (group.agent_a_id, group.agent_b_id):
-                debtor = pop_id
+                # net_amount is signed on the canonical axis: + when agent_a is owed.
+                owed = -group.net_amount if group.agent_a_id == pop_id else group.net_amount
             else:
                 continue
-            # net_amount is signed on the canonical axis: + when agent_a is owed.
-            owed = -group.net_amount if group.agent_a_id == debtor else group.net_amount
             if owed > 0:
                 reserved += owed
         return reserved
@@ -963,6 +1054,10 @@ class PipelineExecutor:
         self.balance_store.apply_due_deltas(simulation_date)
         if not self.is_runtime:
             return
+        # Spec 33 §Money storage: a claim movement a custodian refused is
+        # attempted again on a later tick. Before the day's roots, so that an
+        # older movement of a row goes before a newer one.
+        self._retry_pending_transfers(tick_id, simulation_date)
         self._resolve_pending_async(tick_id, simulation_date)
 
     def current_tick_id(self) -> int:
@@ -1010,9 +1105,14 @@ class PipelineExecutor:
         for payable in self._open_payables.values():
             payable.failed_in_pass = False
             payable.failure_source_balance = None
+            payable.failed_on_gate = False
 
         paid_in_pass: set[str] = set()
         while True:
+            # Spec 33 §Money storage: a claim movement a custodian refused is
+            # attempted again, on a later tick and in a later round.
+            self._retry_pending_transfers(tick_id, simulation_date)
+
             # 2. Emit invoices whose invoice_issue_date == simulation_date
             # (spec 40 §Lifecycle date semantics: aggregation key is invoice_issue_date).
             self._emit_due_invoices(tick_id, simulation_date)
@@ -1105,12 +1205,21 @@ class PipelineExecutor:
                 continue
             if not self._payable_of_contract(payable, contract):
                 continue
-            creditor_product = payable.creditor_product_id or (
-                contract.product_id if payable.creditor_agent_id == contract.vendor_id else "")
-            key = (contract.product_id, contract.category, contract.contract_id,
-                   payable.creditor_agent_id, creditor_product, payable.payer_agent_id)
-            groups.setdefault(key, []).append(payable)
+            groups.setdefault(self._aggregate_key(contract, payable), []).append(payable)
         return sorted(groups.items())
+
+    @staticmethod
+    def _aggregate_key(contract: _NonPaymentContract, payable: _OpenPayable) -> tuple:
+        """`(authoring product, category, contract, creditor agent, creditor
+        product, debtor)`. The debtor of a banked `Load` demand is the Pop of
+        the demand, although `load_payer` resolved to its custodian: the
+        aggregate, `disable_tx` and the penalty are per Pop (spec 33
+        §Non-payment consequences, ADR-0008 decision 65)."""
+        creditor_product = payable.creditor_product_id or (
+            contract.product_id if payable.creditor_agent_id == contract.vendor_id else "")
+        return (contract.product_id, contract.category, contract.contract_id,
+                payable.creditor_agent_id, creditor_product,
+                payable.funding_pop_id or payable.payer_agent_id)
 
     def _evaluate_non_payment(self, tick_id: int, simulation_date: _date_t) -> None:
         """Spec 33 §Non-payment consequences: contracts in stable order of
@@ -1249,6 +1358,10 @@ class PipelineExecutor:
                                           calendar=calendar)
         except Exception:
             due_date = simulation_date
+        # The debtor's product as the overdue invoice names it; none when the
+        # debtor is the Pop of a banked `Load` (it pays from its own funds).
+        debtor_product_id = (oldest.payer_product_id
+                             if debtor_agent_id == oldest.payer_agent_id else None)
         invoice_id = (f"inv_{step.penalty_fee_id}_{simulation_date.isoformat()}_"
                       f"{creditor_product_id or creditor_agent_id}_{debtor_agent_id}_penalty")
         seen = self._invoice_id_counts.get(invoice_id, 0)
@@ -1264,10 +1377,10 @@ class PipelineExecutor:
             creditor_agent_id=creditor_agent_id,
             creditor_product_id=creditor_product_id or None,
             debtor_agent_id=debtor_agent_id,
-            debtor_product_id=oldest.payer_product_id,
+            debtor_product_id=debtor_product_id,
             beneficiary_product_id=creditor_product_id or creditor_agent_id,
             payer_agent_id=debtor_agent_id,
-            payer_product_id=oldest.payer_product_id,
+            payer_product_id=debtor_product_id,
             fee_id=step.penalty_fee_id,
             settlement_demand_id=None,
             accrual_date=simulation_date,
@@ -1524,7 +1637,8 @@ class PipelineExecutor:
             # ADR-0007: the product refuses the service it delivers to a
             # counterparty whose gate it has closed. Like any gate it stops a
             # clearing too and makes no draw.
-            own_reason = product.counterparty_gate_reason(ctx)
+            own_reason = product.counterparty_gate_reason(
+                ctx, funding_rail=self._is_funding_rail_of(product, ctx))
         if own_reason is not None:
             own_ratio = 0.0
         else:
@@ -1828,15 +1942,17 @@ class PipelineExecutor:
             for fee_cfg in seq.fees:
                 total_count = 0
                 total_basis = 0.0
+                fired: Optional[str] = None
                 for tid in fee_cfg.trigger_ids:
                     if tid in trigger_amounts:
                         c, a = trigger_amounts[tid]
-                        total_count += c
-                        total_basis += a
                     elif tid in fee_amounts:
                         c, a = fee_amounts[tid]
-                        total_count += c
-                        total_basis += a
+                    else:
+                        continue
+                    total_count += c
+                    total_basis += a
+                    fired = fired or tid
                 if total_count == 0 and total_basis == 0:
                     continue
                 fee = self._compute_fee(
@@ -1851,6 +1967,7 @@ class PipelineExecutor:
                     txn_count=total_count,
                     amount_basis=total_basis,
                     calendar=cal,
+                    trigger_id=fired,
                 )
                 if fee is None:
                     continue
@@ -1870,15 +1987,17 @@ class PipelineExecutor:
             for dcfg in seq.settlement_demands:
                 total_count = 0
                 total_basis = 0.0
+                fired = None
                 for tid in dcfg.trigger_ids:
                     if tid in trigger_amounts:
                         c, a = trigger_amounts[tid]
-                        total_count += c
-                        total_basis += a
                     elif tid in fee_amounts:
                         c, a = fee_amounts[tid]
-                        total_count += c
-                        total_basis += a
+                    else:
+                        continue
+                    total_count += c
+                    total_basis += a
+                    fired = fired or tid
                 if total_count == 0 and total_basis == 0:
                     continue
                 demand = self._compute_settlement_demand(
@@ -1893,6 +2012,7 @@ class PipelineExecutor:
                     txn_count=total_count,
                     amount_basis=total_basis,
                     calendar=cal,
+                    trigger_id=fired,
                 )
                 if demand is None:
                     continue
@@ -1927,7 +2047,8 @@ class PipelineExecutor:
                      simulation_date: _date_t,
                      txn_count: float,
                      amount_basis: float,
-                     calendar: Optional[Calendar]) -> Optional[FeeAccrual]:
+                     calendar: Optional[Calendar],
+                     trigger_id: Optional[str] = None) -> Optional[FeeAccrual]:
         sim = self.cfg.simulation
         fixed = 0.0
         if fee_cfg.count_cost is not None:
@@ -1993,7 +2114,8 @@ class PipelineExecutor:
             simulation_date=simulation_date,
             pipeline_profile_id=profile.pipeline_profile_id,
             product_id=owning_product.product_id,
-            trigger_id=fee_cfg.trigger_ids[0] if fee_cfg.trigger_ids else "",
+            # The first authored trigger that occurred in this stage run.
+            trigger_id=trigger_id or (fee_cfg.trigger_ids[0] if fee_cfg.trigger_ids else ""),
             beneficiary_role=fee_cfg.beneficiary_role,
             beneficiary_agent_id=beneficiary.agent_id or owning_vendor_id,
             beneficiary_product_id=beneficiary_product_id or owning_product.product_id,
@@ -2027,7 +2149,9 @@ class PipelineExecutor:
                                      simulation_date: _date_t,
                                      txn_count: float,
                                      amount_basis: float,
-                                     calendar: Optional[Calendar]) -> Optional[SettlementDemandAccrual]:
+                                     calendar: Optional[Calendar],
+                                     trigger_id: Optional[str] = None,
+                                     ) -> Optional[SettlementDemandAccrual]:
         """Spec 33 §SettlementDemandResult + spec 40 §settlement_demand_sequences."""
         sim = self.cfg.simulation
         fixed = 0.0
@@ -2042,7 +2166,7 @@ class PipelineExecutor:
 
         try:
             creditor = resolver.resolve(dcfg.creditor_role)
-            debtor = resolver.resolve(dcfg.debtor_role)
+            debtor = resolver.resolve(dcfg.debtor_role, allow_load_payer=True)
         except RoleResolutionError:
             return None
         # A product-only selector (`{ product_id: X }`) names a party through
@@ -2079,7 +2203,7 @@ class PipelineExecutor:
             simulation_date=simulation_date,
             pipeline_profile_id=profile.pipeline_profile_id,
             product_id=owning_product.product_id,
-            trigger_id=dcfg.trigger_ids[0] if dcfg.trigger_ids else "",
+            trigger_id=trigger_id or (dcfg.trigger_ids[0] if dcfg.trigger_ids else ""),
             creditor_role=dcfg.creditor_role,
             debtor_role=dcfg.debtor_role,
             creditor_agent_id=creditor_agent or owning_vendor_id,
@@ -2226,12 +2350,12 @@ class PipelineExecutor:
         transfer_id = f"xfer_{profile.pipeline_profile_id}_{rule.trigger_id}_{tick_id}"
         if pop_scoped:
             transfer_id = f"{transfer_id}_{ctx.pop_id}"
-        pop_id = ctx.pop_id if pop_scoped else None
         src_part = source.parts[0]
         dst_part = destination.parts[0]
-
-        def event(status: str, reason_code: Optional[str] = None) -> AssetTransfer:
-            return AssetTransfer(
+        self._run_transfer(_PendingTransfer(
+            source=source, destination=destination, amount=rounded_amount, value_date=v_date,
+            reason=f"transfer_rule:{rule.trigger_id}",
+            event=AssetTransfer(
                 transfer_id=transfer_id,
                 tick_id=tick_id,
                 simulation_date=simulation_date,
@@ -2246,27 +2370,90 @@ class PipelineExecutor:
                 currency=self.default_currency,
                 value_date_policy=rule.value_date_policy,
                 resolved_value_date=v_date,
-                status=status,
+                status="executed",
                 source_product_id=src_part.product_id,
                 source_agent_id=src_part.agent_id,
                 destination_product_id=dst_part.product_id,
                 destination_agent_id=dst_part.agent_id,
-                reason_code=reason_code,
-                pop_id=pop_id,
-            )
+                pop_id=ctx.pop_id if pop_scoped else None,
+            )), tick_id, simulation_date, first=True)
 
-        # Attempt debit against the source (all-or-nothing; non-sink enforced
-        # by the balance store; a claim falls with the cash behind it).
+    def _run_transfer(self, pending: _PendingTransfer, tick_id: int,
+                      simulation_date: _date_t, first: bool) -> bool:
+        """Execute one asset transfer, all-or-nothing. Returns False while it
+        stays queued.
+
+        A custodian that cannot act refuses a claim end (decision 63): the
+        failed event is emitted once, nothing moves, and the transfer waits
+        in `_pending_transfers`. Any other failure (a short source) is final,
+        as it always was (spec 52: failed status with a reason)."""
+        value_date = max(pending.value_date, simulation_date)
+        event = pending.event if first else replace(
+            pending.event, tick_id=tick_id, simulation_date=simulation_date,
+            resolved_value_date=value_date)
+        gate = self._movement_gate_reason(pending.source, pending.destination)
+        if gate is not None:
+            if first:
+                self._emit_transfer(replace(event, status="failed", reason_code=gate))
+                self._pending_transfers.append(pending)
+            return False
+        # Debit the source (non-sink enforced by the balance store; a claim
+        # or a customer-funds row falls with the cash behind it), then the
+        # symmetric credit.
         accepted, reason, _draws = self._debit_endpoint(
-            source, rounded_amount, v_date, simulation_date, f"transfer_rule:{rule.trigger_id}")
+            pending.source, pending.amount, value_date, simulation_date, pending.reason)
         if not accepted:
-            # Spec 52: failed transfer must carry explicit reason + failed status.
-            self._emit_transfer(event("failed", reason))
+            self._emit_transfer(replace(event, status="failed", reason_code=reason))
+            return True
+        self._credit_endpoint(pending.destination, pending.amount, value_date, simulation_date,
+                              pending.reason)
+        self._emit_transfer(event)
+        self._emit_backing_transfer(event, pending.source.parts[0], pending.destination.parts[0])
+        return True
+
+    def _retry_pending_transfers(self, tick_id: int, simulation_date: _date_t) -> None:
+        if not self._pending_transfers:
             return
-        # Debit succeeded; symmetric credit to destination.
-        self._credit_endpoint(destination, rounded_amount, v_date, simulation_date,
-                              f"transfer_rule:{rule.trigger_id}")
-        self._emit_transfer(event("executed"))
+        waiting, self._pending_transfers = self._pending_transfers, []
+        for pending in waiting:
+            if not self._run_transfer(pending, tick_id, simulation_date, first=False):
+                self._pending_transfers.append(pending)
+
+    def _emit_backing_transfer(self, leg: AssetTransfer, src_part: Optional["_Part"],
+                               dst_part: Optional["_Part"]) -> None:
+        """Spec 52 §Money storage (decision 68): the cash behind a row moves
+        with it, and that movement is an event of its own. It names the cash
+        container on each side that has one: the custodian's cash behind a
+        claim, the issuer's `customer_funds_cash_container` behind a
+        customer-funds row. A side with no backing is left empty, because the
+        leg event already names that stock. Nothing is emitted when both
+        rows are backed by the same cash (a claim to a claim at one
+        custodian). The id is the leg's id with `_cash`, and
+        `backing_of_transfer_id` names the leg."""
+        src = src_part.backing if src_part is not None else None
+        dst = dst_part.backing if dst_part is not None else None
+        if src == dst:
+            return
+
+        def side(backing: Optional[tuple[str, str]]) -> tuple:
+            if backing is None:
+                return (None, None, None, None)
+            row = self.balance_store.get(*backing)
+            return (backing[1], row.path if row is not None else backing[1], backing[0],
+                    _vendor_of_product(self.model, backing[0]))
+
+        s_ref, s_path, s_product, s_agent = side(src)
+        d_ref, d_path, d_product, d_agent = side(dst)
+        self._emit_transfer(replace(
+            leg,
+            transfer_id=f"{leg.transfer_id}_cash",
+            backing_of_transfer_id=leg.transfer_id,
+            product_id=s_product or d_product,
+            source_container_ref=s_ref, source_container_path=s_path,
+            source_product_id=s_product, source_agent_id=s_agent,
+            destination_container_ref=d_ref, destination_container_path=d_path,
+            destination_product_id=d_product, destination_agent_id=d_agent,
+            pop_id=None))
 
     def _transfer_endpoint(self, ref: Optional[str], claim: Optional[ClaimEndpointConfig],
                            profile: PipelineProfileConfig, resolver: RoleResolver,
@@ -2627,6 +2814,8 @@ class PipelineExecutor:
             invoice.payer_product_id,
             invoice.invoice_category,
             funding_pop_id,
+            preferred_product_id=self._settling_product(
+                invoice.payer_agent_id, issuing_product_id, components),
         )
         self._open_payables[invoice.invoice_id] = _OpenPayable(
             invoice_id=invoice.invoice_id,
@@ -2652,11 +2841,43 @@ class PipelineExecutor:
             is_penalty=is_penalty,
         )
 
+    def _settling_product(self, agent_id: str,
+                          issuing_product_id: Optional[str],
+                          components: tuple["_DemandComponent", ...]) -> Optional[str]:
+        """The product through which a vendor party pays or is paid when the
+        invoice names it by agent only. Its money still sits with one of its
+        products (a container, or a claim it holds at a custodian): the one
+        that issued the invoice when the party owns it, else the instrument
+        of the chain when the party owns it and every component agrees on
+        it. None when neither is known. The callers look at this product
+        first and then at the party's other products in id order."""
+        vendor = self.model.vendors.get(agent_id)
+        if vendor is None:
+            return None
+        if issuing_product_id and issuing_product_id in vendor.products:
+            return issuing_product_id
+        instruments = {comp.ctx.instrument_product_id for comp in components
+                       if comp.ctx is not None and comp.ctx.instrument_vendor_id == agent_id}
+        if len(instruments) == 1:
+            found = next(iter(instruments))
+            if found in vendor.products:
+                return found
+        return None
+
+    @staticmethod
+    def _products_in_order(vendor, preferred_product_id: Optional[str]) -> list[str]:
+        ids = sorted(vendor.products.keys())
+        if preferred_product_id in vendor.products:
+            ids.remove(preferred_product_id)
+            ids.insert(0, preferred_product_id)
+        return ids
+
     def _resolve_payer_source(self,
                                payer_agent_id: str,
                                payer_product_id: Optional[str],
                                invoice_category: str,
-                               funding_pop_id: Optional[str] = None) -> Optional[tuple]:
+                               funding_pop_id: Optional[str] = None,
+                               preferred_product_id: Optional[str] = None) -> Optional[tuple]:
         """Where a payable is paid from: `(profile_id, endpoint, policy)`.
 
         A Pop pays from its own funds, claim first, then cash (spec 31 §Money
@@ -2678,10 +2899,11 @@ class PipelineExecutor:
         vendor = self.model.vendors.get(payer_agent_id)
         if vendor is None:
             return None
-        # Prefer the explicit payer_product_id if provided; else iterate all
-        # the payer's products looking for a policy.
+        # The explicit payer_product_id if the invoice names one; else the
+        # product the party settles this invoice through, then its other
+        # products in id order, looking for a policy.
         product_ids = ([payer_product_id] if payer_product_id
-                        else sorted(vendor.products.keys()))
+                       else self._products_in_order(vendor, preferred_product_id))
         for pid in product_ids:
             product = vendor.products.get(pid) if pid else None
             if product is None or product.cfg_profile_id is None:
@@ -2769,9 +2991,13 @@ class PipelineExecutor:
             if policy is None or not policy.auto_pay_enabled:
                 # No autopay policy — keep unpaid + emit once-per-tick reminder.
                 continue
-            if payable.failed_in_pass and not self._source_balance_rose(payable):
+            if payable.failed_in_pass and not (
+                    self._source_balance_rose(payable)
+                    or (payable.failed_on_gate and self._payment_gate_reason(payable) is None)):
                 # Spec 33 §Stage 5 (decision 48): nothing changed since the
                 # failure earlier in this pass; the attempt would fail again.
+                # A payment a custodian refused is attempted again once that
+                # custodian can act (spec 33 §Money storage).
                 continue
             due_payables.append(payable)
 
@@ -2789,9 +3015,26 @@ class PipelineExecutor:
     def _source_balance(self, payable: _OpenPayable) -> Optional[float]:
         """What the payer can pay from: a container balance, a claim, or a
         Pop's claim plus cash (spec 33 §Money storage, retry rule)."""
-        if payable.payer_source is None:
+        source = self._payer_endpoint(payable)
+        if source is None:
             return None
-        return self._endpoint_balance(payable.payer_source)
+        return self._endpoint_balance(source)
+
+    def _creditor_endpoint(self, payable: _OpenPayable) -> Optional["_Endpoint"]:
+        return self._resolve_creditor_destination(
+            payable.creditor_agent_id,
+            payable.creditor_product_id,
+            payable.invoice_category,
+            payable.currency,
+            preferred_product_id=self._settling_product(
+                payable.creditor_agent_id, payable.issuing_product_id, payable.components),
+        )
+
+    def _payment_gate_reason(self, payable: _OpenPayable) -> Optional[str]:
+        """The custodian gate over a payment: the claims it may draw and the
+        claim it credits (decision 63)."""
+        return self._movement_gate_reason(self._payer_endpoint(payable),
+                                          self._creditor_endpoint(payable), payable)
 
     def _source_balance_rose(self, payable: _OpenPayable) -> bool:
         """Whether the payer's source container holds more than it did when
@@ -2872,12 +3115,20 @@ class PipelineExecutor:
                       f"{payable.payer_agent_id}; item stays unpaid"))
             return False
 
-        # Attempt the debit: all-or-nothing over the payer's parts (a Pop:
-        # claim first, then cash). A claim is paid by instructing the
-        # custodian; a custodian whose gate is closed refuses.
-        accepted, dr_reason, draws = self._debit_endpoint(
-            payable.payer_source, amount, simulation_date, simulation_date,
-            f"{reason}:{payable.invoice_id}")
+        # Where the payment lands. A creditor that keeps its money as a claim
+        # is credited by its custodian; when that custodian cannot act the
+        # payment is not made (spec 33 §Money storage, decision 63).
+        source = self._payer_endpoint(payable)
+        destination = self._creditor_endpoint(payable)
+        dr_reason = self._movement_gate_reason(None, destination, payable)
+        accepted, draws = False, []
+        if dr_reason is None:
+            # Attempt the debit: all-or-nothing over the payer's parts (a
+            # Pop: claim first, then cash). A claim is paid by instructing
+            # the custodian; a custodian whose gate is closed refuses.
+            accepted, dr_reason, draws = self._debit_endpoint(
+                source, amount, simulation_date, simulation_date,
+                f"{reason}:{payable.invoice_id}", payable=payable)
 
         if not accepted:
             # Failed — emit resolution with full residual and operator message.
@@ -2907,20 +3158,19 @@ class PipelineExecutor:
             # or changes (spec 52).
             payable.failed_in_pass = True
             payable.failure_source_balance = self._source_balance(payable)
+            payable.failed_on_gate = self._payment_gate_reason(payable) is not None
+            # Spec 52 §Money storage: a custodian's refusal is reported with
+            # the existing payment-failure message; the gate reason is in the
+            # condition, so a change of reason is reported again.
+            message_type = "insufficient_funds" if payable.failed_on_gate else dr_reason.lower()
             self._report_condition(
-                payable, (dr_reason.lower(), dr_reason, amount), tick_id, simulation_date,
+                payable, (message_type, dr_reason, amount), tick_id, simulation_date,
                 body=f"payment failed for {payable.invoice_id}: {dr_reason}")
             return False
 
         # Debit succeeded. Credit the creditor's destination if one is
         # resolvable, else fall back to a symbolic sink path for the transfer
         # event.
-        destination = self._resolve_creditor_destination(
-            payable.creditor_agent_id,
-            payable.creditor_product_id,
-            payable.invoice_category,
-            payable.currency,
-        )
         dest_part: Optional[_Part] = None
         if destination is not None:
             dest_part = self._credit_endpoint(destination, amount, simulation_date,
@@ -2928,22 +3178,43 @@ class PipelineExecutor:
             dest_product_id = dest_part.product_id
             dest_container_ref = dest_part.container_ref
             dest_path = dest_part.path
+            # Spec 52 §value_transfer_event: the owner of the credited row. A
+            # claim is a row at the custodian, whoever holds it.
+            dest_agent_id = dest_part.agent_id
         else:
             dest_product_id = payable.creditor_product_id or payable.creditor_agent_id
             dest_container_ref = "external_payments_received"
             dest_path = f"[External][{payable.creditor_agent_id}][Payments-Received]"
+            dest_agent_id = payable.creditor_agent_id
 
         transfer_id = f"xfer_pay_{payable.invoice_id}_{tick_id}"
         # Spec 52 §Stage 3 / §Stage 5: the Pop whose own funds moved.
-        transfer_pop_id = (payable.payer_source.pop_id
+        transfer_pop_id = (source.pop_id
                            or (payable.creditor_agent_id
                                if self._is_pop(payable.creditor_agent_id) else None))
         # One value_transfer_event per stock drawn (a Pop that pays from its
         # claim and its cash moves two). Spec 52: explicit source/destination
-        # ownership on each.
+        # ownership on each. The emitted amounts add up to the invoice amount:
+        # each stock but the last is rounded for the wire and the last carries
+        # the rest; a stock that gave less than the smallest unit emits none.
+        # The resolution names every leg; the first carries the plain id.
+        legs: list[tuple[_Part, float]] = []
+        emitted_total = 0.0
         for index, (part, drawn) in enumerate(draws):
-            self._emit_transfer(AssetTransfer(
-                transfer_id=transfer_id if len(draws) == 1 else f"{transfer_id}_{index + 1}",
+            if index == len(draws) - 1:
+                leg = round_amount(amount - emitted_total, sim.amount_scale_dp,
+                                   sim.amount_rounding_mode)
+            else:
+                leg = min(round_amount(drawn, sim.amount_scale_dp, sim.amount_rounding_mode),
+                          round_amount(amount - emitted_total, sim.amount_scale_dp,
+                                       sim.amount_rounding_mode))
+            if leg > 0.0:
+                legs.append((part, leg))
+                emitted_total += leg
+        transfer_ids: list[str] = []
+        for index, (part, leg) in enumerate(legs):
+            event = AssetTransfer(
+                transfer_id=transfer_id if index == 0 else f"{transfer_id}_part{index + 1}",
                 tick_id=tick_id,
                 simulation_date=simulation_date,
                 pipeline_profile_id=payable.pipeline_profile_id,
@@ -2953,7 +3224,7 @@ class PipelineExecutor:
                 destination_container_ref=dest_container_ref,
                 source_container_path=part.path,
                 destination_container_path=dest_path,
-                amount=round_amount(drawn, sim.amount_scale_dp, sim.amount_rounding_mode),
+                amount=leg,
                 currency=payable.currency,
                 value_date_policy="same_day",
                 resolved_value_date=simulation_date,
@@ -2961,9 +3232,12 @@ class PipelineExecutor:
                 source_product_id=part.product_id,
                 source_agent_id=part.agent_id,
                 destination_product_id=dest_product_id,
-                destination_agent_id=payable.creditor_agent_id,
+                destination_agent_id=dest_agent_id,
                 pop_id=transfer_pop_id,
-            ))
+            )
+            self._emit_transfer(event)
+            self._emit_backing_transfer(event, part, dest_part)
+            transfer_ids.append(event.transfer_id)
 
         resolution = SettlementResolution(
             invoice_id=payable.invoice_id,
@@ -2983,7 +3257,8 @@ class PipelineExecutor:
             currency=payable.currency,
             mode="paid",
             final_status="paid",
-            transfer_id=transfer_id,
+            transfer_id=transfer_ids[0] if transfer_ids else transfer_id,
+            transfer_ids=tuple(transfer_ids),
         )
         self._emit_settlement(resolution)
         payable.resolved = True
@@ -3045,7 +3320,9 @@ class PipelineExecutor:
                                         creditor_agent_id: str,
                                         creditor_product_id: Optional[str],
                                         invoice_category: str,
-                                        currency: str) -> Optional["_Endpoint"]:
+                                        currency: str,
+                                        preferred_product_id: Optional[str] = None,
+                                        ) -> Optional["_Endpoint"]:
         """Where a payment to the creditor lands.
 
         A Pop receives on its claim when it has a custodian, in cash
@@ -3065,7 +3342,7 @@ class PipelineExecutor:
         if vendor is None:
             return None
         product_ids = ([creditor_product_id] if creditor_product_id
-                        else sorted(vendor.products.keys()))
+                       else self._products_in_order(vendor, preferred_product_id))
         for pid in product_ids:
             product = vendor.products.get(pid) if pid else None
             if product is None:
@@ -3381,15 +3658,22 @@ class PipelineExecutor:
             "status": t.status,
             # Spec 52 §value_transfer_event: explicit ownership on both sides
             # for correct Accounts attribution (spec 73 §7).
-            "source_product_id": t.source_product_id or t.product_id,
+            # A backing-cash movement names only the side whose cash moved
+            # (spec 52 §Money storage); the other side is null.
+            "source_product_id": ((t.source_product_id or t.product_id)
+                                  if t.source_container_ref is not None else None),
             "source_agent_id": t.source_agent_id,
-            "destination_product_id": t.destination_product_id or t.product_id,
+            "destination_product_id": ((t.destination_product_id or t.product_id)
+                                       if t.destination_container_ref is not None else None),
             "destination_agent_id": t.destination_agent_id,
             # Failure reason present iff status == "failed".
             "reason_code": t.reason_code,
             # Spec 52 §Stage 3: the Pop whose balance or own funds moved, when
             # an endpoint is context-scoped; None otherwise.
             "pop_id": t.pop_id,
+            # Spec 52 §Money storage: on a backing-cash movement, the transfer
+            # whose row this cash stands behind; null on every other transfer.
+            "backing_of_transfer_id": t.backing_of_transfer_id,
         })
 
     def _emit_invoice(self, i: InvoiceEvent) -> None:
@@ -3441,11 +3725,17 @@ class PipelineExecutor:
             "residual_amount": {"amount": f"{r.residual_amount:.2f}", "currency": r.currency},
             "mode": r.mode,
             "final_status": r.final_status,
+            # Spec 52 §Money storage: every transfer that made the payment,
+            # one per stock drawn; `transfer_id` is the first of them.
             "transfer_id": r.transfer_id,
+            "transfer_ids": list(r.transfer_ids),
         })
 
 
 # --------------------------------------------------------------------------- transfer endpoints (Stage 3)
+
+# A draw below this is float residue, not money (the store's own tolerance).
+_MONEY_EPS = 1e-9
 
 
 @dataclass(frozen=True)

@@ -636,7 +636,9 @@ def test_cross_pipeline_edges_for_vendor_to_scheme_and_processor() -> None:
 
 def test_cross_pipeline_edge_target_metadata_present() -> None:
     """Each cross-pipeline edge must carry the navigation metadata the UI
-    needs: target_profile_id, target_node_id, target_instance_id."""
+    needs: target_profile_id, target_node_id, target_instance_id. A trigger
+    bridge names its trigger; a claim end (ADR-0008) names the mirrored edge
+    kind, the claim and the custodian role instead."""
     body = V3_RUNTIME_EXAMPLE.read_text(encoding="utf-8")
     rep = analyze_yaml_string(body)
     cross = [e for e in (rep.pipeline_aggregate or PipelineAggregate()).edges
@@ -649,7 +651,13 @@ def test_cross_pipeline_edge_target_metadata_present() -> None:
         instance = e.attrs.get("target_instance_id")
         assert instance and "/" in str(instance), e
         assert e.attrs.get("source_profile_id"), e
-        assert e.attrs.get("trigger_id"), e
+        if e.attrs.get("relation") is None:
+            assert e.attrs.get("trigger_id"), e
+        else:
+            assert e.attrs.get("claim_ref"), e
+            assert e.attrs.get("custodian_role"), e
+    assert any(e.attrs.get("relation") is None for e in cross)
+    assert any(e.attrs.get("relation") is not None for e in cross)
 
 
 def test_cross_pipeline_edges_are_deterministic_across_runs() -> None:
@@ -691,7 +699,7 @@ def test_analyze_returns_pipeline_views_for_v3_fixture(client: TestClient) -> No
     # Issuer stage edges must include posting flow and transfer flow.
     edge_kinds = {e["kind"] for e in prepaid["edges"]}
     assert "pv_posts_from" in edge_kinds or "pv_posts_to" in edge_kinds
-    assert "pv_transfer_from" in edge_kinds or "pv_transfer_to" in edge_kinds
+    assert "pv_transfer_from" in edge_kinds and "pv_transfer_to" in edge_kinds
 
 
 def test_pipeline_view_contains_full_intent_to_destination_chain() -> None:
@@ -813,3 +821,380 @@ def test_v3_fixture_visual_chain_pop_to_profile() -> None:
         "v3 fixture must allow visual tracing of at least one "
         "pop -> product_link -> product -> pipeline_profile chain"
     )
+
+
+# -----------------------------------------------------------------------------
+# Money storage (ADR-0008, spec 40 §Money storage; spec 74 §Acceptance:
+# "Topology view shows all key entity classes and references from input",
+# "Posting and transfer rules are traceable from triggers to rule nodes to
+# ledger/container endpoints").
+#
+# The tests find custodians by product class and claims by what the config
+# authors; they name no id of the shipped world.
+# -----------------------------------------------------------------------------
+
+
+CUSTODIAN_CLASS = "CustodianProduct"
+HOLDER_PLACEHOLDER = "{ctx.holder}"
+
+# Edge kinds that end a rule at a container, by the side of the rule they are on.
+SOURCE_SIDE = ("pv_transfer_from", "pv_pays_from")
+DESTINATION_SIDE = ("pv_transfer_to",)
+
+
+def _products(cfg: dict) -> list[tuple[str, dict]]:
+    return [
+        (v["vendor_id"], p)
+        for v in cfg["world"]["vendor_agents"]
+        for p in v.get("products") or []
+    ]
+
+
+def _custodians(cfg: dict) -> list[tuple[str, dict]]:
+    return [(vid, p) for vid, p in _products(cfg) if p.get("product_class") == CUSTODIAN_CLASS]
+
+
+def _deposit_container_node_ids(cfg: dict) -> set[str]:
+    """Stage-node ids of every custodian's context-scoped deposit container."""
+    profiles = {p["pipeline_profile_id"]: p for p in cfg["pipeline"]["pipeline_profiles"]}
+    ids: set[str] = set()
+    for _vid, product in _custodians(cfg):
+        profile = profiles[product["pipeline_profile_id"]]
+        for c in profile.get("value_container_construction") or []:
+            if HOLDER_PLACEHOLDER in c.get("path_pattern", ""):
+                ids.add(f"pv:{profile['pipeline_profile_id']}:container:{c['container_ref']}")
+    return ids
+
+
+def _relation(edge) -> str:
+    """The container-edge kind an edge stands for: its own kind, or the
+    mirrored kind a cross-pipeline claim edge carries."""
+    return str(edge.attrs.get("relation") or edge.kind)
+
+
+def _claim_edges(agg, node_id: str, relation: str, claim: dict, deposit_ids: set[str]) -> list:
+    """Edges of `relation` between a rule node and a deposit container that
+    carry the authored claim."""
+    out = []
+    for e in agg.edges:
+        if _relation(e) != relation or node_id not in (e.source, e.target):
+            continue
+        other = e.target if e.source == node_id else e.source
+        container_is_source = relation in SOURCE_SIDE
+        if (e.source == other) != container_is_source:
+            continue
+        if (other in deposit_ids
+                and e.attrs.get("claim_ref") == claim["claim_ref"]
+                and e.attrs.get("custodian_role") == claim["custodian_role"]):
+            out.append(e)
+    return out
+
+
+def test_default_world_holders_are_connected_to_their_custodian() -> None:
+    """A product's `claims[]` and a Pop's `own_funds.custodian_product` are
+    edges to the custodian product, and the custodian shows its opening rows."""
+    body = V3_RUNTIME_EXAMPLE.read_text(encoding="utf-8")
+    cfg = yamlio.load(body)
+    rep = analyze_yaml_string(body)
+    assert rep.unresolved_refs == []
+    nodes_by_id = {n.id: n for n in rep.nodes}
+    custodian_ids = {
+        n.id for n in rep.nodes
+        if n.kind == "product" and n.attrs.get("product_class") == CUSTODIAN_CLASS
+    }
+    assert custodian_ids == {
+        f"product:{vid}/{p['product_id']}" for vid, p in _custodians(cfg)
+    } and custodian_ids
+    claim_edges = [e for e in rep.edges if e.kind == "holds_claim_at"]
+    assert all(e.target in custodian_ids for e in claim_edges)
+
+    # Every authored product claim is one edge that names the claim.
+    holders = [(vid, p) for vid, p in _products(cfg) if p.get("claims")]
+    assert holders, "the default world authors issuer claims"
+    for vid, product in holders:
+        source = f"product:{vid}/{product['product_id']}"
+        assert nodes_by_id[source].attrs["claims"] == product["claims"]
+        assert nodes_by_id[source].attrs["settlement_claim_ref"] == product["settlement_claim_ref"]
+        assert nodes_by_id[source].attrs["fee_claim_ref"] == product["fee_claim_ref"]
+        for claim in product["claims"]:
+            matches = [
+                e for e in claim_edges
+                if e.source == source
+                and e.attrs["claim_ref"] == claim["claim_ref"]
+                and e.attrs["custodian_role"] == claim["custodian_role"]
+            ]
+            assert len(matches) == 1, (source, claim)
+            assert matches[0].attrs["settlement_claim"] == (
+                claim["claim_ref"] == product["settlement_claim_ref"])
+            assert matches[0].attrs["fee_claim"] == (
+                claim["claim_ref"] == product["fee_claim_ref"])
+
+    # Every banked Pop is one edge to the custodian it names.
+    banked = [p for p in cfg["world"]["pops"] if (p.get("own_funds") or {}).get("custodian_product")]
+    assert banked, "the default world banks its Pop"
+    for pop in banked:
+        ref = pop["own_funds"]["custodian_product"]
+        matches = [e for e in claim_edges if e.source == f"pop:{pop['pop_id']}"]
+        assert len(matches) == 1
+        assert matches[0].target == f"product:{ref['vendor_id']}/{ref['product_id']}"
+        assert matches[0].attrs["claim_ref"] == pop["own_funds"]["claim_ref"]
+        assert matches[0].attrs["cash_share"] == pop["own_funds"]["cash_share"]
+        assert nodes_by_id[f"pop:{pop['pop_id']}"].attrs["custodian_product"] == ref
+
+    # Opening rows are on the custodian, and each one is the opening amount of
+    # the holder's edge.
+    assert len(claim_edges) == sum(len(p["claims"]) for _v, p in holders) + len(banked)
+    for vid, custodian in _custodians(cfg):
+        node = nodes_by_id[f"product:{vid}/{custodian['product_id']}"]
+        rows = custodian["deposit_opening_balances"]
+        assert rows and node.attrs["deposit_opening_balances"] == rows
+        for row in rows:
+            holder_edges = [
+                e for e in claim_edges
+                if e.target == node.id
+                and e.source.split(":", 1)[1].split("/")[-1] == row["holder_id"]
+                and e.attrs["claim_ref"] == row["claim_ref"]
+            ]
+            assert len(holder_edges) == 1, row
+            assert holder_edges[0].attrs["opening_amount"] == row["opening_amount"]
+
+
+def test_default_world_claim_ends_reach_the_custodian_deposit_container() -> None:
+    """Every claim end of a transfer rule, a payment policy and a ledger map is
+    an edge to the deposit container of the custodian its role resolves to,
+    and the edge carries the claim."""
+    body = V3_RUNTIME_EXAMPLE.read_text(encoding="utf-8")
+    cfg = yamlio.load(body)
+    rep = analyze_yaml_string(body)
+    agg = rep.pipeline_aggregate
+    assert agg is not None
+    deposit_ids = _deposit_container_node_ids(cfg)
+    assert deposit_ids and deposit_ids <= {n.id for n in agg.nodes}
+
+    seen: dict[str, int] = {}
+    for view in rep.pipeline_views:
+        for node in view.nodes:
+            ends = []
+            if node.kind == "pv_transfer":
+                ends = [("pv_transfer_from", node.attrs.get("source_claim")),
+                        ("pv_transfer_to", node.attrs.get("destination_claim"))]
+            elif node.kind == "pv_settlement_policy":
+                ends = [("pv_pays_from", node.attrs.get("source_claim"))]
+            for relation, claim in ends:
+                if not claim:
+                    continue
+                assert _claim_edges(agg, node.id, relation, claim, deposit_ids), (node.id, relation)
+                seen[relation] = seen.get(relation, 0) + 1
+    for profile in cfg["pipeline"]["pipeline_profiles"]:
+        for entry in profile.get("ledger_value_container_map") or []:
+            if "claim_ref" not in entry:
+                continue
+            ledger_id = f"pv:{profile['pipeline_profile_id']}:ledger:{entry['ledger_ref']}"
+            edges = _claim_edges(agg, ledger_id, "pv_maps_to_container", entry, deposit_ids)
+            assert edges, ledger_id
+            assert edges[0].attrs["mapping_mode"] == entry["mapping_mode"]
+            seen["pv_maps_to_container"] = seen.get("pv_maps_to_container", 0) + 1
+    # The default world authors each of the four kinds of claim end.
+    assert set(seen) == {
+        "pv_transfer_from", "pv_transfer_to", "pv_pays_from", "pv_maps_to_container"}
+
+    # The deposit container shows the opening rows of its custodian.
+    rows = [r for _vid, c in _custodians(cfg) for r in c["deposit_opening_balances"]]
+    shown = [
+        {k: v for k, v in row.items() if k != "custodian_instance"}
+        for n in agg.nodes if n.id in deposit_ids
+        for row in n.attrs["deposit_opening_balances"]
+    ]
+    assert shown == rows
+
+
+@pytest.mark.parametrize("config_path", [V3_RUNTIME_EXAMPLE, VALID_V3], ids=["default", "fixture"])
+def test_no_transfer_rule_or_payment_policy_is_left_dangling(config_path: Path) -> None:
+    """Spec 74 §Acceptance: every asset-transfer rule has an edge on its
+    source side and on its destination side, and every payment policy has
+    the edge it pays from, whether the end is a container or a claim."""
+    body = config_path.read_text(encoding="utf-8")
+    cfg = yamlio.load(body)
+    rep = analyze_yaml_string(body)
+    agg = rep.pipeline_aggregate
+    assert agg is not None
+    issuer_profiles = {p["pipeline_profile_id"] for _vid, p in _products(cfg) if p.get("claims")}
+    assert issuer_profiles
+    checked: set[str] = set()
+    for view in rep.pipeline_views:
+        for node in view.nodes:
+            if node.attrs.get("stub_for_profile_id"):
+                continue
+            into = {_relation(e) for e in agg.edges if e.target == node.id}
+            out_of = {_relation(e) for e in agg.edges if e.source == node.id}
+            if node.kind == "pv_transfer":
+                assert "pv_transfer_from" in into, f"{node.id} has no source end"
+                assert "pv_transfer_to" in out_of, f"{node.id} has no destination end"
+                checked.add(view.profile_id)
+            elif node.kind == "pv_settlement_policy":
+                assert "pv_pays_from" in into, f"{node.id} pays from nothing"
+                checked.add(view.profile_id)
+    assert issuer_profiles <= checked
+
+
+def test_issuer_drill_down_shows_its_claim_edges_with_both_endpoints() -> None:
+    """In single-profile scope a claim edge is a cross-pipeline edge whose far
+    end is a jump stub for the custodian's profile."""
+    body = V3_RUNTIME_EXAMPLE.read_text(encoding="utf-8")
+    cfg = yamlio.load(body)
+    rep = analyze_yaml_string(body)
+    profiles_by_product = {
+        (vid, p["product_id"]): p["pipeline_profile_id"] for vid, p in _products(cfg)}
+    custodian_profiles = {p["pipeline_profile_id"] for _vid, p in _custodians(cfg)}
+    deposit_ids = _deposit_container_node_ids(cfg)
+    issuer_profiles = {p["pipeline_profile_id"] for _vid, p in _products(cfg) if p.get("claims")}
+    for view in rep.pipeline_views:
+        ids = {n.id for n in view.nodes}
+        assert all(e.source in ids and e.target in ids for e in view.edges), view.profile_id
+        if view.profile_id not in issuer_profiles:
+            continue
+        claim_edges = [e for e in view.edges if e.attrs.get("claim_ref")]
+        assert claim_edges
+        for e in claim_edges:
+            assert e.kind == "pv_cross_pipeline"
+            assert {e.attrs["source_profile_id"], e.attrs["target_profile_id"]} == {
+                view.profile_id, *custodian_profiles}
+            # Instances are the holders and custodians the roles resolved to.
+            for instance in e.attrs["holder_instances"]:
+                assert profiles_by_product[tuple(instance.split("/"))] == view.profile_id
+            for instance in e.attrs["custodian_instances"]:
+                assert profiles_by_product[tuple(instance.split("/"))] in custodian_profiles
+        stubs = [n for n in view.nodes if n.id in deposit_ids]
+        assert stubs and all(
+            n.attrs.get("stub_for_profile_id") in custodian_profiles for n in stubs)
+
+
+def test_claim_end_that_resolves_to_no_custodian_is_an_unresolved_ref() -> None:
+    """Rebinding an issuer's custodian role to a product that is not a
+    custodian, and pointing a Pop at a custodian that does not exist, leaves
+    no claim edge for them and reports each with the loader's code."""
+    cfg = yamlio.load(V3_RUNTIME_EXAMPLE.read_text(encoding="utf-8"))
+    vid, issuer = next((vid, p) for vid, p in _products(cfg) if p.get("claims"))
+    role = issuer["claims"][0]["custodian_role"]
+    issuer["pipeline_role_bindings"]["entity_roles"][role] = {
+        "agent_id": vid, "product_id": issuer["product_id"]}
+    pop = next(p for p in cfg["world"]["pops"] if (p.get("own_funds") or {}).get("custodian_product"))
+    pop["own_funds"]["custodian_product"] = {"vendor_id": vid, "product_id": "no_such_product"}
+
+    rep = analyze_yaml_string(yamlio.dump(cfg))
+    issuer_node = f"product:{vid}/{issuer['product_id']}"
+    assert not [e for e in rep.edges
+                if e.kind == "holds_claim_at" and e.source in (issuer_node, f"pop:{pop['pop_id']}")]
+    by_code: dict[str, list] = {}
+    for d in rep.unresolved_refs:
+        by_code.setdefault(d.code, []).append(d)
+    assert {d.node_id for d in by_code["E_CLAIM_REF_INVALID"]} == {issuer_node}
+    assert len(by_code["E_CLAIM_REF_INVALID"]) == len(issuer["claims"])
+    assert [d.node_id for d in by_code["E_CUSTODIAN_INVALID"]] == [f"pop:{pop['pop_id']}"]
+    # One diagnostic per claim end of the issuer's profile, on its rule node.
+    profile_id = issuer["pipeline_profile_id"]
+    stage_ids = {n.id for v in rep.pipeline_views if v.profile_id == profile_id for n in v.nodes}
+    ends = by_code["E_CLAIM_SOURCE_INVALID"]
+    assert ends and all(d.node_id in stage_ids for d in ends)
+    assert all(d.to_dict()["graph_view"] == "pipeline" for d in ends)
+    # The other issuers of the profile still resolve, and name only themselves.
+    agg = rep.pipeline_aggregate
+    assert agg is not None
+    remaining = [e for e in agg.edges if e.attrs.get("claim_ref")]
+    assert remaining
+    assert all(f"{vid}/{issuer['product_id']}" not in e.attrs["holder_instances"] for e in remaining)
+
+
+_TWO_CUSTODIANS = """
+world:
+  vendor_agents:
+    - vendor_id: "v_one"
+      products:
+        - product_id: "holder_one"
+          product_class: "GenericProduct"
+          pipeline_profile_id: "holder_profile"
+          pipeline_role_bindings:
+            entity_roles:
+              my_bank: { product_id: "safe_a" }
+    - vendor_id: "v_two"
+      products:
+        - product_id: "holder_two"
+          product_class: "GenericProduct"
+          pipeline_profile_id: "holder_profile"
+          pipeline_role_bindings:
+            entity_roles:
+              my_bank: { agent_id: "v_b", product_id: "safe" }
+    - vendor_id: "v_a"
+      products:
+        - product_id: "safe_a"
+          product_class: "CustodianProduct"
+          pipeline_profile_id: "profile_a"
+        # Not a custodian, with the id the second holder's bank has elsewhere.
+        - product_id: "safe"
+          product_class: "GenericProduct"
+          pipeline_profile_id: "profile_a"
+    - vendor_id: "v_b"
+      products:
+        - product_id: "safe"
+          product_class: "CustodianProduct"
+          pipeline_profile_id: "profile_b"
+          pipeline_role_bindings:
+            entity_roles:
+              me: { agent_id: "v_b", product_id: "safe" }
+pipeline:
+  pipeline_profiles:
+    - pipeline_profile_id: "holder_profile"
+      settlement_payment_policies:
+        - applies_to_category: "fee"
+          source_claim: { custodian_role: "my_bank", claim_ref: "ops" }
+    - pipeline_profile_id: "profile_a"
+      value_container_construction:
+        - container_ref: "cash_a"
+          path_pattern: "[Container][{product_role}][Cash]"
+        - container_ref: "rows_a"
+          path_pattern: "[Container][{product_role}][Deposit][{ctx.holder}]"
+    - pipeline_profile_id: "profile_b"
+      value_container_construction:
+        - container_ref: "rows_b"
+          path_pattern: "[Container][{product_role}][Deposit][{ctx.holder}]"
+      asset_transfer_rules:
+        - trigger_id: "sweep"
+          source_claim: { custodian_role: "me", claim_ref: "house" }
+          destination_container_ref: "rows_b"
+"""
+
+
+def test_claim_ends_resolve_per_holder_through_role_bindings_and_class() -> None:
+    """Two holders share one profile and bind its custodian role to different
+    custodians: the policy reaches each custodian's own deposit container. A
+    custodian that holds a claim at itself gets an ordinary in-profile edge."""
+    rep = analyze_yaml_string(_TWO_CUSTODIANS)
+    agg = rep.pipeline_aggregate
+    assert agg is not None
+    assert [d for d in rep.unresolved_refs if d.code == "E_CLAIM_SOURCE_INVALID"] == []
+    policy = "pv:holder_profile:policy:fee"
+    pays = {e.source: e for e in agg.edges if e.target == policy}
+    assert set(pays) == {
+        "pv:profile_a:container:rows_a", "pv:profile_b:container:rows_b"}
+    for container, holder, custodian in (
+        ("pv:profile_a:container:rows_a", "v_one/holder_one", "v_a/safe_a"),
+        ("pv:profile_b:container:rows_b", "v_two/holder_two", "v_b/safe"),
+    ):
+        edge = pays[container]
+        assert edge.kind == "pv_cross_pipeline"
+        assert edge.attrs["relation"] == "pv_pays_from"
+        assert edge.attrs["claim_ref"] == "ops"
+        assert edge.attrs["holder_instances"] == [holder]
+        assert edge.attrs["custodian_instances"] == [custodian]
+        assert edge.attrs["target_instance_id"] == holder
+    # The cash container of a custodian is not a deposit container.
+    assert not [e for e in agg.edges if "pv:profile_a:container:cash_a" in (e.source, e.target)]
+
+    # Holder and custodian in one profile: the mirrored kind, inside the view.
+    view_b = next(v for v in rep.pipeline_views if v.profile_id == "profile_b")
+    own = [e for e in view_b.edges if e.kind == "pv_transfer_from"]
+    assert len(own) == 1
+    assert (own[0].source, own[0].target) == (
+        "pv:profile_b:container:rows_b", "pv:profile_b:transfer:0")
+    assert own[0].attrs["claim_ref"] == "house" and own[0].attrs["trigger_id"] == "sweep"
+    assert own[0] in agg.edges

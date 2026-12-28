@@ -2,16 +2,20 @@ config_version: "v0"
 
 # Default server config (engine/api/server.py). ADR-0005 Stage 5 topology:
 #   Pop --Spend / Return--> Channel --> Acquirer --> Scheme --> Processor --> Issuer
-#   Pop --Load--> Funding rail ==settles==> Issuer     (spec 33 §Stage 5)
-#   Pop --Withdraw--> Issuer ==settles==> Funding rail ==settles==> Pop
+#   Pop --Load--> Bank --Load-Funding--> Funding rail ==settles==> Issuer   (ADR-0008)
+#   Pop --Withdraw--> Issuer ==settles==> Funding rail ==settles==> Pop (its bank claim)
+# Money storage (ADR-0008): the Pop keeps 20% of its funds as cash in hand
+# and 80% as a claim at the bank. The two issuers hold their settlement and
+# fee money as claims at the same bank, their correspondent, and keep the
+# cash behind customer balances in `customer_funds_cash_container`.
 # The Pop holds two prepaid cards (Vendor Alpha, Vendor Beta) on the same
 # scheme, processor and funding rail, and declares spending needs. Each need
 # is split across the two cards and MAL in proportion to funds (share of
 # wallet, ADR-0005 decision 31); the overseas need has no channel and goes
 # to MAL (decision 33). The merchant channel codes every spend with an MCC
 # and a 3DS rate (decision 34). Loads and withdrawals settle through
-# settlement demands between the Pop, the rail and the issuer; a load is
-# spendable from the tick after it is accepted (decisions 37-44).
+# settlement demands between the Pop's bank, the rail and the issuer; a load
+# is spendable from the tick after it is accepted (decisions 37-44).
 
 scenario:
   id: "prototype_vendor_pop_v1"

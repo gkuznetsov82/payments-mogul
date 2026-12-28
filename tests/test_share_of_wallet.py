@@ -182,6 +182,13 @@ def _events(events: list[dict], name: str, tick: int | None = None, **where) -> 
     return out
 
 
+def _legs(events, tick=None, **where):
+    """Transfers of rules and payments, without the second event for the
+    cash that moves behind a row (spec 52 §Money storage)."""
+    return [t for t in _events(events, "value_transfer_event", tick, **where)
+            if t["backing_of_transfer_id"] is None]
+
+
 def _intents(events, tick=None, **where):
     return _events(events, "transaction_intent_event", tick, **where)
 
@@ -681,7 +688,7 @@ async def test_load_settles_pop_to_rail_then_rail_to_issuer_then_credits_the_row
     r1 = _events(events, "settlement_resolution_event", tick=1, settlement_demand_id="sd_load_pop_to_rail")
     r2 = _events(events, "settlement_resolution_event", tick=1, settlement_demand_id="sd_load_rail_to_issuer")
     assert r1[0]["final_status"] == "paid" and r2[0]["final_status"] == "paid"
-    credit = _events(events, "value_transfer_event", tick=1, trigger_id="sd_load_rail_to_issuer")
+    credit = _legs(events, tick=1, trigger_id="sd_load_rail_to_issuer")
     assert len(credit) == 1 and credit[0]["status"] == "executed" and credit[0]["pop_id"] == "pop_main"
     # ADR-0008: out of the issuer's settlement claim at its correspondent.
     assert credit[0]["source_product_id"] == "prod_bank_deposits"
@@ -705,10 +712,12 @@ async def test_load_settles_pop_to_rail_then_rail_to_issuer_then_credits_the_row
     assert _pop_agent(eng).own_funds == pytest.approx(100000.0 - amt - _absorbed(events, tick=1), abs=0.01)
     # The rail does not keep the principal; it is a sink with the fee receivable only.
     assert eng._pipeline_executor.balance_store.balance(RAIL[1], "rail_settlement_container") == pytest.approx(0.0, abs=0.01)
-    # The transfers that paid the demands are container to container.
-    pays = [t for t in _events(events, "value_transfer_event", tick=1) if t["trigger_id"].startswith("inv_sd_")]
+    # The transfers that paid the demands are container to container. The
+    # issuer is paid on its settlement claim, a row at its correspondent: the
+    # event names the owner of the credited row (spec 52 §value_transfer_event).
+    pays = [t for t in _legs(events, tick=1) if t["trigger_id"].startswith("inv_sd_")]
     assert {(t["source_agent_id"], t["destination_agent_id"]) for t in pays} == {
-        ("pop_main", RAIL[0]), (RAIL[0], ISSUER[0]), ("pop_main", "MAL")}
+        ("pop_main", RAIL[0]), (RAIL[0], "vendor_bank"), ("pop_main", "MAL")}
 
 
 @pytest.mark.asyncio
@@ -761,7 +770,7 @@ async def test_withdraw_chain_issuer_to_rail_then_rail_to_pop(tmp_path):
     assert _amount(d1[0]["amount"]) == _amount(d2[0]["amount"]) == amt
     for did in ("sd_withdraw_issuer_to_rail", "sd_withdraw_rail_to_pop"):
         assert _events(events, "settlement_resolution_event", tick=1, settlement_demand_id=did)[0]["final_status"] == "paid"
-    debit = _events(events, "value_transfer_event", tick=1, trigger_id="sd_withdraw_issuer_to_rail")
+    debit = _legs(events, tick=1, trigger_id="sd_withdraw_issuer_to_rail")
     assert len(debit) == 1 and debit[0]["source_container_ref"] == CUSTOMER_FUNDS and debit[0]["pop_id"] == "pop_main"
     i_paid1 = _index(events, lambda e: e["event"] == "settlement_resolution_event"
                      and e["data"]["settlement_demand_id"] == "sd_withdraw_issuer_to_rail")
@@ -1271,8 +1280,8 @@ async def test_funding_demands_are_not_netted_and_netting_demands_still_net(tmp_
     # by the load and fell by the withdrawal, each when its own chain paid.
     assert _pop_agent(eng).own_funds == pytest.approx(100000.0, abs=0.02)
     assert _balance(eng) == pytest.approx(50000.0, abs=0.02)
-    credits = _events(events, "value_transfer_event", tick=1, trigger_id="sd_load_rail_to_issuer")
-    debits = _events(events, "value_transfer_event", tick=1, trigger_id="sd_withdraw_issuer_to_rail")
+    credits = _legs(events, tick=1, trigger_id="sd_load_rail_to_issuer")
+    debits = _legs(events, tick=1, trigger_id="sd_withdraw_issuer_to_rail")
     assert len(credits) == 1 and len(debits) == 1
     assert _amount(credits[0]["amount"]) == _amount(debits[0]["amount"]) == pytest.approx(50000.0, abs=0.01)
 

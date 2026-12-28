@@ -242,8 +242,15 @@ class GenericPop(mesa.Agent):
         return float(executor.reserved_for_pop(self.pop_id)) if executor is not None else 0.0
 
     def unreserved_own_funds(self) -> float:
-        """`F`: own funds minus the reserved amount, never negative."""
-        return max(0.0, self.own_funds - self._reserved_own_funds())
+        """`F`: own funds the Pop can pay from, minus the reserved amount,
+        never negative. The claim counts only while its custodian can act
+        (spec 31 §Custody, ADR-0008 decision 67); cash always does."""
+        payable = self.own_funds
+        if self._claim is not None:
+            executor = self._executor()
+            if executor is not None and not executor.pop_claim_payable(self.pop_id):
+                payable = self.cash_in_hand
+        return max(0.0, payable - self._reserved_own_funds())
 
     # ------------------------------------------------------------------ helpers
 

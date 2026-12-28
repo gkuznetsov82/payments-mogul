@@ -4,6 +4,13 @@ Builds a minimum viable topology graph from a parsed config:
 - Nodes: vendors, products, pops, regions, calendars, pipeline profiles.
 - Edges: vendor->product, pop->product (product_link), product->profile,
   vendor->region, region->calendar, role-binding edges.
+- Money storage (ADR-0008, spec 40 §Money storage): a holder of a claim, a
+  product through `claims[]` or a Pop through `own_funds.custodian_product`,
+  has a `holds_claim_at` edge to its custodian product. In the pipeline views
+  a claim end of an asset-transfer rule, a payment policy or a ledger map is
+  connected to the deposit container of the custodian it resolves to. The
+  custodian is found through the role bindings of each product that attaches
+  the profile and by class `CustodianProduct`, never by id.
 - Unresolved references surfaced as diagnostics so the UI can highlight gaps
   even when the document is partially valid.
 
@@ -21,6 +28,11 @@ import yaml
 
 from engine import yamlio
 
+from engine.config.models import (
+    CUSTODIAN_PRODUCT_CLASS,
+    DEFAULT_POP_CLAIM_REF,
+    is_holder_scoped_pattern,
+)
 from engine.world_builder.validation import (
     Diagnostic,
     validate_yaml_string,
@@ -43,7 +55,8 @@ class GraphEdge:
     source: str
     target: str
     kind: str        # "owns" | "linked_to" | "binds_profile" | "in_region" |
-                     # "uses_calendar" | "role_binding" | "destination_route"
+                     # "uses_calendar" | "role_binding" | "destination_route" |
+                     # "spends_at" | "holds_claim_at"
     attrs: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -147,6 +160,205 @@ def _calendar_node_id(calendar_id: str) -> str:
 
 def _profile_node_id(profile_id: str) -> str:
     return f"pipeline_profile:{profile_id}"
+
+
+# =============================================================================
+# Money storage (ADR-0008, spec 40 §Money storage): shared lookups.
+# =============================================================================
+
+
+def _product_index(data: dict[str, Any]) -> tuple[
+    dict[tuple[str, str], dict[str, Any]], dict[str, list[str]]
+]:
+    """`(vendor_id, product_id) -> product mapping` and `product_id -> owning
+    vendor_ids`, over every product of the world."""
+    by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    owners: dict[str, list[str]] = {}
+    world = data.get("world") or {}
+    for v in (world.get("vendor_agents") or []):
+        if not isinstance(v, dict):
+            continue
+        vid = v.get("vendor_id")
+        if not vid:
+            continue
+        for p in (v.get("products") or []):
+            if not isinstance(p, dict):
+                continue
+            pid = p.get("product_id")
+            if not pid:
+                continue
+            by_key[(vid, pid)] = p
+            owners.setdefault(pid, []).append(vid)
+    return by_key, owners
+
+
+def _resolve_role_product(
+    product: dict[str, Any],
+    role: Any,
+    by_key: dict[tuple[str, str], dict[str, Any]],
+    owners: dict[str, list[str]],
+) -> Optional[tuple[str, str]]:
+    """The `(vendor_id, product_id)` that a bound role of `product` names.
+
+    Same composite-identity rule as the role-binding pass of `_build_graph`:
+    `{agent_id, product_id}` names one product; `{product_id}` alone resolves
+    only when a single vendor owns that id. An unbound role and a `local`,
+    agent-only, unknown or ambiguous selector resolve to nothing.
+    """
+    bindings = product.get("pipeline_role_bindings")
+    roles = bindings.get("entity_roles") if isinstance(bindings, dict) else None
+    sel = roles.get(role) if isinstance(roles, dict) and isinstance(role, str) else None
+    if not isinstance(sel, dict) or sel.get("local"):
+        return None
+    tgt_product = sel.get("product_id")
+    if not tgt_product:
+        return None
+    tgt_agent = sel.get("agent_id")
+    if tgt_agent:
+        return (tgt_agent, tgt_product) if (tgt_agent, tgt_product) in by_key else None
+    owning = owners.get(tgt_product) or []
+    return (owning[0], tgt_product) if len(owning) == 1 else None
+
+
+def _is_custodian(product: Optional[dict[str, Any]]) -> bool:
+    return bool(product) and product.get("product_class") == CUSTODIAN_PRODUCT_CLASS
+
+
+def _deposit_opening_rows(product: dict[str, Any]) -> list[dict[str, Any]]:
+    """`deposit_opening_balances[]` of a custodian product, authored on the
+    product beside `pipeline_role_bindings` (spec 40 §Money storage,
+    ADR-0008 decision 70)."""
+    rows = product.get("deposit_opening_balances")
+    return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+
+
+def _opening_of_claim(
+    custodian: dict[str, Any], holder_id: str, claim_ref: Any
+) -> Any:
+    """The authored opening amount of one claim row at a custodian, if any."""
+    for row in _deposit_opening_rows(custodian):
+        if row.get("holder_id") == holder_id and row.get("claim_ref") == claim_ref:
+            return row.get("opening_amount")
+    return None
+
+
+def _claim_of(end: Any) -> Optional[tuple[str, str]]:
+    """`(custodian_role, claim_ref)` of an authored claim end, else nothing."""
+    if not isinstance(end, dict):
+        return None
+    role = end.get("custodian_role")
+    ref = end.get("claim_ref")
+    if not (isinstance(role, str) and role and isinstance(ref, str) and ref):
+        return None
+    return role, ref
+
+
+def _add_custody_to_graph(
+    data: dict[str, Any],
+    nodes: list[GraphNode],
+    edges: list[GraphEdge],
+    unresolved: list[Diagnostic],
+) -> None:
+    """Topology of money storage (spec 40 §Money storage).
+
+    - A product that declares `claims[]` gets one `holds_claim_at` edge per
+      claim to the custodian its `custodian_role` is bound to.
+    - A Pop that names `own_funds.custodian_product` gets one to that
+      custodian.
+    - The claim facts authored on a product or a Pop are added to its node
+      attrs; a custodian's node carries its `deposit_opening_balances[]`.
+
+    A claim whose custodian is missing or is not a `CustodianProduct` is an
+    unresolved reference with the loader's code.
+    """
+    by_key, owners = _product_index(data)
+    nodes_by_id = {n.id: n for n in nodes}
+
+    for (vid, pid), product in by_key.items():
+        node = nodes_by_id.get(_product_node_id(vid, pid))
+        if node is None:
+            continue
+        claims = [c for c in (product.get("claims") or []) if isinstance(c, dict)]
+        if claims:
+            node.attrs["claims"] = [
+                {"claim_ref": c.get("claim_ref"), "custodian_role": c.get("custodian_role")}
+                for c in claims
+            ]
+        for key in ("settlement_claim_ref", "fee_claim_ref"):
+            if product.get(key) is not None:
+                node.attrs[key] = product.get(key)
+        opening_rows = _deposit_opening_rows(product)
+        if opening_rows:
+            node.attrs["deposit_opening_balances"] = [dict(r) for r in opening_rows]
+
+        for claim in claims:
+            ref = claim.get("claim_ref")
+            role = claim.get("custodian_role")
+            target = _resolve_role_product(product, role, by_key, owners)
+            if target is None or not _is_custodian(by_key.get(target)):
+                unresolved.append(Diagnostic(
+                    code="E_CLAIM_REF_INVALID",
+                    message=(
+                        f"Vendor '{vid}' product '{pid}' claim '{ref}': custodian_role "
+                        f"'{role}' does not name a {CUSTODIAN_PRODUCT_CLASS}"
+                    ),
+                    path=f"world.vendor_agents[{vid}].products[{pid}].claims[{ref}].custodian_role",
+                    node_id=node.id,
+                ))
+                continue
+            edges.append(GraphEdge(
+                source=node.id,
+                target=_product_node_id(*target),
+                kind="holds_claim_at",
+                attrs={
+                    "claim_ref": ref,
+                    "custodian_role": role,
+                    "settlement_claim": ref == product.get("settlement_claim_ref"),
+                    "fee_claim": ref == product.get("fee_claim_ref"),
+                    "opening_amount": _opening_of_claim(by_key[target], pid, ref),
+                },
+            ))
+
+    world = data.get("world") or {}
+    for pop in (world.get("pops") or []):
+        if not isinstance(pop, dict):
+            continue
+        pop_id = pop.get("pop_id")
+        own_funds = pop.get("own_funds")
+        node = nodes_by_id.get(_pop_node_id(pop_id)) if pop_id else None
+        if node is None or not isinstance(own_funds, dict):
+            continue
+        custodian_ref = own_funds.get("custodian_product")
+        if not isinstance(custodian_ref, dict):
+            continue
+        cvid = custodian_ref.get("vendor_id")
+        cpid = custodian_ref.get("product_id")
+        claim_ref = own_funds.get("claim_ref", DEFAULT_POP_CLAIM_REF)
+        node.attrs["custodian_product"] = {"vendor_id": cvid, "product_id": cpid}
+        node.attrs["cash_share"] = own_funds.get("cash_share")
+        node.attrs["claim_ref"] = claim_ref
+        custodian = by_key.get((cvid, cpid))
+        if not _is_custodian(custodian):
+            unresolved.append(Diagnostic(
+                code="E_CUSTODIAN_INVALID",
+                message=(
+                    f"Pop '{pop_id}' own_funds.custodian_product ({cvid}, {cpid}) "
+                    f"is not an existing {CUSTODIAN_PRODUCT_CLASS}"
+                ),
+                path=f"world.pops[{pop_id}].own_funds.custodian_product",
+                node_id=node.id,
+            ))
+            continue
+        edges.append(GraphEdge(
+            source=node.id,
+            target=_product_node_id(cvid, cpid),
+            kind="holds_claim_at",
+            attrs={
+                "claim_ref": claim_ref,
+                "cash_share": own_funds.get("cash_share"),
+                "opening_amount": _opening_of_claim(custodian, pop_id, claim_ref),
+            },
+        ))
 
 
 def _build_graph(data: dict[str, Any]) -> tuple[
@@ -533,6 +745,9 @@ def _build_graph(data: dict[str, Any]) -> tuple[
                     node_id=pop_node_id,
                 ))
 
+    # ---- Money storage: claims[] and own_funds.custodian_product.
+    _add_custody_to_graph(data, nodes, edges, unresolved)
+
     return nodes, edges, unresolved
 
 
@@ -775,6 +990,8 @@ def _build_pipeline_view(profile: dict[str, Any]) -> PipelineView:
                 "profile_id": profile_id,
             },
         ))
+        # A claim end has no container in this profile: `_connect_claim_ends`
+        # connects it to the deposit container of the custodian it resolves to.
         if src and src in container_refs:
             edges.append(GraphEdge(
                 source=_pv_container(profile_id, src),
@@ -1179,6 +1396,266 @@ def _build_cross_pipeline_edges(
     return edges
 
 
+# =============================================================================
+# Money storage in the pipeline views (ADR-0008, spec 40 §Money storage).
+# =============================================================================
+
+# Claim-end relations use the kinds of the equivalent container edges. In the
+# first two the container is the edge source, in the last two its target.
+_CLAIM_RELATIONS_FROM_CONTAINER = ("pv_transfer_from", "pv_pays_from")
+
+
+@dataclass
+class _ClaimEnd:
+    """One authored claim end of a profile: the stage node that names it."""
+    node_id: str
+    node_kind: str
+    relation: str          # pv_transfer_from | pv_transfer_to | pv_pays_from | pv_maps_to_container
+    custodian_role: str
+    claim_ref: str
+    attrs: dict[str, Any]  # what the equivalent container edge carries
+    where: str             # authored location inside the profile
+
+
+def _claim_ends_of_profile(profile: dict[str, Any]) -> list[_ClaimEnd]:
+    """Every claim end authored in a profile, in file order: `source_claim` /
+    `destination_claim` of asset-transfer rules, `source_claim` of payment
+    policies, and ledger map entries that author `custodian_role` + `claim_ref`.
+    Node ids are the ones `_build_pipeline_view` gives the same rules."""
+    profile_id = profile.get("pipeline_profile_id") or "?"
+    ends: list[_ClaimEnd] = []
+
+    for idx, rule in enumerate(profile.get("asset_transfer_rules") or []):
+        if not isinstance(rule, dict):
+            continue
+        trigger = rule.get("trigger_id") or "?"
+        for key, relation in (
+            ("source_claim", "pv_transfer_from"),
+            ("destination_claim", "pv_transfer_to"),
+        ):
+            claim = _claim_of(rule.get(key))
+            if claim is None:
+                continue
+            ends.append(_ClaimEnd(
+                node_id=_pv_transfer(profile_id, idx),
+                node_kind="pv_transfer",
+                relation=relation,
+                custodian_role=claim[0],
+                claim_ref=claim[1],
+                attrs={"trigger_id": trigger},
+                where=f"asset_transfer_rules[{trigger}].{key}",
+            ))
+
+    for policy in (profile.get("settlement_payment_policies") or []):
+        if not isinstance(policy, dict):
+            continue
+        claim = _claim_of(policy.get("source_claim"))
+        if claim is None:
+            continue
+        applies = policy.get("applies_to_category") or "?"
+        ends.append(_ClaimEnd(
+            node_id=_pv_policy(profile_id, applies),
+            node_kind="pv_settlement_policy",
+            relation="pv_pays_from",
+            custodian_role=claim[0],
+            claim_ref=claim[1],
+            attrs={"applies_to_category": applies},
+            where=f"settlement_payment_policies[{applies}].source_claim",
+        ))
+
+    ledger_refs = {
+        l.get("ledger_ref")
+        for l in (profile.get("ledger_construction") or [])
+        if isinstance(l, dict)
+    }
+    for m in (profile.get("ledger_value_container_map") or []):
+        claim = _claim_of(m)
+        l_ref = m.get("ledger_ref") if isinstance(m, dict) else None
+        if claim is None or l_ref not in ledger_refs:
+            continue
+        ends.append(_ClaimEnd(
+            node_id=_pv_ledger(profile_id, l_ref),
+            node_kind="pv_ledger",
+            relation="pv_maps_to_container",
+            custodian_role=claim[0],
+            claim_ref=claim[1],
+            attrs={"mapping_mode": m.get("mapping_mode")},
+            where=f"ledger_value_container_map[{l_ref}]",
+        ))
+    return ends
+
+
+def _deposit_refs_by_custodian(
+    data: dict[str, Any],
+    by_key: dict[tuple[str, str], dict[str, Any]],
+) -> dict[tuple[str, str], tuple[str, list[str]]]:
+    """custodian `(vendor_id, product_id)` -> `(profile_id, deposit container
+    refs)`. A deposit container is a context-scoped container (its path has
+    `{ctx.holder}`) of the profile a `CustodianProduct` attaches."""
+    scoped_by_profile: dict[str, list[str]] = {}
+    for prof in ((data.get("pipeline") or {}).get("pipeline_profiles") or []):
+        if not isinstance(prof, dict) or not prof.get("pipeline_profile_id"):
+            continue
+        scoped_by_profile[prof["pipeline_profile_id"]] = [
+            c["container_ref"]
+            for c in (prof.get("value_container_construction") or [])
+            if isinstance(c, dict) and c.get("container_ref")
+            and is_holder_scoped_pattern(str(c.get("path_pattern") or ""))
+        ]
+    out: dict[tuple[str, str], tuple[str, list[str]]] = {}
+    for key, product in by_key.items():
+        prof_id = product.get("pipeline_profile_id")
+        if _is_custodian(product) and prof_id in scoped_by_profile:
+            out[key] = (prof_id, scoped_by_profile[prof_id])
+    return out
+
+
+def _connect_claim_ends(
+    data: dict[str, Any],
+    views: list[PipelineView],
+    owner_index: dict[str, list[tuple[str, str]]],
+) -> tuple[list[GraphEdge], list[Diagnostic]]:
+    """Connect claim ends to the custodian deposit container they resolve to.
+
+    A claim end names `custodian_role` + `claim_ref`. The role is resolved
+    through the `pipeline_role_bindings.entity_roles` of every product that
+    attaches the profile; the target must be a `CustodianProduct`, and the
+    endpoint is the deposit container of that custodian's own profile.
+
+    The edge mirrors the equivalent container edge of `_build_pipeline_view`
+    (`pv_transfer_from`, `pv_transfer_to`, `pv_pays_from`,
+    `pv_maps_to_container`: same direction, same attrs) and adds `claim_ref`,
+    `custodian_role`, `holder_instances` and `custodian_instances`:
+
+    - The custodian's profile is normally another profile, so the edge is a
+      `pv_cross_pipeline` edge with the usual navigation metadata, and the
+      mirrored kind is in `attrs.relation`. These are returned.
+    - When holder and custodian attach the same profile the edge is an
+      ordinary in-profile edge of the mirrored kind, appended to that view.
+
+    Deposit container nodes also receive the opening claim rows of their
+    custodians (`deposit_opening_balances`). A claim end that resolves to no
+    deposit container for a product attaching the profile is returned as an
+    unresolved reference with the loader's code.
+    """
+    by_key, owners = _product_index(data)
+    deposits = _deposit_refs_by_custodian(data, by_key)
+    views_by_id = {v.profile_id: v for v in views}
+
+    # Opening claim rows, shown on the deposit container they open.
+    for (cvid, cpid), (c_profile, refs) in deposits.items():
+        rows = _deposit_opening_rows(by_key[(cvid, cpid)])
+        view = views_by_id.get(c_profile)
+        if not rows or view is None:
+            continue
+        ids = {_pv_container(c_profile, ref) for ref in refs}
+        for node in view.nodes:
+            if node.id in ids:
+                node.attrs.setdefault("deposit_opening_balances", []).extend(
+                    {"custodian_instance": f"{cvid}/{cpid}", **row} for row in rows
+                )
+
+    profiles = {
+        prof.get("pipeline_profile_id"): prof
+        for prof in ((data.get("pipeline") or {}).get("pipeline_profiles") or [])
+        if isinstance(prof, dict)
+    }
+    unresolved: list[Diagnostic] = []
+    # One connection per (rule node, relation, claim, deposit container); the
+    # holders and custodians that resolve to it are merged into it.
+    found: dict[tuple[str, str, str, str, str], dict[str, Any]] = {}
+    for view in views:
+        profile = profiles.get(view.profile_id)
+        if profile is None:
+            continue
+        for end in _claim_ends_of_profile(profile):
+            for hvid, hpid in (owner_index.get(view.profile_id) or []):
+                custodian = _resolve_role_product(
+                    by_key[(hvid, hpid)], end.custodian_role, by_key, owners
+                )
+                c_profile, refs = deposits.get(custodian, ("", [])) if custodian else ("", [])
+                if not refs:
+                    unresolved.append(Diagnostic(
+                        code="E_CLAIM_SOURCE_INVALID",
+                        message=(
+                            f"Vendor '{hvid}' product '{hpid}' {end.where}: custodian_role "
+                            f"'{end.custodian_role}' does not resolve to the deposit "
+                            f"container of a {CUSTODIAN_PRODUCT_CLASS}"
+                        ),
+                        path=f"pipeline.pipeline_profiles[{view.profile_id}].{end.where}",
+                        node_id=end.node_id,
+                    ))
+                    continue
+                for ref in refs:
+                    container_id = _pv_container(c_profile, ref)
+                    key = (end.node_id, end.relation, end.custodian_role,
+                           end.claim_ref, container_id)
+                    conn = found.setdefault(key, {
+                        "end": end,
+                        "holder_profile": view.profile_id,
+                        "custodian_profile": c_profile,
+                        "container_id": container_id,
+                        "holders": [],
+                        "custodians": [],
+                    })
+                    for bucket, instance in (
+                        ("holders", f"{hvid}/{hpid}"),
+                        ("custodians", f"{custodian[0]}/{custodian[1]}"),
+                    ):
+                        if instance not in conn[bucket]:
+                            conn[bucket].append(instance)
+
+    cross: list[GraphEdge] = []
+    for conn in found.values():
+        end = conn["end"]
+        from_container = end.relation in _CLAIM_RELATIONS_FROM_CONTAINER
+        source = conn["container_id"] if from_container else end.node_id
+        target = end.node_id if from_container else conn["container_id"]
+        attrs: dict[str, Any] = {
+            **end.attrs,
+            "claim_ref": end.claim_ref,
+            "custodian_role": end.custodian_role,
+            "holder_instances": list(conn["holders"]),
+            "custodian_instances": list(conn["custodians"]),
+        }
+        if conn["holder_profile"] == conn["custodian_profile"]:
+            views_by_id[conn["holder_profile"]].edges.append(GraphEdge(
+                source=source, target=target, kind=end.relation, attrs=attrs,
+            ))
+            continue
+        target_instances = conn["holders"] if from_container else conn["custodians"]
+        cross.append(GraphEdge(
+            source=source,
+            target=target,
+            kind="pv_cross_pipeline",
+            attrs={
+                "relation": end.relation,
+                **attrs,
+                "source_profile_id": (
+                    conn["custodian_profile"] if from_container else conn["holder_profile"]
+                ),
+                "source_kind": "pv_container" if from_container else end.node_kind,
+                "target_profile_id": (
+                    conn["holder_profile"] if from_container else conn["custodian_profile"]
+                ),
+                "target_node_id": target,
+                "target_kind": end.node_kind if from_container else "pv_container",
+                "target_instance_id": target_instances[0],
+                "target_instance_candidates": list(target_instances),
+            },
+        ))
+
+    # Deterministic ordering, as for the trigger bridges.
+    cross.sort(key=lambda e: (
+        str(e.attrs.get("source_profile_id") or ""),
+        e.source,
+        e.target,
+        str(e.attrs.get("relation") or ""),
+        str(e.attrs.get("claim_ref") or ""),
+    ))
+    return cross, unresolved
+
+
 def _build_pipeline_aggregate(
     views: list[PipelineView],
     cross_edges: list[GraphEdge],
@@ -1265,6 +1742,13 @@ def analyze_yaml_string(yaml_text: str) -> AnalysisReport:
     pipeline_views = _build_pipeline_views(parsed)
     owner_index = _build_profile_owner_index(parsed)
     cross_edges = _build_cross_pipeline_edges(pipeline_views, owner_index)
+    # Money storage: claim ends reach the custodian's deposit container, in
+    # another profile as a rule, so they join the cross-pipeline edges.
+    claim_edges, claim_unresolved = _connect_claim_ends(
+        parsed, pipeline_views, owner_index
+    )
+    cross_edges = cross_edges + claim_edges
+    unresolved = unresolved + claim_unresolved
 
     # Per-profile views: append cross-pipeline edges that touch that profile so
     # drill-down also shows outbound/inbound jump points (target_profile_id

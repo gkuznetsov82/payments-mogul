@@ -322,7 +322,7 @@ async def test_default_world_pays_its_first_fee_invoices_from_own_funds(tmp_path
                 if r["final_status"] == "paid"]
     assert fee_paid, "the February fee invoices were paid"
     fee_payments = [t for t in _events(events, "value_transfer_event")
-                    if t["trigger_id"].startswith("inv_fee_")]
+                    if t["trigger_id"].startswith("inv_fee_") and t["backing_of_transfer_id"] is None]
     # ADR-0008: every fee is paid out of an issuer's fee claim at the bank.
     assert fee_payments and all(t["source_container_path"].endswith(f"[{OWN_FUNDS}]")
                                 for t in fee_payments)

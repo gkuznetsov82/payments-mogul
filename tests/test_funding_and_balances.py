@@ -197,7 +197,11 @@ def _outcomes(events: list[dict], kind: str | None = None, tick: int | None = No
 
 
 def _transfers(events, tick=None, **where):
-    return _events(events, "value_transfer_event", tick, **where)
+    """The transfers of the rules and payments themselves. The cash that
+    moves behind a row is a second event (spec 52 §Money storage), covered in
+    `tests/test_money_storage.py`."""
+    return [t for t in _events(events, "value_transfer_event", tick, **where)
+            if t["backing_of_transfer_id"] is None]
 
 
 def _commits(events: list[dict]) -> dict[int, dict]:

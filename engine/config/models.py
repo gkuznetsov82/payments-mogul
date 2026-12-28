@@ -79,8 +79,11 @@ MAL_SINK_CONTAINER_REF = "mal_sink_container"
 #   `Load-Funding` the intent a custodian forwards to the rail (decision 42)
 #   `customer_funds_cash_container` the issuer's local customer-funds cash (45)
 #   `correspondent_product` the role an issuer binds its correspondent with (32)
+#   `fee_funding_rail_load` the rail's fee on a load, which a rail that can
+#                  receive `Load-Funding` triggers on it when present (69)
 LOAD_PAYER_ROLE = "load_payer"
 LOAD_FUNDING_INTENT_ID = "Load-Funding"
+FEE_FUNDING_RAIL_LOAD = "fee_funding_rail_load"
 CUSTOMER_FUNDS_CASH_CONTAINER_REF = "customer_funds_cash_container"
 CORRESPONDENT_ROLE = "correspondent_product"
 DEFAULT_POP_CLAIM_REF = "own_funds"
@@ -191,6 +194,21 @@ class PipelineRoleBindings(BaseModel):
     # object is product-instance-scoped.
     value_container_balances: list["ValueContainerOpeningBalanceConfig"] = []
 
+    @model_validator(mode="before")
+    @classmethod
+    def known_keys_only(cls, data):
+        """A key the bindings object does not define is rejected, never
+        dropped: an opening balance or a role authored under a wrong key
+        would otherwise load as absent."""
+        if isinstance(data, dict):
+            unknown = sorted(str(k) for k in data if k not in cls.model_fields)
+            if unknown:
+                raise ValueError(
+                    f"pipeline_role_bindings does not define {unknown}; "
+                    f"its keys are {sorted(cls.model_fields)}"
+                )
+        return data
+
     @field_validator("entity_roles")
     @classmethod
     def role_names_not_reserved(cls, v: dict) -> dict:
@@ -298,16 +316,18 @@ class ProductClaimConfig(BaseModel):
 
 class DepositOpeningBalanceConfig(BaseModel):
     """Spec 40 §Money storage `deposit_opening_balances[]` (ADR-0008 decision
-    57): the opening amount of one claim row at a custodian."""
+    57): the opening amount of one claim row at a custodian. `currency` is
+    a field of every row; the loader reports a row that omits it, with
+    `E_POP_CLAIM_OPENING_INVALID` when it is a Pop's row (spec 50)."""
     holder_id: str
     claim_ref: str
     opening_amount: float
-    currency: str
+    currency: Optional[str] = None
 
     @field_validator("currency")
     @classmethod
-    def iso_alpha3(cls, v: str) -> str:
-        if not _ISO_4217_ALPHA3.match(v):
+    def iso_alpha3(cls, v: Optional[str]) -> Optional[str]:
+        if v is not None and not _ISO_4217_ALPHA3.match(v):
             raise ValueError(
                 f"E_OPENING_BALANCE_CURRENCY_INVALID: currency must be ISO 4217 alpha-3, got '{v}'"
             )
@@ -361,22 +381,6 @@ class ProductConfig(BaseModel):
     fee_claim_ref: Optional[str] = None
     deposit_opening_balances: list[DepositOpeningBalanceConfig] = []
 
-    @model_validator(mode="before")
-    @classmethod
-    def lift_deposit_openings(cls, data):
-        """Spec 40 §Money storage authors `deposit_opening_balances[]` on the
-        custodian product; its illustrative fragment nests the same list under
-        `pipeline_role_bindings`. Both spellings are read as the product's."""
-        if isinstance(data, dict):
-            bindings = data.get("pipeline_role_bindings")
-            if isinstance(bindings, dict) and "deposit_opening_balances" in bindings:
-                bindings = dict(bindings)
-                nested = bindings.pop("deposit_opening_balances") or []
-                data = dict(data)
-                data["pipeline_role_bindings"] = bindings
-                data["deposit_opening_balances"] = list(data.get("deposit_opening_balances") or []) + list(nested)
-        return data
-
     @model_validator(mode="after")
     def claims_consistent(self) -> "ProductConfig":
         """Spec 50 `E_CLAIM_REF_INVALID`: a holder may not declare one
@@ -416,9 +420,6 @@ class ProductConfig(BaseModel):
                 )
             rows.add(key)
         return self
-
-    def claim(self, claim_ref: Optional[str]) -> Optional[ProductClaimConfig]:
-        return next((c for c in self.claims if c.claim_ref == claim_ref), None)
 
     @property
     def is_custodian(self) -> bool:

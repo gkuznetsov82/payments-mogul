@@ -84,8 +84,11 @@ def context_ref_error(ref: str) -> Optional[str]:
     begins with `ctx.` but is not an allowed context reference, else None."""
     if not is_context_ref(ref):
         return None
-    if ref in (CTX_INSTRUMENT, CTX_UPSTREAM, CTX_ORIGIN, CTX_POP, CTX_HOLDER):
+    if ref in (CTX_INSTRUMENT, CTX_UPSTREAM, CTX_ORIGIN, CTX_POP):
         return None
+    if ref == CTX_HOLDER:
+        return (f"'{ref}' is a placeholder of a path_pattern only (ADR-0008); "
+                "it is not a role reference")
     if ref == CTX_POP_FUNDS:
         return (f"'{ref}' is retired (ADR-0005 Stage 5): the Pop is a settlement party "
                 f"named '{CTX_POP}'")
@@ -149,8 +152,12 @@ class RoleResolver:
 
     # ------------------------------------------------------------------ public API
 
-    def resolve(self, role: str) -> ResolvedRole:
-        if role == LOAD_PAYER_ROLE:
+    def resolve(self, role: str, allow_load_payer: bool = False) -> ResolvedRole:
+        """Resolve a role reference. `allow_load_payer` is set where spec 40
+        allows the reserved token `load_payer`: the `debtor_role` of
+        `sd_load_pop_to_rail`. The loader rejects the name everywhere else
+        (`E_PIPELINE_CONTEXT_REF_INVALID`, ADR-0008 decision 62)."""
+        if role == LOAD_PAYER_ROLE and allow_load_payer:
             if self.ctx is None:
                 raise ContextResolutionError(
                     f"'{LOAD_PAYER_ROLE}' used where no intent context is available")
@@ -210,7 +217,7 @@ class RoleResolver:
             raise ContextResolutionError(
                 f"context reference {ref!r} used where no intent context is available"
             )
-        if ref in (CTX_POP, CTX_HOLDER):
+        if ref == CTX_POP:
             # Spec 33 §Stage 5: the Pop as a settlement party. It owns no
             # product; payments reach its own funds (claim, then cash).
             return ResolvedRole(role=ref, agent_id=ctx.pop_id, product_id=None)

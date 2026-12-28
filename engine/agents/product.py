@@ -222,6 +222,17 @@ class GenericProduct:
         if not closers:
             del self._tx_disabled_by_sequence[counterparty_id]
 
+    def tx_disabled_only_by(self, counterparty_id: str, contract_keys: set) -> bool:
+        """Whether the gate is closed for `counterparty_id` by sequences only,
+        one of them among `contract_keys`. A payment that settles such a
+        contract's overdue aggregate is accepted through the closed gate
+        (spec 31 §Non-payment consequences); an operator `DisableTx` is not
+        lifted by paying, so it still refuses."""
+        if counterparty_id in self._tx_disabled_by_operator:
+            return False
+        closers = self._tx_disabled_by_sequence.get(counterparty_id)
+        return bool(closers) and bool(closers & set(contract_keys))
+
     def is_tx_disabled(self, counterparty_id: Optional[str]) -> bool:
         return bool(counterparty_id) and (
             counterparty_id in self._tx_disabled_by_operator
@@ -231,17 +242,23 @@ class GenericProduct:
     def disabled_counterparties(self) -> list[str]:
         return sorted(self._tx_disabled_by_operator | set(self._tx_disabled_by_sequence))
 
-    def counterparty_of(self, ctx: IntentContext) -> str:
+    def counterparty_of(self, ctx: IntentContext, funding_rail: bool = False) -> str:
         """Spec 31 §Non-payment consequences: the party this product serves
         when it handles an intent. The Pop, at the product the Pop addresses
         (the root's origin) and at the instrument it pays with; the issuer of
-        the instrument at every other product of the route."""
+        the instrument at every other product of the route. `funding_rail`
+        says this product is the funding rail the instrument binds: there the
+        counterparty of a `Load` is the Pop, whether the Pop addressed the
+        rail itself or instructed its custodian (ADR-0008)."""
         if self.key in (ctx.origin, ctx.instrument):
+            return ctx.pop_id
+        if funding_rail and ctx.root_kind == "Load":
             return ctx.pop_id
         return ctx.instrument_vendor_id
 
-    def counterparty_gate_reason(self, ctx: IntentContext) -> Optional[str]:
-        if self.is_tx_disabled(self.counterparty_of(ctx)):
+    def counterparty_gate_reason(self, ctx: IntentContext,
+                                 funding_rail: bool = False) -> Optional[str]:
+        if self.is_tx_disabled(self.counterparty_of(ctx, funding_rail)):
             return REASON_COUNTERPARTY_TX_DISABLED
         return None
 

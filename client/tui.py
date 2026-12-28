@@ -77,6 +77,12 @@ NO_EVENT_PAYLOAD = "client notice: this line has no event payload"
 SCOPE_ALL = "__all__"
 SCOPE_NONE = "__none__"
 
+# Identity of one `containers[]` row of the snapshot (spec 52 §Money storage):
+# (product_id, container_ref, holder_id, claim_ref). `holder_id` is None on a
+# row that is not a holder's; `claim_ref` is None unless the row is a claim at
+# a custodian.
+ContainerRowKey = tuple[str, str, Optional[str], Optional[str]]
+
 # Records per page of GET /history/events (spec 51 §Event history query:
 # `limit` is 1..5000). A fill or an Older fetch follows `next_after_seq`.
 HISTORY_PAGE_LIMIT = 2000
@@ -564,9 +570,10 @@ class MogulApp(App):
         # `_container_balances` (spec 60 §View D).
         self._books_by_path: dict[str, dict] = {}
         self._accounts_by_path: dict[str, dict] = {}
-        # Spec 52 §Container balance visibility contract: keyed by
-        # (product_id, container_ref, pop_id) -> snapshot row dict.
-        self._container_balances: dict[tuple[str, str, str], dict] = {}  # third: holder|claim_ref
+        # Spec 52 §Container balance visibility contract and §Money storage:
+        # (product_id, container_ref, holder_id, claim_ref) -> snapshot row
+        # dict. `holder_id` and `claim_ref` are None on a row that has none.
+        self._container_balances: dict[ContainerRowKey, dict] = {}
         # Track world identity so we can detect a server restart (same process
         # reload OR new process via dev.py wrapper) and wipe stale state.
         # `world_generation` increments on in-process reloads; on a process
@@ -1927,11 +1934,14 @@ class MogulApp(App):
                 f"due={_e(data.get('settlement_due_date'))} status={_e(data.get('status'))}")
         if event_type == "value_transfer_event":
             # Spec 60 §View D — Accounts: value-container movements.
+            # Spec 52 §Money storage: a backing-cash movement names only the
+            # side whose cash moved; the other side is null and shown as `-`.
+            src, dst = data.get("source_container_path"), data.get("destination_container_path")
             return "accounts-log", (
                 f"[green]xfer[/] T{_e(data.get('tick_id'))} prof={_e(data.get('pipeline_profile_id'))} "
                 f"id={_e(data.get('transfer_id'))} trig={_e(data.get('trigger_id'))} "
-                f"{_e(data.get('source_container_path'))} -> "
-                f"{_e(data.get('destination_container_path'))} "
+                f"{_e(src) if src is not None else '-'} -> "
+                f"{_e(dst) if dst is not None else '-'} "
                 f"amt={self._fmt_amount(data.get('amount'))} status={_e(data.get('status'))}")
         if event_type == "invoice_transaction_event":
             return "pipeline-log", (
@@ -2261,12 +2271,11 @@ class MogulApp(App):
         # below so `current_balance` is presented separately from movement net.
         containers = snap.get("containers", [])
         if containers:
-            new_balances: dict[tuple[str, str, str], dict] = {}
+            new_balances: dict[ContainerRowKey, dict] = {}
             for c in containers:
                 # A `{ctx.holder}` container has one row per holder and, at a
                 # custodian, per the holder's claim_ref (spec 52 §Money storage).
-                key = (c.get("product_id", ""), c.get("container_ref", ""),
-                       f"{c.get('holder_id') or c.get('pop_id') or ''}|{c.get('claim_ref') or ''}")
+                key = (c["product_id"], c["container_ref"], c["holder_id"], c["claim_ref"])
                 new_balances[key] = c
             self._container_balances = new_balances
 
@@ -2292,15 +2301,15 @@ class MogulApp(App):
         if isinstance(containers, list):
             movements: dict[str, dict] = {}
             for c in containers:
-                if not isinstance(c, dict) or "movement_net" not in c:
+                if not isinstance(c, dict):
                     continue
                 product = str(c.get("product_id") or "(unknown)")
                 path = str(c.get("path") or c.get("container_ref") or "")
-                net, ccy = self._money_parts(c.get("movement_net"))
+                net, ccy = self._money_parts(c["movement_net"])
                 movements[f"{product}::{path}"] = {
                     "product_id": product, "container_ref": c.get("container_ref"),
                     "path": path, "currency": c.get("currency") or ccy, "net": net,
-                    "n": self._int_or_zero(c.get("movement_count")),
+                    "n": self._int_or_zero(c["movement_count"]),
                 }
             self._accounts_by_path = movements
         last_seq = snap.get("last_event_seq")
@@ -2563,14 +2572,11 @@ class MogulApp(App):
                     f"count={self._fmt_count(pdata.get('pop_count', 0))}")
             # Spec 60 §View A (ADR-0008): cash-in-hand, the claim at the
             # Pop's custodian, and own funds (their sum).
-            if "cash_in_hand" in pdata:
-                head += f"  cash_in_hand={self._fmt_amount(pdata['cash_in_hand'])}"
-            if "bank_claim" in pdata:
-                bank = (f"@{_e(pdata['custodian_product_id'])}"
-                        if pdata.get("custodian_product_id") else "")
-                head += f"  bank_claim{bank}={self._fmt_amount(pdata['bank_claim'])}"
-            if "own_funds" in pdata:
-                head += f"  own_funds={self._fmt_amount(pdata['own_funds'])}"
+            bank = (f"@{_e(pdata['custodian_product_id'])}"
+                    if pdata["custodian_product_id"] else "")
+            head += (f"  cash_in_hand={self._fmt_amount(pdata['cash_in_hand'])}"
+                     f"  bank_claim{bank}={self._fmt_amount(pdata['bank_claim'])}"
+                     f"  own_funds={self._fmt_amount(pdata['own_funds'])}")
             # Spec 60 §View A additions, Stage 5: share of wallet for MAL.
             if "mal_wallet_share" in pdata:
                 head += (f"  wallet={self._fmt_amount(pdata.get('wallet_funds_total', 0))}  "
@@ -2655,7 +2661,7 @@ class MogulApp(App):
                                  product_ids[0] if product_ids else SCOPE_ALL)
         # Accounts / Balances: All, or one product, including the Pop and MAL
         # containers the snapshot carries as products of their own.
-        container_products = {pid for (pid, _cref, _row) in self._container_balances.keys()}
+        container_products = {key[0] for key in self._container_balances}
         account_ids = sorted(set(product_ids) | container_products)
         acct_options = [("All", SCOPE_ALL)] + [(pid, pid) for pid in account_ids]
         self._set_select_options("accounts-scope-select", acct_options, "accounts-scope",
@@ -2666,8 +2672,8 @@ class MogulApp(App):
         """Pop ids that have a row on this product (snapshot balances and
         movement rows alike)."""
         pops: set[str] = set()
-        for (pid, _cref, _row), bal in self._container_balances.items():
-            if pid == product_id and bal.get("pop_id"):
+        for key, bal in self._container_balances.items():
+            if key[0] == product_id and bal["pop_id"]:
                 pops.add(bal["pop_id"])
         return sorted(pops)
 
@@ -2746,19 +2752,20 @@ class MogulApp(App):
         pop_scope = self._scope.get("accounts-pop") or SCOPE_ALL
         # Index movement-derived nets by (product_id, path) so we can join
         # authoritative balance + movement on the same line. A context-scoped
-        # container has one path per Pop (spec 52 §Stage 3), so rows never collapse.
+        # container has one path per holder and, at a custodian, per claim
+        # (spec 52 §Money storage), so rows never collapse.
         by_pc: dict[tuple[str, str], dict] = {}
         for entry in self._accounts_by_path.values():
             by_pc[(entry["product_id"], entry.get("path") or "")] = entry
         # Group containers per product for the tree.
         per_product: dict[str, list[dict]] = {}
-        for (pid, cref, _row), bal in self._container_balances.items():
+        for (pid, cref, holder_id, claim_ref), bal in self._container_balances.items():
             per_product.setdefault(pid, []).append({
                 "product_id": pid,
                 "container_ref": cref,
-                "pop_id": bal.get("pop_id") or None,
-                "holder_id": bal.get("holder_id"),
-                "claim_ref": bal.get("claim_ref"),
+                "pop_id": bal["pop_id"],
+                "holder_id": holder_id,
+                "claim_ref": claim_ref,
                 "path": bal.get("path"),
                 "currency": bal.get("currency"),
                 "current_balance": bal.get("current_balance"),

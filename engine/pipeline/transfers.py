@@ -24,10 +24,12 @@ class AssetTransfer:
     # Split ownership fields below are authoritative for Accounts attribution.
     product_id: str
     trigger_id: str
-    source_container_ref: str
-    destination_container_ref: str
-    source_container_path: str
-    destination_container_path: str
+    # None on the side of a backing-cash movement whose cash did not move
+    # (spec 52 §Money storage): the leg event already names that stock.
+    source_container_ref: Optional[str]
+    destination_container_ref: Optional[str]
+    source_container_path: Optional[str]
+    destination_container_path: Optional[str]
     amount: float
     currency: str
     value_date_policy: str
@@ -47,3 +49,7 @@ class AssetTransfer:
     # Spec 52 §Stage 3: the Pop whose balance (context-scoped container) or
     # own funds an endpoint belongs to; None for ordinary containers.
     pop_id: Optional[str] = None
+    # Spec 52 §Money storage: set on a backing-cash movement to the
+    # `transfer_id` of the transfer whose row that cash stands behind; None
+    # on every other transfer.
+    backing_of_transfer_id: Optional[str] = None

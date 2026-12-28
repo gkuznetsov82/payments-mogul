@@ -13,18 +13,30 @@ vault `pop_own_funds` and the issuer vaults `settlement_funds_container` and
 `own_funds_container` are retired in place, with no schema gate. Every shipped
 config, the pipeline fixture and the tests are migrated.
 
+The first implementation was reviewed before it was pushed. The owner then
+ruled on the points the specs left open (ADR-0008 decisions 58–70, 2026-12-28)
+and added criterion 15 to the handoff. This delivery applies those rulings and
+fixes the defects the review found. The points that are still not settled by
+the specs are listed at the end under **Still open**.
+
 **Contract**
 
 - **`CustodianProduct`** is a new product class. Its profile declares one cash
   container and exactly one `{ctx.holder}` deposit container, under names it
   chooses. A claim is a row of the deposit container keyed
   `(custodian_product_id, holder_id, claim_ref)`. Opening rows are authored on
-  the custodian in `deposit_opening_balances[]`.
+  the custodian product in `deposit_opening_balances[]`, beside
+  `pipeline_role_bindings` (decision 70); the list nested under the bindings
+  is no longer read.
 - **The Pop** holds cash-in-hand (`pop_cash`, built in) and, when
   `own_funds.custodian_product` is set, a claim there (`claim_ref`, default
   `own_funds`). `cash_share` splits the opening amount and each day's income.
   `own_funds` is the sum. A payment from own funds draws the claim first, then
-  cash, all or nothing across the two.
+  cash, all or nothing across the two. The claim leg is
+  `min(claim, amount due)` in float precision and cash gives the rest
+  (decision 58). A banked Pop with `cash_share` below `1` opens with the row
+  the custodian authors for `(pop_id, claim_ref)`, which must equal the
+  non-cash share of `opening_amount × pop_count` (decision 64).
 - **The issuer** binds `correspondent_product`, declares `claims[]`,
   `settlement_claim_ref` and `fee_claim_ref`, and its policies and
   asset-transfer rules name claim ends with `source_claim` /
@@ -36,21 +48,74 @@ config, the pipeline fixture and the tests are migrated.
   forwards `Load-Funding` to the instrument's funding rail. The debtor
   `load_payer` resolves to the custodian for such a load and to the Pop
   otherwise, so one rail serves both. The demand is paid from that Pop's own
-  funds and reserves them while unpaid. A custodian that is closed, not
-  operational, or has disabled the holder fails the payment and leaves both
-  stocks unchanged.
+  funds and reserves them while unpaid. On the rail, the counterparty of
+  `Load` and of `Load-Funding` is the Pop (decision 59), so `DisableTx` on
+  the rail for a Pop stops its banked Load too.
+- **A custodian that cannot act** (closed, not operational, or with the
+  holder disabled) refuses every movement of a claim it holds: a payment
+  from it, a credit to it, and either end of an asset-transfer rule
+  (decision 63). Nothing moves. A payment stays unpaid and is attempted
+  again under the existing retry rule; a rail payment to an issuer is not
+  `paid` while the correspondent cannot credit the settlement claim, so the
+  issuer's load credit waits with it. A refused asset transfer emits its
+  failed event once, waits, and executes under the same `transfer_id` at the
+  start of the first tick, or in the first round of a settlement pass, in
+  which the custodian can act.
+- **`F` and a blocked claim** (decision 67). `F` counts the Pop's claim only
+  while its custodian can pay from it. While it cannot, the Pop still pays
+  `MAL` and its other own-funds invoices from cash; the claim is left out of
+  the draw. A banked `Load` is the bank's own instruction and fails whole.
+  Snapshot `own_funds` is still cash plus claim.
+- **Non-payment on a banked `Load`** (decision 65). The debtor of the unpaid
+  aggregate of `sd_load_pop_to_rail` is the Pop of the demand, although the
+  invoice names its bank. The warning, the penalty invoice and `disable_tx`
+  are per Pop, and the penalty is paid from the Pop's own funds.
+- **Paying through the gate** (decision 66). A payment of an invoice in the
+  overdue aggregate behind a sequence `disable_tx` is accepted by that
+  custodian although its gate is closed for the payer, so paying can lift
+  it. Other instructions of that counterparty stay refused. A gate the
+  operator closed with `DisableTx` is not passed.
 - **`{ctx.pop}` in a container path is rejected** (`E_BALANCE_CONTAINER_INVALID`);
   instrument balances use `{ctx.holder}`. It stays valid in ledger paths.
 - **New hard errors**: `E_CUSTODIAN_INVALID`, `E_CASH_SHARE_INVALID`,
   `E_CORRESPONDENT_UNBOUND`, `E_CUSTODIAN_CASH_SHORT`, `E_CLAIM_SOURCE_INVALID`,
   `E_CLAIM_REF_INVALID`, `E_LOAD_FUNDING_UNFORWARDED`,
-  `E_CUSTOMER_FUNDS_CASH_MISSING`, `E_CUSTODIAN_DEPOSIT_CONTAINER_INVALID`.
+  `E_CUSTOMER_FUNDS_CASH_MISSING`, `E_CUSTODIAN_DEPOSIT_CONTAINER_INVALID`,
+  and from decisions 64 and 69 `E_CUSTODIAN_CASH_MISSING`,
+  `E_POP_CLAIM_OPENING_INVALID`, `E_LOAD_FUNDING_UNTRIGGERED`.
   `E_POP_SETTLEMENT_INVALID` also checks the `load_payer` / `ctx.pop` debtor.
+  `E_PIPELINE_CONTEXT_REF_INVALID` now also covers `load_payer` anywhere but
+  `sd_load_pop_to_rail.debtor_role` and `ctx.holder` anywhere but a
+  `path_pattern` (decision 62).
 - **Snapshot.** A Pop carries `own_funds`, `cash_in_hand`, `bank_claim`,
   `cash_share` and its custodian ids. Container rows carry `holder_id` and
-  `claim_ref`; `pop_id` is set only when the holder is a Pop. The TUI Pop
-  block shows the three amounts, and Accounts lists custodian cash, issuer
-  customer-funds cash and one deposit row per holder and claim.
+  `claim_ref`, which are the identity of a claim; `pop_id` is set only when
+  the holder is a Pop. The TUI Pop block shows the three amounts, and
+  Accounts lists custodian cash, issuer customer-funds cash and one deposit
+  row per holder and claim.
+- **Events** (decision 68, spec 52 §Money storage).
+  - A payment that draws two stocks emits one `value_transfer_event` per
+    stock and one `settlement_resolution_event`. The resolution carries
+    `transfer_ids`, the ids of those transfers in draw order, and
+    `transfer_id`, the first of them. The first transfer keeps the id
+    `xfer_pay_<invoice>_<tick>`; the second adds `_part2`. Their amounts add
+    up to the invoice amount.
+  - The cash behind a row moves in an event of its own. Its `transfer_id` is
+    the transfer's id with `_cash`, and the new field
+    `backing_of_transfer_id` names that transfer (null on every other
+    transfer). It names the cash container on each side that has one: the
+    custodian's cash behind a claim, `customer_funds_cash_container` behind
+    a customer-funds row. A side with no backing cash is null, because the
+    transfer itself already names that stock. A claim-to-claim transfer at
+    one custodian moves no cash and emits none.
+  - With these, `movement_net` of every container row, backing cash
+    included, is the whole change of its balance apart from income.
+  - A claim row is named by the custodian's `product_id`, the custodian's
+    vendor as `source_agent_id` / `destination_agent_id`, and the authored
+    deposit path with `[<claim_ref>]` appended.
+  - A custodian's refusal of a payment is reported with the existing
+    payment-failure message (`message_type` `insufficient_funds`); its body
+    and the failed transfer's `reason_code` carry the gate reason.
 - **Conservation** counts stocks that are not holder rows
   (`ContainerBalanceStore.total_cash()`): cash-in-hand, custodian cash, issuer
   customer-funds cash, path-sink and rail vaults, and the `MAL` sink. Their
@@ -69,6 +134,9 @@ ADR-0007 terms are unchanged.
 no operator message and no failed transfer, and the bank's cash equals the sum
 of its deposit rows.
 
+**Criterion 15.** The default config with `daily_income` lowered to `5`, run
+for 120 ticks, pays 104 invoices from claim and cash together and fails none.
+
 **Implementation notes**
 
 - The engine models a payment source and destination as an ordered list of
@@ -76,28 +144,99 @@ of its deposit rows.
   part carries the custodian's cash container as its backing, and a
   customer-funds row carries `customer_funds_cash_container`; a debit or
   credit of the row moves the backing with it.
-- **One `value_transfer_event` per stock drawn.** A payment that takes the
-  claim and then cash emits two events for one invoice and one settlement
-  resolution; the `transfer_id`s carry `_1`, `_2`. The event shape is
-  unchanged.
-- **Movement totals of backing cash.** Because the event shape is unchanged,
-  `movement_net` / `movement_count` of custodian cash and issuer
-  customer-funds cash count only events that name those containers. Their
-  `current_balance` is authoritative. Spec 52 describes no cash-leg field.
-- **The custodian's cash container** is the source of its payment policy,
+- **The custodian's cash container** is the source of its payment policies,
   else its first container that is not holder-scoped. The engine requires no
-  container name.
-- **The custodian gate** is checked on every debit of a claim, payments and
-  asset-transfer rules alike.
-- **The Pop's opening claim** is the row authored on the custodian. The loader
-  does not require it to equal the non-cash share of `opening_amount`.
-- **`deposit_opening_balances`** is read at product level, as the normative
-  text of spec 40 says. The form nested under `pipeline_role_bindings`, which
-  the illustrative fragment of spec 40 shows, is accepted and lifted.
+  container name. A profile without one is `E_CUSTODIAN_CASH_MISSING`.
+- **The custodian gate** (`PipelineExecutor._custodian_gate_reason`) is
+  checked on both ends of every payment and asset transfer. The counterparty
+  of a product's claim is that product and the vendor that owns it; of a
+  Pop's claim, the Pop.
+- **A party named by agent only** (`self_agent`) settles through the product
+  that issued the invoice, else the instrument of the chain
+  (`_settling_product`, decision 60), then its other products in id order.
 - **The pipeline fixture** keeps both Pops unbanked (debtor `ctx.pop`); its
   bank is named `vendor_bank` with containers `vault` and `accounts`. Tests
   bind a Pop to it where the banked path is the subject.
-- `tests/test_money_storage.py` (51 tests) covers criteria 1–12 and 14.
+- **World Builder.** `analyze` traces money storage: a `holds_claim_at` edge
+  from each product claim and each banked Pop to its custodian, claim ends
+  of transfer rules, payment policies and ledger maps connected to the
+  custodian's deposit container, and opening rows on the custodian. No
+  issuer rule or policy of the default world is left without an end. The
+  bundled UI was not rebuilt: its details pane lists a claim end under the
+  edge attributes, not in the summary card.
+- **TUI.** The container row key reads `holder_id` and `claim_ref` only; the
+  fallback to the retired row shape is removed. A backing-cash line shows
+  its empty side as `-`.
+- `tests/test_money_storage.py` covers criteria 1–12, 14 and 15 and
+  decisions 58–70.
+
+**Defects of the first implementation fixed here**
+
+- A two-stock payment that claim plus cash covered could fail by one cent:
+  the claim leg was rounded down on its own (decision 58).
+- `DisableTx(rail, Pop)` had no effect on a banked Pop (decision 59).
+- With two instruments under one vendor, a rail payment was credited to, and
+  a withdrawal paid from, the vendor's first product in id order
+  (decision 60).
+- An unpaid banked `Load` that was not yet invoiced reserved nothing when the
+  custodian and the rail belonged to one vendor (decision 61).
+- A settlement resolution named a transfer id that no event carried when two
+  stocks paid; `destination_agent_id` of a payment into a claim named the
+  holder's vendor, not the owner of the credited row.
+- A fee or demand with several `trigger_ids` reported the first authored one,
+  not the one that occurred (`Load-Funding` on the rail for a banked Load).
+- `E_CORRESPONDENT_UNBOUND` was masked by `E_CLAIM_REF_INVALID`; one holder
+  could not use the same `claim_ref` at two custodians; a claim end had to
+  name its custodian through the same role name as `claims[]`; an opening
+  claim row lost its authored currency (decision 62).
+- `load_payer` and `ctx.holder` were accepted as role references anywhere.
+- The TUI fell back to the retired container row shape, and its tests still
+  built snapshots in that shape.
+- World Builder `analyze` left claim ends dangling.
+
+**Still open**
+
+The specs do not settle these. The code keeps the behavior named here.
+
+1. **A refused debit of a cardholder's row leaves the balance spendable**
+   (spec 31 §`CustodianProduct`: "The claim does not change. The failed
+   movement is retried"). While a clearing's transfer to the settlement
+   claim waits for a closed correspondent, the hold is already released and
+   the row is intact, so the Pop can spend that money again. A waiting
+   transfer goes before the next day's activity; one that then finds its
+   source short fails for good, as a short transfer always did.
+2. **`DisableTx` against an issuer's claim** (spec 31 §Non-payment
+   consequences: "the counterparty of an issuer claim instruction is the
+   issuer instrument"; spec 51: `counterparty_id` is a vendor or a Pop). The
+   custodian gate refuses when either the holding product or the vendor that
+   owns it is disabled. A command can only name the vendor.
+3. **Wire names** (spec 52 §Money storage gives the rule, not the fields):
+   `transfer_ids` on the resolution, `backing_of_transfer_id` and the null
+   side on a backing-cash event, and the `_part2` / `_cash` id suffixes.
+4. **Context references in `source_claim.custodian_role` /
+   `destination_claim.custodian_role`** (spec 40 §Context role references
+   lists both positions; spec 50 `E_CLAIM_SOURCE_INVALID` and `claims[]`
+   need a bound role, and a payment policy has no intent context). They are
+   rejected.
+5. **`settlement_claim_ref` / `fee_claim_ref`** are bare refs (spec 40 §Money
+   storage). When a product declares the same ref at two custodians, the
+   first declared receives.
+6. **A fee invoice whose payer is named by agent only** and owns several
+   products (spec 33 aggregates fee invoices per payer agent): the payer's
+   first product in id order with a matching policy pays. Decision 60
+   settles this for settlement demands only.
+7. **Chapter 50 has no code for**: a `{ctx.holder}` container that is neither
+   a custodian deposit nor an instrument balance (it moves with no cash
+   behind it); `claims[].custodian_role` that is not a custodian, and
+   opening rows on a product that is not one (both return
+   `E_CLAIM_REF_INVALID`); an issuer opening row in another currency than
+   `money.default_currency`.
+8. **Cash-in-hand of the shipped Pop is never spent** (decisions 29 and 35):
+   every payment the claim covers leaves cash alone, so cash only grows with
+   income.
+9. **Older, not from this handoff**: a creditor product with no claim and no
+   payment policy receives on the first container whose ref contains
+   `settlement`, and otherwise the payment leaves the model.
 
 ### Agency Boundary Audit (ADR-0003)
 
@@ -107,9 +246,7 @@ of its deposit rows.
 | 2 | **Contract**: Pop contract sections remain the sole authority for intent generation. | Pass | The Pop still emits `Onboard`, `Load`, `Spend`, `Return`, `Withdraw`. Only the addressee of a banked `Load` changed, and the Pop chooses it from its own config. |
 | 3 | **Config**: behavior-generation knobs sit under Pop config; pipeline config carries no behavior coefficients. | Pass | `custodian_product`, `cash_share` and `claim_ref` are under the Pop's `own_funds`. Claims, claim ends and opening rows are storage, not demand for spend. |
 | 4 | **Test**: tests demonstrate Pop-originated intent generation and pipeline non-generation. | Pass | `tests/test_money_storage.py` shows the banked `Load` root at the custodian with the Pop as origin and one routed `Load-Funding`; the existing suites are green. |
-| 5 | **Regression**: no new event implies pipeline-authored economic intent creation. | Pass | No new event type and no new event field outside the snapshot. |
-
-SUITE_LINE
+| 5 | **Regression**: no new event implies pipeline-authored economic intent creation. | Pass | No new event type. The new fields (`transfer_ids`, `backing_of_transfer_id`) describe how a payment or transfer the pipeline already made was carried out. A retried transfer is the same rule firing for the same intent, not a new one. |
 
 ---
 

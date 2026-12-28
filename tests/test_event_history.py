@@ -558,12 +558,15 @@ async def test_container_movement_totals_equal_the_sums_over_non_failed_transfer
                 continue
             d = e["data"]
             amt = _amount(d["amount"])
-            dst = expected.setdefault((d["destination_product_id"], d["destination_container_path"]), [0.0, 0])
-            dst[0] += amt
-            dst[1] += 1
-            src = expected.setdefault((d["source_product_id"], d["source_container_path"]), [0.0, 0])
-            src[0] -= amt
-            src[1] += 1
+            # A backing-cash movement names only the side whose cash moved
+            # (spec 52 §Money storage); the other side is null.
+            for side, sign in (("destination", 1.0), ("source", -1.0)):
+                if d[f"{side}_container_path"] is None:
+                    assert d[f"{side}_product_id"] is None and d[f"{side}_container_ref"] is None
+                    continue
+                total = expected.setdefault((d[f"{side}_product_id"], d[f"{side}_container_path"]), [0.0, 0])
+                total[0] += sign * amt
+                total[1] += 1
         rows = {(c["product_id"], c["path"]): c for c in snap["containers"]}
         assert set(expected) <= set(rows), "every moved container has a snapshot row"
         for key, row in rows.items():

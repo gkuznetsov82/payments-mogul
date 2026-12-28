@@ -166,7 +166,7 @@ class ContainerBalanceStore:
         return True, "OK"
 
     def total_balance(self, product_id: str, container_ref: str) -> float:
-        """Sum over every row of a container (one row, or one per Pop)."""
+        """Sum over every row of a container (one row, or one per holder and claim)."""
         return sum(c.current_balance for c in self._containers.values()
                    if c.product_id == product_id and c.container_ref == container_ref)
 
@@ -250,9 +250,9 @@ class ContainerBalanceStore:
     def adjust(self, product_id: str, container_ref: str, amount: float,
                holder_id: Optional[str] = None,
             claim_ref: Optional[str] = None) -> None:
-        """Apply an immediate delta with no value date (spec 33 §Stage 5: income
-        and the opening amount credit the Pop's own-funds container from
-        outside the model)."""
+        """Apply an immediate delta with no value date (spec 33 §Money
+        storage: income arrives from outside the model, as cash in hand and,
+        for a banked Pop, as its claim together with the custodian's cash)."""
         c = self._containers.get((product_id, container_ref, holder_id, claim_ref))
         if c is None:
             return
