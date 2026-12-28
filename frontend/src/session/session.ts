@@ -228,10 +228,11 @@ export function countdownText(st: SessionState, now: number): string {
   const t = st.timing
   if (t.inIntake) {
     if (t.intakeStartedAt === null || t.intakeMs <= 0) return ''
-    return `Intake closes: ${fmtMs(Math.max(0, t.intakeMs - (now - t.intakeStartedAt)))}`
+    // A clock reading older than the phase start must not show more than the budget.
+    return `Intake closes: ${fmtMs(Math.max(0, t.intakeMs - Math.max(0, now - t.intakeStartedAt)))}`
   }
   if (t.processingStartedAt === null || t.processingMs <= 0) return ''
-  const remaining = t.processingMs - (now - t.processingStartedAt)
+  const remaining = t.processingMs - Math.max(0, now - t.processingStartedAt)
   if (remaining > 0) return `Processing: ${fmtMs(remaining)}`
   // The budget is spent. Before the commit that is an overrun; after it the
   // next tick is about to open.
@@ -952,6 +953,16 @@ export class Session {
           // tick id and world generation show no change.
           this.resetOnConnect = false
           this.resetWorld('reconnected_after_server_shutdown')
+        } else {
+          // `seq` only rises within a world generation (spec 52 §Sequence
+          // numbers). A server whose last `seq` is below one this client has
+          // applied is another world, even when generation and tick do not
+          // show it (a replaced server process that was not announced).
+          // Keeping the old `seq` mark would drop that world's events.
+          const last = int(snap.last_event_seq)
+          if (last !== null && last < this.maxAppliedSeq) {
+            this.resetWorld(`event sequence moved backwards: seq ${this.maxAppliedSeq}->${last}`)
+          }
         }
         this.applySnapshot(snap, true)
         generation = this.s.worldGeneration
@@ -1168,8 +1179,10 @@ export class Session {
         s.conn = 'offline'
         s.runMode = 'offline'
         s.reconnectAt = null
-        s.banner = { tone: 'alert', text: 'Server offline (will not restart). Press Reconnect to try again.' }
-        this.notice(`reconnect halted: will_restart=false and the retry limit (${limit}) was reached`, 'alert')
+        // The halt follows an announced shutdown: a lifecycle state, not a
+        // transport error (spec 52 §Shutdown and reconnect).
+        s.banner = { tone: 'warning', text: 'Server offline (will not restart). Press Reconnect to try again.' }
+        this.notice(`reconnect halted: will_restart=false and the retry limit (${limit}) was reached`, 'warning')
         this.changed()
         return
       }
@@ -1228,7 +1241,14 @@ export class Session {
       const fromTick = Math.max(0, oldest - this.s.historyTicks)
       let page: HistoryPage
       try {
-        page = await this.fetchHistory({ fromTick, toTick, events: SECTION_EVENTS[log], generation })
+        page = await this.fetchHistory({
+          fromTick,
+          toTick,
+          events: SECTION_EVENTS[log],
+          generation,
+          // Bounded, so a request that never answers cannot leave the list on "fetching".
+          timeoutMs: this.deps.connectTimeoutMs ?? CONNECT_TIMEOUT_MS,
+        })
       } catch (err) {
         if (err instanceof GenerationMismatch) {
           this.notice(

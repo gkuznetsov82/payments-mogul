@@ -16,7 +16,7 @@ import {
   Note,
   TextField,
 } from './fields'
-import { useScope } from './useScope'
+import { useScope } from '../../useScope'
 
 /** One product with the View A fields the snapshot carries (spec 60 §View A
  *  and §View A additions by stage of ADR-0005). */

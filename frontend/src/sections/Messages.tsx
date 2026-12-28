@@ -5,6 +5,7 @@ import { SelectList } from '../components/SelectList'
 import type { ListItem } from '../components/SelectList'
 import { fmtCount } from '../format'
 import { SCOPE_ALL, agentOptions, resolveScope } from '../scope'
+import { useScope } from '../useScope'
 import type { Option } from '../scope'
 import { useSession, useSessionState } from '../session/context'
 import type { Message, MessageEntry, Payload, Tone } from '../types'
@@ -84,7 +85,7 @@ export function Messages() {
     [state.snapshot],
   )
   const severity = resolveScope(state.ui.scope.messagesSeverity, SEVERITY_OPTIONS, SCOPE_ALL)
-  const agent = resolveScope(state.ui.scope.messagesAgent, agentChoices, SCOPE_ALL)
+  const [agent] = useScope('messagesAgent', agentChoices, SCOPE_ALL)
   const show = resolveScope(state.ui.scope.messagesRead, SHOW_OPTIONS, SHOW_ALL)
 
   const filtered = useMemo(

@@ -13,7 +13,7 @@ import {
   ShareField,
   TextField,
 } from './fields'
-import { useScope } from './useScope'
+import { useScope } from '../../useScope'
 
 function linkName(link: Payload): string {
   return `${String(link.vendor_id ?? '?')}/${String(link.product_id ?? '?')}`

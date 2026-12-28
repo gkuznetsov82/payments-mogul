@@ -4,7 +4,7 @@ import type { Option } from '../../scope'
 import { useSession, useSessionState } from '../../session/context'
 import type { GateCommand } from '../../session/session'
 import { Block, DisabledCounterpartiesField, Field, Fields, FlagField, NoSnapshot, Note } from './fields'
-import { useScope } from './useScope'
+import { useScope } from '../../useScope'
 
 const GATE_COMMANDS: readonly { type: GateCommand; label: string }[] = [
   { type: 'OpenOnboarding', label: 'Open Onboarding' },

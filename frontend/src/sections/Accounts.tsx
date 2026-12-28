@@ -5,6 +5,7 @@ import { SubTabs } from '../components/SubTabs'
 import { fmtAmount, fmtCount } from '../format'
 import { SUBTABS } from '../nav'
 import { SCOPE_ALL, productIds, resolveScope } from '../scope'
+import { useScope } from '../useScope'
 import type { Option } from '../scope'
 import { useSession, useSessionState } from '../session/context'
 import type { AccountsTab, ContainerRow, Snapshot } from '../types'
@@ -219,7 +220,7 @@ function Balances() {
 
   // Default: the first product id in sort order; a value that left the
   // snapshot moves to that default.
-  const product = resolveScope(state.ui.scope[SCOPE_PRODUCT], productOptions, firstProduct)
+  const [product] = useScope(SCOPE_PRODUCT, productOptions, firstProduct)
 
   const popOptions = useMemo<Option[]>(() => {
     if (product === SCOPE_ALL) return []

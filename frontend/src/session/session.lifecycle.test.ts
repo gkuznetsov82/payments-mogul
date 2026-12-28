@@ -158,6 +158,8 @@ describe('criterion 5: world restart', () => {
     es.fail()
     await drain()
     expect(notices(session).some((t) => /unexpected stream close/i.test(t))).toBe(true)
+    // The same world, still at the last event this client applied.
+    server.snapshot = makeSnapshot({ tick_id: 5, run_mode: 'paused', last_event_seq: 6 })
     session.reconnect()
     await drain()
     MockEventSource.last.open()
@@ -166,6 +168,32 @@ describe('criterion 5: world restart', () => {
     expect(session.getState().resetCount).toBe(0)
     expect(session.getState().logs.accounts).toHaveLength(1)
     expect(server.calls.every((c) => c.method === 'GET')).toBe(true)
+    session.stop()
+  })
+
+  it('a reconnect that finds the event sequence behind what was applied is another world and resets', async () => {
+    // A server process replaced without a `server_shutdown`: generation 0
+    // again and a tick that is not lower, so only `seq` tells the worlds apart.
+    const { server, session, es } = await connected()
+    es.emit({ event: 'value_transfer_event', data: { tick_id: 5, transfer_id: 'old-world', status: 'executed' }, seq: 40 })
+    await drain()
+    expect(session.getState().logs.accounts.some((e) => e.seq === 40)).toBe(true)
+    es.fail()
+    await drain()
+    server.records = [rec(1, 6, 'value_transfer_event', { transfer_id: 'new-world', status: 'executed' })]
+    server.snapshot = makeSnapshot({ tick_id: 6, run_mode: 'running', last_event_seq: 1 })
+    session.reconnect()
+    await drain()
+    MockEventSource.last.open()
+    await drain()
+    const st = session.getState()
+    expect(st.conn).toBe('live')
+    expect(st.resetCount).toBe(1)
+    expect(st.logs.accounts.map((e) => e.data?.transfer_id)).toEqual(['new-world'])
+    // The new world's live events are applied from its own low `seq` on.
+    MockEventSource.last.emit({ event: 'value_transfer_event', data: { tick_id: 6, transfer_id: 'new-live', status: 'executed' }, seq: 2 })
+    await drain()
+    expect(session.getState().logs.accounts.map((e) => e.data?.transfer_id)).toEqual(['new-world', 'new-live'])
     session.stop()
   })
 })

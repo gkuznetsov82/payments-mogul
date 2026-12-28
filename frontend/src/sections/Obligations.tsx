@@ -6,6 +6,7 @@ import { SelectList } from '../components/SelectList'
 import type { ListItem } from '../components/SelectList'
 import { fmtAmount, fmtCount } from '../format'
 import { SCOPE_NONE, agentOptions, resolveScope } from '../scope'
+import { useScope } from '../useScope'
 import type { Option } from '../scope'
 import { useSession, useSessionState } from '../session/context'
 import type { ObligationAction } from '../session/session'
@@ -98,7 +99,7 @@ export function Obligations() {
   const dp = state.amountScaleDp
 
   const agents = useMemo(() => agentOptions(snapshot), [snapshot])
-  const agent = resolveScope(state.ui.scope.obligationsAgent, agents, undefined)
+  const [agent] = useScope('obligationsAgent', agents, undefined)
   const role = resolveScope(state.ui.scope.obligationsRole, ROLE_OPTIONS, 'creditor')
   const queue = resolveScope(state.ui.scope.obligationsQueue, QUEUE_OPTIONS, 'issued')
 

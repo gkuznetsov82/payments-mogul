@@ -4,7 +4,8 @@ import { ScopeSelect } from '../components/ScopeSelect'
 import { SubTabs } from '../components/SubTabs'
 import { fmtAmount, fmtCount } from '../format'
 import { SUBTABS } from '../nav'
-import { SCOPE_ALL, productIds, resolveScope } from '../scope'
+import { SCOPE_ALL, productIds } from '../scope'
+import { useScope } from '../useScope'
 import type { Option } from '../scope'
 import { useSession, useSessionState } from '../session/context'
 import type { BooksTab, LedgerRow, Snapshot } from '../types'
@@ -145,7 +146,7 @@ function Ledgers() {
   )
   // Default: the first product id in sort order. A chosen product that left
   // the snapshot falls back to it.
-  const scope = resolveScope(state.ui.scope[SCOPE_KEY], options, ids.length ? ids[0] : SCOPE_ALL)
+  const [scope] = useScope(SCOPE_KEY, options, ids.length ? ids[0] : SCOPE_ALL)
   const groups = useMemo(() => groupRows(rows, scope), [rows, scope])
 
   let empty: string | null = null

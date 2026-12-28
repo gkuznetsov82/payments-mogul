@@ -1,7 +1,7 @@
 import { useEffect } from 'react'
-import { resolveScope } from '../../scope'
-import type { Option } from '../../scope'
-import { useSession, useSessionState } from '../../session/context'
+import { resolveScope } from './scope'
+import type { Option } from './scope'
+import { useSession, useSessionState } from './session/context'
 
 /**
  * One scope selector kept in the session store (spec 60 §Scope selectors).
