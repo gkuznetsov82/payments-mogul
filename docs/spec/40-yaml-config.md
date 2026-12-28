@@ -1244,17 +1244,27 @@ All amounts in this fragment are placeholders. Calibration notes are in **`41-ba
 
 ### Money storage (ADR-0008)
 
-- `product_class` `CustodianProduct` is allowed. A custodian profile declares a context-scoped deposit container whose path contains `{ctx.holder}`, a cash container that holds the backing cash, and payment policies sourced from that cash.
+This section replaces the Stage 3 path placeholder `{ctx.pop}` and the rule that a payment policy cannot pay a claim. `E_CONTEXT_CONTAINER_MISUSE` still forbids a local context-scoped container as `source_container_ref` or in `value_container_balances`.
+
+- `product_class` `CustodianProduct` is allowed. The custodian profile declares:
+  - a cash container that holds the backing cash,
+  - one or more context-scoped deposit containers whose paths contain `{ctx.holder}`,
+  - payment policies sourced from that cash.
+- The shipped custodian profile declares `pop_deposit_container`, `settlement_deposit_container` and `fee_deposit_container`.
 - `value_container_construction[].path_pattern` may contain `{ctx.holder}`. `{ctx.pop}` in a path pattern is retired.
 - `world.pops[].own_funds` additions:
   - `custodian_product` (`object`, optional) - `vendor_id` and `product_id` of a `CustodianProduct`.
   - `cash_share` (`float`, `0..1`) - required when `custodian_product` is set. Default `1` when it is omitted.
 - An issuer instrument product binds `correspondent_product` in `entity_roles`.
-- Issuer `settlement_funds_container` and `own_funds_container` become claims: context-scoped rows at the correspondent, holder the issuer. Opening cash is authored on the correspondent, not as issuer vault balances.
+- Issuer settlement and fee claims are rows in the correspondent's `settlement_deposit_container` and `fee_deposit_container`. The holder is the issuer instrument `product_id`. The issuer profile does not declare those containers.
+- A payment policy that pays a claim authors `source_claim` (`object`: `custodian_role`, `container_ref`) and omits `source_container_ref`. `custodian_role` resolves to a `CustodianProduct`. The claim paid is the payer's row in that container.
+- Claim opening rows are authored on the custodian product as `deposit_opening_balances[]`: `container_ref`, `holder_id`, `opening_amount`, `currency`. Correspondent cash opening is authored on the custodian cash container in `value_container_balances` and must be at least the sum of those rows.
+- Issuer vault openings for settlement and fees are retired in the shipped world. Shipped settlement claim opening stays `10000000.00`. Shipped fee claim opening stays `15000.00`.
 - The shipped default world includes vendor `vendor_proto_bank` and product `prod_proto_bank_deposits`. The engine does not require those ids. A world may replace them.
-- Shipped Pop `cash_share` is `0.20`. Opening amount and daily income stay `200` and `30` per pop unit.
-- `Load` is addressed to the Pop's custodian when one is bound.
-- `E_OPENING_CASH_SHORT` checks the correspondent cash that backs the issuer's settlement claim.
+- Shipped Pop `cash_share` is `0.20`. Opening amount and daily income stay `200` and `30` per pop unit. A Pop claim opening is the non-cash share of `opening_amount × pop_count`, authored as a `pop_deposit_container` row.
+- A banked `Load` is addressed to the Pop's custodian. The custodian profile forwards `Load-Funding` to `ctx.instrument.funding_rail_product`. The rail profile accepts `Load` and `Load-Funding`.
+- `sd_load_pop_to_rail.debtor_role` is `load_payer`. Runtime resolves it to `ctx.origin` when that origin is a `CustodianProduct`, and to `ctx.pop` otherwise.
+- `E_OPENING_CASH_SHORT` compares the instrument's settlement-claim opening amount to the sum of `opening_balance` on links to that instrument.
 
 ### Spec-level acceptance checklist for this phase
 

@@ -629,7 +629,7 @@ Additional Stage 5 config:
 ### Custody
 
 - Cash-in-hand is a container the holder keeps. An e-money claim is a balance kept at a named custodian. The holder reads the claim and keeps no second cash copy of it.
-- A `CustodianProduct` holds one deposit row per holder in a context-scoped container whose path contains `{ctx.holder}`.
+- A `CustodianProduct` holds one deposit row per holder in each of its context-scoped deposit containers. Each such path contains `{ctx.holder}`. Settlement and fee claims are two containers. The holder of an issuer claim is the issuer instrument `product_id`. The holder of a Pop claim is the `pop_id`.
 - An instrument balance remains a claim: holder the Pop, custodian the issuer. Its path uses `{ctx.holder}`.
 - A Pop's cash-in-hand is the built-in container `pop_cash`. The built-in vault `pop_own_funds` is retired.
 - Snapshot `own_funds` is cash plus the Pop's claims at its custodian. `F` is unreserved cash plus unreserved claims the Pop can pay from.
@@ -647,15 +647,16 @@ Additional Stage 5 config:
 ### `CustodianProduct`
 
 - Ordinary vendor product. Gates: vendor `operational`, product `accepting_transact`, and the per-counterparty gate of ADR-0007.
-- Accepts a Pop `Load` and pays the instrument's funding rail from that Pop's deposit row.
-- Holds issuer settlement and fee claims when an issuer binds it as `correspondent_product`.
+- Accepts a Pop `Load`, forwards `Load-Funding` to the instrument's `funding_rail_product`, and pays the rail from that Pop's deposit row. If the claim is short, the Pop pays the remainder from `pop_cash` in the same demand.
+- Holds issuer settlement and fee claims when an issuer binds it as `correspondent_product`. Deposit opening rows are authored on this product.
 - A closed, non-operational or counterparty-disabled custodian fails the payment. The claim does not fall.
 - The shipped default bank is an ordinary vendor. The engine does not special-case its ids.
 
 ### Issuer
 
-- Settlement cash and fee cash are claims at `correspondent_product`. Payment policies pay from those claims by instructing the correspondent.
-- The customer-funds credit still runs only when the rail has paid the issuer. The backing cash of that credit is the issuer's settlement claim.
+- Settlement cash and fee cash are claims at `correspondent_product`. The issuer profile does not declare those deposit containers. Payment policies pay from those claims with `source_claim`, which instructs the correspondent.
+- Customer-funds cash stays at the issuer. The issuer is custodian of those claims.
+- The customer-funds credit still runs only when the rail has paid the issuer. That credit moves cash from the correspondent to the issuer and lowers the settlement claim. A spend moves cash from the issuer to the correspondent and raises the settlement claim.
 
 ---
 

@@ -615,11 +615,13 @@ Stage 5 replaces the Stage 3 asset transfers that name `ctx.pop.own_funds`, and 
 
 - `{ctx.holder}` is the depositor of a context-scoped container. `{ctx.pop}` in a container path is retired.
 - A payment from a claim instructs the custodian. The custodian moves the cash. The claim falls when that movement succeeds. A failed instruction leaves the claim unchanged.
-- `Load`, when the Pop has a custodian: addressed to the custodian; the bank pays the rail from the Pop's deposit row; `sd_load_pop_to_rail` names the bank as debtor. The rail still pays the issuer. The issuer still credits the customer-funds row when that payment is `paid`.
-- `Load`, when the Pop has no custodian: addressed to the rail and paid from `pop_cash`.
+- `Load`, when the Pop has a custodian: addressed to the custodian. The custodian forwards `Load-Funding` to the instrument's `funding_rail_product`. The rail's gates and `fee_funding_rail_load` apply to `Load-Funding`. An accepted banked Load accrues `sd_load_pop_to_rail` with debtor `load_payer`, which resolves to `ctx.origin`. The bank pays `min(unreserved claim, accepted amount)` from the Pop deposit. The Pop pays any remainder from `pop_cash` in the same demand. If claim plus cash cannot cover the demand, the payment fails and neither stock falls. The rail still pays the issuer. The issuer still credits the customer-funds row when that payment is `paid`.
+- `Load`, when the Pop has no custodian: addressed to the rail as `Load` and paid from `pop_cash`. `load_payer` resolves to `ctx.pop`.
+- One rail profile serves both banked and unbanked Pops. `sd_load_pop_to_rail` and `fee_funding_rail_load` trigger on `Load` and on `Load-Funding`.
 - `Withdraw`: unchanged route. A successful rail payment to the Pop credits the bank claim when a custodian is bound, and cash otherwise.
 - `sd_mal_absorb` is paid from own funds, claim first, then cash. When the claim pays, the bank instructs the payment.
-- Issuer fee and settlement payments instruct the correspondent. The cash leaves the correspondent's books.
+- Issuer fee and settlement payments use `source_claim` and instruct the correspondent. The cash leaves the correspondent's books.
+- Customer-funds cash stays at the issuer. When the rail has paid the issuer, the load credit moves cash from the correspondent to the issuer, lowers the settlement claim, and raises the customer-funds row. A spend moves cash from the issuer to the correspondent and raises the settlement claim.
 - Path sinks and the stand-in rail keep cash vaults in this delivery.
 - The retry rule of handoff `88` is unchanged: a failed payable is retried in a later round only when its source balance has risen. For a claim, the source balance is the claim the holder can pay from.
 - Non-payment evaluation still runs after the settlement pass. A penalty is paid with the debtor's fee payment policy, which may now be a claim.

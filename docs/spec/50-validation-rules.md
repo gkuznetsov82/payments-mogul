@@ -247,8 +247,11 @@ Hard errors, binding when handoff `92` is delivered:
 | `E_CASH_SHARE_INVALID` | `cash_share` missing when a custodian is bound; outside `[0, 1]`; or not `1` when no custodian is bound and the field is present with another value. |
 | `E_BALANCE_CONTAINER_INVALID` | Extended: a context-scoped path must contain `{ctx.holder}`. `{ctx.pop}` in a path is rejected. |
 | `E_CORRESPONDENT_UNBOUND` | An issuer instrument has a balance container and does not bind `correspondent_product`. |
-| `E_OPENING_CASH_SHORT` | Extended: the correspondent cash backing an issuer's settlement claim is below the sum of `opening_balance` on links to its instruments. |
-| `E_POP_SETTLEMENT_INVALID` | Extended: when a Pop binds a custodian, `sd_load_pop_to_rail` names that custodian as debtor. |
+| `E_OPENING_CASH_SHORT` | Extended: an instrument's settlement-claim opening amount is below the sum of `opening_balance` on links to that instrument. |
+| `E_CUSTODIAN_CASH_SHORT` | A custodian's opening cash is below the sum of its `deposit_opening_balances[]`. |
+| `E_CLAIM_SOURCE_INVALID` | A payment policy authors both `source_claim` and `source_container_ref`; or `source_claim` names a role that is not a `CustodianProduct`; or names a container that is not a deposit container of that custodian. |
+| `E_POP_SETTLEMENT_INVALID` | Extended: `sd_load_pop_to_rail.debtor_role` is not `load_payer` when any Pop binds a custodian, and not `ctx.pop` when no Pop binds a custodian. |
+| `E_LOAD_FUNDING_UNFORWARDED` | A `CustodianProduct` profile does not forward `Load` as `Load-Funding` to the instrument's funding rail. |
 
 ---
 

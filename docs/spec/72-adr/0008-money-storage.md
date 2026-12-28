@@ -79,6 +79,17 @@ ADR-0007 already parked this topic: money storage, container types, corresponden
 35. **This delivery adds no deposit cadence.** Cash and claims both receive their income share. Cash leaves through `Load` and `MAL`. A later delivery may add explicit deposit and cash-redemption intents.
 36. **The funds-share band stays the check.** Load targets stay Alpha `200` and Beta `120`. If the 80/20 split moves the `2026-02-01` funds share outside `0.22`–`0.28`, the implementer stops and reports the observed sum. Targets are not retuned in this handoff.
 
+### Clarifications after the first implementation stop (2026-12-27)
+
+37. **Deposit containers are declared on the custodian profile.** The issuer does not redeclare them. An issuer payment policy pays a claim with `source_claim` `{custodian_role, container_ref}`, not with a context-scoped `source_container_ref`. `E_CONTEXT_CONTAINER_MISUSE` stays in force for a local context-scoped container.
+38. **A custodian holds one row per holder in each deposit container.** Settlement and fee claims are two containers. The holder of an issuer claim is the issuer instrument `product_id`. The holder of a Pop claim is the `pop_id`.
+39. **Claim opening rows are authored on the custodian** as `deposit_opening_balances[]` with `container_ref`, `holder_id` and `opening_amount`. Correspondent cash opening is authored on the custodian cash container and must be at least the sum of those rows.
+40. **`E_OPENING_CASH_SHORT` compares that instrument's settlement-claim opening amount** to the sum of `opening_balance` on links to that instrument. It does not use the correspondent's whole cash container.
+41. **The rail demand debtor is the reserved token `load_payer`.** It resolves to `ctx.origin` when the Load origin is a `CustodianProduct`, and to `ctx.pop` otherwise. One rail may serve banked and unbanked Pops.
+42. **A banked custodian forwards `Load-Funding` to the instrument's funding rail.** The rail accepts `Load` and `Load-Funding`. `fee_funding_rail_load` and `sd_load_pop_to_rail` trigger on both ids.
+43. **A mixed Load payment pays the claim first.** The bank pays `min(unreserved claim, accepted amount)` from the Pop deposit. The Pop pays the remainder from `pop_cash` in the same demand. If claim plus cash cannot cover the demand, the payment fails and neither stock falls.
+44. **Customer-funds cash stays at the issuer**, because the issuer is custodian of those claims. A load credit moves cash from the correspondent to the issuer and lowers the settlement claim. A spend moves cash from the issuer to the correspondent and raises the settlement claim.
+
 ### Out of scope
 
 - Non-payment consequences (ADR-0007).
@@ -108,4 +119,4 @@ None.
 |---|---|---|---|
 | 1 | Owner review of proposed decisions 5–17 and open questions 1–7 | Project owner | Closed 2026-12-27: decisions accepted with decision 12 withdrawn; questions answered as 18–24 |
 | 2 | Numbered-spec update and first-delivery handoff | Architect | Closed 2026-12-27: chapters updated; handoff `92-money-storage-handoff.md` ready |
-| 3 | Implementation against handoff `92` | Claude | Open |
+| 3 | Implementation against handoff `92` | Claude | Stopped 2026-12-27: clarification requested. Decisions 37–44 answer it. Handoff `92` remains the implementation contract. |
