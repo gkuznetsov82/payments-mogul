@@ -283,6 +283,14 @@ A `product_links[]` / `channel_links[]` entry naming `mal_id` as its vendor fail
 
 ---
 
+## Non-payment consequences (ADR-0007, handoff `91`, delivered 2026-12-27)
+
+- A fee or settlement demand may author `non_payment_sequence` (`NonPaymentStepConfig`): steps `warning`, `penalty`, `disable_tx`, each dated by `date_policy` / `date_offset_days` from the `payment_due_date` of the oldest unpaid invoice, with optional `overdue_amount` (both criteria must hold). Shipped configs and the pipeline fixture author none.
+- `PipelineExecutor._evaluate_non_payment` runs at the end of `run_post_adjudication`. The unpaid aggregate is per `(authoring product, contract, creditor product, debtor)` over unpaid payable invoices whose due date has been reached; penalty invoices (`_OpenPayable.is_penalty`) are never in it. An episode (`_NonPaymentEpisode`) ends when the aggregate is paid.
+- `warning`: one `operator_message_event` `non_payment_warning` per episode, with `text` and `unpaid_aggregate`. `penalty`: a fee invoice `penalty_fee_id`, once per episode or recurring with `continue_while_unpaid`. `disable_tx`: closes the creditor product's gate for the debtor at every evaluation while its conditions hold.
+- **The per-counterparty gate** lives on `GenericProduct` (`disable_tx` / `enable_tx` for the operator, `sequence_disable_tx` / `sequence_lift_tx` for a contract; `disabled_counterparties` in the snapshot). It is not `accepting_transact`. `counterparty_of(ctx)` is the Pop at the root's origin and at the instrument, the issuer of `ctx.instrument` elsewhere. `_evaluate_path` refuses with `COUNTERPARTY_TX_DISABLED` before the product's own ratio; `VendorAgent._route_load` checks the instrument's gate for the Pop.
+- `DisableTx` / `EnableTx` carry `counterparty_id` (a vendor or a Pop). `SimulationEngine.submit_command` answers `accepted: false` (`unknown_product`, `counterparty_required`, `unknown_counterparty`) and does not queue the command; `MAL` is never a valid party. `EnableTx` lifts the gate whoever closed it.
+
 ## Event history (ADR-0006 Stage 2, spec 30/51/52)
 
 - Every stream envelope is `{event, data, seq}`. `seq` starts at `1` per world generation and rises by one per emitted event; `last_event_seq` (in `state_snapshot`, in the snapshot embedded in `world_restarted` and in `GET /snapshot`) is the `seq` of the last event emitted before the snapshot was built, snapshot events' own `seq` not included; `0` while the generation has emitted nothing, so the `world_restarted` snapshot after a reload carries `0` and the `state_snapshot` after it carries the `seq` of `world_restarted`. `SimulationEngine._emit` is the single point that numbers, records and delivers.
@@ -324,15 +332,15 @@ Use `python dev.py [--port 8080]` instead. It watches `engine/` and `configs/`, 
 ```
 engine/
   config/
-    models.py       # Pydantic config schema (v0 + v2 foundations + pipeline + channel links + message patterns + own funds / link funding / balance_container_ref + world.mal + spending_needs / served_needs / coding_table / daily_attrition)
+    models.py       # Pydantic config schema (v0 + v2 foundations + pipeline + channel links + message patterns + own funds / link funding / balance_container_ref + world.mal + spending_needs / served_needs / coding_table / daily_attrition + non_payment_sequence steps)
     loader.py       # YAML load, cross-entity validation (Stage 5: funding settlement demands, rail binding, opening cash, needs served), ADR-0005 static route walk per channel message and per issuer root (Load from the rail)
   agents/
-    product.py      # GenericProduct (instrument: balance reads, issuer-root ratios), RetailPaymentCardPrepaid (holds, friction), SinkProduct, SinkChannelProduct (pattern, open authorizations)
+    product.py      # GenericProduct (instrument: balance reads, issuer-root ratios, per-counterparty gate of ADR-0007), RetailPaymentCardPrepaid (holds, friction), SinkProduct, SinkChannelProduct (pattern, open authorizations)
     vendor.py       # VendorAgent (mesa.Agent) — gates, hands Pop roots (channel- and issuer-directed) to the executor, Transact() submits due clearings
     pop.py          # GenericPop (mesa.Agent), ActionOutcome — own funds (built-in container), income, Onboard/Load/Spend/Return/Withdraw, spending needs, share-of-wallet split, attrition, MAL pass
     mal.py          # MarketAtLarge (mesa.Agent) — the built-in MAL terminal sink: absorbed counters in total and per Pop, sink container, no gates, no draw
   pipeline/
-    executor.py     # PipelineExecutor — route_root / route_clearing (ADR-0005), stages, transfer endpoints (containers, Pop rows), built-in Pop / MAL containers and policies, demand-triggered follow-ups, repeating settlement pass, invoices, autopay, tick totals
+    executor.py     # PipelineExecutor — route_root / route_clearing (ADR-0005), stages, transfer endpoints (containers, Pop rows), built-in Pop / MAL containers and policies, demand-triggered follow-ups, repeating settlement pass, invoices, autopay, tick totals, non-payment sequences after the pass (warning, penalty invoice, disable_tx)
     intents.py      # TransactionIntent, IntentContext (message_kind, root_tick_id, need fields, mcc / threeds_rate)
     role_resolver.py# bound roles + ctx.* context references ({ctx.pop} placeholder, ctx.pop party), path expansion
     balances.py     # ContainerBalanceStore keyed (product_id, container_ref, pop_id)
@@ -364,7 +372,8 @@ tests/
   test_message_patterns.py (handoff 78 criteria 1–24),
   test_funding_and_balances.py (handoff 79 criteria 1–28),
   test_market_at_large.py (handoff 80, the MAL contracts that survive Stage 5),
-  test_share_of_wallet.py (handoff 81 criteria 1–36), test_world_builder.py, test_tui.py
+  test_share_of_wallet.py (handoff 81 criteria 1–36),
+  test_non_payment_consequences.py (handoff 91 criteria 1–11), test_world_builder.py, test_tui.py
 ```
 
 ---
@@ -396,5 +405,5 @@ Current ADRs:
 - `0004` — Pause completes the current tick; intake freeze removed
 - `0005` — Channel-directed spend and scheme-mediated routing. Closed 2026-12-27 after handoffs `88` and `89`. Pops spend at channels; spend reaches the issuer via acquirer, scheme and processor. Replaces the pop→issuer transact path in place, with no schema gate. Delivered in five stages, strictly in order, one handoff each under `docs/spec/`: `77-channel-routing-stage1-handoff.md` (delivered), `78-message-patterns-stage2-handoff.md` (delivered), `79-funding-and-balances-stage3-handoff.md` (delivered), `80-market-at-large-stage4-handoff.md` (`MAL` = Market At Large; delivered), `81-share-of-wallet-stage5-handoff.md` (delivered). Flood remediation `88` and load cadence `89` are delivered.
 - `0006` — Bounded client history and server event history. Closed 2026-12-27 after handoff `84`. The TUI holds a window of recent ticks (Stage 1 default `7`; from Stage 2 the default comes from `debug_history_default_ticks`, `--history-ticks` override) and keeps balances and totals whatever the depth; the server keeps `debug_history_max_ticks` ticks of stream events and serves them through `GET /history/events`. No client-side database. Delivered in three stages, in order, one handoff each under `docs/spec/`: `82-tui-bounded-history-stage1-handoff.md` (delivered 2026-12-27, `05b800c`), `83-event-history-store-stage2-handoff.md` (delivered 2026-12-27, `195b834`, clarification `95f3f27`), `84-tui-history-browse-stage3-handoff.md` (delivered 2026-12-27, `30fde73`, client only). The owner reviewed decisions 6–16 on 2026-12-25. Open questions 1–5 stay outside this close. Handoff `90` (TUI section layout) is delivered in the same commit as `82`.
-- `0007` — Non-payment consequences. Accepted 2026-12-27. The creditor authors a sequence of warning, penalty and disable_tx on each fee and settlement-demand contract. Handoff `91-non-payment-consequences-handoff.md` is ready. Money storage stays in ADR-0008.
+- `0007` — Non-payment consequences. Accepted 2026-12-27. The creditor authors a sequence of warning, penalty and disable_tx on each fee and settlement-demand contract. Handoff `91-non-payment-consequences-handoff.md` is delivered (2026-12-27). Money storage stays in ADR-0008.
 - `0008` — Money storage. Accepted 2026-12-27. Generalizes the existing claim that a Pop has money at the provider into cash-in-hand versus a claim on a custodian, for every agent. Proto-Bank is a default vendor, not a built-in singleton. No handoff is ready. Numbered chapters stay unchanged until that handoff.

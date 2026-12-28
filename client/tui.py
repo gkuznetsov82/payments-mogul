@@ -340,7 +340,7 @@ class MogulApp(App):
         height: 3;
         margin: 0 0 1 0;
     }
-    #agent-target-select {
+    #agent-target-select, #counterparty-select {
         margin: 0 0 1 0;
     }
     .obligations-controls-row, .obligations-actions-row,
@@ -550,6 +550,11 @@ class MogulApp(App):
         # Populated from snapshot as (vendor_id, product_id) pairs become known.
         self._agent_targets: list[tuple[str, str, str]] = []  # (vendor_id, product_id, label)
         self._selected_target_key: str = SCOPE_NONE
+        # Spec 60 §World / Controls (ADR-0007): the counterparty of DisableTx /
+        # EnableTx, one vendor or one Pop from the snapshot. No default: the
+        # two buttons stay disabled until the operator picks one.
+        self._counterparties: list[tuple[str, str]] = []  # (id, label)
+        self._selected_counterparty: str = SCOPE_NONE
         # Books (ledger) + Accounts (value container) running totals, keyed
         # "product_id::path". Spec 60 §Stage 3, "State from the snapshot":
         # Books totals come from the snapshot's `ledgers[]` and Accounts
@@ -796,6 +801,23 @@ class MogulApp(App):
                                 with Horizontal(classes="agent-controls-row"):
                                     yield Button("Open TX", id="btn-open-tx")
                                     yield Button("Close TX", id="btn-close-tx", variant="error")
+                                # Spec 60 §World / Controls (ADR-0007): the
+                                # target above is the creditor product; this
+                                # selector names the one counterparty.
+                                yield Label("── Counterparty gate (DisableTx / EnableTx) ──",
+                                            classes="section-label")
+                                yield Select(
+                                    options=[("(no counterparty)", SCOPE_NONE)],
+                                    prompt="Select counterparty",
+                                    id="counterparty-select",
+                                    allow_blank=False,
+                                )
+                                with Horizontal(classes="agent-controls-row"):
+                                    yield Button("Enable TX for counterparty",
+                                                 id="btn-enable-tx", disabled=True)
+                                    yield Button("Disable TX for counterparty",
+                                                 id="btn-disable-tx", variant="error",
+                                                 disabled=True)
             with TabPane("Pipeline [F2]", id="tab-pipeline"):
                 with Vertical(classes="tab-pane-content"):
                     yield self._history_row(
@@ -1824,9 +1846,11 @@ class MogulApp(App):
             cid = str(data.get("command_id", ""))[:8]
             accepted = data.get("accepted")
             color = "green" if accepted else "red"
+            reason = data.get("rejection_reason")
             return "event-log", (
                 f"[{color}]command_ack[/] {_e(cid)}... accepted={_e(accepted)} "
-                f"target_tick={_e(data.get('target_tick'))}")
+                f"target_tick={_e(data.get('target_tick'))}"
+                + (f" reason={_e(reason)}" if reason else ""))
         if event_type == "action_outcome":
             atype = data.get("action_type")
             s = data.get("status")
@@ -2287,6 +2311,7 @@ class MogulApp(App):
         # Agent-controls target list — rebuild from snapshot so reloads pick up
         # new vendor/product shape (spec 51 §Agent controls requires explicit target).
         self._refresh_agent_targets(snap)
+        self._refresh_counterparties(snap)
         # v4 Obligations/Messages views reuse the same vendor roster.
         self._refresh_agent_selectors(snap)
         # Spec 60 §Scope selectors: built from the snapshot.
@@ -2487,6 +2512,10 @@ class MogulApp(App):
             line += f"  customer_balance={self._fmt_amount(pdata['customer_balance_amount'])}"
         if "held_amount" in pdata:
             line += f"  held={self._fmt_amount(pdata['held_amount'])}"
+        # Spec 52 §Non-payment consequences: counterparties whose gate is closed.
+        if pdata.get("disabled_counterparties"):
+            line += ("  [red]tx_disabled_for=" +
+                     _e(",".join(str(c) for c in pdata["disabled_counterparties"])) + "[/]")
         return line
 
     def _render_world_agents(self) -> None:
@@ -2807,6 +2836,44 @@ class MogulApp(App):
             self._selected_target_key = options[0][1]
         select.value = self._selected_target_key
 
+    def _refresh_counterparties(self, snap: dict) -> None:
+        """Spec 60 §World / Controls: the counterparty options are every
+        vendor and every Pop of the snapshot. `MAL` is not an option."""
+        options: list[tuple[str, str]] = []
+        for vid, vdata in sorted((snap.get("vendors") or {}).items()):
+            options.append((vid, f"vendor · {vdata.get('vendor_label', vid)}"))
+        for pid, pdata in sorted((snap.get("pops") or {}).items()):
+            options.append((pid, f"pop · {pdata.get('pop_label', pid)}"))
+        if options != self._counterparties:
+            self._counterparties = options
+            try:
+                select = self.query_one("#counterparty-select", Select)
+            except Exception:
+                return
+            select.set_options([("(no counterparty)", SCOPE_NONE)]
+                               + [(label, cid) for cid, label in options])
+            if self._selected_counterparty not in {cid for cid, _ in options}:
+                self._selected_counterparty = SCOPE_NONE
+            select.value = self._selected_counterparty
+        self._update_counterparty_buttons()
+
+    def _resolve_counterparty(self) -> str | None:
+        val = self._selected_counterparty
+        if not val or val == SCOPE_NONE or val not in {cid for cid, _ in self._counterparties}:
+            return None
+        return val
+
+    def _update_counterparty_buttons(self) -> None:
+        """DisableTx / EnableTx stay disabled until both the creditor product
+        and the counterparty are selected."""
+        vid, pid = self._resolve_target()
+        ready = vid is not None and pid is not None and self._resolve_counterparty() is not None
+        for bid in ("btn-enable-tx", "btn-disable-tx"):
+            try:
+                self.query_one(f"#{bid}", Button).disabled = not ready
+            except Exception:
+                pass
+
     def _resolve_target(self) -> tuple[str | None, str | None]:
         """Return (vendor_id, product_id) for the currently-selected target, or (None, None)."""
         try:
@@ -2905,6 +2972,10 @@ class MogulApp(App):
         sid = event.select.id
         if sid == "agent-target-select":
             self._selected_target_key = event.value  # type: ignore[assignment]
+            self._update_counterparty_buttons()
+        elif sid == "counterparty-select":
+            self._selected_counterparty = event.value  # type: ignore[assignment]
+            self._update_counterparty_buttons()
         elif sid in ("obligations-agent-select",
                       "obligations-role-select",
                       "obligations-queue-select"):
@@ -3622,6 +3693,25 @@ class MogulApp(App):
                     "command_type": ctype,
                     "vendor_id": vid,
                     "product_id": pid,
+                })
+            elif bid in ("btn-disable-tx", "btn-enable-tx"):
+                # Spec 60 §World / Controls (ADR-0007): one creditor product
+                # and one counterparty, both explicit.
+                ctype = "DisableTx" if bid == "btn-disable-tx" else "EnableTx"
+                vid, pid = self._resolve_target()
+                counterparty = self._resolve_counterparty()
+                if vid is None or pid is None or counterparty is None:
+                    self._log_line(
+                        f"[red]{ctype}[/] rejected locally: "
+                        "select a creditor product and a counterparty"
+                    )
+                    return
+                await self._http.post("/command", json={
+                    "command_id": str(uuid.uuid4()),
+                    "command_type": ctype,
+                    "vendor_id": vid,
+                    "product_id": pid,
+                    "counterparty_id": counterparty,
                 })
         except httpx.RequestError as exc:
             self._log_line(f"[red]HTTP error: {_e(exc)}[/]")

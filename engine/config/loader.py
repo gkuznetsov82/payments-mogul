@@ -172,6 +172,9 @@ def load_config_from_string(raw: str) -> tuple[PrototypeConfig, list[ConfigWarni
     # ADR-0005 channel-directed spend validation set (spec 50).
     _validate_channel_directed(cfg, collected)
 
+    # ADR-0007 non-payment consequences (spec 50), cross-entity part.
+    _validate_non_payment(cfg)
+
     return cfg, collected
 
 
@@ -1156,6 +1159,31 @@ class _RouteWalker:
             for ref in (rule.source_container_ref, rule.destination_container_ref):
                 if ref in container_paths:
                     check_path(container_paths[ref], f"asset_transfer_rules[{rule.trigger_id}] container '{ref}'")
+
+
+def _validate_non_payment(cfg: PrototypeConfig) -> None:
+    """Spec 40 §Non-payment consequences: a penalty step's
+    `fixed_amount.currency` is the world's `money.default_currency` when that
+    is set. The step contract itself is validated on the model."""
+    if cfg.pipeline is None or cfg.money is None or not cfg.money.default_currency:
+        return
+    default = cfg.money.default_currency
+    for prof in cfg.pipeline.pipeline_profiles:
+        contracts = [(f.fee_id, f.non_payment_sequence)
+                     for seq in prof.fee_sequences for f in seq.fees]
+        contracts += [(d.settlement_demand_id, d.non_payment_sequence)
+                      for seq in prof.settlement_demand_sequences
+                      for d in seq.settlement_demands]
+        for contract_id, sequence in contracts:
+            for step in sequence or []:
+                if step.fixed_amount is not None and step.fixed_amount.currency != default:
+                    raise ConfigValidationError(
+                        "E_NON_PAYMENT_PENALTY_INVALID",
+                        f"Profile '{prof.pipeline_profile_id}' contract '{contract_id}' penalty "
+                        f"'{step.penalty_fee_id}': fixed_amount.currency "
+                        f"'{step.fixed_amount.currency}' is not money.default_currency '{default}'",
+                        "pipeline.pipeline_profiles[].non_payment_sequence[].fixed_amount.currency",
+                    )
 
 
 def _extract_code(msg: str) -> str:

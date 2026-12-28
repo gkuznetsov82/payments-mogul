@@ -5,6 +5,7 @@ from __future__ import annotations
 import mesa
 
 from engine.agents.product import (
+    REASON_COUNTERPARTY_TX_DISABLED,
     REASON_NO_BALANCE_CONTAINER,
     GenericProduct,
     OnboardDecisionResult,
@@ -218,6 +219,12 @@ class VendorAgent(mesa.Agent):
         if not inst_product.has_balance_container:
             return TransactDecisionResult.rejected(
                 requested_txn_count, requested_total_amount, REASON_NO_BALANCE_CONTAINER)
+        # Spec 31 §Non-payment consequences: at the instrument the counterparty
+        # of a `Load` is the Pop; an instrument that has closed its gate for
+        # the Pop does not take the load.
+        if inst_product.is_tx_disabled(pop_id):
+            return TransactDecisionResult.rejected(
+                requested_txn_count, requested_total_amount, REASON_COUNTERPARTY_TX_DISABLED)
         ctx = IntentContext(
             root_kind="Load",
             pop_id=pop_id,

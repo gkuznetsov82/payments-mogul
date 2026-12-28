@@ -6,6 +6,143 @@ a stage is not delivered while any audit check fails.
 
 ---
 
+## Non-payment consequences, ADR-0007 (handoff 91)
+
+**Handoff:** `docs/spec/91-non-payment-consequences-handoff.md` (ADR-0007 decisions 1–17;
+spec 31, 33, 52 §Non-payment consequences; spec 40 fee and settlement-demand
+`non_payment_sequence`; spec 50 §Non-payment consequences validation set; spec 51
+§Example prototype commands; spec 60 §World / Controls).
+**Delivered:** 2026-12-27 (`engine/config/models.py`, `engine/config/loader.py`,
+`engine/agents/product.py`, `engine/agents/vendor.py`, `engine/pipeline/executor.py`,
+`engine/simulation/engine.py`, `engine/api/server.py`, `engine/world_builder/analyze.py`,
+`client/tui.py`, `tests/test_non_payment_consequences.py`, `tests/test_tui.py`).
+
+### What changed
+
+- **`non_payment_sequence`** is optional on every fee and every settlement
+  demand (`NonPaymentStepConfig`). A step has `event_type` (`warning`,
+  `penalty`, `disable_tx`), `date_policy` / `date_offset_days` counted from
+  `payment_due_date`, `text`, and optional `overdue_amount`. A penalty step
+  adds `penalty_fee_id`, `amount_percentage` and / or `fixed_amount`, and
+  optionally `continue_while_unpaid` with `recurrence_date_policy`,
+  `recurrence_date_offset_days` and `recurrence_anchor`. A contract that
+  omits the sequence has no non-payment consequences. The shipped configs
+  and the pipeline fixture author none, and their trajectories are unchanged.
+- **Evaluation** (`PipelineExecutor._evaluate_non_payment`) runs at the end
+  of `run_post_adjudication`, after the settlement pass, so a payment that
+  landed in the tick is counted first. Contracts are taken in order of
+  `(product_id, contract id)`, debtors in id order, steps in authored order.
+  The unpaid aggregate is the sum of the contract's unpaid payable invoices
+  whose `payment_due_date` has been reached, per creditor product and
+  debtor. A step fires when its date, counted from the due date of the
+  oldest of those invoices, has been reached and, if it authors
+  `overdue_amount`, the aggregate is above it.
+- **`warning`** emits one `operator_message_event` (`message_type`
+  `non_payment_warning`, severity `warning`) per unpaid episode. `body` and
+  `text` carry the authored text; `unpaid_aggregate` is a money object; the
+  message also names the creditor agent and product, the debtor, the
+  contract id and the oldest unpaid invoice. An episode ends when the
+  aggregate is paid; a later episode may warn again.
+- **`penalty`** issues one fee invoice (`fee_id` = `penalty_fee_id`) from the
+  creditor to the debtor for `amount_percentage` of the aggregate,
+  `fixed_amount`, or their sum. It is issued on the fire date, due by the
+  originating contract's payment-due policy, and paid by the debtor's fee
+  payment policy like any fee invoice. It is outside every unpaid aggregate
+  and starts or advances no sequence. With `continue_while_unpaid` it fires
+  again on its recurrence date while the originating aggregate is unpaid;
+  otherwise once per episode.
+- **`disable_tx`** closes the creditor product's gate for that debtor. The
+  gate is new product state (`GenericProduct.disabled_counterparties`),
+  apart from `accepting_transact`, which nothing here changes. A product
+  whose gate is closed for the counterparty of an intent refuses it with
+  `COUNTERPARTY_TX_DISABLED` (`PipelineExecutor._evaluate_path`, before the
+  product's own ratio, so no draw is made). A clearing refused this way
+  stays open and is retried, like one stopped by any gate. Paying the
+  aggregate lifts the closure that contract made. While the step's
+  conditions hold it closes the gate at every evaluation, so a gate lifted
+  by `EnableTx` is closed again after that tick's settlement pass.
+- **`DisableTx` / `EnableTx`** (`POST /command` with `counterparty_id`, and
+  the TUI) close and lift the same gate for one counterparty, with the
+  intake-window timing of the other agent commands. `EnableTx` lifts the
+  gate whoever closed it. An operator `DisableTx` is lifted only by
+  `EnableTx`. A command whose product is unknown, whose counterparty is
+  missing, or whose counterparty is not a vendor or a Pop (`MAL` included)
+  is answered `accepted: false` with `rejection_reason` `unknown_product`,
+  `counterparty_required` or `unknown_counterparty`, and is not queued.
+- **Snapshot.** Every product entry carries `disabled_counterparties`, sorted,
+  empty when none.
+- **Validation.** `E_NON_PAYMENT_EVENT_TYPE_INVALID`,
+  `E_NON_PAYMENT_STEP_INVALID`, `E_NON_PAYMENT_PENALTY_INVALID` and
+  `E_NON_PAYMENT_PENALTY_ID_INVALID`, as in spec 50. A penalty
+  `fixed_amount.currency` other than `money.default_currency` is
+  `E_NON_PAYMENT_PENALTY_INVALID`.
+- **TUI** (spec 60 §World / Controls). A second selector lists every vendor
+  and Pop of the snapshot, never `MAL`, with no default. **Enable TX for
+  counterparty** and **Disable TX for counterparty** stay disabled until a
+  creditor product and a counterparty are both selected. A product row in
+  World / Agents shows `tx_disabled_for=` when its gate is closed for
+  someone. A rejected `command_ack` shows its reason in the log.
+- **World Builder.** `validate`, `normalize` and `analyze` accept the new
+  fields; a fee or demand node carries `non_payment_sequence` when the
+  contract authors one.
+
+### Implementation choices worth knowing
+
+These are the readings taken where the chapters leave room. Each is one rule
+applied to every contract; none names a party or a product.
+
+- **Which invoices are in the aggregate.** Only unpaid invoices whose
+  `payment_due_date` has been reached. An invoice that is issued and not yet
+  due is not owed late, so it neither starts an episode nor keeps one open.
+  Without this a contract that accrues every tick with a later due date
+  would never see its aggregate paid, and decision 6 could not lift a
+  `disable_tx`.
+- **Counterparty of an intent.** At the product the Pop addresses (the root's
+  origin) and at the instrument, the counterparty is the Pop. At every other
+  product of the route it is the issuer of `ctx.instrument`. This gives the
+  cases spec 31 lists (scheme, processor, funding rail on `Load` and on the
+  `Withdraw` leg, the instrument) and also covers the products it does not
+  list: at a channel the counterparty is the Pop, at an acquirer the issuer.
+- **`Load` at the instrument.** A `Load` is addressed to the rail and need
+  not route through the instrument, so an instrument that has closed its
+  gate for the Pop refuses the `Load` before it reaches the rail, beside the
+  decision 46 checks (`VendorAgent._route_load`).
+- **Which product's gate closes.** The creditor product of the unpaid
+  invoices: the fee's beneficiary product, or the demand's creditor product
+  (the authoring product when the creditor role names only the authoring
+  agent). A `disable_tx` step whose creditor is a Pop has no product gate
+  and closes nothing; its warnings and penalties still fire.
+- **Netted demand invoices.** An invoice that nets several demand ids counts
+  toward a demand contract when one of its components is that demand and
+  the invoice's creditor is that component's creditor. Its residual is the
+  netted amount.
+- **Recurrence anchored on `payment_due_date`.** The recurrence policy is
+  applied repeatedly from the due date of the oldest unpaid invoice; the
+  penalty fires on the next date of that series after its last fire.
+  Anchored on `previous_fire`, the policy is counted from the last fire. A
+  penalty fires at most once per tick, and a recurrence also needs the
+  step's `overdue_amount`, when authored, to hold.
+- **Root reason.** The refusing product's leg carries
+  `COUNTERPARTY_TX_DISABLED`; the root carries it in the existing
+  `SYNC_SUBDEP_FAILED:<reason>` form when the refusal is below the origin.
+- **A penalty is an invoice only.** No `fee_accrual` event precedes it.
+- **No event for `disable_tx`.** Spec 52 defines none; the closure is
+  visible in the snapshot and in the refused intents.
+
+### Agency Boundary Audit (ADR-0003)
+
+| # | Check | Result | Evidence |
+|---|---|---|---|
+| 1 | **Static boundary**: no pipeline module contains intent-generation behavior rules. | Pass | The executor adds a gate check on intents Pops emitted, invoices and messages. It creates no intent. |
+| 2 | **Contract**: Pop contract sections remain the sole authority for intent generation. | Pass | `engine/agents/pop.py` is unchanged. A Pop still emits the same roots; a closed gate refuses them on the route. |
+| 3 | **Config**: behavior-generation knobs sit under Pop config; pipeline config carries no behavior coefficients. | Pass | `non_payment_sequence` is a creditor's contract term on a fee or demand (dates, amounts, text). It generates no demand for spend. |
+| 4 | **Test**: tests demonstrate Pop-originated intent generation and pipeline non-generation. | Pass | Existing suites unchanged and green; `tests/test_non_payment_consequences.py` covers criteria 1–11 and shows refused roots are Pop roots and clearings of Pop roots. |
+| 5 | **Regression**: no new event implies pipeline-authored economic intent creation. | Pass | No new event type. `non_payment_warning` is an `operator_message_event`; a penalty is an `invoice_transaction_event` of category `fee`. |
+
+Full suite at delivery: 518 engine and API tests passed (48 new in `tests/test_non_payment_consequences.py`). `tests/test_tui.py` has 110 tests (one new, `test_h91_*`); in two full runs of the file 108 passed and 2 failed: `test_h84_older_and_live_are_keyboard_reachable_and_the_run_strip_is_unchanged` and `test_tui_reconnect_never_creates_second_stream_or_loop`. Both pass when run on their own. The first also fails in a full run of the file on the commit before this change (focus lands on the neighbouring control), so it is a timing fault of those tests under a long run, not of this handoff; the second did not fail in that one baseline run, so its cause is not established. They are left as they are.
+
+---
+
 ## TUI history from the server, ADR-0006 Stage 3 (handoff 84)
 
 **Handoff:** `docs/spec/84-tui-history-browse-stage3-handoff.md` (ADR-0006 decisions 14–16;

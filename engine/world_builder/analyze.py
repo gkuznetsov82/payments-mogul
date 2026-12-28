@@ -813,6 +813,9 @@ def _build_pipeline_view(profile: dict[str, Any]) -> PipelineView:
                     "count_cost": fee.get("count_cost"),
                     "non_payable_statement": fee.get("non_payable_statement"),
                     "sequence_id": seq.get("sequence_id"),
+                    # ADR-0007: present only when the contract authors one.
+                    **({"non_payment_sequence": fee["non_payment_sequence"]}
+                       if fee.get("non_payment_sequence") else {}),
                 },
             ))
             for tid in (fee.get("trigger_ids") or []):
@@ -870,6 +873,8 @@ def _build_pipeline_view(profile: dict[str, Any]) -> PipelineView:
                     "amount_percentage": demand.get("amount_percentage"),
                     "formula_ref": demand.get("formula_ref"),
                     "sequence_id": seq.get("sequence_id"),
+                    **({"non_payment_sequence": demand["non_payment_sequence"]}
+                       if demand.get("non_payment_sequence") else {}),
                 },
             ))
             for tid in (demand.get("trigger_ids") or []):

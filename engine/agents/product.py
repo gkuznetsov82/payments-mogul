@@ -62,6 +62,8 @@ REASON_UNSUPPORTED_ROOT_INTENT = "UNSUPPORTED_ROOT_INTENT"
 # Spec 50 §Stage 3 runtime reason codes.
 REASON_INSUFFICIENT_BALANCE = "INSUFFICIENT_BALANCE"
 REASON_NO_BALANCE_CONTAINER = "NO_BALANCE_CONTAINER"
+# ADR-0007: the product has closed its gate for the counterparty of the intent.
+REASON_COUNTERPARTY_TX_DISABLED = "COUNTERPARTY_TX_DISABLED"
 
 SINGLE_MESSAGE = "single_message"
 DUAL_MESSAGE = "dual_message"
@@ -162,6 +164,12 @@ class GenericProduct:
         self.balance_container_ref: Optional[str] = cfg.balance_container_ref
         self._balance_store = None
         self._amount_scale_dp: int = 2
+        # ADR-0007 per-counterparty gate (spec 31 §Non-payment consequences).
+        # A counterparty is closed by the operator (`DisableTx`), by one or
+        # more non-payment sequences, or both. `accepting_transact` is a
+        # separate gate and is never changed from here.
+        self._tx_disabled_by_operator: set[str] = set()
+        self._tx_disabled_by_sequence: dict[str, set[tuple]] = {}
 
     # Control methods — applied during tick_user_inputs_processed
     def close_onboarding(self) -> None:
@@ -179,6 +187,56 @@ class GenericProduct:
     @property
     def key(self) -> tuple[str, str]:
         return (self.owner_vendor_id, self.product_id)
+
+    # ------------------------------------------------------------------ counterparty gate (ADR-0007)
+
+    def disable_tx(self, counterparty_id: str) -> None:
+        """`DisableTx`: the operator closes the gate for one counterparty."""
+        self._tx_disabled_by_operator.add(counterparty_id)
+
+    def enable_tx(self, counterparty_id: str) -> None:
+        """`EnableTx`: lifts the gate for one counterparty, whoever closed it
+        (ADR-0007 decision 13). A sequence whose conditions still hold closes
+        it again at its next evaluation."""
+        self._tx_disabled_by_operator.discard(counterparty_id)
+        self._tx_disabled_by_sequence.pop(counterparty_id, None)
+
+    def sequence_disable_tx(self, counterparty_id: str, contract_key: tuple) -> None:
+        """A `disable_tx` step of the contract `contract_key` fired."""
+        self._tx_disabled_by_sequence.setdefault(counterparty_id, set()).add(contract_key)
+
+    def sequence_lift_tx(self, counterparty_id: str, contract_key: tuple) -> None:
+        """The unpaid aggregate of `contract_key` was paid (ADR-0007 decision
+        6). An operator `DisableTx` and other contracts' closures stay."""
+        closers = self._tx_disabled_by_sequence.get(counterparty_id)
+        if closers is None:
+            return
+        closers.discard(contract_key)
+        if not closers:
+            del self._tx_disabled_by_sequence[counterparty_id]
+
+    def is_tx_disabled(self, counterparty_id: Optional[str]) -> bool:
+        return bool(counterparty_id) and (
+            counterparty_id in self._tx_disabled_by_operator
+            or counterparty_id in self._tx_disabled_by_sequence)
+
+    @property
+    def disabled_counterparties(self) -> list[str]:
+        return sorted(self._tx_disabled_by_operator | set(self._tx_disabled_by_sequence))
+
+    def counterparty_of(self, ctx: IntentContext) -> str:
+        """Spec 31 §Non-payment consequences: the party this product serves
+        when it handles an intent. The Pop, at the product the Pop addresses
+        (the root's origin) and at the instrument it pays with; the issuer of
+        the instrument at every other product of the route."""
+        if self.key in (ctx.origin, ctx.instrument):
+            return ctx.pop_id
+        return ctx.instrument_vendor_id
+
+    def counterparty_gate_reason(self, ctx: IntentContext) -> Optional[str]:
+        if self.is_tx_disabled(self.counterparty_of(ctx)):
+            return REASON_COUNTERPARTY_TX_DISABLED
+        return None
 
     # ------------------------------------------------------------------ balances (Stage 3)
 
@@ -340,6 +398,9 @@ class GenericProduct:
             "successful_transact_amount": round_amount(self.successful_transact_amount, amount_scale_dp, amount_mode),
             "authorized_transact_count": round_count(self.authorized_transact_count, count_mode),
             "authorized_transact_amount": round_amount(self.authorized_transact_amount, amount_scale_dp, amount_mode),
+            # Spec 52 §Non-payment consequences: counterparty ids whose gate
+            # is closed on this product; empty when none.
+            "disabled_counterparties": self.disabled_counterparties,
         }
         if self.is_instrument:
             # Spec 52 §Stage 3: total customer balance over Pops.

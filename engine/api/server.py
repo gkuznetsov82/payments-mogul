@@ -92,9 +92,12 @@ def get_engine() -> SimulationEngine:
 
 class CommandRequest(BaseModel):
     command_id: Optional[str] = None
-    command_type: str      # OpenOnboarding | CloseOnboarding | OpenTransacting | CloseTransacting
+    # OpenOnboarding | CloseOnboarding | OpenTransacting | CloseTransacting
+    # | DisableTx | EnableTx (ADR-0007, with counterparty_id).
+    command_type: str
     vendor_id: str
     product_id: str
+    counterparty_id: Optional[str] = None
 
 
 class SpeedRequest(BaseModel):
@@ -259,8 +262,10 @@ async def submit_command(req: CommandRequest):
         command_type=req.command_type,
         vendor_id=req.vendor_id,
         product_id=req.product_id,
+        counterparty_id=req.counterparty_id,
     )
-    valid_types = {"OpenOnboarding", "CloseOnboarding", "OpenTransacting", "CloseTransacting"}
+    valid_types = {"OpenOnboarding", "CloseOnboarding", "OpenTransacting", "CloseTransacting",
+                   "DisableTx", "EnableTx"}
     if cmd.command_type not in valid_types:
         raise HTTPException(400, f"Unknown command_type: {cmd.command_type}")
     ack = await engine.submit_command(cmd)

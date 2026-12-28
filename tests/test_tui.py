@@ -3753,6 +3753,80 @@ async def test_h90_world_summary_and_controls_sub_tabs():
 
 
 @pytest.mark.asyncio
+async def test_h91_controls_disable_and_enable_tx_for_one_counterparty():
+    """Handoff 91 criterion 9 (spec 60 §World / Controls): a second selector
+    names the counterparty, one vendor or one Pop from the snapshot, never
+    `MAL`; DisableTx / EnableTx stay disabled until the creditor product and
+    the counterparty are both selected, and the command carries all three
+    ids. A product row shows the counterparties whose gate is closed."""
+    from textual.widgets import Button
+
+    posted: list[tuple[str, dict]] = []
+
+    class _FakeHttp:
+        async def post(self, path, json=None, **kwargs):
+            posted.append((path, json or {}))
+            return _FakeResponse(200, {"accepted": True})
+
+        async def get(self, path, **kwargs):
+            return _FakeResponse(404)
+
+        async def aclose(self):
+            pass
+
+    app = MogulApp(base_url="http://127.0.0.1:0")
+    app._http = _FakeHttp()
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        app.query_one("#world-subtabs", _Tabs).active = "world-controls"
+        await pilot.pause()
+        disable = app.query_one("#btn-disable-tx", Button)
+        enable = app.query_one("#btn-enable-tx", Button)
+        assert disable.disabled and enable.disabled, "no snapshot: nothing is selected"
+        snap = _h_world_snapshot(2)
+        snap["vendors"]["issuer_alpha"]["products"]["card_alpha"]["disabled_counterparties"] = \
+            ["pop_south"]
+        _tick(app, 2, _ev_outcome(2), snapshot=snap)
+        await pilot.pause()
+        select = app.query_one("#counterparty-select", _Select)
+        values = [v for _, v in select._options]
+        assert values == ["__none__", "issuer_alpha", "issuer_beta", "merchants",
+                          "pop_north", "pop_south"]
+        assert snap["mal"]["mal_id"] not in values
+        # The creditor product has a default; the counterparty has none.
+        assert app._resolve_target() != (None, None)
+        assert disable.disabled and enable.disabled
+        select.value = "issuer_beta"
+        await pilot.pause()
+        assert not disable.disabled and not enable.disabled
+        app.query_one("#agent-target-select", _Select).value = "merchants::shop_channel"
+        await pilot.pause()
+        disable.press()
+        await pilot.pause()
+        assert posted[-1] == ("/command", {
+            "command_id": posted[-1][1]["command_id"], "command_type": "DisableTx",
+            "vendor_id": "merchants", "product_id": "shop_channel",
+            "counterparty_id": "issuer_beta"})
+        select.value = "pop_north"
+        await pilot.pause()
+        enable.press()
+        await pilot.pause()
+        assert (posted[-1][1]["command_type"], posted[-1][1]["counterparty_id"]) == \
+            ("EnableTx", "pop_north")
+        assert len(posted) == 2
+        # Back to no counterparty: disabled again, nothing is sent.
+        select.value = "__none__"
+        await pilot.pause()
+        assert disable.disabled and enable.disabled
+        # World / Agents shows the closed gate on the product row.
+        app._scope["world-agent"] = "issuer_alpha"
+        app._render_world_agents()
+        await pilot.pause()
+        text = str(app.query_one("#vendor-info", _Static).render())
+        assert "tx_disabled_for=pop_south" in text
+
+
+@pytest.mark.asyncio
 async def test_h90_books_and_accounts_scope_selectors_list_all_and_products():
     """Handoff 90 criterion 9: on Books / Ledgers and Accounts / Balances the
     selector lists `All` and every product; the default is the first product

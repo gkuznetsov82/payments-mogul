@@ -1191,6 +1191,174 @@ class FeeAmountInput(BaseModel):
         return v
 
 
+# =============================================================================
+# Non-payment consequences (ADR-0007, spec 40 fee / settlement-demand
+# `non_payment_sequence`, spec 50 §Non-payment consequences validation set).
+# =============================================================================
+
+
+NON_PAYMENT_EVENT_TYPES = ("warning", "penalty", "disable_tx")
+NON_PAYMENT_RECURRENCE_ANCHORS = ("previous_fire", "payment_due_date")
+_NON_PAYMENT_PENALTY_FIELDS = (
+    "penalty_fee_id", "amount_percentage", "fixed_amount", "continue_while_unpaid",
+    "recurrence_date_policy", "recurrence_date_offset_days", "recurrence_anchor",
+)
+_NON_PAYMENT_RECURRENCE_FIELDS = (
+    "recurrence_date_policy", "recurrence_date_offset_days", "recurrence_anchor",
+)
+
+
+def _is_number(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _is_offset(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+class NonPaymentStepConfig(BaseModel):
+    """One step of a creditor-authored non-payment sequence (ADR-0007).
+
+    The step date is `date_policy` / `date_offset_days` counted from the
+    `payment_due_date` of the oldest unpaid invoice of the contract; with
+    `overdue_amount` the unpaid aggregate must also be above that amount.
+    A penalty step issues a fee invoice `penalty_fee_id` for
+    `amount_percentage` of the unpaid aggregate, `fixed_amount`, or both.
+    """
+    event_type: str
+    date_policy: str
+    date_offset_days: Optional[int] = None
+    text: str
+    overdue_amount: Optional[float] = None
+    penalty_fee_id: Optional[str] = None
+    amount_percentage: Optional[float] = None
+    fixed_amount: Optional[FeeAmountInput] = None
+    # None when not authored, so a normalized warning / disable_tx step does
+    # not gain a penalty field it never had.
+    continue_while_unpaid: Optional[bool] = None
+    recurrence_date_policy: Optional[str] = None
+    recurrence_date_offset_days: Optional[int] = None
+    recurrence_anchor: Optional[str] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def step_contract(cls, data):
+        """Spec 50 §Non-payment consequences validation set. Checked on the
+        authored mapping so every failure carries its stable code."""
+        if not isinstance(data, dict):
+            raise ValueError(
+                "E_NON_PAYMENT_STEP_INVALID: a non_payment_sequence step must be a mapping")
+        event_type = data.get("event_type")
+        if event_type not in NON_PAYMENT_EVENT_TYPES:
+            raise ValueError(
+                f"E_NON_PAYMENT_EVENT_TYPE_INVALID: event_type must be one of "
+                f"{NON_PAYMENT_EVENT_TYPES}, got {event_type!r}")
+        text = data.get("text")
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError(
+                f"E_NON_PAYMENT_STEP_INVALID: a {event_type} step needs a non-empty text")
+        policy = data.get("date_policy")
+        if policy not in _VALUE_DATE_POLICIES:
+            raise ValueError(
+                f"E_NON_PAYMENT_STEP_INVALID: date_policy must be one of "
+                f"{_VALUE_DATE_POLICIES}, got {policy!r}")
+        offset = data.get("date_offset_days")
+        if offset is not None and not _is_offset(offset):
+            raise ValueError(
+                f"E_NON_PAYMENT_STEP_INVALID: date_offset_days must be an integer >= 0, "
+                f"got {offset!r}")
+        if "plus_x" in policy and offset is None:
+            raise ValueError(
+                f"E_NON_PAYMENT_STEP_INVALID: date_policy '{policy}' requires date_offset_days")
+        if "overdue_amount" in data and data["overdue_amount"] is not None:
+            overdue = data["overdue_amount"]
+            if isinstance(overdue, dict):
+                overdue = overdue.get("amount")
+            if not _is_number(overdue) or overdue <= 0:
+                raise ValueError(
+                    f"E_NON_PAYMENT_STEP_INVALID: overdue_amount must be above zero, "
+                    f"got {data['overdue_amount']!r}")
+        authored = [k for k in _NON_PAYMENT_PENALTY_FIELDS if data.get(k) is not None]
+        if event_type != "penalty":
+            if authored:
+                raise ValueError(
+                    f"E_NON_PAYMENT_PENALTY_INVALID: a {event_type} step carries penalty "
+                    f"field(s) {authored}")
+            return data
+        penalty_fee_id = data.get("penalty_fee_id")
+        if not isinstance(penalty_fee_id, str) or not penalty_fee_id.strip():
+            raise ValueError(
+                "E_NON_PAYMENT_PENALTY_ID_INVALID: a penalty step needs penalty_fee_id")
+        percentage = data.get("amount_percentage")
+        fixed = data.get("fixed_amount")
+        if percentage is None and fixed is None:
+            raise ValueError(
+                "E_NON_PAYMENT_PENALTY_INVALID: a penalty step needs amount_percentage, "
+                "fixed_amount, or both")
+        if percentage is not None and (not _is_number(percentage) or percentage <= 0):
+            raise ValueError(
+                f"E_NON_PAYMENT_PENALTY_INVALID: amount_percentage must be above zero, "
+                f"got {percentage!r}")
+        if fixed is not None:
+            amount = fixed.get("amount") if isinstance(fixed, dict) else None
+            currency = fixed.get("currency") if isinstance(fixed, dict) else None
+            if not _is_number(amount) or amount < 0:
+                raise ValueError(
+                    f"E_NON_PAYMENT_PENALTY_INVALID: fixed_amount.amount must be a number "
+                    f">= 0, got {fixed!r}")
+            if not isinstance(currency, str) or not _ISO_4217_ALPHA3.match(currency):
+                raise ValueError(
+                    f"E_NON_PAYMENT_PENALTY_INVALID: fixed_amount.currency must be ISO 4217 "
+                    f"alpha-3, got {currency!r}")
+        continuing = data.get("continue_while_unpaid")
+        if continuing is not None and not isinstance(continuing, bool):
+            raise ValueError(
+                f"E_NON_PAYMENT_PENALTY_INVALID: continue_while_unpaid must be a boolean, "
+                f"got {continuing!r}")
+        recurrence = [k for k in _NON_PAYMENT_RECURRENCE_FIELDS if data.get(k) is not None]
+        if not continuing:
+            if recurrence:
+                raise ValueError(
+                    f"E_NON_PAYMENT_PENALTY_INVALID: recurrence field(s) {recurrence} are "
+                    "present while continue_while_unpaid is false")
+            return data
+        r_policy = data.get("recurrence_date_policy")
+        if r_policy not in _VALUE_DATE_POLICIES:
+            raise ValueError(
+                f"E_NON_PAYMENT_PENALTY_INVALID: recurrence_date_policy must be one of "
+                f"{_VALUE_DATE_POLICIES}, got {r_policy!r}")
+        r_offset = data.get("recurrence_date_offset_days")
+        if r_offset is not None and not _is_offset(r_offset):
+            raise ValueError(
+                f"E_NON_PAYMENT_PENALTY_INVALID: recurrence_date_offset_days must be an "
+                f"integer >= 0, got {r_offset!r}")
+        if "plus_x" in r_policy and r_offset is None:
+            raise ValueError(
+                f"E_NON_PAYMENT_PENALTY_INVALID: recurrence_date_policy '{r_policy}' "
+                "requires recurrence_date_offset_days")
+        if data.get("recurrence_anchor") not in NON_PAYMENT_RECURRENCE_ANCHORS:
+            raise ValueError(
+                f"E_NON_PAYMENT_PENALTY_INVALID: recurrence_anchor must be one of "
+                f"{NON_PAYMENT_RECURRENCE_ANCHORS}, got {data.get('recurrence_anchor')!r}")
+        return data
+
+    @field_validator("overdue_amount", mode="before")
+    @classmethod
+    def overdue_scalar(cls, v):
+        """`overdue_amount` is an amount: a number or a money object."""
+        if isinstance(v, dict):
+            return v.get("amount")
+        return v
+
+    @property
+    def continues(self) -> bool:
+        return bool(self.continue_while_unpaid)
+
+
+def _penalty_fee_ids(sequence: Optional[list[NonPaymentStepConfig]]) -> list[str]:
+    return [s.penalty_fee_id for s in (sequence or []) if s.penalty_fee_id]
+
+
 class TransactionDestinationConfig(BaseModel):
     destination_role: str
     outgoing_intent_id: str
@@ -1424,6 +1592,9 @@ class FeeConfig(BaseModel):
     # for forward-compat but runtime execution stays on count_cost / amount_percentage
     # in this iteration (expansion out of scope).
     formula_ref: Optional[str] = None
+    # ADR-0007: the creditor's non-payment steps for this fee contract.
+    # Omitted means no non-payment consequences.
+    non_payment_sequence: Optional[list[NonPaymentStepConfig]] = None
 
     @field_validator("settlement_value_date_policy")
     @classmethod
@@ -1527,6 +1698,8 @@ class SettlementDemandConfig(BaseModel):
     amount_percentage: Optional[float] = None
     count_cost: Optional[FeeAmountInput] = None
     formula_ref: Optional[str] = None
+    # ADR-0007: same step contract as on a fee.
+    non_payment_sequence: Optional[list[NonPaymentStepConfig]] = None
 
     @model_validator(mode="before")
     @classmethod
@@ -1668,6 +1841,22 @@ class PipelineProfileConfig(BaseModel):
     # controls per invoice category.
     settlement_payment_policies: list[SettlementPaymentPolicyConfig] = []
     ledger_value_container_map: list[LedgerValueContainerMapConfig] = []
+
+    @model_validator(mode="after")
+    def penalty_ids_distinct(self) -> "PipelineProfileConfig":
+        """Spec 50 `E_NON_PAYMENT_PENALTY_ID_INVALID`: a `penalty_fee_id` must
+        not collide with a `fee_id` or `settlement_demand_id` of this profile."""
+        fees = [f for seq in self.fee_sequences for f in seq.fees]
+        demands = [d for seq in self.settlement_demand_sequences for d in seq.settlement_demands]
+        taken = {f.fee_id for f in fees} | {d.settlement_demand_id for d in demands}
+        for contract in fees + demands:
+            for penalty_fee_id in _penalty_fee_ids(contract.non_payment_sequence):
+                if penalty_fee_id in taken:
+                    raise ValueError(
+                        f"E_NON_PAYMENT_PENALTY_ID_INVALID: penalty_fee_id '{penalty_fee_id}' "
+                        f"collides with a fee_id or settlement_demand_id of profile "
+                        f"'{self.pipeline_profile_id}'")
+        return self
 
 
 class PipelineConfig(BaseModel):

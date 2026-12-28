@@ -30,6 +30,13 @@ Stage 5 (spec 33 §Stage 5 §Settlement of funding and of MAL): the Pop and
 the Pop of a demand; a settlement demand id may trigger a later demand or an
 asset-transfer rule, which run when that demand is `paid`; the post-step pass
 repeats until no due payable demand remains (ADR-0005 decision 44).
+
+Non-payment consequences (ADR-0007, spec 33 §Non-payment consequences): after
+that pass, every authored `non_payment_sequence` is evaluated against the
+unpaid aggregate of its contract per creditor product and debtor. A step
+warns once per unpaid episode, issues a penalty fee invoice, or closes the
+creditor product's gate for that debtor; `_evaluate_path` refuses an intent
+at a product whose gate is closed for the intent's counterparty.
 """
 
 from __future__ import annotations
@@ -55,6 +62,7 @@ from engine.config.models import (
     SD_MAL_ABSORB,
     AssetTransferRuleConfig,
     FeeConfig,
+    NonPaymentStepConfig,
     PipelineProfileConfig,
     PipelineRoleBindings,
     PostingRuleConfig,
@@ -161,6 +169,9 @@ class _FeeInvoiceGroup:
     component_tick_ids: list[int] = field(default_factory=list)
     earliest_tick_id: Optional[int] = None
     earliest_accrual_date: Optional[_date_t] = None
+    # The product whose profile authored the fee (ADR-0007: the contract a
+    # non-payment sequence belongs to is identified by it).
+    issuing_product_id: Optional[str] = None
 
 
 @dataclass
@@ -213,6 +224,36 @@ class _OpenPayable:
     # failure. Reset at the start of every tick's pass.
     failed_in_pass: bool = False
     failure_source_balance: Optional[float] = None
+    # ADR-0007: the product whose profile authored the contract, and whether
+    # this invoice is a penalty. A penalty invoice is outside every unpaid
+    # aggregate and starts or advances no sequence (decision 14).
+    issuing_product_id: Optional[str] = None
+    is_penalty: bool = False
+
+
+@dataclass(frozen=True)
+class _NonPaymentContract:
+    """One fee or settlement-demand contract that authors a
+    `non_payment_sequence`, as issued by one product (spec 33 §Non-payment
+    consequences)."""
+    product_id: str                 # product whose profile authors the contract
+    vendor_id: str
+    profile_id: str
+    category: str                   # "fee" | "settlement_demand"
+    contract_id: str                # fee_id | settlement_demand_id
+    steps: tuple[NonPaymentStepConfig, ...]
+    payment_due_date_policy: str
+    payment_due_date_offset_days: Optional[int]
+
+
+@dataclass
+class _NonPaymentEpisode:
+    """State of one unpaid episode: a contract's aggregate owed by one debtor
+    to one creditor product, from the first tick it is unpaid at or after its
+    due date until it is paid."""
+    warned_steps: set[int] = field(default_factory=set)
+    # step index -> date the penalty step last fired.
+    penalty_fired_on: dict[int, _date_t] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -336,6 +377,12 @@ class PipelineExecutor:
         # Per-demand serial for demands with `netting` false, which get a
         # group of their own (spec 40 §Refund/purchase netting direction rule).
         self._unnetted_serial: int = 0
+        # ADR-0007: contracts that author a non-payment sequence, in stable
+        # order of (product_id, contract id), and the open unpaid episodes
+        # keyed (product_id, category, contract_id, creditor_agent_id,
+        # creditor_product_id, debtor_agent_id).
+        self._non_payment_contracts: list[_NonPaymentContract] = self._index_non_payment_contracts()
+        self._non_payment_episodes: dict[tuple, _NonPaymentEpisode] = {}
         # Spec 33 §Stage 3 §Instrument balance: the instrument reads its Pop
         # balances from the store; it keeps no copy.
         for vendor in self.model.vendors.values():
@@ -713,6 +760,255 @@ class PipelineExecutor:
                 break
             paid_in_pass |= paid_now
 
+        # Spec 33 §Non-payment consequences: sequences are evaluated after the
+        # settlement pass, so a payment that landed on this tick is counted
+        # before any step fires.
+        self._evaluate_non_payment(tick_id, simulation_date)
+
+    # ------------------------------------------------------------------ non-payment consequences (ADR-0007)
+
+    def _index_non_payment_contracts(self) -> list[_NonPaymentContract]:
+        contracts: list[_NonPaymentContract] = []
+        if not self.is_runtime:
+            return contracts
+        for vendor_id, vendor in self.model.vendors.items():
+            for product_id, product in vendor.products.items():
+                profile = (self._profile_index.get(product.cfg_profile_id)
+                           if product.cfg_profile_id else None)
+                if profile is None:
+                    continue
+                for seq in profile.fee_sequences:
+                    for fee in seq.fees:
+                        if fee.non_payment_sequence:
+                            contracts.append(_NonPaymentContract(
+                                product_id=product_id, vendor_id=vendor_id,
+                                profile_id=profile.pipeline_profile_id, category="fee",
+                                contract_id=fee.fee_id,
+                                steps=tuple(fee.non_payment_sequence),
+                                payment_due_date_policy=fee.effective_payment_due_date_policy(),
+                                payment_due_date_offset_days=(
+                                    fee.effective_payment_due_date_offset_days())))
+                for seq in profile.settlement_demand_sequences:
+                    for demand in seq.settlement_demands:
+                        if demand.non_payment_sequence:
+                            contracts.append(_NonPaymentContract(
+                                product_id=product_id, vendor_id=vendor_id,
+                                profile_id=profile.pipeline_profile_id,
+                                category="settlement_demand",
+                                contract_id=demand.settlement_demand_id,
+                                steps=tuple(demand.non_payment_sequence),
+                                payment_due_date_policy=demand.payment_due_date_policy,
+                                payment_due_date_offset_days=demand.payment_due_date_offset_days))
+        contracts.sort(key=lambda c: (c.product_id, c.contract_id, c.category))
+        return contracts
+
+    def _payable_of_contract(self, payable: _OpenPayable, contract: _NonPaymentContract) -> bool:
+        """Whether an open payable is an invoice of `contract`. A demand
+        invoice may net several demand ids: it belongs to the contract when
+        one of its components is that demand and the invoice's creditor is
+        that component's creditor."""
+        if payable.is_penalty or payable.invoice_category != contract.category:
+            return False
+        if payable.issuing_product_id != contract.product_id:
+            return False
+        if contract.category == "fee":
+            return payable.fee_id == contract.contract_id
+        return any(comp.demand_id == contract.contract_id
+                   and comp.creditor_agent_id == payable.creditor_agent_id
+                   for comp in payable.components)
+
+    def _unpaid_aggregates(self, contract: _NonPaymentContract,
+                           simulation_date: _date_t) -> list[tuple[tuple, list[_OpenPayable]]]:
+        """The unpaid payable invoices of `contract` whose `payment_due_date`
+        has been reached, grouped per creditor product and debtor, in stable
+        id order. Penalty invoices are excluded."""
+        groups: dict[tuple, list[_OpenPayable]] = {}
+        for payable in self._open_payables.values():
+            if payable.resolved or payable.payment_due_date > simulation_date:
+                continue
+            if not self._payable_of_contract(payable, contract):
+                continue
+            creditor_product = payable.creditor_product_id or (
+                contract.product_id if payable.creditor_agent_id == contract.vendor_id else "")
+            key = (contract.product_id, contract.category, contract.contract_id,
+                   payable.creditor_agent_id, creditor_product, payable.payer_agent_id)
+            groups.setdefault(key, []).append(payable)
+        return sorted(groups.items())
+
+    def _evaluate_non_payment(self, tick_id: int, simulation_date: _date_t) -> None:
+        """Spec 33 §Non-payment consequences: contracts in stable order of
+        `(product_id, contract id)`, debtors in stable id order, steps in
+        authored order. An episode whose aggregate has been paid ends: its
+        sequence `disable_tx` is lifted and its steps may fire again in a
+        later unpaid episode."""
+        if not self._non_payment_contracts:
+            return
+        live: set[tuple] = set()
+        for contract in self._non_payment_contracts:
+            for key, payables in self._unpaid_aggregates(contract, simulation_date):
+                live.add(key)
+                self._run_non_payment_steps(contract, key, payables, tick_id, simulation_date)
+        for key in sorted(k for k in self._non_payment_episodes if k not in live):
+            del self._non_payment_episodes[key]
+            gate = self._gate_product(key[3], key[4])
+            if gate is not None:
+                gate.sequence_lift_tx(key[5], key)
+
+    def _gate_product(self, creditor_agent_id: str,
+                      creditor_product_id: str) -> Optional[GenericProduct]:
+        vendor = self.model.vendors.get(creditor_agent_id)
+        if vendor is None or not creditor_product_id:
+            return None
+        return vendor.products.get(creditor_product_id)
+
+    def _run_non_payment_steps(self, contract: _NonPaymentContract, key: tuple,
+                               payables: list[_OpenPayable], tick_id: int,
+                               simulation_date: _date_t) -> None:
+        sim = self.cfg.simulation
+        creditor_agent_id, creditor_product_id, debtor_agent_id = key[3], key[4], key[5]
+        aggregate = round_amount(sum(float(p.amount) for p in payables),
+                                 sim.amount_scale_dp, sim.amount_rounding_mode)
+        if aggregate <= 0:
+            return
+        oldest = min(payables, key=lambda p: (p.payment_due_date, p.invoice_issue_date,
+                                              p.invoice_id))
+        episode = self._non_payment_episodes.setdefault(key, _NonPaymentEpisode())
+        calendar = self._calendar_for_vendor(creditor_agent_id)
+        for index, step in enumerate(contract.steps):
+            # Both criteria must hold (ADR-0007 decision 12).
+            if step.overdue_amount is not None and not aggregate > float(step.overdue_amount):
+                continue
+            step_date = resolve_value_date(oldest.payment_due_date, step.date_policy,
+                                           step.date_offset_days, calendar=calendar)
+            if simulation_date < step_date:
+                continue
+            if step.event_type == "warning":
+                if index in episode.warned_steps:
+                    continue
+                episode.warned_steps.add(index)
+                self._emit_operator_message(
+                    severity="warning",
+                    message_type="non_payment_warning",
+                    agent_id=debtor_agent_id,
+                    invoice_id=oldest.invoice_id,
+                    settlement_demand_id=(contract.contract_id
+                                          if contract.category == "settlement_demand" else None),
+                    body=step.text,
+                    tick_id=tick_id,
+                    simulation_date=simulation_date,
+                    message_id=(f"msg_{tick_id}_non_payment_warning_{contract.product_id}_"
+                                f"{contract.contract_id}_{index}_{debtor_agent_id}"),
+                    extra={
+                        "text": step.text,
+                        "unpaid_aggregate": self._money(aggregate, oldest.currency),
+                        "creditor_agent_id": creditor_agent_id,
+                        "creditor_product_id": creditor_product_id or None,
+                        "debtor_agent_id": debtor_agent_id,
+                        "fee_id": contract.contract_id if contract.category == "fee" else None,
+                        "payment_due_date": oldest.payment_due_date.isoformat(),
+                    },
+                )
+            elif step.event_type == "penalty":
+                last = episode.penalty_fired_on.get(index)
+                if last is not None:
+                    if not step.continues or simulation_date <= last:
+                        continue
+                    if simulation_date < self._next_penalty_date(
+                            step, last, oldest.payment_due_date, calendar):
+                        continue
+                episode.penalty_fired_on[index] = simulation_date
+                self._issue_penalty_invoice(contract, step, key, oldest, aggregate,
+                                            tick_id, simulation_date, calendar)
+            else:  # disable_tx
+                gate = self._gate_product(creditor_agent_id, creditor_product_id)
+                if gate is not None:
+                    # Fires on every evaluation while its conditions hold, so
+                    # a gate lifted by `EnableTx` closes again (decision 16).
+                    gate.sequence_disable_tx(debtor_agent_id, key)
+
+    @staticmethod
+    def _next_penalty_date(step: NonPaymentStepConfig, last_fire: _date_t,
+                           payment_due_date: _date_t,
+                           calendar: Optional[Calendar]) -> _date_t:
+        """Recurrence date of a continuing penalty (ADR-0007 decision 17).
+        `previous_fire`: the recurrence policy counted from the last fire.
+        `payment_due_date`: the policy applied repeatedly from the due date;
+        the next date of that series after the last fire."""
+        policy, offset = step.recurrence_date_policy, step.recurrence_date_offset_days
+        if step.recurrence_anchor == "previous_fire":
+            return resolve_value_date(last_fire, policy, offset, calendar=calendar)
+        current = payment_due_date
+        while True:
+            following = resolve_value_date(current, policy, offset, calendar=calendar)
+            if following <= current:
+                # A policy that does not advance recurs on every tick.
+                return last_fire
+            if following > last_fire:
+                return following
+            current = following
+
+    def _issue_penalty_invoice(self, contract: _NonPaymentContract, step: NonPaymentStepConfig,
+                               key: tuple, oldest: _OpenPayable, aggregate: float,
+                               tick_id: int, simulation_date: _date_t,
+                               calendar: Optional[Calendar]) -> None:
+        """Spec 33 §Non-payment consequences: one fee invoice from the
+        creditor to the debtor, issued on the fire date, due by the
+        originating contract's payment-due policy, paid by the debtor with its
+        fee payment policy."""
+        sim = self.cfg.simulation
+        creditor_agent_id, creditor_product_id, debtor_agent_id = key[3], key[4], key[5]
+        amount = 0.0
+        if step.amount_percentage is not None:
+            amount += float(step.amount_percentage) * aggregate
+        currency = oldest.currency
+        if step.fixed_amount is not None:
+            amount += float(step.fixed_amount.amount)
+        amount = round_amount(amount, sim.amount_scale_dp, sim.amount_rounding_mode)
+        if amount <= 0:
+            return
+        try:
+            due_date = resolve_value_date(simulation_date, contract.payment_due_date_policy,
+                                          contract.payment_due_date_offset_days,
+                                          calendar=calendar)
+        except Exception:
+            due_date = simulation_date
+        invoice_id = (f"inv_{step.penalty_fee_id}_{simulation_date.isoformat()}_"
+                      f"{creditor_product_id or creditor_agent_id}_{debtor_agent_id}_penalty")
+        seen = self._invoice_id_counts.get(invoice_id, 0)
+        self._invoice_id_counts[invoice_id] = seen + 1
+        if seen:
+            invoice_id = f"{invoice_id}_r{seen + 1}"
+        invoice = InvoiceEvent(
+            invoice_id=invoice_id,
+            tick_id=tick_id,
+            simulation_date=simulation_date,
+            pipeline_profile_id=contract.profile_id,
+            invoice_category="fee",
+            creditor_agent_id=creditor_agent_id,
+            creditor_product_id=creditor_product_id or None,
+            debtor_agent_id=debtor_agent_id,
+            debtor_product_id=oldest.payer_product_id,
+            beneficiary_product_id=creditor_product_id or creditor_agent_id,
+            payer_agent_id=debtor_agent_id,
+            payer_product_id=oldest.payer_product_id,
+            fee_id=step.penalty_fee_id,
+            settlement_demand_id=None,
+            accrual_date=simulation_date,
+            invoice_issue_date=simulation_date,
+            payment_due_date=due_date,
+            accrual_tick_id=tick_id,
+            amount=amount,
+            currency=currency,
+            status="invoiced",
+            payable=True,
+            settlement_status="pending",
+            component_count=1,
+            component_tick_ids=(tick_id,),
+        )
+        self._emit_invoice(invoice)
+        self._register_open_payable(invoice, issuing_product_id=contract.product_id,
+                                    is_penalty=True)
+
     # ------------------------------------------------------------------ root routing (ADR-0005)
 
     def route_root(self,
@@ -947,6 +1243,11 @@ class PipelineExecutor:
         visited = visited | {key}
 
         own_reason = vendor.gate_reason()
+        if own_reason is None:
+            # ADR-0007: the product refuses the service it delivers to a
+            # counterparty whose gate it has closed. Like any gate it stops a
+            # clearing too and makes no draw.
+            own_reason = product.counterparty_gate_reason(ctx)
         if own_reason is not None:
             own_ratio = 0.0
         else:
@@ -1758,6 +2059,7 @@ class PipelineExecutor:
                 payment_due_date=fee.payment_due_date,
                 currency=fee.currency,
                 non_payable=non_payable,
+                issuing_product_id=fee.product_id,
             )
             self._fee_invoice_groups[key] = group
         sim = self.cfg.simulation
@@ -1908,7 +2210,7 @@ class PipelineExecutor:
                 # Non-payable cardholder statement: informational only.
                 continue
             # Queue payable for autopay (payment_due_date check in _attempt_autopay).
-            self._register_open_payable(invoice)
+            self._register_open_payable(invoice, issuing_product_id=group.issuing_product_id)
 
     def _emit_due_demand_invoices(self,
                                    tick_id: int,
@@ -1997,12 +2299,15 @@ class PipelineExecutor:
                 invoice,
                 component_demand_ids=tuple(sorted(group.component_demand_ids)),
                 components=tuple(group.components),
+                issuing_product_id=group.issuing_product_id,
             )
 
     def _register_open_payable(self,
                                 invoice: InvoiceEvent,
                                 component_demand_ids: tuple[str, ...] = (),
-                                components: tuple["_DemandComponent", ...] = ()) -> None:
+                                components: tuple["_DemandComponent", ...] = (),
+                                issuing_product_id: Optional[str] = None,
+                                is_penalty: bool = False) -> None:
         """Look up the payer's settlement_payment_policy to resolve where to
         debit from, then track the invoice in _open_payables for autopay."""
         payer_source = self._resolve_payer_source(
@@ -2030,6 +2335,8 @@ class PipelineExecutor:
             payer_source_container_ref=payer_source[2] if payer_source else None,
             payer_policy=payer_source[3] if payer_source else None,
             components=components,
+            issuing_product_id=issuing_product_id,
+            is_penalty=is_penalty,
         )
 
     def _resolve_payer_source(self,
@@ -2476,11 +2783,15 @@ class PipelineExecutor:
                                 tick_id: int,
                                 simulation_date: _date_t,
                                 invoice_id: Optional[str] = None,
-                                settlement_demand_id: Optional[str] = None) -> None:
-        """Spec 52 §Message and action acknowledgement contract."""
+                                settlement_demand_id: Optional[str] = None,
+                                message_id: Optional[str] = None,
+                                extra: Optional[dict] = None) -> None:
+        """Spec 52 §Message and action acknowledgement contract. `extra`
+        carries the fields a message type adds (`non_payment_warning`: the
+        authored text and the unpaid aggregate)."""
         import uuid
         self.emit("operator_message_event", {
-            "message_id": f"msg_{tick_id}_{severity}_{agent_id}_"
+            "message_id": message_id or f"msg_{tick_id}_{severity}_{agent_id}_"
                            f"{invoice_id or settlement_demand_id or uuid.uuid4().hex[:8]}",
             "tick_id": tick_id,
             "simulation_date": simulation_date.isoformat(),
@@ -2490,6 +2801,7 @@ class PipelineExecutor:
             "invoice_id": invoice_id,
             "settlement_demand_id": settlement_demand_id,
             "body": body,
+            **(extra or {}),
         })
 
     def _resolve_action_target(self,

@@ -46,10 +46,17 @@ class EngineState(str, Enum):
 @dataclass
 class ControlCommand:
     command_id: str
-    command_type: str   # OpenOnboarding | CloseOnboarding | OpenTransacting | CloseTransacting
+    # OpenOnboarding | CloseOnboarding | OpenTransacting | CloseTransacting
+    # | DisableTx | EnableTx (ADR-0007; these two also name a counterparty).
+    command_type: str
     vendor_id: str
     product_id: str
+    counterparty_id: str | None = None
     received_at: float = field(default_factory=time.monotonic)
+
+
+# ADR-0007: commands against one counterparty of a product.
+COUNTERPARTY_COMMAND_TYPES = ("DisableTx", "EnableTx")
 
 
 @dataclass
@@ -529,7 +536,40 @@ class SimulationEngine:
         base = float(self.cfg.simulation.tick_wall_clock_base_ms)
         return base / max(self.speed_multiplier, 0.01)
 
+    def _counterparty_rejection(self, cmd: ControlCommand) -> str | None:
+        """Spec 51 §Example prototype commands: `DisableTx` / `EnableTx` name
+        a creditor product and one counterparty, a vendor id or a Pop id.
+        `MAL` is not addressable, as product owner or as counterparty."""
+        vendor = self.model.vendors.get(cmd.vendor_id)
+        if vendor is None or cmd.product_id not in vendor.products:
+            return "unknown_product"
+        if not cmd.counterparty_id:
+            return "counterparty_required"
+        if cmd.counterparty_id not in self.model.vendors and cmd.counterparty_id not in self.model.pops:
+            return "unknown_counterparty"
+        return None
+
     async def submit_command(self, cmd: ControlCommand) -> CommandAck:
+        if cmd.command_type in COUNTERPARTY_COMMAND_TYPES:
+            rejection = self._counterparty_rejection(cmd)
+            if rejection is not None:
+                ack = CommandAck(
+                    command_id=cmd.command_id,
+                    accepted=False,
+                    target_tick=None,
+                    processed_in_tick=None,
+                    rejection_reason=rejection,
+                    command_scope="agent",
+                )
+                await self._emit("command_ack", {
+                    "command_id": ack.command_id,
+                    "accepted": ack.accepted,
+                    "target_tick": ack.target_tick,
+                    "processed_in_tick": ack.processed_in_tick,
+                    "rejection_reason": ack.rejection_reason,
+                    "command_scope": ack.command_scope,
+                })
+                return ack
         async with self._intake_lock:
             if self._intake_open:
                 self._current.append(cmd)
@@ -919,6 +959,15 @@ class SimulationEngine:
         fn = dispatch.get(cmd.command_type)
         if fn:
             fn()
+            return
+        # ADR-0007: the per-counterparty gate. `accepting_transact` is untouched.
+        if cmd.command_type in COUNTERPARTY_COMMAND_TYPES:
+            if self._counterparty_rejection(cmd) is not None:
+                return
+            if cmd.command_type == "DisableTx":
+                product.disable_tx(cmd.counterparty_id)
+            else:
+                product.enable_tx(cmd.counterparty_id)
 
     def _build_summary(self, outcomes: list[ActionOutcome]) -> dict:
         onboard_req = onboard_acc = onboard_rej = 0.0
