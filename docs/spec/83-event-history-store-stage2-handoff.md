@@ -1,6 +1,6 @@
 # Event History Store Stage 2 Handoff
 
-**Status:** Ready for implementation. Stage 1 of **ADR-0006** (`82`) was delivered on 2026-12-27 (`05b800c`), and Stage 1 of **ADR-0005** (`77`) is committed. The owner reviewed decisions 10–14 on 2026-12-25.
+**Status:** Delivered 2026-12-27 (`195b834`), except the `last_event_seq` rule clarified the same day. That clarification is ready for implementation with this handoff. Stage 1 of **ADR-0006** (`82`) was delivered on 2026-12-27 (`05b800c`), and Stage 1 of **ADR-0005** (`77`) is committed. The owner reviewed decisions 10–14 on 2026-12-25.
 **Binding level:** Process-binding handoff; behavior is governed by chapters `30`, `33`, `40`, `51`, `52` and `60`.
 
 ## Problem
@@ -67,8 +67,8 @@ Observations from reading `engine/` and `client/`, offered as orientation. They 
 ### Sequence numbers
 
 1. Every stream envelope carries `seq`. It is `1` for the first event of a world generation and rises by one per event, in emission order.
-2. `state_snapshot.last_event_seq` equals the `seq` of the last event emitted before that snapshot.
-3. After a world reload, `seq` starts again at `1`.
+2. `state_snapshot.last_event_seq` equals the `seq` of the last event emitted before that snapshot. It is `0` when no event of this world generation has been emitted yet. The snapshot event's own `seq` is not included.
+3. After a world reload, `seq` starts again at `1`. The snapshot embedded in `world_restarted` has `last_event_seq` `0`. The `state_snapshot` that follows has `last_event_seq` equal to the `seq` of `world_restarted`.
 
 ### Store and retention
 
@@ -96,7 +96,7 @@ Observations from reading `engine/` and `client/`, offered as orientation. They 
 19. `ledgers[]` has one entry per `(product_id, ledger_ref)` posted to. In every tick its `net_amount` and `posting_count` equal the sums over all `posting_entry_event`s emitted since tick 0.
 20. `containers[].movement_net` and `movement_count` equal, in every tick, the sums over all `value_transfer_event`s emitted since tick 0 whose status is not `failed`.
 21. With a config that has no runtime pipeline, `obligations` and `ledgers` are present and empty.
-22. Counts are integers and amounts are at `amount_scale_dp` on every new field. `GET /snapshot` returns the same additions as the `state_snapshot` event.
+22. Counts are integers and amounts are at `amount_scale_dp` on every new field. `GET /snapshot` returns the same additions as the latest `state_snapshot` event, including the same `last_event_seq`. A `GET /snapshot` after that event, with no later event emitted, returns that event's `last_event_seq`, not the snapshot event's own `seq`.
 
 ### TUI
 
@@ -126,8 +126,8 @@ If the specs conflict, or a criterion cannot be met without a behavior the specs
 
 ## Prompt for Claude
 
-Implement `docs/spec/83-event-history-store-stage2-handoff.md`. Read `CLAUDE.md` and the chapters listed under Read first before changing code.
+Implement the `last_event_seq` clarification in `docs/spec/83-event-history-store-stage2-handoff.md`. Read `CLAUDE.md` and `52-realtime-ui-protocol.md` §Event history before changing code.
 
-Replace the per-family pipeline tables with an event history store that records every stream event in full, with `seq`. Retain `debug_history_max_ticks` ticks. Add `GET /history/events`. Add the snapshot fields in `52` §Event history. Point the TUI default depth and the clamp at the snapshot. Do not make the TUI read history; that is handoff `84`.
+`last_event_seq` is the `seq` of the last event emitted before the snapshot was built. It is `0` when this world generation has emitted nothing yet. `GET /snapshot` returns the same `last_event_seq` as the latest `state_snapshot` event. The snapshot embedded in `world_restarted` has `last_event_seq` `0` after a reload. Update the tests for criteria 2, 3 and 22. Do not start handoff `84`.
 
-Keep the Stage 1 window, the handoff `90` layout, and click-to-select on the log lines. Commit the work to `main` and push `origin/main`. If a criterion needs behavior these specs do not describe, stop and name the chapter and section.
+Commit the work to `main` and push `origin/main`. If a criterion needs behavior these specs do not describe, stop and name the chapter and section.

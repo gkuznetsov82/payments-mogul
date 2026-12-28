@@ -240,7 +240,9 @@ Stages 2 and 3 were delivered on 2026-12-25 and their fields are required. Stage
 
 - Every stream envelope carries `seq` beside `event` and `data`: `{ "event": ..., "data": ..., "seq": ... }`.
 - `seq` is an integer. It starts at `1` for each world generation and rises by one per emitted event, in emission order.
-- `state_snapshot` carries `last_event_seq`: the `seq` of the last event emitted before it.
+- `state_snapshot` carries `last_event_seq`: the `seq` of the last event emitted before it. The snapshot event's own `seq` is not included. When no event of this world generation has been emitted yet, `last_event_seq` is `0`.
+- `GET /snapshot` returns the same `last_event_seq` as the latest `state_snapshot` event of the current world generation. Reading the snapshot emits nothing and does not change `last_event_seq`.
+- The snapshot embedded in `world_restarted` follows the same rule. It is built before `world_restarted` is emitted, so after a reload its `last_event_seq` is `0`. The `state_snapshot` that follows has `last_event_seq` equal to the `seq` of `world_restarted`.
 
 #### History store (Stage 2)
 
@@ -254,7 +256,7 @@ Stages 2 and 3 were delivered on 2026-12-25 and their fields are required. Stage
 #### Snapshot additions (Stage 2)
 
 - `config.debug_history_default_ticks` and `config.debug_history_max_ticks`.
-- `last_event_seq`.
+- `last_event_seq`, as defined under Sequence numbers. `GET /snapshot` and the latest `state_snapshot` event of the generation carry the same value.
 - `obligations` (`array`): every open obligation, that is every invoice that is payable and has no settlement with `final_status = paid`. Each entry carries:
   - the fields of its `invoice_transaction_event`,
   - `on_hold` (`boolean`),
@@ -267,7 +269,7 @@ Stages 2 and 3 were delivered on 2026-12-25 and their fields are required. Stage
 #### Client use of history (Stage 3)
 
 - On connect, a client fills its window from the history endpoint and then continues with the live stream.
-- It uses `seq` to join the two: an event is applied once, and no event between the fill and the live stream is skipped.
+- It uses `seq` to join the two: an event is applied once, and no event between the fill and the live stream is skipped. `last_event_seq` is the highest `seq` already reflected in the snapshot. A recorded event with a higher `seq` is not yet in that snapshot.
 - A client that finds a different `world_generation` in a history response than in its snapshot discards the response and reads the snapshot again.
 
 ### Payload minimums for date/currency visibility

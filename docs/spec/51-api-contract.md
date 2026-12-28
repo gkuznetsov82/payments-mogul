@@ -162,7 +162,7 @@ Rules:
 - The query is read-only. It is not a control command and is never queued for a tick.
 - One tick is one simulated day, so a client converts a date period to ticks with `scenario_start_date_resolved`. The query takes no date parameters.
 
-`GET /snapshot` returns the snapshot additions of **`52`** §Event history.
+`GET /snapshot` returns the snapshot additions of **`52`** §Event history. Its `last_event_seq` equals the `last_event_seq` of the latest `state_snapshot` event of the current world generation.
 
 ### Minimum command acknowledgement envelope
 
