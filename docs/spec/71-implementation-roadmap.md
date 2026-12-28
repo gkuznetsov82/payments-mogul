@@ -134,3 +134,16 @@ This step starts after ADR-0007 handoff `91` is delivered.
 | Money storage | Cash-in-hand and claims on a custodian; default bank; issuer cash at the correspondent | `92-money-storage-handoff.md` | Ready. Clarified 2026-12-27 after the first implementation stop. |
 
 Done when every acceptance criterion of the handoff is met and covered by tests, and the full test suite passes.
+
+---
+
+## Web client (ADR-0009)
+
+This track is separate from the main pipeline. Specs land on `main`. Implementation lands on branch `web-client`.
+
+| Step | Delivers | Handoff | Starts when |
+|---|---|---|---|
+| TUI parity | Serve the React UI; session; run controls; World, Pipeline, Books, Accounts, Obligations, Messages, Logs | `93-web-client-handoff.md` | Ready. Owner ruled 2026-12-27 that this is one overnight slice. |
+| Slim TUI | TUI reduced to world-level controls, status, a short live log and a world summary | later handoff | After `93` is delivered |
+
+Done when every acceptance criterion of the handoff is met and covered by tests. Charts, new filters and drill-down stay after this track.

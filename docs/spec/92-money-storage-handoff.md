@@ -50,6 +50,7 @@ Do not keep the Pop vault or issuer vault payments behind a switch.
 ## Must not change
 
 - ADR-0007 non-payment sequences, `DisableTx` / `EnableTx`, and overdue-aggregate rules.
+- The TUI, except showing new snapshot fields in views it already has (ADR-0009 decision 2). Do not add TUI sections, filters or workflows.
 - Retry and message rules of handoff `88`.
 - Load cadence, load targets Alpha `200` and Beta `120`, and fee prices.
 - Share-of-wallet formula, except that `F` reads cash plus unreserved claims.

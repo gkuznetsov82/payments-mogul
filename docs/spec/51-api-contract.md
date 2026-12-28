@@ -189,6 +189,16 @@ For control-plane actions (`pause`, `resume`, `reload_config`, `shutdown`), prov
 
 ---
 
+## Web client serving (ADR-0009)
+
+**Binding:** required when handoff **`93`** is delivered.
+
+- Vite builds `frontend/` to a production bundle. The simulation server serves that bundle. Play does not require a separate UI server.
+- `GET /` returns the built `index.html` when the build is present. When it is absent, `GET /` returns a short page that names the build command (`npm run build` in `frontend/`).
+- Built assets are served under `/ui/`. Existing API routes keep their paths and responses.
+- The server adds no CORS middleware for this slice. The browser loads the UI and calls the API on the same origin.
+- Serving the UI does not change simulation outcomes, snapshot shape, or history retention.
+
 ## Contents (to complete)
 
 - Resources and routes outline (full catalog)

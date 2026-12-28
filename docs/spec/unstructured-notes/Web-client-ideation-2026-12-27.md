@@ -2,7 +2,7 @@
 
 **Status:** Ideation only. This note is not a numbered spec, not an ADR, and not a handoff. Numbered chapters and ADRs remain authoritative. Nothing here is ready for implementation.
 
-**Owner rulings 2026-12-27:** decisions 1, 2, 3, 4, 6 and 7 below are accepted, with the TUI wording in decision 2. Decision 5 (how the browser loads the UI) is still open. Web-client work proceeds on a separate branch with a separate Claude agent, in parallel with the main pipeline.
+**Owner rulings 2026-12-27:** decisions 1–7 are accepted. Decision 5: Vite builds the UI; the simulation server serves the build. The owner then ruled that the first slice is TUI parity in one handoff. ADR-0009 and handoff `93` are the contracts. This note remains ideation.
 
 The TUI is a working operator console for the current prototype. It is already the wrong primary client for the scale Payments Mogul is aiming at. The mandatory stack already names React, Tailwind and Recharts as the UI. `frontend/` is still the Vite starter. World Builder is the only real web surface, and it inspects YAML, not a running world.
 
@@ -170,7 +170,7 @@ A slim TUI is still a real client of `51`/`52`. It still fills nothing it cannot
 2. **TUI fate.** Accepted 2026-12-27. Keep a slim TUI as basic server control. New TUI features are disabled unless they relate to world-level controls.
 3. **When to start.** Accepted 2026-12-27. Start in parallel with the main pipeline, on a separate branch, with a separate Claude agent.
 4. **First web slice.** Accepted 2026-12-27. Operator parity with today’s TUI.
-5. **Serving.** Still open. The browser has to load HTML and JavaScript from some HTTP server. Two workable shapes: the simulation server serves the built UI on the same origin as `/snapshot` and `/events` (World Builder already does this at `/ui`); or a separate Vite process serves the UI and the simulation server allows that other origin (CORS), including for the SSE stream.
+5. **Serving.** Accepted 2026-12-27. Vite builds the UI. The simulation server serves the build on the same origin as the API. A separate UI server stays deferred.
 6. **Charts in the first slice.** Accepted 2026-12-27. Charts stay out of the first slice.
 7. **World Builder.** Accepted 2026-12-27. World Builder remains a separate app.
 

@@ -45,6 +45,7 @@ Set by the project owner on 2026-12-22. Applies to every agent and session.
 - If a session starts on another branch, or a tool creates one automatically, switch to `main` before making changes. If you cannot, stop and tell the user.
 - Reason: the project has no users and no stable releases yet, so branch reconciliation costs more than it protects.
 - Only the project owner lifts this rule, by explicit instruction.
+- **Exception, owner 2026-12-27 (ADR-0009):** web-client implementation is committed on branch `web-client` and pushed to `origin/web-client`. Specs for that work still land on `main`. Do not merge `web-client` to `main` until the owner says so. Every other workstream stays on `main`.
 
 ---
 
@@ -359,7 +360,7 @@ engine/
     engine.py       # SimulationEngine — async orchestrator, SSE (`seq` per envelope), intake window, event history recording and retention, snapshot additions
     history.py      # EventHistoryStore (ADR-0006 Stage 2): in-memory SQLite record of every stream event with seq, paged/filtered reads, pruning; SnapshotAccumulator: open obligations, ledger and container movement totals from emitted events
   api/
-    server.py       # FastAPI app, REST routes, GET /history/events, SSE /events endpoint
+    server.py       # FastAPI app, REST routes, GET /history/events, SSE /events endpoint; serves the built web UI at GET / and /ui/ when handoff 93 is delivered
   world_builder/    # validate / normalize / analyze service + bundled UI
   yamlio.py         # YAML load/dump through libyaml when installed (ten times faster, same data); every YAML call in engine/ and tests/ goes through it
 configs/
@@ -370,8 +371,9 @@ configs/
   invalid_method_order.yaml           # triggers E_METHOD_ORDER_INVALID
   reference/                          # currency catalog, fx, calendar samples
 client/
-  tui.py            # Textual TUI client (MogulApp): sections and sub-tabs, bounded window, fill on connect from GET /history/events joined to the stream by seq, Older / Live, obligations and totals from the snapshot
+  tui.py            # Textual TUI client (MogulApp): sections and sub-tabs, bounded window, fill on connect from GET /history/events joined to the stream by seq, Older / Live, obligations and totals from the snapshot. After ADR-0009, new TUI features are disabled unless they are world-level controls
   widgets.py        # SelectableRichLog: line cursor, click / keyboard selection, copy, drop_oldest (window), move_tail_to_front (Older blocks)
+frontend/           # React + Tailwind simulation UI (ADR-0009). Vite starter until handoff 93. Built assets are served by the simulation server
 docs/
   RELEASE-NOTES.md  # per-stage notes incl. Agency Boundary Audit (ADR-0003)
 tests/
@@ -416,3 +418,4 @@ Current ADRs:
 - `0006` — Bounded client history and server event history. Closed 2026-12-27 after handoff `84`. The TUI holds a window of recent ticks (Stage 1 default `7`; from Stage 2 the default comes from `debug_history_default_ticks`, `--history-ticks` override) and keeps balances and totals whatever the depth; the server keeps `debug_history_max_ticks` ticks of stream events and serves them through `GET /history/events`. No client-side database. Delivered in three stages, in order, one handoff each under `docs/spec/`: `82-tui-bounded-history-stage1-handoff.md` (delivered 2026-12-27, `05b800c`), `83-event-history-store-stage2-handoff.md` (delivered 2026-12-27, `195b834`, clarification `95f3f27`), `84-tui-history-browse-stage3-handoff.md` (delivered 2026-12-27, `30fde73`, client only). The owner reviewed decisions 6–16 on 2026-12-25. Open questions 1–5 stay outside this close. Handoff `90` (TUI section layout) is delivered in the same commit as `82`.
 - `0007` — Non-payment consequences. Accepted 2026-12-27. The creditor authors a sequence of warning, penalty and disable_tx on each fee and settlement-demand contract. Handoff `91-non-payment-consequences-handoff.md` is delivered (2026-12-27). The owner ruled that only overdue invoices count in the unpaid aggregate (decision 18). Money storage stays in ADR-0008.
 - `0008` — Money storage. Accepted 2026-12-27. Generalizes the existing claim that a Pop has money at the provider into cash-in-hand versus a claim on a custodian, for every agent. Proto-Bank is a default vendor, not a built-in singleton. Handoff `92-money-storage-handoff.md` is ready.
+- `0009` — Web client as primary UI. Accepted 2026-12-27. The browser UI is the primary operator surface. Vite builds it; the simulation server serves it. The TUI stays as basic server control; new TUI features are disabled unless they are world-level controls. Handoff `93-web-client-handoff.md` is ready and delivers TUI parity in one slice.

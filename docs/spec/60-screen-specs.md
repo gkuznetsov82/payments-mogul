@@ -184,6 +184,46 @@ This prototype UI remains text-first and does not require graphical chart render
 
 ---
 
+## Web client (ADR-0009)
+
+**Binding:** required when handoff **`93`** is delivered. The web client is the primary operator surface. It reaches parity with today’s TUI: the same sections, the same snapshot and history sources, the same commands. Charts stay out of this handoff.
+
+### Shell
+
+- `GET /` is the play page. The run strip stays visible: Pause, Resume, Next Day, speed, Reload, Shutdown, Exit, plus `tick_id`, `simulation_date`, `default_currency`, `run_mode`, speed and the single-budget countdown.
+- Next Day is enabled only while paused.
+- Reconnect is in the lifecycle banner and is shown whenever no stream is live.
+- Exit disconnects this browser session and leaves Reconnect available.
+- Sections: World, Pipeline, Books, Accounts, Obligations, Messages, Logs. Keys `1`–`7` switch them in that order.
+
+### Session and history
+
+- Connect order: `GET /snapshot`, fill each windowed section from `GET /history/events`, then SSE `/events`. Join by `seq` and `last_event_seq` as **`52`** §Client use of history.
+- Window depth is `config.debug_history_default_ticks`, clamped to `config.debug_history_max_ticks`. Line cap is 2000 per windowed list.
+- Current state, `obligations[]`, `ledgers[]` and container `current_balance` / `movement_*` come from the snapshot.
+- Older / Live apply to Logs, Pipeline, Books / Movements and Accounts / Movements, with the same rules as **§TUI history window** Stage 3.
+- Windowed event names:
+  - Pipeline: `transaction_intent_event`, `fee_accrual_event`, `invoice_transaction_event`, `settlement_demand_event`
+  - Books / Movements: `posting_entry_event`, `settlement_resolution_event`
+  - Accounts / Movements: `value_transfer_event`
+  - Logs: `tick_intake_window_opened`, `tick_intake_window_closed`, `tick_user_inputs_processed`, `tick_committed`, `pause_requested`, `pause_cancelled`, `command_ack`, `action_outcome`, `operator_message_event`, `operator_action_ack_event`, `speed_changed`
+
+### Sections
+
+- World, Books and Accounts use the sub-tabs and scope selectors in **§Section layout**.
+- World fields are those of **View A**, including later stage additions, shown when the snapshot carries them.
+- Pipeline, Books, Accounts, Obligations, Messages and Logs follow Views B–F and **§Selected-row detail**.
+- Obligations scoping matches today’s TUI: for the selected agent, creditor + issued keeps rows whose `creditor_agent_id` is that agent; creditor + received keeps rows whose creditor is that agent and whose debtor is not; debtor + issued keeps rows whose debtor is that agent and whose creditor is not; debtor + received keeps rows whose `debtor_agent_id` is that agent.
+- Pay now, hold and release hold post to `/actions/pay_now`, `/actions/hold` and `/actions/release_hold` with `entity_type` and `entity_id`.
+- A snapshot field is shown when present and omitted when absent, so the client runs before and after handoff `92`.
+- No vendor, product or Pop id is written into the client.
+
+### Out of this handoff
+
+Charts, new filters, compare-by-tick, hierarchical expand/collapse, and a dedicated intent-trace view.
+
+---
+
 ## TUI history window (ADR-0006)
 
 **Binding:** required (**`72-adr/0006-bounded-client-history-and-server-event-history.md`**). Stage 1, Stage 2 and Stage 3 rules apply now. Protocol side: **`52-realtime-ui-protocol.md`** §Event history.

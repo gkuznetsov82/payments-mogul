@@ -20,8 +20,8 @@ Information architecture and interaction design for the industrial / command-cen
 - **Section layout** — World, Books and Accounts split their content into sub-tabs, with a scope selector where a list grows with the world. Obligations, Messages and Logs show the selected row in a detail pane, as Pipeline, Books and Accounts already do (**`60-screen-specs.md`** §Section layout, §Selected-row detail).
 - **Reload config + restart world** — Provide explicit control to request server config re-read and world restart; UI should show in-progress restart state and replace displayed world state only after confirmed restart completion event/snapshot.
 - **Shutdown server** — Provide explicit control to request graceful server shutdown; UI should show shutdown-pending/offline state after `server_shutdown` event and follow reconnect policy when `will_restart=true`.
-- **Reconnect client** — Whenever the TUI has no live event stream, provide an explicit control to connect again without leaving the client. This covers the halted "server offline" state and the wait between automatic retries. **Reconnect** is a client-session action: it starts no server and sends no control command (**`52-realtime-ui-protocol.md`**, **`60-screen-specs.md`**).
-- **Exit client** — Provide an explicit control to leave the TUI and return the operator to the terminal prompt. **Exit** is a client-session action: it disconnects this TUI from the simulation server and restores the terminal. It must not request config reload or server shutdown. The simulation process may keep running so a later TUI session can reconnect. **Exit** remains required when the server is already restarting, shut down, or offline. `Ctrl+C` stays reserved for log copy (**`60-screen-specs.md`**) and must not be the only documented way to leave the client. A hidden framework default that is not labeled in the TUI does not satisfy this requirement.
+- **Reconnect client** — Whenever a client has no live event stream, provide an explicit control to connect again without leaving the client. This covers the halted "server offline" state and the wait between automatic retries. **Reconnect** is a client-session action: it starts no server and sends no control command (**`52-realtime-ui-protocol.md`**, **`60-screen-specs.md`**).
+- **Exit client** — Provide an explicit control to leave the client. On the TUI, **Exit** disconnects from the simulation server and restores the terminal. On the web client, **Exit** disconnects this browser session and leaves **Reconnect** available (**ADR-0009**). **Exit** must not request config reload or server shutdown. The simulation process may keep running so a later session can reconnect. **Exit** remains required when the server is already restarting, shut down, or offline. On the TUI, `Ctrl+C` stays reserved for log copy (**`60-screen-specs.md`**) and must not be the only documented way to leave the client. A hidden framework default that is not labeled does not satisfy this requirement.
 
 ---
 
@@ -39,6 +39,17 @@ Information architecture and interaction design for the industrial / command-cen
 - Reconnect strategy should follow server-provided `reconnect_after_ms` hint when present; otherwise use bounded exponential backoff.
 
 ---
+
+## Web client (ADR-0009)
+
+**Binding:** required when handoff **`93`** is delivered. The browser UI is the primary operator surface. New observability features land there.
+
+- Play URL is `GET /` on the simulation server. The page, `/snapshot`, `/events` and the control endpoints share one origin.
+- The always-visible run strip carries Pause, Resume, Next Day, speed, Reload, Shutdown and Exit, plus tick, date, currency, run mode and the single-budget countdown.
+- Primary sections match today’s TUI: World, Pipeline, Books, Accounts, Obligations, Messages, Logs. `1`–`7` switch those sections.
+- Reconnect sits in the lifecycle banner and is shown whenever no stream is live.
+- Charts stay out of this slice.
+- Until handoff `93` is delivered, the current TUI remains the operator console. New TUI features are disabled unless they are world-level controls named in **ADR-0009** decision 2.
 
 ## TUI scaling and accessibility (required)
 
@@ -81,17 +92,19 @@ Information architecture and interaction design for the industrial / command-cen
 - Relationship to "Victoria 3 industrial" metaphor (concrete UI motifs)
 - Debug **query** / drill-down UX against persisted bucket history (tables, filters)
 
-### TUI information architecture extension (pipeline observability)
+### Information architecture (pipeline observability)
 
-- TUI should expose primary operator sections (tabs or equivalent):
+The web client and, until it is slimmed, the TUI expose the same operator sections:
+
+- Primary operator sections:
   - `Run` (timing controls; always visible strip/section),
   - `World` (comprehensive world view),
   - `Pipeline` (transactions/fees/value transfers),
-  - `Ledger` (ledger/value-container/reconciliation),
-  - `Controls` (command interactions),
+  - `Books` and `Accounts` (ledger and value-container reconciliation),
+  - `Obligations` and `Messages`,
   - `Logs` (command/outcome/event stream).
-- World, Books and Accounts use sub-tabs inside the section. Sub-tabs do not add primary sections and do not change `F1`–`F7` (**`60-screen-specs.md`** §Section layout).
-- Interaction objective: an operator can trace one transaction path from intent creation through fee accrual to posting/transfer and invoice settlement without leaving the TUI.
+- World, Books and Accounts use sub-tabs inside the section. Sub-tabs do not add primary sections. On the TUI they do not change `F1`–`F7`. On the web client they do not change `1`–`7` (**`60-screen-specs.md`** §Section layout, §Web client).
+- Interaction objective: an operator can trace one transaction path from intent creation through fee accrual to posting/transfer and invoice settlement without leaving the client.
 - Expert workflow priority:
   - fast keyboard section switching,
   - consistent identifiers across sections (`tick_id`, `product_id`, `intent_id`, `fee_id`),

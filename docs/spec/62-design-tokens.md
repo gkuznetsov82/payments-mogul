@@ -6,6 +6,24 @@
 
 Industrial/command-center visual system: Tailwind-oriented tokens.
 
+## Web client tokens (ADR-0009)
+
+**Binding:** required when handoff **`93`** is delivered. Tailwind-oriented. Sharp, industrial, no plastic.
+
+- `web.color.bg`: `#0f1419`
+- `web.color.panel`: `#1a222c`
+- `web.color.border`: `#3d4a57`
+- `web.color.text`: `#d7dee6`
+- `web.color.muted`: `#8b98a5`
+- `web.color.accent`: `#6aa8c9`
+- `web.color.ok`: `#6a9a6a`
+- `web.color.warning`: `#d4a017`
+- `web.color.alert`: `#d45b4a`
+- `web.font.family`: `JetBrains Mono`, then `ui-monospace`, then monospace
+- `web.radius`: `0`
+- `web.space`: `4`, `8`, `12`, `16` px
+- `web.focus.ring`: high-contrast solid, same intent as `tui.focus.ring_style`
+
 ## Contents (to complete)
 
 - Color palette (slate, charcoal, cold grays; alert accents)

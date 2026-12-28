@@ -106,7 +106,7 @@ _Still to add: MDR, interchange and other fee terms, with **`21-fee-economics.md
 
 - **`70-test-strategy.md`** — Property tests on economics, golden scenarios, API contract tests, UI smoke scope.
 - **`71-implementation-roadmap.md`** — Phases and explicit “done” per phase.
-- **`72-adr/`** — Architecture Decision Records for costly-to-reverse choices only. `0007` (non-payment consequences) is accepted; handoff `91` was delivered 2026-12-27. `0008` (money storage) is accepted; handoff `92` is ready.
+- **`72-adr/`** — Architecture Decision Records for costly-to-reverse choices only. `0007` (non-payment consequences) is accepted; handoff `91` was delivered 2026-12-27. `0008` (money storage) is accepted; handoff `92` is ready. `0009` (web client as primary UI) is accepted; handoff `93` is ready.
 - **`73-transaction-pipeline-handoff.md`** — RACI boundaries and prioritized implementation handoff backlog for transaction pipeline delivery.
 - **`74-world-builder-config-designer.md`** — Standalone World Builder (`v0_viewer`) product and contract spec for YAML validate/normalize/visualize/export flow.
 - **`75-world-builder-handoff.md`** — RACI boundaries and prioritized implementation handoff backlog for World Builder delivery.
@@ -127,6 +127,7 @@ _Still to add: MDR, interchange and other fee terms, with **`21-fee-economics.md
 - **`90-tui-section-layout-handoff.md`** — Handoff for TUI sub-tabs and scope selectors on World, Books and Accounts, and for detail panes on Obligations, Messages and Logs. Delivered 2026-12-27 (`05b800c`), with handoff `82`.
 - **`91-non-payment-consequences-handoff.md`** — Handoff for ADR-0007: creditor-authored warning, penalty and `disable_tx`, and TUI `DisableTx` / `EnableTx` against one counterparty. Delivered 2026-12-27 (`e97a0dc`). The owner ruled that only overdue invoices count in the unpaid aggregate.
 - **`92-money-storage-handoff.md`** — Handoff for ADR-0008: cash-in-hand and claims on a custodian, default bank, issuer cash at the correspondent. Ready. Clarified 2026-12-27 after the first implementation stop.
+- **`93-web-client-handoff.md`** — Handoff for ADR-0009: browser UI at TUI parity, served by the simulation server. Ready.
 
 ### Ideation notes (non-authoritative)
 

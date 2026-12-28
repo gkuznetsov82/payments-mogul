@@ -375,6 +375,14 @@ The "server offline" state must not be terminal for the client session. The oper
 
 ---
 
+## Web client (ADR-0009)
+
+**Binding:** required when handoff **`93`** is delivered.
+
+- The web client uses the same SSE stream, snapshot, history fill and `seq` join as the TUI (**§Event history**, **§Manual reconnect**).
+- Commands stay on the existing HTTP endpoints. The stream remains one-way (ADR-0001).
+- A browser `EventSource` on the same origin as `GET /` is the play transport. No CORS headers are required for this slice.
+
 ## Contents (to complete)
 
 - Channel(s): WebSocket vs SSE
