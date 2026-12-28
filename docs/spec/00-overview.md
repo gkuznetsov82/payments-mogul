@@ -103,7 +103,7 @@ _Still to add: MDR, interchange and other fee terms, with **`21-fee-economics.md
 
 - **`70-test-strategy.md`** — Property tests on economics, golden scenarios, API contract tests, UI smoke scope.
 - **`71-implementation-roadmap.md`** — Phases and explicit “done” per phase.
-- **`72-adr/`** — Architecture Decision Records for costly-to-reverse choices only. `0007` (non-payment consequences) is accepted; no handoff is ready. `0008` (money storage) is proposed; no handoff is ready.
+- **`72-adr/`** — Architecture Decision Records for costly-to-reverse choices only. `0007` (non-payment consequences) is accepted; no handoff is ready. `0008` (money storage) is accepted; no handoff is ready.
 - **`73-transaction-pipeline-handoff.md`** — RACI boundaries and prioritized implementation handoff backlog for transaction pipeline delivery.
 - **`74-world-builder-config-designer.md`** — Standalone World Builder (`v0_viewer`) product and contract spec for YAML validate/normalize/visualize/export flow.
 - **`75-world-builder-handoff.md`** — RACI boundaries and prioritized implementation handoff backlog for World Builder delivery.
