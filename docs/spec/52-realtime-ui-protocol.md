@@ -206,7 +206,7 @@ Stages 2 and 3 were delivered on 2026-12-25 and their fields are required. Stage
 ### Money storage (ADR-0008)
 
 - `state_snapshot` Pop entries keep `own_funds` as cash plus claims, and add `cash_in_hand` and `bank_claim`.
-- Container rows for a `{ctx.holder}` container carry `holder_id`. For a Pop claim, `holder_id` is the `pop_id` and `pop_id` remains populated. For an issuer settlement or fee claim, `holder_id` is the issuer instrument `product_id` and `pop_id` is null.
+- Container rows for a `{ctx.holder}` container carry `holder_id` and `claim_ref`. For a Pop claim, `holder_id` is the `pop_id` and `pop_id` remains populated. For an issuer claim, `holder_id` is the issuer instrument `product_id` and `pop_id` is null. `claim_ref` is the holder's reference.
 - A `Load` outcome names the custodian as `vendor_id` / `product_id` when the Pop has a custodian, and the instrument as `instrument_vendor_id` / `instrument_product_id`.
 - `containers[]` includes custodian cash, deposit rows, Pop `pop_cash`, and issuer `customer_funds_cash_container`.
 - A refused intent carries reason `COUNTERPARTY_TX_DISABLED`.

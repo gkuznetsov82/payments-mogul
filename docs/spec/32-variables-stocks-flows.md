@@ -95,7 +95,7 @@ Within the simulated world, money is created only by income and destroyed only b
 | **Cash-in-hand** | The holder | Self-custodied fiat. A Pop's cash is `pop_cash`. |
 | **E-money claim** | The holder, as a row at the custodian | What the holder can instruct the custodian to pay. The cash sits at the custodian. |
 | **Instrument balance** | Claim of the Pop on the issuer | Unchanged in meaning. The issuer is the custodian. Backing cash is `customer_funds_cash_container` at the issuer. |
-| **Issuer settlement and fee claims** | Issuer instrument, at its correspondent | The issuer's money, kept at the correspondent. Holder is the instrument `product_id`. |
+| **Issuer settlement and fee claims** | Issuer instrument, at its correspondent | The issuer's money, kept at the correspondent. Holder is the instrument `product_id`. Each claim is named by the issuer's `claim_ref`. |
 
 - Pop `own_funds` = cash-in-hand + claims at the Pop's custodian.
 - `F` = unreserved cash + unreserved claims the Pop can pay from. An unpaid banked `Load` demand reserves those own funds even though the demand debtor is the custodian.

@@ -249,10 +249,12 @@ Hard errors, binding when handoff `92` is delivered:
 | `E_CORRESPONDENT_UNBOUND` | An issuer instrument has a balance container and does not bind `correspondent_product`. |
 | `E_OPENING_CASH_SHORT` | Replaces the Stage 5 condition: an issuer's `customer_funds_cash_container` opening amount is below the sum of `opening_balance` on links to that instrument. |
 | `E_CUSTODIAN_CASH_SHORT` | A custodian's opening cash is below the sum of its `deposit_opening_balances[]`. |
-| `E_CLAIM_SOURCE_INVALID` | A payment policy or asset-transfer side authors both a claim endpoint and a container ref, or authors neither; `source_claim` or `destination_claim` names a role that is not a `CustodianProduct`; or names a container that is not a deposit container of that custodian. |
+| `E_CLAIM_SOURCE_INVALID` | A payment policy or asset-transfer side authors both a claim endpoint and a container ref, or authors neither; `source_claim` or `destination_claim` names a role that is not a `CustodianProduct`; or names a `claim_ref` the paying or owning holder does not declare. |
+| `E_CLAIM_REF_INVALID` | A holder declares a duplicate `claim_ref` at one custodian; an issuer `settlement_claim_ref` or `fee_claim_ref` is missing from its `claims[]`; a Pop `claim_ref` is empty; or a `deposit_opening_balances[]` row names a `(holder_id, claim_ref)` that no holder declares at that custodian. |
 | `E_POP_SETTLEMENT_INVALID` | Extended: `sd_load_pop_to_rail.debtor_role` is not `load_payer` when any Pop binds a custodian, and not `ctx.pop` when no Pop binds a custodian. |
 | `E_LOAD_FUNDING_UNFORWARDED` | A `CustodianProduct` profile does not forward `Load` as `Load-Funding` to the instrument's funding rail. |
 | `E_CUSTOMER_FUNDS_CASH_MISSING` | An issuer instrument has a balance container and its profile does not declare `customer_funds_cash_container`. |
+| `E_CUSTODIAN_DEPOSIT_CONTAINER_INVALID` | A `CustodianProduct` profile does not declare exactly one context-scoped deposit container. |
 
 Static route walk, replaced for `Load`:
 

@@ -3,7 +3,7 @@
 - **Status:** Accepted
 - **Date:** 2026-12-27
 - **Builds on:** ADR-0005 (Pop as settlement party; instrument balance as a context-scoped container; `MAL` as terminal sink)
-- **Acceptance:** Opened by the owner on 2026-12-27 from `unstructured-notes/Money-storage-ideation-2026-12-26.md`. The owner asked for a separate ADR, and asked that the existing "money held elsewhere" layer be made universal rather than a Pop-only special case. The owner reviewed the proposed decisions the same day: decisions 5–11 and 13–17 accepted with the revisions recorded below; decision 12 withdrawn as a staged exception; open questions 1–7 answered as decisions 18–24. ADR-0007 handoff `91` was delivered the same day. The owner then asked for the numbered specs and a handoff so Claude can implement ADR-0008. Decisions 25–36 were derived by the architect to make the accepted decisions expressible. Handoff `92` is ready. Numbered chapters carry the contract. Decisions 37–52 answer the implementation stop of 2026-12-27.
+- **Acceptance:** Opened by the owner on 2026-12-27 from `unstructured-notes/Money-storage-ideation-2026-12-26.md`. The owner asked for a separate ADR, and asked that the existing "money held elsewhere" layer be made universal rather than a Pop-only special case. The owner reviewed the proposed decisions the same day: decisions 5–11 and 13–17 accepted with the revisions recorded below; decision 12 withdrawn as a staged exception; open questions 1–7 answered as decisions 18–24. ADR-0007 handoff `91` was delivered the same day. The owner then asked for the numbered specs and a handoff so Claude can implement ADR-0008. Decisions 25–36 were derived by the architect to make the accepted decisions expressible. Handoff `92` is ready. Numbered chapters carry the contract. Decisions 37–57 answer the implementation stop and the claim-naming ruling of 2026-12-27.
 
 ## Context
 
@@ -42,7 +42,7 @@ ADR-0007 already parked this topic: money storage, container types, corresponden
 
 5. **Two custody kinds in the first delivery: cash-in-hand and e-money claim.** Cash-in-hand is self-custodied. An e-money claim is a fiat balance kept at a named custodian. Digital assets and equities stay out of this ADR's first delivery.
 6. **A claim is what the holder reads. The cash sits at the custodian.** The holder keeps no second cash copy of a claim. This is the instrument-balance rule, applied to every depositor.
-7. **A custodian holds one deposit row per holder.** Context-scoped containers generalize from `{ctx.pop}` to one row per depositor of any party kind. The instrument balance remains one such row: holder the Pop, custodian the issuer.
+7. **A custodian holds deposit rows for its holders.** Context-scoped containers generalize from `{ctx.pop}` to rows of any party kind. The instrument balance remains one such row: holder the Pop, custodian the issuer. Decision 54 sets the row key.
 8. **A payment from a claim is an instruction to the custodian.** The custodian moves the cash. The claim falls when that movement succeeds. Money between agents still moves by settlement demand and payment policy. The payment policy of a claim names the custodian, not a vault the payer does not hold.
 9. **Cash-in-hand is a container the holder keeps.** It can be deposited to a custodian and withdrawn back. Storing cash is free in the first delivery. A Pop may start with cash, with a claim, or with both, as the world authors.
 10. **Proto-Bank is a default vendor, not a built-in singleton.** The shipped world includes it by a naming convention the spec will name. The engine does not special-case its id. A world may replace it, rename it, or author further banks. It holds deposit rows as an ordinary custodian product, with the same gates, calendar and fees as any other vendor. It can act as correspondent for a funding rail. `MAL` stays the only built-in party of its kind: it is outside the pipeline. A bank is inside it.
@@ -81,9 +81,9 @@ ADR-0007 already parked this topic: money storage, container types, corresponden
 
 ### Clarifications after the first implementation stop (2026-12-27)
 
-37. **Deposit containers are declared on the custodian profile.** The issuer does not redeclare them. An issuer payment policy pays a claim with `source_claim` `{custodian_role, container_ref}`, not with a context-scoped `source_container_ref`. `E_CONTEXT_CONTAINER_MISUSE` stays in force for a local context-scoped container.
-38. **A custodian holds one row per holder in each deposit container.** Settlement and fee claims are two containers. The holder of an issuer claim is the issuer instrument `product_id`. The holder of a Pop claim is the `pop_id`.
-39. **Claim opening rows are authored on the custodian** as `deposit_opening_balances[]` with `container_ref`, `holder_id` and `opening_amount`. Correspondent cash opening is authored on the custodian cash container and must be at least the sum of those rows.
+37. **Deposit containers are declared on the custodian profile.** The issuer does not redeclare them. An issuer payment policy pays a claim with `source_claim`, not with a context-scoped `source_container_ref`. Decision 55 sets the claim endpoint to `{custodian_role, claim_ref}`. `E_CONTEXT_CONTAINER_MISUSE` stays in force for a local context-scoped container.
+38. **Amended by decision 54.** Settlement and fee claims are two claims of the same holder. The holder of an issuer claim is the issuer instrument `product_id`. The holder of a Pop claim is the `pop_id`.
+39. **Claim opening rows are authored on the custodian.** Decision 57 sets their keys to `holder_id` and `claim_ref`. Correspondent cash opening is authored on the custodian cash container and must be at least the sum of those rows.
 40. **Amended by decision 45.** The first clarification compared the settlement-claim opening to the sum of `opening_balance`. Customer-funds cash stays at the issuer, so that comparison is the wrong left-hand side.
 41. **The rail demand debtor is the reserved token `load_payer`.** It resolves to `ctx.origin` when the Load origin is a `CustodianProduct`, and to `ctx.pop` otherwise. One rail may serve banked and unbanked Pops.
 42. **A banked custodian forwards `Load-Funding` to the instrument's funding rail.** The rail accepts `Load` and `Load-Funding`. `fee_funding_rail_load` and `sd_load_pop_to_rail` trigger on both ids.
@@ -93,13 +93,21 @@ ADR-0007 already parked this topic: money storage, container types, corresponden
 ### Further clarifications after the same stop (2026-12-27)
 
 45. **Issuer customer-funds cash is a local container `customer_funds_cash_container`.** Its opening amount is authored on the issuer product and must be at least the sum of `opening_balance` on links to that instrument. `E_OPENING_CASH_SHORT` compares that cash opening to that sum. The settlement claim does not back opening customer funds.
-46. **An asset-transfer rule may name a claim endpoint** with `source_claim` or `destination_claim` `{custodian_role, container_ref}`. The holder of that claim is the product that owns the rule. A payment policy still uses `source_claim` and omits `source_container_ref`.
-47. **Issuer load credit, withdraw debit, spend, refund and the cardholder-fee sweep use those claim endpoints** against `settlement_deposit_container`. The fee sweep destination is `fee_deposit_container`. The engine moves the backing cash with the claim.
+46. **An asset-transfer rule may name a claim endpoint** with `source_claim` or `destination_claim`. Decision 55 sets that endpoint to `{custodian_role, claim_ref}`. The holder of that claim is the product that owns the rule. A payment policy still uses `source_claim` and omits `source_container_ref`.
+47. **Issuer load credit, withdraw debit, spend, refund and the cardholder-fee sweep use those claim endpoints** against the issuer's `settlement_claim_ref`. The fee sweep destination is the issuer's `fee_claim_ref`. The engine moves the backing cash with the claim.
 48. **A settlement payment whose creditor is an issuer instrument with `correspondent_product` credits that instrument's settlement claim** and the correspondent cash. The rail does not pay into an issuer vault.
 49. **An unpaid banked `Load` demand reserves the Pop's own funds** for the unpaid amount, even though `load_payer` resolves to the custodian.
 50. **`load_payer` is an allowed `debtor_role` token.** `Load-Funding` is not a reserved outgoing id.
 51. **The `Load` static walk starts at the custodian when the Pop binds one, and at the rail otherwise.** `Onboard` and `Withdraw` still start at the instrument.
 52. **Money storage sections replace the Stage 3 and Stage 5 sentences they contradict**, including `{ctx.pop}` paths, issuer vault payment sources, `Load` addressed only to the rail, and settlement-container opening cash.
+
+### Claim naming (owner, 2026-12-27)
+
+53. **The custodian names its own containers.** Those names need only be unique within the custodian profile. The custodian does not declare which claim is settlement and which is fees. The engine does not require purpose names such as `settlement_deposit_container`.
+54. **A claim row is keyed by custodian, holder and `claim_ref`.** `claim_ref` is the holder's reference for that claim. The unique key is `holder_id` plus `claim_ref` at that custodian. Two holders may reuse the same `claim_ref`. One holder may not.
+55. **An issuer instrument declares its claims** as `claims[]` (`claim_ref`, `custodian_role`) and names `settlement_claim_ref` and `fee_claim_ref` from that list. A claim endpoint names `custodian_role` and `claim_ref`.
+56. **A Pop's `claim_ref` is `own_funds.claim_ref`**, default `own_funds`. The Pop authors no profile.
+57. **Opening claim rows on the custodian carry `holder_id`, `claim_ref`, `opening_amount` and `currency`.**
 
 ### Out of scope
 
@@ -131,3 +139,4 @@ None.
 | 1 | Owner review of proposed decisions 5–17 and open questions 1–7 | Project owner | Closed 2026-12-27: decisions accepted with decision 12 withdrawn; questions answered as 18–24 |
 | 2 | Numbered-spec update and first-delivery handoff | Architect | Closed 2026-12-27: chapters updated; handoff `92-money-storage-handoff.md` ready |
 | 3 | Implementation against handoff `92` | Claude | Stopped 2026-12-27: clarification requested. Decisions 37–52 answer it. Handoff `92` remains the implementation contract. |
+| 4 | Claim naming | Project owner | Closed 2026-12-27: custodian names its containers; claim key is holder plus the holder's `claim_ref` (decisions 53–57). |
