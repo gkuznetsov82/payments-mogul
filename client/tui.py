@@ -30,6 +30,12 @@ Implements the client-side of 51-api-contract and 52-realtime-ui-protocol:
 - Section layout (spec 60 §Section layout / §Selected-row detail, handoff 90):
   World, Books and Accounts sub-tabs with snapshot-built scope selectors; a
   detail pane for the selected row in every selectable list
+- History from the server (spec 60 §Stage 3, spec 52 §Client use of history,
+  ADR-0006 Stage 3, handoff 84): open obligations, Books totals and Accounts
+  movement totals come from the snapshot; the window is filled from
+  GET /history/events on every connect and joined to the live stream by `seq`
+  and `last_event_seq`; Older / Live controls on Logs, Pipeline, Books and
+  Accounts step back through what the server retains
 """
 
 from __future__ import annotations
@@ -70,6 +76,56 @@ NO_EVENT_PAYLOAD = "client notice: this line has no event payload"
 # and Pop option is read from the snapshot (spec 60 §Scope selectors).
 SCOPE_ALL = "__all__"
 SCOPE_NONE = "__none__"
+
+# Records per page of GET /history/events (spec 51 §Event history query:
+# `limit` is 1..5000). A fill or an Older fetch follows `next_after_seq`.
+HISTORY_PAGE_LIMIT = 2000
+
+# Spec 60 §Stage 3, Older: "using only that section's event names". The event
+# names each windowed list is written from; the same mapping the live dispatch
+# uses (`_format_event_line`). Logs lists the lifecycle, command, outcome,
+# message and acknowledgement events.
+SECTION_EVENTS: dict[str, tuple[str, ...]] = {
+    "pipeline-log": ("transaction_intent_event", "fee_accrual_event",
+                     "invoice_transaction_event", "settlement_demand_event"),
+    "books-log": ("posting_entry_event", "settlement_resolution_event"),
+    "accounts-log": ("value_transfer_event",),
+    "event-log": ("tick_intake_window_opened", "tick_intake_window_closed",
+                  "tick_user_inputs_processed", "tick_committed", "pause_requested",
+                  "pause_cancelled", "command_ack", "action_outcome",
+                  "operator_message_event", "operator_action_ack_event", "speed_changed"),
+}
+SECTION_NAMES: dict[str, str] = {
+    "pipeline-log": "Pipeline", "books-log": "Books", "accounts-log": "Accounts",
+    "event-log": "Logs",
+}
+
+# Never recorded by the server (spec 52 §History store), so never a duplicate
+# of a filled record: a buffered live one is always applied.
+LIFECYCLE_EVENTS = frozenset({
+    "world_restarting", "world_restarted", "world_restart_failed", "server_shutdown",
+})
+
+
+class _GenerationMismatch(Exception):
+    """A history response for another world generation than the snapshot
+    (spec 52 §Client use of history: discard it and read the snapshot again)."""
+
+    def __init__(self, expected, got) -> None:
+        super().__init__(f"history is for world generation {got}, snapshot for {expected}")
+        self.expected = expected
+        self.got = got
+
+
+class _HistoryPage:
+    """Every record of one history query, with the retention the response stated."""
+
+    __slots__ = ("records", "retained_from", "retained_to")
+
+    def __init__(self, records: list[dict], retained_from, retained_to) -> None:
+        self.records = records
+        self.retained_from = retained_from
+        self.retained_to = retained_to
 
 
 def _e(value: Any) -> str:
@@ -325,6 +381,28 @@ class MogulApp(App):
     .window-note {
         color: $text-muted;
     }
+    /* Spec 60 §Stage 3: Older / Live beside the section label, one row high
+       so the Logs list keeps its 12 rows at 120x36 (spec 60 §Logs section
+       sizing). */
+    .history-row {
+        height: 1;
+    }
+    .history-row .section-label {
+        width: auto;
+        margin: 0 1 0 0;
+    }
+    .history-row Button {
+        height: 1;
+        min-width: 9;
+        width: auto;
+        border: none;
+        padding: 0 1;
+        margin: 0 1 0 0;
+    }
+    .history-note {
+        width: 1fr;
+        color: $text-muted;
+    }
     """
 
     # Keyboard shortcuts per spec 60 §Accessibility: quick-focus shortcuts for
@@ -408,6 +486,28 @@ class MogulApp(App):
                                    else DEFAULT_HISTORY_TICKS)
         self.history_max_lines: int = int(history_max_lines)
         self._clamp_logged: tuple[int, int] | None = None
+        # Spec 60 §Stage 3 / spec 52 §Client use of history. The join of a
+        # fill with the live stream: live envelopes wait in `_live_buffer`
+        # while `_buffering`; `_max_applied_seq` is the highest `seq` of a
+        # non-snapshot event applied in this world generation, and
+        # `_last_snapshot_seq` the `last_event_seq` of the snapshot applied
+        # last, so nothing is applied twice and no older snapshot overrides a
+        # newer one. `_fill_epoch` tells a stale fill from the current one.
+        self._buffering: bool = False
+        self._live_buffer: list[dict] = []
+        self._fill_epoch: int = 0
+        self._max_applied_seq: int = 0
+        self._last_snapshot_seq: int = 0
+        # What the server retains, as its last history response stated, and
+        # the server's retention depth from the snapshot config.
+        self._retained_from_tick: int | None = None
+        self._history_max_ticks: int | None = None
+        self._last_committed_tick: int | None = None
+        # Older / Live per windowed list: fetched lines held at the top of the
+        # list, the oldest tick fetched so far, and the fetches in flight.
+        self._fetched_lines: dict[str, int] = {lid: 0 for lid in self.LOG_IDS}
+        self._fetched_oldest_tick: dict[str, int | None] = {lid: None for lid in self.LOG_IDS}
+        self._older_busy: set[str] = set()
         # The tick a line with no tick of its own belongs to: the tick that
         # was current when it was written.
         self._current_tick: int = 0
@@ -450,13 +550,13 @@ class MogulApp(App):
         # Populated from snapshot as (vendor_id, product_id) pairs become known.
         self._agent_targets: list[tuple[str, str, str]] = []  # (vendor_id, product_id, label)
         self._selected_target_key: str = SCOPE_NONE
-        # Books (ledger) + Accounts (value container) hierarchy state, populated
-        # from posting_entry_event + value_transfer_event. Key: (product_id, path).
-        # Movement_net is diagnostic only — authoritative current_balance comes
-        # from `_container_balances` (spec 60 §View D: "must show authoritative
-        # container current_balance ... separately from movement-derived net").
-        # These are running totals: one entry per path, never windowed
-        # (spec 60 §What the client holds).
+        # Books (ledger) + Accounts (value container) running totals, keyed
+        # "product_id::path". Spec 60 §Stage 3, "State from the snapshot":
+        # Books totals come from the snapshot's `ledgers[]` and Accounts
+        # movement totals from `containers[].movement_net` / `movement_count`;
+        # the client no longer accumulates them from events. Movement_net is
+        # diagnostic only — authoritative current_balance comes from
+        # `_container_balances` (spec 60 §View D).
         self._books_by_path: dict[str, dict] = {}
         self._accounts_by_path: dict[str, dict] = {}
         # Spec 52 §Container balance visibility contract: keyed by
@@ -475,17 +575,26 @@ class MogulApp(App):
         self._speed_multiplier: float = 1.0
         self._speed_cycle: tuple[float, ...] = (1.0, 2.0, 3.0)
         # v4 Obligations + Messages state.
-        # _invoices: invoice_id -> dict payload from invoice_transaction_event.
-        # _resolutions: invoice_id -> resolution dict (post-settlement).
+        # _invoices: invoice_id -> invoice payload. Open obligations come from
+        #   the snapshot's `obligations[]` (spec 60 §Stage 3); closed ones of
+        #   the window from the invoice and settlement events.
+        # _resolutions: invoice_id -> latest resolution dict.
         # _invoice_closed_tick: invoice_id -> the tick that closed it (the
         #   `paid` settlement's tick, or the issue tick when payable=false).
         #   Only closed obligations are windowed (spec 60 §Open obligation).
+        # _invoice_seq: invoice_id -> `seq` of the event that added it (0 when
+        #   the snapshot did), the join with `last_event_seq`: a snapshot that
+        #   does not list an open invoice it already reflects has closed it.
+        # _on_hold: invoice_id -> held, from `obligations[].on_hold` and the
+        #   accepted hold / release_hold acknowledgements since.
         # _messages: list of operator_message_event dicts with local `read`
         #   and `_tick` (the tick the message arrived in).
         # _obligations_selected_entity: (entity_type, entity_id) for actions.
         self._invoices: dict[str, dict] = {}
         self._resolutions: dict[str, dict] = {}
         self._invoice_closed_tick: dict[str, int] = {}
+        self._invoice_seq: dict[str, int] = {}
+        self._on_hold: dict[str, bool] = {}
         self._messages: list[dict] = []
         self._obligations_selected_entity: Optional[tuple[str, str]] = None
         self._messages_selected_id: Optional[str] = None
@@ -564,6 +673,8 @@ class MogulApp(App):
             return value if isinstance(value, int) and not isinstance(value, bool) and value >= 1 else None
         default = _int(cfg.get("debug_history_default_ticks"))
         maximum = _int(cfg.get("debug_history_max_ticks"))
+        if maximum is not None:
+            self._history_max_ticks = maximum
         if self._requested_history_ticks is not None:
             depth = self._requested_history_ticks
         elif default is not None:
@@ -586,6 +697,21 @@ class MogulApp(App):
             Static(NO_ROW_SELECTED, id=widget_id, classes="row-detail-pane"),
             classes="row-detail-scroll",
         )
+
+    def _history_row(self, log_id: str, label: str | None = None) -> Horizontal:
+        """Spec 60 §Stage 3, Older / Live: the two controls of a windowed
+        list, keyboard reachable (focusable buttons), with the note that
+        states why Older is disabled or what it would fetch. Shares the row
+        with the section label so the list keeps its height."""
+        children: list = []
+        if label:
+            children.append(Label(label, classes="section-label"))
+        children += [
+            Button("◀ Older", id=f"older-{log_id}", classes="history-btn", disabled=True),
+            Button("● Live", id=f"live-{log_id}", classes="history-btn"),
+            Static("", id=f"hnote-{log_id}", classes="history-note"),
+        ]
+        return Horizontal(*children, classes="history-row")
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
@@ -672,8 +798,8 @@ class MogulApp(App):
                                     yield Button("Close TX", id="btn-close-tx", variant="error")
             with TabPane("Pipeline [F2]", id="tab-pipeline"):
                 with Vertical(classes="tab-pane-content"):
-                    yield Label("Intents (original + routed) · Fees · Transfers · Invoices",
-                                classes="section-label")
+                    yield self._history_row(
+                        "pipeline-log", "Intents (original + routed) · Fees · Transfers · Invoices")
                     yield self._log_hint()
                     yield SelectableRichLog(id="pipeline-log", highlight=True, markup=True,
                                             auto_scroll=True)
@@ -697,6 +823,7 @@ class MogulApp(App):
                                     yield Static("(no postings yet)", id="books-tree")
                         with TabPane("Movements", id="books-movements"):
                             with Vertical(classes="subtab-content"):
+                                yield self._history_row("books-log", "Postings · Settlements")
                                 yield self._log_hint()
                                 yield SelectableRichLog(id="books-log", highlight=True,
                                                         markup=True, auto_scroll=True)
@@ -727,6 +854,7 @@ class MogulApp(App):
                                     yield Static("(no transfers yet)", id="accounts-tree")
                         with TabPane("Movements", id="accounts-movements"):
                             with Vertical(classes="subtab-content"):
+                                yield self._history_row("accounts-log", "Transfers")
                                 yield self._log_hint()
                                 yield SelectableRichLog(id="accounts-log", highlight=True,
                                                         markup=True, auto_scroll=True)
@@ -825,7 +953,7 @@ class MogulApp(App):
                     yield self._detail_pane("messages-detail")
             with TabPane("Logs [F7]", id="tab-logs"):
                 with Vertical(classes="tab-pane-content"):
-                    yield Label("── Recent Events ──", classes="section-label")
+                    yield self._history_row("event-log", "── Recent Events ──")
                     yield self._log_hint()
                     yield SelectableRichLog(id="event-log", highlight=True, markup=True,
                                             auto_scroll=True)
@@ -906,10 +1034,11 @@ class MogulApp(App):
                             f"[green]SSE connected[/] ({_e(self.base_url)}/events)"
                             + (" after manual reconnect" if manual else "")
                         )
-                        # Refresh run_mode/tick_id/etc from the new server — otherwise
-                        # a stale SHUTTING_DOWN mode from pre-reconnect sticks until
-                        # the new server happens to emit a state_snapshot.
-                        asyncio.create_task(self._refresh_snapshot())
+                        # Spec 60 §Stage 3, "Fill on connect": read the snapshot
+                        # (run_mode, tick, obligations, totals) and the last N
+                        # ticks of history, then join the live stream by seq.
+                        # Live envelopes wait in order until the fill is applied.
+                        self._begin_fill()
                         buffer = ""
                         async for chunk in resp.aiter_text():
                             buffer += chunk
@@ -935,6 +1064,10 @@ class MogulApp(App):
             finally:
                 self._stream_live = False
                 self._connecting = False
+                # The stream is gone: a fill still in progress has nothing to
+                # join. Apply what the stream delivered, in order, so the
+                # close decision below sees a received server_shutdown.
+                self._abort_fill()
             if self._exiting:
                 break
 
@@ -991,20 +1124,441 @@ class MogulApp(App):
         except Exception:
             pass
 
-    async def _refresh_snapshot(self) -> None:
-        """Fetch /snapshot and apply it. Used both at startup and after SSE reconnect
-        so the StatusBar run_mode (which can be stale from a pre-reconnect
-        SHUTTING_DOWN state) reflects the newly-connected server's current state."""
+    async def _fetch_snapshot(self, *, log_failure: bool = False) -> dict | None:
+        """GET /snapshot, or None when it cannot be read."""
         try:
             r = await self._http.get("/snapshot")
-            if r.status_code == 200:
-                self._apply_snapshot(r.json())
+        except Exception as exc:
+            if log_failure:
+                self._log_line(f"[red]snapshot read failed[/]: {_e(exc)}")
+            return None
+        if r.status_code != 200:
+            if log_failure:
+                self._log_line(f"[red]snapshot read failed[/]: HTTP {_e(r.status_code)}")
+            return None
+        try:
+            body = r.json()
         except Exception:
-            pass
+            return None
+        return body if isinstance(body, dict) else None
+
+    async def _refresh_snapshot(self) -> None:
+        """Fetch /snapshot and apply it (startup poll, and after a history
+        response for another world generation)."""
+        snap = await self._fetch_snapshot()
+        if snap is None:
+            return
+        try:
+            self._apply_snapshot(snap)
+        except Exception as exc:  # a malformed snapshot must not end the worker
+            self._log_line(f"[red]snapshot apply failed[/]: {_e(repr(exc))}")
 
     async def _poll_snapshot(self) -> None:
         await asyncio.sleep(0.5)
+        # The connect fill reads the snapshot itself; this poll only covers a
+        # start without a stream.
+        if self._stream_live or self._buffering:
+            return
         await self._refresh_snapshot()
+
+    # ------------------------------------------------------------------ history from the server (ADR-0006 Stage 3, spec 60 §Stage 3)
+
+    def _begin_fill(self) -> None:
+        """Start the fill of the window after a connect. From now until the
+        fill is applied, live envelopes wait in `_live_buffer`."""
+        self._fill_epoch += 1
+        self._buffering = True
+        self._live_buffer = []
+        self.run_worker(self._fill_window(self._fill_epoch), exclusive=False,
+                        name="history-fill")
+
+    def _end_fill(self, epoch: int) -> None:
+        """Apply the live envelopes that waited during the fill, each once
+        (spec 52 §Client use of history), and go live."""
+        if epoch != self._fill_epoch or not self._buffering:
+            return
+        self._buffering = False
+        buffered, self._live_buffer = self._live_buffer, []
+        for envelope in buffered:
+            if self._should_apply_buffered(envelope):
+                self._apply_envelope(envelope, live=True)
+        self._refresh_history_controls()
+
+    def _abort_fill(self) -> None:
+        """The stream closed while a fill was in progress: stop waiting for
+        it (the next connect fills again) and apply what the stream delivered."""
+        self._end_fill(self._fill_epoch)
+
+    def _should_apply_buffered(self, envelope: dict) -> bool:
+        """The join rule for a live envelope that waited during the fill:
+        a lifecycle event is never recorded, so it is never a duplicate; a
+        snapshot is applied only when it is newer than the one applied; any
+        other event is applied unless a record with its `seq` already was."""
+        event_type = envelope.get("event", "")
+        if event_type in LIFECYCLE_EVENTS:
+            return True
+        if event_type == "state_snapshot":
+            data = envelope.get("data")
+            last = data.get("last_event_seq") if isinstance(data, dict) else None
+            if not (isinstance(last, int) and not isinstance(last, bool)):
+                return True
+            return last > self._last_snapshot_seq
+        seq = envelope.get("seq")
+        if isinstance(seq, int) and not isinstance(seq, bool):
+            return seq > self._max_applied_seq
+        return True
+
+    async def _fill_window(self, epoch: int) -> None:
+        """Spec 60 §Stage 3, "Fill on connect": read the snapshot, then the
+        last N ticks the server retains, apply the records in `seq` order and
+        hand over to the live stream. A history response for another world
+        generation is discarded and the snapshot read again; a failed request
+        is logged and the client shows what it has (criteria 8 and 9)."""
+        try:
+            for _attempt in range(3):
+                snap = await self._fetch_snapshot(log_failure=True)
+                if epoch != self._fill_epoch or not self._buffering:
+                    return
+                if snap is None:
+                    self._log_line("[red]history fill skipped[/]: no snapshot; "
+                                   "showing live events only")
+                    return
+                self._apply_snapshot(snap)
+                generation = snap.get("world_generation")
+                tick = snap.get("tick_id", 0)
+                if not (isinstance(tick, int) and not isinstance(tick, bool)):
+                    tick = 0
+                from_tick = max(0, tick - self.history_ticks + 1)
+                try:
+                    page = await self._fetch_history(from_tick=from_tick,
+                                                     expect_generation=generation)
+                except _GenerationMismatch as exc:
+                    if epoch != self._fill_epoch or not self._buffering:
+                        return
+                    self._log_line(
+                        f"[yellow]history fill[/] discarded: the response is for world "
+                        f"generation {_e(exc.got)}, the snapshot for {_e(exc.expected)}; "
+                        "reading the snapshot again")
+                    continue
+                except Exception as exc:
+                    if epoch != self._fill_epoch or not self._buffering:
+                        return
+                    self._log_line(f"[red]history fill failed[/]: {_e(exc)}; "
+                                   "showing live events only")
+                    return
+                if epoch != self._fill_epoch or not self._buffering:
+                    return
+                self._note_retention(page)
+                applied = await self._apply_records(page.records, epoch)
+                if epoch != self._fill_epoch or not self._buffering:
+                    return
+                await self._backfill_closed_invoices(from_tick, generation)
+                if epoch != self._fill_epoch or not self._buffering:
+                    return
+                # Lines held from before a reconnect that are now outside the
+                # window leave at once, not at the next commit.
+                self._trim_history(tick)
+                retained = (f"; the server retains ticks from {page.retained_from}"
+                            if page.retained_from is not None else "")
+                self._log_line(
+                    f"[green]history filled[/] ticks {from_tick}–{tick}: {applied} events "
+                    f"from the server{retained}")
+                return
+            self._log_line("[red]history fill abandoned[/]: the world generation changed "
+                           "on every attempt; showing live events only")
+        except Exception as exc:  # the worker must never take the app down
+            self._log_line(f"[red]history fill failed[/]: {_e(repr(exc))}")
+        finally:
+            self._end_fill(epoch)
+
+    async def _fetch_history(self, *, from_tick: int, to_tick: int | None = None,
+                             events: tuple[str, ...] | None = None,
+                             expect_generation=None) -> _HistoryPage:
+        """Every record of one query to GET /history/events (spec 51 §Event
+        history query), following `next_after_seq` until it is null."""
+        records: list[dict] = []
+        retained_from = None
+        retained_to = None
+        after_seq: int | None = None
+        while True:
+            params: list[tuple[str, Any]] = [("from_tick", from_tick),
+                                             ("limit", HISTORY_PAGE_LIMIT)]
+            if to_tick is not None:
+                params.append(("to_tick", to_tick))
+            for name in events or ():
+                params.append(("event", name))
+            if after_seq is not None:
+                params.append(("after_seq", after_seq))
+            r = await self._http.get("/history/events", params=params)
+            if r.status_code != 200:
+                reason = ""
+                try:
+                    detail = r.json().get("detail")
+                    if isinstance(detail, dict):
+                        reason = str(detail.get("rejection_reason") or "")
+                except Exception:
+                    pass
+                raise RuntimeError(f"GET /history/events returned HTTP {r.status_code}"
+                                   + (f" ({reason})" if reason else ""))
+            body = r.json()
+            if not isinstance(body, dict):
+                raise RuntimeError("GET /history/events returned no object")
+            if expect_generation is not None and body.get("world_generation") != expect_generation:
+                raise _GenerationMismatch(expect_generation, body.get("world_generation"))
+            retained_from = body.get("retained_from_tick")
+            retained_to = body.get("retained_to_tick")
+            page_records = body.get("events") or []
+            records.extend(rec for rec in page_records if isinstance(rec, dict))
+            after_seq = body.get("next_after_seq")
+            if not (isinstance(after_seq, int) and not isinstance(after_seq, bool)):
+                break
+        return _HistoryPage(records, retained_from, retained_to)
+
+    async def _backfill_closed_invoices(self, from_tick: int, generation) -> None:
+        """Spec 60 §Stage 3: a closed obligation of the last N ticks is
+        listed after a connect. Its settlement is in the filled window, but
+        its invoice may have been issued before it; those invoice events are
+        read with one filtered query over the older retained ticks. A
+        failure here is logged and costs only those rows."""
+        missing = {inv_id for inv_id in self._resolutions if inv_id not in self._invoices}
+        if not missing or from_tick <= 0:
+            return
+        oldest = self._retained_from_tick if self._retained_from_tick is not None else 0
+        if oldest > from_tick - 1:
+            return
+        try:
+            page = await self._fetch_history(from_tick=oldest, to_tick=from_tick - 1,
+                                             events=("invoice_transaction_event",),
+                                             expect_generation=generation)
+        except Exception as exc:
+            self._log_line(f"[yellow]history fill[/]: invoices closed in the window could not "
+                           f"be read: {_e(exc)}")
+            return
+        if self._last_world_generation != generation:
+            return
+        for rec in page.records:
+            data = rec.get("data")
+            if not isinstance(data, dict):
+                continue
+            inv_id = data.get("invoice_id")
+            if inv_id not in missing:
+                continue
+            resolution = self._resolutions.get(inv_id) or {}
+            if not data.get("payable", True):
+                closed_tick = rec.get("tick_id")
+                if not (isinstance(closed_tick, int) and not isinstance(closed_tick, bool)):
+                    closed_tick = self._entry_tick(data)
+            elif resolution.get("final_status") == "paid":
+                closed_tick = self._entry_tick(resolution)
+            else:
+                # Payable, not paid, yet not an open obligation of the
+                # snapshot: nothing the window can list.
+                continue
+            self._invoices[inv_id] = data
+            seq = rec.get("seq")
+            if isinstance(seq, int) and not isinstance(seq, bool):
+                self._invoice_seq[inv_id] = seq
+            self._invoice_closed_tick[inv_id] = closed_tick
+        self._dirty.add("obligations")
+
+    def _note_retention(self, page: _HistoryPage) -> None:
+        if isinstance(page.retained_from, int) and not isinstance(page.retained_from, bool):
+            known = self._retained_from_tick
+            self._retained_from_tick = (page.retained_from if known is None
+                                        else max(known, page.retained_from))
+
+    async def _apply_records(self, records: list[dict], epoch: int) -> int:
+        """Apply history records in `seq` order as filled lines (and state
+        the lines carry: closed obligations of the window, unread messages).
+        A record whose `seq` was already applied is skipped (spec 52 §Client
+        use of history). Yields to the event loop now and then so the client
+        takes input while a fill is in progress (criterion 19)."""
+        applied = 0
+        for index, rec in enumerate(records):
+            seq = rec.get("seq")
+            if isinstance(seq, int) and not isinstance(seq, bool) and seq <= self._max_applied_seq:
+                continue
+            tick = rec.get("tick_id")
+            if not (isinstance(tick, int) and not isinstance(tick, bool)):
+                tick = None
+            self._apply_envelope({"event": rec.get("event"), "data": rec.get("data"),
+                                  "seq": seq}, live=False, record_tick=tick)
+            applied += 1
+            if index % 200 == 199:
+                await asyncio.sleep(0)
+                if epoch != self._fill_epoch or not self._buffering:
+                    break
+        return applied
+
+    # ---- Older / Live (spec 60 §Stage 3)
+
+    def _oldest_held_tick(self, log_id: str) -> int:
+        """The oldest tick a section holds: the oldest tick fetched by Older,
+        else the oldest tick among its lines, else the start of the window."""
+        fetched_oldest = self._fetched_oldest_tick.get(log_id)
+        if fetched_oldest is not None:
+            return fetched_oldest
+        entries = self._log_payloads[log_id]
+        if entries:
+            return min(e["tick"] for e in entries)
+        base = (self._last_committed_tick if self._last_committed_tick is not None
+                else self._current_tick)
+        return max(0, base - self.history_ticks + 1)
+
+    def _retained_from_estimate(self) -> int | None:
+        """The lowest tick the server still retains: what its last history
+        response said, moved forward by its retention depth as ticks commit
+        (spec 52 §History store: records of ticks <= T - max are removed)."""
+        known = self._retained_from_tick
+        if self._history_max_ticks is not None and self._last_committed_tick is not None:
+            estimate = max(0, self._last_committed_tick - self._history_max_ticks + 1)
+            known = estimate if known is None else max(known, estimate)
+        return known
+
+    def _older_state(self, log_id: str) -> tuple[bool, str]:
+        """Whether Older is enabled for a section and the note shown beside
+        it: the reason when disabled (criterion 12), else the block it fetches."""
+        fetched = self._fetched_lines.get(log_id, 0)
+        held = f" · holding {fetched} older lines" if fetched else ""
+        if self._last_snapshot is None:
+            return False, "Older: not connected" + held
+        if log_id in self._older_busy:
+            return False, "Older: fetching…" + held
+        if len(self._log_payloads[log_id]) >= self.history_max_lines:
+            return False, (f"Older disabled: line cap {self.history_max_lines} reached · "
+                           "Live returns to the window" + held)
+        oldest = self._oldest_held_tick(log_id)
+        if oldest <= 0:
+            return False, "Older disabled: tick 0 is held, nothing older exists" + held
+        retained = self._retained_from_estimate()
+        if retained is not None and oldest <= retained:
+            return False, (f"Older disabled: the server retains nothing before tick "
+                           f"{retained}" + held)
+        return True, (f"Older fetches ticks {max(0, oldest - self.history_ticks)}–{oldest - 1}"
+                      + held)
+
+    def _refresh_history_controls(self) -> None:
+        for log_id in self.LOG_IDS:
+            try:
+                older = self.query_one(f"#older-{log_id}", Button)
+                note = self.query_one(f"#hnote-{log_id}", Static)
+            except Exception:
+                continue
+            enabled, reason = self._older_state(log_id)
+            older.disabled = not enabled
+            note.update(Text(reason))
+
+    def _request_older(self, log_id: str) -> None:
+        if log_id in self._older_busy:
+            return
+        enabled, reason = self._older_state(log_id)
+        if not enabled:
+            self._log_line(f"[dim]Older[/] ({_e(SECTION_NAMES.get(log_id, log_id))}) "
+                           f"not available: {_e(reason)}")
+            return
+        self._older_busy.add(log_id)
+        self._refresh_history_controls()
+        self.run_worker(self._fetch_older(log_id), exclusive=False, name=f"older-{log_id}")
+
+    async def _fetch_older(self, log_id: str) -> None:
+        """Spec 60 §Stage 3, Older: fetch the block of N ticks before the
+        section's oldest held tick, with that section's event names only, and
+        place it above the existing lines."""
+        section = SECTION_NAMES.get(log_id, log_id)
+        try:
+            oldest = self._oldest_held_tick(log_id)
+            to_tick = oldest - 1
+            from_tick = max(0, oldest - self.history_ticks)
+            generation = self._last_world_generation
+            try:
+                page = await self._fetch_history(from_tick=from_tick, to_tick=to_tick,
+                                                 events=SECTION_EVENTS[log_id],
+                                                 expect_generation=generation)
+            except _GenerationMismatch as exc:
+                self._log_line(
+                    f"[yellow]Older[/] ({_e(section)}) discarded: the response is for world "
+                    f"generation {_e(exc.got)}, the snapshot for {_e(exc.expected)}; "
+                    "reading the snapshot again")
+                await self._refresh_snapshot()
+                return
+            except Exception as exc:
+                self._log_line(f"[red]Older failed[/] ({_e(section)}): {_e(exc)}")
+                return
+            if self._last_world_generation != generation:
+                return  # the world changed while fetching: the block is stale
+            self._note_retention(page)
+            self._place_older_block(log_id, page, from_tick, to_tick)
+        except Exception as exc:  # the worker must never take the app down
+            self._log_line(f"[red]Older failed[/] ({_e(section)}): {_e(repr(exc))}")
+        finally:
+            self._older_busy.discard(log_id)
+            self._refresh_history_controls()
+
+    def _place_older_block(self, log_id: str, page: _HistoryPage,
+                           from_tick: int, to_tick: int) -> None:
+        section = SECTION_NAMES.get(log_id, log_id)
+        try:
+            log = self.query_one(f"#{log_id}", SelectableRichLog)
+        except Exception:
+            return
+        block: list[tuple[dict, str]] = []
+        for rec in page.records:
+            data = rec.get("data")
+            if not isinstance(data, dict):
+                data = {}
+            event_type = str(rec.get("event") or "")
+            fmt = self._format_event_line(event_type, data)
+            if fmt is None or fmt[0] != log_id:
+                continue
+            tick = rec.get("tick_id")
+            if not (isinstance(tick, int) and not isinstance(tick, bool)):
+                tick = self._entry_tick(data)
+            seq = rec.get("seq")
+            block.append(({"event": event_type, "data": data, "tick": tick,
+                           "seq": seq if isinstance(seq, int) else None}, fmt[1]))
+        # Whatever the block holds, the section has now looked back to from_tick.
+        self._fetched_oldest_tick[log_id] = from_tick
+        if not block:
+            self._log_line(f"[dim]Older[/] ({_e(section)}): no events of this section in "
+                           f"ticks {from_tick}–{to_tick}")
+            return
+        entries = self._log_payloads[log_id]
+        room = self.history_max_lines - len(entries)
+        if room <= 0:
+            self._log_line(f"[dim]Older[/] ({_e(section)}): line cap "
+                           f"{self.history_max_lines} reached; nothing placed")
+            return
+        if len(block) > room:
+            # The cap takes the oldest lines first (spec 60 §Line cap): the
+            # block's own oldest lines are the ones left out.
+            block = block[-room:]
+        for _entry, markup in block:
+            log.write(f"[dim]{self._ts()}[/] {markup}", scroll_end=False)
+        entries[0:0] = [entry for entry, _markup in block]
+        log.move_tail_to_front(len(block))
+        self._fetched_lines[log_id] = self._fetched_lines.get(log_id, 0) + len(block)
+        try:
+            log.scroll_home(animate=False)
+        except Exception:
+            pass
+        self._log_line(f"[cyan]Older[/] ({_e(section)}): {len(block)} lines of ticks "
+                       f"{from_tick}–{to_tick} placed above the window")
+
+    def _return_live(self, log_id: str) -> None:
+        """Spec 60 §Stage 3, Live: drop what Older fetched and return the
+        section to the window."""
+        fetched = self._fetched_lines.get(log_id, 0)
+        if fetched:
+            self._drop_log_lines(log_id, fetched)
+        self._fetched_lines[log_id] = 0
+        self._fetched_oldest_tick[log_id] = None
+        if self._last_committed_tick is not None:
+            self._trim_log(log_id, self._last_committed_tick - self.history_ticks)
+        try:
+            self.query_one(f"#{log_id}", SelectableRichLog).scroll_end(animate=False)
+        except Exception:
+            pass
+        self._refresh_history_controls()
 
     # ------------------------------------------------------------------ helpers
 
@@ -1065,18 +1619,21 @@ class MogulApp(App):
         return self._current_tick
 
     def _write_log(self, log_id: str, markup: str,
-                   event: str | None = None, data: dict | None = None) -> None:
+                   event: str | None = None, data: dict | None = None, *,
+                   seq: int | None = None, tick: int | None = None) -> None:
         """Write one line to a windowed log and record its payload entry in
-        lock-step. A stream event line carries the event name and payload; a
-        client notice carries the plain line text. Enforces the line cap."""
+        lock-step. A stream event line carries the event name, payload and
+        `seq`; a client notice carries the plain line text. A filled record
+        passes the server's record tick. Enforces the line cap."""
         entries = self._log_payloads[log_id]
         line = f"[dim]{self._ts()}[/] {markup}"
         if event is not None:
             entry = {"event": event, "data": data if data is not None else {},
-                     "tick": self._entry_tick(data)}
+                     "tick": tick if tick is not None else self._entry_tick(data),
+                     "seq": seq}
         else:
             entry = {"event": None, "text": Text.from_markup(line).plain,
-                     "tick": self._current_tick}
+                     "tick": self._current_tick, "seq": None}
         entries.append(entry)
         try:
             log = self.query_one(f"#{log_id}", SelectableRichLog)
@@ -1098,23 +1655,35 @@ class MogulApp(App):
         entries = self._log_payloads[log_id]
         count = min(count, len(entries))
         del entries[:count]
+        # Fetched (Older) lines sit at the top, so the oldest lines dropped by
+        # the cap come out of them first (spec 60 §Stage 3).
+        fetched = self._fetched_lines.get(log_id, 0)
+        if fetched:
+            self._fetched_lines[log_id] = max(0, fetched - count)
         try:
             log = self.query_one(f"#{log_id}", SelectableRichLog)
         except Exception:
             return
         log.drop_oldest(count)
 
+    def _trim_log(self, log_id: str, cutoff: int) -> None:
+        entries = self._log_payloads[log_id]
+        n = 0
+        while n < len(entries) and entries[n]["tick"] <= cutoff:
+            n += 1
+        if n:
+            self._drop_log_lines(log_id, n)
+
     def _trim_history(self, committed_tick: int) -> None:
         """Spec 60 §Window: when tick T commits, drop every windowed entry of
-        a tick <= T - N. Open obligations and unread messages are exempt."""
+        a tick <= T - N. Open obligations and unread messages are exempt, and
+        so is a section holding blocks fetched by Older (spec 60 §Stage 3:
+        the tick window does not trim it; the line cap does)."""
         cutoff = committed_tick - self.history_ticks
         for log_id in self.LOG_IDS:
-            entries = self._log_payloads[log_id]
-            n = 0
-            while n < len(entries) and entries[n]["tick"] <= cutoff:
-                n += 1
-            if n:
-                self._drop_log_lines(log_id, n)
+            if self._fetched_lines.get(log_id, 0) > 0:
+                continue
+            self._trim_log(log_id, cutoff)
         # Closed obligations belong to the tick that closed them.
         dropped_invoice = False
         for inv_id, closed_tick in list(self._invoice_closed_tick.items()):
@@ -1201,40 +1770,32 @@ class MogulApp(App):
     # ------------------------------------------------------------------ event dispatch
 
     def on_server_event(self, envelope: dict) -> None:
-        event_type = envelope.get("event", "")
-        data = envelope.get("data", {})
-        if not isinstance(data, dict):
-            data = {}
-
-        if event_type == "state_snapshot":
-            self._apply_snapshot(data)
+        """A live stream envelope. While the window is being filled from the
+        server, live envelopes wait in order (spec 60 §Stage 3, "Fill on
+        connect": the fill is shown before live events); `_end_fill` applies
+        each of them once."""
+        if self._buffering:
+            self._live_buffer.append(envelope)
             return
+        self._apply_envelope(envelope, live=True)
 
-        status = self.query_one("#status", StatusBar)
-
-        def log(markup: str) -> None:
-            # Spec 60 §Selected-row detail: a Logs line that came from a
-            # stream event shows the event name and every payload field.
-            self._log_line(markup, event_type, data)
-
-        tick_in_payload = data.get("tick_id")
-        if isinstance(tick_in_payload, int) and not isinstance(tick_in_payload, bool):
-            if event_type in ("tick_intake_window_opened", "tick_committed"):
-                self._current_tick = tick_in_payload
-
+    def _format_event_line(self, event_type: str, data: dict) -> tuple[str, str] | None:
+        """The list a stream event is written to and its line markup, from
+        the payload alone, so a live event, a filled record and an Older
+        record render the same line (spec 60 §Stage 3). None when the event
+        writes no line. Payload text is escaped (spec 60 §Literal text)."""
+        if event_type == "state_snapshot":
+            return None
         if event_type == "tick_committed":
-            self._in_intake = False
-            self._tick_committed_at = time.monotonic()
-            self._inter_tick_wait_ms = int(data.get("inter_tick_wait_ms", 0))
             tick = data.get("tick_id", "?")
             sim_date = data.get("simulation_date")
-            if sim_date:
-                # Roll forward the date display immediately on tick commit so the
-                # status bar doesn't lag a tick behind.
-                status.simulation_date = sim_date
             date_str = f" [{_e(sim_date)}]" if sim_date else ""
-            self._last_tick_summary = data
-            log(
+            wait_ms = data.get("inter_tick_wait_ms", 0)
+            try:
+                wait_ms = int(wait_ms)
+            except (TypeError, ValueError):
+                wait_ms = 0
+            return "event-log", (
                 f"[cyan]tick_committed[/] T{_e(tick)}{date_str} "
                 f"ob_acc={self._fmt_count(data.get('onboard_accepted', 0))} "
                 f"tx_ok={self._fmt_count(data.get('transact_succeeded', 0))} "
@@ -1246,60 +1807,27 @@ class MogulApp(App):
                 + (f"absorbed={self._fmt_count(data.get('absorbed_txn_count', 0))}/"
                    f"{self._fmt_amount(data.get('absorbed_amount', 0))} "
                    if "absorbed_amount" in data else "")
-                + f"proc_remaining={self._format_ms(self._inter_tick_wait_ms)}"
+                + f"proc_remaining={self._format_ms(wait_ms)}"
             )
-            # Spec 60 §Window: when tick T commits, drop entries of ticks <= T - N.
-            if isinstance(tick_in_payload, int) and not isinstance(tick_in_payload, bool):
-                self._trim_history(tick_in_payload)
-        elif event_type == "tick_intake_window_opened":
-            self._in_intake = True
-            self._intake_countdown_start = time.monotonic()
-            if "intake_window_ms" in data:
-                self._intake_countdown_ms = data["intake_window_ms"]
-            status.intake_open = True
-            # If a snapshot hasn't landed yet after a fresh resume, the run_mode could still be stale.
-            # The engine is clearly running if it is opening intake windows.
-            if status.run_mode in ("paused", "idle"):
-                status.run_mode = "running"
-            log(f"[dim]intake_opened[/] T{_e(data.get('tick_id'))}")
-        elif event_type == "tick_intake_window_closed":
-            self._in_intake = False
-            status.intake_open = False
-            log(f"[dim]intake_closed[/] T{_e(data.get('tick_id'))}")
-        elif event_type == "pause_requested":
-            status.run_mode = "pause_pending"
-            log(
-                f"[yellow]pause_requested[/] T{_e(data.get('tick_id'))} "
-                f"(pause_after_commit)"
-            )
-        elif event_type == "pause_cancelled":
-            # ADR 0004 §5: leave the pause-pending presentation on the event
-            # rather than waiting for the next post-commit snapshot.
-            status.run_mode = "running"
-            log(
-                f"[green]pause_cancelled[/] T{_e(data.get('tick_id'))} "
-                f"(resumed continuous play)"
-            )
-        elif event_type == "command_ack":
+        if event_type == "tick_intake_window_opened":
+            return "event-log", f"[dim]intake_opened[/] T{_e(data.get('tick_id'))}"
+        if event_type == "tick_intake_window_closed":
+            return "event-log", f"[dim]intake_closed[/] T{_e(data.get('tick_id'))}"
+        if event_type == "pause_requested":
+            return "event-log", (f"[yellow]pause_requested[/] T{_e(data.get('tick_id'))} "
+                                 f"(pause_after_commit)")
+        if event_type == "pause_cancelled":
+            # ADR 0004 §5: the pause-pending presentation leaves on the event.
+            return "event-log", (f"[green]pause_cancelled[/] T{_e(data.get('tick_id'))} "
+                                 f"(resumed continuous play)")
+        if event_type == "command_ack":
             cid = str(data.get("command_id", ""))[:8]
             accepted = data.get("accepted")
-            target = data.get("target_tick")
             color = "green" if accepted else "red"
-            log(
+            return "event-log", (
                 f"[{color}]command_ack[/] {_e(cid)}... accepted={_e(accepted)} "
-                f"target_tick={_e(target)}"
-            )
-            # `#ack-label` is a Static (see compose()); query with the correct
-            # type. Guard the update so a missing/mismatched widget never
-            # raises back into _sse_worker (which would mis-surface as a red
-            # "SSE error: ..." transport-error line per spec 52 §Shutdown).
-            try:
-                self.query_one("#ack-label", Static).update(
-                    f"ACK: {'OK' if accepted else 'REJECTED'} T{_e(target)}"
-                )
-            except Exception:
-                pass
-        elif event_type == "action_outcome":
+                f"target_tick={_e(data.get('target_tick'))}")
+        if event_type == "action_outcome":
             atype = data.get("action_type")
             s = data.get("status")
             color = "green" if s in ("accepted", "success") else "yellow"
@@ -1308,8 +1836,7 @@ class MogulApp(App):
             else:
                 detail = (
                     f"txn={self._fmt_count(data.get('successful_txn_count', 0))} "
-                    f"amt={self._fmt_amount(data.get('successful_total_amount', 0))}"
-                )
+                    f"amt={self._fmt_amount(data.get('successful_total_amount', 0))}")
             # Spec 60 §View A additions, Stage 5: a Load line names the funding
             # rail it is addressed to; a spend line shows its need.
             kind = data.get("intent_kind") or atype
@@ -1318,17 +1845,18 @@ class MogulApp(App):
             need = (f" need={_e(data.get('category'))}/{_e(data.get('presence'))}/"
                     f"{_e(data.get('geography'))}"
                     if data.get("category") else "")
-            log(
+            return "event-log", (
                 f"[{color}]{_e(kind)}[/] T{_e(data.get('tick_id'))} "
                 f"pop={_e(data.get('pop_id'))}{target}{need} {detail} "
-                f"{_e('[' + str(data.get('reason_code')) + ']')}"
-            )
-        elif event_type == "tick_user_inputs_processed":
+                f"{_e('[' + str(data.get('reason_code')) + ']')}")
+        if event_type == "tick_user_inputs_processed":
             n = data.get("command_count", 0)
-            if n:
-                log(f"[magenta]inputs_processed[/] T{_e(data.get('tick_id'))} commands={_e(n)}")
+            if not n:
+                return None
+            return "event-log", (f"[magenta]inputs_processed[/] T{_e(data.get('tick_id'))} "
+                                 f"commands={_e(n)}")
         # ---- Pipeline tab events (spec 52 §Pipeline observability) ----
-        elif event_type == "transaction_intent_event":
+        if event_type == "transaction_intent_event":
             stage = data.get("intent_stage", "routed_outgoing")
             root = data.get("root_intent_id", data.get("intent_id"))
             # Spec 52 §Stage 2: message kind (financial / authorization /
@@ -1345,31 +1873,26 @@ class MogulApp(App):
             # Spec 33 §Transaction-intent log visibility: show original_incoming
             # and routed_outgoing distinctly, with shared root_intent_id column.
             if stage == "original_incoming":
-                self._log_pipeline(
+                return "pipeline-log", (
                     f"[bold cyan]intent\\[original][/] T{_e(data.get('tick_id'))} "
                     f"prof={_e(data.get('pipeline_profile_id'))} "
                     f"id={_e(data.get('intent_id'))}{kind_tag} root={_e(root)} "
                     f"src={_e(data.get('product_id'))} "
-                    f"n={_e(data.get('txn_count'))} amt={self._fmt_amount(data.get('amount'))}",
-                    event_type, data,
-                )
-            else:
-                status_s = data.get("status", "executed")
-                reason = data.get("reason_code", "OK")
-                color = "cyan" if status_s == "executed" else "red"
-                self._log_pipeline(
-                    f"[{color}]intent\\[routed/{_e(status_s)}][/] T{_e(data.get('tick_id'))} "
-                    f"prof={_e(data.get('pipeline_profile_id'))} "
-                    f"id={_e(data.get('intent_id'))}{kind_tag} root={_e(root)} "
-                    f"src={_e(data.get('product_id'))} -> {_e(data.get('destination_role'))} "
-                    f"({_e(data.get('destination_product_id'))}) "
-                    f"n={_e(data.get('txn_count'))} amt={self._fmt_amount(data.get('amount'))} "
-                    f"vd={_e(data.get('value_date_policy'))}={_e(data.get('resolved_value_date'))} "
-                    f"reason={_e(reason)}",
-                    event_type, data,
-                )
-        elif event_type == "fee_accrual_event":
-            self._log_pipeline(
+                    f"n={_e(data.get('txn_count'))} amt={self._fmt_amount(data.get('amount'))}")
+            status_s = data.get("status", "executed")
+            reason = data.get("reason_code", "OK")
+            color = "cyan" if status_s == "executed" else "red"
+            return "pipeline-log", (
+                f"[{color}]intent\\[routed/{_e(status_s)}][/] T{_e(data.get('tick_id'))} "
+                f"prof={_e(data.get('pipeline_profile_id'))} "
+                f"id={_e(data.get('intent_id'))}{kind_tag} root={_e(root)} "
+                f"src={_e(data.get('product_id'))} -> {_e(data.get('destination_role'))} "
+                f"({_e(data.get('destination_product_id'))}) "
+                f"n={_e(data.get('txn_count'))} amt={self._fmt_amount(data.get('amount'))} "
+                f"vd={_e(data.get('value_date_policy'))}={_e(data.get('resolved_value_date'))} "
+                f"reason={_e(reason)}")
+        if event_type == "fee_accrual_event":
+            return "pipeline-log", (
                 f"[yellow]fee[/] T{_e(data.get('tick_id'))} prof={_e(data.get('pipeline_profile_id'))} "
                 f"id={_e(data.get('fee_id'))} trig={_e(data.get('trigger_id'))} "
                 f"prod={_e(data.get('product_id'))} bene={_e(data.get('beneficiary_role'))}/"
@@ -1377,84 +1900,195 @@ class MogulApp(App):
                 f"fixed={self._fmt_amount(data.get('fixed_component'))} "
                 f"pct={self._fmt_amount(data.get('percent_component'))} "
                 f"total={self._fmt_amount(data.get('fee_amount'))} "
-                f"due={_e(data.get('settlement_due_date'))} status={_e(data.get('status'))}",
-                event_type, data,
-            )
-        elif event_type == "value_transfer_event":
+                f"due={_e(data.get('settlement_due_date'))} status={_e(data.get('status'))}")
+        if event_type == "value_transfer_event":
             # Spec 60 §View D — Accounts: value-container movements.
-            self._log_accounts(
+            return "accounts-log", (
                 f"[green]xfer[/] T{_e(data.get('tick_id'))} prof={_e(data.get('pipeline_profile_id'))} "
                 f"id={_e(data.get('transfer_id'))} trig={_e(data.get('trigger_id'))} "
                 f"{_e(data.get('source_container_path'))} -> "
                 f"{_e(data.get('destination_container_path'))} "
-                f"amt={self._fmt_amount(data.get('amount'))} status={_e(data.get('status'))}",
-                event_type, data,
-            )
-            self._record_account_movement(data)
+                f"amt={self._fmt_amount(data.get('amount'))} status={_e(data.get('status'))}")
+        if event_type == "invoice_transaction_event":
+            return "pipeline-log", (
+                f"[bold yellow]invoice[/] T{_e(data.get('tick_id'))} "
+                f"date={_e(data.get('simulation_date'))} "
+                f"id={_e(data.get('invoice_id'))} category={_e(data.get('invoice_category', 'fee'))} "
+                f"amt={self._fmt_amount(data.get('amount'))} "
+                f"payable={_e(data.get('payable', True))} status={_e(data.get('status'))}")
+        # ---- Books tab events (spec 60 §View C — ledger hierarchy) ----
+        if event_type == "posting_entry_event":
+            return "books-log", (
+                f"[cyan]post[/] T{_e(data.get('tick_id'))} prof={_e(data.get('pipeline_profile_id'))} "
+                f"id={_e(data.get('posting_id'))} trig={_e(data.get('trigger_id'))} "
+                f"{_e(data.get('source_ledger_path'))} -> {_e(data.get('destination_ledger_path'))} "
+                f"amt={self._fmt_amount(data.get('amount'))} "
+                f"vd={_e(data.get('value_date_policy'))}={_e(data.get('resolved_value_date'))}")
+        if event_type == "settlement_resolution_event":
+            return "books-log", (
+                f"[bold green]settle[/] T{_e(data.get('tick_id'))} inv={_e(data.get('invoice_id'))} "
+                f"category={_e(data.get('invoice_category', 'fee'))} "
+                f"mode={_e(data.get('mode'))} "
+                f"settled={self._fmt_amount(data.get('settled_amount'))} "
+                f"residual={self._fmt_amount(data.get('residual_amount'))} "
+                f"final={_e(data.get('final_status'))}")
+        if event_type == "settlement_demand_event":
+            return "pipeline-log", (
+                f"[magenta]demand[/] T{_e(data.get('tick_id'))} {_e(data.get('settlement_demand_id'))} "
+                f"{_e(data.get('creditor_agent_id'))} <- {_e(data.get('debtor_agent_id'))} "
+                f"amt={self._fmt_amount(data.get('amount'))}")
+        if event_type == "operator_message_event":
+            severity = data.get("severity", "info")
+            color = {"info": "cyan", "warning": "yellow", "critical": "red"}.get(severity, "cyan")
+            return "event-log", (
+                f"[{color}]msg/{_e(severity)}[/] {_e(data.get('message_type'))} "
+                f"agent={_e(data.get('agent_id'))} entity="
+                f"{_e(data.get('invoice_id') or data.get('settlement_demand_id') or '-')}")
+        if event_type == "operator_action_ack_event":
+            return "event-log", (
+                f"[cyan]action_ack[/] {_e(data.get('action'))} "
+                f"{_e(data.get('entity_type'))}={_e(data.get('entity_id'))} "
+                f"accepted={_e(data.get('accepted'))}")
+        if event_type == "world_restarting":
+            return "event-log", (f"[magenta]world_restarting[/] gen={_e(data.get('world_generation'))} "
+                                 f"reason={_e(data.get('reason', 'unknown'))}")
+        if event_type == "world_restarted":
+            return "event-log", (f"[green]world_restarted[/] gen={_e(data.get('world_generation'))} "
+                                 f"tick={_e(data.get('tick_id'))}")
+        if event_type == "world_restart_failed":
+            return "event-log", (
+                f"[red]world_restart_failed[/] gen={_e(data.get('world_generation'))} "
+                f"codes={_e(data.get('error_codes', []))} "
+                f"reason={_e(data.get('rejection_reason', 'unknown'))}")
+        if event_type == "speed_changed":
+            new_speed = float(data.get("speed_multiplier", 1.0))
+            prev = float(data.get("previous_multiplier", new_speed))
+            return "event-log", (
+                f"[cyan]speed_changed[/] {prev:g}× → {new_speed:g}× "
+                f"(intake={self._format_ms(int(data.get('effective_intake_window_ms', 0)))}, "
+                f"tick={self._format_ms(int(data.get('effective_tick_wall_clock_base_ms', 0)))})")
+        if event_type == "server_shutdown":
+            return "event-log", (
+                f"[yellow]server_shutdown[/] reason={_e(data.get('reason', 'unknown'))} "
+                f"grace={self._format_ms(data.get('grace_period_ms', 0))} "
+                f"reconnect_after={self._format_ms(data.get('reconnect_after_ms', 2000))} "
+                f"will_restart={bool(data.get('will_restart', False))}")
+        # Unknown or new event: still shown in the Logs section with its
+        # payload reachable from the detail pane.
+        return "event-log", f"[dim]{_e(event_type or 'event')}[/]"
+
+    def _apply_envelope(self, envelope: dict, *, live: bool,
+                        record_tick: int | None = None) -> None:
+        """Apply one envelope: the state it carries, then its line. `live`
+        is False for a record filled from history: the line and the state
+        the line carries (closed obligations of the window, unread messages)
+        are applied; run mode, intake flags, countdowns, the banner, speed
+        and the ack label are not, because they describe the server now and
+        the snapshot already told the client that."""
+        event_type = envelope.get("event", "")
+        data = envelope.get("data", {})
+        if not isinstance(data, dict):
+            data = {}
+        seq = envelope.get("seq")
+        if not (isinstance(seq, int) and not isinstance(seq, bool)):
+            seq = None
+
+        if event_type == "state_snapshot":
+            self._apply_snapshot(data)
+            return
+
+        status = self.query_one("#status", StatusBar)
+        tick_in_payload = data.get("tick_id")
+        if not (isinstance(tick_in_payload, int) and not isinstance(tick_in_payload, bool)):
+            tick_in_payload = None
+        if (live and tick_in_payload is not None
+                and event_type in ("tick_intake_window_opened", "tick_committed")):
+            self._current_tick = tick_in_payload
+
+        # ---- state the event carries, before its line
+        if event_type == "tick_committed":
+            if live:
+                self._in_intake = False
+                self._tick_committed_at = time.monotonic()
+                self._inter_tick_wait_ms = int(data.get("inter_tick_wait_ms", 0))
+                sim_date = data.get("simulation_date")
+                if sim_date:
+                    # Roll forward the date display on tick commit so the
+                    # status bar doesn't lag a tick behind.
+                    status.simulation_date = sim_date
+            if tick_in_payload is not None:
+                if (self._last_committed_tick is None
+                        or tick_in_payload >= self._last_committed_tick):
+                    self._last_committed_tick = tick_in_payload
+                    self._last_tick_summary = data
+            elif live:
+                self._last_tick_summary = data
+        elif event_type == "tick_intake_window_opened":
+            if live:
+                self._in_intake = True
+                self._intake_countdown_start = time.monotonic()
+                if "intake_window_ms" in data:
+                    self._intake_countdown_ms = data["intake_window_ms"]
+                status.intake_open = True
+                # If a snapshot hasn't landed yet after a fresh resume, the
+                # run_mode could still be stale. The engine is clearly running
+                # if it is opening intake windows.
+                if status.run_mode in ("paused", "idle"):
+                    status.run_mode = "running"
+        elif event_type == "tick_intake_window_closed":
+            if live:
+                self._in_intake = False
+                status.intake_open = False
+        elif event_type == "pause_requested":
+            if live:
+                status.run_mode = "pause_pending"
+        elif event_type == "pause_cancelled":
+            if live:
+                status.run_mode = "running"
+        elif event_type == "command_ack":
+            if live:
+                # Guard the update so a missing/mismatched widget never raises
+                # back into _sse_worker (which would mis-surface as a red
+                # "SSE error: ..." line per spec 52 §Shutdown).
+                try:
+                    self.query_one("#ack-label", Static).update(
+                        f"ACK: {'OK' if data.get('accepted') else 'REJECTED'} "
+                        f"T{_e(data.get('target_tick'))}")
+                except Exception:
+                    pass
         elif event_type == "invoice_transaction_event":
-            # v4: route to obligations state and pipeline log.
             inv_id = data.get("invoice_id")
             if inv_id is not None:
                 self._invoices[inv_id] = data
+                if seq is not None:
+                    self._invoice_seq[inv_id] = seq
+                else:
+                    self._invoice_seq.pop(inv_id, None)
                 if not data.get("payable", True):
                     # Spec 60 §Open obligation: a non-payable invoice is closed
                     # at its issue tick.
-                    self._invoice_closed_tick[inv_id] = self._entry_tick(data)
+                    self._invoice_closed_tick[inv_id] = (
+                        record_tick if record_tick is not None else self._entry_tick(data))
                 elif inv_id in self._resolutions and \
                         self._resolutions[inv_id].get("final_status") == "paid":
                     self._invoice_closed_tick[inv_id] = self._entry_tick(self._resolutions[inv_id])
                 else:
                     self._invoice_closed_tick.pop(inv_id, None)
-            self._log_pipeline(
-                f"[bold yellow]invoice[/] T{_e(data.get('tick_id'))} "
-                f"date={_e(data.get('simulation_date'))} "
-                f"id={_e(data.get('invoice_id'))} category={_e(data.get('invoice_category', 'fee'))} "
-                f"amt={self._fmt_amount(data.get('amount'))} "
-                f"payable={_e(data.get('payable', True))} status={_e(data.get('status'))}",
-                event_type, data,
-            )
-            self._dirty.add("obligations")
-        # ---- Books tab events (spec 60 §View C — ledger hierarchy) ----
-        elif event_type == "posting_entry_event":
-            self._log_books(
-                f"[cyan]post[/] T{_e(data.get('tick_id'))} prof={_e(data.get('pipeline_profile_id'))} "
-                f"id={_e(data.get('posting_id'))} trig={_e(data.get('trigger_id'))} "
-                f"{_e(data.get('source_ledger_path'))} -> {_e(data.get('destination_ledger_path'))} "
-                f"amt={self._fmt_amount(data.get('amount'))} "
-                f"vd={_e(data.get('value_date_policy'))}={_e(data.get('resolved_value_date'))}",
-                event_type, data,
-            )
-            self._record_book_movement(data)
         elif event_type == "settlement_resolution_event":
-            # v4: route to obligations state + books log.
             inv_id = data.get("invoice_id")
             if inv_id is not None:
                 self._resolutions[inv_id] = data
                 if data.get("final_status") == "paid":
                     # Spec 60 §Open obligation: closed by the paid settlement,
                     # at that settlement's tick.
-                    self._invoice_closed_tick[inv_id] = self._entry_tick(data)
-            self._log_books(
-                f"[bold green]settle[/] T{_e(data.get('tick_id'))} inv={_e(data.get('invoice_id'))} "
-                f"category={_e(data.get('invoice_category', 'fee'))} "
-                f"mode={_e(data.get('mode'))} "
-                f"settled={self._fmt_amount(data.get('settled_amount'))} "
-                f"residual={self._fmt_amount(data.get('residual_amount'))} "
-                f"final={_e(data.get('final_status'))}",
-                event_type, data,
-            )
-            self._dirty.add("obligations")
-        elif event_type == "settlement_demand_event":
-            self._log_pipeline(
-                f"[magenta]demand[/] T{_e(data.get('tick_id'))} {_e(data.get('settlement_demand_id'))} "
-                f"{_e(data.get('creditor_agent_id'))} <- {_e(data.get('debtor_agent_id'))} "
-                f"amt={self._fmt_amount(data.get('amount'))}",
-                event_type, data,
-            )
+                    self._invoice_closed_tick[inv_id] = (
+                        record_tick if record_tick is not None else self._entry_tick(data))
+                    self._on_hold.pop(inv_id, None)
         elif event_type == "operator_message_event":
             msg = dict(data)
+            # Spec 60 §Stage 3: messages filled from history are unread too.
             msg.setdefault("read", False)
-            msg["_tick"] = self._entry_tick(data)
+            msg["_tick"] = record_tick if record_tick is not None else self._entry_tick(data)
             self._messages.append(msg)
             # Spec 60 §Unread message: never dropped by the window, bounded by
             # the line cap only, oldest first.
@@ -1465,87 +2099,78 @@ class MogulApp(App):
                 if self._messages_selected_id is not None and any(
                         m.get("message_id") == self._messages_selected_id for m in dropped):
                     self._messages_selected_id = None
-            severity = msg.get("severity", "info")
-            color = {"info": "cyan", "warning": "yellow", "critical": "red"}.get(severity, "cyan")
-            log(
-                f"[{color}]msg/{_e(severity)}[/] {_e(msg.get('message_type'))} "
-                f"agent={_e(msg.get('agent_id'))} entity="
-                f"{_e(msg.get('invoice_id') or msg.get('settlement_demand_id') or '-')}"
-            )
+        elif event_type == "operator_action_ack_event":
+            # An accepted hold or release moves the held flag at once; the
+            # snapshot's `on_hold` confirms it on the next tick.
+            if data.get("accepted") and data.get("action") in ("hold", "release_hold"):
+                target = data.get("target_invoice_id") or data.get("entity_id")
+                if target is not None:
+                    self._on_hold[target] = data.get("action") == "hold"
+        elif event_type == "world_restarting":
+            if live:
+                self._set_banner(f"⟳  World restarting (generation {data.get('world_generation')}, "
+                                 f"reason: {data.get('reason', 'unknown')})...")
+                status.run_mode = "restarting"
+        elif event_type == "world_restarted":
+            if live:
+                self._set_banner("")
+                # Full reset — drop ALL accumulated state (counters, logs,
+                # queues, detail panes) so the new world doesn't carry stale
+                # data forward.
+                self._reset_world_state(reason=f"world_restarted gen={data.get('world_generation')}")
+        elif event_type == "world_restart_failed":
+            if live:
+                self._set_banner("")
+        elif event_type == "speed_changed":
+            if live:
+                # Spec 51/52: server-authoritative speed update. Refresh local
+                # state + button label; tick_committed's inter_tick_wait_ms is
+                # already speed-adjusted on the next emission so countdown math
+                # needs no changes here.
+                self._speed_multiplier = float(data.get("speed_multiplier", 1.0))
+                self._refresh_speed_button()
+        elif event_type == "server_shutdown":
+            if live:
+                self._server_shutdown_received = True
+                reason = data.get("reason", "unknown")
+                reconnect_ms = data.get("reconnect_after_ms", 2000)
+                will_restart = bool(data.get("will_restart", False))
+                self._reconnect_after_ms = reconnect_ms
+                self._server_will_restart = will_restart
+                status.run_mode = "shutting_down"
+                self._set_banner(
+                    f"⚠  Server shutdown: {reason}. "
+                    f"will_restart={will_restart}. "
+                    f"Reconnect hint: {self._format_ms(reconnect_ms)}")
+
+        # ---- the line (spec 60 §Selected-row detail: a Logs line that came
+        # from a stream event shows the event name and every payload field)
+        fmt = self._format_event_line(event_type, data)
+        if fmt is not None:
+            log_id, markup = fmt
+            self._write_log(log_id, markup, event_type, data, seq=seq, tick=record_tick)
+        if seq is not None:
+            self._max_applied_seq = max(self._max_applied_seq, seq)
+
+        # ---- after the line
+        if event_type == "tick_committed":
+            # Spec 60 §Window: when tick T commits, drop entries of ticks <= T - N.
+            if tick_in_payload is not None:
+                self._trim_history(tick_in_payload)
+            self._refresh_history_controls()
+        elif event_type in ("invoice_transaction_event", "settlement_resolution_event"):
+            self._dirty.add("obligations")
+        elif event_type == "operator_message_event":
             self._dirty.add("messages")
         elif event_type == "operator_action_ack_event":
-            log(
-                f"[cyan]action_ack[/] {_e(data.get('action'))} "
-                f"{_e(data.get('entity_type'))}={_e(data.get('entity_id'))} "
-                f"accepted={_e(data.get('accepted'))}"
-            )
             # Spec 60 §Once per tick: an operator action refreshes the
             # affected block at once.
             self._dirty.add("obligations")
             self._flush_dirty({"obligations"})
-        elif event_type == "world_restarting":
-            gen = data.get("world_generation")
-            reason = data.get("reason", "unknown")
-            self._set_banner(f"⟳  World restarting (generation {gen}, reason: {reason})...")
-            log(f"[magenta]world_restarting[/] gen={_e(gen)} reason={_e(reason)}")
-            status.run_mode = "restarting"
         elif event_type == "world_restarted":
-            gen = data.get("world_generation")
-            self._set_banner("")
-            # Full reset — drop ALL accumulated state (counters, logs, queues,
-            # detail panes) so the new world doesn't carry stale data forward.
-            self._reset_world_state(reason=f"world_restarted gen={gen}")
-            log(f"[green]world_restarted[/] gen={_e(gen)} tick={_e(data.get('tick_id'))}")
             snap = data.get("snapshot")
             if snap:
                 self._apply_snapshot(snap)
-        elif event_type == "world_restart_failed":
-            gen = data.get("world_generation")
-            reason = data.get("rejection_reason", "unknown")
-            codes = data.get("error_codes", [])
-            self._set_banner("")
-            log(
-                f"[red]world_restart_failed[/] gen={_e(gen)} "
-                f"codes={_e(codes)} reason={_e(reason)}"
-            )
-        elif event_type == "speed_changed":
-            # Spec 51/52: server-authoritative speed update. Refresh local
-            # state + button label; tick_committed's inter_tick_wait_ms is
-            # already speed-adjusted on the next emission so countdown math
-            # needs no changes here.
-            new_speed = float(data.get("speed_multiplier", 1.0))
-            prev = float(data.get("previous_multiplier", self._speed_multiplier))
-            self._speed_multiplier = new_speed
-            self._refresh_speed_button()
-            log(
-                f"[cyan]speed_changed[/] {prev:g}× → {new_speed:g}× "
-                f"(intake={self._format_ms(int(data.get('effective_intake_window_ms', 0)))}, "
-                f"tick={self._format_ms(int(data.get('effective_tick_wall_clock_base_ms', 0)))})"
-            )
-        elif event_type == "server_shutdown":
-            self._server_shutdown_received = True
-            reason = data.get("reason", "unknown")
-            grace_ms = data.get("grace_period_ms", 0)
-            reconnect_ms = data.get("reconnect_after_ms", 2000)
-            will_restart = bool(data.get("will_restart", False))
-            self._reconnect_after_ms = reconnect_ms
-            self._server_will_restart = will_restart
-            status.run_mode = "shutting_down"
-            self._set_banner(
-                f"⚠  Server shutdown: {reason}. "
-                f"will_restart={will_restart}. "
-                f"Reconnect hint: {self._format_ms(reconnect_ms)}"
-            )
-            log(
-                f"[yellow]server_shutdown[/] reason={_e(reason)} "
-                f"grace={self._format_ms(grace_ms)} "
-                f"reconnect_after={self._format_ms(reconnect_ms)} "
-                f"will_restart={will_restart}"
-            )
-        else:
-            # Unknown or new event: still shown in the Logs section with its
-            # payload reachable from the detail pane.
-            log(f"[dim]{_e(event_type or 'event')}[/]")
 
     # ------------------------------------------------------------------ snapshot
 
@@ -1618,6 +2243,47 @@ class MogulApp(App):
                 new_balances[key] = c
             self._container_balances = new_balances
 
+        # Spec 60 §Stage 3, "State from the snapshot": Books totals from
+        # `ledgers[]`, Accounts movement totals from `containers[]`, open
+        # obligations from `obligations[]`. The client accumulates none of
+        # them from events any more.
+        ledgers = snap.get("ledgers")
+        if isinstance(ledgers, list):
+            books: dict[str, dict] = {}
+            for row in ledgers:
+                if not isinstance(row, dict):
+                    continue
+                product = str(row.get("product_id") or "(unknown)")
+                path = str(row.get("path") or row.get("ledger_ref") or "")
+                net, ccy = self._money_parts(row.get("net_amount"))
+                books[f"{product}::{path}"] = {
+                    "product_id": product, "ledger_ref": row.get("ledger_ref"), "path": path,
+                    "currency": row.get("currency") or ccy, "net": net,
+                    "n": self._int_or_zero(row.get("posting_count")),
+                }
+            self._books_by_path = books
+        if isinstance(containers, list):
+            movements: dict[str, dict] = {}
+            for c in containers:
+                if not isinstance(c, dict) or "movement_net" not in c:
+                    continue
+                product = str(c.get("product_id") or "(unknown)")
+                path = str(c.get("path") or c.get("container_ref") or "")
+                net, ccy = self._money_parts(c.get("movement_net"))
+                movements[f"{product}::{path}"] = {
+                    "product_id": product, "container_ref": c.get("container_ref"),
+                    "path": path, "currency": c.get("currency") or ccy, "net": net,
+                    "n": self._int_or_zero(c.get("movement_count")),
+                }
+            self._accounts_by_path = movements
+        last_seq = snap.get("last_event_seq")
+        if not (isinstance(last_seq, int) and not isinstance(last_seq, bool)):
+            last_seq = None
+        self._last_snapshot_seq = last_seq if last_seq is not None else 0
+        obligations = snap.get("obligations")
+        if isinstance(obligations, list):
+            self._apply_snapshot_obligations(obligations, last_seq)
+
         # Agent-controls target list — rebuild from snapshot so reloads pick up
         # new vendor/product shape (spec 51 §Agent controls requires explicit target).
         self._refresh_agent_targets(snap)
@@ -1639,6 +2305,67 @@ class MogulApp(App):
         self._refresh_obligations()
         self._refresh_messages()
         self._dirty.clear()
+        self._refresh_history_controls()
+
+    @staticmethod
+    def _money_parts(value: Any) -> tuple[float, str | None]:
+        """A money payload (`{amount, currency}`) or a bare number as
+        (float, currency)."""
+        if isinstance(value, dict):
+            try:
+                return float(value.get("amount", 0) or 0), value.get("currency")
+            except (TypeError, ValueError):
+                return 0.0, value.get("currency")
+        try:
+            return float(value or 0), None
+        except (TypeError, ValueError):
+            return 0.0, None
+
+    @staticmethod
+    def _int_or_zero(value: Any) -> int:
+        try:
+            return int(value or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def _apply_snapshot_obligations(self, obligations: list, last_seq: int | None) -> None:
+        """Spec 60 §Stage 3: the Obligations list takes open obligations from
+        `obligations[]`. Each row is the invoice payload with `on_hold` and
+        `last_resolution`. An open invoice the snapshot does not list, and
+        whose event the snapshot already reflects (`seq <= last_event_seq`,
+        spec 52 §Client use of history), has been closed: it leaves unless a
+        paid settlement of the window keeps it as a closed one. An invoice
+        whose event is newer than the snapshot stays."""
+        listed: set[str] = set()
+        for row in obligations:
+            if not isinstance(row, dict):
+                continue
+            inv_id = row.get("invoice_id")
+            if inv_id is None:
+                continue
+            listed.add(inv_id)
+            self._invoices[inv_id] = {k: v for k, v in row.items()
+                                      if k not in ("on_hold", "last_resolution")}
+            self._invoice_seq[inv_id] = 0
+            self._invoice_closed_tick.pop(inv_id, None)
+            self._on_hold[inv_id] = bool(row.get("on_hold"))
+            resolution = row.get("last_resolution")
+            if isinstance(resolution, dict):
+                self._resolutions[inv_id] = resolution
+        for inv_id in list(self._invoices):
+            if inv_id in listed or inv_id in self._invoice_closed_tick:
+                continue
+            seq = self._invoice_seq.get(inv_id)
+            if last_seq is None or seq is None or seq > last_seq:
+                continue
+            self._invoices.pop(inv_id, None)
+            self._resolutions.pop(inv_id, None)
+            self._invoice_seq.pop(inv_id, None)
+            self._on_hold.pop(inv_id, None)
+            if (self._obligations_selected_entity is not None
+                    and self._obligations_selected_entity[1] == inv_id):
+                self._obligations_selected_entity = None
+        self._dirty.add("obligations")
 
     # ------------------------------------------------------------------ World sub-tabs (spec 60 §What each World sub-tab shows)
 
@@ -1922,91 +2649,9 @@ class MogulApp(App):
         options = [("All Pops", SCOPE_ALL)] + [(pid, pid) for pid in pop_ids]
         self._set_select_options("accounts-pop-select", options, "accounts-pop", pop_ids[0])
 
-    # ------------------------------------------------------------------ Books / Accounts aggregation (spec 60 §Views C/D)
-
-    def _record_book_movement(self, d: dict) -> None:
-        """Update book hierarchy from a posting_entry_event.
-
-        Books group by product_id -> ledger_ref -> path. We track aggregate
-        debit totals per destination_path and credit totals per source_path
-        so the tree view shows a running sum; full balance reconciliation lives
-        in the engine SQLite store. The tree itself is rendered once per tick
-        (spec 60 §Once per tick), not here.
-        """
-        amount = d.get("amount") or {}
-        amt_val = 0.0
-        if isinstance(amount, dict):
-            try:
-                amt_val = float(amount.get("amount", 0))
-            except (TypeError, ValueError):
-                amt_val = 0.0
-        currency = amount.get("currency") if isinstance(amount, dict) else None
-        product = d.get("product_id") or "(unknown)"
-        for path, ref, sign in (
-            (d.get("source_ledger_path"), d.get("source_ledger_ref"), -1.0),
-            (d.get("destination_ledger_path"), d.get("destination_ledger_ref"), +1.0),
-        ):
-            if not path:
-                continue
-            key = f"{product}::{path}"
-            entry = self._books_by_path.setdefault(key, {
-                "product_id": product,
-                "ledger_ref": ref,
-                "path": path,
-                "currency": currency,
-                "net": 0.0,
-                "n": 0,
-            })
-            entry["net"] += sign * amt_val
-            entry["n"] += 1
-        self._dirty.add("books")
-
-    def _record_account_movement(self, d: dict) -> None:
-        """Update movement-derived diagnostic net from a value_transfer_event.
-
-        Spec 60 §View D: this is `movement_net` only (diagnostic). Authoritative
-        balance comes from snapshot `containers[].current_balance` (spec 52
-        §Container balance visibility contract). Source/destination sides
-        attribute to their OWN owners (spec 73 §R3) — not the owning product
-        of the rule.
-        """
-        # Failed transfers must NOT contribute to movement_net (no balance
-        # mutation occurred per spec 73 §R2).
-        if d.get("status") == "failed":
-            return
-        amount = d.get("amount") or {}
-        amt_val = 0.0
-        if isinstance(amount, dict):
-            try:
-                amt_val = float(amount.get("amount", 0))
-            except (TypeError, ValueError):
-                amt_val = 0.0
-        currency = amount.get("currency") if isinstance(amount, dict) else None
-        # Spec 73 §R3 + spec 52 §value_transfer_event: attribute each side to
-        # its own owner. Falls back to legacy `product_id` for forward compat.
-        legacy_product = d.get("product_id") or "(unknown)"
-        source_product = d.get("source_product_id") or legacy_product
-        destination_product = d.get("destination_product_id") or legacy_product
-        for path, ref, product, sign in (
-            (d.get("source_container_path"), d.get("source_container_ref"),
-             source_product, -1.0),
-            (d.get("destination_container_path"), d.get("destination_container_ref"),
-             destination_product, +1.0),
-        ):
-            if not path:
-                continue
-            key = f"{product}::{path}"
-            entry = self._accounts_by_path.setdefault(key, {
-                "product_id": product,
-                "container_ref": ref,
-                "path": path,
-                "currency": currency,
-                "net": 0.0,
-                "n": 0,
-            })
-            entry["net"] += sign * amt_val
-            entry["n"] += 1
-        self._dirty.add("accounts")
+    # ------------------------------------------------------------------ Books / Accounts summaries (spec 60 §Views C/D)
+    # The running totals shown here come from the snapshot (`ledgers[]`,
+    # `containers[].movement_*`, spec 60 §Stage 3); events only write lines.
 
     def _render_books_tree(self) -> None:
         """Render a product-grouped hierarchy of ledger paths + net balances
@@ -2232,7 +2877,8 @@ class MogulApp(App):
             return
         entity_type, entity_id = sel
         payable = inv.get("payable", True)
-        title = f"{entity_type}: {entity_id}" + ("  (non-payable)" if not payable else "")
+        title = (f"{entity_type}: {entity_id}" + ("  (non-payable)" if not payable else "")
+                 + ("  (on hold)" if self._on_hold.get(entity_id) else ""))
         resolution = self._resolutions.get(entity_id)
         self._set_detail(
             "obligations-detail",
@@ -2465,7 +3111,17 @@ class MogulApp(App):
         self._invoices.clear()
         self._resolutions.clear()
         self._invoice_closed_tick.clear()
+        self._invoice_seq.clear()
+        self._on_hold.clear()
         self._messages.clear()
+        # History join and Older state belong to the world generation.
+        self._max_applied_seq = 0
+        self._last_snapshot_seq = 0
+        self._retained_from_tick = None
+        self._last_committed_tick = None
+        for log_id in self.LOG_IDS:
+            self._fetched_lines[log_id] = 0
+            self._fetched_oldest_tick[log_id] = None
         self._obligations_selected_entity = None
         self._messages_selected_id = None
         self._obligation_row_keys = None
@@ -2503,6 +3159,7 @@ class MogulApp(App):
         self._refresh_messages()
         self._render_books_tree()
         self._render_accounts_tree()
+        self._refresh_history_controls()
         self._log_line(f"[magenta]world_state_reset[/] reason={_e(reason)}")
 
     def select_obligation_entity(self, entity_type: str, entity_id: str) -> None:
@@ -2574,12 +3231,15 @@ class MogulApp(App):
             "netted_internal": "dim",
         }.get(status, "white")
         payable_mark = " [dim](non-payable)[/]" if not inv.get("payable", True) else ""
+        # Spec 60 §Stage 3 / spec 52 §Snapshot additions: `on_hold` from the
+        # snapshot, so a held obligation shows as held after a reconnect.
+        held_mark = " [yellow](held)[/]" if self._on_hold.get(inv["invoice_id"]) else ""
         return (
             f"[{color}]●[/] {_e(inv['invoice_id'])} · {_e(inv.get('invoice_category'))} · "
             f"{self._fmt_amount(inv.get('amount'))} · "
             f"issue={_e(inv.get('invoice_issue_date'))} "
             f"due={_e(inv.get('payment_due_date'))} "
-            f"[{color}]{_e(status)}[/]{payable_mark}"
+            f"[{color}]{_e(status)}[/]{held_mark}{payable_mark}"
         )
 
     def _rebuild_list(self, lv: ListView, rows: list[str], keys: list[str],
@@ -2828,6 +3488,13 @@ class MogulApp(App):
             # Client-local: only re-opens /events + re-reads /snapshot
             # (spec 51 §Client session reconnect).
             self.action_reconnect_client()
+            return
+        if bid and bid.startswith("older-") and bid[6:] in self.LOG_IDS:
+            # Spec 60 §Stage 3: Older steps the section back by N ticks.
+            self._request_older(bid[6:])
+            return
+        if bid and bid.startswith("live-") and bid[5:] in self.LOG_IDS:
+            self._return_live(bid[5:])
             return
         try:
             if bid == "btn-resume":

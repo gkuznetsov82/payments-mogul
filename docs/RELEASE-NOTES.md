@@ -6,6 +6,101 @@ a stage is not delivered while any audit check fails.
 
 ---
 
+## TUI history from the server, ADR-0006 Stage 3 (handoff 84)
+
+**Handoff:** `docs/spec/84-tui-history-browse-stage3-handoff.md` (ADR-0006 decisions 14–16;
+spec 60 §TUI history window "Stage 3 — history from the server"; spec 52 §Event history
+"Client use of history (Stage 3)", "Sequence numbers", "Snapshot additions"; spec 51
+§Event history query).
+**Delivered:** 2026-12-27, client only (`client/tui.py`, `client/widgets.py`, `tests/test_tui.py`).
+
+### What changed
+
+- **State from the snapshot** (spec 60 §Stage 3). The Obligations list takes
+  its open obligations from `obligations[]`: every row is the invoice payload
+  with `on_hold` and `last_resolution`, so a client that connects at tick `T`
+  lists and can act on obligations issued long before it connected, and a
+  held one shows `(held)` in its row and `(on hold)` in the detail pane, also
+  after a reconnect. An accepted `hold` / `release_hold` acknowledgement
+  moves the held flag at once; the next snapshot confirms it. Books totals
+  come from `ledgers[]` and Accounts movement totals from
+  `containers[].movement_net` / `movement_count`; `posting_entry_event` and
+  `value_transfer_event` now write their Movements lines only. **Retired:**
+  the client's own accumulation of open obligations, Books totals and
+  Accounts movement totals from stream events (`_record_book_movement`,
+  `_record_account_movement`).
+- **Join rule for open obligations.** A snapshot lists every open
+  obligation. An open invoice the client holds that the snapshot does not
+  list, and whose event the snapshot already reflects
+  (`seq <= last_event_seq`), has been closed and leaves, unless a paid
+  settlement of the window keeps it listed as closed. An invoice whose event
+  is newer than the snapshot stays until a snapshot that reflects it decides.
+- **Fill on connect** (spec 60 §Stage 3, spec 52 §Client use of history).
+  After every connect and reconnect the client reads `GET /snapshot`, then
+  `GET /history/events` from `tick - N + 1` (2000 records a page, following
+  `next_after_seq`), applies the records in `seq` order as lines of Logs,
+  Pipeline, Books and Accounts (with the closed obligations and the unread
+  messages they carry), then applies the live envelopes that waited during
+  the fill. The join: a buffered event whose `seq` a record already covered
+  is not applied again, a buffered `state_snapshot` older than the one
+  applied is not applied, and `world_*` / `server_shutdown` are always
+  applied because the server never records them. A record applied from
+  history sets no run mode, intake flag, countdown, banner, speed or ack
+  label; the snapshot already described the server. Messages filled from
+  history are unread. A closed obligation whose settlement is in the window
+  but whose invoice predates it is backfilled with one
+  `event=invoice_transaction_event` query over the older retained ticks.
+  After a reconnect to the same world the refill skips every record already
+  applied, so no line appears twice and none is missing. A history response
+  for another `world_generation` is discarded and the snapshot read again
+  (three attempts); a failed request is logged with its reason and the
+  client keeps the live stream. The fill yields to the event loop every 200
+  records, so keys and clicks are taken while it runs. The stream closing
+  during a fill ends it at once and applies what the stream delivered.
+- **Older / Live** (spec 60 §Stage 3) on Logs, Pipeline, Books / Movements
+  and Accounts / Movements: two one-row buttons beside the section label,
+  focusable and pressed with Enter, with a note that says why Older is
+  disabled or which ticks it would fetch. Older fetches the `N` ticks before
+  the section's oldest held tick with that section's event names only
+  (`SECTION_EVENTS`), places them above the existing lines in order
+  (`SelectableRichLog.move_tail_to_front`: the new lines are written at the
+  end and rotated to the top, already-rendered lines are not rendered again,
+  a cursor follows its line) and scrolls to the top of the block. While a
+  section holds fetched blocks the tick window does not trim it; the line cap
+  does, oldest lines first, cutting a block that does not fit. Older is
+  disabled when the server retains nothing older (the last response's
+  `retained_from_tick`, moved forward by `debug_history_max_ticks` as ticks
+  commit) and when the cap is reached. Live drops the fetched blocks, trims
+  the section to the window and scrolls to the end. Fetched lines are
+  selectable, copyable and show their payload in the detail pane. Other
+  sections are untouched.
+- **One formatter for every line.** `_format_event_line(event, data)` gives
+  the list and the markup of an event from its payload alone; the live
+  dispatch, the fill and Older all use it, so a filled or fetched line reads
+  like a live one. `tick_committed` lines read `inter_tick_wait_ms` from the
+  payload. Each log entry now carries `seq`.
+- **Layout.** The run-controls strip, `F1`–`F7`, the sub-tabs, the scope
+  selectors, the detail panes and click-to-select are unchanged; at `120x36`
+  the Logs list keeps at least 12 rows with its detail pane open, because
+  the controls share the row of the former section label.
+- **Fixture fix.** The reconnect fixture's `vendors` / `pops` were lists; the
+  old snapshot poll swallowed the resulting error. The poll now logs a
+  failure to apply a snapshot instead of ending its worker.
+
+### Agency Boundary Audit (ADR-0003)
+
+| # | Check | Result | Evidence |
+|---|---|---|---|
+| 1 | **Static boundary**: no pipeline module contains intent-generation behavior rules. | Pass | No file under `engine/` or `configs/` changes. |
+| 2 | **Contract**: Pop contract sections remain the sole authority for intent generation. | Pass | Client-only change; spec 31 untouched. |
+| 3 | **Config**: behavior-generation knobs sit under Pop config; pipeline config carries no behavior coefficients. | Pass | No config changes. |
+| 4 | **Test**: tests demonstrate Pop-originated intent generation and pipeline non-generation. | Pass | Engine suites unchanged and green; `tests/test_tui.py` `test_h84_*` cover criteria 1–17 and 19, the restored 455-tick replay (with the fill in place) criterion 18. |
+| 5 | **Regression**: no new event implies pipeline-authored economic intent creation. | Pass | The client sends read-only `GET /history/events` queries (spec 51: never queued for a tick) and the server emits no new event. |
+
+Full suite at delivery: 579 passed (470 engine and API tests in about 51 s; 109 in `tests/test_tui.py`, about 9 minutes on its own now that the handoff 82 replay is back at 455 ticks; do not run it beside another pytest process). Smoke-tested against the real engine on the default config: at tick 12 the fill placed 1,947 events of ticks 6–12 in the four lists in `seq` order with no duplicate, both open obligations came from the snapshot, Older on Pipeline added 652 lines of ticks 1–5 above the window and Live returned it, and a live tick joined without a gap.
+
+---
+
 ## Event history store and endpoint, ADR-0006 Stage 2 (handoff 83)
 
 **Handoff:** `docs/spec/83-event-history-store-stage2-handoff.md` (spec 30 §Event

@@ -164,6 +164,39 @@ class SelectableRichLog(RichLog):
             self.selection_anchor = max(0, anchor - dropped)
         self.cursor_line = new_cursor
 
+    # ------------------------------------------------------------------ older blocks (ADR-0006 Stage 3)
+
+    def move_tail_to_front(self, count: int) -> int:
+        """Move the `count` newest lines to the top of the log, keeping their
+        order (spec 60 §Stage 3, **Older**: "places the block ... above the
+        existing lines, in order").
+
+        `RichLog.write` only appends, so the app writes an older block at the
+        end and then calls this. The lines already rendered are not rendered
+        again. A cursor or anchor moves down by `count`, so it stays on the
+        same line and the detail pane the app keeps in step with the cursor
+        stays on the same payload. Works whether or not the widget has been
+        sized. Returns the number of lines moved.
+        """
+        if count <= 0:
+            return 0
+        if not self._size_known:
+            deferred = self._deferred_renders
+            count = min(count, len(deferred))
+            deferred.rotate(count)
+        else:
+            count = min(count, len(self.lines))
+            if count:
+                self.lines[:] = self.lines[-count:] + self.lines[:-count]
+                self._line_cache.clear()
+        if count:
+            if self.cursor_line is not None:
+                if self.selection_anchor is not None:
+                    self.selection_anchor = self.selection_anchor + count
+                self.cursor_line = self.cursor_line + count
+            self.refresh()
+        return count
+
     def _refresh_lines(self, *lines: int) -> None:
         """Refresh the given absolute line indices (ignore out-of-range)."""
         for y in lines:

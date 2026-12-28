@@ -83,14 +83,63 @@ class _FakeSseServer:
     so tests can prove the client never holds two streams (spec 52).
     """
 
-    def __init__(self, snapshot: dict) -> None:
+    def __init__(self, snapshot: dict, records: list[dict] | None = None) -> None:
         self.up = False
         self.snapshot = snapshot
         self.connects = 0
         self.open_streams = 0
         self.max_open_streams = 0
         self.posts: list[str] = []
+        self.snapshot_reads = 0
         self._feeds: list[asyncio.Queue] = []
+        # GET /history/events stand-in (spec 51 §Event history query): the
+        # records it serves, the generation it reports (None: the snapshot's),
+        # an optional gate the test releases to control when a response
+        # arrives, a failure to inject, and every query received.
+        self.records: list[dict] = list(records or [])
+        self.history_generation = None
+        self.history_gate: asyncio.Event | None = None
+        self.history_fail: int | Exception | None = None
+        self.history_calls: list[dict] = []
+
+    async def history(self, params) -> "_FakeResponse":
+        query: dict = {"event": []}
+        for key, value in (params or []):
+            if key == "event":
+                query["event"].append(value)
+            else:
+                query[key] = value
+        self.history_calls.append(query)
+        if self.history_gate is not None:
+            await self.history_gate.wait()
+        if isinstance(self.history_fail, Exception):
+            raise self.history_fail
+        if isinstance(self.history_fail, int):
+            return _FakeResponse(self.history_fail,
+                                 payload={"detail": {"rejection_reason": "injected_failure"}})
+        from_tick = int(query.get("from_tick", 0))
+        to_tick = query.get("to_tick")
+        after = int(query.get("after_seq", 0))
+        limit = int(query.get("limit", 500))
+        names = set(query["event"])
+        rows = sorted((r for r in self.records
+                       if r["tick_id"] >= from_tick
+                       and (to_tick is None or r["tick_id"] <= int(to_tick))
+                       and (not names or r["event"] in names)
+                       and r["seq"] > after), key=lambda r: r["seq"])
+        page = rows[:limit]
+        ticks = [r["tick_id"] for r in self.records]
+        gen = (self.history_generation() if callable(self.history_generation)
+               else self.history_generation)
+        if gen is None:
+            gen = self.snapshot.get("world_generation", 0)
+        return _FakeResponse(200, payload={
+            "world_generation": gen,
+            "retained_from_tick": min(ticks) if ticks else None,
+            "retained_to_tick": max(ticks) if ticks else None,
+            "events": page,
+            "next_after_seq": page[-1]["seq"] if len(rows) > limit else None,
+        })
 
     # httpx.AsyncClient(**kwargs) stand-in
     def __call__(self, **kwargs) -> "_FakeClient":
@@ -172,7 +221,10 @@ class _FakeClient:
     async def get(self, path: str, **kwargs) -> _FakeResponse:
         if not self._server.up:
             raise httpx.ConnectError("All connection attempts failed")
-        assert path == "/snapshot"
+        if path == "/history/events":
+            return await self._server.history(kwargs.get("params"))
+        assert path == "/snapshot", path
+        self._server.snapshot_reads += 1
         return _FakeResponse(200, payload=self._server.snapshot)
 
     async def post(self, path: str, **kwargs) -> _FakeResponse:
@@ -190,7 +242,8 @@ _FAKE_SNAPSHOT = {
     "config": {"intake_window_ms": 500, "tick_wall_clock_base_ms": 1000,
                "amount_scale_dp": 2, "amount_rounding_mode": "half_up",
                "count_rounding_mode": "half_up"},
-    "vendors": [], "pops": [],
+    "vendors": {}, "pops": {}, "containers": [], "obligations": [], "ledgers": [],
+    "last_event_seq": 0,
 }
 
 
@@ -567,13 +620,15 @@ async def test_tui_agent_controls_require_target_selection():
 
 @pytest.mark.asyncio
 async def test_tui_books_and_accounts_trees_render_from_events():
-    """Spec 60 §Views C / D: Books and Accounts views reflect posting and
-    value_transfer events with a product-grouped hierarchy.
+    """Spec 60 §Views C / D with Stage 3 of ADR-0006: posting and
+    value_transfer events write the Movements lines; the Books totals and the
+    Accounts movement totals come from the snapshot's `ledgers[]` and
+    `containers[]`, not from the events.
     """
     app = MogulApp(base_url="http://127.0.0.1:0")
     async with app.run_test(size=(120, 36)) as pilot:
         await pilot.pause()
-        # Simulate two pipeline events arriving via SSE.
+        # Two pipeline events arriving via SSE write their lines only.
         app.on_server_event({
             "event": "posting_entry_event",
             "data": {
@@ -613,17 +668,47 @@ async def test_tui_books_and_accounts_trees_render_from_events():
             },
         })
         await pilot.pause()
-
+        assert app._log_payloads["books-log"] and app._log_payloads["accounts-log"]
+        assert app._books_by_path == {} and app._accounts_by_path == {}
+        # The snapshot supplies the totals (spec 52 §Snapshot additions).
+        app._apply_snapshot({
+            "tick_id": 1, "run_mode": "paused", "engine_state": "paused",
+            "intake_open": False, "speed_multiplier": 1.0, "world_generation": 0,
+            "config": {"intake_window_ms": 500, "tick_wall_clock_base_ms": 1000,
+                       "amount_scale_dp": 2, "amount_rounding_mode": "half_up",
+                       "count_rounding_mode": "half_up"},
+            "vendors": {}, "pops": {}, "last_event_seq": 2,
+            "obligations": [],
+            "ledgers": [
+                {"product_id": "prod_prepaid_alpha", "ledger_ref": "customer_funds",
+                 "path": "[Funds][prod_prepaid_alpha][Customer]", "currency": "USD",
+                 "net_amount": {"amount": "-100.00", "currency": "USD"}, "posting_count": 1},
+                {"product_id": "prod_prepaid_alpha", "ledger_ref": "settlement_funds",
+                 "path": "[Funds][prod_prepaid_alpha][Settlement]", "currency": "USD",
+                 "net_amount": {"amount": "100.00", "currency": "USD"}, "posting_count": 1},
+            ],
+            "containers": [
+                {"agent_id": "vendor_alpha", "product_id": "prod_prepaid_alpha",
+                 "container_ref": "customer_funds_container", "pop_id": None,
+                 "path": "[Container][prod_prepaid_alpha][Customer]", "currency": "USD",
+                 "is_sink": False, "current_balance": 900.0, "opening_balance": 1000.0,
+                 "scheduled_total": 0.0, "scheduled_count": 0,
+                 "movement_net": {"amount": "-100.00", "currency": "USD"}, "movement_count": 1},
+                {"agent_id": "vendor_alpha", "product_id": "prod_prepaid_alpha",
+                 "container_ref": "settlement_funds_container", "pop_id": None,
+                 "path": "[Container][prod_prepaid_alpha][Settlement]", "currency": "USD",
+                 "is_sink": False, "current_balance": 100.0, "opening_balance": 0.0,
+                 "scheduled_total": 0.0, "scheduled_count": 0,
+                 "movement_net": {"amount": "100.00", "currency": "USD"}, "movement_count": 1},
+            ],
+        })
+        await pilot.pause()
         # Books hierarchy: source path + destination path entries for the product.
-        assert any("[Funds][prod_prepaid_alpha][Customer]" in k
-                   for k in app._books_by_path), app._books_by_path
-        assert any("[Funds][prod_prepaid_alpha][Settlement]" in k
-                   for k in app._books_by_path)
+        assert app._books_by_path["prod_prepaid_alpha::[Funds][prod_prepaid_alpha][Customer]"]["net"] == -100.0
+        assert app._books_by_path["prod_prepaid_alpha::[Funds][prod_prepaid_alpha][Settlement]"]["net"] == 100.0
         # Accounts hierarchy: source + destination container paths.
-        assert any("[Container][prod_prepaid_alpha][Customer]" in k
-                   for k in app._accounts_by_path)
-        assert any("[Container][prod_prepaid_alpha][Settlement]" in k
-                   for k in app._accounts_by_path)
+        assert app._accounts_by_path["prod_prepaid_alpha::[Container][prod_prepaid_alpha][Customer]"]["net"] == -100.0
+        assert app._accounts_by_path["prod_prepaid_alpha::[Container][prod_prepaid_alpha][Settlement]"]["n"] == 1
 
 
 @pytest.mark.asyncio
@@ -1503,12 +1588,20 @@ async def test_tui_world_restarted_event_clears_all_accumulated_state():
                 "reason_code": None,
             },
         })
+        # Stage 3 of ADR-0006: the totals come from the snapshot.
+        app._apply_snapshot(_h_snapshot(1, last_event_seq=0, containers=[
+            {"agent_id": "vendor_alpha", "product_id": "x", "container_ref": "c2",
+             "pop_id": None, "path": "[A][2]", "currency": "USD", "is_sink": False,
+             "current_balance": 5.0, "opening_balance": 0.0, "scheduled_total": 0.0,
+             "scheduled_count": 0, "movement_net": _usd(5), "movement_count": 1}],
+            ledgers=[{"product_id": "x", "ledger_ref": "l", "path": "[L][1]",
+                      "currency": "USD", "net_amount": _usd(1), "posting_count": 1}]))
         await pilot.pause()
         # Sanity: state populated.
         assert "inv_pre" in app._invoices
         assert any(m["message_id"] == "msg_pre" for m in app._messages)
         assert app._log_payloads["pipeline-log"]
-        assert app._accounts_by_path
+        assert app._accounts_by_path and app._books_by_path
 
         # World restart event with a snapshot for the new generation.
         app.on_server_event({
@@ -1924,9 +2017,10 @@ async def test_tui_accounts_renders_authoritative_current_balance():
 
 @pytest.mark.asyncio
 async def test_tui_accounts_movement_attributes_to_destination_owner():
-    """Spec 73 §R3 + RR2: source/destination ownership fields on
-    value_transfer_event drive Accounts attribution. A payment transfer from
-    Alpha to Scheme increases Scheme's movement_net, NOT Alpha's."""
+    """Spec 73 §R3 + RR2, as supplied by the snapshot since Stage 3 of
+    ADR-0006: each container row carries its own `movement_net`, so a
+    payment transfer from Alpha to Scheme shows on Scheme's row as +100 and
+    on Alpha's as -100. The transfer event itself writes the line only."""
     from textual.widgets import Static, TabbedContent
     app = MogulApp(base_url="http://127.0.0.1:0")
     async with app.run_test(size=(120, 36)) as pilot:
@@ -1950,7 +2044,6 @@ async def test_tui_accounts_movement_attributes_to_destination_owner():
                 "value_date_policy": "same_day",
                 "resolved_value_date": "2026-01-05",
                 "status": "executed",
-                # Spec 73 §R3 explicit ownership fields.
                 "source_product_id": "prod_prepaid_alpha",
                 "source_agent_id": "vendor_alpha",
                 "destination_product_id": "prod_scheme_access",
@@ -1959,20 +2052,36 @@ async def test_tui_accounts_movement_attributes_to_destination_owner():
             },
         })
         await pilot.pause()
-        # Movement landed on each side under its own product owner.
+        assert app._accounts_by_path == {}
+        row = {"currency": "USD", "is_sink": False, "opening_balance": 0.0,
+               "scheduled_total": 0.0, "scheduled_count": 0, "pop_id": None}
+        app._apply_snapshot(_h_snapshot(1, last_event_seq=1, containers=[
+            {**row, "agent_id": "vendor_alpha", "product_id": "prod_prepaid_alpha",
+             "container_ref": "settlement_funds_container",
+             "path": "[Container][prod_prepaid_alpha][Settlement]", "current_balance": 900.0,
+             "movement_net": _usd(-100), "movement_count": 1},
+            {**row, "agent_id": "vendor_scheme", "product_id": "prod_scheme_access",
+             "container_ref": "scheme_settlement_container",
+             "path": "[Container][prod_scheme_access][Settlement]", "current_balance": 100.0,
+             "movement_net": _usd(100), "movement_count": 1},
+        ]))
+        await pilot.pause()
         alpha_key = "prod_prepaid_alpha::[Container][prod_prepaid_alpha][Settlement]"
         scheme_key = "prod_scheme_access::[Container][prod_scheme_access][Settlement]"
-        assert alpha_key in app._accounts_by_path
-        assert scheme_key in app._accounts_by_path
-        # Alpha (source) net is -100; Scheme (destination) net is +100.
         assert app._accounts_by_path[alpha_key]["net"] == -100.0
         assert app._accounts_by_path[scheme_key]["net"] == 100.0
+        app.query_one("#accounts-scope-select", _Select).value = "__all__"
+        await pilot.pause()
+        rendered = str(app.query_one("#accounts-tree", Static).render())
+        assert "movement_net=-100.00" in rendered and "movement_net=100.00" in rendered
 
 
 @pytest.mark.asyncio
 async def test_tui_accounts_failed_transfer_does_not_contribute_to_movement_net():
-    """Spec 73 §R2: a failed transfer must not move balances; the TUI must
-    not roll its (zero) impact into movement_net either (cosmetic parity)."""
+    """Spec 73 §R2: a failed transfer moves no balance. Since Stage 3 of
+    ADR-0006 the engine excludes it from `movement_net` and the client derives
+    nothing from the event: the line is written, the totals stay as the
+    snapshot said."""
     app = MogulApp(base_url="http://127.0.0.1:0")
     async with app.run_test(size=(120, 36)) as pilot:
         await pilot.pause()
@@ -2001,8 +2110,8 @@ async def test_tui_accounts_failed_transfer_does_not_contribute_to_movement_net(
             },
         })
         await pilot.pause()
-        # No accounts entry created for a failed transfer.
         assert app._accounts_by_path == {}
+        assert app._log_payloads["accounts-log"][-1]["data"]["status"] == "failed"
 
 
 @pytest.mark.asyncio
@@ -2521,9 +2630,12 @@ def _usd(amount) -> dict:
 
 def _h_snapshot(tick: int = 1, *, vendors: dict | None = None, pops: dict | None = None,
                 containers: list | None = None, mal: dict | None = None,
-                generation: int = 0) -> dict:
-    """A snapshot in the shape of spec 52 §state_snapshot. Every id in it is
-    the test's own: the client reads them from here (spec 60 §Scope selectors)."""
+                generation: int = 0, obligations: list | None = None,
+                ledgers: list | None = None, last_event_seq: int = 0) -> dict:
+    """A snapshot in the shape of spec 52 §state_snapshot, with the Stage 2
+    additions (`obligations[]`, `ledgers[]`, `last_event_seq`). Every id in
+    it is the test's own: the client reads them from here (spec 60 §Scope
+    selectors)."""
     snap = {
         "tick_id": tick, "run_mode": "paused", "engine_state": "paused",
         "intake_open": False, "world_generation": generation, "speed_multiplier": 1.0,
@@ -2531,6 +2643,9 @@ def _h_snapshot(tick: int = 1, *, vendors: dict | None = None, pops: dict | None
         "money_object_mode": True, "config": dict(_CFG),
         "vendors": vendors if vendors is not None else {}, "pops": pops if pops is not None else {},
         "containers": containers if containers is not None else [],
+        "obligations": obligations if obligations is not None else [],
+        "ledgers": ledgers if ledgers is not None else [],
+        "last_event_seq": last_event_seq,
         "recent_outcomes": [],
     }
     if mal is not None:
@@ -2728,14 +2843,47 @@ def _ev_committed(tick: int) -> dict:
         "absorbed_txn_count": 40, "absorbed_amount": _usd(800)}}
 
 
-def _two_vendor_snapshot(tick: int = 1, generation: int = 0) -> dict:
-    return _h_snapshot(tick, generation=generation, vendors={
+def _two_vendor_snapshot(tick: int = 1, generation: int = 0, **extra) -> dict:
+    return _h_snapshot(tick, generation=generation, **extra, vendors={
         "vendor_alpha": {"vendor_label": "Alpha", "operational": True, "products": {
             "prod_prepaid_alpha": _h_product("prod_prepaid_alpha", "Alpha Prepaid Card")}},
         "vendor_scheme": {"vendor_label": "Scheme", "operational": True, "products": {
             "prod_scheme_access": _h_product("prod_scheme_access", "Scheme Access")}},
     }, pops={"pop_main": {"pop_id": "pop_main", "pop_label": "Main", "pop_count": 100,
                           "own_funds": _usd(1000), "product_links": [], "channel_links": []}})
+
+
+def _totals_snapshot(tick: int = 1, generation: int = 0, **extra) -> dict:
+    """The two-vendor snapshot with the Stage 2 totals the Books and Accounts
+    summaries read (spec 52 §Snapshot additions): the ledger paths of
+    `_ev_posting` and the container paths of `_ev_transfer`, with the totals
+    of `tick` postings of 10 * t and transfers of 5 * t."""
+    net_posted = sum(10.0 * t for t in range(1, tick + 1))
+    net_moved = sum(5.0 * t for t in range(1, tick + 1))
+    snap = _two_vendor_snapshot(tick, generation=generation, **extra)
+    snap["ledgers"] = [
+        {"product_id": "prod_prepaid_alpha", "ledger_ref": "own_funds",
+         "path": "[Funds][OwnFunds][vendor_alpha]", "currency": "USD",
+         "net_amount": _usd(-net_posted), "posting_count": tick},
+        {"product_id": "prod_prepaid_alpha", "ledger_ref": "settlement_funds",
+         "path": "[Funds][Settlement][vendor_alpha]", "currency": "USD",
+         "net_amount": _usd(net_posted), "posting_count": tick},
+    ]
+    row = {"currency": "USD", "is_sink": False, "opening_balance": 0.0,
+           "scheduled_total": 0.0, "scheduled_count": 0, "pop_id": None}
+    snap["containers"] = _h_world_snapshot(tick)["containers"] + [
+        {**row, "agent_id": "vendor_alpha", "product_id": "prod_prepaid_alpha",
+         "container_ref": "own_funds_container",
+         "path": "[Container][prod_prepaid_alpha][OwnFunds]",
+         "current_balance": 15000.0 - net_moved,
+         "movement_net": _usd(-net_moved), "movement_count": tick},
+        {**row, "agent_id": "vendor_scheme", "product_id": "prod_scheme_access",
+         "container_ref": "settlement_funds_container",
+         "path": "[Container][prod_scheme_access][Settlement]",
+         "current_balance": net_moved,
+         "movement_net": _usd(net_moved), "movement_count": tick},
+    ]
+    return snap
 
 
 def _feed(app: MogulApp, *envelopes: dict) -> None:
@@ -2883,8 +3031,9 @@ async def test_h82_unread_message_exempt_read_message_windowed_cap_drops_oldest(
 
 @pytest.mark.asyncio
 async def test_h82_totals_and_balances_do_not_depend_on_window_depth():
-    """Handoff 82 criterion 5: container balances, the Books totals and the
-    Accounts movement totals are the same as with an unlimited window."""
+    """Handoff 82 criterion 5 (as Stage 3 of ADR-0006 supplies them):
+    container balances, the Books totals and the Accounts movement totals
+    come from the snapshot and are the same whatever the window depth."""
     results = []
     for depth in (1, 1000):
         app = MogulApp(base_url="http://127.0.0.1:0", history_ticks=depth)
@@ -2893,7 +3042,7 @@ async def test_h82_totals_and_balances_do_not_depend_on_window_depth():
             for t in range(1, 8):
                 _tick(app, t, _ev_posting(f"p{t}", t, amount=10 * t),
                       _ev_transfer(f"x{t}", t, amount=5 * t),
-                      snapshot=_h_world_snapshot(t))
+                      snapshot=_totals_snapshot(t))
             await pilot.pause()
             results.append((
                 {k: (round(v["net"], 2), v["n"]) for k, v in app._books_by_path.items()},
@@ -2964,15 +3113,62 @@ async def _settle(pilot, what: str, timeout: float = 20.0) -> None:
         raise AssertionError(f"the client did not settle within {timeout}s while {what}")
 
 
+FILL_TICKS = 7  # ticks the replay takes from the server as a fill on connect (Stage 3)
+
+
+def _records(envelopes: list[dict], start_seq: int = 1) -> list[dict]:
+    """History records (spec 51 §Event history query) from stream envelopes,
+    numbered from `start_seq` in order. A `state_snapshot` consumes a `seq`
+    but is not recorded (spec 52 §History store)."""
+    out: list[dict] = []
+    seq = start_seq
+    for env in envelopes:
+        if env["event"] != "state_snapshot":
+            out.append({"seq": seq, "tick_id": env["data"].get("tick_id"),
+                        "event": env["event"], "data": env["data"]})
+        seq += 1
+    return out
+
+
+def _history_server(first_tick: int, last_tick: int, *, depth: int = 7, max_ticks: int = 30,
+                    obligations: list | None = None, generation: int = 0,
+                    snapshot: dict | None = None) -> _FakeSseServer:
+    """A server at tick `last_tick` whose history holds the synthetic ticks
+    `first_tick..last_tick`; its snapshot lists the open invoices of the last
+    tick (paid in the tick after) unless `obligations` is given."""
+    envelopes = [env for t in range(first_tick, last_tick + 1) for env in _synthetic_tick(t)]
+    records = _records(envelopes)
+    if obligations is None:
+        obligations = [{**_ev_invoice(f"inv{last_tick}-{k}", last_tick)["data"],
+                        "on_hold": False, "last_resolution": None} for k in range(2)]
+    snap = snapshot if snapshot is not None else _two_vendor_snapshot(
+        last_tick, generation=generation, obligations=obligations,
+        last_event_seq=records[-1]["seq"] if records else 0)
+    snap["config"] = {**snap["config"], "debug_history_default_ticks": depth,
+                      "debug_history_max_ticks": max_ticks}
+    server = _FakeSseServer(snap, records)
+    server.up = True
+    return server
+
+
+async def _fill_from(app: MogulApp, pilot, server: _FakeSseServer, timeout: float = 60.0) -> None:
+    """Run the connect fill against `server` without a stream."""
+    await app._http.aclose()
+    app._http = server.http_client()  # type: ignore[assignment]
+    app._begin_fill()
+    await _wait_until_async(lambda: not app._buffering, pilot, timeout=timeout, what="the fill")
+
+
 async def _replay(app: MogulApp, pilot, ticks: int, *, scheme_creditor: bool) -> dict[int, float]:
-    """Feed `ticks` synthetic ticks and return the wall time to handle each."""
+    """Fill the first FILL_TICKS ticks from a server, then feed the remaining
+    synthetic ticks live; return the wall time to handle each live tick."""
+    await _fill_from(app, pilot, _history_server(1, FILL_TICKS))
+    await _settle(pilot, "applying the fill")
     if scheme_creditor:
-        _feed(app, {"event": "state_snapshot", "data": _two_vendor_snapshot(0)})
-        await _settle(pilot, "applying the first snapshot")
         _select_obligations(app, "vendor_scheme", "creditor", "issued")
         await _settle(pilot, "selecting the creditor")
     times: dict[int, float] = {}
-    for t in range(1, ticks + 1):
+    for t in range(FILL_TICKS + 1, ticks + 1):
         events = _synthetic_tick(t)
         t0 = time.perf_counter()
         _feed(app, *events)
@@ -3004,7 +3200,7 @@ def _median_around(times: dict[int, float], tick: int, width: int = 5) -> float:
     return statistics.median(times[t] for t in range(tick - width + 1, tick + 1))
 
 
-LATE_TICK = 152  # well past the point where a 7-tick window has saturated; like 20 it is
+LATE_TICK = 455  # the handoff 82 reference (restored by handoff 84 criterion 18); like 20 it is
                  # 2 mod 3, so both windows hold the same number of the every-third-tick messages
 
 
@@ -3012,13 +3208,15 @@ LATE_TICK = 152  # well past the point where a 7-tick window has saturated; like
 @pytest.mark.parametrize("scheme_creditor", [False, True],
                          ids=["default-selection", "vendor_scheme-creditor"])
 async def test_h82_work_per_tick_and_first_show_are_bounded(scheme_creditor):
-    """Handoff 82 criteria 9, 10 and 11: on a stream of 152 ticks with the
-    default depth, the time to handle one tick at tick 152 is at most twice
-    the time at tick 20, and so is the time to show each of Pipeline, Books,
-    Accounts and Logs for the first time; also with `vendor_scheme` selected
-    as creditor in Obligations. Medians over the five ticks ending at 20 and
-    152 keep single-sample jitter out; a 50 ms floor keeps timer granularity
-    out. The unbounded client failed this by seconds (ADR-0006 §Context)."""
+    """Handoff 82 criteria 9, 10 and 11, with the Stage 3 fill on connect in
+    place (handoff 84 criterion 18): the first 7 ticks come from the server
+    as a fill, then a stream of 455 ticks with the default depth; the time to
+    handle one tick at tick 455 is at most twice the time at tick 20, and so
+    is the time to show each of Pipeline, Books, Accounts and Logs for the
+    first time; also with `vendor_scheme` selected as creditor in
+    Obligations. Medians over the five ticks ending at 20 and 455 keep
+    single-sample jitter out; a 50 ms floor keeps timer granularity out. The
+    unbounded client failed this by seconds (ADR-0006 §Context)."""
     late = MogulApp(base_url="http://127.0.0.1:0")
     late._start_sse_worker = lambda: None  # no reconnect-loop notices in the timing
     async with late.run_test(size=(120, 36)) as pilot:
@@ -3068,7 +3266,7 @@ async def test_h82_blocks_reflect_tick_on_snapshot_and_filters_update_at_once():
         await pilot.pause()
         # Before the snapshot the summaries are not rebuilt (once per tick).
         assert str(app.query_one("#books-tree", _Static).render()) == "(no postings yet)"
-        _feed(app, {"event": "state_snapshot", "data": _two_vendor_snapshot(1)})
+        _feed(app, {"event": "state_snapshot", "data": _totals_snapshot(1)})
         await pilot.pause()
         _select_obligations(app, "vendor_scheme", "creditor", "issued")
         await pilot.pause()
@@ -3114,7 +3312,8 @@ async def test_h82_bracketed_paths_appear_in_full_everywhere():
         app.query_one("#tabs", _Tabs).active = "tab-books"
         app.query_one("#books-subtabs", _Tabs).active = "books-movements"
         await pilot.pause()
-        _tick(app, 1, _ev_posting("p1", 1), _ev_transfer("x1", 1), _ev_outcome(1))
+        _tick(app, 1, _ev_posting("p1", 1), _ev_transfer("x1", 1), _ev_outcome(1),
+              snapshot=_totals_snapshot(1))
         await pilot.pause()
         books = str(app.query_one("#books-tree", _Static).render())
         assert "[Funds][OwnFunds][vendor_alpha]" in books
@@ -3561,10 +3760,19 @@ async def test_h90_books_and_accounts_scope_selectors_list_all_and_products():
     app = MogulApp(base_url="http://127.0.0.1:0")
     async with app.run_test(size=(120, 36)) as pilot:
         await pilot.pause()
+        # Stage 3 of ADR-0006: the Books rows come from the snapshot's ledgers[].
+        snap = _h_world_snapshot(1)
+        snap["ledgers"] = [
+            {"product_id": pid, "ledger_ref": ref, "path": path, "currency": "USD",
+             "net_amount": _usd(net), "posting_count": 1}
+            for pid, ref, path, net in (("card_alpha", "x", "[Funds][A][x]", -100),
+                                        ("card_alpha", "y", "[Funds][A][y]", 100),
+                                        ("card_beta", "x", "[Funds][B][x]", -100),
+                                        ("card_beta", "y", "[Funds][B][y]", 100))]
         _tick(app, 1,
               _ev_posting("p1", 1, product="card_alpha", src="[Funds][A][x]", dst="[Funds][A][y]"),
               _ev_posting("p2", 1, product="card_beta", src="[Funds][B][x]", dst="[Funds][B][y]"),
-              snapshot=_h_world_snapshot(1))
+              snapshot=snap)
         await pilot.pause()
         books_sel = app.query_one("#books-scope-select", _Select)
         assert [v for _, v in books_sel._options] == ["__all__", "card_alpha", "card_beta", "shop_channel"]
@@ -3991,24 +4199,9 @@ async def test_h83_seq_and_new_snapshot_fields_are_accepted_and_the_layout_stays
     """Handoff 83 criterion 25: envelopes with `seq` and snapshots with
     `last_event_seq`, `obligations`, `ledgers` and container movement totals
     are handled without error; the Stage 1 window and the handoff 90 layout
-    stay as delivered, and the TUI does not read history yet."""
+    stay as delivered."""
     app = MogulApp(base_url="http://127.0.0.1:0")
     app._start_sse_worker = lambda: None
-    calls: list[str] = []
-
-    class _Http:
-        async def get(self, url, *a, **k):
-            calls.append(url)
-            raise AssertionError("Stage 2 TUI must not read history")
-
-        async def post(self, url, *a, **k):
-            calls.append(url)
-            return type("R", (), {"status_code": 200, "json": lambda self: {}})()
-
-        async def aclose(self):
-            pass
-
-    app._http = _Http()  # type: ignore[assignment]
     async with app.run_test(size=(120, 36)) as pilot:
         await pilot.pause()
         containers = [{"agent_id": "issuer_alpha", "product_id": "card_a",
@@ -4058,5 +4251,548 @@ async def test_h83_seq_and_new_snapshot_fields_are_accepted_and_the_layout_stays
         tabs.active = "tab-accounts"
         await pilot.pause()
         assert "[Funds][Settlement][card_a]" in str(app.query_one("#accounts-tree", _Static).render())
-        # Nothing was read from the server.
-        assert not any("history" in c for c in calls)
+
+
+
+
+# ===========================================================================
+# History from the server (handoff 84, ADR-0006 Stage 3)
+# Spec 60 §TUI history window "Stage 3", spec 52 §Client use of history,
+# spec 51 §Event history query.
+# ===========================================================================
+
+def _seqs(app: MogulApp, log_id: str) -> list[int]:
+    return [e["seq"] for e in app._log_payloads[log_id] if e.get("seq") is not None]
+
+
+def _all_seqs(app: MogulApp) -> list[int]:
+    out: list[int] = []
+    for lid in ("event-log", "pipeline-log", "books-log", "accounts-log"):
+        out += _seqs(app, lid)
+    return sorted(out)
+
+
+async def _rows(app: MogulApp, pilot, list_id: str) -> list[str]:
+    """The row texts of a ListView once every appended item has mounted its label."""
+    lv = app.query_one(f"#{list_id}", _ListView)
+    await _wait_until_async(lambda: all(i.query("Label") for i in lv.children), pilot,
+                            what=f"{list_id} rows to mount")
+    return [str(i.query_one("Label").render()) for i in lv.children]
+
+
+async def _wait_filled(app: MogulApp, pilot, timeout: float = 30.0) -> None:
+    await _wait_until_async(lambda: app._stream_live and not app._buffering
+                            and app._last_snapshot is not None,
+                            pilot, timeout=timeout, what="the connect fill")
+    await pilot.pause()
+
+
+def _expected_seqs(server: _FakeSseServer, first_tick: int, log_id: str | None = None) -> set[int]:
+    names = set(tui_module.SECTION_EVENTS[log_id]) if log_id else None
+    return {r["seq"] for r in server.records
+            if r["tick_id"] >= first_tick and (names is None or r["event"] in names)
+            and not (r["event"] == "tick_user_inputs_processed"
+                     and not r["data"].get("command_count"))}
+
+
+@pytest.mark.asyncio
+async def test_h84_open_obligations_totals_and_holds_come_from_the_snapshot():
+    """Handoff 84 criteria 1, 2 and 3: a client connecting at tick 40 lists
+    every open obligation (issued at ticks 3 and 5, long before the window)
+    and can act on them; its Books and Accounts totals are the snapshot's,
+    the same a client connected since tick 0 shows; a held obligation shows
+    as held, also after a reconnect."""
+    held_resolution = _ev_resolution("inv_held", 39, final_status="failed")["data"]
+    obligations = [
+        {**_ev_invoice("inv_old", 3)["data"], "on_hold": False, "last_resolution": None},
+        {**_ev_invoice("inv_held", 5)["data"], "on_hold": True, "last_resolution": held_resolution},
+    ]
+    server = _history_server(11, 40, depth=4, obligations=obligations)
+    server.snapshot["ledgers"] = _totals_snapshot(40)["ledgers"]
+    server.snapshot["containers"] = _totals_snapshot(40)["containers"]
+    app = await _make_reconnect_app(server)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await _wait_filled(app, pilot)
+        assert "inv_old" in app._invoices and "inv_held" in app._invoices
+        assert app._on_hold["inv_held"] is True and app._on_hold["inv_old"] is False
+        assert app._resolutions["inv_held"]["final_status"] == "failed"
+        _select_obligations(app, "vendor_scheme", "creditor", "issued")
+        await pilot.pause()
+        rows = await _rows(app, pilot, "obligations-list")
+        assert any("inv_old" in r for r in rows)
+        held_rows = [r for r in rows if "inv_held" in r]
+        assert held_rows and "(held)" in held_rows[0]
+        # Acting on an obligation issued long before the connect.
+        app.select_obligation_entity("settlement_demand", "inv_old")
+        await pilot.pause()
+        assert app.query_one("#btn-pay-now", _Button).disabled is False
+        app.query_one("#tabs", _Tabs).active = "tab-obligations"
+        await pilot.pause()
+        await pilot.click("#btn-pay-now")
+        await pilot.pause()
+        assert "/actions/pay_now" in server.posts
+        assert "(on hold)" not in str(app.query_one("#obligations-detail", _Static).render())
+        app.select_obligation_entity("settlement_demand", "inv_held")
+        await pilot.pause()
+        assert "(on hold)" in str(app.query_one("#obligations-detail", _Static).render())
+        # Totals: the snapshot's, to the cent.
+        assert app._books_by_path["prod_prepaid_alpha::[Funds][Settlement][vendor_alpha]"]["net"] == \
+            sum(10.0 * t for t in range(1, 41))
+        assert app._accounts_by_path["prod_scheme_access::[Container][prod_scheme_access][Settlement]"]["n"] == 40
+        late_totals = (dict(app._books_by_path), dict(app._accounts_by_path))
+        # Criterion 3: the hold survives an unexpected loss and a reconnect.
+        await server.close_streams()
+        await _wait_until_async(lambda: not app._stream_live, pilot, what="stream loss")
+        await pilot.press("ctrl+o")
+        await _wait_filled(app, pilot)
+        assert app._on_hold["inv_held"] is True
+        _select_obligations(app, "vendor_scheme", "creditor", "issued")
+        await pilot.pause()
+        assert any("inv_held" in r and "(held)" in r for r in await _rows(app, pilot, "obligations-list"))
+    # Criterion 2: a client connected since tick 0 shows the same totals.
+    since_zero = MogulApp(base_url="http://127.0.0.1:0")
+    since_zero._start_sse_worker = lambda: None
+    async with since_zero.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        for t in range(1, 41):
+            _tick(since_zero, t, _ev_posting(f"p{t}", t, amount=10 * t),
+                  _ev_transfer(f"x{t}", t, amount=5 * t), snapshot=_totals_snapshot(t))
+        await pilot.pause()
+        assert (dict(since_zero._books_by_path), dict(since_zero._accounts_by_path)) == late_totals
+
+
+@pytest.mark.asyncio
+async def test_h84_closed_obligations_of_the_window_and_open_ones_whatever_their_age():
+    """Handoff 84 criterion 4: a connect at tick 30 with depth 3 lists the
+    obligations closed in ticks 28–30 (from the filled events) and every open
+    one from `obligations[]`, whatever its age; one closed before the window
+    is not listed. A later snapshot that no longer lists an open one closes
+    it; an invoice newer than that snapshot stays."""
+    ancient = {**_ev_invoice("inv_ancient", 2)["data"], "on_hold": False, "last_resolution": None}
+    server = _history_server(20, 30, depth=3)
+    server.snapshot["obligations"].append(ancient)
+    app = await _make_reconnect_app(server)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await _wait_filled(app, pilot)
+        # Closed within the window: paid at 28, 29 and 30 (issued the tick before).
+        for inv in ("inv27-0", "inv28-0", "inv29-0"):
+            assert inv in app._invoices and app._resolutions[inv]["final_status"] == "paid", inv
+        # Paid at 27: closed at 27 <= 30 - 3, outside the window.
+        assert "inv26-0" not in app._invoices
+        # Open: the last tick's invoices and the ancient one, from obligations[].
+        assert "inv30-0" in app._invoices and "inv30-0" not in app._resolutions
+        assert "inv_ancient" in app._invoices
+        _select_obligations(app, "vendor_scheme", "creditor", "issued")
+        await pilot.pause()
+        rows = await _rows(app, pilot, "obligations-list")
+        assert any("inv_ancient" in r for r in rows) and any("inv29-0" in r and "paid" in r for r in rows)
+        # Tick 31 live: inv30-* are paid (closed, kept in the window); the
+        # snapshot lists neither them nor inv_ancient any more, so the ancient
+        # one leaves; an invoice newer than the snapshot stays.
+        seq = server.records[-1]["seq"] + 1
+        live = []
+        for env in _synthetic_tick(31)[:-1]:
+            live.append({**env, "seq": seq})
+            seq += 1
+        for env in live:
+            await server.push(env)
+        await server.push({"event": "state_snapshot", "seq": seq,
+                           "data": _two_vendor_snapshot(31, obligations=[
+                               {**_ev_invoice(f"inv31-{k}", 31)["data"], "on_hold": False,
+                                "last_resolution": None} for k in range(2)],
+                               last_event_seq=seq - 1)})
+        seq += 1
+        await server.push({**_ev_invoice("inv_newer", 31), "seq": seq})
+        await _wait_until_async(lambda: "inv_newer" in app._invoices, pilot, what="live invoice")
+        await pilot.pause()
+        assert "inv_ancient" not in app._invoices
+        assert "inv30-0" in app._invoices and app._resolutions["inv30-0"]["final_status"] == "paid"
+        assert "inv31-0" in app._invoices and "inv_newer" in app._invoices
+
+
+@pytest.mark.asyncio
+async def test_h84_fill_on_connect_shows_the_last_n_ticks_in_every_list_and_messages_unread():
+    """Handoff 84 criteria 5 and 10: a client connecting at tick 30 with depth
+    4 shows, in Logs, Pipeline, Books and Accounts, every retained line of
+    ticks 27–30 and nothing older, in lock-step with the widgets; the
+    messages of those ticks are filled and unread."""
+    server = _history_server(15, 30, depth=4)
+    app = await _make_reconnect_app(server)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await _wait_filled(app, pilot)
+        for lid in ("event-log", "pipeline-log", "books-log", "accounts-log"):
+            ticks = _entry_ticks(app, lid)
+            assert min(ticks) == 27 and max(ticks) == 30, (lid, sorted(set(ticks)))
+            assert set(_seqs(app, lid)) == _expected_seqs(server, 27, lid), lid
+            assert app.query_one(f"#{lid}", _Log).held_line_count == len(app._log_payloads[lid])
+        ids = [m["message_id"] for m in app._messages]
+        assert ids == ["m27", "m30"] and all(m["read"] is False for m in app._messages)
+        notices = [e["text"] for e in app._log_payloads["event-log"] if e["event"] is None]
+        assert any("history filled" in n and "27" in n and "30" in n for n in notices)
+        # One query for the window, one for the invoices of the settlements
+        # in it that were issued before it (inv26-*, paid at 27).
+        assert server.history_calls[0]["from_tick"] == 27 and "to_tick" not in server.history_calls[0]
+        assert [c["event"] for c in server.history_calls[1:]] == [["invoice_transaction_event"]]
+        assert "inv26-0" in app._invoices and app._resolutions["inv26-0"]["final_status"] == "paid"
+        # The Logs detail pane shows a filled line's payload like a live one.
+        app.query_one("#tabs", _Tabs).active = "tab-pipeline"
+        await pilot.pause()
+        log = app.query_one("#pipeline-log", _Log)
+        log.focus()
+        log.action_cursor_home()
+        await pilot.pause()
+        assert "T27" in log.lines[0].text
+        assert "tick_id: 27" in str(app.query_one("#pipeline-detail", _Static).render())
+
+
+@pytest.mark.asyncio
+async def test_h84_fill_joins_the_live_stream_by_seq_without_duplicates_or_gaps():
+    """Handoff 84 criterion 6: with the simulation running during the connect,
+    live events that overlap the fill are applied once, newer ones after the
+    fill, all in seq order; an older snapshot that arrived live does not
+    override the one the client read (and causes no reset)."""
+    server = _history_server(20, 30, depth=3)
+    server.history_gate = asyncio.Event()
+    app = await _make_reconnect_app(server)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await _wait_until_async(lambda: len(server.history_calls) == 1, pilot,
+                                what="the fill waiting on history")
+        assert app._buffering
+        last = server.records[-1]["seq"]
+        # Live, while the fill waits: the tail of tick 30 again (duplicates
+        # of recorded events), an old snapshot, then tick 31.
+        for rec in server.records[-6:]:
+            await server.push({"event": rec["event"], "data": rec["data"], "seq": rec["seq"]})
+        await server.push({"event": "state_snapshot", "seq": 3,
+                           "data": _two_vendor_snapshot(21, last_event_seq=2)})
+        seq = last + 1
+        for env in _synthetic_tick(31)[:-1]:
+            await server.push({**env, "seq": seq})
+            seq += 1
+        await server.push({"event": "state_snapshot", "seq": seq,
+                           "data": _two_vendor_snapshot(31, last_event_seq=seq - 1)})
+        await pilot.pause()
+        assert app._last_tick_id == 30 and app._log_payloads["pipeline-log"] == []
+        server.history_gate.set()
+        await _wait_filled(app, pilot)
+        await _wait_until_async(lambda: app._last_tick_id == 31, pilot, what="tick 31 applied")
+        seqs = _all_seqs(app)
+        assert len(seqs) == len(set(seqs)), "a line was applied twice"
+        # Tick 31 committed after the fill, so the window is ticks 29-31.
+        expected = _expected_seqs(server, 29) | set(range(last + 1, seq))
+        assert set(seqs) == expected
+        for lid in ("event-log", "pipeline-log", "books-log", "accounts-log"):
+            assert _seqs(app, lid) == sorted(_seqs(app, lid)), lid
+        assert not any("world_state_reset" in (e.get("text") or "")
+                       for e in app._log_payloads["event-log"])
+        assert app._last_snapshot["tick_id"] == 31
+
+
+@pytest.mark.asyncio
+async def test_h84_reconnect_after_unexpected_loss_refills_without_duplicates():
+    """Handoff 84 criterion 7: after an unexpected stream loss during which
+    the world moved on, a reconnect to the same world leaves every list
+    complete for the window with no duplicate line."""
+    server = _history_server(20, 30, depth=4)
+    app = await _make_reconnect_app(server)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await _wait_filled(app, pilot)
+        before = _all_seqs(app)
+        # The world moves on by two ticks while the client is disconnected.
+        await server.close_streams()
+        await _wait_until_async(lambda: not app._stream_live, pilot, what="stream loss")
+        new_envelopes = [env for t in (31, 32) for env in _synthetic_tick(t)]
+        server.records += _records(new_envelopes, start_seq=server.records[-1]["seq"] + 1)
+        server.snapshot = _history_server(20, 32, depth=4).snapshot
+        await pilot.press("ctrl+o")
+        await _wait_filled(app, pilot)
+        seqs = _all_seqs(app)
+        assert len(seqs) == len(set(seqs)), "a line was applied twice"
+        assert set(seqs) == _expected_seqs(server, 29)
+        assert set(seqs) & set(before) == set(s for s in before if s in _expected_seqs(server, 29))
+        for lid in ("event-log", "pipeline-log", "books-log", "accounts-log"):
+            assert min(_entry_ticks(app, lid)) == 29 and max(_entry_ticks(app, lid)) == 32, lid
+            assert app.query_one(f"#{lid}", _Log).held_line_count == len(app._log_payloads[lid])
+        assert [m["message_id"] for m in app._messages] == ["m27", "m30"]
+
+
+@pytest.mark.asyncio
+async def test_h84_other_generation_is_discarded_and_nothing_of_the_old_world_remains():
+    """Handoff 84 criterion 8: a history response for another world
+    generation than the snapshot is discarded and the snapshot read again;
+    after a reconnect that follows `server_shutdown`, and after a change of
+    generation, nothing of the previous world remains."""
+    server = _history_server(20, 30, depth=3)
+    gens = iter([7])
+    server.history_generation = lambda: next(gens, None)
+    app = await _make_reconnect_app(server)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await _wait_filled(app, pilot)
+        notices = [e["text"] for e in app._log_payloads["event-log"] if e["event"] is None]
+        assert any("discarded" in n and "generation 7" in n for n in notices)
+        assert server.snapshot_reads >= 2 and len(server.history_calls) >= 2
+        assert set(_all_seqs(app)) == _expected_seqs(server, 28)
+        old_seqs = set(_all_seqs(app))
+        # Shutdown, then a new server session with another generation.
+        await _drive_to_offline(app, server, pilot)
+        fresh = _history_server(0, 2, depth=3, generation=1)
+        server.records = fresh.records
+        server.snapshot = fresh.snapshot
+        server.up = True
+        await pilot.press("ctrl+o")
+        await _wait_filled(app, pilot)
+        assert set(_all_seqs(app)) == {r["seq"] for r in fresh.records}
+        assert not (set(_all_seqs(app)) & old_seqs)
+        # Open ones of the new world from its snapshot, closed ones of its
+        # window from its events; nothing of the old world.
+        assert {"inv2-0", "inv2-1", "inv1-0", "inv1-1"} <= set(app._invoices)
+        assert not any(k.startswith(("inv27", "inv28", "inv29", "inv30")) for k in app._invoices)
+        assert app._last_world_generation == 1
+        text = _event_log_text(app)
+        assert "world_state_reset" in text
+
+
+@pytest.mark.asyncio
+async def test_h84_history_failure_is_logged_and_the_live_stream_continues():
+    """Handoff 84 criterion 9: when the history request fails the client logs
+    the reason, keeps the live stream and shows what it has."""
+    server = _history_server(20, 30, depth=3)
+    server.history_fail = 503
+    app = await _make_reconnect_app(server)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await _wait_filled(app, pilot)
+        notices = [e["text"] for e in app._log_payloads["event-log"] if e["event"] is None]
+        assert any("history fill failed" in n and "503" in n for n in notices), notices
+        assert app._stream_live and app._last_tick_id == 30
+        assert app._log_payloads["pipeline-log"] == []
+        seq = server.records[-1]["seq"] + 1
+        await server.push({**_ev_intent("live-1", 31), "seq": seq})
+        await _wait_until_async(lambda: bool(app._log_payloads["pipeline-log"]), pilot,
+                                what="a live line after the failed fill")
+        assert app._log_payloads["pipeline-log"][0]["seq"] == seq
+        # A connection error is a reason too.
+        server.history_fail = httpx.ConnectError("boom")
+        await server.close_streams()
+        await _wait_until_async(lambda: not app._stream_live, pilot, what="stream loss")
+        await pilot.press("ctrl+o")
+        await _wait_filled(app, pilot)
+        notices = [e["text"] for e in app._log_payloads["event-log"] if e["event"] is None]
+        assert any("history fill failed" in n and "boom" in n for n in notices)
+        assert app._stream_live
+
+
+@pytest.mark.asyncio
+async def test_h84_older_places_the_previous_block_above_and_live_returns_to_the_window():
+    """Handoff 84 criteria 11, 13, 14, 15 and 17: Older on Pipeline places
+    the block of the N ticks before its oldest tick above the existing lines,
+    in order, fetched with that section's event names only; the other
+    sections do not change; a commit does not trim the section while it
+    holds the block; fetched lines are selectable and show their payload;
+    Live drops the block and returns the section to the window."""
+    server = _history_server(10, 30, depth=3)
+    app = await _make_reconnect_app(server)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await _wait_filled(app, pilot)
+        others_before = {lid: list(_seqs(app, lid)) for lid in ("event-log", "books-log", "accounts-log")}
+        app.query_one("#tabs", _Tabs).active = "tab-pipeline"
+        await pilot.pause()
+        older = app.query_one("#older-pipeline-log", _Button)
+        assert older.disabled is False
+        assert "25–27" in str(app.query_one("#hnote-pipeline-log", _Static).render())
+        await pilot.click("#older-pipeline-log")
+        await _wait_until_async(lambda: "pipeline-log" not in app._older_busy
+                                and app._fetched_lines["pipeline-log"] > 0, pilot, what="Older")
+        await pilot.pause()
+        query = server.history_calls[-1]
+        assert (query["from_tick"], query["to_tick"]) == (25, 27)
+        assert set(query["event"]) == set(tui_module.SECTION_EVENTS["pipeline-log"])
+        ticks = _entry_ticks(app, "pipeline-log")
+        block = app._fetched_lines["pipeline-log"]
+        assert set(ticks[:block]) == {25, 26, 27} and set(ticks[block:]) == {28, 29, 30}
+        seqs = _seqs(app, "pipeline-log")
+        assert seqs == sorted(seqs) and set(seqs) == _expected_seqs(server, 25, "pipeline-log")
+        log = app.query_one("#pipeline-log", _Log)
+        assert log.line_count == len(app._log_payloads["pipeline-log"])
+        assert "T25" in log.lines[0].text and "T30" in log.lines[-1].text
+        assert log.scroll_offset.y == 0
+        # Criterion 17: the other sections did not change.
+        assert {lid: list(_seqs(app, lid)) for lid in others_before} == others_before
+        # Criterion 15: a fetched line is selectable, copyable and detailed.
+        log.focus()
+        log.action_cursor_home()
+        await pilot.pause()
+        detail = str(app.query_one("#pipeline-detail", _Static).render())
+        assert "tick_id: 25" in detail and log.copy_text().startswith(log.lines[0].text[:10])
+        # A second Older goes further back and lands above the first block.
+        await pilot.click("#older-pipeline-log")
+        await _wait_until_async(lambda: "pipeline-log" not in app._older_busy
+                                and _entry_ticks(app, "pipeline-log")[0] == 22, pilot, what="second Older")
+        await pilot.pause()
+        assert (server.history_calls[-1]["from_tick"], server.history_calls[-1]["to_tick"]) == (22, 24)
+        assert _seqs(app, "pipeline-log") == sorted(_seqs(app, "pipeline-log"))
+        # The cursor followed its line (spec 60 §Selection follows the line).
+        assert "tick_id: 25" in str(app.query_one("#pipeline-detail", _Static).render())
+        # Criterion 14: tick 31 commits; the section is not trimmed, Logs is.
+        seq = server.records[-1]["seq"] + 1
+        for env in _synthetic_tick(31):
+            await server.push({**env, "seq": seq} if env["event"] != "state_snapshot"
+                              else {"event": "state_snapshot", "seq": seq,
+                                    "data": _two_vendor_snapshot(31, last_event_seq=seq - 1)})
+            seq += 1
+        await _wait_until_async(lambda: app._last_tick_id == 31, pilot, what="tick 31")
+        await pilot.pause()
+        assert min(_entry_ticks(app, "pipeline-log")) == 22 and max(_entry_ticks(app, "pipeline-log")) == 31
+        assert min(_entry_ticks(app, "event-log")) == 29
+        # Criterion 13: Live returns the section to the window.
+        await pilot.click("#live-pipeline-log")
+        await pilot.pause()
+        assert app._fetched_lines["pipeline-log"] == 0
+        assert set(_entry_ticks(app, "pipeline-log")) == {29, 30, 31}
+        assert log.line_count == len(app._log_payloads["pipeline-log"])
+        assert "25–27" not in str(app.query_one("#hnote-pipeline-log", _Static).render())
+        assert "26–28" in str(app.query_one("#hnote-pipeline-log", _Static).render())
+
+
+@pytest.mark.asyncio
+async def test_h84_older_is_disabled_with_a_reason_at_retention_and_at_the_cap():
+    """Handoff 84 criterion 12: Older is disabled, with a visible reason,
+    when the server retains nothing older and when the line cap is reached;
+    Live re-enables it when the cap was the reason."""
+    # Retention: the server holds ticks 27..30 only.
+    server = _history_server(27, 30, depth=3)
+    app = await _make_reconnect_app(server)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await _wait_filled(app, pilot)
+        app.query_one("#tabs", _Tabs).active = "tab-logs"
+        await pilot.pause()
+        assert app.query_one("#older-event-log", _Button).disabled is False
+        await pilot.click("#older-event-log")
+        await _wait_until_async(lambda: "event-log" not in app._older_busy
+                                and app._fetched_lines["event-log"] > 0, pilot, what="Older")
+        await pilot.pause()
+        assert set(_entry_ticks(app, "event-log")) == {27, 28, 29, 30}
+        assert app.query_one("#older-event-log", _Button).disabled is True
+        note = str(app.query_one("#hnote-event-log", _Static).render())
+        assert "retains nothing before tick 27" in note
+    # The cap: 45 lines hold the window of Pipeline (39 lines) but not a block.
+    server = _history_server(10, 30, depth=3)
+    app = await _make_reconnect_app(server)
+    app.history_max_lines = 45
+    async with app.run_test(size=(120, 36)) as pilot:
+        await _wait_filled(app, pilot)
+        assert len(app._log_payloads["pipeline-log"]) == 39
+        assert app.query_one("#older-pipeline-log", _Button).disabled is False
+        app.query_one("#tabs", _Tabs).active = "tab-pipeline"
+        await pilot.pause()
+        await pilot.click("#older-pipeline-log")
+        await _wait_until_async(lambda: "pipeline-log" not in app._older_busy
+                                and app._fetched_lines["pipeline-log"] > 0, pilot, what="Older")
+        await pilot.pause()
+        # The block was cut to the room left, its oldest lines first.
+        assert len(app._log_payloads["pipeline-log"]) == 45 and app._fetched_lines["pipeline-log"] == 6
+        assert app.query_one("#pipeline-log", _Log).line_count == 45
+        assert app.query_one("#older-pipeline-log", _Button).disabled is True
+        assert "line cap 45" in str(app.query_one("#hnote-pipeline-log", _Static).render())
+        await pilot.click("#live-pipeline-log")
+        await pilot.pause()
+        assert len(app._log_payloads["pipeline-log"]) == 39
+        assert app.query_one("#older-pipeline-log", _Button).disabled is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", [(120, 36), (100, 28)])
+async def test_h84_older_and_live_are_keyboard_reachable_and_the_run_strip_is_unchanged(size):
+    """Handoff 84 criterion 16: both controls can be focused and pressed from
+    the keyboard at 120x36 and in the compact layout; the run-controls strip
+    is unchanged; the Logs list keeps its rows."""
+    server = _history_server(10, 30, depth=3)
+    app = await _make_reconnect_app(server)
+    async with app.run_test(size=size) as pilot:
+        await _wait_filled(app, pilot)
+        for bid in RUN_STRIP_BUTTON_IDS:
+            btn = app.query_one(f"#{bid}", _Button)
+            assert btn.region.width > 0 and btn.region.y + btn.region.height <= size[1]
+        assert [b.id for b in app.query_one("#run-strip").query(_Button)] == list(RUN_STRIP_BUTTON_IDS)
+        for section, lid in (("tab-logs", "event-log"), ("tab-pipeline", "pipeline-log"),
+                             ("tab-books", "books-log"), ("tab-accounts", "accounts-log")):
+            app.query_one("#tabs", _Tabs).active = section
+            if section == "tab-books":
+                app.query_one("#books-subtabs", _Tabs).active = "books-movements"
+            if section == "tab-accounts":
+                app.query_one("#accounts-subtabs", _Tabs).active = "accounts-movements"
+            older = app.query_one(f"#older-{lid}", _Button)
+            live = app.query_one(f"#live-{lid}", _Button)
+            await _wait_until_async(lambda: older.region.height == 1 and live.region.height == 1,
+                                    pilot, what=f"the {lid} controls to be laid out")
+            assert older.region.y + 1 <= size[1] and live.region.y + 1 <= size[1]
+            calls = len(server.history_calls)
+            older.focus()
+            await pilot.pause()
+            assert app.focused is older
+            await pilot.press("enter")
+            await _wait_until_async(lambda: len(server.history_calls) == calls + 1
+                                    and lid not in app._older_busy, pilot, what=f"Older on {lid}")
+            await pilot.pause()
+            assert set(server.history_calls[-1]["event"]) == set(tui_module.SECTION_EVENTS[lid])
+            live.focus()
+            await pilot.pause()
+            assert app.focused is live
+            await pilot.press("enter")
+            await pilot.pause()
+            assert app._fetched_lines[lid] == 0
+        if size == (120, 36):
+            app.query_one("#tabs", _Tabs).active = "tab-logs"
+            log = app.query_one("#event-log", _Log)
+            await _wait_until_async(lambda: log.region.height > 0, pilot, what="the Logs list")
+            assert log.region.height >= 12
+
+
+@pytest.mark.asyncio
+async def test_h84_client_takes_input_while_a_fill_is_in_progress():
+    """Handoff 84 criterion 19: while the fill waits for the server, keys
+    still switch sections and the client stays responsive."""
+    server = _history_server(10, 30, depth=3)
+    server.history_gate = asyncio.Event()
+    app = await _make_reconnect_app(server)
+    async with app.run_test(size=(120, 36)) as pilot:
+        await _wait_until_async(lambda: len(server.history_calls) == 1, pilot,
+                                what="the fill waiting on history")
+        assert app._buffering
+        await pilot.press("f3")
+        await pilot.pause()
+        assert app.query_one("#tabs", _Tabs).active == "tab-books"
+        await pilot.press("shift+right")
+        await pilot.pause()
+        assert app.query_one("#books-subtabs", _Tabs).active == "books-movements"
+        server.history_gate.set()
+        await _wait_filled(app, pilot)
+        assert app._log_payloads["books-log"]
+
+
+@pytest.mark.asyncio
+async def test_h84_the_client_no_longer_accumulates_totals_or_open_obligations_from_events():
+    """Handoff 84 "Must be retired": no accumulation of open obligations,
+    Books totals or Accounts movement totals from stream events. Postings and
+    transfers change no total; an invoice the snapshot already reflects and
+    does not list leaves; one newer than the snapshot stays."""
+    import inspect
+    source = inspect.getsource(tui_module)
+    assert "_record_book_movement" not in source and "_record_account_movement" not in source
+    app = MogulApp(base_url="http://127.0.0.1:0")
+    app._start_sse_worker = lambda: None
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause()
+        _feed(app, {"event": "state_snapshot", "seq": 5, "data": _totals_snapshot(1, last_event_seq=4)})
+        await pilot.pause()
+        books = dict(app._books_by_path)
+        accounts = dict(app._accounts_by_path)
+        _feed(app, {**_ev_posting("p9", 1, amount=999), "seq": 6},
+              {**_ev_transfer("x9", 1, amount=999), "seq": 7})
+        await pilot.pause()
+        assert app._books_by_path == books and app._accounts_by_path == accounts
+        _feed(app, {**_ev_invoice("inv_reflected", 1), "seq": 8},
+              {**_ev_invoice("inv_newer", 1), "seq": 12})
+        _feed(app, {"event": "state_snapshot", "seq": 10,
+                    "data": _totals_snapshot(1, last_event_seq=9, obligations=[])})
+        await pilot.pause()
+        assert "inv_reflected" not in app._invoices and "inv_newer" in app._invoices
