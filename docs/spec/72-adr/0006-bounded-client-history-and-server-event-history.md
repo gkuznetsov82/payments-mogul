@@ -1,10 +1,11 @@
 # ADR 0006: Bounded Client History and Server Event History
 
-- **Status:** Accepted
+- **Status:** Closed
 - **Date:** 2026-12-25
 - **Builds on:** ADR-0001 (SSE transport), ADR-0002 (queryable debug observability store)
 - **Acceptance:** Decisions 1–5 were stated by the project owner on 2026-12-25. Decisions 6–16 were derived by the architect to make them expressible.
 - **Amended 2026-12-25:** the owner reviewed decisions 6–16 and accepted them as written.
+- **Closed 2026-12-27:** Stage 3 was delivered in `30fde73`. The owner closed Stage 3 and this ADR the same day. Open questions 1–5 stay outside this close.
 
 ## Context
 
@@ -130,5 +131,5 @@ Normative wording lives in `30-architecture.md`, `33-transaction-pipeline.md`, `
 | 1 | Owner review of decisions 6–16 | Project owner | Closed 2026-12-25. The owner accepted the decisions as written. |
 | 2 | Deliver Stage 1 (`82`) | Claude | Delivered 2026-12-27 (`05b800c`), client only, with handoff `90`. Architect review accepted. Release notes: `docs/RELEASE-NOTES.md`. |
 | 3 | Deliver Stage 2 (`83`), after Stage 1 of ADR-0005 is committed | Claude | Delivered 2026-12-27 (`195b834`, clarification `95f3f27`). Architect review accepted. Closed by the owner the same day. |
-| 4 | Deliver Stage 3 (`84`) | Claude | Ready. Stage 2 delivered and closed 2026-12-27. |
+| 4 | Deliver Stage 3 (`84`) | Claude | Delivered 2026-12-27 (`30fde73`), client only. Architect review accepted. Closed by the owner the same day. ADR-0006 closed. |
 | 5 | Measure the Obligations list with a busy agent selected, as part of Stage 1 acceptance | Claude | Closed 2026-12-27. Reference replay of handoff `82` (default config, 455 ticks in next-day mode, 123,971 events, about 272 per tick, fed to the real client at 120x36, depth 7, cap 2000), with `vendor_scheme` selected as creditor, issued: time to handle one tick (median of the five ticks ending at the point) 0.166 s at tick 20 and 0.184 s at tick 455, ratio 1.11; first show of a section at tick 20 / 455: Pipeline 2.82 / 2.42 s, Books 1.71 / 1.00 s, Accounts 0.97 / 0.82 s, Logs 0.46 / 0.45 s; the Obligations list held 16 rows at tick 20 and 20 at tick 455, 51 and 59 invoices in all (open ones plus closed ones inside the window). With the default selection the tick time was 0.097 / 0.092 s (ratio 0.95) and no first show took longer at 455 than at 20. The window holds about 1,290 Pipeline lines, 340 Books lines, 190 Accounts lines and 150 Logs lines at either point: the first show of Pipeline costs about 2.5 s because of those lines, not because of the run's length. Criteria 9–11 of handoff `82` hold. |

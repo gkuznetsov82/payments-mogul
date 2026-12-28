@@ -185,7 +185,7 @@ This prototype UI remains text-first and does not require graphical chart render
 
 ## TUI history window (ADR-0006)
 
-**Binding:** required (**`72-adr/0006-bounded-client-history-and-server-event-history.md`**). Stage 1 and Stage 2 rules apply now. Stage 3 rules apply when handoff **`84`** is delivered. Protocol side: **`52-realtime-ui-protocol.md`** §Event history.
+**Binding:** required (**`72-adr/0006-bounded-client-history-and-server-event-history.md`**). Stage 1, Stage 2 and Stage 3 rules apply now. Protocol side: **`52-realtime-ui-protocol.md`** §Event history.
 
 ### What the client holds
 

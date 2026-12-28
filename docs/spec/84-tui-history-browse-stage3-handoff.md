@@ -1,6 +1,6 @@
 # TUI History Browse Stage 3 Handoff
 
-**Status:** Ready for implementation. Stage 2 of **ADR-0006** (`83`) was delivered on 2026-12-27 (`195b834`, clarification `95f3f27`) and closed the same day. The owner reviewed decisions 15–16 on 2026-12-25.
+**Status:** Delivered 2026-12-27 (`30fde73`), client only. The architect review accepted the delivery and the recorded result of 579 passed. Stage 2 of **ADR-0006** (`83`) was delivered on 2026-12-27 (`195b834`, clarification `95f3f27`) and closed the same day. The owner reviewed decisions 15–16 on 2026-12-25. The owner closed Stage 3 on 2026-12-27.
 **Binding level:** Process-binding handoff; behavior is governed by chapters `51`, `52` and `60`.
 
 ## Problem
@@ -104,10 +104,6 @@ Observations, offered as orientation. They are not requirements.
 
 If the specs conflict, or a criterion cannot be met without a behavior the specs do not describe, stop and return a clarification request that names the chapter and section. Do not resolve it in code.
 
-## Prompt for Claude
+## Delivery note
 
-Implement `docs/spec/84-tui-history-browse-stage3-handoff.md`. Read `CLAUDE.md` and the chapters listed under Read first before changing code.
-
-Take open obligations, Books totals and Accounts movement totals from the snapshot. Fill the window from `GET /history/events` on connect and on reconnect, and join the fill to the live stream by `seq` and `last_event_seq`. Add **Older** and **Live** to Logs, Pipeline, Books and Accounts. Do not change the engine, the API or the configs. Keep the Stage 1 window, the Stage 2 depth and clamp, the handoff `90` layout, and click-to-select.
-
-Commit the work to `main` and push `origin/main`. If a criterion needs behavior these specs do not describe, stop and name the chapter and section.
+This handoff is closed. ADR-0006 is closed. Open questions 1–5 of the ADR stay outside this close.

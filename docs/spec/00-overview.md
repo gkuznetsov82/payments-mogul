@@ -115,7 +115,7 @@ _Still to add: MDR, interchange and other fee terms, with **`21-fee-economics.md
 - **`81-share-of-wallet-stage5-handoff.md`** — Implementation handoff for Stage 5 of ADR-0005: multi-provider onboarding, spending needs, share of wallet, merchant coding, active and dormant stocks, and settlement of loads, withdrawals and `MAL` absorption (after `80`; ready).
 - **`82-tui-bounded-history-stage1-handoff.md`** — Implementation handoff for Stage 1 of ADR-0006: the TUI holds a bounded window of recent events (client only). Delivered 2026-12-27 (`05b800c`).
 - **`83-event-history-store-stage2-handoff.md`** — Implementation handoff for Stage 2 of ADR-0006: server event history store, history endpoint, snapshot additions. Delivered 2026-12-27 (`195b834`, clarification `95f3f27`).
-- **`84-tui-history-browse-stage3-handoff.md`** — Implementation handoff for Stage 3 of ADR-0006: the TUI reads history from the server. Ready. Stage 2 is delivered.
+- **`84-tui-history-browse-stage3-handoff.md`** — Implementation handoff for Stage 3 of ADR-0006: the TUI reads history from the server. Delivered 2026-12-27 (`30fde73`). ADR-0006 is closed.
 - **`85-funding-rail-settlement-review-handoff.md`** — Review note from implementation to architecture (2026-12-26). The ruling is in ADR-0005 decisions 37–43 and handoff `81`. The note itself is not a contract.
 - **`86-stage5-remediation-handoff.md`** — Remediation handoff after the Stage 5 delivery: settlement-demand `netting`, a `Load` rejected when the instrument cannot take it, and a settlement pass with no fixed round cap.
 - **`87-tui-message-flood-and-fee-funding-review-handoff.md`** — Review note from implementation to architecture (2026-12-26). The owner ruled on 2026-12-27. The note itself is not a contract.

@@ -57,7 +57,7 @@ After Stage 5, in this order:
 | Flood remediation | One retry rule for a failed payable; failure messages that do not repeat while the failure is unchanged; issuer own funds open at 15,000 | `88-settlement-message-flood-handoff.md` | Delivered 2026-12-27 (`b1aeb51`) |
 | Load cadence and funds share | `loads_per_month` and `withdraws_per_month`; default world holds about 25% of wallet funds on the cards on the first day of month 2 | `89-load-cadence-and-funds-share-handoff.md` | Delivered 2026-12-27 (`52a9612`) |
 
-ADR-0005 is closed. The owner confirmed the default-world load targets Alpha `200` and Beta `120` on 2026-12-27. ADR-0006 stays on its own track. ADR-0007 is accepted and is not part of this close. No ADR-0005 handoff is ready.
+ADR-0005 is closed. The owner confirmed the default-world load targets Alpha `200` and Beta `120` on 2026-12-27. ADR-0006 is closed. ADR-0007 is accepted and is not part of this close. No ADR-0005 handoff is ready.
 
 Done, for each stage:
 
@@ -83,7 +83,7 @@ This track bounds what the TUI holds and moves recent history to the server. It 
 |---|---|---|---|
 | 1 | TUI holds a window of recent ticks; display work no longer grows with the run. The Messages list is bounded by the line cap | `82-tui-bounded-history-stage1-handoff.md` | Delivered 2026-12-27 (`05b800c`) |
 | 2 | Server event history store, `GET /history/events`, snapshot carries open obligations and totals | `83-event-history-store-stage2-handoff.md` | Delivered 2026-12-27 (`195b834`, clarification `95f3f27`) |
-| 3 | TUI fills its window on connect and steps back through older ticks | `84-tui-history-browse-stage3-handoff.md` | Ready. Stage 2 delivered. Decisions 15–16 reviewed 2026-12-25 |
+| 3 | TUI fills its window on connect and steps back through older ticks | `84-tui-history-browse-stage3-handoff.md` | Delivered 2026-12-27 (`30fde73`). ADR-0006 closed. |
 
 Done, for each stage:
 
@@ -96,6 +96,8 @@ Relation to the consumer payment flow track:
 - Stage 1 and Stage 3 change the client only and do not wait for any stage of ADR-0005.
 - Stage 2 changes the engine and waits only for Stage 1 of ADR-0005 to be committed.
 - Later stages of ADR-0005 add event and snapshot fields. The history store keeps whole payloads and needs no change for them.
+
+ADR-0006 is closed. Open questions 1–5 stay outside this close.
 
 ---
 

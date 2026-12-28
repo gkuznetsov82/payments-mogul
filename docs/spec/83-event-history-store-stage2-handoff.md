@@ -126,4 +126,4 @@ If the specs conflict, or a criterion cannot be met without a behavior the specs
 
 ## Delivery note
 
-Stage 3 is handoff `84`. This handoff is closed.
+This handoff is closed. Stage 3 (`84`) is delivered, and ADR-0006 is closed.

@@ -66,7 +66,7 @@ Specs in this folder define *what* to build; implementation should match these d
 | `81-share-of-wallet-stage5-handoff.md` | Stage 5 handoff: share of wallet (ADR-0005; after `80`) |
 | `82-tui-bounded-history-stage1-handoff.md` | Stage 1 handoff: bounded history in the TUI (ADR-0006; delivered) |
 | `83-event-history-store-stage2-handoff.md` | Stage 2 handoff: server event history store and endpoint (ADR-0006; delivered) |
-| `84-tui-history-browse-stage3-handoff.md` | Stage 3 handoff: the TUI reads history from the server (ADR-0006; ready) |
+| `84-tui-history-browse-stage3-handoff.md` | Stage 3 handoff: the TUI reads history from the server (ADR-0006; delivered) |
 | `85-funding-rail-settlement-review-handoff.md` | Review note: funding-rail settlement (not a contract) |
 | `86-stage5-remediation-handoff.md` | Stage 5 remediation handoff |
 | `87-tui-message-flood-and-fee-funding-review-handoff.md` | Review note: message flood and fee funding (not a contract) |
