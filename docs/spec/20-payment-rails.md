@@ -112,7 +112,7 @@ Not modeled: authorization expiry, reversals, partial and multiple captures, off
 Money enters and leaves an instrument over a practical rail: bank transfer, card top-up, cash agent.
 
 - The rail is a Rest-of-World path sink. From Stage 5 the Pop settles a `Load` with the rail, and the rail settles with the issuer. A `Withdraw` is addressed to the issuer, who settles with the rail, and the rail settles with the Pop.
-- From ADR-0008, a banked Pop instructs its custodian, and the custodian pays the rail.
+- From ADR-0008, a banked Pop instructs its custodian. The custodian forwards `Load-Funding` to the rail and pays the rail. `load_payer` is the demand debtor.
 - If the rail is closed, the load or withdrawal fails and the money stays where it was.
 - The rail may charge the issuer per load or per withdrawal.
 - Settlement follows the rail's dates. The stand-in rail uses `same_day`. If the cash has not arrived when `Spend` runs, the instrument balance is unchanged.

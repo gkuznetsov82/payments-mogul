@@ -592,7 +592,7 @@ Stage 5 replaces the Stage 3 asset transfers that name `ctx.pop.own_funds`, and 
 - The post-step pass repeats, in the existing payment order, until no demand that is due on that date and payable remains. A demand that accrues because an earlier demand was `paid` is paid in that same pass. A `Load` accepted in tick `T` is therefore settled in tick `T` and spendable from tick `T+1`. The pass has no fixed round cap. If a round pays a demand that has already been paid in this pass, the demands are triggering one another in a cycle: the pass stops and emits an operator message.
 - A payable that failed in this pass is attempted again in a later round of the same pass only when its source container balance is higher than it was at that failure. A payable that has not yet been attempted in this tick is attempted in the ordinary order. The next tick attempts every unpaid due payable again.
 - Netting is a property of the settlement demand, `netting` in `40-yaml-config.md`. A demand with `netting` false is invoiced and paid for its own amount. The shipped funding demands and `sd_mal_absorb` set `netting` false. Purchase and refund demands keep `netting` true.
-- An unpaid demand of which the Pop is debtor reserves that amount of own funds. Own funds cannot be promised twice. `F` in the share-of-wallet split is own funds minus that reserved amount.
+- An unpaid demand of which the Pop is debtor reserves that amount of own funds. An unpaid banked `Load` demand also reserves the Pop's own funds, even though the debtor is the custodian. Own funds cannot be promised twice. `F` in the share-of-wallet split is own funds minus that reserved amount.
 - The issuer does not credit a customer balance before the rail has paid.
 
 ## Non-payment consequences (ADR-0007, handoff `91`)
@@ -611,17 +611,19 @@ Stage 5 replaces the Stage 3 asset transfers that name `ctx.pop.own_funds`, and 
 
 ## Money storage (ADR-0008, handoff `92`)
 
-**Binding** when handoff `92` is delivered. Decisions: **`72-adr/0008-money-storage.md`**.
+**Binding** when handoff `92` is delivered. Decisions: **`72-adr/0008-money-storage.md`**. This section replaces the Stage 5 `Load` address, the Stage 5 debtor `ctx.pop` on `sd_load_pop_to_rail`, and the Stage 5 issuer transfers that name a settlement container.
 
 - `{ctx.holder}` is the depositor of a context-scoped container. `{ctx.pop}` in a container path is retired.
 - A payment from a claim instructs the custodian. The custodian moves the cash. The claim falls when that movement succeeds. A failed instruction leaves the claim unchanged.
-- `Load`, when the Pop has a custodian: addressed to the custodian. The custodian forwards `Load-Funding` to the instrument's `funding_rail_product`. The rail's gates and `fee_funding_rail_load` apply to `Load-Funding`. An accepted banked Load accrues `sd_load_pop_to_rail` with debtor `load_payer`, which resolves to `ctx.origin`. The bank pays `min(unreserved claim, accepted amount)` from the Pop deposit. The Pop pays any remainder from `pop_cash` in the same demand. If claim plus cash cannot cover the demand, the payment fails and neither stock falls. The rail still pays the issuer. The issuer still credits the customer-funds row when that payment is `paid`.
+- `Load`, when the Pop has a custodian: addressed to the custodian. The custodian forwards `Load-Funding` to the instrument's `funding_rail_product`. The rail's gates and `fee_funding_rail_load` apply to `Load-Funding`. An accepted banked Load accrues `sd_load_pop_to_rail` with debtor `load_payer`, which resolves to `ctx.origin`. The bank pays `min(unreserved claim, accepted amount)` from the Pop deposit. The Pop pays any remainder from `pop_cash` in the same demand. If claim plus cash cannot cover the demand, the payment fails and neither stock falls. An unpaid banked `Load` demand reserves the Pop's own funds for the unpaid amount. The rail still pays the issuer. The issuer still credits the customer-funds row when that payment is `paid`.
 - `Load`, when the Pop has no custodian: addressed to the rail as `Load` and paid from `pop_cash`. `load_payer` resolves to `ctx.pop`.
-- One rail profile serves both banked and unbanked Pops. `sd_load_pop_to_rail` and `fee_funding_rail_load` trigger on `Load` and on `Load-Funding`.
-- `Withdraw`: unchanged route. A successful rail payment to the Pop credits the bank claim when a custodian is bound, and cash otherwise.
+- One rail profile serves both banked and unbanked Pops. `sd_load_pop_to_rail` and `fee_funding_rail_load` trigger on `Load` and on `Load-Funding`. `Load-Funding` is not a reserved outgoing id.
+- A settlement payment whose creditor is an issuer instrument with `correspondent_product` credits that instrument's `settlement_deposit_container` row and the correspondent cash.
+- `Withdraw`: unchanged route. When the issuer pays the rail, cash leaves the correspondent and the settlement claim falls. The customer-funds debit then moves cash from `customer_funds_cash_container` to the correspondent and raises the settlement claim. A successful rail payment to the Pop credits the bank claim when a custodian is bound, and cash otherwise.
 - `sd_mal_absorb` is paid from own funds, claim first, then cash. When the claim pays, the bank instructs the payment.
 - Issuer fee and settlement payments use `source_claim` and instruct the correspondent. The cash leaves the correspondent's books.
-- Customer-funds cash stays at the issuer. When the rail has paid the issuer, the load credit moves cash from the correspondent to the issuer, lowers the settlement claim, and raises the customer-funds row. A spend moves cash from the issuer to the correspondent and raises the settlement claim.
+- Customer-funds cash stays at the issuer in `customer_funds_cash_container`. When the rail has paid the issuer, the load credit moves cash from the correspondent to that container, lowers the settlement claim, and raises the customer-funds row. A spend or refund does the reverse. The cardholder-fee sweep moves the settlement claim to the fee claim at the same correspondent; cash stays there.
+- Issuer asset-transfer rules name those claim ends with `source_claim` or `destination_claim`. The holder is the issuer instrument `product_id`.
 - Path sinks and the stand-in rail keep cash vaults in this delivery.
 - The retry rule of handoff `88` is unchanged: a failed payable is retried in a later round only when its source balance has risen. For a claim, the source balance is the claim the holder can pay from.
 - Non-payment evaluation still runs after the settlement pass. A penalty is paid with the debtor's fee payment policy, which may now be a claim.

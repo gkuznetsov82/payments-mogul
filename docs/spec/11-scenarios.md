@@ -79,7 +79,7 @@ Each stage changes the one prototype world in place. `scenario.id` stays `protot
 | 3 | A fifth Rest-of-World sink is added: the funding rail (`SinkProduct`). The Pop gets own funds and income, and loads the instrument. The issuer's seeded customer-funds balance is removed. |
 | 4 | `MAL` is present. The whole Pop starts on `MAL`; the issuer wins population from it by onboarding. |
 | 5 | A second resolved issuer with its own instrument is added. The Pop declares spending needs. The merchant channel serves the domestic needs it can take; overseas needs have no channel and go to `MAL`. Both issuers appoint the same scheme, processor and funding rail. The Pop settles loads with the rail; the rail settles with the issuer. |
-| ADR-0008 | A default bank vendor holds Pop claims and issuer settlement and fee claims. The Pop keeps 20% of own funds as cash. A banked `Load` is instructed to the bank, which pays the rail. |
+| ADR-0008 | A default bank vendor holds Pop claims and issuer settlement and fee claims. The Pop keeps 20% of own funds as cash. A banked `Load` is instructed to the bank, which forwards `Load-Funding` and pays the rail. Issuer customer-funds cash stays at the issuer. |
 
 Completion condition by stage (scenario-local, in committed ticks):
 

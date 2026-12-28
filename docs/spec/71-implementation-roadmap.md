@@ -131,6 +131,6 @@ This step starts after ADR-0007 handoff `91` is delivered.
 
 | Step | Delivers | Handoff | Starts when |
 |---|---|---|---|
-| Money storage | Cash-in-hand and claims on a custodian; default bank; issuer cash at the correspondent | `92-money-storage-handoff.md` | Ready. ADR-0007 delivered. |
+| Money storage | Cash-in-hand and claims on a custodian; default bank; issuer cash at the correspondent | `92-money-storage-handoff.md` | Ready. Clarified 2026-12-27 after the first implementation stop. |
 
 Done when every acceptance criterion of the handoff is met and covered by tests, and the full test suite passes.

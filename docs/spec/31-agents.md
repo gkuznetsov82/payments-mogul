@@ -543,7 +543,7 @@ Owner, 2026-12-26: spending needs decide what people pay for. They do not depend
 - Every unit of population can also spend through `MAL`. `MAL` mass is no longer a quantity; `MAL` competes through funds only.
 - Own funds are the balance of the Pop's own-funds container. Income credits that container.
 - `Load` is addressed to the funding-rail product bound as `funding_rail_product` on the instrument. The instrument is named in the intent context. The Pop is debtor to the rail for the accepted amount. An accepted `Load` does not raise the instrument balance. The `Load` is rejected when the issuer is not operational, the instrument is not accepting transact, or the instrument has no balance container.
-- Load pass: requests are scaled to own funds not reserved by unpaid demands of which the Pop is debtor. The gap still uses the available balance as it stands.
+- Load pass: requests are scaled to own funds not reserved by unpaid demands of which the Pop is debtor, and not reserved by unpaid banked `Load` demands of that Pop. The gap still uses the available balance as it stands.
 - `Withdraw` stays addressed to the issuer. An accepted `Withdraw` does not itself move the balance or own funds.
 - The Pop's own-funds container and its payment policy are built in. The world does not author a Pop pipeline profile.
 - `Spend` reads the instrument balance as it stands. A `Load` whose settlement has not been paid does not raise that balance.
@@ -647,16 +647,16 @@ Additional Stage 5 config:
 ### `CustodianProduct`
 
 - Ordinary vendor product. Gates: vendor `operational`, product `accepting_transact`, and the per-counterparty gate of ADR-0007.
-- Accepts a Pop `Load`, forwards `Load-Funding` to the instrument's `funding_rail_product`, and pays the rail from that Pop's deposit row. If the claim is short, the Pop pays the remainder from `pop_cash` in the same demand.
-- Holds issuer settlement and fee claims when an issuer binds it as `correspondent_product`. Deposit opening rows are authored on this product.
+- Accepts a Pop `Load`, forwards `Load-Funding` to the instrument's `funding_rail_product`, and pays the rail from that Pop's deposit row. If the claim is short, the Pop pays the remainder from `pop_cash` in the same demand. An unpaid banked `Load` demand reserves that Pop's own funds for the unpaid amount.
+- Holds issuer settlement and fee claims when an issuer binds it as `correspondent_product`. Deposit opening rows are authored on this product. The custodian cash container pays every claim instruction.
 - A closed, non-operational or counterparty-disabled custodian fails the payment. The claim does not fall.
 - The shipped default bank is an ordinary vendor. The engine does not special-case its ids.
 
 ### Issuer
 
-- Settlement cash and fee cash are claims at `correspondent_product`. The issuer profile does not declare those deposit containers. Payment policies pay from those claims with `source_claim`, which instructs the correspondent.
-- Customer-funds cash stays at the issuer. The issuer is custodian of those claims.
-- The customer-funds credit still runs only when the rail has paid the issuer. That credit moves cash from the correspondent to the issuer and lowers the settlement claim. A spend moves cash from the issuer to the correspondent and raises the settlement claim.
+- Settlement cash and fee cash are claims at `correspondent_product`. The issuer profile does not declare those deposit containers. Payment policies pay from those claims with `source_claim`, which instructs the correspondent. The holder of each claim is the issuer instrument `product_id`.
+- Customer-funds cash stays at the issuer in `customer_funds_cash_container`. The issuer is custodian of those claims. Opening cash is authored on the issuer product and covers `opening_balance` on links to that instrument.
+- The customer-funds credit still runs only when the rail has paid the issuer. The rail payment credits the settlement claim and the correspondent cash. The credit then moves cash from the correspondent to `customer_funds_cash_container`, lowers the settlement claim, and raises the customer-funds row. A spend moves cash from the issuer to the correspondent and raises the settlement claim. A withdraw debit moves cash the same way as a spend, and the issuer then pays the rail from the settlement claim.
 
 ---
 

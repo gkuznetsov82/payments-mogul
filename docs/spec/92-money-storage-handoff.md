@@ -1,6 +1,6 @@
 # Money Storage Handoff
 
-**Status:** Ready for implementation. ADR-0007 handoff `91` was delivered on 2026-12-27 (`e97a0dc`). ADR-0008 decisions 1–11 and 13–44 are accepted or derived for this delivery. Decision 12 was withdrawn. Decisions 37–44 answer the clarification stop of 2026-12-27.
+**Status:** Ready for implementation. ADR-0007 handoff `91` was delivered on 2026-12-27 (`e97a0dc`). ADR-0008 decisions 1–11 and 13–52 are accepted or derived for this delivery. Decision 12 was withdrawn. Decisions 37–52 answer the clarification stop of 2026-12-27.
 **Binding level:** Process-binding handoff; behavior is governed by ADR-0008 and chapters `11`, `20`, `31`, `32`, `33`, `40`, `41`, `50`, `52` and `60`.
 
 ## Problem
@@ -18,7 +18,8 @@ ADR-0008 makes that layer universal: cash the holder keeps, or a claim on a cust
 - Payments from own funds draw the claim first, then cash.
 - Banked `Load` addressed to the custodian; the bank pays the rail.
 - `Withdraw` credits the bank claim when a custodian is bound.
-- Issuer settlement and fee cash move to the correspondent. Issuer payment policies instruct that correspondent.
+- Issuer settlement and fee cash move to the correspondent. Issuer payment policies and asset-transfer rules instruct that correspondent with `source_claim` / `destination_claim`.
+- Issuer customer-funds cash stays in `customer_funds_cash_container`.
 - Default bank vendor in the shipped world, by naming convention only.
 - Conservation over cash stocks.
 - Snapshot, TUI, validation, World Builder, tests, release notes.
@@ -62,15 +63,15 @@ Do not keep the Pop vault or issuer vault payments behind a switch.
 1. A Pop with no custodian holds only `pop_cash`. `own_funds` equals that cash. `Load` is addressed to the funding rail and paid from cash.
 2. A Pop with a custodian and `cash_share` `0.20` opens with 20% cash and 80% bank claim. Daily income splits the same way. `own_funds` is the sum.
 3. Payments from own funds draw the unreserved claim first, then unreserved cash. An unpaid debtor demand still reserves own funds.
-4. A banked `Load` is addressed to the custodian. The custodian forwards `Load-Funding` to the rail. `load_payer` resolves to the custodian. The bank pays the claim first; `pop_cash` pays any remainder of the same demand. The rail pays the issuer. The instrument balance rises only when the rail has paid. A closed or non-operational bank fails the payment and leaves the claim unchanged.
+4. A banked `Load` is addressed to the custodian. The custodian forwards `Load-Funding` to the rail. `load_payer` resolves to the custodian. The bank pays the claim first; `pop_cash` pays any remainder of the same demand. An unpaid banked `Load` demand reserves the Pop's own funds. The rail pays the issuer by crediting the settlement claim. The instrument balance rises only when the rail has paid. A closed or non-operational bank fails the payment and leaves the claim unchanged.
 5. A successful `Withdraw` credits the bank claim when a custodian is bound.
 6. `MAL` absorption is paid from own funds by the same draw order.
-7. Issuer fee and settlement payments use `source_claim` and instruct the correspondent. Deposit containers and opening claim rows are authored on the custodian. The holder of an issuer claim is the instrument `product_id`. `E_OPENING_CASH_SHORT` compares that instrument's settlement-claim opening amount to the sum of `opening_balance` on its links. Customer-funds cash stays at the issuer.
+7. Issuer fee and settlement payments use `source_claim` and instruct the correspondent. Issuer load, spend, refund, withdraw and fee-sweep transfers name claim ends with `source_claim` or `destination_claim`. Deposit containers and opening claim rows are authored on the custodian. The holder of an issuer claim is the instrument `product_id`. Customer-funds cash stays in `customer_funds_cash_container`. `E_OPENING_CASH_SHORT` compares that cash opening to the sum of `opening_balance` on links to that instrument.
 8. An instrument balance is the Pop's `{ctx.holder}` row at the issuer. `{ctx.pop}` in a path pattern is rejected with `E_BALANCE_CONTAINER_INVALID`.
-9. Conservation: after each tick, the change in cash-in-hand, custodian cash, path-sink and rail vaults, and the `MAL` sink equals that tick's income. Claims are not counted twice.
+9. Conservation: after each tick, the change in cash-in-hand, custodian cash, issuer customer-funds cash, path-sink and rail vaults, and the `MAL` sink equals that tick's income. Claims are not counted twice.
 10. The engine does not special-case `vendor_proto_bank` or `prod_proto_bank_deposits`. A world that renames the default bank still loads and runs.
-11. Snapshot Pop entries carry `own_funds`, `cash_in_hand` and `bank_claim`. The TUI Pop block shows those three. Accounts shows custodian cash and deposit rows.
-12. The default config, `prototype_v0.yaml`, `prototype_v2_foundations_example.yaml` and the pipeline fixture load. The full test suite passes. Tests cover criteria 1–11. The ADR-0008 error codes, including `E_CUSTODIAN_CASH_SHORT`, `E_CLAIM_SOURCE_INVALID` and `E_LOAD_FUNDING_UNFORWARDED`, are returned exactly as written. A rail that serves both a banked Pop and an unbanked Pop loads and runs.
+11. Snapshot Pop entries carry `own_funds`, `cash_in_hand` and `bank_claim`. The TUI Pop block shows those three. Accounts shows custodian cash, issuer customer-funds cash, and deposit rows.
+12. The default config, `prototype_v0.yaml`, `prototype_v2_foundations_example.yaml` and the pipeline fixture load. The full test suite passes. Tests cover criteria 1–11. The ADR-0008 error codes, including `E_CUSTODIAN_CASH_SHORT`, `E_CLAIM_SOURCE_INVALID`, `E_LOAD_FUNDING_UNFORWARDED` and `E_CUSTOMER_FUNDS_CASH_MISSING`, are returned exactly as written. A rail that serves both a banked Pop and an unbanked Pop loads and runs.
 13. Run the default config through the tick whose `simulation_date` is `2026-02-01`. After that tick commits, the sum of the Pop's instrument `wallet_share` values is between `0.22` and `0.28`. If it misses, stop and report the observed sum. Do not change income, fee prices, or the load targets.
 14. World Builder `validate`, `normalize` and `analyze` succeed on the migrated default config. Release notes record the change. The Agency Boundary Audit of ADR-0003 still passes. ADR-0007 tests still pass.
 
@@ -92,7 +93,7 @@ If the specs conflict, or a criterion cannot be met without a behavior the specs
 
 Implement `docs/spec/92-money-storage-handoff.md`. Read `CLAUDE.md` and the chapters listed under Read first before changing code.
 
-Replace the Pop own-funds vault with cash-in-hand plus a claim at a custodian. Add `CustodianProduct`. Declare deposit containers and opening claim rows on the custodian. Issuer policies pay claims with `source_claim`. Banked Loads are instructed to the bank, which forwards `Load-Funding` and pays the rail. `load_payer` resolves the debtor. Move issuer settlement and fee cash to the correspondent. Keep customer-funds cash at the issuer. Ship the default bank by naming convention only. Draw claims first, then cash. Keep ADR-0007, load targets, and fee prices unchanged.
+Replace the Pop own-funds vault with cash-in-hand plus a claim at a custodian. Add `CustodianProduct`. Declare deposit containers and opening claim rows on the custodian. Issuer policies and asset-transfer rules pay and receive claims with `source_claim` and `destination_claim`. Banked Loads are instructed to the bank, which forwards `Load-Funding` and pays the rail. `load_payer` resolves the debtor. Move issuer settlement and fee cash to the correspondent. Keep customer-funds cash in `customer_funds_cash_container` at the issuer. Ship the default bank by naming convention only. Draw claims first, then cash. Keep ADR-0007, load targets, and fee prices unchanged.
 
 Run the default config through 2026-02-01 and check the funds-share band. If it misses, stop and report the observed sum.
 

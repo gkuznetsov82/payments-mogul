@@ -211,9 +211,9 @@ Runtime reason codes introduced:
 | `E_CHANNEL_NEEDS_INVALID` | `served_needs` or `coding_table` missing on a `SinkChannelProduct`, present on any other class, or a coding entry whose `mcc` is not four digits or whose `threeds_rate` is outside `[0, 1]`. `coding_table` must contain `default`. |
 | `E_ATTRITION_OUT_OF_RANGE` | `daily_attrition` outside `[0, 1]`. |
 | `E_POP_FUNDS_REF_INVALID` | Extended: `ctx.pop.own_funds` appears anywhere. The Stage 3 exemption is retired. |
-| `E_POP_SETTLEMENT_INVALID` | A funding settlement demand required by Stage 5 is missing, or does not name `ctx.pop` as creditor or debtor where Stage 5 requires it. |
+| `E_POP_SETTLEMENT_INVALID` | A funding settlement demand required by Stage 5 is missing, or does not name `ctx.pop` as creditor or debtor where Stage 5 requires it. ADR-0008 replaces the debtor of `sd_load_pop_to_rail` as stated in the Money storage validation set. |
 | `E_FUNDING_RAIL_UNBOUND` | An instrument has a `balance_container_ref` and does not bind `funding_rail_product`. |
-| `E_OPENING_CASH_SHORT` | An issuer's opening settlement-container balance is below the sum of `opening_balance` on links to its instruments. |
+| `E_OPENING_CASH_SHORT` | An issuer's opening settlement-container balance is below the sum of `opening_balance` on links to its instruments. ADR-0008 replaces this condition as stated in the Money storage validation set. |
 | `E_NETTING_INVALID` | `settlement_demands[].netting` is present and is not a boolean. |
 
 | Code | Condition |
@@ -247,11 +247,19 @@ Hard errors, binding when handoff `92` is delivered:
 | `E_CASH_SHARE_INVALID` | `cash_share` missing when a custodian is bound; outside `[0, 1]`; or not `1` when no custodian is bound and the field is present with another value. |
 | `E_BALANCE_CONTAINER_INVALID` | Extended: a context-scoped path must contain `{ctx.holder}`. `{ctx.pop}` in a path is rejected. |
 | `E_CORRESPONDENT_UNBOUND` | An issuer instrument has a balance container and does not bind `correspondent_product`. |
-| `E_OPENING_CASH_SHORT` | Extended: an instrument's settlement-claim opening amount is below the sum of `opening_balance` on links to that instrument. |
+| `E_OPENING_CASH_SHORT` | Replaces the Stage 5 condition: an issuer's `customer_funds_cash_container` opening amount is below the sum of `opening_balance` on links to that instrument. |
 | `E_CUSTODIAN_CASH_SHORT` | A custodian's opening cash is below the sum of its `deposit_opening_balances[]`. |
-| `E_CLAIM_SOURCE_INVALID` | A payment policy authors both `source_claim` and `source_container_ref`; or `source_claim` names a role that is not a `CustodianProduct`; or names a container that is not a deposit container of that custodian. |
+| `E_CLAIM_SOURCE_INVALID` | A payment policy or asset-transfer side authors both a claim endpoint and a container ref, or authors neither; `source_claim` or `destination_claim` names a role that is not a `CustodianProduct`; or names a container that is not a deposit container of that custodian. |
 | `E_POP_SETTLEMENT_INVALID` | Extended: `sd_load_pop_to_rail.debtor_role` is not `load_payer` when any Pop binds a custodian, and not `ctx.pop` when no Pop binds a custodian. |
 | `E_LOAD_FUNDING_UNFORWARDED` | A `CustodianProduct` profile does not forward `Load` as `Load-Funding` to the instrument's funding rail. |
+| `E_CUSTOMER_FUNDS_CASH_MISSING` | An issuer instrument has a balance container and its profile does not declare `customer_funds_cash_container`. |
+
+Static route walk, replaced for `Load`:
+
+- When the Pop binds `own_funds.custodian_product`, the `Load` walk starts at that custodian with incoming intent `Load`.
+- When the Pop binds no custodian, the `Load` walk starts at the instrument's `funding_rail_product` with incoming intent `Load`.
+- `Onboard` and `Withdraw` still start at the instrument.
+- `Load-Funding` is not a reserved outgoing id.
 
 ---
 

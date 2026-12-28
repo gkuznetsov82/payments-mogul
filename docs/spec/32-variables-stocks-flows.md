@@ -94,13 +94,13 @@ Within the simulated world, money is created only by income and destroyed only b
 |---|---|---|
 | **Cash-in-hand** | The holder | Self-custodied fiat. A Pop's cash is `pop_cash`. |
 | **E-money claim** | The holder, as a row at the custodian | What the holder can instruct the custodian to pay. The cash sits at the custodian. |
-| **Instrument balance** | Claim of the Pop on the issuer | Unchanged in meaning. The issuer is the custodian, and the backing cash stays at the issuer. |
+| **Instrument balance** | Claim of the Pop on the issuer | Unchanged in meaning. The issuer is the custodian. Backing cash is `customer_funds_cash_container` at the issuer. |
 | **Issuer settlement and fee claims** | Issuer instrument, at its correspondent | The issuer's money, kept at the correspondent. Holder is the instrument `product_id`. |
 
 - Pop `own_funds` = cash-in-hand + claims at the Pop's custodian.
-- `F` = unreserved cash + unreserved claims the Pop can pay from.
+- `F` = unreserved cash + unreserved claims the Pop can pay from. An unpaid banked `Load` demand reserves those own funds even though the demand debtor is the custodian.
 - Income credits cash and claims by `cash_share`.
-- Conservation counts cash containers, custodian cash, path-sink and rail vaults, and the `MAL` sink. Claims are not added again. The change in those cash stocks equals that tick's income.
+- Conservation counts cash containers, including `pop_cash`, custodian cash and issuer `customer_funds_cash_container`, plus path-sink and rail vaults and the `MAL` sink. Claims are not added again. The change in those cash stocks equals that tick's income.
 
 ### Why the distinction matters
 
@@ -111,7 +111,7 @@ Within the simulated world, money is created only by income and destroyed only b
 
 - **Stage 4:** exclusive. Pop mass is partitioned across `MAL` and resolved instruments; onboarding to a resolved instrument moves mass out of `MAL`. Nothing returns it until issuer offboarding is specified.
 - **Stage 5:** pops hold several providers at once. Spending needs decide what the Pop pays for. `Load` decides which instrument pays: each need is split in proportion to funds. `MAL` competes for that share like any other provider, and it also absorbs any need that no channel serves.
-  - For each need, instrument `i` receives `need × B_i / W` and `MAL` receives `need × F / W`, where `B_i` is the available balance at an instrument that still has active customers, `F` is own funds minus unpaid demands of which the Pop is debtor, and `W = Σ B_i + F`.
+  - For each need, instrument `i` receives `need × B_i / W` and `MAL` receives `need × F / W`, where `B_i` is the available balance at an instrument that still has active customers, `F` is own funds minus unpaid demands of which the Pop is debtor and minus unpaid banked `Load` demands of that Pop, and `W = Σ B_i + F`.
   - Per instrument link, onboarded mass splits into active and dormant. Only active mass spends. Mass denied at onboarding returns to those who have not onboarded on that link and may apply again.
 
 ---
