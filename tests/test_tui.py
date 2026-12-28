@@ -2841,7 +2841,7 @@ def _ev_resolution(inv_id: str, tick: int, *, final_status="paid", amount=10.0) 
         "fee_id": None, "settlement_demand_id": f"sd_{inv_id}",
         "settled_amount": _usd(amount if final_status == "paid" else 0),
         "residual_amount": _usd(0 if final_status == "paid" else amount), "currency": "USD",
-        "mode": "autopay", "final_status": final_status, "transfer_id": f"xfer_{inv_id}",
+        "mode": "autopay", "final_status": final_status, "transfer_ids": [f"xfer_{inv_id}"],
         "reason_code": None if final_status == "paid" else "insufficient_funds"}}
 
 

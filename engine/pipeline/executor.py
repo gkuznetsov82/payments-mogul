@@ -1107,7 +1107,7 @@ class PipelineExecutor:
             payable.failure_source_balance = None
             payable.failed_on_gate = False
 
-        paid_in_pass: set[str] = set()
+        paid_in_pass: set[tuple] = set()
         while True:
             # Spec 33 §Money storage: a claim movement a custodian refused is
             # attempted again, on a later tick and in a later round.
@@ -1123,7 +1123,7 @@ class PipelineExecutor:
             paid_now = self._attempt_autopay(tick_id, simulation_date)
             if not paid_now:
                 break
-            repeated = sorted(paid_now & paid_in_pass)
+            repeated = sorted({demand_id for demand_id, _chain in paid_now & paid_in_pass})
             if repeated:
                 self._emit_operator_message(
                     severity="warning",
@@ -1133,6 +1133,7 @@ class PipelineExecutor:
                           "the same pass; the demands trigger one another in a cycle"),
                     tick_id=tick_id,
                     simulation_date=simulation_date,
+                    message_id=f"msg_{tick_id}_warning_settlement_cycle_detected",
                 )
                 break
             paid_in_pass |= paid_now
@@ -2245,8 +2246,8 @@ class PipelineExecutor:
             "debtor_agent_id": d.debtor_agent_id,
             "debtor_product_id": d.debtor_product_id,
             "txn_count_basis": d.txn_count_basis,
-            "amount_basis": {"amount": f"{d.amount_basis:.2f}", "currency": d.currency},
-            "amount": {"amount": f"{d.amount:.2f}", "currency": d.currency},
+            "amount_basis": {"amount": self._amt(d.amount_basis), "currency": d.currency},
+            "amount": {"amount": self._amt(d.amount), "currency": d.currency},
             "accrual_date": d.accrual_date.isoformat(),
             "invoice_issue_date": d.invoice_issue_date.isoformat(),
             "payment_due_date": d.payment_due_date.isoformat(),
@@ -2376,6 +2377,10 @@ class PipelineExecutor:
                 destination_product_id=dst_part.product_id,
                 destination_agent_id=dst_part.agent_id,
                 pop_id=ctx.pop_id if pop_scoped else None,
+                source_holder_id=src_part.holder_id,
+                source_claim_ref=src_part.claim_ref,
+                destination_holder_id=dst_part.holder_id,
+                destination_claim_ref=dst_part.claim_ref,
             )), tick_id, simulation_date, first=True)
 
     def _run_transfer(self, pending: _PendingTransfer, tick_id: int,
@@ -2432,7 +2437,7 @@ class PipelineExecutor:
         `backing_of_transfer_id` names the leg."""
         src = src_part.backing if src_part is not None else None
         dst = dst_part.backing if dst_part is not None else None
-        if src == dst:
+        if src == dst or leg.amount <= 0.0:
             return
 
         def side(backing: Optional[tuple[str, str]]) -> tuple:
@@ -2453,6 +2458,8 @@ class PipelineExecutor:
             source_product_id=s_product, source_agent_id=s_agent,
             destination_container_ref=d_ref, destination_container_path=d_path,
             destination_product_id=d_product, destination_agent_id=d_agent,
+            source_holder_id=None, source_claim_ref=None,
+            destination_holder_id=None, destination_claim_ref=None,
             pop_id=None))
 
     def _transfer_endpoint(self, ref: Optional[str], claim: Optional[ClaimEndpointConfig],
@@ -2948,17 +2955,23 @@ class PipelineExecutor:
         transfer executes for settled amount. Insufficient funds → failed
         resolution with full residual (all-or-nothing, spec 40).
 
-        Returns the settlement demand ids paid in this round (a fee invoice
-        counts as its invoice id), so the post-step pass can repeat while
-        payments keep being made and detect a demand paid twice (spec 33
-        §Stage 5).
+        Returns what was paid in this round as `(settlement demand id, chain)`
+        (a fee invoice counts as its invoice id), so the post-step pass can
+        repeat while payments keep being made and detect a demand paid twice
+        (spec 33 §Stage 5). The chain is the root the demand accrued for: a
+        demand re-triggers itself only within one chain, while an older
+        invoice of the same demand id that is paid late (a payment a
+        custodian refused, spec 33 §Money storage) belongs to another.
         """
-        paid: set[str] = set()
+        paid: set[tuple] = set()
 
-        def ids_of(p: _OpenPayable) -> set[str]:
-            if p.invoice_category == "settlement_demand":
-                return set(p.component_settlement_demand_ids) or {p.settlement_demand_id or p.invoice_id}
-            return {p.invoice_id}
+        def ids_of(p: _OpenPayable) -> set[tuple]:
+            if p.invoice_category != "settlement_demand":
+                return {(p.invoice_id, None)}
+            if p.components:
+                return {(c.demand_id, self._chain_key(c.ctx)) for c in p.components}
+            return {(d, None) for d in p.component_settlement_demand_ids} or {
+                (p.settlement_demand_id or p.invoice_id, None)}
 
         # 1) Honor operator `pay_now` requests regardless of due date.
         pay_now_ids = sorted(self._pending_pay_now & self._open_payables.keys())
@@ -3029,6 +3042,15 @@ class PipelineExecutor:
             preferred_product_id=self._settling_product(
                 payable.creditor_agent_id, payable.issuing_product_id, payable.components),
         )
+
+    @staticmethod
+    def _chain_key(ctx: Optional[IntentContext]) -> Optional[tuple]:
+        """The root a demand accrued for: its kind, Pop, instrument, tick and
+        need. Every follow-up of a chain carries the same context fields."""
+        if ctx is None:
+            return None
+        return (ctx.root_kind, ctx.pop_id, ctx.instrument_vendor_id, ctx.instrument_product_id,
+                ctx.root_tick_id, ctx.geography, ctx.category, ctx.presence)
 
     def _payment_gate_reason(self, payable: _OpenPayable) -> Optional[str]:
         """The custodian gate over a payment: the claims it may draw and the
@@ -3118,9 +3140,13 @@ class PipelineExecutor:
         # Where the payment lands. A creditor that keeps its money as a claim
         # is credited by its custodian; when that custodian cannot act the
         # payment is not made (spec 33 §Money storage, decision 63).
+        # The same holds for the paying side, whatever each stock would give:
+        # a banked `Load` is the custodian's instruction and fails with it
+        # even when the Pop's claim is empty and cash alone would cover it
+        # (spec 31 §CustodianProduct, decision 67).
         source = self._payer_endpoint(payable)
         destination = self._creditor_endpoint(payable)
-        dr_reason = self._movement_gate_reason(None, destination, payable)
+        dr_reason = self._movement_gate_reason(source, destination, payable)
         accepted, draws = False, []
         if dr_reason is None:
             # Attempt the debit: all-or-nothing over the payer's parts (a
@@ -3150,7 +3176,6 @@ class PipelineExecutor:
                 currency=payable.currency,
                 mode="failed",
                 final_status="failed",
-                transfer_id=None,
             )
             self._emit_settlement(resolution)
             # Spec 33 §Stage 5 (decision 48): no retry in this pass unless the
@@ -3211,6 +3236,11 @@ class PipelineExecutor:
             if leg > 0.0:
                 legs.append((part, leg))
                 emitted_total += leg
+        if not legs:
+            # A zero-amount invoice moves nothing, and is still `paid` by a
+            # transfer the resolution names (spec 33 §Invoice and settlement
+            # lifecycle): one zero leg from the payer's last stock.
+            legs.append((source.parts[-1], 0.0))
         transfer_ids: list[str] = []
         for index, (part, leg) in enumerate(legs):
             event = AssetTransfer(
@@ -3234,6 +3264,10 @@ class PipelineExecutor:
                 destination_product_id=dest_product_id,
                 destination_agent_id=dest_agent_id,
                 pop_id=transfer_pop_id,
+                source_holder_id=part.holder_id,
+                source_claim_ref=part.claim_ref,
+                destination_holder_id=dest_part.holder_id if dest_part is not None else None,
+                destination_claim_ref=dest_part.claim_ref if dest_part is not None else None,
             )
             self._emit_transfer(event)
             self._emit_backing_transfer(event, part, dest_part)
@@ -3257,7 +3291,6 @@ class PipelineExecutor:
             currency=payable.currency,
             mode="paid",
             final_status="paid",
-            transfer_id=transfer_ids[0] if transfer_ids else transfer_id,
             transfer_ids=tuple(transfer_ids),
         )
         self._emit_settlement(resolution)
@@ -3408,10 +3441,9 @@ class PipelineExecutor:
         """Spec 52 §Message and action acknowledgement contract. `extra`
         carries the fields a message type adds (`non_payment_warning`: the
         authored text and the unpaid aggregate)."""
-        import uuid
         self.emit("operator_message_event", {
             "message_id": message_id or f"msg_{tick_id}_{severity}_{agent_id}_"
-                           f"{invoice_id or settlement_demand_id or uuid.uuid4().hex[:8]}",
+                           f"{invoice_id or settlement_demand_id or message_type}",
             "tick_id": tick_id,
             "simulation_date": simulation_date.isoformat(),
             "severity": severity,
@@ -3607,10 +3639,10 @@ class PipelineExecutor:
             "debtor_agent_id": f.payer_agent_id,
             "debtor_product_id": f.payer_product_id,
             "txn_count_basis": f.txn_count_basis,
-            "amount_basis": {"amount": f"{f.amount_basis:.2f}", "currency": f.currency},
-            "fixed_component": {"amount": f"{f.fixed_component:.2f}", "currency": f.currency},
-            "percent_component": {"amount": f"{f.percent_component:.2f}", "currency": f.currency},
-            "fee_amount": {"amount": f"{f.fee_amount:.2f}", "currency": f.currency},
+            "amount_basis": {"amount": self._amt(f.amount_basis), "currency": f.currency},
+            "fixed_component": {"amount": self._amt(f.fixed_component), "currency": f.currency},
+            "percent_component": {"amount": self._amt(f.percent_component), "currency": f.currency},
+            "fee_amount": {"amount": self._amt(f.fee_amount), "currency": f.currency},
             "settlement_value_date_policy": f.settlement_value_date_policy,
             # v4 lifecycle dates (spec 40 §Lifecycle date semantics).
             "accrual_date": f.accrual_date.isoformat(),
@@ -3633,11 +3665,16 @@ class PipelineExecutor:
             "destination_ledger_ref": p.destination_ledger_ref,
             "source_ledger_path": p.source_ledger_path,
             "destination_ledger_path": p.destination_ledger_path,
-            "amount": {"amount": f"{p.amount:.2f}", "currency": p.currency},
+            "amount": {"amount": self._amt(p.amount), "currency": p.currency},
             "value_date_policy": p.value_date_policy,
             "resolved_value_date": p.resolved_value_date.isoformat(),
             "status": p.status,
         })
+
+    def _amt(self, value: float) -> str:
+        """An emitted amount, at `simulation.amount_scale_dp` decimal places
+        (spec 40 numeric typing contract)."""
+        return f"{value:.{self.cfg.simulation.amount_scale_dp}f}"
 
     def _emit_transfer(self, t: AssetTransfer) -> None:
         self.emit("value_transfer_event", {
@@ -3652,7 +3689,7 @@ class PipelineExecutor:
             "destination_container_ref": t.destination_container_ref,
             "source_container_path": t.source_container_path,
             "destination_container_path": t.destination_container_path,
-            "amount": {"amount": f"{t.amount:.2f}", "currency": t.currency},
+            "amount": {"amount": self._amt(t.amount), "currency": t.currency},
             "value_date_policy": t.value_date_policy,
             "resolved_value_date": t.resolved_value_date.isoformat(),
             "status": t.status,
@@ -3671,6 +3708,12 @@ class PipelineExecutor:
             # Spec 52 §Stage 3: the Pop whose balance or own funds moved, when
             # an endpoint is context-scoped; None otherwise.
             "pop_id": t.pop_id,
+            # Spec 52 §Money storage: an end that is a holder row carries the
+            # row's identity; a claim is `holder_id` + `claim_ref`.
+            "source_holder_id": t.source_holder_id,
+            "source_claim_ref": t.source_claim_ref,
+            "destination_holder_id": t.destination_holder_id,
+            "destination_claim_ref": t.destination_claim_ref,
             # Spec 52 §Money storage: on a backing-cash movement, the transfer
             # whose row this cash stands behind; null on every other transfer.
             "backing_of_transfer_id": t.backing_of_transfer_id,
@@ -3697,7 +3740,7 @@ class PipelineExecutor:
             "beneficiary_product_id": i.beneficiary_product_id,
             "payer_agent_id": i.payer_agent_id,
             "payer_product_id": i.payer_product_id,
-            "amount": {"amount": f"{i.amount:.2f}", "currency": i.currency},
+            "amount": {"amount": self._amt(i.amount), "currency": i.currency},
             "status": i.status,
             "payable": i.payable,
             "settlement_status": i.settlement_status,
@@ -3721,13 +3764,14 @@ class PipelineExecutor:
             "beneficiary_product_id": r.beneficiary_product_id,
             "payer_agent_id": r.payer_agent_id,
             "payer_product_id": r.payer_product_id,
-            "settled_amount": {"amount": f"{r.settled_amount:.2f}", "currency": r.currency},
-            "residual_amount": {"amount": f"{r.residual_amount:.2f}", "currency": r.currency},
+            "settled_amount": {"amount": self._amt(r.settled_amount), "currency": r.currency},
+            "residual_amount": {"amount": self._amt(r.residual_amount), "currency": r.currency},
             "mode": r.mode,
             "final_status": r.final_status,
             # Spec 52 §Money storage: every transfer that made the payment,
             # one per stock drawn; `transfer_id` is the first of them.
-            "transfer_id": r.transfer_id,
+            # Spec 52 §Money storage: one id per transfer of the payment, in
+            # draw order; empty on a failed resolution.
             "transfer_ids": list(r.transfer_ids),
         })
 

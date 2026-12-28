@@ -14,9 +14,10 @@ vault `pop_own_funds` and the issuer vaults `settlement_funds_container` and
 config, the pipeline fixture and the tests are migrated.
 
 The first implementation was reviewed before it was pushed. The owner then
-ruled on the points the specs left open (ADR-0008 decisions 58–70, 2026-12-28)
-and added criterion 15 to the handoff. This delivery applies those rulings and
-fixes the defects the review found. The points that are still not settled by
+ruled on the points the specs left open (ADR-0008 decisions 58–70, 2026-12-28,
+with a second clarification the same day) and added criterion 15 to the
+handoff. This delivery applies those rulings and fixes the defects the review
+found. The points that are still not settled by
 the specs are listed at the end under **Still open**.
 
 **Contract**
@@ -57,7 +58,9 @@ the specs are listed at the end under **Still open**.
   (decision 63). Nothing moves. A payment stays unpaid and is attempted
   again under the existing retry rule; a rail payment to an issuer is not
   `paid` while the correspondent cannot credit the settlement claim, so the
-  issuer's load credit waits with it. A refused asset transfer emits its
+  issuer's load credit waits with it. The gate is checked before any stock
+  is drawn, so a banked `Load` fails with its bank also when the Pop's claim
+  is empty. A refused asset transfer emits its
   failed event once, waits, and executes under the same `transfer_id` at the
   start of the first tick, or in the first round of a settlement pass, in
   which the custodian can act.
@@ -69,7 +72,8 @@ the specs are listed at the end under **Still open**.
 - **Non-payment on a banked `Load`** (decision 65). The debtor of the unpaid
   aggregate of `sd_load_pop_to_rail` is the Pop of the demand, although the
   invoice names its bank. The warning, the penalty invoice and `disable_tx`
-  are per Pop, and the penalty is paid from the Pop's own funds.
+  are per Pop. The Pop pays the penalty from own funds, claim first, then
+  cash, and the rail receives it in the container it receives fees in.
 - **Paying through the gate** (decision 66). A payment of an invoice in the
   overdue aggregate behind a sequence `disable_tx` is accepted by that
   custodian although its gate is closed for the payer, so paying can lift
@@ -96,10 +100,14 @@ the specs are listed at the end under **Still open**.
 - **Events** (decision 68, spec 52 §Money storage).
   - A payment that draws two stocks emits one `value_transfer_event` per
     stock and one `settlement_resolution_event`. The resolution carries
-    `transfer_ids`, the ids of those transfers in draw order, and
-    `transfer_id`, the first of them. The first transfer keeps the id
-    `xfer_pay_<invoice>_<tick>`; the second adds `_part2`. Their amounts add
-    up to the invoice amount.
+    `transfer_ids`, the ids of those transfers in draw order: the claim,
+    then `pop_cash`. A payment from one stock has one id, a failed
+    resolution none. The singular `transfer_id` of the resolution is
+    retired. The first transfer has the id `xfer_pay_<invoice>_<tick>`; the
+    second adds `_part2`. Their amounts add up to the invoice amount.
+  - A transfer end that is a holder row carries the row's identity in
+    `source_holder_id` / `source_claim_ref` or `destination_holder_id` /
+    `destination_claim_ref`. Both are null on an ordinary container.
   - The cash behind a row moves in an event of its own. Its `transfer_id` is
     the transfer's id with `_cash`, and the new field
     `backing_of_transfer_id` names that transfer (null on every other
@@ -109,7 +117,16 @@ the specs are listed at the end under **Still open**.
     transfer itself already names that stock. A claim-to-claim transfer at
     one custodian moves no cash and emits none.
   - With these, `movement_net` of every container row, backing cash
-    included, is the whole change of its balance apart from income.
+    included, follows the change of its balance apart from income. It is
+    exact while the stocks hold whole amount units. When a claim holds a
+    fraction of a unit, the claim gives that fraction (decision 58) and the
+    event shows the rounded amount, with the cash leg carrying the
+    difference; the two rows then drift apart by less than a unit per
+    payment, and the sum over both stays exact.
+  - A zero-amount invoice is `paid` by one zero transfer, named in
+    `transfer_ids`, with no cash event behind it.
+  - Pipeline events carry amounts at `simulation.amount_scale_dp` decimal
+    places. They were fixed at two.
   - A claim row is named by the custodian's `product_id`, the custodian's
     vendor as `source_agent_id` / `destination_agent_id`, and the authored
     deposit path with `[<claim_ref>]` appended.
@@ -164,11 +181,23 @@ for 120 ticks, pays 104 invoices from claim and cash together and fails none.
   issuer rule or policy of the default world is left without an end. The
   bundled UI was not rebuilt: its details pane lists a claim end under the
   edge attributes, not in the summary card.
+  A list, mapping or scalar where a money-storage id or list belongs gives
+  a report with errors, not an exception. The older passes of the graph
+  still raise on a list or mapping as a product id, profile id or role
+  selector id; that predates this handoff and is left alone.
 - **TUI.** The container row key reads `holder_id` and `claim_ref` only; the
   fallback to the retired row shape is removed. A backing-cash line shows
   its empty side as `-`.
 - `tests/test_money_storage.py` covers criteria 1–12, 14 and 15 and
   decisions 58–70.
+- **Tests.** Without `tests/test_tui.py`: 669 passed. `tests/test_tui.py`
+  run on its own: 108 passed, 5 failed. Four are the `test_selectable_log_*`
+  tests, which fail on every run. The fifth changes between runs:
+  `test_h84_older_and_live_are_keyboard_reachable_and_the_run_strip_is_unchanged`
+  (either size) or `test_h90_world_summary_and_controls_sub_tabs`. All of
+  them fail the same way on `main` before this handoff in the cloud
+  container the suite ran in (the two varying ones in three of four runs
+  there); none touches money storage.
 
 **Defects of the first implementation fixed here**
 
@@ -198,21 +227,38 @@ for 120 ticks, pays 104 invoices from claim and cash together and fails none.
 
 The specs do not settle these. The code keeps the behavior named here.
 
-1. **A refused debit of a cardholder's row leaves the balance spendable**
-   (spec 31 §`CustodianProduct`: "The claim does not change. The failed
-   movement is retried"). While a clearing's transfer to the settlement
-   claim waits for a closed correspondent, the hold is already released and
-   the row is intact, so the Pop can spend that money again. A waiting
-   transfer goes before the next day's activity; one that then finds its
-   source short fails for good, as a short transfer always did.
+1. **A balance stays usable while its debit waits for a closed
+   correspondent** (spec 31 §`CustodianProduct`: "The claim does not change.
+   The failed movement is retried"; spec 33 §Settlement of funding: the
+   payout to the Pop follows the issuer's payment, the row debit follows it
+   too). Two cases:
+   - A clearing's transfer to the settlement claim waits. The hold is
+     already released and the row is intact, so the Pop can spend that
+     money again. A waiting transfer goes before the next day's activity;
+     one that then finds its row short fails for good, as a short transfer
+     always did.
+   - A `Withdraw` is accepted again on every tick against the same balance,
+     because the row is debited only once the issuer's payment is made. When
+     the correspondent reopens, every one of those payments is made and paid
+     out to the Pop, and only the first debit finds money on the row. The
+     shipped world has `withdraws_per_month` `0`. Nothing reserves a balance
+     for an unpaid withdrawal today; the same happens when an operator holds
+     that invoice.
 2. **`DisableTx` against an issuer's claim** (spec 31 §Non-payment
    consequences: "the counterparty of an issuer claim instruction is the
    issuer instrument"; spec 51: `counterparty_id` is a vendor or a Pop). The
    custodian gate refuses when either the holding product or the vendor that
    owns it is disabled. A command can only name the vendor.
-3. **Wire names** (spec 52 §Money storage gives the rule, not the fields):
-   `transfer_ids` on the resolution, `backing_of_transfer_id` and the null
-   side on a backing-cash event, and the `_part2` / `_cash` id suffixes.
+3. **Wire names and the meaning of "cash leg"** (spec 52 §Money storage).
+   The chapter names `transfer_ids` and says a claim end "carries
+   `holder_id` and `claim_ref`"; it does not name the per-end fields. They
+   are `source_holder_id`, `source_claim_ref`, `destination_holder_id` and
+   `destination_claim_ref`. It does not name the mark of a backing-cash
+   event either: that is `backing_of_transfer_id`, with a null side and the
+   id suffix `_cash`. `transfer_ids` lists the transfer drawn from each
+   stock ("a one-leg payment has one id"), so the backing-cash events are
+   not in it. If "claim backing cash first" means the custodian-cash event
+   itself, the list should name that event instead.
 4. **Context references in `source_claim.custodian_role` /
    `destination_claim.custodian_role`** (spec 40 §Context role references
    lists both positions; spec 50 `E_CLAIM_SOURCE_INVALID` and `claims[]`
@@ -221,22 +267,51 @@ The specs do not settle these. The code keeps the behavior named here.
 5. **`settlement_claim_ref` / `fee_claim_ref`** are bare refs (spec 40 §Money
    storage). When a product declares the same ref at two custodians, the
    first declared receives.
-6. **A fee invoice whose payer is named by agent only** and owns several
-   products (spec 33 aggregates fee invoices per payer agent): the payer's
-   first product in id order with a matching policy pays. Decision 60
-   settles this for settlement demands only.
+6. **One invoice for two instruments of one vendor** (spec 33 aggregates
+   invoices per agent pair; spec 40 §Refund/purchase netting direction rule
+   has no product in the grouping tuple). A fee invoice whose payer owns
+   several products is paid by the first product in id order with a
+   matching policy. A netted demand invoice that folds the purchases and
+   refunds of two cards of one vendor is paid from, or to, the claim of the
+   card of its first component. Decision 60 settles this for a demand that
+   is invoiced on its own.
 7. **Chapter 50 has no code for**: a `{ctx.holder}` container that is neither
    a custodian deposit nor an instrument balance (it moves with no cash
    behind it); `claims[].custodian_role` that is not a custodian, and
    opening rows on a product that is not one (both return
    `E_CLAIM_REF_INVALID`); an issuer opening row in another currency than
-   `money.default_currency`.
+   `money.default_currency` (accepted); an issuer opening row with no
+   `currency` (`E_CONFIG_INVALID`; a Pop's row has
+   `E_POP_CLAIM_OPENING_INVALID`); `deposit_opening_balances` nested under
+   `pipeline_role_bindings` (`E_CONFIG_INVALID`: the bindings object now
+   rejects every key it does not define, so the list cannot be dropped
+   silently).
 8. **Cash-in-hand of the shipped Pop is never spent** (decisions 29 and 35):
    every payment the claim covers leaves cash alone, so cash only grows with
    income.
-9. **Older, not from this handoff**: a creditor product with no claim and no
-   payment policy receives on the first container whose ref contains
-   `settlement`, and otherwise the payment leaves the model.
+9. **The cycle rule and a backlog** (spec 33 §Settlement of funding: "If a
+   round pays a demand that has already been paid in this pass, the demands
+   are triggering one another in a cycle"; §Money storage: a refused
+   movement is retried in the same pass). When a correspondent reopens, one
+   pass pays the waiting invoices of a demand and, a round later, today's
+   invoice of the same demand id. By demand id alone that read as a cycle
+   and stopped the pass with a false warning. The pass now compares the
+   demand id together with the chain it accrued for (root kind, Pop,
+   instrument, tick and need). A demand that re-triggers itself is still
+   caught, since a follow-up stays in its chain. The cycle message also has
+   a fixed `message_id` now; it carried a random suffix.
+10. **A banked Pop with `cash_share` `1`** (spec 50 scopes
+    `E_POP_CLAIM_OPENING_INVALID` to `cash_share` below `1`; spec 40 gives
+    the opening claim as `(1 - cash_share) × …`, which is `0`). A custodian
+    row authored for such a Pop is accepted with any amount.
+11. **Older, not from this handoff**: a creditor product with no claim and no
+    payment policy receives on the first container whose ref contains
+    `settlement`, and otherwise the payment leaves the model. The
+    `transfer_id` of an asset-transfer rule is
+    `xfer_<profile>_<trigger>_<tick>[_<pop>]`, so two issuers on one profile
+    and several needs of one tick share an id; `backing_of_transfer_id` then
+    matches more than one transfer, and the cash event is the one that
+    follows its transfer in the stream.
 
 ### Agency Boundary Audit (ADR-0003)
 

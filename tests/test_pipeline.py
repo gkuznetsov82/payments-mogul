@@ -294,7 +294,7 @@ async def test_invoice_emitted_on_issue_date_and_settlement_on_due_date():
     for s in settlements:
         if s["final_status"] == "paid":
             assert s["mode"] == "paid"
-            assert s["transfer_id"] is not None
+            assert s["transfer_ids"]
 
 
 @pytest.mark.asyncio
@@ -787,18 +787,18 @@ async def test_v4_settlement_resolution_transfer_backed_on_due_date():
         assert matched["invoice_issue_date"] != matched["payment_due_date"], (
             "v4 fixture should exercise distinct invoice_issue_date vs payment_due_date"
         )
-        # Transfer-backed: final_status=paid must carry a transfer_id whose
-        # transfer we actually emitted for the settled amount.
+        # Transfer-backed: final_status=paid names in `transfer_ids` the
+        # transfers we actually emitted, which add up to the settled amount.
         if s["final_status"] == "paid":
-            assert s["transfer_id"] in transfers_by_id, (
-                f"paid resolution missing transfer: {s['transfer_id']}"
+            assert s["transfer_ids"] and all(i in transfers_by_id for i in s["transfer_ids"]), (
+                f"paid resolution missing transfer: {s['transfer_ids']}"
             )
-            transfer = transfers_by_id[s["transfer_id"]]
-            assert float(transfer["amount"]["amount"]) == float(s["settled_amount"]["amount"])
+            moved = sum(float(transfers_by_id[i]["amount"]["amount"]) for i in s["transfer_ids"])
+            assert abs(moved - float(s["settled_amount"]["amount"])) < 1e-9
             assert float(s["residual_amount"]["amount"]) == 0.0
         else:
             # Failed: residual equals the full invoice amount (all-or-nothing).
-            assert s["transfer_id"] is None
+            assert s["transfer_ids"] == []
             assert float(s["residual_amount"]["amount"]) == float(matched["amount"]["amount"])
             assert float(s["settled_amount"]["amount"]) == 0.0
 
@@ -970,7 +970,7 @@ async def test_v4_insufficient_funds_all_or_nothing_and_operator_message():
                     # residual == full invoice amount; settled == 0 (all-or-nothing).
                     assert float(ev["data"]["settled_amount"]["amount"]) == 0.0
                     assert float(ev["data"]["residual_amount"]["amount"]) > 0
-                    assert ev["data"]["transfer_id"] is None
+                    assert ev["data"]["transfer_ids"] == []
                 if (ev["event"] == "operator_message_event"
                         and ev["data"].get("message_type") == "insufficient_funds"):
                     saw_insufficient_funds_msg = True
@@ -1045,7 +1045,7 @@ async def test_v4_pay_now_bypasses_hold_ordering_and_settles():
                 if e["event"] == "settlement_resolution_event"
                 and e["data"]["invoice_id"] == target_id]
     assert resolved and resolved[0]["final_status"] == "paid"
-    assert resolved[0]["transfer_id"] is not None
+    assert resolved[0]["transfer_ids"]
 
 
 @pytest.mark.asyncio
@@ -1097,7 +1097,7 @@ async def test_v4_opening_balances_respected_in_autopay():
     paid = [e for e in events
             if e["event"] == "settlement_resolution_event"
             and e["data"]["final_status"] == "paid"
-            and e["data"]["transfer_id"] is not None]
+            and e["data"]["transfer_ids"]]
     assert paid, "expected at least one paid resolution backed by a transfer"
 
 

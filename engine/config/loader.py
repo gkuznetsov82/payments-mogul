@@ -16,6 +16,7 @@ from engine.config.models import (
     CTX_HOLDER_PLACEHOLDER,
     CTX_POP_OWN_FUNDS,
     CTX_POP_PLACEHOLDER,
+    CUSTODIAN_PRODUCT_CLASS,
     CUSTOMER_FUNDS_CASH_CONTAINER_REF,
     FEE_FUNDING_RAIL_LOAD,
     FUNDING_RAIL_ROLE,
@@ -862,7 +863,6 @@ def _validate_money_storage(cfg: PrototypeConfig,
 
     # E_CUSTODIAN_INVALID: a Pop's custodian and every correspondent exist
     # and are CustodianProducts.
-    pop_ids = {pop.pop_id for pop in cfg.world.pops}
     for pop in cfg.world.pops:
         ref = pop.own_funds.custodian_product
         if ref is None:
@@ -909,6 +909,68 @@ def _validate_money_storage(cfg: PrototypeConfig,
                     ".correspondent_product",
                 )
 
+    # E_CLAIM_REF_INVALID, the conditions one product or one Pop shows on its
+    # own. They are reported here and not on the model, so that
+    # E_CORRESPONDENT_UNBOUND above is reported even when one of them also
+    # holds (spec 50 §Money storage, validation order). Nothing before this
+    # point reads a claim, a claim ref or an opening claim row.
+    for vendor in cfg.world.vendor_agents:
+        for product in vendor.products:
+            where = f"Vendor '{vendor.vendor_id}' product '{product.product_id}'"
+            field = "world.vendor_agents[].products[]"
+            seen: set[tuple[str, str]] = set()
+            for claim in product.claims:
+                if not claim.claim_ref.strip():
+                    raise ConfigValidationError(
+                        "E_CLAIM_REF_INVALID",
+                        f"{where}: claims[].claim_ref must not be empty",
+                        f"{field}.claims[].claim_ref",
+                    )
+                key = (claim.custodian_role, claim.claim_ref)
+                if key in seen:
+                    raise ConfigValidationError(
+                        "E_CLAIM_REF_INVALID",
+                        f"{where} declares claim_ref '{claim.claim_ref}' twice at "
+                        f"'{claim.custodian_role}'",
+                        f"{field}.claims[].claim_ref",
+                    )
+                seen.add(key)
+            refs = {c.claim_ref for c in product.claims}
+            for key in ("settlement_claim_ref", "fee_claim_ref"):
+                value = getattr(product, key)
+                if value is not None and value not in refs:
+                    raise ConfigValidationError(
+                        "E_CLAIM_REF_INVALID",
+                        f"{where} {key} '{value}' is not an entry of its claims[]",
+                        f"{field}.{key}",
+                    )
+            if product.deposit_opening_balances and not product.is_custodian:
+                raise ConfigValidationError(
+                    "E_CLAIM_REF_INVALID",
+                    f"{where} is a '{product.product_class}'; deposit_opening_balances[] is "
+                    f"allowed on a {CUSTODIAN_PRODUCT_CLASS} only",
+                    f"{field}.deposit_opening_balances[]",
+                )
+            opening_keys: set[tuple[str, str]] = set()
+            for row in product.deposit_opening_balances:
+                key = (row.holder_id, row.claim_ref)
+                if key in opening_keys:
+                    raise ConfigValidationError(
+                        "E_CLAIM_REF_INVALID",
+                        f"{where} deposit_opening_balances[] names ({row.holder_id}, "
+                        f"{row.claim_ref}) twice",
+                        f"{field}.deposit_opening_balances[]",
+                    )
+                opening_keys.add(key)
+    for pop in cfg.world.pops:
+        claim_ref = pop.own_funds.claim_ref
+        if not isinstance(claim_ref, str) or not claim_ref.strip():
+            raise ConfigValidationError(
+                "E_CLAIM_REF_INVALID",
+                f"Pop '{pop.pop_id}': own_funds.claim_ref must not be empty",
+                "world.pops[].own_funds.claim_ref",
+            )
+
     # Claims, per custodian product: `(holder_id, claim_ref)` is the key of a
     # claim row (spec 40 §Money storage), whatever role names the custodian.
     declared: dict[tuple[str, str], set[tuple[str, str]]] = {}
@@ -934,11 +996,18 @@ def _validate_money_storage(cfg: PrototypeConfig,
                         "world.vendor_agents[].products[].claims[].claim_ref",
                     )
                 rows.add((product.product_id, claim.claim_ref))
+    # The opening claim row of a banked Pop whose `cash_share` is below 1 is
+    # the subject of E_POP_CLAIM_OPENING_INVALID: per custodian, the rows
+    # that block answers for, a missing `currency` included.
+    pop_opening_rows: dict[tuple[str, str], set[tuple[str, str]]] = {}
     for pop in cfg.world.pops:
         ref = pop.own_funds.custodian_product
         if ref is not None:
             declared.setdefault((ref.vendor_id, ref.product_id), set()).add(
                 (pop.pop_id, pop.own_funds.claim_ref))
+            if pop.own_funds.effective_cash_share < 1.0:
+                pop_opening_rows.setdefault((ref.vendor_id, ref.product_id), set()).add(
+                    (pop.pop_id, pop.own_funds.claim_ref))
 
     for vendor in cfg.world.vendor_agents:
         for product in vendor.products:
@@ -980,6 +1049,7 @@ def _validate_money_storage(cfg: PrototypeConfig,
                     "pipeline.pipeline_profiles[].transaction_intents[].destinations[]",
                 )
             holders = declared.get((vendor.vendor_id, product.product_id), set())
+            pop_rows = pop_opening_rows.get((vendor.vendor_id, product.product_id), set())
             for row in product.deposit_opening_balances:
                 if (row.holder_id, row.claim_ref) not in holders:
                     raise ConfigValidationError(
@@ -988,28 +1058,17 @@ def _validate_money_storage(cfg: PrototypeConfig,
                         f"{row.claim_ref}), a claim no holder declares at this custodian",
                         "world.vendor_agents[].products[].deposit_opening_balances[]",
                     )
-                # Spec 40 §Money storage: every row has a `currency`. A Pop's
-                # row without one is reported below with its own code.
-                if row.currency is None and row.holder_id not in pop_ids:
+                # Spec 40 §Money storage: every row has a `currency`. Only the
+                # row E_POP_CLAIM_OPENING_INVALID answers for is left to that
+                # check; the row of a banked Pop that keeps everything as cash
+                # is a row like any other.
+                if row.currency is None and (row.holder_id, row.claim_ref) not in pop_rows:
                     raise ConfigValidationError(
                         "E_CONFIG_INVALID",
                         f"{where}: deposit_opening_balances[] row ({row.holder_id}, "
                         f"{row.claim_ref}) has no currency",
                         "world.vendor_agents[].products[].deposit_opening_balances[].currency",
                     )
-            bindings = product.pipeline_role_bindings
-            opening_cash = sum(
-                float(ob.opening_amount)
-                for ob in (bindings.value_container_balances if bindings else [])
-                if ob.container_ref == cash_ref)
-            rows_total = sum(float(r.opening_amount) for r in product.deposit_opening_balances)
-            if opening_cash + 1e-9 < rows_total:
-                raise ConfigValidationError(
-                    "E_CUSTODIAN_CASH_SHORT",
-                    f"{where}: opening cash {opening_cash:.2f} is below the sum of "
-                    f"deposit_opening_balances[] ({rows_total:.2f})",
-                    "world.vendor_agents[].products[].pipeline_role_bindings.value_container_balances[]",
-                )
 
     # E_POP_CLAIM_OPENING_INVALID: a banked Pop whose `cash_share` is below 1
     # opens with a claim, authored as the custodian's row for `(pop_id,
@@ -1036,7 +1095,8 @@ def _validate_money_storage(cfg: PrototypeConfig,
                 field,
             )
         expected = (1.0 - cash_share) * float(pop.own_funds.opening_amount) * pop.pop_count
-        if abs(float(row.opening_amount) - expected) > half_unit + 1e-9:
+        # Written so that a NaN amount fails: no comparison with NaN holds.
+        if not (abs(float(row.opening_amount) - expected) <= half_unit + 1e-9):
             raise ConfigValidationError(
                 "E_POP_CLAIM_OPENING_INVALID",
                 f"{where}: the row ({pop.pop_id}, {pop.own_funds.claim_ref}) opens at "
@@ -1058,16 +1118,44 @@ def _validate_money_storage(cfg: PrototypeConfig,
                 f"{field}.currency",
             )
 
+    # E_CUSTODIAN_CASH_SHORT: a custodian's opening cash covers the sum of its
+    # opening claim rows. Checked once every row has been checked on its own,
+    # so that a Pop's row with a bad amount is reported as that row. Written
+    # so that a NaN on either side fails: no comparison with NaN holds.
+    for vendor in cfg.world.vendor_agents:
+        for product in vendor.products:
+            if not product.is_custodian:
+                continue
+            cash_ref = profiles_by_id[product.pipeline_profile_id].cash_container_ref()
+            bindings = product.pipeline_role_bindings
+            opening_cash = sum(
+                float(ob.opening_amount)
+                for ob in (bindings.value_container_balances if bindings else [])
+                if ob.container_ref == cash_ref)
+            rows_total = sum(float(r.opening_amount) for r in product.deposit_opening_balances)
+            if not (opening_cash + 1e-9 >= rows_total):
+                raise ConfigValidationError(
+                    "E_CUSTODIAN_CASH_SHORT",
+                    f"Vendor '{vendor.vendor_id}' product '{product.product_id}': opening cash "
+                    f"{opening_cash:.2f} is below the sum of deposit_opening_balances[] "
+                    f"({rows_total:.2f})",
+                    "world.vendor_agents[].products[].pipeline_role_bindings.value_container_balances[]",
+                )
+
     # E_LOAD_FUNDING_UNTRIGGERED: a banked Pop's Load reaches the rail as
     # `Load-Funding`. A rail that can receive it is the funding rail of an
-    # instrument a banked Pop links to; its load demand, and its load fee
-    # when the profile has one, trigger on that intent.
+    # instrument a banked Pop links to and that holds balances; its load
+    # demand, and its load fee when the profile has one, trigger on that
+    # intent. An instrument without a balance container rejects every Load
+    # (`NO_BALANCE_CONTAINER`) before it reaches a rail.
     for pop in cfg.world.pops:
         if pop.own_funds.custodian_product is None:
             continue
         for link in pop.product_links:
             instrument = products.get((link.vendor_id, link.product_id))
-            rail = bound(instrument, FUNDING_RAIL_ROLE) if instrument is not None else None
+            if instrument is None or instrument.balance_container_ref is None:
+                continue
+            rail = bound(instrument, FUNDING_RAIL_ROLE)
             rail_profile = profiles_by_id.get(rail[1].pipeline_profile_id or "") if rail else None
             if rail_profile is None:
                 continue

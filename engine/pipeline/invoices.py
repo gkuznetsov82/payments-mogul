@@ -86,11 +86,10 @@ class SettlementResolution:
     currency: str
     mode: str                    # "paid" | "failed" (netting deferred per ADR-0002)
     final_status: str            # "paid" | "failed"
-    # Transfer correlation — the payment transfer_id that backs a paid
-    # resolution. None on failed resolution. A payment that draws two stocks
-    # (a claim, then cash) makes one transfer per stock: `transfer_ids` names
-    # them all and `transfer_id` the first (spec 52 §Money storage).
-    transfer_id: Optional[str] = None
+    # Transfer correlation (spec 52 §Money storage): the `transfer_id` of
+    # every transfer of the payment, in draw order. One id for a payment
+    # from one stock, two for a claim and then cash, none on a failed
+    # resolution. The singular `transfer_id` is retired.
     transfer_ids: tuple[str, ...] = ()
 
 

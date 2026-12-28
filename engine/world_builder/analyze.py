@@ -179,13 +179,13 @@ def _product_index(data: dict[str, Any]) -> tuple[
         if not isinstance(v, dict):
             continue
         vid = v.get("vendor_id")
-        if not vid:
+        if not isinstance(vid, str) or not vid:
             continue
         for p in (v.get("products") or []):
             if not isinstance(p, dict):
                 continue
             pid = p.get("product_id")
-            if not pid:
+            if not isinstance(pid, str) or not pid:
                 continue
             by_key[(vid, pid)] = p
             owners.setdefault(pid, []).append(vid)
@@ -211,10 +211,12 @@ def _resolve_role_product(
     if not isinstance(sel, dict) or sel.get("local"):
         return None
     tgt_product = sel.get("product_id")
-    if not tgt_product:
+    if not isinstance(tgt_product, str) or not tgt_product:
         return None
     tgt_agent = sel.get("agent_id")
     if tgt_agent:
+        if not isinstance(tgt_agent, str):
+            return None
         return (tgt_agent, tgt_product) if (tgt_agent, tgt_product) in by_key else None
     owning = owners.get(tgt_product) or []
     return (owning[0], tgt_product) if len(owning) == 1 else None
@@ -278,7 +280,8 @@ def _add_custody_to_graph(
         node = nodes_by_id.get(_product_node_id(vid, pid))
         if node is None:
             continue
-        claims = [c for c in (product.get("claims") or []) if isinstance(c, dict)]
+        raw_claims = product.get("claims")
+        claims = [c for c in raw_claims if isinstance(c, dict)] if isinstance(raw_claims, list) else []
         if claims:
             node.attrs["claims"] = [
                 {"claim_ref": c.get("claim_ref"), "custodian_role": c.get("custodian_role")}
@@ -337,7 +340,11 @@ def _add_custody_to_graph(
         node.attrs["custodian_product"] = {"vendor_id": cvid, "product_id": cpid}
         node.attrs["cash_share"] = own_funds.get("cash_share")
         node.attrs["claim_ref"] = claim_ref
-        custodian = by_key.get((cvid, cpid))
+        # An id that is not a string names no product (and may not be hashable).
+        custodian = (
+            by_key.get((cvid, cpid))
+            if isinstance(cvid, str) and isinstance(cpid, str) else None
+        )
         if not _is_custodian(custodian):
             unresolved.append(Diagnostic(
                 code="E_CUSTODIAN_INVALID",
@@ -1466,12 +1473,12 @@ def _claim_ends_of_profile(profile: dict[str, Any]) -> list[_ClaimEnd]:
     ledger_refs = {
         l.get("ledger_ref")
         for l in (profile.get("ledger_construction") or [])
-        if isinstance(l, dict)
+        if isinstance(l, dict) and isinstance(l.get("ledger_ref"), str)
     }
     for m in (profile.get("ledger_value_container_map") or []):
         claim = _claim_of(m)
         l_ref = m.get("ledger_ref") if isinstance(m, dict) else None
-        if claim is None or l_ref not in ledger_refs:
+        if claim is None or not isinstance(l_ref, str) or l_ref not in ledger_refs:
             continue
         ends.append(_ClaimEnd(
             node_id=_pv_ledger(profile_id, l_ref),
@@ -1494,7 +1501,7 @@ def _deposit_refs_by_custodian(
     `{ctx.holder}`) of the profile a `CustodianProduct` attaches."""
     scoped_by_profile: dict[str, list[str]] = {}
     for prof in ((data.get("pipeline") or {}).get("pipeline_profiles") or []):
-        if not isinstance(prof, dict) or not prof.get("pipeline_profile_id"):
+        if not isinstance(prof, dict) or not isinstance(prof.get("pipeline_profile_id"), str):
             continue
         scoped_by_profile[prof["pipeline_profile_id"]] = [
             c["container_ref"]
@@ -1505,7 +1512,7 @@ def _deposit_refs_by_custodian(
     out: dict[tuple[str, str], tuple[str, list[str]]] = {}
     for key, product in by_key.items():
         prof_id = product.get("pipeline_profile_id")
-        if _is_custodian(product) and prof_id in scoped_by_profile:
+        if _is_custodian(product) and isinstance(prof_id, str) and prof_id in scoped_by_profile:
             out[key] = (prof_id, scoped_by_profile[prof_id])
     return out
 
@@ -1558,7 +1565,7 @@ def _connect_claim_ends(
     profiles = {
         prof.get("pipeline_profile_id"): prof
         for prof in ((data.get("pipeline") or {}).get("pipeline_profiles") or [])
-        if isinstance(prof, dict)
+        if isinstance(prof, dict) and isinstance(prof.get("pipeline_profile_id"), str)
     }
     unresolved: list[Diagnostic] = []
     # One connection per (rule node, relation, claim, deposit container); the
@@ -1570,8 +1577,14 @@ def _connect_claim_ends(
             continue
         for end in _claim_ends_of_profile(profile):
             for hvid, hpid in (owner_index.get(view.profile_id) or []):
+                holder = (
+                    by_key.get((hvid, hpid))
+                    if isinstance(hvid, str) and isinstance(hpid, str) else None
+                )
+                if holder is None:
+                    continue
                 custodian = _resolve_role_product(
-                    by_key[(hvid, hpid)], end.custodian_role, by_key, owners
+                    holder, end.custodian_role, by_key, owners
                 )
                 c_profile, refs = deposits.get(custodian, ("", [])) if custodian else ("", [])
                 if not refs:

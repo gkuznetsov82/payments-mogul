@@ -484,7 +484,7 @@ async def test_failed_settlement_keeps_the_obligation_and_on_hold_follows_the_ac
     failed = {k: v for k, v in target.items() if k not in ("on_hold", "last_resolution")}
     failed.update({"settled_amount": {"amount": "0.00", "currency": "USD"},
                    "residual_amount": target["amount"], "mode": "failed",
-                   "final_status": "failed", "transfer_id": None})
+                   "final_status": "failed", "transfer_ids": []})
     await eng._emit("settlement_resolution_event", failed)
     row = next(o for o in eng.build_snapshot()["obligations"] if o["invoice_id"] == inv_id)
     assert row["last_resolution"]["final_status"] == "failed"
@@ -504,7 +504,7 @@ async def test_failed_settlement_keeps_the_obligation_and_on_hold_follows_the_ac
     paid = dict(failed)
     paid.update({"settled_amount": target["amount"],
                  "residual_amount": {"amount": "0.00", "currency": "USD"},
-                 "mode": "paid", "final_status": "paid", "transfer_id": "xfer-test"})
+                 "mode": "paid", "final_status": "paid", "transfer_ids": ["xfer-test"]})
     await eng._emit("settlement_resolution_event", paid)
     assert inv_id not in {o["invoice_id"] for o in eng.build_snapshot()["obligations"]}
 

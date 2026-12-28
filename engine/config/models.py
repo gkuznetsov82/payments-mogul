@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import re
 from datetime import date as _date_t
-from typing import ClassVar, Literal, Optional
+from typing import Any, ClassVar, Literal, Optional
 from pydantic import BaseModel, field_validator, model_validator
 
 
@@ -302,16 +302,12 @@ class ClaimEndpointConfig(BaseModel):
 
 
 class ProductClaimConfig(BaseModel):
-    """Spec 40 §Money storage `claims[]`: a claim a product holds at a custodian."""
+    """Spec 40 §Money storage `claims[]`: a claim a product holds at a custodian.
+    An empty `claim_ref` is `E_CLAIM_REF_INVALID`, reported by the loader
+    (`_validate_money_storage`) so that it follows `E_CORRESPONDENT_UNBOUND`
+    (spec 50 §Money storage, validation order)."""
     claim_ref: str
     custodian_role: str
-
-    @field_validator("claim_ref")
-    @classmethod
-    def claim_ref_not_empty(cls, v: str) -> str:
-        if not v or not v.strip():
-            raise ValueError("E_CLAIM_REF_INVALID: claims[].claim_ref must not be empty")
-        return v
 
 
 class DepositOpeningBalanceConfig(BaseModel):
@@ -375,51 +371,15 @@ class ProductConfig(BaseModel):
     # holds at custodians, named by its own `claim_ref`. `settlement_claim_ref`
     # / `fee_claim_ref` name the claims that receive settlement and fee
     # payments. `deposit_opening_balances[]`: opening claim rows, on a
-    # `CustodianProduct` only.
+    # `CustodianProduct` only. Every `E_CLAIM_REF_INVALID` condition on these
+    # fields (a claim declared twice, a settlement or fee claim ref that is
+    # not in `claims[]`, opening rows on another class or authored twice) is
+    # checked by the loader, after `E_CORRESPONDENT_UNBOUND` (spec 50 §Money
+    # storage, validation order); the model only types them.
     claims: list[ProductClaimConfig] = []
     settlement_claim_ref: Optional[str] = None
     fee_claim_ref: Optional[str] = None
     deposit_opening_balances: list[DepositOpeningBalanceConfig] = []
-
-    @model_validator(mode="after")
-    def claims_consistent(self) -> "ProductConfig":
-        """Spec 50 `E_CLAIM_REF_INVALID`: a holder may not declare one
-        `claim_ref` twice at a custodian; `settlement_claim_ref` and
-        `fee_claim_ref` name entries of `claims[]`; opening claim rows are
-        authored on a `CustodianProduct` only."""
-        seen: set[tuple[str, str]] = set()
-        for claim in self.claims:
-            key = (claim.custodian_role, claim.claim_ref)
-            if key in seen:
-                raise ValueError(
-                    f"E_CLAIM_REF_INVALID: product '{self.product_id}' declares claim_ref "
-                    f"'{claim.claim_ref}' twice at '{claim.custodian_role}'"
-                )
-            seen.add(key)
-        refs = {c.claim_ref for c in self.claims}
-        for key in ("settlement_claim_ref", "fee_claim_ref"):
-            value = getattr(self, key)
-            if value is not None and value not in refs:
-                raise ValueError(
-                    f"E_CLAIM_REF_INVALID: product '{self.product_id}' {key} '{value}' "
-                    "is not an entry of its claims[]"
-                )
-        if self.deposit_opening_balances and self.product_class != CUSTODIAN_PRODUCT_CLASS:
-            raise ValueError(
-                f"E_CLAIM_REF_INVALID: product '{self.product_id}' is a "
-                f"'{self.product_class}'; deposit_opening_balances[] is allowed on a "
-                f"{CUSTODIAN_PRODUCT_CLASS} only"
-            )
-        rows: set[tuple[str, str]] = set()
-        for row in self.deposit_opening_balances:
-            key = (row.holder_id, row.claim_ref)
-            if key in rows:
-                raise ValueError(
-                    f"E_CLAIM_REF_INVALID: product '{self.product_id}' "
-                    f"deposit_opening_balances[] names ({row.holder_id}, {row.claim_ref}) twice"
-                )
-            rows.add(key)
-        return self
 
     @property
     def is_custodian(self) -> bool:
@@ -693,10 +653,14 @@ class OwnFundsConfig(BaseModel):
     daily_income_currency: Optional[str] = None
     # ADR-0008 / spec 40 §Money storage: the custodian that holds the Pop's
     # claim (omitted: cash only), the share of opening amount and of income
-    # that lands as cash, and the Pop's reference for its claim.
+    # that lands as cash, and the Pop's reference for its claim. `claim_ref`
+    # is not typed here: a value that is not a non-empty string (null
+    # included) is `E_CLAIM_REF_INVALID`, which the loader reports after
+    # `E_CORRESPONDENT_UNBOUND` (spec 50 §Money storage, validation order).
+    # A loaded config always carries a non-empty string.
     custodian_product: Optional["CustodianRefConfig"] = None
     cash_share: Optional[float] = None
-    claim_ref: str = DEFAULT_POP_CLAIM_REF
+    claim_ref: Any = DEFAULT_POP_CLAIM_REF
 
     @model_validator(mode="before")
     @classmethod
@@ -719,9 +683,6 @@ class OwnFundsConfig(BaseModel):
                     f"E_CASH_SHARE_INVALID: own_funds.cash_share must be 1 when no custodian is "
                     f"bound, got {share!r}"
                 )
-            ref = data.get("claim_ref", DEFAULT_POP_CLAIM_REF)
-            if not isinstance(ref, str) or not ref.strip():
-                raise ValueError("E_CLAIM_REF_INVALID: own_funds.claim_ref must not be empty")
             for key in ("opening_amount", "daily_income"):
                 if key not in data:
                     raise ValueError(

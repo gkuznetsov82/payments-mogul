@@ -1387,6 +1387,7 @@ async def test_settlement_pass_has_no_round_cap_and_stops_on_a_cycle(tmp_path):
     events = await _run_ticks(eng, 1)
     msgs = _events(events, "operator_message_event", tick=1, message_type="settlement_cycle_detected")
     assert len(msgs) == 1 and "sd_load_pop_to_rail" in msgs[0]["body"]
+    assert msgs[0]["message_id"] == "msg_1_warning_settlement_cycle_detected", "the same id on every run"
     pop_to_rail = [r for r in _events(events, "settlement_resolution_event", tick=1)
                    if r["settlement_demand_id"] == "sd_load_pop_to_rail"]
     assert len(pop_to_rail) == 2, "paid once, re-triggered, paid again, then stopped"

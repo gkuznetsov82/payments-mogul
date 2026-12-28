@@ -49,6 +49,14 @@ class AssetTransfer:
     # Spec 52 §Stage 3: the Pop whose balance (context-scoped container) or
     # own funds an endpoint belongs to; None for ordinary containers.
     pop_id: Optional[str] = None
+    # Spec 52 §Money storage: an end that is a holder row names the row.
+    # `holder_id` and `claim_ref` are the identity of a claim; a row of an
+    # instrument balance has a holder and no claim ref. None on an end that
+    # is an ordinary container.
+    source_holder_id: Optional[str] = None
+    source_claim_ref: Optional[str] = None
+    destination_holder_id: Optional[str] = None
+    destination_claim_ref: Optional[str] = None
     # Spec 52 §Money storage: set on a backing-cash movement to the
     # `transfer_id` of the transfer whose row that cash stands behind; None
     # on every other transfer.

@@ -16,8 +16,10 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import dataclasses
 import inspect
 import tempfile
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -998,6 +1000,78 @@ def _case_ctx_pop_in_a_container_path(d):
         "path_pattern"] = "[Container][{self_product}][Deposit][{ctx.pop}]"
 
 
+# Spec 50 §Money storage, validation order: `E_CORRESPONDENT_UNBOUND` is
+# reported even when `E_CLAIM_REF_INVALID` also holds. Each case below adds
+# the unbound correspondent to a case that alone returns `E_CLAIM_REF_INVALID`.
+
+def _case_correspondent_unbound_and_settlement_claim_ref_not_in_claims(d):
+    _case_correspondent_unbound(d)
+    _case_settlement_claim_ref_not_in_claims(d)
+
+
+def _case_correspondent_unbound_and_fee_claim_ref_not_in_claims(d):
+    _case_correspondent_unbound(d)
+    _case_fee_claim_ref_not_in_claims(d)
+
+
+def _case_correspondent_unbound_and_duplicate_claim_ref(d):
+    _case_correspondent_unbound(d)
+    _case_duplicate_claim_ref(d)
+
+
+def _case_correspondent_unbound_and_pop_claim_ref_empty(d):
+    _case_correspondent_unbound(d)
+    _case_pop_claim_ref_empty(d)
+
+
+def _case_correspondent_unbound_and_pop_claim_ref_null(d):
+    _case_correspondent_unbound(d)
+    _case_pop_claim_ref_null(d)
+
+
+def _case_correspondent_unbound_and_duplicate_opening_row(d):
+    _case_correspondent_unbound(d)
+    _case_duplicate_opening_row(d)
+
+
+def _case_correspondent_unbound_and_opening_rows_on_a_non_custodian(d):
+    _case_correspondent_unbound(d)
+    _case_opening_rows_on_a_non_custodian(d)
+
+
+def _case_correspondent_unbound_and_claim_ref_of_claims_empty(d):
+    _case_correspondent_unbound(d)
+    _case_claim_ref_of_claims_empty(d)
+
+
+def _case_claim_ref_of_claims_empty(d):
+    _product(d, *ISSUER)["claims"].append({"claim_ref": " ", "custodian_role": "correspondent_product"})
+
+
+def _case_pop_claim_ref_null(d):
+    """`claim_ref:` with nothing after it is an empty claim ref."""
+    _bank_pop(d, 10.0, 0.0, 0.2)
+    _pop(d)["own_funds"]["claim_ref"] = None
+
+
+def _case_cash_only_banked_pop_opening_row_without_a_currency(d):
+    """`cash_share` 1: the Pop's row is optional, and a row like any other."""
+    _bank_pop(d, 10.0, 0.0, 1.0)
+    assert _pop_row(d)["opening_amount"] == 0.0
+    del _pop_row(d)["currency"]
+
+
+def _case_pop_opening_row_amount_nan(d):
+    _bank_pop(d, 10.0, 0.0, 0.2)
+    _pop_row(d)["opening_amount"] = float("nan")
+
+
+def _case_issuer_opening_row_amount_nan(d):
+    row = next(r for r in _product(d, *BANK)["deposit_opening_balances"]
+               if r["holder_id"] == ISSUER[1])
+    row["opening_amount"] = float("nan")
+
+
 ERROR_CASES = [
     ("E_INVALID_PRODUCT_CLASS", _case_class_unknown),
     ("E_CUSTODIAN_INVALID", _case_pop_custodian_missing),
@@ -1054,6 +1128,19 @@ ERROR_CASES = [
     ("E_CUSTODIAN_DEPOSIT_CONTAINER_INVALID", _case_no_deposit_container),
     ("E_CUSTODIAN_DEPOSIT_CONTAINER_INVALID", _case_two_deposit_containers),
     ("E_BALANCE_CONTAINER_INVALID", _case_ctx_pop_in_a_container_path),
+    ("E_CORRESPONDENT_UNBOUND", _case_correspondent_unbound_and_settlement_claim_ref_not_in_claims),
+    ("E_CORRESPONDENT_UNBOUND", _case_correspondent_unbound_and_fee_claim_ref_not_in_claims),
+    ("E_CORRESPONDENT_UNBOUND", _case_correspondent_unbound_and_duplicate_claim_ref),
+    ("E_CORRESPONDENT_UNBOUND", _case_correspondent_unbound_and_pop_claim_ref_empty),
+    ("E_CORRESPONDENT_UNBOUND", _case_correspondent_unbound_and_pop_claim_ref_null),
+    ("E_CORRESPONDENT_UNBOUND", _case_correspondent_unbound_and_duplicate_opening_row),
+    ("E_CORRESPONDENT_UNBOUND", _case_correspondent_unbound_and_opening_rows_on_a_non_custodian),
+    ("E_CORRESPONDENT_UNBOUND", _case_correspondent_unbound_and_claim_ref_of_claims_empty),
+    ("E_CLAIM_REF_INVALID", _case_claim_ref_of_claims_empty),
+    ("E_CLAIM_REF_INVALID", _case_pop_claim_ref_null),
+    ("E_CONFIG_INVALID", _case_cash_only_banked_pop_opening_row_without_a_currency),
+    ("E_POP_CLAIM_OPENING_INVALID", _case_pop_opening_row_amount_nan),
+    ("E_CUSTODIAN_CASH_SHORT", _case_issuer_opening_row_amount_nan),
 ]
 
 
@@ -1179,6 +1266,39 @@ def test_engine_requires_no_custodian_container_names(tmp_path):
         assert "settlement_deposit_container" not in source and "fee_deposit_container" not in source
 
 
+def test_a_rail_no_load_funding_can_reach_needs_no_load_funding_trigger(tmp_path):
+    """Spec 50 `E_LOAD_FUNDING_UNTRIGGERED` names a rail that can receive
+    `Load-Funding`. A card without a balance container rejects every Load
+    (`NO_BALANCE_CONTAINER`) before it reaches a rail, so the rail it binds
+    is not such a rail, also when a banked Pop links to the card."""
+    data = _one_pop()
+    _bank_pop(data, 10.0, 0.0, 0.2)
+    # A second rail whose load demand and load fee trigger on `Load` only.
+    second_rail, second_profile, plain_card = "prod_second_rail", "second_rail_pipeline", ISSUER[1] + "_plain"
+    profile = copy.deepcopy(_profile(data, "funding_rail_pipeline"))
+    profile["pipeline_profile_id"] = second_profile
+    data["pipeline"]["pipeline_profiles"].append(profile)
+    _demand_cfg(data, second_profile, "sd_load_pop_to_rail")["trigger_ids"] = ["Load"]
+    fee = _profile(data, second_profile)["fee_sequences"][0]["fees"][0]
+    assert fee["fee_id"] == "fee_funding_rail_load"
+    fee["trigger_ids"] = ["Load"]
+    rail = yamlio.load(yamlio.dump(_product(data, *RAIL)).replace(RAIL[1], second_rail))
+    rail["pipeline_profile_id"] = second_profile
+    _vendor(data, RAIL[0])["products"].append(rail)
+    # A second card of the issuer, on that rail, without a balance container.
+    card = yamlio.load(yamlio.dump(_product(data, *ISSUER)).replace(ISSUER[1], plain_card))
+    del card["balance_container_ref"]
+    card["pipeline_role_bindings"]["entity_roles"]["funding_rail_product"] = {"product_id": second_rail}
+    card["pipeline_role_bindings"]["value_container_balances"] = []
+    _vendor(data, ISSUER[0])["products"].append(card)
+    _pop(data)["product_links"].append(dict(_link(data), product_id=plain_card, opening_balance=0.0))
+    cfg, warnings = load_config(_write(tmp_path, data, "plain_card.yaml"))
+    assert any(w.code == "W_INSTRUMENT_NO_BALANCE_CONTAINER" and plain_card in w.message for w in warnings)
+    # The same rail behind a card that holds balances can receive it.
+    card["balance_container_ref"] = _product(data, *ISSUER)["balance_container_ref"]
+    assert _error_code(tmp_path, data) == "E_LOAD_FUNDING_UNTRIGGERED"
+
+
 # ================================================================ review of the first delivery
 #
 # Each test below pins a defect found in the review of the first delivery of
@@ -1212,9 +1332,9 @@ def _assert_resolutions_name_an_emitted_transfer(events: list[dict]) -> None:
     for r in _events(events, "settlement_resolution_event"):
         if r["final_status"] == "paid":
             assert r["transfer_ids"] == legs_of[r["invoice_id"]], r["invoice_id"]
-            assert r["transfer_id"] == r["transfer_ids"][0]
         else:
-            assert r["transfer_id"] is None and r["transfer_ids"] == []
+            assert r["transfer_ids"] == []
+        assert "transfer_id" not in r, "the singular id is retired (spec 52)"
 
 
 @pytest.mark.asyncio
@@ -1263,7 +1383,10 @@ async def test_a_two_stock_payment_emits_legs_that_add_up_and_the_resolution_nam
                          settlement_demand_id="sd_load_pop_to_rail")[0]
     legs = _payment_legs(events, "sd_load_pop_to_rail", tick=1)
     assert len(legs) == 2
-    assert legs[0]["transfer_id"] == resolution["transfer_id"]
+    # Spec 52 §Money storage: claim first, then `pop_cash`.
+    assert resolution["transfer_ids"] == [t["transfer_id"] for t in legs]
+    assert [(t["source_container_ref"], t["source_holder_id"], t["source_claim_ref"]) for t in legs] == [
+        (DEPOSITS, "pop_main", "own_funds"), (POP_CASH, None, None)]
     assert legs[1]["transfer_id"] != legs[0]["transfer_id"]
     assert sum(_amount(t["amount"]) for t in legs) == pytest.approx(_amount(resolution["settled_amount"]), abs=1e-9)
     _assert_resolutions_name_an_emitted_transfer(events)
@@ -1824,11 +1947,26 @@ async def test_cash_behind_a_row_moves_in_an_event_of_its_own(tmp_path):
     rail_leg, = _payment_legs(events, "sd_load_rail_to_issuer", tick=1)
     cash, = _backing(events, rail_leg)
     assert sides(cash) == (None, bank_cash, amt)
+
+    def ends(t):
+        return ((t["source_holder_id"], t["source_claim_ref"]),
+                (t["destination_holder_id"], t["destination_claim_ref"]))
+
+    # Spec 52 §Money storage: an end that is a holder row names the row.
+    assert ends(pop_leg) == (("pop_main", "own_funds"), (None, None))
+    assert ends(rail_leg) == ((None, None), (ISSUER[1], "settlement"))
+    assert (rail_leg["destination_product_id"], rail_leg["destination_agent_id"]) == BANK[::-1]
     # The issuer credits the card: cash moves from the correspondent to the
     # issuer's customer-funds cash.
     credit, = _legs(events, tick=1, trigger_id="sd_load_rail_to_issuer")
     cash, = _backing(events, credit)
     assert sides(cash) == (bank_cash, customer_cash, amt)
+    # The settlement claim to the cardholder's row: a holder and no claim ref.
+    assert ends(credit) == ((ISSUER[1], "settlement"), ("pop_main", None))
+    assert (credit["source_product_id"], credit["source_agent_id"]) == BANK[::-1]
+    for backing in _events(events, "value_transfer_event", tick=1):
+        if backing["backing_of_transfer_id"] is not None:
+            assert ends(backing) == ((None, None), (None, None))
     assert (cash["destination_product_id"], cash["destination_agent_id"]) == ISSUER[::-1]
     # A resolution names the legs of its payment, not the cash behind them.
     for r in _events(events, "settlement_resolution_event", tick=1):
@@ -1937,23 +2075,30 @@ async def test_non_payment_on_a_banked_load_is_per_pop(tmp_path):
     assert (penalty["creditor_agent_id"], penalty["debtor_agent_id"], penalty["payer_agent_id"],
             penalty["payer_product_id"], _amount(penalty["amount"])) == (RAIL[0], "pop_main", "pop_main", None, 25.0)
     assert rail_product.disabled_counterparties == ["pop_main"]
-    # Tick 2: the penalty is paid from the Pop's own cash; the banked Load
-    # is refused at the rail for that Pop; the bank itself is not disabled.
+    # Tick 2: the Pop's money is back at its bank. Its banked Load is refused
+    # at the rail, for that Pop and not for the bank. Then the pass pays the
+    # overdue load and the penalty, both from the Pop's own funds, claim
+    # first, and the rail lifts its gate.
+    vault.current_balance += 100000.0
+    claim_row.current_balance = 100000.0
+    assert not rail_product.is_tx_disabled(BANK[0])
     events = await _run_ticks(eng)
+    refused = _outcomes(events, "Load", tick=2)
+    assert len(refused) == 1 and _amount(refused[0]["successful_total_amount"]) == 0.0
+    assert "COUNTERPARTY_TX_DISABLED" in refused[0]["reason_code"]
     paid = [r for r in _events(events, "settlement_resolution_event") if r["fee_id"] == "fee_rail_late_load"]
     assert [r["final_status"] for r in paid] == ["paid"]
     leg, = [t for t in _legs(events) if t["trigger_id"] == penalty["invoice_id"]]
-    assert (leg["source_product_id"], leg["source_container_ref"], _amount(leg["amount"])) == ("pop_main", POP_CASH, 25.0)
-    assert pop.cash_in_hand == pytest.approx(10000.0 - 25.0, abs=0.01)
-    assert all(o["status"] != "success" and "COUNTERPARTY_TX_DISABLED" in o["reason_code"]
-               for o in _outcomes(events, "Load", tick=2))
-    assert not rail_product.is_tx_disabled(BANK[0])
-    # The Pop's funds return: the overdue load is paid and the gate lifts.
-    vault.current_balance += 40025.0
-    claim_row.current_balance = 40025.0
-    events = await _run_ticks(eng)
+    assert (leg["source_product_id"], leg["source_container_ref"], leg["source_holder_id"],
+            leg["source_claim_ref"], _amount(leg["amount"])) == (BANK[1], DEPOSITS, "pop_main", "own_funds", 25.0)
+    # The rail receives it in the cash container it uses for fee receipts.
+    fee_receipts = executor._resolve_creditor_destination(RAIL[0], RAIL[1], "fee", "USD").parts[0]
+    assert (leg["destination_product_id"], leg["destination_container_ref"]) == (
+        fee_receipts.product_id, fee_receipts.container_ref) == (RAIL[1], RAIL_VAULT)
     load = _events(events, "settlement_resolution_event", settlement_demand_id="sd_load_pop_to_rail")
     assert [r["final_status"] for r in load] == ["paid"]
+    assert pop.bank_claim == pytest.approx(100000.0 - 50000.0 - 25.0, abs=0.01)
+    assert pop.cash_in_hand == 10000.0, "the claim covered both: cash is untouched"
     assert rail_product.disabled_counterparties == []
     assert _row(eng) == pytest.approx(50000.0, abs=0.01)
     _bank_is_whole(eng)
@@ -2002,6 +2147,14 @@ async def test_paying_the_overdue_aggregate_passes_the_gate_it_closed(tmp_path, 
                                  settlement_demand_id="sd_bank_load_charge")[0]["amount"])
     assert charge_due > 0
     assert bank_product.disabled_counterparties == ["pop_main"]
+    # Only the overdue invoice of that contract passes the gate it closed.
+    overdue = next(p for p in executor._open_payables.values()
+                   if p.settlement_demand_id == "sd_bank_load_charge")
+    claim_part = executor._pop_claims["pop_main"]
+    assert executor._custodian_gate_reason(claim_part) == "COUNTERPARTY_TX_DISABLED"
+    assert executor._custodian_gate_reason(claim_part, overdue) is None
+    not_yet_due = dataclasses.replace(overdue, payment_due_date=overdue.payment_due_date + timedelta(days=5))
+    assert executor._custodian_gate_reason(claim_part, not_yet_due) == "COUNTERPARTY_TX_DISABLED"
     # The money is back, at the bank that has blocked the Pop.
     vault.current_balance += 100000.0
     claim_row.current_balance = 100000.0
@@ -2052,6 +2205,16 @@ async def test_default_world_with_low_income_never_fails_a_claim_then_cash_payme
         events = await _run_ticks(eng, 120)
     resolutions = _events(events, "settlement_resolution_event")
     assert [r["invoice_id"] for r in resolutions if r["final_status"] != "paid"] == []
+    # Every paid resolution names the transfers that paid it, a zero-amount
+    # invoice included (one zero transfer, and no cash behind it).
+    _assert_resolutions_name_an_emitted_transfer(events)
+    assert all(r["transfer_ids"] for r in resolutions)
+    zero = [r for r in resolutions if _amount(r["settled_amount"]) == 0.0]
+    assert zero, "the default world invoices a month with no card issued"
+    for r in zero:
+        leg, = [t for t in _legs(events) if t["transfer_id"] in r["transfer_ids"]]
+        assert _amount(leg["amount"]) == 0.0 and leg["status"] == "executed"
+        assert _backing(events, leg) == []
     two_stock = [r for r in resolutions if len(r["transfer_ids"]) == 2]
     assert len(two_stock) > 50, "the scenario does pay from claim and cash together"
     assert _events(events, "operator_message_event") == []
@@ -2060,6 +2223,207 @@ async def test_default_world_with_low_income_never_fails_a_claim_then_cash_payme
         legs = [by_id[i] for i in r["transfer_ids"]]
         assert [t["source_container_ref"] for t in legs][1] == POP_CASH
         assert sum(_amount(t["amount"]) for t in legs) == pytest.approx(_amount(r["settled_amount"]), abs=1e-9)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["closed", "non_operational", "counterparty_disabled"])
+async def test_a_banked_load_fails_with_the_bank_even_when_the_claim_is_empty(tmp_path, how):
+    """Decision 67: a banked `Load` is the bank's instruction. It fails whole
+    when the bank cannot act, also when the Pop's claim holds nothing and its
+    cash alone would cover the load."""
+    data = _one_pop()
+    _bank_pop(data, opening=10.0, income=0.0, cash_share=1.0)      # all 100,000 in cash
+    eng = _engine_for(_write(tmp_path, data))
+    pop = _pop_agent(eng)
+    assert pop.bank_claim == 0.0 and pop.cash_in_hand == 100000.0
+    executor = eng._pipeline_executor
+    bank_vendor = eng.model.vendors[BANK[0]]
+    bank_product = bank_vendor.products[BANK[1]]
+    original = executor.run_post_adjudication
+
+    def shut(tick_id, simulation_date):
+        if how == "closed":
+            bank_product.accepting_transact = False
+        elif how == "non_operational":
+            bank_vendor.operational = False
+        else:
+            bank_product.disable_tx("pop_main")
+        return original(tick_id=tick_id, simulation_date=simulation_date)
+
+    executor.run_post_adjudication = shut
+    events = await _run_ticks(eng)
+    executor.run_post_adjudication = original
+    assert _amount(_outcomes(events, "Load", tick=1)[0]["successful_total_amount"]) == 50000.0
+    assert _unpaid(events) == [("sd_load_pop_to_rail", "failed")]
+    assert _payment_legs(events, "sd_load_pop_to_rail", tick=1) == []
+    assert pop.cash_in_hand == 100000.0 and _store(eng).balance(RAIL[1], RAIL_VAULT) == 0.0
+    message, = _events(events, "operator_message_event")
+    reason = {"closed": "TRANSACT_CLOSED", "non_operational": "VENDOR_NOT_OPERATIONAL",
+              "counterparty_disabled": "COUNTERPARTY_TX_DISABLED"}[how]
+    assert message["message_type"] == "insufficient_funds" and reason in message["body"]
+    # The bank acts again: the same invoice is paid, from cash.
+    bank_product.accepting_transact = True
+    bank_vendor.operational = True
+    bank_product.enable_tx("pop_main")
+    refused_invoice = _events(events, "settlement_resolution_event", tick=1,
+                              settlement_demand_id="sd_load_pop_to_rail")[0]["invoice_id"]
+    events = await _run_ticks(eng)
+    late, = [t for t in _payment_legs(events, "sd_load_pop_to_rail", tick=2)
+             if t["trigger_id"] == refused_invoice]
+    assert (late["source_container_ref"], _amount(late["amount"])) == (POP_CASH, 50000.0)
+    assert _unpaid(events) == [] and _row(eng) >= 50000.0
+
+
+@pytest.mark.asyncio
+async def test_a_correspondent_that_disabled_the_issuer_refuses_its_claim(tmp_path):
+    """The counterparty of an issuer's claim is the holding instrument and the
+    vendor that owns it. `DisableTx(bank, issuer)` names the vendor: the
+    credit to the issuer's settlement claim is refused until `EnableTx`."""
+    data = _one_pop()
+    _own_funds(data, 5.0, 0.0)
+    eng = _engine_for(_write(tmp_path, data))
+    assert (await eng.submit_command(_cmd("DisableTx", BANK, ISSUER[0]))).accepted
+    events = await _run_ticks(eng)
+    assert _unpaid(events) == [("sd_load_rail_to_issuer", "failed")]
+    message, = _events(events, "operator_message_event")
+    assert "COUNTERPARTY_TX_DISABLED" in message["body"] and _row(eng) == 0.0
+    assert (await eng.submit_command(_cmd("EnableTx", BANK, ISSUER[0], command_id="c2"))).accepted
+    events = await _run_ticks(eng)
+    assert _unpaid(events) == [] and _row(eng) == pytest.approx(50000.0, abs=0.01)
+    _bank_is_whole(eng)
+
+
+@pytest.mark.asyncio
+async def test_a_backlog_paid_when_the_correspondent_reopens_is_not_a_cycle(tmp_path):
+    """The Pop loads on every tick while the correspondent is closed, so the
+    rail's payments to the issuer pile up. On the reopening tick the pass
+    pays the backlog and, a round later, today's payment of the same demand
+    id. Those are different chains: no `settlement_cycle_detected`, and
+    every payment is made (spec 33 §Money storage: a refused movement is
+    retried under the settlement retry rule)."""
+    data = _one_pop(loads_per_month=15)
+    _own_funds(data, 50.0, 0.0)
+    eng = _engine_for(_write(tmp_path, data))
+    assert (await eng.submit_command(_cmd("CloseTransacting", BANK))).accepted
+    events = await _run_ticks(eng, 2)
+    backlog = [r for r in _events(events, "settlement_resolution_event",
+                                  settlement_demand_id="sd_load_rail_to_issuer")]
+    assert len({r["invoice_id"] for r in backlog}) == 2 and {r["final_status"] for r in backlog} == {"failed"}
+    assert (await eng.submit_command(_cmd("OpenTransacting", BANK, command_id="c2"))).accepted
+    events = await _run_ticks(eng)
+    paid = [r for r in _events(events, "settlement_resolution_event", tick=3,
+                               settlement_demand_id="sd_load_rail_to_issuer")]
+    assert [r["final_status"] for r in paid] == ["paid", "paid", "paid"]
+    assert len({r["invoice_id"] for r in paid}) == 3
+    assert [m["message_type"] for m in _events(events, "operator_message_event")
+            if m["severity"] != "info"] == []
+    assert _store(eng).balance(RAIL[1], RAIL_VAULT) == pytest.approx(0.0, abs=0.01)
+    loaded = sum(_amount(r["settled_amount"]) for r in paid)
+    assert _row(eng) == pytest.approx(loaded, abs=0.01)
+    _bank_is_whole(eng)
+
+
+@pytest.mark.asyncio
+async def test_a_refused_payment_is_retried_in_a_later_round_once_the_custodian_can_act(tmp_path):
+    """Spec 33 §Money storage: a claim movement a custodian refused is
+    retried "in a later round of the same pass when the custodian can act
+    again". A banked Load is refused on the bank's gate while the Pop's
+    payment to `MAL` is made in round 1; the gate opens before round 2. The
+    Pop's funds did not rise, so only the open gate brings the retry."""
+    data = _one_pop(daily_active=0.4)
+    _bank_pop(data, opening=10.0, income=0.0, cash_share=1.0)
+    _pop(data)["daily_transact_amount"] = 1.0
+    eng = _engine_for(_write(tmp_path, data))
+    executor = eng._pipeline_executor
+    bank_product = eng.model.vendors[BANK[0]].products[BANK[1]]
+    original_pass = executor.run_post_adjudication
+
+    def shut(tick_id, simulation_date):
+        bank_product.accepting_transact = False
+        return original_pass(tick_id=tick_id, simulation_date=simulation_date)
+
+    executor.run_post_adjudication = shut
+    events = await _run_ticks(eng)                          # tick 1: the Load's payment waits
+    executor.run_post_adjudication = original_pass
+    assert ("sd_load_pop_to_rail", "failed") in _unpaid(events)
+    original = executor._attempt_autopay
+    rounds, seen = [], []
+
+    def autopay(tick_id, simulation_date):
+        rounds.append(tick_id)
+        if len(rounds) == 2:                                # before round 2
+            bank_product.accepting_transact = True
+            seen.extend((p.settlement_demand_id, p.failed_on_gate, executor._source_balance_rose(p))
+                        for p in executor._open_payables.values()
+                        if p.failed_in_pass and not p.resolved)
+        return original(tick_id, simulation_date)
+
+    executor._attempt_autopay = autopay
+    events = await _run_ticks(eng)
+    executor._attempt_autopay = original
+    assert seen == [("sd_load_pop_to_rail", True, False)], "refused on the gate; its source has not risen"
+    load = [r["final_status"] for r in _events(events, "settlement_resolution_event", tick=2,
+                                               settlement_demand_id="sd_load_pop_to_rail")]
+    assert load == ["failed", "paid"], "refused in round 1, made in round 2"
+    assert not any(m["message_type"] == "settlement_cycle_detected"
+                   for m in _events(events, "operator_message_event"))
+    assert _row(eng) == pytest.approx(50000.0, abs=0.01)
+    _bank_is_whole(eng)
+
+
+@pytest.mark.asyncio
+async def test_a_waiting_transfer_runs_in_the_pass_when_the_custodian_reopens_after_tick_start(tmp_path):
+    """The same rule for an asset transfer: still refused at the start of the
+    tick, it runs in the settlement pass of that tick once the gate is open."""
+    data = _one_pop(opening_balance=40000.0, loads_per_month=0, daily_active=0.4)
+    _pop(data)["daily_transact_amount"] = 1.0
+    _own_funds(data, 0.0, 0.0)
+    eng = _engine_for(_write(tmp_path, data))
+    executor = eng._pipeline_executor
+    bank_product = eng.model.vendors[BANK[0]].products[BANK[1]]
+    await _run_ticks(eng)
+    assert (await eng.submit_command(_cmd("CloseTransacting", BANK))).accepted
+    events = await _run_ticks(eng)                          # tick 2: the clearing waits
+    waiting = len(executor._pending_transfers)
+    assert waiting > 0
+    original = executor.run_post_adjudication
+
+    def reopen(tick_id, simulation_date):
+        bank_product.accepting_transact = True
+        return original(tick_id=tick_id, simulation_date=simulation_date)
+
+    executor.run_post_adjudication = reopen
+    events = await _run_ticks(eng)                          # tick 3
+    executor.run_post_adjudication = original
+    assert executor._pending_transfers == []
+    statuses = [t["status"] for t in _legs(events, tick=3, trigger_id="Purchase-Clearing-Issuer")]
+    # Today's clearings were refused in `Transact()`, while the bank was
+    # still closed; they and yesterday's all run in the pass.
+    assert statuses.count("executed") == 2 * waiting and statuses.count("failed") == waiting
+    _bank_is_whole(eng)
+
+
+@pytest.mark.asyncio
+async def test_two_stock_legs_add_up_on_the_wire_at_three_decimal_places(tmp_path):
+    """The emitted amounts are at `amount_scale_dp`: with 3 places and a
+    claim that holds a fraction of the smallest unit, the two legs still add
+    up to the settled amount as emitted."""
+    data = _one_pop()
+    data["simulation"]["amount_scale_dp"] = 3
+    _bank_pop(data, opening=10.0, income=0.0, cash_share=0.60)
+    eng = _engine_for(_write(tmp_path, data))
+    store = _store(eng)
+    claim_row = store.get(BANK[1], DEPOSITS, holder_id="pop_main", claim_ref="own_funds")
+    store.get(BANK[1], VAULT).current_balance -= claim_row.current_balance - 12345.67849
+    claim_row.current_balance = 12345.67849
+    events = await _run_ticks(eng)
+    resolution, = _events(events, "settlement_resolution_event", tick=1,
+                          settlement_demand_id="sd_load_pop_to_rail")
+    legs = _payment_legs(events, "sd_load_pop_to_rail", tick=1)
+    assert [t["amount"]["amount"] for t in legs] == ["12345.678", "37654.322"]
+    assert resolution["settled_amount"]["amount"] == "50000.000"
+    assert resolution["transfer_ids"] == [t["transfer_id"] for t in legs]
+    assert _claim(eng, "pop_main", "own_funds") == 0.0, "the claim gave all it held"
 
 
 # ================================================================ criterion 14

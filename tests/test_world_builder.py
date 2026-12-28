@@ -1105,6 +1105,66 @@ def test_claim_end_that_resolves_to_no_custodian_is_an_unresolved_ref() -> None:
     assert all(f"{vid}/{issuer['product_id']}" not in e.attrs["holder_instances"] for e in remaining)
 
 
+def _non_string_pop_custodian(cfg: dict, bad_vendor, bad_product) -> None:
+    pop = next(p for p in cfg["world"]["pops"] if (p.get("own_funds") or {}).get("custodian_product"))
+    pop["own_funds"]["custodian_product"] = {"vendor_id": bad_vendor, "product_id": bad_product}
+
+
+def _non_string_claims(cfg: dict, bad_vendor, bad_product) -> None:
+    for _, product in _products(cfg):
+        for claim in product.get("claims") or []:
+            claim["custodian_role"], claim["claim_ref"] = bad_vendor, bad_product
+
+
+def _non_string_opening_rows(cfg: dict, bad_vendor, bad_product) -> None:
+    for _, product in _products(cfg):
+        for row in product.get("deposit_opening_balances") or []:
+            row["holder_id"], row["claim_ref"] = bad_vendor, bad_product
+
+
+def _non_string_claim_ends(cfg: dict, bad_vendor, bad_product) -> None:
+    for profile in cfg["pipeline"]["pipeline_profiles"]:
+        for rule in profile.get("asset_transfer_rules") or []:
+            for key in ("source_claim", "destination_claim"):
+                if rule.get(key):
+                    rule[key] = {"custodian_role": bad_vendor, "claim_ref": bad_product}
+        for policy in profile.get("settlement_payment_policies") or []:
+            if policy.get("source_claim"):
+                policy["source_claim"] = {"custodian_role": bad_vendor, "claim_ref": bad_product}
+        for entry in profile.get("ledger_value_container_map") or []:
+            if entry.get("claim_ref"):
+                entry["custodian_role"], entry["claim_ref"] = bad_vendor, bad_product
+
+
+@pytest.mark.parametrize("mutate", [
+    _non_string_pop_custodian, _non_string_claims, _non_string_opening_rows, _non_string_claim_ends,
+], ids=lambda m: m.__name__)
+def test_analyze_reports_money_storage_ids_that_are_not_strings(mutate) -> None:
+    """A list or a mapping where an id belongs is an authoring error the
+    report carries; the money-storage passes of the graph do not raise on it
+    (spec 74 §Failure behavior: a degraded view, not an exception)."""
+    cfg = yamlio.load(V3_RUNTIME_EXAMPLE.read_text(encoding="utf-8"))
+    mutate(cfg, ["a"], {"b": 1})
+    rep = analyze_yaml_string(yamlio.dump(cfg))
+    assert rep.valid is False and rep.errors
+    assert rep.nodes and rep.pipeline_views
+    if mutate is _non_string_pop_custodian:
+        pop = next(p for p in cfg["world"]["pops"] if (p.get("own_funds") or {}).get("custodian_product"))
+        node = f"pop:{pop['pop_id']}"
+        assert not [e for e in rep.edges if e.kind == "holds_claim_at" and e.source == node]
+        assert [d.node_id for d in rep.unresolved_refs if d.code == "E_CUSTODIAN_INVALID"] == [node]
+
+
+@pytest.mark.parametrize("bad", [7, 1.5, True, "x"])
+def test_analyze_reports_claims_that_are_not_a_list(bad) -> None:
+    """The same for `claims` authored as a scalar: a report, not an exception."""
+    cfg = yamlio.load(V3_RUNTIME_EXAMPLE.read_text(encoding="utf-8"))
+    product = next(p for v in cfg["world"]["vendor_agents"] for p in v["products"] if p.get("claims"))
+    product["claims"] = bad
+    rep = analyze_yaml_string(yamlio.dump(cfg))
+    assert rep.valid is False and rep.errors and rep.nodes
+
+
 _TWO_CUSTODIANS = """
 world:
   vendor_agents:
