@@ -264,6 +264,9 @@ These codes must be returned exactly as written. Do not rename or add prefixes.
 | `E_LOAD_FUNDING_UNFORWARDED` | a `CustodianProduct` profile does not forward `Load` as `Load-Funding` to the instrument's funding rail |
 | `E_CUSTOMER_FUNDS_CASH_MISSING` | an issuer instrument has a balance container and its profile does not declare `customer_funds_cash_container` |
 | `E_CUSTODIAN_DEPOSIT_CONTAINER_INVALID` | a `CustodianProduct` profile does not declare exactly one context-scoped deposit container |
+| `E_CUSTODIAN_CASH_MISSING` | a `CustodianProduct` profile does not declare a cash container, or that container is context-scoped |
+| `E_POP_CLAIM_OPENING_INVALID` | a banked Pop with `cash_share` below `1` has no matching custodian opening row, or that row's amount or currency is wrong |
+| `E_LOAD_FUNDING_UNTRIGGERED` | a rail that can receive `Load-Funding` does not trigger `sd_load_pop_to_rail` or `fee_funding_rail_load` on `Load-Funding` |
 | `E_NETTING_INVALID` | `settlement_demands[].netting` is present and not a boolean |
 | `E_NON_PAYMENT_EVENT_TYPE_INVALID` | a sequence step's `event_type` is missing or not `warning` / `penalty` / `disable_tx` |
 | `E_NON_PAYMENT_STEP_INVALID` | a step is missing `text`, has a bad date policy or offset, or has `overdue_amount` not above zero |

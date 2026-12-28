@@ -109,6 +109,22 @@ ADR-0007 already parked this topic: money storage, container types, corresponden
 56. **A Pop's `claim_ref` is `own_funds.claim_ref`**, default `own_funds`. The Pop authors no profile.
 57. **Opening claim rows on the custodian carry `holder_id`, `claim_ref`, `opening_amount` and `currency`.**
 
+### Rulings after the first implementation review (2026-12-28)
+
+58. **A claim-then-cash payment uses internal float amounts.** The claim leg is `min(unreserved claim, amount due)`. The cash leg is the remainder. The two legs sum to the amount due. Flooring the claim leg so that a missing emission unit is asked of cash is a defect.
+59. **On a funding rail, the counterparty of `Load-Funding` is the Pop of the intent**, the same as `Load`. `DisableTx` on the rail for that Pop stops the banked Load.
+60. **A creditor credit names the creditor product of the demand.** When one vendor owns two instruments, each instrument's `settlement_claim_ref` is credited on its own.
+61. **Reservation of an unpaid banked Load is keyed by the Pop of the demand**, including when the custodian and the rail share a vendor.
+62. **`E_CORRESPONDENT_UNBOUND` is reported even when claim refs are also invalid.** `claim_ref` uniqueness is per custodian and holder. `load_payer` is allowed only as `sd_load_pop_to_rail.debtor_role`. `ctx.holder` is allowed only in a `path_pattern`. An opening row keeps its `currency`.
+63. **Every claim movement needs the custodian able to act**, including an asset-transfer claim end and a creditor credit. If the custodian cannot act, the movement fails, stocks stay, and the existing retry rule applies. A rail payment to an issuer is not `paid` when the correspondent cannot credit the settlement claim.
+64. **A banked Pop opens with the custodian row for `(pop_id, claim_ref)`.** When `cash_share` is below `1`, that row is required and its `opening_amount` equals the non-cash share of `opening_amount × pop_count`.
+65. **For `sd_load_pop_to_rail`, the non-payment debtor is the Pop of the demand**, even when `load_payer` resolved to the custodian. The aggregate, `disable_tx` and penalty are per Pop. The penalty is paid from that Pop's own funds.
+66. **A payment that settles the overdue aggregate of a `disable_tx` is accepted even when that gate is closed**, so paying can lift the gate. Other services of that product stay refused for that counterparty.
+67. **`F` counts a claim only when the custodian can pay from it.** When the custodian is closed, Pop cash remains payable for `MAL` and other own-funds payments. A banked `Load` still fails entirely when the bank is closed.
+68. **Wire identity of a claim is `holder_id` and `claim_ref`.** A two-stock payment emits one `settlement_resolution_event` and one transfer event per cash leg; the resolution names those transfer ids. Backing-cash movements emit transfer events. A custodian refusal uses the existing gate or payment-failure messages.
+69. **A `CustodianProduct` profile declares a cash container.** A rail that can receive `Load-Funding` triggers `sd_load_pop_to_rail` and `fee_funding_rail_load` on `Load-Funding`.
+70. **`deposit_opening_balances[]` is authored on the custodian product**, beside `pipeline_role_bindings`.
+
 ### Out of scope
 
 - Non-payment consequences (ADR-0007).
@@ -140,3 +156,4 @@ None.
 | 2 | Numbered-spec update and first-delivery handoff | Architect | Closed 2026-12-27: chapters updated; handoff `92-money-storage-handoff.md` ready |
 | 3 | Implementation against handoff `92` | Claude | Stopped 2026-12-27: clarification requested. Decisions 37–52 answer it. Handoff `92` remains the implementation contract. |
 | 4 | Claim naming | Project owner | Closed 2026-12-27: custodian names its containers; claim key is holder plus the holder's `claim_ref` (decisions 53–57). |
+| 5 | First implementation review | Architect | Closed 2026-12-28: defects stay defects; silent points ruled as decisions 58–70. |

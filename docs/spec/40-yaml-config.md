@@ -687,9 +687,10 @@ A role reference may be a context reference instead of a key of `entity_roles`:
 - `ctx.upstream`
 - `ctx.origin`
 - `ctx.pop` - Stage 5. Allowed as settlement `creditor_role` or `debtor_role`. Resolves to the Pop of the intent or of the demand.
-- `load_payer` - ADR-0008. Allowed as `sd_load_pop_to_rail.debtor_role`. Resolves to `ctx.origin` when that origin is a `CustodianProduct`, and to `ctx.pop` otherwise.
+- `load_payer` - ADR-0008. Allowed only as `sd_load_pop_to_rail.debtor_role`. Resolves to `ctx.origin` when that origin is a `CustodianProduct`, and to `ctx.pop` otherwise.
+- `ctx.holder` - ADR-0008. Allowed only as a `{...}` placeholder of `path_pattern`.
 
-Allowed in: `destinations[].destination_role`, fee `beneficiary_role` / `beneficiary_product_role` / `payer_role`, settlement-demand `creditor_role` / `debtor_role`, `source_claim.custodian_role`, `destination_claim.custodian_role`, and `{...}` placeholders of `path_pattern`.
+Allowed in: `destinations[].destination_role`, fee `beneficiary_role` / `beneficiary_product_role` / `payer_role`, settlement-demand `creditor_role` / `debtor_role`, `source_claim.custodian_role`, `destination_claim.custodian_role`, and `{...}` placeholders of `path_pattern`. `load_payer` and `ctx.holder` keep the narrower allowances above.
 
 - Keys of `entity_roles` must not begin with `ctx.`.
 - Context references are not declared in `pipeline_role_bindings`; they resolve from the intent.
@@ -1254,7 +1255,7 @@ This section replaces the Stage 3 path placeholder `{ctx.pop}`, the Stage 3 and 
 
 - `product_class` `CustodianProduct` is allowed. The custodian profile declares:
   - a cash container that holds the backing cash,
-  - one or more context-scoped deposit containers whose paths contain `{ctx.holder}`,
+  - exactly one context-scoped deposit container whose path contains `{ctx.holder}`,
   - payment policies sourced from that cash.
 - The custodian names its own containers. Those names are unique within the custodian profile. The engine does not require purpose names such as `settlement_deposit_container` or `fee_deposit_container`. A `CustodianProduct` declares exactly one context-scoped deposit container. The shipped example uses cash container `custodian_cash_container` and deposit container `deposit_container`.
 - `value_container_construction[].path_pattern` may contain `{ctx.holder}`. `{ctx.pop}` in a path pattern is retired.
@@ -1271,7 +1272,10 @@ This section replaces the Stage 3 path placeholder `{ctx.pop}`, the Stage 3 and 
 - The holder of an issuer claim is the issuer instrument `product_id`.
 - A payment policy that pays a claim authors `source_claim` (`object`: `custodian_role`, `claim_ref`) and omits `source_container_ref`. `custodian_role` resolves to a `CustodianProduct`. The claim paid is the paying holder's row for that `claim_ref`.
 - An asset-transfer rule may name `source_claim` or `destination_claim` with the same shape. The holder is the product that owns the rule.
-- Claim opening rows are authored on the custodian product as `deposit_opening_balances[]`: `holder_id`, `claim_ref`, `opening_amount`, `currency`. Correspondent cash opening is authored on the custodian cash container in `value_container_balances` and must be at least the sum of those rows.
+- Claim opening rows are authored on the custodian product as `deposit_opening_balances[]`, beside `pipeline_role_bindings`: `holder_id`, `claim_ref`, `opening_amount`, `currency`. Correspondent cash opening is authored on the custodian cash container in `value_container_balances` and must be at least the sum of those rows.
+- A `CustodianProduct` profile declares a cash container.
+- When a Pop binds a custodian and `cash_share` is below `1`, the custodian authors an opening row for `(pop_id, claim_ref)` whose `opening_amount` equals the non-cash share of `opening_amount × pop_count`.
+- A rail profile that can receive `Load-Funding` lists `Load-Funding` in the `trigger_ids` of `sd_load_pop_to_rail` and of `fee_funding_rail_load` when that fee is present.
 - Issuer vault openings for settlement and fees are retired in the shipped world. Shipped settlement claim opening stays `10000000.00`. Shipped fee claim opening stays `15000.00`. Issuer `customer_funds_cash_container` opens at the sum of `opening_balance` on links to that instrument.
 - `world.vendor_agents[].products[].deposit_opening_balances[]` is allowed only on a `CustodianProduct`.
 - The shipped default world includes vendor `vendor_proto_bank` and product `prod_proto_bank_deposits`. The engine does not require those ids. A world may replace them.
@@ -1347,15 +1351,15 @@ world:
               - container_ref: "custodian_cash_container"
                 opening_amount: 0.00
                 currency: "USD"
-            deposit_opening_balances:
-              - holder_id: "prod_prepaid_alpha"
-                claim_ref: "settlement"
-                opening_amount: 10000000.00
-                currency: "USD"
-              - holder_id: "prod_prepaid_alpha"
-                claim_ref: "fees"
-                opening_amount: 15000.00
-                currency: "USD"
+          deposit_opening_balances:
+            - holder_id: "prod_prepaid_alpha"
+              claim_ref: "settlement"
+              opening_amount: 10000000.00
+              currency: "USD"
+            - holder_id: "prod_prepaid_alpha"
+              claim_ref: "fees"
+              opening_amount: 15000.00
+              currency: "USD"
 
     - vendor_id: "vendor_alpha"
       products:

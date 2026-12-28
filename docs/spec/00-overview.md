@@ -126,7 +126,7 @@ _Still to add: MDR, interchange and other fee terms, with **`21-fee-economics.md
 - **`89-load-cadence-and-funds-share-handoff.md`** — Handoff for `loads_per_month` and `withdraws_per_month`, and for a default world that holds about 25% of wallet funds on the cards on the first day of month 2. Delivered 2026-12-27 (`52a9612`). ADR-0005 is closed. The owner confirmed load targets Alpha `200` and Beta `120`.
 - **`90-tui-section-layout-handoff.md`** — Handoff for TUI sub-tabs and scope selectors on World, Books and Accounts, and for detail panes on Obligations, Messages and Logs. Delivered 2026-12-27 (`05b800c`), with handoff `82`.
 - **`91-non-payment-consequences-handoff.md`** — Handoff for ADR-0007: creditor-authored warning, penalty and `disable_tx`, and TUI `DisableTx` / `EnableTx` against one counterparty. Delivered 2026-12-27 (`e97a0dc`). The owner ruled that only overdue invoices count in the unpaid aggregate.
-- **`92-money-storage-handoff.md`** — Handoff for ADR-0008: cash-in-hand and claims on a custodian, default bank, issuer cash at the correspondent. Ready. Clarified 2026-12-27 after the first implementation stop.
+- **`92-money-storage-handoff.md`** — Handoff for ADR-0008: cash-in-hand and claims on a custodian, default bank, issuer cash at the correspondent. Ready. Clarified 2026-12-28 after the first implementation review.
 - **`93-web-client-handoff.md`** — Handoff for ADR-0009: browser UI at TUI parity, served by the simulation server. Ready.
 
 ### Ideation notes (non-authoritative)
