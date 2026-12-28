@@ -132,7 +132,7 @@ Control commands and **ADR-0005**:
 
 ### Event history query (ADR-0006)
 
-**Binding:** required when handoff **`83`** (Stage 2 of **ADR-0006**) is delivered. What is recorded, and for how long: **`52-realtime-ui-protocol.md`** §Event history.
+**Binding:** required. Handoff **`83`** (Stage 2 of **ADR-0006**) is delivered. What is recorded, and for how long: **`52-realtime-ui-protocol.md`** §Event history.
 
 `GET /history/events` returns recorded stream events of the current world generation.
 

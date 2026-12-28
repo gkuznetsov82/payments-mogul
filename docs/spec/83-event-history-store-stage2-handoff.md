@@ -1,6 +1,6 @@
 # Event History Store Stage 2 Handoff
 
-**Status:** Delivered 2026-12-27 (`195b834`), except the `last_event_seq` rule clarified the same day. That clarification is ready for implementation with this handoff. Stage 1 of **ADR-0006** (`82`) was delivered on 2026-12-27 (`05b800c`), and Stage 1 of **ADR-0005** (`77`) is committed. The owner reviewed decisions 10–14 on 2026-12-25.
+**Status:** Delivered 2026-12-27 (`195b834`), with the `last_event_seq` clarification delivered the same day (`95f3f27`). The architect review accepted the delivery. Stage 1 of **ADR-0006** (`82`) was delivered on 2026-12-27 (`05b800c`), and Stage 1 of **ADR-0005** (`77`) is committed. The owner reviewed decisions 10–14 on 2026-12-25. The owner closed Stage 2 on 2026-12-27.
 **Binding level:** Process-binding handoff; behavior is governed by chapters `30`, `33`, `40`, `51`, `52` and `60`.
 
 ## Problem
@@ -124,10 +124,6 @@ Observations from reading `engine/` and `client/`, offered as orientation. They 
 
 If the specs conflict, or a criterion cannot be met without a behavior the specs do not describe, stop and return a clarification request that names the chapter and section. Do not resolve it in code.
 
-## Prompt for Claude
+## Delivery note
 
-Implement the `last_event_seq` clarification in `docs/spec/83-event-history-store-stage2-handoff.md`. Read `CLAUDE.md` and `52-realtime-ui-protocol.md` §Event history before changing code.
-
-`last_event_seq` is the `seq` of the last event emitted before the snapshot was built. It is `0` when this world generation has emitted nothing yet. `GET /snapshot` returns the same `last_event_seq` as the latest `state_snapshot` event. The snapshot embedded in `world_restarted` has `last_event_seq` `0` after a reload. Update the tests for criteria 2, 3 and 22. Do not start handoff `84`.
-
-Commit the work to `main` and push `origin/main`. If a criterion needs behavior these specs do not describe, stop and name the chapter and section.
+Stage 3 is handoff `84`. This handoff is closed.

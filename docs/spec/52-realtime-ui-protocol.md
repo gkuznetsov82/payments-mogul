@@ -228,7 +228,7 @@ Stages 2 and 3 were delivered on 2026-12-25 and their fields are required. Stage
 
 ### Event history (ADR-0006)
 
-**Binding:** required (**`72-adr/0006-bounded-client-history-and-server-event-history.md`**). The client rule applies now. The server rules apply when handoff **`83`** (Stage 2) is delivered. Endpoint: **`51-api-contract.md`** §Event history query. TUI behavior: **`60-screen-specs.md`** §TUI history window.
+**Binding:** required (**`72-adr/0006-bounded-client-history-and-server-event-history.md`**). The client rule and the server rules apply now. Stage 3 client use applies when handoff **`84`** is delivered. Endpoint: **`51-api-contract.md`** §Event history query. TUI behavior: **`60-screen-specs.md`** §TUI history window.
 
 #### Client rule (Stage 1)
 

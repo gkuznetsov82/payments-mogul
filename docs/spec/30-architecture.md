@@ -97,7 +97,7 @@ Modes differ by **what is stored after each tick**, not by different economic ru
 
 ### Event history store (ADR-0006)
 
-**Binding:** required when handoff **`83`** (Stage 2 of **ADR-0006**) is delivered.
+**Binding:** required. Handoff **`83`** (Stage 2 of **ADR-0006**) is delivered.
 
 - The detailed store is an **event history store**: one record per event emitted on the realtime stream, with its whole payload (**`52-realtime-ui-protocol.md`** §Event history).
 - It keeps the in-progress tick and the last `simulation.debug_history_max_ticks` committed ticks. Older records are removed at tick commit.

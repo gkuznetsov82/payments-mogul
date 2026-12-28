@@ -38,7 +38,7 @@ These belong in **base** or **scenario** config (exact shape is implementation-d
 - **`debug_history_max_ticks`** — **Hard cap** on the user-selectable **rolling window** length for **debug** detailed history. Must reject or clamp invalid values (**`33-transaction-pipeline.md`**).
 - Optional: **`debug_history_default_ticks`** — Suggested default when enabling debug mode.
 
-Until handoff **`83`** (Stage 2 of **ADR-0006**) is delivered, these `debug_history_*` keys are **validated/reserved**. From that delivery they are runtime-binding:
+Handoff **`83`** (Stage 2 of **ADR-0006**) is delivered. These `debug_history_*` keys are runtime-binding:
 
 - `debug_history_max_ticks` — number of committed ticks of stream events the server retains in its event history store (**`30-architecture.md`** §Event history store). It is also the largest history depth a client may hold.
 - `debug_history_default_ticks` — history depth a client uses when the operator sets none (**`60-screen-specs.md`** §TUI history window).

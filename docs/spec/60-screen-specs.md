@@ -185,7 +185,7 @@ This prototype UI remains text-first and does not require graphical chart render
 
 ## TUI history window (ADR-0006)
 
-**Binding:** required (**`72-adr/0006-bounded-client-history-and-server-event-history.md`**). Stage 1 rules apply now. Stage 2 and Stage 3 rules apply when their handoffs (**`83`**, **`84`**) are delivered. Protocol side: **`52-realtime-ui-protocol.md`** §Event history.
+**Binding:** required (**`72-adr/0006-bounded-client-history-and-server-event-history.md`**). Stage 1 and Stage 2 rules apply now. Stage 3 rules apply when handoff **`84`** is delivered. Protocol side: **`52-realtime-ui-protocol.md`** §Event history.
 
 ### What the client holds
 
@@ -227,7 +227,7 @@ This prototype UI remains text-first and does not require graphical chart render
 ### Stage 3 — history from the server
 
 - **State from the snapshot.** The Obligations list takes open obligations from `obligations[]`. Books totals come from `ledgers[]`, and Accounts movement totals from `containers[]`. The client no longer accumulates these from events.
-- **Fill on connect.** After the first connect and after every reconnect, the client fills its window from `GET /history/events` before it shows live events. No event appears twice and none is missing between the fill and the live stream.
+- **Fill on connect.** After the first connect and after every reconnect, the client fills its window from `GET /history/events` before it shows live events. No event appears twice and none is missing between the fill and the live stream. The join uses `seq` and `last_event_seq` as **`52-realtime-ui-protocol.md`** §Client use of history states.
 - **Older / Live.** Each of the Logs, Pipeline, Books and Accounts sections has two controls.
   - **Older** fetches the block of `N` ticks before the oldest tick held by that section and places it above. It is disabled, with a visible reason, when the server retains nothing older.
   - **Live** drops what **Older** fetched and returns the section to the window.
