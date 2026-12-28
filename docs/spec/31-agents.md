@@ -622,6 +622,41 @@ Additional Stage 5 config:
 - Paying the unpaid aggregate of the originating contract lifts a sequence `disable_tx` for that debtor. That aggregate counts only overdue invoices (spec `33`). `EnableTx` also lifts it. On a later tick, if the `disable_tx` step's time and amount conditions still hold, the sequence closes the gate again.
 - `MAL` is not addressable by `DisableTx` or `EnableTx`.
 
+## Money storage (ADR-0008, handoff `92`)
+
+**Binding** when handoff `92` is delivered. Decisions: **`72-adr/0008-money-storage.md`**. Pipeline mechanics: **`33-transaction-pipeline.md`**. Config: **`40-yaml-config.md`**.
+
+### Custody
+
+- Cash-in-hand is a container the holder keeps. An e-money claim is a balance kept at a named custodian. The holder reads the claim and keeps no second cash copy of it.
+- A `CustodianProduct` holds one deposit row per holder in a context-scoped container whose path contains `{ctx.holder}`.
+- An instrument balance remains a claim: holder the Pop, custodian the issuer. Its path uses `{ctx.holder}`.
+- A Pop's cash-in-hand is the built-in container `pop_cash`. The built-in vault `pop_own_funds` is retired.
+- Snapshot `own_funds` is cash plus the Pop's claims at its custodian. `F` is unreserved cash plus unreserved claims the Pop can pay from.
+
+### `GenericPop`
+
+- `own_funds.custodian_product` (`(vendor_id, product_id)`, optional) - the `CustodianProduct` that holds the Pop's claim. Omitted means the Pop holds cash only.
+- `own_funds.cash_share` (`float`, `0..1`, default `1` when no custodian is bound, otherwise required) - share of opening amount and of daily income that lands as cash. The rest lands as a claim.
+- Income still enters from outside the model. It is split by `cash_share`.
+- Payments from own funds draw the unreserved claim first, then unreserved cash.
+- When a custodian is bound, `Load` is addressed to that custodian product. The instrument stays in the intent context. The bank pays the funding rail. When no custodian is bound, `Load` is addressed to the rail and paid from cash.
+- A successful `Withdraw` credits the bank claim when a custodian is bound, and cash otherwise.
+- `MAL` absorption is paid from own funds by the same draw order.
+
+### `CustodianProduct`
+
+- Ordinary vendor product. Gates: vendor `operational`, product `accepting_transact`, and the per-counterparty gate of ADR-0007.
+- Accepts a Pop `Load` and pays the instrument's funding rail from that Pop's deposit row.
+- Holds issuer settlement and fee claims when an issuer binds it as `correspondent_product`.
+- A closed, non-operational or counterparty-disabled custodian fails the payment. The claim does not fall.
+- The shipped default bank is an ordinary vendor. The engine does not special-case its ids.
+
+### Issuer
+
+- Settlement cash and fee cash are claims at `correspondent_product`. Payment policies pay from those claims by instructing the correspondent.
+- The customer-funds credit still runs only when the rail has paid the issuer. The backing cash of that credit is the issuer's settlement claim.
+
 ---
 
 ## Person agents (player and NPCs)

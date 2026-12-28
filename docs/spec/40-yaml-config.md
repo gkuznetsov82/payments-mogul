@@ -90,7 +90,7 @@ This section locks a **minimal YAML contract** for the first runnable vertical s
 
 - `product_id` (`string`)
 - `product_label` (`string`)
-- `product_class` (`string`) - Allowed values: `GenericProduct`, `RetailPayment-Card-Prepaid`, `SinkProduct`, `SinkChannelProduct`.
+- `product_class` (`string`) - Allowed values: `GenericProduct`, `RetailPayment-Card-Prepaid`, `SinkProduct`, `SinkChannelProduct`, `CustodianProduct`.
 - `onboarding_friction` (`object`, optional for non-friction class):
   - `min` (`float`, `0..1`)
   - `max` (`float`, `0..1`, `>= min`)
@@ -1241,6 +1241,20 @@ All amounts in this fragment are placeholders. Calibration notes are in **`41-ba
 - The unpaid aggregate of a contract counts only unpaid payable invoices whose `payment_due_date` has been reached (spec `33`, ADR-0007 decision 18).
 - A penalty step's `fixed_amount.currency` must be the world's `money.default_currency` when that is set.
 - `penalty_fee_id` must not collide with a `fee_id` or `settlement_demand_id` in the same profile.
+
+### Money storage (ADR-0008)
+
+- `product_class` `CustodianProduct` is allowed. A custodian profile declares a context-scoped deposit container whose path contains `{ctx.holder}`, a cash container that holds the backing cash, and payment policies sourced from that cash.
+- `value_container_construction[].path_pattern` may contain `{ctx.holder}`. `{ctx.pop}` in a path pattern is retired.
+- `world.pops[].own_funds` additions:
+  - `custodian_product` (`object`, optional) - `vendor_id` and `product_id` of a `CustodianProduct`.
+  - `cash_share` (`float`, `0..1`) - required when `custodian_product` is set. Default `1` when it is omitted.
+- An issuer instrument product binds `correspondent_product` in `entity_roles`.
+- Issuer `settlement_funds_container` and `own_funds_container` become claims: context-scoped rows at the correspondent, holder the issuer. Opening cash is authored on the correspondent, not as issuer vault balances.
+- The shipped default world includes vendor `vendor_proto_bank` and product `prod_proto_bank_deposits`. The engine does not require those ids. A world may replace them.
+- Shipped Pop `cash_share` is `0.20`. Opening amount and daily income stay `200` and `30` per pop unit.
+- `Load` is addressed to the Pop's custodian when one is bound.
+- `E_OPENING_CASH_SHORT` checks the correspondent cash that backs the issuer's settlement claim.
 
 ### Spec-level acceptance checklist for this phase
 

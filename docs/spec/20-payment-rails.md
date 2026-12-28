@@ -72,7 +72,7 @@ Pop own funds ──Load──▶ Instrument balance (customer funds at the issu
 Pop own funds ◀─Withdraw── Instrument balance
 ```
 
-- **Pop own funds** is macroeconomic: it follows what people earn. No instrument spends from it.
+- **Pop own funds** is macroeconomic: it follows what people earn. No instrument spends from it. From ADR-0008 it is cash-in-hand plus a bank claim.
 - **Instrument balance** is what a spend through that instrument can draw on. The pop sees it as its available balance, but it is held by the issuer.
 
 From the instrument balance, money moves against the information flow:
@@ -112,6 +112,7 @@ Not modeled: authorization expiry, reversals, partial and multiple captures, off
 Money enters and leaves an instrument over a practical rail: bank transfer, card top-up, cash agent.
 
 - The rail is a Rest-of-World path sink. From Stage 5 the Pop settles a `Load` with the rail, and the rail settles with the issuer. A `Withdraw` is addressed to the issuer, who settles with the rail, and the rail settles with the Pop.
+- From ADR-0008, a banked Pop instructs its custodian, and the custodian pays the rail.
 - If the rail is closed, the load or withdrawal fails and the money stays where it was.
 - The rail may charge the issuer per load or per withdrawal.
 - Settlement follows the rail's dates. The stand-in rail uses `same_day`. If the cash has not arrived when `Spend` runs, the instrument balance is unchanged.

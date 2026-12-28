@@ -73,6 +73,7 @@ Each applies when its stage is delivered. Field sources: **`52-realtime-ui-proto
 - **Stage 3:** Pop block shows own funds and, per instrument, balance and available balance; instrument rows show total customer balance; world summary shows income, loaded and withdrawn amounts for the tick.
 - **Stage 4:** a `MAL` (Market At Large) row is shown apart from the vendor roster, with its population share and absorbed spend; it has no gates and no drill-down.
 - **Stage 5:** Pop block shows share of wallet per instrument and for `MAL`; the `MAL` row no longer shows a population share. Per instrument, the Pop block shows active and dormant counts. A spend line in the pipeline log shows category, presence and geography, and MCC once the channel has coded it. The Obligations view lists the Stage 5 funding and `MAL` settlement demands. A `Load` line names the funding rail.
+- **ADR-0008:** Pop block shows cash-in-hand, bank claim, and own funds. A `Load` line names the custodian when the Pop has one. Accounts shows custodian cash and one deposit row per holder.
 
 No stage of ADR-0005 adds a view or a key binding. Section layout for a growing world is **§Section layout**.
 

@@ -609,6 +609,21 @@ Stage 5 replaces the Stage 3 asset transfers that name `ctx.pop.own_funds`, and 
 - `disable_tx` closes the creditor product's gate for that debtor only. It does not change `accepting_transact`.
 - The shipped default config and the pipeline fixture author no sequence. Their trajectories stay as they are. Tests that need a sequence author it on a fixture.
 
+## Money storage (ADR-0008, handoff `92`)
+
+**Binding** when handoff `92` is delivered. Decisions: **`72-adr/0008-money-storage.md`**.
+
+- `{ctx.holder}` is the depositor of a context-scoped container. `{ctx.pop}` in a container path is retired.
+- A payment from a claim instructs the custodian. The custodian moves the cash. The claim falls when that movement succeeds. A failed instruction leaves the claim unchanged.
+- `Load`, when the Pop has a custodian: addressed to the custodian; the bank pays the rail from the Pop's deposit row; `sd_load_pop_to_rail` names the bank as debtor. The rail still pays the issuer. The issuer still credits the customer-funds row when that payment is `paid`.
+- `Load`, when the Pop has no custodian: addressed to the rail and paid from `pop_cash`.
+- `Withdraw`: unchanged route. A successful rail payment to the Pop credits the bank claim when a custodian is bound, and cash otherwise.
+- `sd_mal_absorb` is paid from own funds, claim first, then cash. When the claim pays, the bank instructs the payment.
+- Issuer fee and settlement payments instruct the correspondent. The cash leaves the correspondent's books.
+- Path sinks and the stand-in rail keep cash vaults in this delivery.
+- The retry rule of handoff `88` is unchanged: a failed payable is retried in a later round only when its source balance has risen. For a claim, the source balance is the claim the holder can pay from.
+- Non-payment evaluation still runs after the settlement pass. A penalty is paid with the debtor's fee payment policy, which may now be a claim.
+
 ---
 
 ## Prototype v1 pipeline subset (agent-owned flow)

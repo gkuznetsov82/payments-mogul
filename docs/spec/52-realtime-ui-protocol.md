@@ -202,6 +202,13 @@ Stages 2 and 3 were delivered on 2026-12-25 and their fields are required. Stage
 
 - `operator_message_event` for a `warning` step uses `message_type` `non_payment_warning`, severity `warning`, and carries the authored `text` and the unpaid aggregate as a money object. That aggregate counts only overdue invoices (spec `33`).
 - `state_snapshot` product entries include `disabled_counterparties`: the counterparty ids whose gate is closed on that product. The list is empty when none are closed.
+
+### Money storage (ADR-0008)
+
+- `state_snapshot` Pop entries keep `own_funds` as cash plus claims, and add `cash_in_hand` and `bank_claim`.
+- Container rows for a `{ctx.holder}` container carry `holder_id`. `pop_id` remains populated when the holder is a Pop.
+- A `Load` outcome names the custodian as `vendor_id` / `product_id` when the Pop has a custodian, and the instrument as `instrument_vendor_id` / `instrument_product_id`.
+- `containers[]` includes custodian cash, deposit rows, and Pop `pop_cash`.
 - A refused intent carries reason `COUNTERPARTY_TX_DISABLED`.
 - Penalty invoices appear as ordinary fee invoices. They are not marked as part of the originating contract's unpaid aggregate.
 

@@ -86,6 +86,22 @@ Within the simulated world, money is created only by income and destroyed only b
 - The identity is checked over: Pop own funds, every value container, and the cumulative `MAL` absorbed amount.
 - From Stage 5, Pop own funds and the `MAL` receipt are containers. The identity is the change in all container balances equals that tick's income.
 
+## Money storage (ADR-0008)
+
+**Binding** when handoff `92` is delivered.
+
+| Stock | Belongs to | What it is |
+|---|---|---|
+| **Cash-in-hand** | The holder | Self-custodied fiat. A Pop's cash is `pop_cash`. |
+| **E-money claim** | The holder, as a row at the custodian | What the holder can instruct the custodian to pay. The cash sits at the custodian. |
+| **Instrument balance** | Claim of the Pop on the issuer | Unchanged in meaning. The issuer is the custodian. |
+| **Issuer settlement and fee claims** | Issuer, at its correspondent | The issuer's money, kept at the correspondent. |
+
+- Pop `own_funds` = cash-in-hand + claims at the Pop's custodian.
+- `F` = unreserved cash + unreserved claims the Pop can pay from.
+- Income credits cash and claims by `cash_share`.
+- Conservation counts cash containers, custodian cash, path-sink and rail vaults, and the `MAL` sink. Claims are not added again. The change in those cash stocks equals that tick's income.
+
 ### Why the distinction matters
 
 - Loaded money has left the pop's own funds. It is the issuer's float and liability until spent or withdrawn.

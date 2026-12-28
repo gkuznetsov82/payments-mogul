@@ -40,7 +40,10 @@ Terms fixed by **ADR-0005**. Contracts live in the chapters named; this list onl
 | **Authorization** | The request to approve a spend or a refund. The issuer answers the same day; for a spend it reserves the money. | `20`, `33` |
 | **Clearing** | The message that completes an authorized spend or refund and moves the money. The channel decides when to send it. | `20`, `33` |
 | **Hold** | Money reserved at the issuer by an authorization until its clearing. | `31`, `32` |
-| **Pop own funds** | The Pop's own money, linked to what people earn. Not spendable through an instrument. | `32` |
+| **Pop own funds** | The Pop's own money, linked to what people earn. Not spendable through an instrument. From ADR-0008: cash-in-hand plus a bank claim. | `32` |
+| **Cash-in-hand** | Fiat the holder keeps. Self-custodied. | `32` |
+| **E-money claim** | A fiat balance kept at a custodian. The holder reads it and instructs the custodian. | `32` |
+| **Custodian** | The institution that holds the cash behind a claim. An issuer is custodian of customer funds. A bank is custodian of deposits. | `31`, `32` |
 | **Instrument balance** | Money held at the issuer on the Pop's behalf. What a spend through that instrument draws on. | `32` |
 | **Available balance** | Instrument balance minus holds. | `32` |
 | **Share of wallet** | The part of a Pop's spend that a provider receives. Follows what the Pop has loaded. Spending needs decide what is bought; they do not choose the provider. | `31`, `32` |
@@ -103,7 +106,7 @@ _Still to add: MDR, interchange and other fee terms, with **`21-fee-economics.md
 
 - **`70-test-strategy.md`** — Property tests on economics, golden scenarios, API contract tests, UI smoke scope.
 - **`71-implementation-roadmap.md`** — Phases and explicit “done” per phase.
-- **`72-adr/`** — Architecture Decision Records for costly-to-reverse choices only. `0007` (non-payment consequences) is accepted; handoff `91` was delivered 2026-12-27. `0008` (money storage) is accepted; no handoff is ready.
+- **`72-adr/`** — Architecture Decision Records for costly-to-reverse choices only. `0007` (non-payment consequences) is accepted; handoff `91` was delivered 2026-12-27. `0008` (money storage) is accepted; handoff `92` is ready.
 - **`73-transaction-pipeline-handoff.md`** — RACI boundaries and prioritized implementation handoff backlog for transaction pipeline delivery.
 - **`74-world-builder-config-designer.md`** — Standalone World Builder (`v0_viewer`) product and contract spec for YAML validate/normalize/visualize/export flow.
 - **`75-world-builder-handoff.md`** — RACI boundaries and prioritized implementation handoff backlog for World Builder delivery.
@@ -123,6 +126,7 @@ _Still to add: MDR, interchange and other fee terms, with **`21-fee-economics.md
 - **`89-load-cadence-and-funds-share-handoff.md`** — Handoff for `loads_per_month` and `withdraws_per_month`, and for a default world that holds about 25% of wallet funds on the cards on the first day of month 2. Delivered 2026-12-27 (`52a9612`). ADR-0005 is closed. The owner confirmed load targets Alpha `200` and Beta `120`.
 - **`90-tui-section-layout-handoff.md`** — Handoff for TUI sub-tabs and scope selectors on World, Books and Accounts, and for detail panes on Obligations, Messages and Logs. Delivered 2026-12-27 (`05b800c`), with handoff `82`.
 - **`91-non-payment-consequences-handoff.md`** — Handoff for ADR-0007: creditor-authored warning, penalty and `disable_tx`, and TUI `DisableTx` / `EnableTx` against one counterparty. Delivered 2026-12-27 (`e97a0dc`). The owner ruled that only overdue invoices count in the unpaid aggregate.
+- **`92-money-storage-handoff.md`** — Handoff for ADR-0008: cash-in-hand and claims on a custodian, default bank, issuer cash at the correspondent. Ready.
 
 ### Ideation notes (non-authoritative)
 

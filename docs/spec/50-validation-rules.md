@@ -236,6 +236,20 @@ Runtime reason code:
 
 - `COUNTERPARTY_TX_DISABLED` - the creditor product has closed its gate for that counterparty.
 
+## Money storage validation set (ADR-0008)
+
+Hard errors, binding when handoff `92` is delivered:
+
+| Code | Condition |
+|---|---|
+| `E_INVALID_PRODUCT_CLASS` | Extended: `CustodianProduct` is an allowed class. |
+| `E_CUSTODIAN_INVALID` | `own_funds.custodian_product` or `correspondent_product` names a missing product, or a product that is not `CustodianProduct`. |
+| `E_CASH_SHARE_INVALID` | `cash_share` missing when a custodian is bound; outside `[0, 1]`; or not `1` when no custodian is bound and the field is present with another value. |
+| `E_BALANCE_CONTAINER_INVALID` | Extended: a context-scoped path must contain `{ctx.holder}`. `{ctx.pop}` in a path is rejected. |
+| `E_CORRESPONDENT_UNBOUND` | An issuer instrument has a balance container and does not bind `correspondent_product`. |
+| `E_OPENING_CASH_SHORT` | Extended: the correspondent cash backing an issuer's settlement claim is below the sum of `opening_balance` on links to its instruments. |
+| `E_POP_SETTLEMENT_INVALID` | Extended: when a Pop binds a custodian, `sd_load_pop_to_rail` names that custodian as debtor. |
+
 ---
 
 ## Contents (to complete)

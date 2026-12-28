@@ -122,3 +122,15 @@ This step is separate from the closed ADR-0005 and ADR-0006 tracks. ADR-0008 mon
 | Non-payment consequences | Creditor-authored warning, penalty and disable_tx; TUI `DisableTx` / `EnableTx` against one counterparty | `91-non-payment-consequences-handoff.md` | Delivered 2026-12-27 (`e97a0dc`). Owner ruled that only overdue invoices count. |
 
 Done when every acceptance criterion of the handoff is met and covered by tests, and the full test suite passes.
+
+---
+
+## Money storage (ADR-0008)
+
+This step starts after ADR-0007 handoff `91` is delivered.
+
+| Step | Delivers | Handoff | Starts when |
+|---|---|---|---|
+| Money storage | Cash-in-hand and claims on a custodian; default bank; issuer cash at the correspondent | `92-money-storage-handoff.md` | Ready. ADR-0007 delivered. |
+
+Done when every acceptance criterion of the handoff is met and covered by tests, and the full test suite passes.

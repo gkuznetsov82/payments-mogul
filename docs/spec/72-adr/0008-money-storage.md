@@ -3,7 +3,7 @@
 - **Status:** Accepted
 - **Date:** 2026-12-27
 - **Builds on:** ADR-0005 (Pop as settlement party; instrument balance as a context-scoped container; `MAL` as terminal sink)
-- **Acceptance:** Opened by the owner on 2026-12-27 from `unstructured-notes/Money-storage-ideation-2026-12-26.md`. The owner asked for a separate ADR, and asked that the existing "money held elsewhere" layer be made universal rather than a Pop-only special case. The owner reviewed the proposed decisions the same day: decisions 5–11 and 13–17 accepted with the revisions recorded below; decision 12 withdrawn as a staged exception; open questions 1–7 answered as decisions 18–24. No handoff is ready. Numbered chapters stay unchanged until that handoff.
+- **Acceptance:** Opened by the owner on 2026-12-27 from `unstructured-notes/Money-storage-ideation-2026-12-26.md`. The owner asked for a separate ADR, and asked that the existing "money held elsewhere" layer be made universal rather than a Pop-only special case. The owner reviewed the proposed decisions the same day: decisions 5–11 and 13–17 accepted with the revisions recorded below; decision 12 withdrawn as a staged exception; open questions 1–7 answered as decisions 18–24. ADR-0007 handoff `91` was delivered the same day. The owner then asked for the numbered specs and a handoff so Claude can implement ADR-0008. Decisions 25–36 were derived by the architect to make the accepted decisions expressible. Handoff `92` is ready. Numbered chapters carry the contract.
 
 ## Context
 
@@ -52,7 +52,7 @@ ADR-0007 already parked this topic: money storage, container types, corresponden
 14. **Share of wallet reads the same stocks as today, through the general model.** `B_i` stays the available instrument claim. `F` stays the Pop's unreserved own funds, read from cash-in-hand and from unreserved claims the Pop can pay from. `MAL` absorption still pays from those own funds.
 15. **A `Load` still funds an instrument.** When the Pop's own funds are a bank claim, the Pop instructs the bank and the bank pays the rail. When the Pop pays from cash-in-hand, that cash is the source. The rail still settles with the issuer. The issuer still credits the Pop's instrument row only when the rail has paid.
 16. **Issuer settlement cash and fee cash move to a correspondent in the first delivery.** The shipped world has to demonstrate the model on institutional money, not only on Pop funds. The issuer holds claims. The correspondent holds the cash. Payment policies pay from those claims.
-17. **Numbered chapters stay unchanged until a handoff is ready.** Configs, fixtures and the engine stay on the current contracts until that handoff.
+17. **Numbered chapters stay unchanged until a handoff is ready.** Configs, fixtures and the engine stay on the current contracts until that handoff. The handoff is now `92`.
 
 ### Owner answers to the open questions (2026-12-27)
 
@@ -63,6 +63,21 @@ ADR-0007 already parked this topic: money storage, container types, corresponden
 22. **A Pop may pay `MAL` and a `Load` from cash-in-hand and from a bank claim in the same tick.** `F` is the sum of unreserved cash and unreserved claims the Pop can pay from.
 23. **A custodian uses the same agent gates, calendars and fees as any other vendor.** There is no separate stage for those. Insolvency of a custodian is the same open topic as insolvency of any institution; this ADR does not invent a bank-only failure mode.
 24. **The instrument balance is a claim the Pop holds on the issuer.** The issuer is custodian of customer funds.
+
+### Derived decisions (architect, for the first delivery)
+
+25. **A custodian product is class `CustodianProduct`.** It holds one deposit row per holder. The shipped default bank uses vendor id `vendor_proto_bank` and product id `prod_proto_bank_deposits`. Those ids are a naming convention of the shipped world. The engine does not switch on them.
+26. **A context-scoped container path uses `{ctx.holder}`.** `{ctx.pop}` stays a context role for routing. In a container path, `{ctx.pop}` is retired and migrated to `{ctx.holder}`. An instrument balance is the Pop's row, so its holder is the Pop.
+27. **A Pop's cash-in-hand is a built-in container `pop_cash`.** The built-in vault `pop_own_funds` is retired. A Pop with a custodian also holds a claim: its row at that custodian. Snapshot `own_funds` is cash plus those claims.
+28. **A Pop binds its bank with `own_funds.custodian_product`.** `own_funds.cash_share` is the share of opening amount and of daily income that lands as cash. The rest lands as a claim when a custodian is bound. The shipped world uses `cash_share` `0.20`.
+29. **Payments from own funds draw the unreserved claim first, then unreserved cash.** An unpaid demand of which the Pop is debtor still reserves that amount.
+30. **When a Pop has a custodian, `Load` is addressed to that custodian.** The bank pays the rail from the Pop's deposit row. When the Pop has no custodian, `Load` is addressed to the funding rail and is paid from cash. A mixed payment uses the claim first, then cash.
+31. **A `Withdraw` that succeeds credits the Pop's bank claim when a custodian is bound, and cash otherwise.**
+32. **An issuer binds `correspondent_product`.** Its settlement claim and fee claim are rows at that correspondent. The cash sits at the correspondent. Issuer payment policies pay from those claims. Path sinks and the stand-in rail keep cash vaults in this delivery.
+33. **Conservation counts cash, not claims twice.** The identity is the change in cash-in-hand containers, custodian cash, path-sink vaults, the rail vault, and the `MAL` sink, equal to that tick's income. A claim is a view of cash at the custodian.
+34. **Calendar runtime stays deferred.** A custodian uses the same live gates as any other vendor: `operational`, `accepting_transact`, and `COUNTERPARTY_TX_DISABLED`. No new calendar gate is added.
+35. **This delivery adds no deposit cadence.** Cash and claims both receive their income share. Cash leaves through `Load` and `MAL`. A later delivery may add explicit deposit and cash-redemption intents.
+36. **The funds-share band stays the check.** Load targets stay Alpha `200` and Beta `120`. If the 80/20 split moves the `2026-02-01` funds share outside `0.22`–`0.28`, the implementer stops and reports the observed sum. Targets are not retuned in this handoff.
 
 ### Out of scope
 
@@ -92,4 +107,5 @@ None.
 | # | Follow-up | Owner | Status |
 |---|---|---|---|
 | 1 | Owner review of proposed decisions 5–17 and open questions 1–7 | Project owner | Closed 2026-12-27: decisions accepted with decision 12 withdrawn; questions answered as 18–24 |
-| 2 | Numbered-spec update and first-delivery handoff | Architect | Not started |
+| 2 | Numbered-spec update and first-delivery handoff | Architect | Closed 2026-12-27: chapters updated; handoff `92-money-storage-handoff.md` ready |
+| 3 | Implementation against handoff `92` | Claude | Open |
