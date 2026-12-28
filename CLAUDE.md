@@ -236,7 +236,7 @@ These codes must be returned exactly as written. Do not rename or add prefixes.
 | `E_CHANNEL_LINK_DUPLICATE` | same `(vendor_id, product_id)` twice in one Pop's `channel_links[]` |
 | `E_CHANNEL_SHARE_INVALID` | `spend_share` outside `[0, 1]`, or a Pop's `channel_links[].spend_share` sum `> 1` |
 | `E_PIPELINE_ROLE_NAME_RESERVED` | an `entity_roles` key begins with `ctx.` |
-| `E_PIPELINE_CONTEXT_REF_INVALID` | a `ctx.` reference is not `ctx.instrument`, `ctx.instrument.<role>`, `ctx.upstream` or `ctx.origin` |
+| `E_PIPELINE_CONTEXT_REF_INVALID` | a `ctx.` reference is not `ctx.instrument`, `ctx.instrument.<role>`, `ctx.upstream`, `ctx.origin`, `ctx.pop` or `ctx.holder`; `ctx.holder` is allowed only in a `path_pattern`; `load_payer` is allowed only as `sd_load_pop_to_rail.debtor_role` |
 | `E_PIPELINE_CONTEXT_REF_UNRESOLVED` | the static route walk meets a context reference that cannot resolve (`ctx.instrument.<role>` unbound on the instrument; `ctx.upstream` on the root at the origin; a destination resolving to no existing product) |
 | `E_PIPELINE_ROUTE_CYCLE` | the static route walk visits the same `(product, incoming intent id)` twice on one path |
 | `E_CHANNEL_MESSAGE_PATTERN_INVALID` | `message_pattern` missing on a `SinkChannelProduct`, not `single_message`/`dual_message`, or present on any other class |
