@@ -3,7 +3,7 @@
 - **Status:** Accepted
 - **Date:** 2026-12-27
 - **Builds on:** ADR-0005 (settlement parties and gates)
-- **Acceptance:** Parked by the owner on 2026-12-27, then reopened the same day. The owner accepted decisions 1–7, added decisions 8–10, answered the five open questions as decisions 11–15, accepted derived decisions 16–17, and kept money storage out of this ADR. No handoff is ready. Numbered chapters stay unchanged until that handoff.
+- **Acceptance:** Parked by the owner on 2026-12-27, then reopened the same day. The owner accepted decisions 1–7, added decisions 8–10, answered the five open questions as decisions 11–15, accepted derived decisions 16–17, and kept money storage out of this ADR. ADR-0006 closed the same day. Handoff `91` is ready. Numbered chapters carry the contract.
 
 ## Context
 
@@ -36,6 +36,10 @@ Money storage is a separate later discussion. It is not part of this ADR.
 ### Out of scope
 
 - Money storage, container types, correspondents, and Proto-Bank. Those are taken on separately.
+
+## Handoff
+
+`91-non-payment-consequences-handoff.md` is ready for implementation.
 
 ## Open questions
 

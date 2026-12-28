@@ -103,7 +103,7 @@ _Still to add: MDR, interchange and other fee terms, with **`21-fee-economics.md
 
 - **`70-test-strategy.md`** — Property tests on economics, golden scenarios, API contract tests, UI smoke scope.
 - **`71-implementation-roadmap.md`** — Phases and explicit “done” per phase.
-- **`72-adr/`** — Architecture Decision Records for costly-to-reverse choices only. `0007` (non-payment consequences) is accepted; no handoff is ready. `0008` (money storage) is accepted; no handoff is ready.
+- **`72-adr/`** — Architecture Decision Records for costly-to-reverse choices only. `0007` (non-payment consequences) is accepted; handoff `91` is ready. `0008` (money storage) is accepted; no handoff is ready.
 - **`73-transaction-pipeline-handoff.md`** — RACI boundaries and prioritized implementation handoff backlog for transaction pipeline delivery.
 - **`74-world-builder-config-designer.md`** — Standalone World Builder (`v0_viewer`) product and contract spec for YAML validate/normalize/visualize/export flow.
 - **`75-world-builder-handoff.md`** — RACI boundaries and prioritized implementation handoff backlog for World Builder delivery.
@@ -122,6 +122,7 @@ _Still to add: MDR, interchange and other fee terms, with **`21-fee-economics.md
 - **`88-settlement-message-flood-handoff.md`** — Handoff for the settlement retry rule, non-repeating failure messages, and issuer own funds opening at 15,000 (delivered 2026-12-27).
 - **`89-load-cadence-and-funds-share-handoff.md`** — Handoff for `loads_per_month` and `withdraws_per_month`, and for a default world that holds about 25% of wallet funds on the cards on the first day of month 2. Delivered 2026-12-27 (`52a9612`). ADR-0005 is closed. The owner confirmed load targets Alpha `200` and Beta `120`.
 - **`90-tui-section-layout-handoff.md`** — Handoff for TUI sub-tabs and scope selectors on World, Books and Accounts, and for detail panes on Obligations, Messages and Logs. Delivered 2026-12-27 (`05b800c`), with handoff `82`.
+- **`91-non-payment-consequences-handoff.md`** — Handoff for ADR-0007: creditor-authored warning, penalty and `disable_tx`, and TUI `DisableTx` / `EnableTx` against one counterparty. Ready.
 
 ### Ideation notes (non-authoritative)
 

@@ -221,6 +221,21 @@ Runtime reason codes introduced:
 | `W_NEED_UNSERVED` | A Pop spending need matches no channel's `served_needs`. That need is absorbed by `MAL`. |
 | `W_BALANCE_NOT_FUNDED` | Stage 5 form: an instrument has a balance container, but no asset-transfer rule triggered by `sd_load_rail_to_issuer` credits it. |
 
+## Non-payment consequences validation set (ADR-0007)
+
+Hard errors, required when handoff `91` is delivered:
+
+| Code | Condition |
+|---|---|
+| `E_NON_PAYMENT_EVENT_TYPE_INVALID` | A sequence step's `event_type` is missing or not one of `warning`, `penalty`, `disable_tx`. |
+| `E_NON_PAYMENT_STEP_INVALID` | A step is missing `text`, `date_policy` is outside the allowed set, a `plus_x` policy has no offset, or `overdue_amount` is present and not above zero. |
+| `E_NON_PAYMENT_PENALTY_INVALID` | A `penalty` step has neither `amount_percentage` nor `fixed_amount`; `amount_percentage` is not above zero; `fixed_amount.amount` is negative; `continue_while_unpaid` is true and a recurrence field is missing; a recurrence field is present while `continue_while_unpaid` is false; `recurrence_anchor` is not `previous_fire` or `payment_due_date`; or a non-penalty step carries a penalty field. |
+| `E_NON_PAYMENT_PENALTY_ID_INVALID` | `penalty_fee_id` is missing on a penalty step, or collides with a `fee_id` or `settlement_demand_id` in the same profile. |
+
+Runtime reason code:
+
+- `COUNTERPARTY_TX_DISABLED` - the creditor product has closed its gate for that counterparty.
+
 ---
 
 ## Contents (to complete)

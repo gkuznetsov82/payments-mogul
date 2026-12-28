@@ -198,6 +198,13 @@ Stages 2 and 3 were delivered on 2026-12-25 and their fields are required. Stage
 - Settlement events carry the Stage 5 demand ids: `sd_load_pop_to_rail`, `sd_load_rail_to_issuer`, `sd_withdraw_issuer_to_rail`, `sd_withdraw_rail_to_pop`, `sd_mal_absorb`.
 - Pop own funds are the Pop container balance. The `MAL` snapshot includes its container balance.
 
+### Non-payment consequences (ADR-0007)
+
+- `operator_message_event` for a `warning` step uses `message_type` `non_payment_warning`, severity `warning`, and carries the authored `text` and the unpaid aggregate as a money object.
+- `state_snapshot` product entries include `disabled_counterparties`: the counterparty ids whose gate is closed on that product. The list is empty when none are closed.
+- A refused intent carries reason `COUNTERPARTY_TX_DISABLED`.
+- Penalty invoices appear as ordinary fee invoices. They are not marked as part of the originating contract's unpaid aggregate.
+
 ### Message and action acknowledgement contract
 
 - Message events (`operator_message_event`) are informational and should include:
@@ -205,6 +212,7 @@ Stages 2 and 3 were delivered on 2026-12-25 and their fields are required. Stage
   - entity correlation fields (`invoice_id` and/or `settlement_demand_id` where applicable).
 - Required message triggers include at minimum:
   - unpaid item at/after `payment_due_date`,
+  - `non_payment_warning` when a warning step fires,
   - auto-pay skipped because item is on hold,
   - auto-pay failure (insufficient funds / missing container mapping),
   - unsolicited advisement with no mapping.

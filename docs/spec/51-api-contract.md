@@ -80,6 +80,7 @@ For `prototype_vendor_pop_v1`, API inputs are treated as **control-state command
 - `CloseOnboarding(vendor_id, product_id)`
 - `OpenOnboarding(vendor_id, product_id)`
 - (optional extension) `CloseTransacting(vendor_id, product_id)` / `OpenTransacting(vendor_id, product_id)`
+- `DisableTx(vendor_id, product_id, counterparty_id)` / `EnableTx(vendor_id, product_id, counterparty_id)` — ADR-0007. `counterparty_id` is a vendor id or a Pop id. A command that names `mal_id` is rejected like a command for an unknown party.
 
 ### Timing semantics
 
@@ -129,6 +130,7 @@ Control commands and **ADR-0005**:
 - `CloseTransacting` on a channel product stops new spend at that channel. From Stage 2 it also stops that channel's clearing submissions until reopened.
 - `CloseOnboarding` on an instrument stops `Onboard`, as before.
 - `MAL` (Stage 4) is not addressable by any command.
+- ADR-0007 adds `DisableTx` and `EnableTx`. They name the creditor product and one counterparty. They do not flip `accepting_transact`.
 
 ### Event history query (ADR-0006)
 

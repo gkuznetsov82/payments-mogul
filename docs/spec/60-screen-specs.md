@@ -24,7 +24,7 @@ Per-screen UI blueprint: components, data bindings, states.
 - **Text command input panel** — split controls into:
   - world controls: `ReloadConfigAndRestartWorld`, `ShutdownServer`,
   - client session controls: `ReconnectClient`, `ExitClient`,
-  - agent controls: onboarding/transacting commands with explicit agent/product target selection.
+  - agent controls: onboarding/transacting commands with explicit agent/product target selection, and `DisableTx` / `EnableTx` with an explicit creditor product and one counterparty.
 - **Text client exit** — `ExitClient` leaves the TUI, restores the terminal, and does not call reload or shutdown APIs. After exit, the operator is back at the shell in the same terminal window. `ExitClient` is available in every run mode, including `shutting_down` and `offline`.
 - **Text client reconnect** — `ReconnectClient` follows **`52-realtime-ui-protocol.md`** §Manual reconnect.
   - Control: a button labeled **Reconnect** in the lifecycle banner row, not the run-controls strip. It is visible only while no event stream is live, and disabled while an attempt is in progress (status shows that it is connecting).
@@ -133,7 +133,7 @@ No stage of ADR-0005 adds a view or a key binding. Section layout for a growing 
   - role-side switch (`creditor` | `debtor`) for selected agent perspective,
   - queue switch (`issued` | `received`) for selected role-side.
 - Required blocks:
-  - invoice list (category-aware: `fee` vs `settlement_demand`) with lifecycle dates (`accrual_date`, `invoice_issue_date`, `payment_due_date`),
+  - invoice list (category-aware: `fee` vs `settlement_demand`) with lifecycle dates (`accrual_date`, `invoice_issue_date`, `payment_due_date`). A penalty invoice is a fee invoice and is listed with the other fees,
   - settlement-demand list with same date semantics and status/residual fields.
 - Required actions (entity-bound):
   - `pay_now`, `hold`, `release_hold` on selected `invoice_id` / `settlement_demand_id`.
@@ -316,7 +316,7 @@ A scope selector is a dropdown built from the current snapshot. Its options are 
 - **World / Agents.** Selector: one vendor, or `MAL`. Default: the first vendor id in sort order. The sub-tab shows that vendor's label, operational flag and product rows, or the `MAL` row. It does not show the other vendors.
 - **World / Pops.** Selector: one Pop. Default: the first Pop id in sort order. The sub-tab shows that Pop and its instrument links.
 - **World / Summary.** No selector. World totals, simulation context and the `MAL` row.
-- **World / Controls.** The existing agent-target selector and the gate buttons. No second selector.
+- **World / Controls.** The existing agent-target selector and the gate buttons. A second selector names the counterparty for `DisableTx` and `EnableTx`: one vendor or one Pop from the snapshot. Those two buttons stay disabled until both the creditor product and the counterparty are selected. `MAL` is not a counterparty option.
 - **Books / Ledgers** and **Accounts / Balances.** Selector: `All`, or one product. Default: the first product id in sort order. `All` shows every product, grouped as today. One product shows only that product's rows.
 - **Accounts / Balances**, when the selected product has containers scoped to a Pop. A second selector: `All Pops`, or one Pop. Default: the first Pop id that has a row on that product. `All Pops` shows every Pop row of that product. A product with no Pop-scoped container has no second selector.
 - **Movements** sub-tabs have no scope selector. The movement list stays the windowed log of that section.

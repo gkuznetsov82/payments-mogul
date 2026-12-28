@@ -57,7 +57,7 @@ After Stage 5, in this order:
 | Flood remediation | One retry rule for a failed payable; failure messages that do not repeat while the failure is unchanged; issuer own funds open at 15,000 | `88-settlement-message-flood-handoff.md` | Delivered 2026-12-27 (`b1aeb51`) |
 | Load cadence and funds share | `loads_per_month` and `withdraws_per_month`; default world holds about 25% of wallet funds on the cards on the first day of month 2 | `89-load-cadence-and-funds-share-handoff.md` | Delivered 2026-12-27 (`52a9612`) |
 
-ADR-0005 is closed. The owner confirmed the default-world load targets Alpha `200` and Beta `120` on 2026-12-27. ADR-0006 is closed. ADR-0007 is accepted and is not part of this close. No ADR-0005 handoff is ready.
+ADR-0005 is closed. The owner confirmed the default-world load targets Alpha `200` and Beta `120` on 2026-12-27. ADR-0006 is closed. ADR-0007 is accepted. Handoff `91` is ready.
 
 Done, for each stage:
 
@@ -108,5 +108,17 @@ This step is separate from the client history track. It changes the client only.
 | Step | Delivers | Handoff | Starts when |
 |---|---|---|---|
 | Section layout | Sub-tabs and scope selectors on World, Books and Accounts; detail panes on Obligations, Messages and Logs | `90-tui-section-layout-handoff.md` | Delivered 2026-12-27 (`05b800c`), with handoff `82` |
+
+Done when every acceptance criterion of the handoff is met and covered by tests, and the full test suite passes.
+
+---
+
+## Non-payment consequences (ADR-0007)
+
+This step is separate from the closed ADR-0005 and ADR-0006 tracks. ADR-0008 money storage stays on its own track and is not part of this handoff.
+
+| Step | Delivers | Handoff | Starts when |
+|---|---|---|---|
+| Non-payment consequences | Creditor-authored warning, penalty and disable_tx; TUI `DisableTx` / `EnableTx` against one counterparty | `91-non-payment-consequences-handoff.md` | Ready. ADR-0006 closed. |
 
 Done when every acceptance criterion of the handoff is met and covered by tests, and the full test suite passes.

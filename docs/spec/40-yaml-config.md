@@ -408,6 +408,12 @@ This section formalizes transaction-pipeline config contracts. Binding depends o
     - directionality rule:
       - fee can resolve either direction between counterparties; resolved creditor/debtor must be emitted in accrual/realtime outputs
       - negative net formulations are allowed only when explicitly supported by fee formula contract and must still resolve to explicit creditor/debtor roles
+    - optional `non_payment_sequence` (`array[object]`) - ADR-0007 steps for this fee contract. Omitted means no non-payment consequences. Each step:
+      - `event_type` (`warning` | `penalty` | `disable_tx`)
+      - `date_policy` and `date_offset_days` - same tokens and `plus_x` rule as `value_date_policy`, counted from `payment_due_date`
+      - `text` (`string`, non-empty)
+      - optional `overdue_amount` (`amount`, `> 0`) - the step also requires the unpaid aggregate to be above this amount
+      - penalty steps also carry `penalty_fee_id` (`string`), at least one of `amount_percentage` (`> 0`) and `fixed_amount` (`{amount, currency}`), optional `continue_while_unpaid` (boolean, default `false`), and when that flag is true: `recurrence_date_policy`, `recurrence_date_offset_days`, and `recurrence_anchor` (`previous_fire` | `payment_due_date`)
   - `settlement_demand_sequences` (`array[object]`) - ordered settlement-demand accrual execution:
   - `sequence_id` (`string`)
   - `settlement_demands` (`array[object]`)
@@ -426,6 +432,7 @@ This section formalizes transaction-pipeline config contracts. Binding depends o
       - `formula_ref`
     - settlement policy/date primitives:
       - must use the same policy token family and `plus_x` offset rules used by intents/fees/postings/transfers
+    - optional `non_payment_sequence` - same step contract as on a fee
   - `settlement_payment_policies` (`array[object]`) - payer-side payment execution controls:
     - `applies_to_category` (`string`) - `fee` or `settlement_demand`
     - `source_container_ref` (`string`) - payer-side payment source container
@@ -1227,6 +1234,12 @@ All amounts in this fragment are placeholders. Calibration notes are in **`41-ba
 - The stand-in rail's load and withdrawal demands, and `sd_mal_absorb`, use `same_day` dates and `netting` false.
 - A settlement demand id may appear in `trigger_ids` of a later settlement demand and of an asset-transfer rule. The later item runs when that demand is `paid`.
 - Opening `opening_balance` on a link is already settled customer funds. The issuer's opening settlement-container balance must be at least the sum of those opening balances on its instruments.
+
+### Non-payment consequences (ADR-0007)
+
+- `non_payment_sequence` is optional on each fee and each settlement demand. The shipped default config and the pipeline fixture omit it.
+- A penalty step's `fixed_amount.currency` must be the world's `money.default_currency` when that is set.
+- `penalty_fee_id` must not collide with a `fee_id` or `settlement_demand_id` in the same profile.
 
 ### Spec-level acceptance checklist for this phase
 
