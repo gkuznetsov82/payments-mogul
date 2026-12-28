@@ -2,6 +2,8 @@
 
 **Status:** Ideation only. This note is not a numbered spec, not an ADR, and not a handoff. Numbered chapters and ADRs remain authoritative. Nothing here is ready for implementation.
 
+**Owner rulings 2026-12-27:** decisions 1, 2, 3, 4, 6 and 7 below are accepted, with the TUI wording in decision 2. Decision 5 (how the browser loads the UI) is still open. Web-client work proceeds on a separate branch with a separate Claude agent, in parallel with the main pipeline.
+
 The TUI is a working operator console for the current prototype. It is already the wrong primary client for the scale Payments Mogul is aiming at. The mandatory stack already names React, Tailwind and Recharts as the UI. `frontend/` is still the Vite starter. World Builder is the only real web surface, and it inspects YAML, not a running world.
 
 This note answers two questions: what a proper web UI would take, and whether the TUI should be retired or kept slim.
@@ -106,9 +108,9 @@ World Builder stays the authoring tool. A later link from the simulation UI to �
 
 ## Suggested delivery order
 
-Do not start implementation until `92` is delivered, or accept a snapshot migration in the first web stage.
+The owner ruled on 2026-12-27 that web-client work starts in parallel with handoff `92`, on a separate branch. The first web client therefore reads the snapshot the server currently emits, and absorbs ADR-0008 fields when `92` lands on `main`.
 
-1. Owner decisions on TUI role, serving, and whether the first web client is operator-parity or operator-parity plus filters.
+1. Owner decisions on TUI role, serving, and whether the first web client is operator-parity or operator-parity plus filters. Decisions 1–4, 6 and 7 are ruled; decision 5 is open.
 2. Spec pass: `12`, `60`, `62`, serving notes in `51`/`52`, test scope in `70`. Charts wait until `23`/`61` name the series.
 3. ADR for primary client and TUI role.
 4. Handoff: serve the built app; session shell; run controls; snapshot views.
@@ -122,7 +124,7 @@ Each handoff stays client-plus-serving unless a named API gap blocks it. The sim
 
 ## TUI: retire, or keep slim
 
-**Recommendation: keep the TUI, freeze its growth, and slim it after the web client reaches operator parity.**
+**Owner ruling 2026-12-27:** keep a slim TUI as basic server control. New TUI features are disabled unless they relate to world-level controls.
 
 ### Why not retire it now
 
@@ -154,7 +156,7 @@ Drop from the TUI, once the web client has them:
 - Counterparty-gate workflows and obligation pay / hold, if the web client is the place those actions live.
 - Sub-tabs and scope selectors whose only purpose was to make a growing world fit in 120 columns.
 
-Until web parity, the TUI stays as it is, with bugfixes and with whatever snapshot fields a delivered engine handoff requires. New operator features go to the web client.
+Until web parity, the current TUI remains the operator console so books, pipeline and obligations stay reachable. New TUI features stay disabled unless they are world-level controls: Pause, Resume, Next Day, speed, Reload, Shutdown, Reconnect, Exit. An engine handoff such as `92` may still show new snapshot fields in views the TUI already has. It does not add TUI sections, filters, or workflows. New operator features go to the web client.
 
 ### What “slim” is not
 
@@ -164,12 +166,12 @@ A slim TUI is still a real client of `51`/`52`. It still fills nothing it cannot
 
 ## Decisions for the owner
 
-1. **Primary client.** Confirm that the browser UI becomes the primary operator and later player surface, and that the TUI is no longer the place new observability features land.
-2. **TUI fate.** Keep a slim console after web parity (recommended), keep the full TUI indefinitely, or retire the TUI once parity ships.
-3. **When to start.** After handoff `92` (recommended), or in parallel with a planned snapshot migration.
-4. **First web slice.** Operator parity with today’s TUI (recommended), or parity plus the filters and drill-down the TUI never received.
-5. **Serving.** Simulation server serves the built UI at a path such as `/ui` (recommended, same origin), or a separate Vite dev server with CORS.
-6. **Charts in the first slice.** No (recommended). Charts wait for named KPI series and a decision on long-run aggregate retention.
-7. **World Builder.** Remain a separate app (recommended).
+1. **Primary client.** Accepted 2026-12-27. The browser UI becomes the primary operator and later player surface. New observability features land there.
+2. **TUI fate.** Accepted 2026-12-27. Keep a slim TUI as basic server control. New TUI features are disabled unless they relate to world-level controls.
+3. **When to start.** Accepted 2026-12-27. Start in parallel with the main pipeline, on a separate branch, with a separate Claude agent.
+4. **First web slice.** Accepted 2026-12-27. Operator parity with today’s TUI.
+5. **Serving.** Still open. The browser has to load HTML and JavaScript from some HTTP server. Two workable shapes: the simulation server serves the built UI on the same origin as `/snapshot` and `/events` (World Builder already does this at `/ui`); or a separate Vite process serves the UI and the simulation server allows that other origin (CORS), including for the SSE stream.
+6. **Charts in the first slice.** Accepted 2026-12-27. Charts stay out of the first slice.
+7. **World Builder.** Accepted 2026-12-27. World Builder remains a separate app.
 
-Once those are ruled, the next spec step is an ADR and a rewrite of `12` / `60` for the web client, then a first handoff. No implementation prompt is included: this note is not a handoff.
+Once decision 5 is ruled, the next spec step is an ADR and a rewrite of `12` / `60` for the web client, then a first handoff. No implementation prompt is included: this note is not a handoff.
