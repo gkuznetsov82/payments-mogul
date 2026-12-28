@@ -114,14 +114,27 @@ async def test_every_envelope_carries_seq_rising_by_one_from_one():
 
 @pytest.mark.asyncio
 async def test_snapshot_last_event_seq_is_the_seq_of_the_event_before_it():
-    """Criterion 2."""
+    """Criterion 2: the snapshot event's own `seq` is not included; a fresh
+    generation reports 0; `GET /snapshot`-style builds after the event agree
+    with the event (criterion 22)."""
     eng = _engine()
+    assert eng.build_snapshot()["last_event_seq"] == 0
+    assert eng.last_event_seq == 0
     envelopes = await _run(eng, 3)
     snapshots = [e for e in envelopes if e["event"] == "state_snapshot"]
     assert len(snapshots) == 3
     for snap in snapshots:
         assert snap["data"]["last_event_seq"] == snap["seq"] - 1
-    assert eng.build_snapshot()["last_event_seq"] == eng.last_event_seq
+        assert envelopes[snap["seq"] - 2]["event"] != "state_snapshot"
+    # Building the snapshot again emits nothing and gives the same value as
+    # the latest state_snapshot event, not that event's own seq.
+    latest = snapshots[-1]
+    assert eng.build_snapshot()["last_event_seq"] == latest["data"]["last_event_seq"]
+    assert eng.build_snapshot()["last_event_seq"] == latest["seq"] - 1
+    assert eng.last_event_seq == latest["seq"] - 1
+    # A later event moves it on, by its own seq.
+    await eng._emit("probe_event", {"tick_id": 3})
+    assert eng.build_snapshot()["last_event_seq"] == latest["seq"] + 1
 
 
 @pytest.mark.asyncio
@@ -138,7 +151,14 @@ async def test_seq_starts_again_at_one_after_a_world_reload():
     names = [e["event"] for e in after]
     assert names == ["server_shutdown", "world_restarting", "world_restarted", "state_snapshot"]
     assert [e["seq"] for e in after] == [last_old + 1, last_old + 2, 1, 2]
-    assert after[-1]["data"]["last_event_seq"] == 1
+    restarted = after[2]
+    assert restarted["event"] == "world_restarted"
+    # The snapshot embedded in world_restarted is built before it is emitted:
+    # nothing of the new generation has been emitted yet.
+    assert restarted["data"]["snapshot"]["last_event_seq"] == 0
+    # The state_snapshot that follows carries the seq of world_restarted.
+    assert after[-1]["data"]["last_event_seq"] == restarted["seq"] == 1
+    assert eng.build_snapshot()["last_event_seq"] == 1
     more = await _run(eng, 1, q)
     assert more[0]["seq"] == 3
 
@@ -561,6 +581,7 @@ async def test_a_world_without_a_runtime_pipeline_has_empty_obligations_and_ledg
     snap = [e for e in envelopes if e["event"] == "state_snapshot"][-1]["data"]
     assert snap["obligations"] == [] and snap["ledgers"] == []
     assert snap["last_event_seq"] == envelopes[-1]["seq"] - 1
+    assert eng.build_snapshot()["last_event_seq"] == envelopes[-1]["seq"] - 1
     assert all("movement_net" in c and "movement_count" in c for c in snap["containers"])
     assert len(eng.history) == len(_recorded(envelopes)) > 0
 
@@ -588,9 +609,12 @@ async def test_new_fields_follow_the_numeric_typing_contract_and_get_snapshot_ma
             assert isinstance(o["on_hold"], bool)
             assert len(o["amount"]["amount"].split(".")[1]) == 2
         assert isinstance(snap["last_event_seq"], int)
-    for key in ("obligations", "ledgers", "containers", "config"):
+    for key in ("obligations", "ledgers", "containers", "config", "last_event_seq"):
         assert rest_snap[key] == _wire(event_snap[key]), key
-    assert rest_snap["last_event_seq"] == eng.last_event_seq
+    # No event was emitted after the latest state_snapshot event: GET
+    # /snapshot returns that event's last_event_seq, not its own seq.
+    latest = [e for e in envelopes if e["event"] == "state_snapshot"][-1]
+    assert rest_snap["last_event_seq"] == latest["data"]["last_event_seq"] == latest["seq"] - 1
 
 
 # ---------------------------------------------------------------- unit: the store and the accumulator

@@ -121,6 +121,10 @@ class SimulationEngine:
         # accumulator keeps the snapshot additions (open obligations, ledger
         # and movement totals) from the emitted events since tick 0.
         self._seq: int = 0
+        # Spec 52 §Sequence numbers: `last_event_seq` is the `seq` of the last
+        # event emitted before a snapshot is built, the snapshot events' own
+        # `seq` not included; 0 while the generation has emitted nothing.
+        self._last_event_seq: int = 0
         self.history: EventHistoryStore = EventHistoryStore()
         self._snapshot_state: SnapshotAccumulator = SnapshotAccumulator()
         # ADR-0005: routing runs inside the Pops' Transact() calls, so the
@@ -252,6 +256,8 @@ class SimulationEngine:
         # Spec 52 §Sequence numbers: `seq` rises by one per emitted event, in
         # emission order, and starts at 1 for each world generation.
         self._seq += 1
+        if event_type != "state_snapshot":
+            self._last_event_seq = self._seq
         envelope = {"event": event_type, "data": data, "seq": self._seq}
         # Spec 52 §History store: every event but the lifecycle ones is
         # recorded in full, under the payload's tick, else the in-progress
@@ -277,8 +283,10 @@ class SimulationEngine:
 
     @property
     def last_event_seq(self) -> int:
-        """The `seq` of the last event emitted (spec 52 §Sequence numbers)."""
-        return self._seq
+        """The `seq` of the last event emitted other than a `state_snapshot`
+        (spec 52 §Sequence numbers); 0 when the generation has emitted none.
+        `GET /snapshot` and the latest `state_snapshot` event agree on it."""
+        return self._last_event_seq
 
     # ------------------------------------------------------------------ control API
 
@@ -634,6 +642,7 @@ class SimulationEngine:
         # Spec 52 §History store: the store belongs to one world generation
         # and `seq` starts again at 1; the snapshot additions start over.
         self._seq = 0
+        self._last_event_seq = 0
         self.history.clear()
         self._snapshot_state.clear()
         # Re-resolve v2 runtime context after reload (spec 40).
@@ -1070,7 +1079,7 @@ class SimulationEngine:
                 "debug_history_max_ticks": sim.debug_history_max_ticks,
             },
             # Spec 52 §Snapshot additions.
-            "last_event_seq": self._seq,
+            "last_event_seq": self._last_event_seq,
             "obligations": obligations_payload,
             "ledgers": ledgers_payload,
             "containers": containers_payload,

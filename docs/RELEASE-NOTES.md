@@ -19,8 +19,13 @@ history store, spec 51 §Event history query, spec 52 §Event history, spec 40
 - **`seq` on every stream envelope** (spec 52 §Sequence numbers). The envelope is
   `{event, data, seq}`; `seq` is `1` for the first event of a world generation
   and rises by one per emitted event, in emission order. `state_snapshot`
-  carries `last_event_seq`, the `seq` of the event before it. A world reload
-  starts again at `1` with `world_restarted`.
+  carries `last_event_seq`, the `seq` of the last event emitted before the
+  snapshot was built, snapshot events' own `seq` not included; it is `0`
+  while the generation has emitted nothing, and `GET /snapshot` returns the
+  same value as the latest `state_snapshot` event (clarified and delivered
+  2026-12-27). A world reload starts again at `1` with `world_restarted`,
+  whose embedded snapshot carries `last_event_seq` `0`; the `state_snapshot`
+  after it carries the `seq` of `world_restarted`.
 - **Event history store** (spec 30 §Event history store, spec 52 §History store).
   `EventHistoryStore` records every emitted event except `state_snapshot`,
   `server_shutdown`, `world_restarting`, `world_restarted` and
