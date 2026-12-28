@@ -158,8 +158,12 @@ export function Messages() {
         <button
           type="button"
           className="btn"
-          disabled={!selected || selected.message.read}
-          onClick={() => selected && session.markRead(selected.id)}
+          disabled={!selected}
+          // An already-read message keeps the button focusable (aria-disabled,
+          // not disabled): a native disabled button drops keyboard focus to
+          // the page the moment Mark read succeeds.
+          aria-disabled={!selected || selected.message.read}
+          onClick={() => selected && !selected.message.read && session.markRead(selected.id)}
         >
           Mark read
         </button>

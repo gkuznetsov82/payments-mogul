@@ -67,7 +67,9 @@ function Shell() {
       if (typeof ev.key !== 'string') return
       if (ev.ctrlKey || ev.metaKey || ev.altKey || isTextEntry(ev.target)) return
       // `1`–`7` switch the primary sections.
-      if (!ev.shiftKey && ev.key.length === 1 && ev.key >= '1' && ev.key <= '7') {
+      // Shift is not excluded: on layouts where the top-row digits are typed
+      // with Shift (AZERTY) the browser reports the digit with shiftKey set.
+      if (ev.key.length === 1 && ev.key >= '1' && ev.key <= '7') {
         ev.preventDefault()
         session.setSection(SECTIONS[Number(ev.key) - 1].id)
         return

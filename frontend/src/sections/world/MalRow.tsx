@@ -7,8 +7,13 @@ import { AmountField, Block, CountAmountField, Field, Fields, TextField } from '
  * balance. It has no gates and no drill-down, so it renders no control.
  */
 export function MalRow({ mal }: { mal: MalSnap }) {
+  // Label and id are world config (`world.mal`), so the heading is built from
+  // the snapshot like a vendor's. The region name stays fixed and names no id.
+  const id = typeof mal.mal_id === 'string' && mal.mal_id ? mal.mal_id : null
+  const name = typeof mal.mal_label === 'string' && mal.mal_label ? mal.mal_label : id
+  const title = name && id && name !== id ? `${name} (${id})` : (name ?? 'Market At Large')
   return (
-    <Block title="Market At Large (MAL)">
+    <Block title={title} label="Market At Large row">
       <Fields>
         <TextField label="label" record={mal} field="mal_label" />
         <TextField label="id" record={mal} field="mal_id" />

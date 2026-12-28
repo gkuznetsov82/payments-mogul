@@ -226,6 +226,228 @@ describe('criterion 4: run controls call the existing endpoints', () => {
   })
 })
 
+// Audit "next-day-drops-keyboard-focus". Spec 12 §Simulation controls: Next Day
+// "while paused, advances exactly one tick, then returns to paused. Does not
+// start continuous play". The run mode shown must not leave "paused" for the
+// length of that tick; spec 60 enables Next Day only while paused.
+describe('criterion 4: a Next Day of this client stays paused', () => {
+  beforeEach(() => MockEventSource.reset())
+
+  async function paused() {
+    const server = createServer({ snapshot: makeSnapshot({ tick_id: 5, run_mode: 'paused', last_event_seq: 0 }) })
+    const { session, es } = await connect(server)
+    let seq = 0
+    const on = (stream: MockEventSource) => ({
+      opened: (tick: number) =>
+        stream.emit({ event: 'tick_intake_window_opened', data: { tick_id: tick, intake_window_ms: 0, tick_wall_clock_base_ms: 1000 }, seq: ++seq }),
+      closed: (tick: number) => stream.emit({ event: 'tick_intake_window_closed', data: { tick_id: tick }, seq: ++seq }),
+      committed: (tick: number) =>
+        stream.emit({ event: 'tick_committed', data: { tick_id: tick, inter_tick_wait_ms: 0 }, seq: ++seq }),
+    })
+    return { server, session, es, on, ...on(es), nextSeq: () => ++seq }
+  }
+
+  it('stays "paused" through the intake open, the intake close and the commit of its tick', async () => {
+    const { session, es, opened, closed, committed, nextSeq } = await paused()
+    await session.control('next_day')
+    expect(session.getState().lastControl).toMatchObject({ action: 'next_day', accepted: true })
+    expect(session.getState().runMode).toBe('paused')
+
+    opened(6)
+    await settle()
+    expect(session.getState().runMode).toBe('paused')
+    // The tick is still followed: only the run mode is held.
+    expect(session.getState().intakeOpen).toBe(true)
+    closed(6)
+    await settle()
+    expect(session.getState().runMode).toBe('paused')
+    committed(6)
+    await settle()
+    expect(session.getState().runMode).toBe('paused')
+    expect(session.getState().lastCommittedTick).toBe(6)
+    es.emit({ event: 'state_snapshot', data: makeSnapshot({ tick_id: 6, run_mode: 'paused', last_event_seq: 3 }), seq: nextSeq() })
+    await settle()
+    expect(session.getState().runMode).toBe('paused')
+    expect(session.getState().tickId).toBe(6)
+    session.stop()
+  })
+
+  it('stays "paused" when the events of the tick arrive before the answer to the request', async () => {
+    const { server, session, opened, closed, committed } = await paused()
+    let answer!: (value: { body: unknown }) => void
+    server.handlers['POST /control/next_day'] = () =>
+      new Promise<{ body: unknown }>((resolve) => {
+        answer = resolve
+      })
+    const asking = session.control('next_day')
+    await settle()
+    expect(server.callsTo('POST', '/control/next_day')).toHaveLength(1)
+    opened(6)
+    await settle()
+    expect(session.getState().runMode).toBe('paused')
+    closed(6)
+    committed(6)
+    await settle()
+    expect(session.getState().runMode).toBe('paused')
+    answer({ body: { ok: true, accepted: true, effect: 'advance_one_tick', run_mode: 'paused', command_scope: 'world' } })
+    await asking
+    expect(session.getState().runMode).toBe('paused')
+    expect(session.getState().lastControl).toMatchObject({ action: 'next_day', accepted: true })
+    session.stop()
+  })
+
+  it('an intake window that opens while paused with no Next Day pending shows "running"', async () => {
+    // A Resume from another client: this one sent nothing.
+    const { server, session, opened } = await paused()
+    opened(6)
+    await settle()
+    expect(session.getState().runMode).toBe('running')
+    expect(server.calls.every((c) => c.method === 'GET')).toBe(true)
+    session.stop()
+  })
+
+  it('a second Next Day asked for while the first tick runs: the tick after it stays "paused" too', async () => {
+    // The server accepts a Next Day during a single step (it is paused) and
+    // runs one more tick after the current one.
+    const { session, opened, closed, committed } = await paused()
+    await session.control('next_day')
+    opened(6)
+    await settle()
+    await session.control('next_day')
+    expect(session.getState().lastControl).toMatchObject({ action: 'next_day', accepted: true })
+    closed(6)
+    committed(6)
+    await settle()
+    expect(session.getState().runMode).toBe('paused')
+    opened(7)
+    await settle()
+    expect(session.getState().runMode).toBe('paused')
+    closed(7)
+    committed(7)
+    await settle()
+    expect(session.getState().runMode).toBe('paused')
+    expect(session.getState().lastCommittedTick).toBe(7)
+    // Two requests, two ticks: nothing is left pending for a third.
+    opened(8)
+    await settle()
+    expect(session.getState().runMode).toBe('running')
+    session.stop()
+  })
+
+  it('the tick that opens takes the request: a later intake window shows "running"', async () => {
+    const { session, opened, closed, committed } = await paused()
+    await session.control('next_day')
+    opened(6)
+    closed(6)
+    committed(6)
+    await settle()
+    expect(session.getState().runMode).toBe('paused')
+    // No Next Day was asked for tick 7: another client resumed.
+    opened(7)
+    await settle()
+    expect(session.getState().runMode).toBe('running')
+    session.stop()
+  })
+
+  it('a Next Day the server did not accept leaves nothing pending', async () => {
+    // The server was resumed by another client: it refuses the single step.
+    const { server, session, es, opened, nextSeq } = await paused()
+    server.handlers['POST /control/next_day'] = () => ({
+      body: {
+        ok: false,
+        accepted: false,
+        effect: 'rejected',
+        run_mode: 'running',
+        rejection_reason: 'next_day_requires_paused_state',
+        command_scope: 'world',
+      },
+    })
+    await session.control('next_day')
+    expect(session.getState().lastControl).toMatchObject({ action: 'next_day', accepted: false })
+    expect(session.getState().runMode).toBe('running')
+    // Paused between two ticks, then resumed, both by the other client.
+    es.emit({ event: 'state_snapshot', data: makeSnapshot({ tick_id: 5, run_mode: 'paused', last_event_seq: 0 }), seq: nextSeq() })
+    await settle()
+    expect(session.getState().runMode).toBe('paused')
+    opened(6)
+    await settle()
+    expect(session.getState().runMode).toBe('running')
+    session.stop()
+  })
+
+  it('an HTTP error without a body and a failed request leave nothing pending', async () => {
+    const first = await paused()
+    first.server.handlers['POST /control/next_day'] = () => ({ status: 500, body: 'Internal Server Error' })
+    await first.session.control('next_day')
+    expect(first.session.getState().lastControl).toMatchObject({ action: 'next_day', accepted: false })
+    expect(first.session.getState().runMode).toBe('paused')
+    first.opened(6)
+    await settle()
+    expect(first.session.getState().runMode).toBe('running')
+    first.session.stop()
+
+    MockEventSource.reset()
+    const second = await paused()
+    second.server.down = new TypeError('connection refused')
+    await second.session.control('next_day')
+    expect(second.session.getState().lastControl).toMatchObject({ action: 'next_day', accepted: false, reason: 'connection refused' })
+    expect(second.session.getState().runMode).toBe('paused')
+    second.opened(6)
+    await settle()
+    expect(second.session.getState().runMode).toBe('running')
+    second.session.stop()
+  })
+
+  it('Next Day then Resume before the commit: the next intake window shows "running"', async () => {
+    const { session, es, opened, nextSeq } = await paused()
+    await session.control('next_day')
+    await session.control('resume')
+    expect(session.getState().runMode).toBe('running')
+    // A snapshot emitted before the Resume reached the server still says
+    // paused. The Resume ended the single step, so the window that opens
+    // next is continuous play.
+    es.emit({ event: 'state_snapshot', data: makeSnapshot({ tick_id: 5, run_mode: 'paused', last_event_seq: 0 }), seq: nextSeq() })
+    await settle()
+    expect(session.getState().runMode).toBe('paused')
+    opened(6)
+    await settle()
+    expect(session.getState().runMode).toBe('running')
+    session.stop()
+  })
+
+  it('a lost stream ends the pending Next Day', async () => {
+    const { session, es, on } = await paused()
+    await session.control('next_day')
+    es.fail()
+    await settle()
+    session.reconnect()
+    await settle()
+    const next = MockEventSource.last
+    next.open()
+    await settle()
+    expect(session.getState().conn).toBe('live')
+    expect(session.getState().runMode).toBe('paused')
+    on(next).opened(6)
+    await settle()
+    expect(session.getState().runMode).toBe('running')
+    session.stop()
+  })
+
+  it('a world reset ends the pending Next Day', async () => {
+    const { session, es } = await paused()
+    await session.control('next_day')
+    const fresh = makeSnapshot({ tick_id: 0, world_generation: 1, run_mode: 'paused', last_event_seq: 0 })
+    es.emit({ event: 'world_restarted', data: { world_generation: 1, tick_id: 0, snapshot: fresh }, seq: 1 })
+    await settle()
+    expect(session.getState().resetCount).toBe(1)
+    expect(session.getState().runMode).toBe('paused')
+    es.emit({ event: 'tick_intake_window_opened', data: { tick_id: 1, intake_window_ms: 0, tick_wall_clock_base_ms: 1000 }, seq: 2 })
+    await settle()
+    expect(session.getState().runMode).toBe('running')
+    session.stop()
+  })
+})
+
 describe('criterion 4: the single-budget countdown', () => {
   beforeEach(() => MockEventSource.reset())
 
@@ -765,15 +987,35 @@ describe('messages (store side of criterion 12)', () => {
     session.stop()
   })
 
-  it('an invoice_id wins over a settlement_demand_id, and the demand is the fallback', async () => {
-    const { session, es } = await withMessages()
+  it('an invoice_id is the only key of a message that carries one: its settlement_demand_id is no fallback', async () => {
+    const { server, session, es } = await withMessages()
     es.emit({ event: 'operator_message_event', data: { tick_id: 5, ...message('both', { invoice_id: 'inv_fee_1', settlement_demand_id: 'sd_clearing' }) }, seq: 5 })
     es.emit({ event: 'operator_message_event', data: { tick_id: 5, ...message('closed-invoice', { invoice_id: 'inv_closed', settlement_demand_id: 'sd_clearing' }) }, seq: 6 })
     await settle()
-    const [, , , both, closed] = session.getState().messages
+    const [, demandOnly, , both, closed] = session.getState().messages
+    // The invoice the message names is selected, not the invoice of its demand.
     expect(session.drillToObligation(both.id)).toBe(true)
     expect(session.getState().ui.selected.obligation).toBe('inv_fee_1')
-    expect(session.drillToObligation(closed.id)).toBe(true)
+
+    // `inv_closed` is not an open obligation. `inv_sd_1` is open and shares the
+    // demand id, but it is another invoice: nothing is selected.
+    session.setSection('messages')
+    session.select('obligation', null)
+    const calls = server.calls.length
+    expect(session.getState().snapshot?.obligations?.some((o) => o.settlement_demand_id === 'sd_clearing')).toBe(true)
+    expect(session.drillToObligation(closed.id)).toBe(false)
+    const st = session.getState()
+    expect(st.ui.section).toBe('messages')
+    expect(st.ui.selected.obligation).toBeNull()
+    const notice = st.logs.logs.find((e) => e.event === null && /no open obligation/.test(e.text))
+    expect(notice?.text).toMatch(/closed-invoice/)
+    expect(notice?.text).toMatch(/inv_closed/)
+    expect(notice?.text).not.toMatch(/sd_clearing/)
+    expect(server.calls).toHaveLength(calls)
+
+    // A message that names only the demand still selects its open invoice.
+    expect(demandOnly.message.invoice_id).toBeUndefined()
+    expect(session.drillToObligation(demandOnly.id)).toBe(true)
     expect(session.getState().ui.selected.obligation).toBe('inv_sd_1')
     session.stop()
   })

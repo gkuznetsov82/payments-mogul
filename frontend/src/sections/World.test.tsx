@@ -52,6 +52,10 @@ async function openTab(user: ReturnType<typeof userEvent.setup>, name: string) {
 
 const money = (amount: string) => ({ amount, currency: 'USD' })
 
+/** Accessible name of the MAL block. It names no id: the heading carries the
+ *  world's own label and id (spec 60: no id is written into the client). */
+const MAL_ROW = 'Market At Large row'
+
 describe('World sub-tabs', () => {
   beforeEach(() => MockEventSource.reset())
 
@@ -151,7 +155,9 @@ describe('World / Summary', () => {
     expect(field(totals, 'population')).toBe('1,000')
     expect(field(totals, 'onboarded')).toBe('420')
 
-    const mal = block('Market At Large (MAL)')
+    // The region name is fixed; the heading is the world's label and id.
+    const mal = block(MAL_ROW)
+    expect(within(mal).getByRole('heading')).toHaveTextContent(/^Market At Large \(MAL_X\)$/)
     expect(field(mal, 'label')).toBe('Market At Large')
     expect(field(mal, 'id')).toBe('MAL_X')
     expect(field(mal, 'role')).toBe('terminal sink, no gates')
@@ -188,12 +194,18 @@ describe('World / Summary', () => {
       data: {
         tick_id: 6,
         simulation_date: '2030-03-07',
+        onboard_requested: 15,
         onboard_accepted: 12,
+        onboard_rejected: 3,
+        transact_requested: 36,
         transact_succeeded: 30,
+        transact_failed: 6,
         transact_amount: money('900.00'),
         income_amount: money('5000.00'),
+        loaded_count: 8,
         loaded_amount: money('800.00'),
-        withdrawn_amount: money('0.00'),
+        withdrawn_count: 2,
+        withdrawn_amount: money('50.00'),
         absorbed_txn_count: 70,
         absorbed_amount: money('1400.00'),
         spend_authorized_count: 33,
@@ -208,19 +220,25 @@ describe('World / Summary', () => {
     })
     const tick = await screen.findByRole('region', { name: 'Last committed tick' })
     expect(field(tick, 'tick')).toBe('6')
+    // Spec 60 View A: onboard and transact requested / accepted / failed.
+    expect(field(tick, 'onboard requested')).toBe('15')
     expect(field(tick, 'onboard accepted')).toBe('12')
+    expect(field(tick, 'onboard rejected')).toBe('3')
+    expect(field(tick, 'transact requested')).toBe('36')
     expect(field(tick, 'transact succeeded')).toBe('30')
+    expect(field(tick, 'transact failed')).toBe('6')
     expect(field(tick, 'transact amount')).toBe('900.00 USD')
     expect(field(tick, 'income')).toBe('5,000.00 USD')
-    expect(field(tick, 'loaded')).toBe('800.00 USD')
-    expect(field(tick, 'withdrawn')).toBe('0.00 USD')
+    expect(field(tick, 'loaded')).toBe('8 / 800.00 USD')
+    expect(field(tick, 'withdrawn')).toBe('2 / 50.00 USD')
     expect(field(tick, 'absorbed')).toBe('70 / 1,400.00 USD')
     expect(field(tick, 'spend authorized')).toBe('33 / 990.00 USD')
     expect(field(tick, 'spend cleared')).toBe('30 / 900.00 USD')
     expect(field(tick, 'return authorized')).toBe('1 / 5.00 USD')
     expect(field(tick, 'return cleared')).toBe('0 / 0.00 USD')
 
-    // A later tick without the funding, absorption and message-pattern fields.
+    // A later tick without the requested / rejected / failed counts and the
+    // funding, absorption and message-pattern fields.
     es.emit({
       event: 'tick_committed',
       seq: 2,
@@ -229,10 +247,30 @@ describe('World / Summary', () => {
     await settle()
     const next = block('Last committed tick')
     expect(field(next, 'tick')).toBe('7')
+    expect(field(next, 'onboard accepted')).toBe('3')
+    expect(field(next, 'transact succeeded')).toBe('4')
     expect(field(next, 'transact amount')).toBe('12.50 USD')
-    for (const label of ['income', 'loaded', 'withdrawn', 'absorbed', 'spend authorized', 'return cleared']) {
-      expect(field(next, label)).toBeNull()
+    for (const label of [
+      'onboard requested',
+      'onboard rejected',
+      'transact requested',
+      'transact failed',
+      'income',
+      'loaded',
+      'withdrawn',
+      'absorbed',
+      'spend authorized',
+      'spend cleared',
+      'return authorized',
+      'return cleared',
+    ]) {
+      expect(field(next, label), label).toBeNull()
     }
+    // Only the amount of a pair is carried: the count is not invented.
+    es.emit({ event: 'tick_committed', seq: 3, data: { tick_id: 8, loaded_amount: money('800.00'), withdrawn_count: 2 } })
+    await settle()
+    expect(field(block('Last committed tick'), 'loaded')).toBe('800.00 USD')
+    expect(field(block('Last committed tick'), 'withdrawn')).toBe('2')
     session.stop()
   })
 
@@ -242,10 +280,53 @@ describe('World / Summary', () => {
     delete snapshot.scenario_start_date_resolved
     delete snapshot.pops?.pop_a.pop_count
     const { session } = await mount(snapshot)
-    expect(screen.queryByRole('region', { name: 'Market At Large (MAL)' })).toBeNull()
+    expect(screen.queryByRole('region', { name: MAL_ROW })).toBeNull()
     expect(field(block('Simulation context'), 'start date')).toBeNull()
     expect(field(block('World totals'), 'population')).toBeNull()
     expect(field(block('World totals'), 'onboarded')).toBe('420')
+    session.stop()
+  })
+
+  it('heads the MAL row with the label and id the world gives it, in Summary and in Agents', async () => {
+    // `world.mal` may rename MAL (spec 40); spec 60: no id is written into the client.
+    const snapshot = makeSnapshot()
+    snapshot.mal = { ...snapshot.mal, mal_id: 'ROTW_X', mal_label: 'Rest of the World' }
+    const { session, user, view } = await mount(snapshot)
+
+    const summary = block(MAL_ROW)
+    expect(within(summary).getByRole('heading')).toHaveTextContent(/^Rest of the World \(ROTW_X\)$/)
+    expect(field(summary, 'label')).toBe('Rest of the World')
+    expect(field(summary, 'id')).toBe('ROTW_X')
+    expect(field(summary, 'absorbed')).toBe('700 / 14,000.00 USD')
+    // The default name and id are nowhere on the page.
+    expect(view.container.textContent).not.toContain('Market At Large')
+    expect(view.container.textContent).not.toMatch(/\bMAL\b/)
+
+    await openTab(user, 'Agents')
+    expect(optionValues(select('Agent'))).toEqual(['v_issuer', 'v_scheme', 'ROTW_X'])
+    await user.selectOptions(select('Agent'), 'ROTW_X')
+    await settle()
+    const row = block(MAL_ROW)
+    expect(within(row).getByRole('heading')).toHaveTextContent(/^Rest of the World \(ROTW_X\)$/)
+    expect(field(row, 'id')).toBe('ROTW_X')
+    expect(view.container.textContent).not.toContain('Market At Large')
+    expect(row.textContent).not.toMatch(/\bMAL\b/)
+    session.stop()
+  })
+
+  it('heads the MAL row with the id alone when the snapshot carries no label, or a label equal to the id', async () => {
+    const snapshot = makeSnapshot()
+    snapshot.mal = { ...snapshot.mal, mal_id: 'ROTW_X' }
+    delete snapshot.mal.mal_label
+    const { session, es } = await mount(snapshot)
+    expect(within(block(MAL_ROW)).getByRole('heading')).toHaveTextContent(/^ROTW_X$/)
+    expect(field(block(MAL_ROW), 'label')).toBeNull()
+
+    const same = makeSnapshot({ tick_id: 6, last_event_seq: 0 })
+    same.mal = { ...same.mal, mal_id: 'ROTW_X', mal_label: 'ROTW_X' }
+    es.emit({ event: 'state_snapshot', seq: 1, data: same })
+    await settle()
+    expect(within(block(MAL_ROW)).getByRole('heading')).toHaveTextContent(/^ROTW_X$/)
     session.stop()
   })
 })
@@ -287,7 +368,7 @@ describe('World / Agents', () => {
     // The other vendor and MAL are not shown.
     expect(screen.queryByRole('region', { name: 'Vendor v_scheme' })).toBeNull()
     expect(screen.queryByRole('region', { name: 'Product p_scheme' })).toBeNull()
-    expect(screen.queryByRole('region', { name: 'Market At Large (MAL)' })).toBeNull()
+    expect(screen.queryByRole('region', { name: MAL_ROW })).toBeNull()
     session.stop()
   })
 
@@ -335,7 +416,8 @@ describe('World / Agents', () => {
 
     await user.selectOptions(select('Agent'), 'MAL_X')
     await settle()
-    expect(field(block('Market At Large (MAL)'), 'id')).toBe('MAL_X')
+    expect(field(block(MAL_ROW), 'id')).toBe('MAL_X')
+    expect(within(block(MAL_ROW)).getByRole('heading')).toHaveTextContent(/^Market At Large \(MAL_X\)$/)
     expect(screen.queryByRole('region', { name: /^Vendor / })).toBeNull()
     expect(screen.queryByRole('region', { name: /^Product / })).toBeNull()
     session.stop()
@@ -680,8 +762,13 @@ describe('World selectors follow the snapshot', () => {
     session.stop()
   })
 
-  it('returns to Summary and clears the selectors on a world reset', async () => {
+  it('returns to Summary and clears the selectors and the last-tick block on a world reset', async () => {
     const { session, es, user } = await mount()
+    // A tick committed in the world that is about to be replaced.
+    es.emit({ event: 'tick_committed', seq: 1, data: { tick_id: 6, onboard_accepted: 12, transact_succeeded: 30 } })
+    await settle()
+    expect(field(block('Last committed tick'), 'tick')).toBe('6')
+    expect(field(block('Last committed tick'), 'onboard accepted')).toBe('12')
     await openTab(user, 'Agents')
     await user.selectOptions(select('Agent'), 'MAL_X')
     await openTab(user, 'Controls')
@@ -715,7 +802,11 @@ describe('World selectors follow the snapshot', () => {
     expect(session.getState().ui.scope).toEqual({})
     expect(field(block('Simulation context'), 'generation')).toBe('1')
     expect(field(block('World totals'), 'population')).toBe('5')
-    expect(screen.queryByRole('region', { name: 'Market At Large (MAL)' })).toBeNull()
+    expect(screen.queryByRole('region', { name: MAL_ROW })).toBeNull()
+    // The figures of the old world's last tick are gone: the new world has
+    // committed no tick yet.
+    expect(screen.queryByRole('region', { name: 'Last committed tick' })).toBeNull()
+    expect(session.getState().lastTickSummary).toBeNull()
 
     await openTab(user, 'Controls')
     expect(select('Creditor product / target').value).toBe(SCOPE_NONE)

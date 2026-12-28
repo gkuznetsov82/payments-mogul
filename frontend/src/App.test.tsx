@@ -3,7 +3,7 @@
 // §Web client "Shell", §Sub-tabs; spec 12 §Keyboard and focus behavior;
 // spec 62 §Web client tokens).
 
-import { render, screen, waitFor, within } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from './App'
@@ -120,6 +120,34 @@ describe('App shell: sections and keys (criterion 18)', () => {
     await user.keyboard('{Control>}2{/Control}')
     await user.keyboard('{Alt>}3{/Alt}')
     await user.keyboard('{Meta>}4{/Meta}')
+    await settle()
+    expect(selectedSections()).toEqual(['1 World'])
+    session.stop()
+  })
+
+  it('switches on a digit reported with Shift held, and not on the shifted symbol', async () => {
+    // Criterion 18 "1-7 switch": on a layout that types the top-row digits
+    // with Shift the browser reports the digit itself with `shiftKey` set.
+    const { session } = await openApp()
+    fireEvent.keyDown(window, { key: '5', shiftKey: true })
+    await waitFor(() => expect(selectedSections()).toEqual(['5 Obligations']))
+    expect(session.getState().ui.section).toBe('obligations')
+
+    // Shift+1 on a layout where that types `!` is not a section key.
+    const before = session.getState()
+    for (const key of ['!', '@', '&', '*']) fireEvent.keyDown(window, { key, shiftKey: true })
+    await settle()
+    expect(session.getState()).toBe(before)
+    expect(selectedSections()).toEqual(['5 Obligations'])
+
+    // The key is taken, as an unshifted digit is.
+    expect(fireEvent.keyDown(window, { key: '1', shiftKey: true })).toBe(false)
+    await waitFor(() => expect(selectedSections()).toEqual(['1 World']))
+    expect(fireEvent.keyDown(window, { key: '!', shiftKey: true })).toBe(true)
+    // Shift with Ctrl, Alt or Meta is still a browser shortcut.
+    fireEvent.keyDown(window, { key: '3', shiftKey: true, ctrlKey: true })
+    fireEvent.keyDown(window, { key: '3', shiftKey: true, altKey: true })
+    fireEvent.keyDown(window, { key: '3', shiftKey: true, metaKey: true })
     await settle()
     expect(selectedSections()).toEqual(['1 World'])
     session.stop()
@@ -580,7 +608,13 @@ describe('web tokens and number rendering (criterion 17)', () => {
     expect(reset).toBeGreaterThan(-1)
     expect(base).toBeGreaterThan(-1)
     expect(css.slice(base, reset)).not.toContain('}')
-    expect(css).toMatch(/@layer components\s*\{[\s\S]*\.btn:disabled\s*\{[^}]*color:\s*var\(--color-muted\)/)
+    // A button that is only `aria-disabled` (it stays focusable) looks the same.
+    expect(css).toMatch(
+      /@layer components\s*\{[\s\S]*\.btn:disabled,\s*\.btn\[aria-disabled="true"\]\s*\{[^}]*color:\s*var\(--color-muted\)/,
+    )
+    const hover = /\.btn:hover([^\s{]*)\s*\{/.exec(css)?.[1] ?? ''
+    expect(hover).toContain(':not(:disabled)')
+    expect(hover).toContain(':not([aria-disabled="true"])')
     expect(css).toMatch(/\.btn\[aria-pressed="true"\][\s\S]*?\{[^}]*color:\s*var\(--color-accent\)/)
   })
 

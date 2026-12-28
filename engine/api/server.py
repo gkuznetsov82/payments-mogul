@@ -12,6 +12,7 @@ import asyncio
 import json
 import logging
 import logging.config
+import mimetypes
 import os
 import signal
 import uuid
@@ -20,7 +21,7 @@ from pathlib import Path
 from typing import AsyncGenerator, Optional
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
+from fastapi.responses import HTMLResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
 from engine.config.loader import ConfigValidationError, load_config
@@ -379,7 +380,7 @@ async def events(request: Request):
 # Media types of the files a Vite build emits. The platform table is not
 # trusted for these: on Windows it is read from the registry, where `.js` is
 # often `text/plain`, and a browser refuses a module script of that type.
-# Any other suffix is left to FileResponse.
+# Any other suffix is guessed from the platform table.
 _WEB_UI_MEDIA_TYPES = {
     ".html": "text/html; charset=utf-8",
     ".js": "text/javascript; charset=utf-8",
@@ -419,15 +420,67 @@ npm run build</pre>
 """
 
 
+def _is_plain_relative(asset_path: str) -> bool:
+    """True when the request path, joined to the build root, cannot replace
+    it. Lexical, so it is decided before any filesystem call: on Windows a
+    UNC or drive path replaces the root in the join, and resolving it opens
+    that path (for a UNC path, a network connection). `..` is not refused
+    here; the containment check in `_web_ui_asset` answers it."""
+    return (bool(asset_path) and not asset_path.startswith("/")
+            and not any(ch in asset_path for ch in "\\:\x00"))
+
+
+def _read_web_ui_file(path: Path) -> Optional[bytes]:
+    """The bytes of one build file, or None when it is not a readable regular
+    file. The file is read here and not opened after the handler has
+    returned: `npm run build` empties the directory first, and a file that is
+    removed between an existence check and a later open would end in HTTP 500.
+    Build files are small, so one is read whole."""
+    try:
+        if not path.is_file():
+            return None
+        return path.read_bytes()
+    except (OSError, ValueError):
+        return None
+
+
+def _web_ui_file_response(path: Path, body: bytes) -> Response:
+    suffix = path.suffix.lower()
+    media_type = (_WEB_UI_MEDIA_TYPES.get(suffix) or mimetypes.guess_type(path.name)[0]
+                  or "application/octet-stream")
+    # A page names hashed assets, so it must be revalidated on every load or
+    # a rebuild would keep serving the old bundle. `/ui/index.html` is the
+    # same file as `GET /`.
+    headers = {"Cache-Control": "no-cache"} if suffix == ".html" else None
+    return Response(body, media_type=media_type, headers=headers)
+
+
 def _web_ui_index() -> Response:
     index_path = WEB_UI_DIR / "index.html"
-    if index_path.is_file():
-        # The entry page names hashed assets, so it must be revalidated on
-        # every load or a rebuild would keep serving the old bundle.
-        return FileResponse(index_path, media_type=_WEB_UI_MEDIA_TYPES[".html"],
-                            headers={"Cache-Control": "no-cache"})
-    return HTMLResponse(_WEB_UI_NOT_BUILT_PAGE, headers={"Cache-Control": "no-cache"})
+    body = _read_web_ui_file(index_path)
+    if body is None:
+        return HTMLResponse(_WEB_UI_NOT_BUILT_PAGE, headers={"Cache-Control": "no-cache"})
+    return _web_ui_file_response(index_path, body)
 
+
+def _web_ui_asset(asset_path: str) -> Response:
+    body = None
+    if _is_plain_relative(asset_path):
+        try:
+            root = WEB_UI_DIR.resolve()
+            target = (root / asset_path).resolve()
+            if target.is_relative_to(root):
+                body = _read_web_ui_file(target)
+        except (OSError, ValueError):
+            # A path the filesystem cannot name.
+            body = None
+    if body is None:
+        raise HTTPException(404, "Not found")
+    return _web_ui_file_response(target, body)
+
+
+# Both handlers read the disk in a worker thread, off the event loop the
+# simulation runs on.
 
 @app.get("/", include_in_schema=False)
 @app.get("/ui", include_in_schema=False)
@@ -435,24 +488,12 @@ def _web_ui_index() -> Response:
 async def web_ui_index():
     """The play URL (ADR-0009 decision 9): the built UI, or the page that
     names the build command."""
-    return _web_ui_index()
+    return await asyncio.to_thread(_web_ui_index)
 
 
 @app.get("/ui/{asset_path:path}", include_in_schema=False)
 async def web_ui_asset(asset_path: str):
-    """One file of the build. A path that resolves outside the build
-    directory (`..` segments, a symlink) is answered like a missing file."""
-    try:
-        root = WEB_UI_DIR.resolve()
-        target = (root / asset_path).resolve()
-        found = target.is_relative_to(root) and target.is_file()
-    except (OSError, ValueError):
-        # A path the filesystem cannot name (for example an embedded NUL).
-        found = False
-    if not found:
-        raise HTTPException(404, "Not found")
-    suffix = target.suffix.lower()
-    # A page is revalidated like the entry page (`/ui/index.html` is the same
-    # file as `GET /`); the hashed assets it names keep the default validators.
-    headers = {"Cache-Control": "no-cache"} if suffix == ".html" else None
-    return FileResponse(target, media_type=_WEB_UI_MEDIA_TYPES.get(suffix), headers=headers)
+    """One file of the build. A path that is not plainly relative, or that
+    resolves outside the build directory (`..` segments, a symlink), is
+    answered like a missing file."""
+    return await asyncio.to_thread(_web_ui_asset, asset_path)

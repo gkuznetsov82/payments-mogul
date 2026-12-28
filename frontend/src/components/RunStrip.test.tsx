@@ -213,6 +213,79 @@ describe('RunStrip (criterion 4)', () => {
     session.stop()
   })
 
+  it.each([
+    ['after the answer to the request', false],
+    ['before the answer to the request', true],
+  ])('keeps Next Day enabled and focused through the tick it asked for, events %s', async (_when, answerLast) => {
+    // Criterion 18; spec 12 §Simulation controls: Next Day returns to paused.
+    // A button disabled for the length of the tick would drop keyboard focus
+    // to the page, and the next Enter would do nothing.
+    const user = userEvent.setup()
+    const server = createServer()
+    let answer = () => {}
+    if (answerLast) {
+      const held = new Promise<void>((resolve) => {
+        answer = resolve
+      })
+      server.handlers['POST /control/next_day'] = async () => {
+        await held
+        return { body: { ok: true, accepted: true, effect: 'advance_one_tick', run_mode: 'paused', command_scope: 'world' } }
+      }
+    }
+    const { session, es } = await connect(server)
+    renderStrip(session)
+    const nextDay = button('Next Day')
+    // Every change of the attribute is recorded, a passing one included.
+    let disabledChanges = 0
+    const observer = new MutationObserver((changes) => {
+      disabledChanges += changes.length
+    })
+    observer.observe(nextDay, { attributes: true, attributeFilter: ['disabled'] })
+
+    nextDay.focus()
+    expect(nextDay).toHaveFocus()
+    await user.keyboard('{Enter}')
+    await settle()
+    expect(server.callsTo('POST', '/control/next_day')).toHaveLength(1)
+
+    const stillOperable = () => {
+      expect(button('Next Day')).toBe(nextDay)
+      expect(nextDay).toBeEnabled()
+      expect(document.activeElement).toBe(nextDay)
+    }
+    stillOperable()
+    const tick = [
+      { event: 'tick_intake_window_opened', data: { tick_id: 6, intake_window_ms: 0, tick_wall_clock_base_ms: 1000 }, seq: 1 },
+      { event: 'tick_intake_window_closed', data: { tick_id: 6 }, seq: 2 },
+      { event: 'tick_committed', data: { tick_id: 6, simulation_date: '2030-03-07', inter_tick_wait_ms: 0 }, seq: 3 },
+      {
+        event: 'state_snapshot',
+        data: makeSnapshot({ tick_id: 6, simulation_date: '2030-03-07', run_mode: 'paused', last_event_seq: 3 }),
+        seq: 4,
+      },
+    ]
+    for (const envelope of tick) {
+      es.emit(envelope)
+      await settle()
+      stillOperable()
+    }
+    answer()
+    await settle()
+    stillOperable()
+    // The tick was applied: the strip moved on, and the mode is as it was.
+    expect(screen.getByTestId('run-tick')).toHaveTextContent(/^6$/)
+    expect(screen.getByTestId('run-mode')).toHaveTextContent('PAUSED')
+    expect(screen.getByTestId('run-last-control')).toHaveTextContent('advance_one_tick')
+
+    await user.keyboard('{Enter}')
+    await settle()
+    expect(server.callsTo('POST', '/control/next_day')).toHaveLength(2)
+    stillOperable()
+    observer.disconnect()
+    expect(disabledChanges).toBe(0)
+    session.stop()
+  })
+
   it('marks the speed button that matches the current speed as pressed', async () => {
     const user = userEvent.setup()
     const server = createServer()

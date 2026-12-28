@@ -697,6 +697,104 @@ describe('criterion 3: events that are never recorded are never taken for duplic
     session.stop()
   })
 
+  // Audit "join-close-lifecycle-seq-skip". Lifecycle events are never recorded
+  // (spec 52 §History store), so their `seq` is no mark of what was applied:
+  // recorded events below it may still be missing (criterion 3: "No event
+  // between the fill and the live stream is skipped").
+  it('lifecycle events seen when a stream is lost during the join do not hide the recorded events below them', async () => {
+    const server = createServer({ snapshot: makeSnapshot({ last_event_seq: 3 }), records: baseRecords() })
+    const session = newSession(server)
+    session.start()
+    await settle()
+    const es = MockEventSource.last
+    expect(eventSeqs(session, 'books')).toEqual([2])
+    // Seq 4 is recorded before the stream is accepted: only the history has it.
+    server.records.push(rec(4, 5, 'posting_entry_event', { posting_id: 'p4' }))
+    const gate = deferred<{ body: unknown }>()
+    server.handlers['GET /history/events'] = () => gate.promise
+    es.open()
+    // While the catch-up is in flight: one more recorded event, then a reload
+    // that is announced and fails, then the stream is lost.
+    es.emit({ event: 'posting_entry_event', data: { tick_id: 5, posting_id: 'p5' }, seq: 5 })
+    es.emit({ event: 'server_shutdown', data: { reason: 'config_reload_restart', reconnect_after_ms: 2000, will_restart: true }, seq: 6 })
+    es.emit({ event: 'world_restarting', data: { world_generation: 1, reason: 'reload_requested' }, seq: 7 })
+    es.emit({ event: 'world_restart_failed', data: { world_generation: 1, error_codes: ['E_WORLD_MISSING_POP'], rejection_reason: 'no pops' }, seq: 8 })
+    es.fail()
+    await settle()
+    expect(session.getState().conn).toBe('waiting')
+    // The lifecycle events were applied: no later fill would carry them.
+    for (const name of ['server_shutdown', 'world_restarting', 'world_restart_failed']) {
+      expect(session.getState().logs.logs.filter((e) => e.event === name)).toHaveLength(1)
+    }
+    expect(eventSeqs(session, 'books')).toEqual([2])
+
+    // The late catch-up answer belongs to a stream that is gone.
+    gate.resolve({ body: historyBody([]) })
+    delete server.handlers['GET /history/events']
+    await settle()
+    // The same world: the reload failed. Its history holds seq 1..5; seq 6..8
+    // were emitted and not recorded.
+    server.records.push(rec(5, 5, 'posting_entry_event', { posting_id: 'p5' }))
+    server.snapshot = makeSnapshot({ last_event_seq: 8 })
+    session.reconnect()
+    await settle()
+    const next = MockEventSource.last
+    next.open()
+    await settle()
+
+    const st = session.getState()
+    expect(st.conn).toBe('live')
+    expect(st.resetCount).toBe(0)
+    // Seq 4 and 5 are below the lifecycle seq 8 and were never applied.
+    expect(eventSeqs(session, 'books')).toEqual([2, 4, 5])
+    expect(st.logs.books.map((e) => e.data?.posting_id)).toEqual(['p1', 'p4', 'p5'])
+    expect(eventSeqs(session, 'accounts')).toEqual([1])
+    expect(st.logs.logs.filter((e) => e.event === 'tick_committed').map((e) => e.seq)).toEqual([3])
+    // The join still holds: a repeat is skipped, the next event is applied.
+    next.emit({ event: 'posting_entry_event', data: { tick_id: 5, posting_id: 'p5' }, seq: 5 })
+    next.emit({ event: 'posting_entry_event', data: { tick_id: 6, posting_id: 'p9' }, seq: 9 })
+    await settle()
+    expect(eventSeqs(session, 'books')).toEqual([2, 4, 5, 9])
+    session.stop()
+  })
+
+  it('after world_restarted the new generation is joined from its seq 2, each event once, also across a reconnect', async () => {
+    const { server, session, es } = await live()
+    es.emit({ event: 'server_shutdown', data: { reason: 'config_reload_restart', reconnect_after_ms: 2000, will_restart: true }, seq: 41 })
+    es.emit({ event: 'world_restarting', data: { world_generation: 1, reason: 'reload_requested' }, seq: 42 })
+    const fresh = makeSnapshot({ tick_id: 0, world_generation: 1, last_event_seq: 0 })
+    // Seq 1 of the new generation is `world_restarted`; its first recorded
+    // event is seq 2.
+    es.emit({ event: 'world_restarted', data: { world_generation: 1, tick_id: 0, snapshot: fresh }, seq: 1 })
+    es.emit({ event: 'posting_entry_event', data: { tick_id: 1, posting_id: 'n2' }, seq: 2 })
+    es.emit({ event: 'posting_entry_event', data: { tick_id: 1, posting_id: 'n2' }, seq: 2 })
+    es.emit({ event: 'posting_entry_event', data: { tick_id: 1, posting_id: 'n3' }, seq: 3 })
+    await settle()
+    expect(session.getState().resetCount).toBe(1)
+    expect(session.getState().worldGeneration).toBe(1)
+    expect(session.getState().logs.books.map((e) => e.data?.posting_id)).toEqual(['n2', 'n3'])
+
+    // The stream is lost and found again in the same new world: seq 4 was
+    // recorded meanwhile. Nothing resets, nothing repeats, nothing is skipped.
+    es.fail()
+    await settle()
+    server.snapshot = makeSnapshot({ tick_id: 1, world_generation: 1, last_event_seq: 4 })
+    server.records = [
+      rec(2, 1, 'posting_entry_event', { posting_id: 'n2' }),
+      rec(3, 1, 'posting_entry_event', { posting_id: 'n3' }),
+      rec(4, 1, 'posting_entry_event', { posting_id: 'n4' }),
+    ]
+    session.reconnect()
+    await settle()
+    MockEventSource.last.open()
+    await settle()
+    const st = session.getState()
+    expect(st.conn).toBe('live')
+    expect(st.resetCount).toBe(1)
+    expect(st.logs.books.map((e) => e.data?.posting_id)).toEqual(['n2', 'n3', 'n4'])
+    session.stop()
+  })
+
   it('sees a server_shutdown that waited when the stream closes before the join finished', async () => {
     const server = createServer({ snapshot: makeSnapshot({ last_event_seq: 3 }), records: baseRecords() })
     const session = newSession(server)

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import os
 import re
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import pytest
 from fastapi import HTTPException
@@ -163,7 +163,9 @@ async def test_asset_handler_refuses_paths_outside_the_build(built):
         assert exc.value.status_code == 404, path
 
     inside = await server.web_ui_asset("assets/../assets/app.js")
-    assert Path(inside.path) == (built / "assets" / "app.js").resolve()
+    assert inside.status_code == 200
+    assert inside.body == APP_JS.encode("utf-8")
+    assert "javascript" in inside.media_type
 
 
 async def test_asset_handler_refuses_a_link_that_leaves_the_build(built):
@@ -175,6 +177,215 @@ async def test_asset_handler_refuses_a_link_that_leaves_the_build(built):
     with pytest.raises(HTTPException) as exc:
         await server.web_ui_asset("assets/linked.txt")
     assert exc.value.status_code == 404
+
+
+# ---------------------------------------------------------------- lexical refusal before the filesystem
+
+# A UNC path, a drive path and a rooted path replace the build root when
+# joined to it on Windows, and resolving one opens it (a UNC path is a network
+# connection). They are refused on the text alone, on every platform.
+REFUSED_PATHS = [
+    "//host/share/x",
+    "\\\\host\\share\\x",
+    "\\\\?\\UNC\\host\\share\\x",
+    "/x",
+    "C:/x",
+    "c:x",
+    "a\x00b",
+    "",
+]
+ACCEPTED_PATHS = ["assets/app.js", "assets/../assets/app.js", "index.html"]
+
+
+@pytest.mark.parametrize("path", REFUSED_PATHS)
+def test_lexical_rule_refuses(path):
+    assert server._is_plain_relative(path) is False
+
+
+@pytest.mark.parametrize("path", ACCEPTED_PATHS)
+def test_lexical_rule_accepts(path):
+    # `..` is left to the containment check after the resolve.
+    assert server._is_plain_relative(path) is True
+
+
+@pytest.mark.parametrize("path", REFUSED_PATHS + ACCEPTED_PATHS + [
+    "//?/UNC/host/share/x", "//./pipe/x", "\\x", "assets\\app.js", "assets/app.js:stream",
+    "D:", "assets/C:/x", "..", "a/b/c.woff2",
+])
+def test_lexical_rule_leaves_no_windows_anchor(path):
+    """Platform-independent: a path with a drive or a root by Windows or
+    POSIX path rules is refused, so joining an accepted path to the build
+    root keeps the root."""
+    accepted = server._is_plain_relative(path)
+    if PureWindowsPath(path).anchor or PurePosixPath(path).anchor:
+        assert not accepted
+    if accepted:
+        for root in (PureWindowsPath("C:/repo/frontend/dist"), PurePosixPath("/repo/frontend/dist")):
+            assert (root / path).parts[:len(root.parts)] == root.parts
+
+
+@pytest.fixture
+def filesystem_calls(monkeypatch) -> list:
+    """Records every `Path.resolve` and every build-file read."""
+    calls: list = []
+    real_resolve = Path.resolve
+    real_read = server._read_web_ui_file
+
+    def resolve(self, *args, **kwargs):
+        calls.append(("resolve", str(self)))
+        return real_resolve(self, *args, **kwargs)
+
+    def read(path):
+        calls.append(("read", str(path)))
+        return real_read(path)
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    monkeypatch.setattr(server, "_read_web_ui_file", read)
+    return calls
+
+
+@pytest.mark.parametrize("url, asset_path", [
+    ("/ui///host/share/x", "//host/share/x"),
+    ("/ui//host/share/x", "/host/share/x"),
+    ("/ui/%5C%5Chost%5Cshare%5Cx", "\\\\host\\share\\x"),
+    ("/ui/%5C%5C%3F%5CUNC%5Chost%5Cshare%5Cx", "\\\\?\\UNC\\host\\share\\x"),
+    ("/ui/%2Fx", "/x"),
+    ("/ui/C:/x", "C:/x"),
+    ("/ui/C%3A/x", "C:/x"),
+    ("/ui/c:x", "c:x"),
+    ("/ui/a%00b", "a\x00b"),
+])
+def test_refused_path_is_404_before_any_filesystem_call(
+        client, built, filesystem_calls, monkeypatch, url, asset_path):
+    seen: list = []
+    real_asset = server._web_ui_asset
+
+    def asset(path):
+        seen.append(path)
+        return real_asset(path)
+
+    monkeypatch.setattr(server, "_web_ui_asset", asset)
+    r = client.get(url)
+    assert r.status_code == 404
+    # The handler received the hostile form: the client did not normalize it.
+    assert seen == [asset_path]
+    assert filesystem_calls == []
+
+
+async def test_refused_paths_reach_no_filesystem_call_in_the_handler(built, filesystem_calls):
+    """Every refused form, the empty path included, without an HTTP client."""
+    for path in REFUSED_PATHS:
+        with pytest.raises(HTTPException) as exc:
+            await server.web_ui_asset(path)
+        assert exc.value.status_code == 404, path
+    assert filesystem_calls == []
+
+
+def test_accepted_path_is_resolved_then_read(client, built, filesystem_calls):
+    """The spy of the two tests above is live: a plain path is resolved,
+    checked against the root, then read."""
+    root = os.path.realpath(built)
+    target = os.path.join(root, "assets", "app.js")
+    assert client.get("/ui/assets/app.js").status_code == 200
+    assert filesystem_calls == [("resolve", str(built)), ("resolve", target), ("read", target)]
+
+
+# ---------------------------------------------------------------- a build that is replaced while serving
+
+@pytest.fixture
+def vanishing(built, monkeypatch) -> list:
+    """`npm run build` empties the build directory (Vite `emptyOutDir`)
+    between the existence check and the read: `Path.is_file` answers for the
+    file as it was, then the file is gone. Returns the removed paths."""
+    removed: list = []
+    real_is_file = Path.is_file
+    root = built.resolve()
+
+    def is_file(self, *args, **kwargs):
+        found = real_is_file(self, *args, **kwargs)
+        resolved = self.resolve()
+        if found and resolved.is_relative_to(root):
+            os.unlink(self)
+            removed.append(resolved)
+        return found
+
+    monkeypatch.setattr(Path, "is_file", is_file)
+    return removed
+
+
+def test_asset_removed_after_the_check_is_404(client, built, vanishing):
+    r = client.get("/ui/assets/app.js")
+    assert r.status_code == 404
+    assert vanishing == [(built / "assets" / "app.js").resolve()]
+    assert not os.path.exists(built / "assets" / "app.js")
+
+
+@pytest.mark.parametrize("url", ["/", "/ui", "/ui/"])
+def test_index_removed_after_the_check_is_the_build_command_page(client, built, vanishing, url):
+    r = client.get(url)
+    assert r.status_code == 200
+    assert r.headers["content-type"].startswith("text/html")
+    assert r.headers["cache-control"] == "no-cache"
+    assert "npm run build" in r.text
+    assert "built-ui-marker" not in r.text
+    assert vanishing == [(built / "index.html").resolve()]
+
+
+def test_page_asset_removed_after_the_check_is_404(client, built, vanishing):
+    """`/ui/index.html` is an asset URL: a missing file, not the build page."""
+    assert client.get("/ui/index.html").status_code == 404
+    assert vanishing == [(built / "index.html").resolve()]
+
+
+def test_read_helper_answers_none_for_what_it_cannot_read(built):
+    assert server._read_web_ui_file(built / "assets" / "app.js") == APP_JS.encode("utf-8")
+    assert server._read_web_ui_file(built / "assets" / "missing.js") is None
+    assert server._read_web_ui_file(built / "assets") is None
+    assert server._read_web_ui_file(built / "a\x00b") is None
+
+
+def test_file_removed_at_the_read_itself_is_not_an_error(client, built, monkeypatch):
+    """The other side of the same race: the read fails, whatever the check said."""
+    def read_bytes(self):
+        raise FileNotFoundError(str(self))
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    assert client.get("/ui/assets/app.js").status_code == 404
+    r = client.get("/")
+    assert r.status_code == 200
+    assert "npm run build" in r.text
+
+
+# ---------------------------------------------------------------- media types and headers of a served file
+
+def test_media_types_of_build_files(client, built):
+    (built / "assets" / "font.woff2").write_bytes(b"wOF2\x00\x01")
+    (built / "assets" / "logo.svg").write_text("<svg/>", encoding="utf-8")
+    (built / "assets" / "app.js.map").write_text("{}", encoding="utf-8")
+    (built / "assets" / "notes.txt").write_text("plain", encoding="utf-8")
+    (built / "assets" / "blob.zzunknown").write_bytes(b"\x00\x01\x02")
+    (built / "other.HTML").write_text("<p>page</p>", encoding="utf-8")
+
+    r = client.get("/ui/assets/font.woff2")
+    assert r.headers["content-type"] == "font/woff2"
+    assert r.content == b"wOF2\x00\x01"
+    assert r.headers["content-length"] == "6"
+    assert client.get("/ui/assets/logo.svg").headers["content-type"] == "image/svg+xml"
+    assert client.get("/ui/assets/app.js.map").headers["content-type"] == "application/json"
+    assert client.get("/ui/assets/app.js").headers["content-type"] == "text/javascript; charset=utf-8"
+    assert client.get("/ui/assets/app.css").headers["content-type"] == "text/css; charset=utf-8"
+    # Outside the table: the platform guess, then the binary default.
+    assert client.get("/ui/assets/notes.txt").headers["content-type"].startswith("text/plain")
+    r = client.get("/ui/assets/blob.zzunknown")
+    assert r.headers["content-type"] == "application/octet-stream"
+    assert r.content == b"\x00\x01\x02"
+
+    # Only a page is marked for revalidation.
+    r = client.get("/ui/other.HTML")
+    assert r.headers["content-type"] == "text/html; charset=utf-8"
+    assert r.headers["cache-control"] == "no-cache"
+    for url in ("/ui/assets/app.js", "/ui/assets/app.css", "/ui/assets/font.woff2"):
+        assert "cache-control" not in client.get(url).headers, url
 
 
 # ---------------------------------------------------------------- criterion 2: build absent

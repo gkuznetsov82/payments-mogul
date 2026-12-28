@@ -218,8 +218,10 @@ describe('Messages section', () => {
 
     // Selection-scoped: nothing to act on before a row is selected.
     expect(markRead()).toBeDisabled()
+    expect(markRead()).toHaveAttribute('aria-disabled', 'true')
     await clickRow(/m_overdue/)
     expect(markRead()).toBeEnabled()
+    expect(markRead()).toHaveAttribute('aria-disabled', 'false')
 
     const callsBefore = server.calls.length
     await userEvent.click(markRead())
@@ -227,9 +229,25 @@ describe('Messages section', () => {
     expect(server.calls).toHaveLength(callsBefore)
     expect(rows()[0].className).toContain('tone-muted')
     expect(rowTexts()[1]).not.toContain('(read)')
-    // Already read: the control has nothing left to do.
-    expect(markRead()).toBeDisabled()
+    // Already read: the control has nothing left to do. It says so with
+    // aria-disabled and stays focusable, so the keyboard keeps its place.
+    expect(markRead()).toHaveAttribute('aria-disabled', 'true')
+    expect(markRead()).not.toBeDisabled()
     expect(detail().textContent).toContain('read: true')
+    // A further press sends nothing and changes nothing.
+    const stateBefore = session.getState()
+    const textsBefore = rowTexts()
+    await userEvent.click(markRead())
+    await settle()
+    expect(server.calls).toHaveLength(callsBefore)
+    expect(session.getState()).toBe(stateBefore)
+    expect(rowTexts()).toEqual(textsBefore)
+    expect(screen.getByTestId('messages-counts').textContent).toBe('2 shown · 1 unread · 2 held')
+    // Another unread row makes the control live again.
+    await clickRow(/m_held/)
+    expect(markRead()).toHaveAttribute('aria-disabled', 'false')
+    await clickRow(/m_overdue/)
+    expect(markRead()).toHaveAttribute('aria-disabled', 'true')
 
     // New events and a new snapshot leave the read mark in place.
     await emit(
@@ -441,6 +459,61 @@ describe('Messages section', () => {
     // The note belongs to that message only.
     await clickRow(/m_held/)
     expect(screen.queryByTestId('messages-drill-note')).toBeNull()
+    end(session)
+  })
+
+  it('does not fall back to the settlement demand when the invoice a message names is no longer open', async () => {
+    // The demand id is shared by many invoices: `sd_clearing` is open as
+    // `inv_sd_1`, which is another invoice than the one this message names.
+    const { session, es } = await mount()
+    session.setSection('messages')
+    await emit(es, msg(1, 5, { ...HELD, message_id: 'm_closed', invoice_id: 'inv_already_paid' }))
+    await clickRow(/m_closed/)
+    expect(rowTexts()[0]).toContain('entity=inv_already_paid')
+    expect(drill()).toBeEnabled()
+    await userEvent.click(drill())
+    const note = await screen.findByTestId('messages-drill-note')
+    expect(note.textContent).toContain('No open obligation matches inv_already_paid')
+    expect(session.getState().ui.section).toBe('messages')
+    expect(session.getState().ui.selected.obligation).toBeNull()
+    expect(session.getState().ui.scope).toEqual({})
+    // The message is still the selected row of the list that is still shown.
+    expect(selectedListRow()?.textContent).toContain('m_closed')
+    end(session)
+  })
+
+  it('keeps keyboard focus on Mark read after it marks the message read', async () => {
+    // Criterion 18. A native `disabled` button cannot hold focus: the browser
+    // drops it to the page. (jsdom leaves `activeElement` on a disabled
+    // button, so the attribute is asserted as well.)
+    const { session, es, server } = await mount()
+    await emit(es, msg(1, 5, OVERDUE), msg(2, 5, HELD))
+    await clickRow(/m_overdue/)
+    const control = markRead()
+    control.focus()
+    expect(control).toHaveFocus()
+
+    await userEvent.keyboard('{Enter}')
+    await waitFor(() => expect(rowTexts()[0]).toContain('(read)'))
+    expect(markRead()).toBe(control)
+    expect(document.activeElement).toBe(control)
+    expect(control).not.toBeDisabled()
+    expect(control).toHaveAttribute('aria-disabled', 'true')
+    expect(control.tabIndex).toBe(0)
+
+    // A second Enter on the read message does nothing, and focus stays.
+    const stateBefore = session.getState()
+    const callsBefore = server.calls.length
+    await userEvent.keyboard('{Enter}')
+    await userEvent.keyboard(' ')
+    await settle()
+    expect(session.getState()).toBe(stateBefore)
+    expect(server.calls).toHaveLength(callsBefore)
+    expect(document.activeElement).toBe(control)
+
+    // The keyboard goes on from the button: the next stop is the other action.
+    await userEvent.tab()
+    expect(drill()).toHaveFocus()
     end(session)
   })
 

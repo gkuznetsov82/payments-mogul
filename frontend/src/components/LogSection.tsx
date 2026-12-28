@@ -23,6 +23,7 @@ export function LogSection({ log, label }: Props) {
   const entries = state.logs[log]
   const selectedId = state.ui.selected[log]
   const older = olderState(state, log)
+  const busy = state.older[log].busy
   const title = LOG_TITLES[log]
 
   const items = useMemo(
@@ -34,7 +35,18 @@ export function LogSection({ log, label }: Props) {
   return (
     <div className="flex h-full min-h-0 flex-col gap-2">
       <div className="flex flex-wrap items-center gap-2">
-        <button type="button" className="btn" disabled={!older.enabled} onClick={() => void session.older(log)}>
+        <button
+          type="button"
+          className="btn"
+          // While its own fetch runs the button is only aria-disabled: a native
+          // disabled button drops keyboard focus to the page, and the operator
+          // pressing Older again after the fetch would have to tab back to it.
+          disabled={!older.enabled && !busy}
+          aria-disabled={busy || undefined}
+          onClick={() => {
+            if (!busy) void session.older(log)
+          }}
+        >
           Older
         </button>
         <button type="button" className="btn" onClick={() => session.live(log)}>

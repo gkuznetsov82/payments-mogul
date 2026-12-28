@@ -277,6 +277,12 @@ export class Session {
   private currentTick = 0
   private nextId = 1
 
+  /** Per list: the oldest held tick an Older that placed nothing started
+   *  from; null when no such look-back is pending. */
+  private emptyLookBackFrom: Record<LogId, number | null> = { pipeline: null, books: null, accounts: null, logs: null }
+  /** A Next Day this client asked for whose tick has not opened yet. */
+  private nextDayPending = false
+
   private refreshInFlight: Promise<void> | null = null
   private refreshAgain = false
   /** Rises with each Live, so an Older answer that arrives after it is not placed. */
@@ -367,7 +373,14 @@ export class Session {
     if (!dropped.length) return
     const info = this.s.older[log]
     if (info.fetchedLines) {
-      this.s.older = { ...this.s.older, [log]: { ...info, fetchedLines: Math.max(0, info.fetchedLines - dropped.length) } }
+      const left = Math.max(0, info.fetchedLines - dropped.length)
+      // The look-back mark describes the fetched block. Once the cap has
+      // dropped every fetched line the list is the plain window again, and
+      // the next Older must start before the oldest line actually held.
+      this.s.older = {
+        ...this.s.older,
+        [log]: { ...info, fetchedLines: left, fetchedOldestTick: left === 0 ? null : info.fetchedOldestTick },
+      }
     }
     const selected = this.s.ui.selected[log]
     if (selected !== null && dropped.some((e) => e.id === selected)) {
@@ -376,11 +389,38 @@ export class Session {
     this.changed(log)
   }
 
+  /** Drop every line of a tick `<= cutoff`. Only for a list that holds no
+   *  fetched block. */
   private trimLog(log: LogId, cutoff: number): void {
     const list = this.s.logs[log]
     let n = 0
     while (n < list.length && list[n].tick <= cutoff) n++
     this.dropOldest(log, n)
+    // A line can sit above lines of an older tick: the reset notice is of the
+    // new world's tick, and the fill that follows it starts N ticks earlier.
+    // Those lines leave with their own tick, wherever they sit.
+    if (!list.some((e) => e.tick <= cutoff)) return
+    const kept = list.filter((e) => e.tick > cutoff)
+    const selected = this.s.ui.selected[log]
+    if (selected !== null && !kept.some((e) => e.id === selected)) {
+      this.s.ui = { ...this.s.ui, selected: { ...this.s.ui.selected, [log]: null } }
+    }
+    list.splice(0, list.length, ...kept)
+    this.changed(log)
+  }
+
+  /** Trim one list to the window, and drop the mark of a look-back that
+   *  placed no line once the tick it started from has left the window: the
+   *  mark is then no longer next to the list, and a block counted from it
+   *  would leave a hole of ticks below it. */
+  private trimToWindow(log: LogId, cutoff: number): void {
+    this.trimLog(log, cutoff)
+    const anchor = this.emptyLookBackFrom[log]
+    if (anchor !== null && cutoff >= anchor) {
+      this.emptyLookBackFrom[log] = null
+      this.s.older = { ...this.s.older, [log]: { ...this.s.older[log], fetchedOldestTick: null } }
+      this.changed()
+    }
   }
 
   /** Spec 60 §Window: when tick T commits, drop every windowed entry of a
@@ -394,7 +434,7 @@ export class Session {
     for (const log of LOG_IDS) {
       const info = this.s.older[log]
       if (info.fetchedLines > 0 || info.busy) continue
-      this.trimLog(log, cutoff)
+      this.trimToWindow(log, cutoff)
     }
     const kept = this.s.messages.filter((m) => !(m.message.read && m.tick <= cutoff))
     if (kept.length !== this.s.messages.length) {
@@ -412,12 +452,14 @@ export class Session {
 
   /** Clear sections, selectors, fetched blocks and message read state
    *  (criterion 15). The primary section stays where the operator left it. */
-  private resetWorld(reason: string): void {
+  private resetWorld(reason: string, newTick = 0): void {
     for (const log of LOG_IDS) {
       this.s.logs[log].length = 0
       this.dirtyLogs.add(log)
     }
     this.s.older = freshOlder()
+    this.emptyLookBackFrom = { pipeline: null, books: null, accounts: null, logs: null }
+    this.nextDayPending = false
     this.s.messages = []
     this.dirtyMessages = true
     this.s.snapshot = null
@@ -433,7 +475,9 @@ export class Session {
     this.maxAppliedSeq = 0
     this.lastSnapshotSeq = 0
     this.lastTickId = null
-    this.currentTick = 0
+    // The notice belongs to the tick of the world it announces, so the
+    // window does not drop it at once when that world is past tick N.
+    this.currentTick = newTick
     this.notice(`world_state_reset reason=${reason}`, 'warning')
   }
 
@@ -461,6 +505,7 @@ export class Session {
     if (genChanged || tickRegressed) {
       this.resetWorld(
         `snapshot mismatch: gen ${String(this.s.worldGeneration)}->${gen}, tick ${String(this.lastTickId)}->${tick}`,
+        tick,
       )
     }
     const s = this.s
@@ -687,8 +732,15 @@ export class Session {
           }
           s.intakeOpen = true
           // A server that opens intake windows is running, even when the
-          // snapshot after a Resume has not arrived yet.
-          if (s.runMode === 'paused' || s.runMode === 'idle') s.runMode = 'running'
+          // snapshot after a Resume has not arrived yet. A Next Day this
+          // client asked for is the exception: the server stays paused (spec
+          // 12 §Simulation controls), and showing "running" for the length of
+          // the tick would disable the Next Day button under the operator.
+          // The tick that opens takes the request, as the server does: a
+          // Next Day pressed while this tick runs is for the tick after it.
+          const singleStep = this.nextDayPending
+          this.nextDayPending = false
+          if (s.runMode === 'idle' || (s.runMode === 'paused' && !singleStep)) s.runMode = 'running'
         }
         break
       case 'tick_intake_window_closed':
@@ -769,7 +821,10 @@ export class Session {
           this.shutdownReceived = false
           this.resetOnConnect = false
           this.attemptsSinceShutdown = 0
-          this.resetWorld(`world_restarted gen=${String(data.world_generation)}`)
+          this.resetWorld(
+            `world_restarted gen=${String(data.world_generation)}`,
+            int((data.snapshot as Snapshot | undefined)?.tick_id) ?? int(data.tick_id) ?? 0,
+          )
         }
         break
       case 'world_restart_failed':
@@ -813,7 +868,10 @@ export class Session {
         tone: line.tone,
       })
     }
-    if (seq !== null && seq > this.maxAppliedSeq) this.maxAppliedSeq = seq
+    // Lifecycle events are never recorded (spec 52 §History store), so their
+    // `seq` is no part of the join: taking it as the mark would make recorded
+    // events below it look applied.
+    if (seq !== null && seq > this.maxAppliedSeq && !LIFECYCLE_EVENTS.has(event)) this.maxAppliedSeq = seq
 
     // ---- after the line
     if (event === 'tick_committed') {
@@ -909,6 +967,7 @@ export class Session {
   }
 
   private closeStream(): void {
+    this.nextDayPending = false
     if (this.connectTimer !== null) {
       clearTimeout(this.connectTimer)
       this.connectTimer = null
@@ -952,7 +1011,7 @@ export class Session {
           // After `server_shutdown` the server is a new session, even when
           // tick id and world generation show no change.
           this.resetOnConnect = false
-          this.resetWorld('reconnected_after_server_shutdown')
+          this.resetWorld('reconnected_after_server_shutdown', int(snap.tick_id) ?? 0)
         } else {
           // `seq` only rises within a world generation (spec 52 §Sequence
           // numbers). A server whose last `seq` is below one this client has
@@ -961,7 +1020,7 @@ export class Session {
           // Keeping the old `seq` mark would drop that world's events.
           const last = int(snap.last_event_seq)
           if (last !== null && last < this.maxAppliedSeq) {
-            this.resetWorld(`event sequence moved backwards: seq ${this.maxAppliedSeq}->${last}`)
+            this.resetWorld(`event sequence moved backwards: seq ${this.maxAppliedSeq}->${last}`, int(snap.tick_id) ?? 0)
           }
         }
         this.applySnapshot(snap, true)
@@ -1277,9 +1336,10 @@ export class Session {
       if (this.s.resetCount === resetCount) {
         setBusy(false)
         // The window did not trim this list while the fetch was in flight.
-        // With no block held, the ticks that left the window leave now.
+        // With no block held, the ticks that left the window leave now, and
+        // with them the mark of a look-back that started from one of them.
         if (this.s.older[log].fetchedLines === 0 && this.s.lastCommittedTick !== null) {
-          this.trimLog(log, this.s.lastCommittedTick - this.s.historyTicks)
+          this.trimToWindow(log, this.s.lastCommittedTick - this.s.historyTicks)
         }
       }
     }
@@ -1309,15 +1369,20 @@ export class Session {
     let info = { ...s.older[log], fetchedOldestTick: fromTick }
     s.older = { ...s.older, [log]: info }
     this.changed()
-    if (!block.length) {
-      this.notice(`Older (${title}): no events of this section in ticks ${fromTick}–${toTick}`)
-      return
-    }
     const room = s.lineCap - s.logs[log].length
-    if (room <= 0) {
-      this.notice(`Older (${title}): line cap ${s.lineCap} reached; nothing placed`)
+    if (!block.length || room <= 0) {
+      // Nothing is placed, so the window keeps trimming this list. Remember
+      // the tick the look-back started from (`trimWindow` drops the mark once
+      // that tick has left the window).
+      if (info.fetchedLines === 0 && this.emptyLookBackFrom[log] === null) this.emptyLookBackFrom[log] = toTick + 1
+      this.notice(
+        block.length
+          ? `Older (${title}): line cap ${s.lineCap} reached; nothing placed`
+          : `Older (${title}): no events of this section in ticks ${fromTick}–${toTick}`,
+      )
       return
     }
+    this.emptyLookBackFrom[log] = null
     // The cap takes the oldest lines first: the block's own oldest are left out.
     if (block.length > room) block = block.slice(block.length - room)
     s.logs[log].unshift(...block)
@@ -1333,6 +1398,7 @@ export class Session {
     const fetched = this.s.older[log].fetchedLines
     if (fetched) this.dropOldest(log, fetched)
     this.s.older = { ...this.s.older, [log]: { fetchedLines: 0, fetchedOldestTick: null, busy: this.s.older[log].busy } }
+    this.emptyLookBackFrom[log] = null
     if (this.s.lastCommittedTick !== null) this.trimLog(log, this.s.lastCommittedTick - this.s.historyTicks)
     this.changed(log)
   }
@@ -1384,10 +1450,17 @@ export class Session {
 
   /** Pause, Resume, Next Day, Reload, Shutdown: POST /control/<action>. */
   async control(action: ControlAction): Promise<void> {
+    // Set before the request: the tick's events can arrive before its answer.
+    if (action === 'next_day') this.nextDayPending = true
     try {
       const { status, body } = await this.postJson(`/control/${action}`)
+      if (action === 'next_day' && body.accepted !== true) this.nextDayPending = false
+      // Resume ends the single step: continuous play starts. A Pause sent
+      // while paused changes nothing, so it leaves the pending step alone.
+      if (action === 'resume' && body.accepted !== false) this.nextDayPending = false
       this.recordControl(action, status, body)
     } catch (err) {
+      if (action === 'next_day') this.nextDayPending = false
       this.recordControlFailure(action, err)
     }
   }
@@ -1454,17 +1527,23 @@ export class Session {
   }
 
   // ---- client-local view state
+  // These notify listeners at once (spec 60 §Display rules: a filter change,
+  // a selection and an operator action refresh the affected block at once), so
+  // a second key press never steps from a stale selection. Stream events keep
+  // the coalesced notification.
 
   setSection(section: SectionId): void {
     if (this.s.ui.section === section) return
     this.s.ui = { ...this.s.ui, section }
     this.changed()
+    this.flush()
   }
 
   setSubtab<K extends keyof UiState['subtab']>(section: K, tab: UiState['subtab'][K]): void {
     if (this.s.ui.subtab[section] === tab) return
     this.s.ui = { ...this.s.ui, subtab: { ...this.s.ui.subtab, [section]: tab } }
     this.changed()
+    this.flush()
   }
 
   /** Set one scope selector or filter. `undefined` returns it to its default. */
@@ -1472,12 +1551,14 @@ export class Session {
     if (this.s.ui.scope[key] === value) return
     this.s.ui = { ...this.s.ui, scope: { ...this.s.ui.scope, [key]: value } }
     this.changed()
+    this.flush()
   }
 
   select<K extends keyof UiState['selected']>(list: K, id: UiState['selected'][K]): void {
     if (this.s.ui.selected[list] === id) return
     this.s.ui = { ...this.s.ui, selected: { ...this.s.ui.selected, [list]: id } }
     this.changed()
+    this.flush()
   }
 
   /** Mark one message read. Client-local: nothing is sent (spec 60 View F). */
@@ -1488,13 +1569,15 @@ export class Session {
     this.s.messages[index] = { ...entry, message: { ...entry.message, read: true } }
     this.dirtyMessages = true
     this.changed()
+    this.flush()
   }
 
   /**
    * Drill-through from a message to Obligations with the correlated entity
    * selected (spec 60 View F). The Obligations scope moves to the creditor of
    * that obligation so the selected row is in the list. Returns false, and
-   * stays in Messages, when no open obligation matches.
+   * stays in Messages, when no open obligation matches (for example the
+   * invoice the message names has been paid).
    */
   drillToObligation(messageId: number): boolean {
     const entry = this.s.messages.find((m) => m.id === messageId)
@@ -1502,10 +1585,14 @@ export class Session {
     const invoiceId = entry.message.invoice_id
     const demandId = entry.message.settlement_demand_id
     const obligations = this.s.snapshot?.obligations ?? []
-    let target = invoiceId ? obligations.find((o) => o.invoice_id === invoiceId) : undefined
-    if (!target && demandId) {
-      target = obligations.find((o) => o.settlement_demand_id === demandId || o.invoice_id === demandId)
-    }
+    // The demand id is consulted only when the message names no invoice, as
+    // the TUI does: a demand id is shared by many invoices, so falling back to
+    // it for an invoice that is no longer open would select another invoice.
+    const target = invoiceId
+      ? obligations.find((o) => o.invoice_id === invoiceId)
+      : demandId
+        ? obligations.find((o) => o.settlement_demand_id === demandId || o.invoice_id === demandId)
+        : undefined
     if (!target) {
       this.notice(
         `message ${String(entry.message.message_id ?? '')}: no open obligation matches ` +
@@ -1525,6 +1612,7 @@ export class Session {
       selected: { ...this.s.ui.selected, obligation: target.invoice_id },
     }
     this.changed()
+    this.flush()
     return true
   }
 }

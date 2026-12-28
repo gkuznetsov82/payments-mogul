@@ -56,6 +56,8 @@ async function populated(): Promise<{ server: MockServer; session: Session; es: 
     session.select(log, st.logs[log][0].id)
   }
   expect(st.messages.length).toBeGreaterThan(1)
+  // A commit was applied: the last tick block has something to clear.
+  expect(st.lastTickSummary).toMatchObject({ tick_id: 5 })
   session.markRead(st.messages[0].id)
   session.select('message', st.messages[1].id)
   session.select('obligation', 'inv_fee_1')
@@ -68,8 +70,13 @@ async function populated(): Promise<{ server: MockServer; session: Session; es: 
   return { server, session, es }
 }
 
-function expectCleared(st: SessionState, resetCount: number): void {
+/** `lastTick`: the tick of the commit the new world's fill carried, or null
+ *  when the client has seen no commit of the new world. */
+function expectCleared(st: SessionState, resetCount: number, lastTick: number | null = null): void {
   expect(st.resetCount).toBe(resetCount)
+  // The last tick block of the old world is gone (criterion 15).
+  if (lastTick === null) expect(st.lastTickSummary).toBeNull()
+  else expect(st.lastTickSummary).toMatchObject({ tick_id: lastTick })
   // Nothing of the old world is left in the four lists.
   for (const log of ['pipeline', 'books', 'accounts'] as const) {
     expect(st.logs[log].filter((e) => typeof e.data?.posting_id === 'string' && /^p[0-5]$/.test(e.data.posting_id))).toEqual([])
@@ -493,7 +500,8 @@ describe('criterion 15: a world reset', () => {
     await settle()
     const st = session.getState()
     expect(st.conn).toBe('live')
-    expectCleared(st, 1)
+    // The fill of the new world carries its own commit of tick 1.
+    expectCleared(st, 1, 1)
     expect(st.tickId).toBe(1)
     // The new world's events are applied from its first seq, not taken for
     // duplicates of the old world's.
@@ -544,6 +552,120 @@ describe('criterion 15: a world reset', () => {
     expect(st.messages.every((m) => m.message.read === false)).toBe(true)
     expect(st.logs.pipeline.map((e) => e.data?.settlement_demand_id)).toEqual(['d3', 'd4', 'd5'])
     expect(st.snapshot).toEqual(server.snapshot)
+    session.stop()
+  })
+
+  // Audit "reset-notice-tick-zero". Spec 60 §What the client holds: a client
+  // notice belongs to the tick that was current when it was written. The reset
+  // notice is written for the world it announces, so it is held for N ticks of
+  // that world. N = 3 in the fixture; the worlds below are at tick >= N.
+  const resetNotice = (session: Session) =>
+    session.getState().logs.logs.find((e) => e.event === null && /world_state_reset/.test(e.text))
+  const logTicks = (session: Session) => session.getState().logs.logs.map((e) => e.tick)
+  const commit = (es: MockEventSource, tick: number, seq: number) =>
+    es.emit({ event: 'tick_committed', data: { tick_id: tick, inter_tick_wait_ms: 0 }, seq })
+
+  it('the reset notice of a reconnect after server_shutdown is still in Logs when the session is live, and leaves with its tick', async () => {
+    const { session, es } = await populated()
+    es.emit({ event: 'server_shutdown', data: { reason: 'manual_shutdown', reconnect_after_ms: 60_000, will_restart: true }, seq: 31 })
+    es.fail()
+    await settle()
+    session.reconnect()
+    await settle()
+    const next = MockEventSource.last
+    next.open()
+    await settle()
+    expect(session.getState().conn).toBe('live')
+    expect(session.getState().resetCount).toBe(1)
+    // The server is at tick 5: the notice is of tick 5, not of tick 0.
+    const notice = resetNotice(session)
+    expect(notice?.text).toMatch(/reconnected_after_server_shutdown/)
+    expect(notice?.tick).toBe(5)
+
+    // The notice sits above the filled lines of ticks 3..5. The window still
+    // trims them: T = 6, N = 3 leaves no entry of a tick <= 3.
+    expect(Math.min(...logTicks(session))).toBe(3)
+    commit(next, 6, 31)
+    await settle()
+    expect(resetNotice(session)).toBeDefined()
+    expect(Math.min(...logTicks(session))).toBe(4)
+    commit(next, 7, 32)
+    await settle()
+    expect(resetNotice(session)).toBeDefined()
+    expect(Math.min(...logTicks(session))).toBe(5)
+    // T = 8: tick 5 leaves, the notice with it.
+    commit(next, 8, 33)
+    await settle()
+    expect(resetNotice(session)).toBeUndefined()
+    expect(Math.min(...logTicks(session))).toBe(6)
+    session.stop()
+  })
+
+  it('the reset notice of an "event sequence moved backwards" reconnect is still in Logs when the session is live', async () => {
+    const { server, session, es } = await populated()
+    es.fail()
+    await settle()
+    // A replaced server process that was not announced: generation 0, a tick
+    // that is not lower, its own low seq, and no commit in the window yet.
+    server.snapshot = makeSnapshot({ tick_id: 6, world_generation: 0, last_event_seq: 1 })
+    server.records = [rec(1, 6, 'posting_entry_event', { posting_id: 'new-process' })]
+    session.reconnect()
+    await settle()
+    MockEventSource.last.open()
+    await settle()
+    const st = session.getState()
+    expect(st.conn).toBe('live')
+    expectCleared(st, 1)
+    const notice = resetNotice(session)
+    expect(notice?.text).toMatch(/event sequence moved backwards/)
+    expect(notice?.tick).toBe(6)
+    expect(st.logs.books.map((e) => e.data?.posting_id)).toEqual(['new-process'])
+    session.stop()
+  })
+
+  it('the reset notice of a snapshot mismatch found by a reconnect is still in Logs when the session is live', async () => {
+    const { server, session, es } = await populated()
+    es.fail()
+    await settle()
+    // Another world generation at tick 7, with a seq that is not behind.
+    server.snapshot = makeSnapshot({ tick_id: 7, world_generation: 2, last_event_seq: 40 })
+    server.records = [rec(40, 7, 'posting_entry_event', { posting_id: 'other-world' })]
+    session.reconnect()
+    await settle()
+    MockEventSource.last.open()
+    await settle()
+    const st = session.getState()
+    expect(st.conn).toBe('live')
+    expectCleared(st, 1)
+    const notice = resetNotice(session)
+    expect(notice?.text).toMatch(/snapshot mismatch/)
+    expect(notice?.tick).toBe(7)
+    session.stop()
+  })
+
+  it('the reset notice of a snapshot mismatch on the stream is held past the next commit', async () => {
+    const { session, es } = await populated()
+    es.emit({ event: 'state_snapshot', data: makeSnapshot({ tick_id: 5, world_generation: 3, last_event_seq: 0 }), seq: 1 })
+    await settle()
+    expect(resetNotice(session)?.tick).toBe(5)
+    commit(es, 6, 2)
+    await settle()
+    // T = 6, N = 3: an entry of tick 5 stays.
+    expect(resetNotice(session)).toBeDefined()
+    expect(session.getState().lastTickSummary).toMatchObject({ tick_id: 6 })
+    session.stop()
+  })
+
+  it('the reset notice of a world_restarted takes the tick of the snapshot it embeds', async () => {
+    const { session, es } = await populated()
+    const restored = makeSnapshot({ tick_id: 4, world_generation: 1, last_event_seq: 0 })
+    es.emit({ event: 'world_restarted', data: { world_generation: 1, tick_id: 4, snapshot: restored }, seq: 1 })
+    await settle()
+    expectCleared(session.getState(), 1)
+    expect(resetNotice(session)?.tick).toBe(4)
+    commit(es, 5, 2)
+    await settle()
+    expect(resetNotice(session)).toBeDefined()
     session.stop()
   })
 
@@ -621,5 +743,69 @@ describe('criterion 15: client-local view state', () => {
     session.setSection('world')
     session.setSection('accounts')
     expect(session.getState().ui.subtab.accounts).toBe('movements')
+  })
+
+  // Audit "selection-keys-lag-store-notify". Spec 60: "A filter change, a
+  // selection and an operator action refresh the affected block at once."
+  // Stream events are coalesced; the operator's own changes are not.
+  describe('tells listeners at once', () => {
+    /** A live session whose coalesced notification is 10 s away. No timer is
+     *  advanced, so a listener call here did not come from that timer. */
+    async function slow() {
+      const server = createServer({
+        snapshot: makeSnapshot({ tick_id: 5, last_event_seq: 2 }),
+        records: [
+          rec(1, 5, 'posting_entry_event', { posting_id: 'p1' }),
+          rec(2, 5, 'operator_message_event', { message_id: 'm1', severity: 'warning', message_type: 'insufficient_funds', agent_id: 'v_issuer', invoice_id: 'inv_fee_1' }),
+        ],
+      })
+      const { session, es } = await connect(server, { notifyDelayMs: 10_000 })
+      const seen: SessionState[] = []
+      const unsubscribe = session.subscribe(() => seen.push(session.getState()))
+      const end = () => {
+        unsubscribe()
+        session.stop()
+        // Cancels the 10 s notification still pending.
+        session.flush()
+      }
+      return { server, session, es, seen, end }
+    }
+
+    it('a stream event alone does not tell listeners before the delay', async () => {
+      const { session, es, seen, end } = await slow()
+      es.emit({ event: 'posting_entry_event', data: { tick_id: 5, posting_id: 'p2' }, seq: 3 })
+      es.emit({ event: 'state_snapshot', data: makeSnapshot({ tick_id: 5, last_event_seq: 3 }), seq: 4 })
+      await settle()
+      // The state has the line; the listener has not been called for it.
+      expect(session.getState().logs.books.map((e) => e.data?.posting_id)).toEqual(['p1', 'p2'])
+      expect(seen).toHaveLength(0)
+      end()
+    })
+
+    const setters: [string, (session: Session) => void, (st: SessionState) => unknown, unknown][] = [
+      ['select', (session) => session.select('books', session.getState().logs.books[0].id), (st) => st.ui.selected.books === st.logs.books[0].id, true],
+      ['setScope', (session) => session.setScope('booksProduct', 'p_card'), (st) => st.ui.scope.booksProduct, 'p_card'],
+      ['setSection', (session) => session.setSection('books'), (st) => st.ui.section, 'books'],
+      ['setSubtab', (session) => session.setSubtab('books', 'movements'), (st) => st.ui.subtab.books, 'movements'],
+      ['markRead', (session) => session.markRead(session.getState().messages[0].id), (st) => st.messages[0].message.read, true],
+      ['drillToObligation', (session) => void session.drillToObligation(session.getState().messages[0].id), (st) => st.ui.selected.obligation, 'inv_fee_1'],
+    ]
+
+    for (const [name, act, read, expected] of setters) {
+      it(`${name} tells listeners at once, with the new state`, async () => {
+        const { session, seen, end } = await slow()
+        expect(seen).toHaveLength(0)
+        act(session)
+        // Synchronously: before any timer or promise could run.
+        expect(seen).toHaveLength(1)
+        expect(read(seen[0])).toEqual(expected)
+        // The same value again changes nothing and tells nobody.
+        if (name !== 'drillToObligation') {
+          act(session)
+          expect(seen).toHaveLength(1)
+        }
+        end()
+      })
+    }
   })
 })

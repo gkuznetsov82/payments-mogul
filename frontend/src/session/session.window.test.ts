@@ -737,3 +737,294 @@ describe('criterion 13: when Older is disabled, the reason is stated', () => {
     session.stop()
   })
 })
+
+// Audit "older-stale-lookback-mark": `older[log].fetchedOldestTick` describes
+// what Older fetched. It must not outlive those lines, or the next block is
+// counted from a tick the list no longer reaches (spec 60 §TUI history window,
+// Stage 3: "the block of N ticks before the oldest tick held by that section").
+describe('criterion 13: the Older look-back mark does not outlive what it describes', () => {
+  beforeEach(() => MockEventSource.reset())
+
+  const NO_MARK = { fetchedLines: 0, fetchedOldestTick: null, busy: false }
+  const lastOlderRange = (server: MockServer) => {
+    const calls = olderCalls(server)
+    const last = calls[calls.length - 1]
+    return [last.query.get('from_tick'), last.query.get('to_tick')]
+  }
+
+  /**
+   * A session at tick 10 on a server that retains ticks 0..10, without the
+   * records `drop` names. `play` runs one tick on the stream and records it
+   * on the server, as the real server does; lists in `skip` get no line.
+   */
+  async function world(drop: (r: HistoryRecord) => boolean = () => false) {
+    const records = history(0, 10).filter((r) => !drop(r))
+    const server = createServer({ snapshot: snapshotAt(10, 55), records })
+    const { session, es } = await connect(server)
+    let seq = 55
+    const emit = (tick: number, event: string, data: Record<string, unknown> = {}) => {
+      seq += 1
+      server.records.push(rec(seq, tick, event, data))
+      es.emit({ event, data: { tick_id: tick, ...data }, seq })
+    }
+    const open = (tick: number) => emit(tick, 'tick_intake_window_opened', { intake_window_ms: 0, tick_wall_clock_base_ms: 0 })
+    const commit = (tick: number) => emit(tick, 'tick_committed', { inter_tick_wait_ms: 0 })
+    const play = (tick: number, skip: readonly LogId[] = []) => {
+      open(tick)
+      for (const log of LOG_IDS) if (!skip.includes(log)) emit(tick, FEED[log], { n: `${log}-${tick}` })
+      commit(tick)
+    }
+    return { server, session, es, emit, open, commit, play, nextSeq: () => ++seq }
+  }
+
+  const noAccounts = (from: number, to: number) => (r: HistoryRecord) =>
+    r.event === FEED.accounts && r.tick_id >= from && r.tick_id <= to
+
+  it('a block the line cap pushed out entirely leaves no mark: the next block is the one before the oldest line held', async () => {
+    const { server, session, es, emit, open, commit, play, nextSeq } = await world()
+    await session.older('books')
+    expect(session.getState().older.books).toEqual({ fetchedLines: 3, fetchedOldestTick: 5, busy: false })
+
+    // Tick 11 brings more Books lines than the list has room for. The list
+    // holds 3 fetched lines and 3 of the window: 1994 more fill it. These
+    // lines are on the stream only, so the block asked for below stays small.
+    open(11)
+    emit(11, FEED.books, { n: 'books-11' })
+    for (let i = 0; i < LINE_CAP - 7; i++) es.emit({ event: FEED.books, data: { tick_id: 11, bulk: i }, seq: nextSeq() })
+    await settle()
+    expect(session.getState().logs.books).toHaveLength(LINE_CAP)
+    expect(session.getState().older.books).toEqual({ fetchedLines: 3, fetchedOldestTick: 5, busy: false })
+    // The cap takes the fetched lines first. While one is held the mark stays.
+    es.emit({ event: FEED.books, data: { tick_id: 11, bulk: 'a' }, seq: nextSeq() })
+    es.emit({ event: FEED.books, data: { tick_id: 11, bulk: 'b' }, seq: nextSeq() })
+    await settle()
+    expect(session.getState().older.books).toEqual({ fetchedLines: 1, fetchedOldestTick: 5, busy: false })
+    es.emit({ event: FEED.books, data: { tick_id: 11, bulk: 'c' }, seq: nextSeq() })
+    await settle()
+    // The last fetched line left: the list is the plain window again.
+    let st = session.getState()
+    expect(st.older.books).toEqual(NO_MARK)
+    expect(tickSet(session, 'books')).toEqual([8, 9, 10, 11])
+    expect(olderState(st, 'books').note).toMatch(/^Older disabled: line cap 2000 reached/)
+    expect(olderState(st, 'books').note).not.toMatch(/holding/)
+
+    // The window trims this list again, and Older counts from its lines.
+    commit(11)
+    play(12)
+    play(13)
+    play(14)
+    await settle()
+    st = session.getState()
+    expect(tickSet(session, 'books')).toEqual([12, 13, 14])
+    expect(oldestHeldTick(st, 'books')).toBe(12)
+    // Not ticks 2–4, the block before the mark of the block that is gone.
+    expect(olderState(st, 'books')).toEqual({ enabled: true, note: 'Older fetches ticks 9–11' })
+
+    await session.older('books')
+    expect(lastOlderRange(server)).toEqual(['9', '11'])
+    // No tick is missing between the block and the window.
+    expect(tickSet(session, 'books')).toEqual([9, 10, 11, 12, 13, 14])
+    expect(session.getState().older.books).toEqual({ fetchedLines: 3, fetchedOldestTick: 9, busy: false })
+    session.stop()
+  })
+
+  it('a block the cap placed only in part keeps its mark until Live, and Live clears it', async () => {
+    const server = createServer({ snapshot: snapshotAt(10, 0) })
+    server.retainedFrom = 0
+    const { session, es } = await connect(server)
+    // 1500 lines of the current tick leave room for 500.
+    for (let i = 0; i < 1500; i++) es.emit({ event: FEED.pipeline, data: { tick_id: 10, live: i }, seq: 1 + i })
+    await settle()
+    expect(oldestHeldTick(session.getState(), 'pipeline')).toBe(10)
+    server.records = Array.from({ length: 800 }, (_, i) => rec(5000 + i, 7 + (i % 3), FEED.pipeline, { old: i }))
+    await session.older('pipeline')
+    let st = session.getState()
+    // The block's 300 oldest lines were left out; the mark is still the tick
+    // the list looked back to, and Older is disabled by the cap.
+    expect(st.older.pipeline).toEqual({ fetchedLines: 500, fetchedOldestTick: 7, busy: false })
+    expect(olderState(st, 'pipeline').enabled).toBe(false)
+    expect(olderState(st, 'pipeline').note).toMatch(/line cap 2000 reached/)
+
+    session.live('pipeline')
+    st = session.getState()
+    expect(st.older.pipeline).toEqual(NO_MARK)
+    expect(st.logs.pipeline).toHaveLength(1500)
+    // Counted from the list again: the same block, whole this time or not.
+    expect(olderState(st, 'pipeline')).toEqual({ enabled: true, note: 'Older fetches ticks 7–9' })
+    session.stop()
+  })
+
+  it('an Older that found no event: the mark holds while the tick it started from is held, and goes when the window has moved past it', async () => {
+    const { server, session, open, emit, commit } = await world(noAccounts(5, 7))
+    await session.older('accounts')
+    expect(lastOlderRange(server)).toEqual(['5', '7'])
+    expect(session.getState().older.accounts).toEqual({ fetchedLines: 0, fetchedOldestTick: 5, busy: false })
+    // Tick 8, where the look-back started, is still held: also while tick 11
+    // is in progress. The next block is the one before the empty one.
+    open(11)
+    emit(11, FEED.accounts, { n: 'accounts-11' })
+    await settle()
+    expect(tickSet(session, 'accounts')).toEqual([8, 9, 10, 11])
+    expect(olderState(session.getState(), 'accounts')).toEqual({ enabled: true, note: 'Older fetches ticks 2–4' })
+
+    // T = 11, N = 3: tick 8 leaves. The list holds 9..11 and nothing above.
+    commit(11)
+    await settle()
+    const st = session.getState()
+    expect(tickSet(session, 'accounts')).toEqual([9, 10, 11])
+    expect(st.older.accounts).toEqual(NO_MARK)
+    expect(olderState(st, 'accounts')).toEqual({ enabled: true, note: 'Older fetches ticks 6–8' })
+
+    await session.older('accounts')
+    expect(lastOlderRange(server)).toEqual(['6', '8'])
+    // Tick 8 is back above tick 9: no hole between the block and the window.
+    expect(tickSet(session, 'accounts')).toEqual([8, 9, 10, 11])
+    session.stop()
+  })
+
+  it('an empty look-back does not disable Older later with a false "the server retains nothing"', async () => {
+    const { server, session, play } = await world(noAccounts(5, 7))
+    await session.older('accounts')
+    expect(session.getState().older.accounts.fetchedOldestTick).toBe(5)
+    for (let tick = 11; tick <= 16; tick++) play(tick)
+    await settle()
+    // The server keeps 10 ticks: at T = 16 it retains 7..16. The list holds
+    // 14..16, so three retained ticks sit right before it.
+    const st = session.getState()
+    expect(retainedFromEstimate(st)).toBe(7)
+    expect(tickSet(session, 'accounts')).toEqual([14, 15, 16])
+    expect(st.older.accounts).toEqual(NO_MARK)
+    expect(olderState(st, 'accounts')).toEqual({ enabled: true, note: 'Older fetches ticks 11–13' })
+    await session.older('accounts')
+    expect(lastOlderRange(server)).toEqual(['11', '13'])
+    expect(tickSet(session, 'accounts')).toEqual([11, 12, 13, 14, 15, 16])
+    session.stop()
+  })
+
+  it('a second empty look-back is still anchored to the tick the first one started from', async () => {
+    const { server, session, play } = await world(noAccounts(2, 7))
+    await session.older('accounts')
+    await session.older('accounts')
+    expect(olderCalls(server).map((c) => [c.query.get('from_tick'), c.query.get('to_tick')])).toEqual([
+      ['5', '7'],
+      ['2', '4'],
+    ])
+    // Tick 8 is held, so both look-backs count: the next block is ticks 0..1.
+    let st = session.getState()
+    expect(st.older.accounts).toEqual({ fetchedLines: 0, fetchedOldestTick: 2, busy: false })
+    expect(olderState(st, 'accounts')).toEqual({ enabled: true, note: 'Older fetches ticks 0–1' })
+    play(11)
+    await settle()
+    st = session.getState()
+    expect(st.older.accounts).toEqual(NO_MARK)
+    expect(olderState(st, 'accounts')).toEqual({ enabled: true, note: 'Older fetches ticks 6–8' })
+    session.stop()
+  })
+
+  it('ticks that commit while an Older is fetching: an answer with no event leaves no mark above the trimmed list', async () => {
+    const { server, session, play } = await world(noAccounts(5, 7))
+    const gate = deferred<{ body: unknown }>()
+    server.handlers['GET /history/events'] = () => gate.promise
+    const fetching = session.older('accounts')
+    await settle()
+    expect(lastOlderRange(server)).toEqual(['5', '7'])
+    play(11)
+    play(12)
+    await settle()
+    // Not trimmed while the fetch is in flight.
+    expect(tickSet(session, 'accounts')).toEqual([8, 9, 10, 11, 12])
+    gate.resolve({ body: { world_generation: 0, retained_from_tick: 0, retained_to_tick: 12, events: [], next_after_seq: null } })
+    await fetching
+    delete server.handlers['GET /history/events']
+    // Nothing was placed, so the list is back in the window (T = 12): ticks 8
+    // and 9 left it. The look-back to tick 5 started from tick 8, which is
+    // gone: counted from that mark, the next block would skip ticks 8 and 9.
+    const st = session.getState()
+    expect(tickSet(session, 'accounts')).toEqual([10, 11, 12])
+    expect(st.older.accounts).toEqual(NO_MARK)
+    expect(olderState(st, 'accounts')).toEqual({ enabled: true, note: 'Older fetches ticks 7–9' })
+    await session.older('accounts')
+    expect(lastOlderRange(server)).toEqual(['7', '9'])
+    expect(tickSet(session, 'accounts')).toEqual([8, 9, 10, 11, 12])
+    session.stop()
+  })
+
+  it('ticks that commit while an Older is fetching: a failed fetch does not keep the mark of an earlier empty look-back', async () => {
+    const { server, session, play } = await world(noAccounts(5, 7))
+    await session.older('accounts')
+    expect(session.getState().older.accounts.fetchedOldestTick).toBe(5)
+    const gate = deferred<{ status?: number; body: unknown }>()
+    server.handlers['GET /history/events'] = () => gate.promise
+    const fetching = session.older('accounts')
+    await settle()
+    expect(lastOlderRange(server)).toEqual(['2', '4'])
+    play(11)
+    await settle()
+    gate.resolve({ status: 400, body: { detail: { rejection_reason: 'invalid_tick_range' } } })
+    await fetching
+    const st = session.getState()
+    expect(notices(session).some((t) => /Older failed \(Accounts\)/.test(t))).toBe(true)
+    expect(tickSet(session, 'accounts')).toEqual([9, 10, 11])
+    expect(st.older.accounts).toEqual(NO_MARK)
+    expect(olderState(st, 'accounts')).toEqual({ enabled: true, note: 'Older fetches ticks 6–8' })
+    session.stop()
+  })
+
+  it('Live clears an empty look-back, so a later one is anchored where it started', async () => {
+    // Accounts has no event in ticks 0..10: its list is empty at tick 10.
+    const { server, session, open, emit, commit } = await world(noAccounts(0, 10))
+    expect(session.getState().logs.accounts).toEqual([])
+    await session.older('accounts')
+    expect(lastOlderRange(server)).toEqual(['5', '7'])
+    expect(session.getState().older.accounts).toEqual({ fetchedLines: 0, fetchedOldestTick: 5, busy: false })
+
+    session.live('accounts')
+    expect(session.getState().older.accounts).toEqual(NO_MARK)
+    expect(olderState(session.getState(), 'accounts')).toEqual({ enabled: true, note: 'Older fetches ticks 5–7' })
+
+    // Tick 11 brings the list's first line. A look-back from it finds nothing.
+    open(11)
+    emit(11, FEED.accounts, { n: 'accounts-11' })
+    await settle()
+    await session.older('accounts')
+    expect(lastOlderRange(server)).toEqual(['8', '10'])
+    expect(session.getState().older.accounts).toEqual({ fetchedLines: 0, fetchedOldestTick: 8, busy: false })
+    // T = 11 commits: tick 11, where that look-back started, is still held,
+    // so its mark stays. An anchor left over from before Live (tick 8) would
+    // have dropped it here.
+    commit(11)
+    await settle()
+    expect(tickSet(session, 'accounts')).toEqual([11])
+    expect(session.getState().older.accounts).toEqual({ fetchedLines: 0, fetchedOldestTick: 8, busy: false })
+    expect(olderState(session.getState(), 'accounts')).toEqual({ enabled: true, note: 'Older fetches ticks 5–7' })
+    session.stop()
+  })
+
+  it('a world reset clears an empty look-back: the new world starts with no mark and no anchor', async () => {
+    const { server, session, es } = await world(noAccounts(5, 7))
+    await session.older('accounts')
+    expect(session.getState().older.accounts.fetchedOldestTick).toBe(5)
+
+    // Another world, at tick 5, with no history of Accounts.
+    const other = makeSnapshot({ tick_id: 5, world_generation: 3, last_event_seq: 0 })
+    server.snapshot = other
+    server.records = []
+    es.emit({ event: 'state_snapshot', data: other, seq: 1 })
+    await settle()
+    expect(session.getState().resetCount).toBe(1)
+    for (const log of LOG_IDS) expect(session.getState().older[log]).toEqual(NO_MARK)
+    es.emit({ event: 'tick_committed', data: { tick_id: 6, inter_tick_wait_ms: 0 }, seq: 2 })
+    await settle()
+    expect(olderState(session.getState(), 'accounts')).toEqual({ enabled: true, note: 'Older fetches ticks 1–3' })
+    await session.older('accounts')
+    expect(lastOlderRange(server)).toEqual(['1', '3'])
+    expect(session.getState().older.accounts).toEqual({ fetchedLines: 0, fetchedOldestTick: 1, busy: false })
+    // T = 7: the window is 5..7 and tick 4, where the look-back started, left
+    // it. The old world's anchor (tick 8) would have kept the mark here.
+    es.emit({ event: 'tick_committed', data: { tick_id: 7, inter_tick_wait_ms: 0 }, seq: 3 })
+    await settle()
+    expect(session.getState().older.accounts).toEqual(NO_MARK)
+    expect(olderState(session.getState(), 'accounts')).toEqual({ enabled: true, note: 'Older fetches ticks 2–4' })
+    session.stop()
+  })
+})

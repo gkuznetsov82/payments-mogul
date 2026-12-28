@@ -170,6 +170,39 @@ describe('LogSection: selection and the detail pane (criterion 14)', () => {
     session.stop()
   })
 
+  it('steps once per key when keys arrive faster than the coalesced store notification', async () => {
+    // Spec 60 §Display rules: a selection refreshes its block at once. The
+    // session is built with its default notify delay, as in the browser: a
+    // selection that waited for it would step every key from the same row.
+    const server = createServer()
+    const { session, es } = await connect(server, { notifyDelayMs: undefined })
+    renderLog(session, 'books')
+    for (let n = 1; n <= 6; n++) {
+      es.emit({ event: 'posting_entry_event', data: { tick_id: 5, posting_id: `post-${n}` }, seq: n })
+    }
+    await waitFor(() => expect(rows()).toHaveLength(6))
+    const selected = () => rows().findIndex((row) => row.getAttribute('aria-selected') === 'true')
+
+    list().focus()
+    expect(selected()).toBe(-1)
+    // Three presses back to back: nothing is awaited between them.
+    fireEvent.keyDown(list(), { key: 'ArrowDown' })
+    fireEvent.keyDown(list(), { key: 'ArrowDown' })
+    fireEvent.keyDown(list(), { key: 'ArrowDown' })
+    expect(selected()).toBe(2)
+    expect(session.getState().ui.selected.books).toBe(session.getState().logs.books[2].id)
+    expect(pane()).toHaveTextContent('posting_id: post-3')
+    expect(list()).toHaveAttribute('aria-activedescendant', rows()[2].id)
+
+    // The same holds in the other direction and across a jump.
+    fireEvent.keyDown(list(), { key: 'End' })
+    fireEvent.keyDown(list(), { key: 'ArrowUp' })
+    fireEvent.keyDown(list(), { key: 'ArrowUp' })
+    expect(selected()).toBe(3)
+    expect(pane()).toHaveTextContent('posting_id: post-4')
+    session.stop()
+  })
+
   it('keeps the selection on its line while lines arrive, and clears it when the line leaves the window', async () => {
     const user = userEvent.setup()
     const server = createServer()
@@ -306,6 +339,38 @@ describe('LogSection: Older / Live and the window (criterion 13)', () => {
     expect(note).not.toHaveTextContent('holding')
     // The selected fetched line left the list: the pane returns to no selection.
     expect(pane()).toHaveTextContent(/^\(no row selected\)$/)
+    session.stop()
+  })
+
+  it('keeps Older focusable while its fetch runs, and ignores a second press', async () => {
+    const server = createServer({ snapshot: makeSnapshot({ tick_id: 9, last_event_seq: 27 }), records: feeHistory(1, 9) })
+    const { session } = await connect(server)
+    renderLog(session, 'pipeline')
+    // Hold the Older request open so the busy state can be observed.
+    let release: () => void = () => {}
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const before = server.calls.length
+    const real = server.fetch
+    session['deps'].fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const res = real(input, init)
+      await gate
+      return res
+    }) as typeof fetch
+    olderButton().focus()
+    fireEvent.click(olderButton())
+    await settle(2)
+    // Busy: aria-disabled, not natively disabled, so focus stays on the button.
+    expect(olderButton()).toHaveAttribute('aria-disabled', 'true')
+    expect(olderButton()).not.toBeDisabled()
+    expect(document.activeElement).toBe(olderButton())
+    fireEvent.click(olderButton())
+    await settle(2)
+    expect(server.calls.slice(before).filter((c) => c.path === '/history/events')).toHaveLength(1)
+    release()
+    await waitFor(() => expect(olderButton()).not.toHaveAttribute('aria-disabled'))
+    expect(document.activeElement).toBe(olderButton())
     session.stop()
   })
 
