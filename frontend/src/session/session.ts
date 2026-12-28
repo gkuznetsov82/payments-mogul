@@ -26,6 +26,7 @@ import type {
   SectionId,
   SessionState,
   Snapshot,
+  Timing,
   Tone,
   UiState,
 } from '../types'
@@ -94,7 +95,10 @@ function int(value: unknown): number | null {
 }
 
 function errText(err: unknown): string {
-  if (err instanceof Error) return err.name === 'AbortError' ? 'timed out' : err.message
+  // An aborted request rejects with a DOMException named AbortError. It is
+  // recognised by name: not every runtime makes it an instance of Error.
+  if (typeof err === 'object' && err !== null && (err as { name?: unknown }).name === 'AbortError') return 'timed out'
+  if (err instanceof Error) return err.message
   return String(err)
 }
 
@@ -107,6 +111,19 @@ function clock(): string {
 function freshOlder(): Record<LogId, OlderInfo> {
   const one = (): OlderInfo => ({ fetchedLines: 0, fetchedOldestTick: null, busy: false })
   return { pipeline: one(), books: one(), accounts: one(), logs: one() }
+}
+
+/** No tick phase is known: the countdown shows nothing until the stream
+ *  reports one. */
+function freshTiming(): Timing {
+  return {
+    inIntake: false,
+    intakeStartedAt: null,
+    intakeMs: 0,
+    processingStartedAt: null,
+    processingMs: 0,
+    committed: true,
+  }
 }
 
 /** Spec 60 §Sub-tabs: a world reset returns every section to its first sub-tab
@@ -134,14 +151,7 @@ function initialState(): SessionState {
     worldGeneration: null,
     speed: 1,
     amountScaleDp: 2,
-    timing: {
-      inIntake: false,
-      intakeStartedAt: null,
-      intakeMs: 0,
-      processingStartedAt: null,
-      processingMs: 0,
-      committed: true,
-    },
+    timing: freshTiming(),
     lastTickSummary: null,
     lastControl: null,
     lastAck: null,
@@ -233,9 +243,11 @@ export function countdownText(st: SessionState, now: number): string {
 export class Session {
   private s: SessionState = initialState()
   private view: SessionState = this.s
-  private dirty = false
-  private dirtyLogs = new Set<LogId>()
-  private dirtyMessages = false
+  // Everything starts dirty, so the first `getState()` already returns copies
+  // of the lists: a state object handed out is never changed in place.
+  private dirty = true
+  private dirtyLogs = new Set<LogId>(LOG_IDS)
+  private dirtyMessages = true
   private listeners = new Set<() => void>()
   private notifyTimer: ReturnType<typeof setTimeout> | null = null
 
@@ -266,6 +278,8 @@ export class Session {
 
   private refreshInFlight: Promise<void> | null = null
   private refreshAgain = false
+  /** Rises with each Live, so an Older answer that arrives after it is not placed. */
+  private liveCount: Record<LogId, number> = { pipeline: 0, books: 0, accounts: 0, logs: 0 }
 
   constructor(deps: SessionDeps = {}) {
     this.deps = deps
@@ -370,11 +384,15 @@ export class Session {
 
   /** Spec 60 §Window: when tick T commits, drop every windowed entry of a
    *  tick `<= T - N`. A list holding blocks fetched by Older is not trimmed by
-   *  the window, only by the line cap. Unread messages are exempt. */
+   *  the window, only by the line cap. Neither is a list whose Older fetch is
+   *  in flight: its block is the N ticks before the oldest tick held when it
+   *  was asked for, so that tick must still be held when the block is placed.
+   *  Unread messages are exempt. */
   private trimWindow(committedTick: number): void {
     const cutoff = committedTick - this.s.historyTicks
     for (const log of LOG_IDS) {
-      if (this.s.older[log].fetchedLines > 0) continue
+      const info = this.s.older[log]
+      if (info.fetchedLines > 0 || info.busy) continue
       this.trimLog(log, cutoff)
     }
     const kept = this.s.messages.filter((m) => !(m.message.read && m.tick <= cutoff))
@@ -407,6 +425,8 @@ export class Session {
     this.s.lastCommittedTick = null
     this.s.worldGeneration = null
     this.s.lastAck = null
+    // The tick the old world was in never commits in the new one.
+    this.s.timing = freshTiming()
     this.s.ui = initialUi(this.s.ui.section)
     this.s.resetCount += 1
     this.maxAppliedSeq = 0
@@ -423,7 +443,9 @@ export class Session {
    * snapshot from the stream and for the read that starts a connect: a changed
    * generation or a tick that moved backwards then means a new world. A read
    * made while the stream is live is not authoritative: when the stream has
-   * already delivered a newer snapshot, the read is dropped.
+   * already delivered a newer snapshot, the read is dropped. That includes a
+   * read answered by a world the stream has since replaced: within one server
+   * process `world_generation` only rises, so a lower one is the older world.
    */
   private applySnapshot(snap: Snapshot, authoritative: boolean): boolean {
     const gen = typeof snap.world_generation === 'number' ? snap.world_generation : 0
@@ -431,8 +453,9 @@ export class Session {
     const last = int(snap.last_event_seq)
     const genChanged = this.s.worldGeneration !== null && gen !== this.s.worldGeneration
     const tickRegressed = this.lastTickId !== null && tick < this.lastTickId
-    if (!authoritative && !genChanged && (tickRegressed || (last !== null && last < this.lastSnapshotSeq))) {
-      return false
+    if (!authoritative) {
+      if (genChanged && gen < (this.s.worldGeneration ?? 0)) return false
+      if (!genChanged && (tickRegressed || (last !== null && last < this.lastSnapshotSeq))) return false
     }
     if (genChanged || tickRegressed) {
       this.resetWorld(
@@ -475,23 +498,27 @@ export class Session {
     return true
   }
 
-  private async readSnapshot(timeoutMs?: number): Promise<Snapshot> {
-    let timer: ReturnType<typeof setTimeout> | null = null
-    let signal: AbortSignal | undefined
-    if (timeoutMs !== undefined && typeof AbortController !== 'undefined') {
-      const controller = new AbortController()
-      signal = controller.signal
-      timer = setTimeout(() => controller.abort(), timeoutMs)
-    }
+  /** Run one request, aborted after `timeoutMs` when a bound is given
+   *  (spec 52 §Manual reconnect: a connect attempt has a bounded timeout). */
+  private async bounded<T>(timeoutMs: number | undefined, run: (signal?: AbortSignal) => Promise<T>): Promise<T> {
+    if (timeoutMs === undefined || typeof AbortController === 'undefined') return run()
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), timeoutMs)
     try {
+      return await run(controller.signal)
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  private readSnapshot(timeoutMs?: number): Promise<Snapshot> {
+    return this.bounded(timeoutMs, async (signal) => {
       const r = await this.http('/snapshot', { signal })
       if (!r.ok) throw new Error(`GET /snapshot returned HTTP ${r.status}`)
       const body: unknown = await r.json()
       if (typeof body !== 'object' || body === null) throw new Error('GET /snapshot returned no object')
       return body as Snapshot
-    } finally {
-      if (timer !== null) clearTimeout(timer)
-    }
+    })
   }
 
   /** Read GET /snapshot while the session runs (after an operator action).
@@ -530,6 +557,8 @@ export class Session {
     events?: readonly string[]
     afterSeq?: number
     generation: number | null
+    /** Bound on each page request; set while a connect attempt waits on it. */
+    timeoutMs?: number
   }): Promise<HistoryPage> {
     const records: HistoryRecord[] = []
     let retainedFrom: number | null = null
@@ -542,24 +571,28 @@ export class Session {
       if (q.toTick !== undefined) params.append('to_tick', String(q.toTick))
       for (const name of q.events ?? []) params.append('event', name)
       if (afterSeq !== null) params.append('after_seq', String(afterSeq))
-      const r = await this.http(`/history/events?${params.toString()}`)
-      if (!r.ok) {
-        let reason = ''
-        try {
-          const body = (await r.json()) as { detail?: { rejection_reason?: unknown } }
-          if (body.detail && typeof body.detail === 'object') reason = String(body.detail.rejection_reason ?? '')
-        } catch {
-          // no JSON body: the status alone is the reason
+      const body = await this.bounded(q.timeoutMs, async (signal) => {
+        const r = await this.http(`/history/events?${params.toString()}`, { signal })
+        if (!r.ok) {
+          let reason = ''
+          try {
+            const rejected = (await r.json()) as { detail?: { rejection_reason?: unknown } }
+            if (rejected.detail && typeof rejected.detail === 'object') {
+              reason = String(rejected.detail.rejection_reason ?? '')
+            }
+          } catch {
+            // no JSON body: the status alone is the reason
+          }
+          throw new Error(`GET /history/events returned HTTP ${r.status}${reason ? ` (${reason})` : ''}`)
         }
-        throw new Error(`GET /history/events returned HTTP ${r.status}${reason ? ` (${reason})` : ''}`)
-      }
-      const body = (await r.json()) as Partial<{
-        world_generation: number
-        retained_from_tick: number | null
-        retained_to_tick: number | null
-        events: HistoryRecord[]
-        next_after_seq: number | null
-      }>
+        return (await r.json()) as Partial<{
+          world_generation: number
+          retained_from_tick: number | null
+          retained_to_tick: number | null
+          events: HistoryRecord[]
+          next_after_seq: number | null
+        }>
+      })
       if (typeof body !== 'object' || body === null) throw new Error('GET /history/events returned no object')
       if (q.generation !== null && body.world_generation !== q.generation) {
         throw new GenerationMismatch(q.generation, body.world_generation)
@@ -610,7 +643,16 @@ export class Session {
 
     if (event === 'state_snapshot') {
       if (!live) return false
-      return this.applySnapshot(data as Snapshot, true)
+      const snap = data as Snapshot
+      // A stream snapshot can arrive after a newer one was applied: while it
+      // waited during the join, or behind a GET /snapshot that travelled on
+      // another connection. Within one world generation `last_event_seq`
+      // never falls, so a lower one is the older snapshot. It adds nothing
+      // and is not a new world.
+      const last = int(snap.last_event_seq)
+      const sameWorld = this.s.worldGeneration !== null && snap.world_generation === this.s.worldGeneration
+      if (sameWorld && last !== null && last < this.lastSnapshotSeq) return false
+      return this.applySnapshot(snap, true)
     }
     if (seq !== null && seq <= this.maxAppliedSeq && !LIFECYCLE_EVENTS.has(event)) return false
 
@@ -618,6 +660,12 @@ export class Session {
     const payloadTick = int(data.tick_id)
     if (live && payloadTick !== null && (event === 'tick_intake_window_opened' || event === 'tick_committed')) {
       this.currentTick = payloadTick
+    } else if (!live) {
+      // A filled record of a tick above the snapshot's: that tick is in
+      // progress, so the notices written next belong to it (spec 60 §Window)
+      // and each list stays in tick order for the window trim.
+      const filledTick = recordTick ?? payloadTick
+      if (filledTick !== null && filledTick > this.currentTick) this.currentTick = filledTick
     }
 
     // ---- the state the event carries, before its line
@@ -795,16 +843,9 @@ export class Session {
     this.buffering = false
     const waiting = this.buffer
     this.buffer = []
-    for (const env of waiting) {
-      if (env.event === 'state_snapshot') {
-        const data = (env.data ?? {}) as Snapshot
-        const last = int(data.last_event_seq)
-        const sameWorld = this.s.worldGeneration === null || data.world_generation === this.s.worldGeneration
-        // A snapshot older than the one already applied adds nothing.
-        if (sameWorld && last !== null && last < this.lastSnapshotSeq) continue
-      }
-      this.applyEnvelope(env, true)
-    }
+    // `applyEnvelope` skips an event already applied and a snapshot older
+    // than the one applied.
+    for (const env of waiting) this.applyEnvelope(env, true)
   }
 
   // ---- connection
@@ -917,7 +958,7 @@ export class Session {
         const tick = this.s.tickId
         fromTick = Math.max(0, tick - this.s.historyTicks + 1)
         try {
-          const page = await this.fetchHistory({ fromTick, generation })
+          const page = await this.fetchHistory({ fromTick, generation, timeoutMs: timeout })
           if (epoch !== this.epoch) return
           this.noteRetention(page)
           const applied = this.applyRecords(page.records)
@@ -1018,43 +1059,64 @@ export class Session {
    * was already applied, so nothing is shown twice and nothing is skipped.
    */
   private async joinStream(es: EventSourceLike, epoch: number, fromTick: number, manual: boolean): Promise<void> {
-    try {
-      const page = await this.fetchHistory({
-        fromTick,
-        afterSeq: this.maxAppliedSeq,
-        generation: this.s.worldGeneration,
-      })
-      if (epoch !== this.epoch || this.es !== es) return
-      this.noteRetention(page)
-      if (this.applyRecords(page.records) > 0) {
-        // Something happened in the gap: the snapshot read before it is stale.
-        const snap = await this.readSnapshot()
-        if (epoch !== this.epoch || this.es !== es) return
-        this.applySnapshot(snap, true)
-      }
-    } catch (err) {
-      if (epoch !== this.epoch || this.es !== es) return
-      if (err instanceof GenerationMismatch) {
+    // The session is not live until the join ends, so its requests are part
+    // of the connect attempt and share its bounded timeout.
+    const timeout = this.deps.connectTimeoutMs ?? CONNECT_TIMEOUT_MS
+    const gone = () => epoch !== this.epoch || this.es !== es
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const page = await this.fetchHistory({
+          fromTick,
+          afterSeq: this.maxAppliedSeq,
+          generation: this.s.worldGeneration,
+          timeoutMs: timeout,
+        })
+        if (gone()) return
+        this.noteRetention(page)
+        const applied = this.applyRecords(page.records)
+        // Spec 52 §Client use of history: a recorded event with a `seq` above
+        // `last_event_seq` is not yet in that snapshot. When the fill or the
+        // gap held such events, the snapshot read before them is stale, and
+        // the `state_snapshot` that followed them was emitted before this
+        // stream opened: read the snapshot again.
+        if (applied > 0 || this.maxAppliedSeq > this.lastSnapshotSeq) {
+          const snap = await this.readSnapshot(timeout)
+          if (gone()) return
+          this.applySnapshot(snap, true)
+        }
+        break
+      } catch (err) {
+        if (gone()) return
+        if (!(err instanceof GenerationMismatch) || attempt >= 2) {
+          this.notice(`history join failed: ${errText(err)}; continuing with the live stream`, 'alert')
+          break
+        }
+        // Spec 52 §Client use of history: discard and read the snapshot
+        // again. A snapshot of a new world resets the lists and the applied
+        // `seq`, so the next pass reads that world's window from its start.
         this.notice(
           `history join discarded: the response is for world generation ${String(err.got)}, ` +
             `the snapshot for ${String(err.expected)}; reading the snapshot again`,
           'warning',
         )
         try {
-          const snap = await this.readSnapshot()
-          if (epoch !== this.epoch || this.es !== es) return
+          const snap = await this.readSnapshot(timeout)
+          if (gone()) return
           this.applySnapshot(snap, true)
+          fromTick = Math.max(0, this.s.tickId - this.s.historyTicks + 1)
         } catch (inner) {
-          if (epoch !== this.epoch || this.es !== es) return
+          if (gone()) return
           this.notice(`snapshot read failed: ${errText(inner)}`, 'alert')
+          break
         }
-      } else {
-        this.notice(`history join failed: ${errText(err)}; continuing with the live stream`, 'alert')
       }
     }
     this.s.conn = 'live'
     this.s.banner = null
     this.s.reconnectAt = null
+    // The phase held from before the stream was lost belongs to another
+    // tick. The envelopes that waited, applied below, give the current one.
+    this.s.timing = freshTiming()
     this.backoffMs = BACKOFF_START_MS
     this.attemptsSinceShutdown = 0
     this.shutdownReceived = false
@@ -1159,6 +1221,7 @@ export class Session {
     setBusy(true)
     const resetCount = this.s.resetCount
     const generation = this.s.worldGeneration
+    const liveCount = this.liveCount[log]
     try {
       const oldest = oldestHeldTick(this.getState(), log)
       const toTick = oldest - 1
@@ -1183,9 +1246,22 @@ export class Session {
       }
       if (this.s.resetCount !== resetCount || this.s.worldGeneration !== generation) return
       this.noteRetention(page)
+      if (this.liveCount[log] !== liveCount) {
+        // Live was used while the fetch was in flight. The list is back in
+        // the window; the block belongs above lines it no longer holds.
+        this.notice(`Older (${title}): Live was used while fetching; nothing placed`)
+        return
+      }
       this.placeOlderBlock(log, page, fromTick, toTick)
     } finally {
-      if (this.s.resetCount === resetCount) setBusy(false)
+      if (this.s.resetCount === resetCount) {
+        setBusy(false)
+        // The window did not trim this list while the fetch was in flight.
+        // With no block held, the ticks that left the window leave now.
+        if (this.s.older[log].fetchedLines === 0 && this.s.lastCommittedTick !== null) {
+          this.trimLog(log, this.s.lastCommittedTick - this.s.historyTicks)
+        }
+      }
     }
   }
 
@@ -1233,6 +1309,7 @@ export class Session {
 
   /** Drop what Older fetched and return the list to the window. */
   live(log: LogId): void {
+    this.liveCount[log] += 1
     const fetched = this.s.older[log].fetchedLines
     if (fetched) this.dropOldest(log, fetched)
     this.s.older = { ...this.s.older, [log]: { fetchedLines: 0, fetchedOldestTick: null, busy: this.s.older[log].busy } }

@@ -1,4 +1,10 @@
-"""FastAPI server: REST control plane + SSE realtime stream."""
+"""FastAPI server: REST control plane + SSE realtime stream.
+
+Also serves the built web client (ADR-0009, spec 51 §Web client serving):
+`GET /` returns the Vite build's `index.html`, or a page that names the build
+command when the build is absent; built assets are served under `/ui/`. The
+browser calls the API on the same origin, so no CORS middleware is added.
+"""
 
 from __future__ import annotations
 
@@ -14,7 +20,7 @@ from pathlib import Path
 from typing import AsyncGenerator, Optional
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
 from engine.config.loader import ConfigValidationError, load_config
@@ -52,6 +58,11 @@ logging.config.dictConfig({
 #   - "prototype_v2_foundations_example.yaml" for v2 spec-only smoke run, or
 #   - "prototype_v0.yaml" for legacy scalar-amount scenario.
 CONFIG_PATH = Path(__file__).parent.parent.parent / "configs" / "prototype_v3_runtime_example.yaml"
+
+# Vite build of `frontend/` (base `/ui/`, spec 51 §Web client serving). It is
+# git-ignored, so it may be absent. Read at request time, never cached: a build
+# made while the server runs is served without a restart.
+WEB_UI_DIR = Path(__file__).parent.parent.parent / "frontend" / "dist"
 
 # Global engine instance (set on startup)
 _engine: SimulationEngine | None = None
@@ -358,3 +369,90 @@ async def events(request: Request):
             engine.unsubscribe(queue)
 
     return StreamingResponse(generator(), media_type="text/event-stream")
+
+
+# ------------------------------------------------------------------ web client (ADR-0009)
+# Spec 51 §Web client serving. Read-only file serving beside the API: it reads
+# no engine state, so it cannot change simulation outcomes. The routes stay out
+# of the OpenAPI schema because they are not part of the API contract.
+
+# Media types of the files a Vite build emits. The platform table is not
+# trusted for these: on Windows it is read from the registry, where `.js` is
+# often `text/plain`, and a browser refuses a module script of that type.
+# Any other suffix is left to FileResponse.
+_WEB_UI_MEDIA_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".mjs": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".json": "application/json",
+    ".map": "application/json",
+    ".svg": "image/svg+xml",
+    ".woff2": "font/woff2",
+}
+
+# Shown in place of the UI while the build is absent (ADR-0009 decision 9).
+# Self-contained: no script and no external asset. Colors and type are the
+# web tokens of spec 62, written out because the stylesheet is in the build.
+_WEB_UI_NOT_BUILT_PAGE = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Payments Mogul: web client not built</title>
+<style>
+body { background: #0f1419; color: #d7dee6; margin: 16px; line-height: 1.5;
+       font-family: "JetBrains Mono", ui-monospace, monospace; }
+h1 { font-size: 1rem; }
+pre { background: #1a222c; border: 1px solid #3d4a57; padding: 8px 12px; }
+</style>
+</head>
+<body>
+<h1>Payments Mogul: the web client is not built</h1>
+<p>The simulation server and its API are running. The browser UI has not been built yet.</p>
+<p>Build it once, in <code>frontend/</code>, then reload this page:</p>
+<pre>cd frontend
+npm install
+npm run build</pre>
+<p>The server does not need a restart.</p>
+</body>
+</html>
+"""
+
+
+def _web_ui_index() -> Response:
+    index_path = WEB_UI_DIR / "index.html"
+    if index_path.is_file():
+        # The entry page names hashed assets, so it must be revalidated on
+        # every load or a rebuild would keep serving the old bundle.
+        return FileResponse(index_path, media_type=_WEB_UI_MEDIA_TYPES[".html"],
+                            headers={"Cache-Control": "no-cache"})
+    return HTMLResponse(_WEB_UI_NOT_BUILT_PAGE, headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/", include_in_schema=False)
+@app.get("/ui", include_in_schema=False)
+@app.get("/ui/", include_in_schema=False)
+async def web_ui_index():
+    """The play URL (ADR-0009 decision 9): the built UI, or the page that
+    names the build command."""
+    return _web_ui_index()
+
+
+@app.get("/ui/{asset_path:path}", include_in_schema=False)
+async def web_ui_asset(asset_path: str):
+    """One file of the build. A path that resolves outside the build
+    directory (`..` segments, a symlink) is answered like a missing file."""
+    try:
+        root = WEB_UI_DIR.resolve()
+        target = (root / asset_path).resolve()
+        found = target.is_relative_to(root) and target.is_file()
+    except (OSError, ValueError):
+        # A path the filesystem cannot name (for example an embedded NUL).
+        found = False
+    if not found:
+        raise HTTPException(404, "Not found")
+    suffix = target.suffix.lower()
+    # A page is revalidated like the entry page (`/ui/index.html` is the same
+    # file as `GET /`); the hashed assets it names keep the default validators.
+    headers = {"Cache-Control": "no-cache"} if suffix == ".html" else None
+    return FileResponse(target, media_type=_WEB_UI_MEDIA_TYPES.get(suffix), headers=headers)

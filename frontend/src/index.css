@@ -28,6 +28,12 @@ body,
   height: 100%;
 }
 
+/* Scrollbars and the pop-up of a native select are drawn by the browser:
+   without this they stay light on the dark palette. */
+html {
+  color-scheme: dark;
+}
+
 body {
   margin: 0;
   background: var(--color-bg);
@@ -47,10 +53,15 @@ body {
   outline-offset: 1px;
 }
 
-button,
-select {
-  font: inherit;
-  color: inherit;
+/* In the base layer on purpose: an unlayered rule beats every layered one, so
+   outside a layer this reset would cancel the muted colour of a disabled
+   button and the accent colour of a pressed or selected one below. */
+@layer base {
+  button,
+  select {
+    font: inherit;
+    color: inherit;
+  }
 }
 
 @layer components {
@@ -78,6 +89,11 @@ select {
     border: 1px solid var(--color-border);
     background: var(--color-bg);
     padding: 4px 8px;
+  }
+  .select:disabled {
+    color: var(--color-muted);
+    cursor: not-allowed;
+    opacity: 0.6;
   }
   .panel {
     border: 1px solid var(--color-border);

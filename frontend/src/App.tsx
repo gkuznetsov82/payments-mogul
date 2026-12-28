@@ -63,6 +63,8 @@ function Shell() {
 
   useEffect(() => {
     const onKeyDown = (ev: KeyboardEvent) => {
+      // Browser autofill dispatches key events that carry no `key`.
+      if (typeof ev.key !== 'string') return
       if (ev.ctrlKey || ev.metaKey || ev.altKey || isTextEntry(ev.target)) return
       // `1`–`7` switch the primary sections.
       if (!ev.shiftKey && ev.key.length === 1 && ev.key >= '1' && ev.key <= '7') {
@@ -91,7 +93,9 @@ function Shell() {
       <RunStrip />
       <LifecycleBanner />
       <SectionNav />
-      <main className="min-h-0 flex-1 overflow-auto" aria-label="Section content">
+      {/* The padding keeps the focus ring of a control at the edge of the
+          section inside the scroll area, where it is not clipped. */}
+      <main className="min-h-0 flex-1 overflow-auto p-1" aria-label="Section content">
         <ActiveSection />
       </main>
       <footer className="tone-muted text-xs">

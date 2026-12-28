@@ -1,4 +1,4 @@
-import { memo, useLayoutEffect, useRef } from 'react'
+import { memo, useId, useLayoutEffect, useRef } from 'react'
 import type { KeyboardEvent } from 'react'
 import type { Tone } from '../types'
 
@@ -20,16 +20,20 @@ interface Props<K extends string | number> {
   followEnd?: boolean
 }
 
+/** Distance from the end, in px, still read as "at the end": rounding only. */
+const END_MARGIN_PX = 2
+
 interface RowProps {
+  id: string
   text: string
   tone: Tone
   selected: boolean
   onClick: () => void
 }
 
-const Row = memo(function Row({ text, tone, selected, onClick }: RowProps) {
+const Row = memo(function Row({ id, text, tone, selected, onClick }: RowProps) {
   return (
-    <div role="option" aria-selected={selected} className={`row tone-${tone}`} onClick={onClick}>
+    <div id={id} role="option" aria-selected={selected} className={`row tone-${tone}`} onClick={onClick}>
       {text}
     </div>
   )
@@ -44,20 +48,27 @@ const Row = memo(function Row({ text, tone, selected, onClick }: RowProps) {
 export function SelectList<K extends string | number>({ label, items, selectedKey, onSelect, placeholder, followEnd }: Props<K>) {
   const ref = useRef<HTMLDivElement>(null)
   const atEnd = useRef(true)
+  // Focus stays on the list while the selection moves, so the list names its
+  // active row for assistive technology (WAI-ARIA listbox pattern).
+  const baseId = useId()
+  const selectedIndex = selectedKey === null ? -1 : items.findIndex((item) => item.key === selectedKey)
 
   useLayoutEffect(() => {
     const el = ref.current
     if (el && followEnd && atEnd.current) el.scrollTop = el.scrollHeight
   })
 
-  const onScroll = () => {
+  // Any real distance from the end stops the following: with a wider margin
+  // the next line would scroll a row just selected near the top of the view
+  // out of it.
+  const measureEnd = () => {
     const el = ref.current
-    if (el) atEnd.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24
+    if (el) atEnd.current = el.scrollHeight - el.scrollTop - el.clientHeight < END_MARGIN_PX
   }
 
   const onKeyDown = (ev: KeyboardEvent<HTMLDivElement>) => {
     if (!items.length || ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return
-    const index = items.findIndex((item) => item.key === selectedKey)
+    const index = selectedIndex
     let next: number
     if (ev.key === 'ArrowDown') next = index < 0 ? 0 : Math.min(items.length - 1, index + 1)
     else if (ev.key === 'ArrowUp') next = index < 0 ? items.length - 1 : Math.max(0, index - 1)
@@ -66,10 +77,18 @@ export function SelectList<K extends string | number>({ label, items, selectedKe
     else return
     ev.preventDefault()
     onSelect(items[next].key)
-    const row = ref.current?.querySelectorAll('[role="option"]')[next]
-    if (row && typeof (row as HTMLElement).scrollIntoView === 'function') {
-      ;(row as HTMLElement).scrollIntoView({ block: 'nearest' })
+    const el = ref.current
+    const row = el?.querySelectorAll<HTMLElement>('[role="option"]')[next]
+    if (el && next === items.length - 1) {
+      // The last row: go to the very end, past the list's own padding, so a
+      // list that follows its end follows it again.
+      el.scrollTop = el.scrollHeight
+    } else if (row && typeof row.scrollIntoView === 'function') {
+      row.scrollIntoView({ block: 'nearest' })
     }
+    // The scroll event of this move is delivered after the next render, which
+    // would still follow the end. Measure now.
+    measureEnd()
   }
 
   return (
@@ -77,18 +96,20 @@ export function SelectList<K extends string | number>({ label, items, selectedKe
       ref={ref}
       role="listbox"
       aria-label={label}
+      aria-activedescendant={selectedIndex >= 0 ? `${baseId}-${selectedIndex}` : undefined}
       tabIndex={0}
       onKeyDown={onKeyDown}
-      onScroll={onScroll}
+      onScroll={measureEnd}
       className="panel h-full min-h-32 overflow-auto py-1 text-xs"
     >
       {items.length === 0 ? (
         <p className="tone-muted m-0 px-2">{placeholder}</p>
       ) : (
         <div className="w-max min-w-full">
-          {items.map((item) => (
+          {items.map((item, index) => (
             <Row
               key={item.key}
+              id={`${baseId}-${index}`}
               text={item.text}
               tone={item.tone ?? 'text'}
               selected={item.key === selectedKey}

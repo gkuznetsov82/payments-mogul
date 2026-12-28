@@ -17,14 +17,17 @@ const MODE_TONE: Record<string, string> = {
 
 function Countdown() {
   const state = useSessionState()
-  const [now, setNow] = useState(() => Date.now())
+  // The interval only asks for a repaint. The clock is read at render time: a
+  // reading kept from before a phase change would show more time than the
+  // phase has (spec 12 §Tick countdown interpretation).
+  const [, repaint] = useState(0)
   useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 250)
+    const timer = setInterval(() => repaint((n) => n + 1), 250)
     return () => clearInterval(timer)
   }, [])
   return (
     <span data-testid="run-countdown" className="tone-muted">
-      {countdownText(state, now)}
+      {countdownText(state, Date.now())}
     </span>
   )
 }

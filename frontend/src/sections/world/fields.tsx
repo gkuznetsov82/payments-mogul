@@ -1,0 +1,147 @@
+// Building blocks of the World section: labelled `key value` fields.
+//
+// Each field component takes the snapshot record and a field name and renders
+// nothing when the record does not carry that field, so a field is shown when
+// present and omitted when absent (spec 60 §Web client, Sections; ADR-0009
+// decision 11). Values are rendered as React text nodes only.
+
+import type { ReactNode } from 'react'
+import { fmtAmount, fmtCount, fmtShare } from '../../format'
+import { useSessionState } from '../../session/context'
+import type { Payload, Tone } from '../../types'
+
+type Rec = Payload | null | undefined
+
+/** A field is carried when the record has the key with a value. */
+function carried(record: Rec, field: string): boolean {
+  if (!record || !(field in record)) return false
+  const value = record[field]
+  return value !== null && value !== undefined && value !== ''
+}
+
+/** Amounts carry currency and `amount_scale_dp` (handoff 93 criterion 17). A
+ *  bare number takes the world's default currency; a money object its own. */
+function useFmtAmount(): (value: unknown) => string {
+  const state = useSessionState()
+  return (value) => fmtAmount(value, state.amountScaleDp, state.defaultCurrency)
+}
+
+export function NoSnapshot() {
+  return <p className="tone-muted m-0">No snapshot has been received.</p>
+}
+
+export function Note({ children }: { children: ReactNode }) {
+  return <p className="tone-muted m-0">{children}</p>
+}
+
+interface BlockProps {
+  title: string
+  /** Accessible name when it differs from the title. */
+  label?: string
+  children: ReactNode
+}
+
+export function Block({ title, label, children }: BlockProps) {
+  return (
+    <section aria-label={label ?? title} className="panel flex flex-col gap-1 p-2">
+      <h3 className="m-0 font-bold">{title}</h3>
+      {children}
+    </section>
+  )
+}
+
+export function Fields({ children }: { children: ReactNode }) {
+  return <dl className="m-0 flex flex-wrap gap-x-4 gap-y-1">{children}</dl>
+}
+
+interface FieldProps {
+  label: string
+  tone?: Tone
+  children: ReactNode
+}
+
+/** One `key value` pair. Always rendered: the caller decides presence. */
+export function Field({ label, tone, children }: FieldProps) {
+  return (
+    <div>
+      <dt className="tone-muted inline">{label}</dt>{' '}
+      <dd className={`m-0 inline ${tone ? `tone-${tone}` : ''}`}>{children}</dd>
+    </div>
+  )
+}
+
+interface RecordFieldProps {
+  label: string
+  record: Rec
+  field: string
+}
+
+/** Identifier or other payload text, shown literally. */
+export function TextField({ label, record, field }: RecordFieldProps) {
+  if (!carried(record, field)) return null
+  return <Field label={label}>{String(record?.[field])}</Field>
+}
+
+/** Counts render as integers (spec 60 §Numeric presentation rule). */
+export function CountField({ label, record, field }: RecordFieldProps) {
+  if (!carried(record, field)) return null
+  return <Field label={label}>{fmtCount(record?.[field])}</Field>
+}
+
+export function AmountField({ label, record, field }: RecordFieldProps) {
+  const amount = useFmtAmount()
+  if (!carried(record, field)) return null
+  return <Field label={label}>{amount(record?.[field])}</Field>
+}
+
+/** A share in `[0, 1]` as a percentage. */
+export function ShareField({ label, record, field }: RecordFieldProps) {
+  if (!carried(record, field)) return null
+  return <Field label={label}>{fmtShare(record?.[field])}</Field>
+}
+
+interface CountAmountProps {
+  label: string
+  record: Rec
+  count: string
+  amount: string
+}
+
+/** A count and its amount side by side: `count / amount`. Each part is shown
+ *  when the record carries it. */
+export function CountAmountField({ label, record, count, amount }: CountAmountProps) {
+  const fmt = useFmtAmount()
+  const parts: string[] = []
+  if (carried(record, count)) parts.push(fmtCount(record?.[count]))
+  if (carried(record, amount)) parts.push(fmt(record?.[amount]))
+  if (!parts.length) return null
+  return <Field label={label}>{parts.join(' / ')}</Field>
+}
+
+interface FlagProps extends RecordFieldProps {
+  on: string
+  off: string
+}
+
+/** A boolean gate or status flag. */
+export function FlagField({ label, record, field, on, off }: FlagProps) {
+  if (!carried(record, field)) return null
+  const value = Boolean(record?.[field])
+  return (
+    <Field label={label} tone={value ? 'ok' : 'alert'}>
+      {value ? on : off}
+    </Field>
+  )
+}
+
+/** `disabled_counterparties` of a product (spec 52 §Non-payment consequences):
+ *  the parties whose gate is closed. A non-empty list is an alert. */
+export function DisabledCounterpartiesField({ record }: { record: Rec }) {
+  const value = record && 'disabled_counterparties' in record ? record.disabled_counterparties : undefined
+  if (!Array.isArray(value)) return null
+  return (
+    <Field label="tx disabled for" tone={value.length ? 'alert' : 'muted'}>
+      {value.length ? value.map(String).join(', ') : 'none'}
+    </Field>
+  )
+}
