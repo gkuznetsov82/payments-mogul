@@ -60,6 +60,42 @@ def _yaml_data() -> dict:
     return yamlio.load(FIXTURE.read_text(encoding="utf-8"))
 
 
+# ADR-0008: the fixture issuer keeps its settlement and fee money as claims
+# at its correspondent bank.
+BANK_PRODUCT = "prod_bank_deposits"
+BANK_DEPOSITS = "accounts"
+BANK_CASH = "vault"
+
+
+def _claim_end(claim_ref: str) -> dict:
+    return {"custodian_role": "correspondent_product", "claim_ref": claim_ref}
+
+
+def _claim_balance(bs, claim_ref: str = "settlement", holder: str = "prod_prepaid_alpha") -> float:
+    return bs.balance(BANK_PRODUCT, BANK_DEPOSITS, holder_id=holder, claim_ref=claim_ref)
+
+
+def _set_claim_opening(data: dict, claim_ref: str, amount: float,
+                       holder: str = "prod_prepaid_alpha") -> None:
+    """Set the opening amount of one claim row; the bank's cash opens at the
+    sum of its rows (E_CUSTODIAN_CASH_SHORT)."""
+    bank = next(p for v in data["world"]["vendor_agents"] for p in v["products"]
+                if p["product_id"] == BANK_PRODUCT)
+    for row in bank["deposit_opening_balances"]:
+        if (row["holder_id"], row["claim_ref"]) == (holder, claim_ref):
+            row["opening_amount"] = amount
+    bank["pipeline_role_bindings"]["value_container_balances"] = [{
+        "container_ref": BANK_CASH, "currency": "USD",
+        "opening_amount": sum(r["opening_amount"] for r in bank["deposit_opening_balances"])}]
+
+
+def _claim_row(snap: dict, claim_ref: str = "settlement", holder: str = "prod_prepaid_alpha") -> dict:
+    return next(c for c in snap["containers"]
+                if c["product_id"] == BANK_PRODUCT and c["holder_id"] == holder
+                and c["claim_ref"] == claim_ref)
+
+
+
 def _write_tmp(tmp_path, data: dict) -> Path:
     p = tmp_path / "cfg.yaml"
     p.write_text(yamlio.dump(data))
@@ -881,31 +917,27 @@ async def test_v4_insufficient_funds_all_or_nothing_and_operator_message():
     """Spec 40 §Container balance handling: non-sink containers cannot go
     negative. If autopay finds insufficient funds, resolution = failed with
     full residual (all-or-nothing) and an operator_message_event fires."""
-    # Build a variant fixture where Alpha's settlement container opens at
-    # $0 so the first payable demand will fail. From Stage 3 the cleared
-    # purchases themselves fund the settlement container, so the issuer is
-    # given a sweep rule that moves every cleared purchase on to its own
-    # funds at once, leaving the scheme's demand short. Stage 5: with no
+    # Build a variant fixture where Alpha's settlement claim opens at $0 so
+    # the first payable demand will fail. From Stage 3 the cleared purchases
+    # themselves fund the settlement claim, so the issuer is given a sweep
+    # rule that moves every cleared purchase on to its fee claim at once,
+    # leaving the scheme's demand short. Stage 5: with no
     # opening cash the Pops cannot start with settled balances
     # (E_OPENING_CASH_SHORT); they load from own funds instead.
     data = _yaml_data()
     for pop in data["world"]["pops"]:
         pop["own_funds"] = {"opening_amount": 100.0, "daily_income": 50.0}
         pop["product_links"][0]["opening_balance"] = 0.0
-    # Clear opening balances so settlement_funds_container starts at 0.
+    # The settlement claim (ADR-0008) starts at 0; no customer cash is needed.
+    _set_claim_opening(data, "settlement", 0)
     alpha = data["world"]["vendor_agents"][0]
-    alpha["products"][0]["pipeline_role_bindings"]["value_container_balances"] = [
-        {"container_ref": "settlement_funds_container", "opening_amount": 0,
-         "currency": "USD"},
-    ]
+    alpha["products"][0]["pipeline_role_bindings"]["value_container_balances"] = []
     issuer_profile = next(p for p in data["pipeline"]["pipeline_profiles"]
                           if p["pipeline_profile_id"] == "prepaid_card_pipeline")
-    issuer_profile["value_container_construction"].append(
-        {"container_ref": "own_funds_container", "path_pattern": "[Container][Own-Funds][{self_agent}]"})
     issuer_profile["asset_transfer_rules"].append({
         "trigger_id": "Purchase-Clearing-Issuer",
-        "source_container_ref": "settlement_funds_container",
-        "destination_container_ref": "own_funds_container",
+        "source_claim": _claim_end("settlement"),
+        "destination_claim": _claim_end("fees"),
         "amount_basis": "transaction_intent_amount",
         "value_date_policy": "same_day",
     })
@@ -1042,9 +1074,9 @@ async def test_v4_opening_balances_respected_in_autopay():
     # Initial balance per fixture: the issuer's own settlement funds are
     # seeded; the Pop's customer funds start at the link's settled opening
     # balance (Stage 5 fixture: 5,000,000).
-    start_settlement = bs.balance("prod_prepaid_alpha", "settlement_funds_container")
+    start_settlement = _claim_balance(bs)
     assert start_settlement > 0
-    start_customer = bs.balance("prod_prepaid_alpha", "customer_funds_container", pop_id="pop_main")
+    start_customer = bs.balance("prod_prepaid_alpha", "customer_funds_container", holder_id="pop_main")
     assert start_customer == 5000000.0
     q = eng.subscribe()
     for _ in range(10):
@@ -1058,7 +1090,7 @@ async def test_v4_opening_balances_respected_in_autopay():
     loaded = sum(float(t["amount"]["amount"]) for t in xfers if t["trigger_id"] == "sd_load_rail_to_issuer")
     debited = sum(float(t["amount"]["amount"]) for t in xfers if t["trigger_id"] == "Purchase-Clearing-Issuer")
     credited = sum(float(t["amount"]["amount"]) for t in xfers if t["trigger_id"] == "Refund-Clearing-Issuer")
-    end_customer = bs.balance("prod_prepaid_alpha", "customer_funds_container", pop_id="pop_main")
+    end_customer = bs.balance("prod_prepaid_alpha", "customer_funds_container", holder_id="pop_main")
     assert debited > 0
     assert abs(end_customer - (start_customer + loaded - debited + credited)) < 0.02
     # At least one payable demand must have settled (proving autopay drew funds).
@@ -1121,7 +1153,7 @@ async def test_v4_opening_balance_negative_rejected_for_non_sink(tmp_path):
     data = _yaml_data()
     alpha_product = data["world"]["vendor_agents"][0]["products"][0]
     alpha_product["pipeline_role_bindings"]["value_container_balances"] = [
-        {"container_ref": "settlement_funds_container",
+        {"container_ref": "customer_funds_cash_container",
          "opening_amount": -100,
          "currency": "USD"},
     ]
@@ -1230,20 +1262,18 @@ async def test_v4_non_payment_transfer_emits_failed_when_insufficient_funds(tmp_
     for pop in data["world"]["pops"]:
         pop["own_funds"] = {"opening_amount": 100.0, "daily_income": 50.0}
         pop["product_links"][0]["opening_balance"] = 0.0
+    # ADR-0008: the settlement and fee claims both start at 0.
+    _set_claim_opening(data, "settlement", 0)
+    _set_claim_opening(data, "fees", 0)
     alpha = data["world"]["vendor_agents"][0]
-    alpha["products"][0]["pipeline_role_bindings"]["value_container_balances"] = [
-        {"container_ref": "settlement_funds_container", "opening_amount": 0,
-         "currency": "USD"},
-    ]
+    alpha["products"][0]["pipeline_role_bindings"]["value_container_balances"] = []
     issuer_profile = next(p for p in data["pipeline"]["pipeline_profiles"]
                           if p["pipeline_profile_id"] == "prepaid_card_pipeline")
-    issuer_profile["value_container_construction"].append(
-        {"container_ref": "own_funds_container", "path_pattern": "[Container][Own-Funds][{self_agent}]"})
     # First in rule order, so it runs before the purchase clearing credits settlement.
     issuer_profile["asset_transfer_rules"].insert(0, {
         "trigger_id": "fee_issuer_cardholder_2pct",
-        "source_container_ref": "settlement_funds_container",
-        "destination_container_ref": "own_funds_container",
+        "source_claim": _claim_end("settlement"),
+        "destination_claim": _claim_end("fees"),
         "amount_basis": "fee_amount",
         "value_date_policy": "same_day",
     })
@@ -1256,14 +1286,14 @@ async def test_v4_non_payment_transfer_emits_failed_when_insufficient_funds(tmp_
         eng = SimulationEngine(cfg, config_path=path)
         eng.state_from_idle()
         bs = eng._pipeline_executor.balance_store
-        assert bs.balance("prod_prepaid_alpha", "settlement_funds_container") == 0.0
+        assert _claim_balance(bs) == 0.0
         q = eng.subscribe()
         await eng._run_one_tick(next_day_mode=True)   # loads settle; nothing spendable yet
-        assert bs.balance("prod_prepaid_alpha", "settlement_funds_container") == pytest.approx(0.0, abs=0.01), \
+        assert _claim_balance(bs) == pytest.approx(0.0, abs=0.01), \
             "the rail's payment passed through settlement into the customer rows"
         await eng._run_one_tick(next_day_mode=True)   # the QR Pop spends and clears
         events = await _drain(q)
-        # The fee sweep runs against the empty settlement container — failed.
+        # The fee sweep runs against the empty settlement claim — failed.
         sweeps = [e["data"] for e in events
                   if e["event"] == "value_transfer_event"
                   and e["data"]["trigger_id"] == "fee_issuer_cardholder_2pct"]
@@ -1274,18 +1304,21 @@ async def test_v4_non_payment_transfer_emits_failed_when_insufficient_funds(tmp_
         # Spec 73 §R2: the failed attempt must not mutate balances: nothing
         # reached own funds, and settlement holds exactly the purchase
         # clearings that did execute.
-        assert bs.balance("prod_prepaid_alpha", "own_funds_container") == 0.0
+        assert _claim_balance(bs, "fees") == 0.0
+        claim_path = bs.get(BANK_PRODUCT, BANK_DEPOSITS, holder_id="prod_prepaid_alpha",
+                            claim_ref="settlement").path
         inflow = sum(float(t["amount"]["amount"]) for e in events
                      if e["event"] == "value_transfer_event"
                      for t in [e["data"]]
-                     if t["status"] == "executed" and t["destination_product_id"] == "prod_prepaid_alpha"
-                     and t["destination_container_ref"] == "settlement_funds_container")
+                     if t["status"] == "executed" and t["destination_container_path"] == claim_path)
         outflow = sum(float(t["amount"]["amount"]) for e in events
                       if e["event"] == "value_transfer_event"
                       for t in [e["data"]]
-                      if t["status"] == "executed" and t["source_product_id"] == "prod_prepaid_alpha"
-                      and t["source_container_ref"] == "settlement_funds_container")
-        assert abs(bs.balance("prod_prepaid_alpha", "settlement_funds_container") - (inflow - outflow)) < 0.02
+                      if t["status"] == "executed" and t["source_container_path"] == claim_path)
+        assert abs(_claim_balance(bs) - (inflow - outflow)) < 0.02
+        # ADR-0008: the bank's cash always equals the claims on it.
+        assert abs(bs.balance(BANK_PRODUCT, BANK_CASH)
+                   - sum(bs.holder_balances(BANK_PRODUCT, BANK_DEPOSITS).values())) < 0.02
     finally:
         os.unlink(path)
 
@@ -1335,8 +1368,11 @@ async def test_v4_payment_transfer_attributes_to_creditor_destination():
         if paid_transfer:
             break
     assert paid_transfer, "expected a paid payment transfer within 15 ticks"
-    # Source = payer (alpha); destination = creditor (scheme for purchase demand).
-    assert paid_transfer["source_agent_id"] == "vendor_alpha"
+    # Source = the payer's settlement claim, a row at its correspondent bank
+    # (ADR-0008); destination = creditor (scheme for purchase demand).
+    assert paid_transfer["source_agent_id"] == "vendor_bank"
+    assert paid_transfer["source_product_id"] == BANK_PRODUCT
+    assert "prod_prepaid_alpha" in paid_transfer["source_container_path"]
     assert paid_transfer["destination_agent_id"] in ("vendor_scheme", "vendor_processor")
     assert paid_transfer["source_product_id"] != paid_transfer["destination_product_id"]
 
@@ -1419,13 +1455,16 @@ async def test_v4_snapshot_includes_authoritative_container_balances():
                      "current_balance", "opening_balance",
                      "scheduled_total", "currency"):
         assert required in sample, f"missing {required} in {sample}"
-    # vendor_alpha's settlement_funds_container is opened at 10M (test fixture).
-    by_key = {(c["product_id"], c["container_ref"]): c for c in containers}
-    alpha_settlement = by_key.get(("prod_prepaid_alpha", "settlement_funds_container"))
-    assert alpha_settlement is not None
-    assert alpha_settlement["agent_id"] == "vendor_alpha"
+    # vendor_alpha's settlement claim at the bank is opened at 10M (test
+    # fixture, ADR-0008); the row carries its holder and the holder's ref.
+    alpha_settlement = _claim_row(snap)
+    assert alpha_settlement["agent_id"] == "vendor_bank"
+    assert alpha_settlement["pop_id"] is None
     assert alpha_settlement["opening_balance"] == 10000000.0
     assert alpha_settlement["current_balance"] == 10000000.0
+    by_key = {(c["product_id"], c["container_ref"]): c for c in containers}
+    assert by_key[(BANK_PRODUCT, BANK_CASH)]["current_balance"] == 10015000.0
+    assert by_key[("prod_prepaid_alpha", "customer_funds_cash_container")]["current_balance"] == 5500000.0
 
 
 @pytest.mark.asyncio
@@ -1434,18 +1473,14 @@ async def test_v4_snapshot_balance_diverges_from_movement_after_autopay():
     drains, current_balance reflects the new authoritative state."""
     eng = _engine()
     bs = eng._pipeline_executor.balance_store
-    opening = bs.balance("prod_prepaid_alpha", "settlement_funds_container")
+    opening = _claim_balance(bs)
     # Pump enough ticks to make at least one demand autopay fire.
     for _ in range(10):
         await eng._run_one_tick(next_day_mode=True)
     snap = eng.build_snapshot()
-    containers = {(c["product_id"], c["container_ref"]): c
-                  for c in snap.get("containers", [])}
-    alpha_settlement = containers[("prod_prepaid_alpha", "settlement_funds_container")]
+    alpha_settlement = _claim_row(snap)
     # Authoritative balance reflects net of all applied deltas.
-    assert alpha_settlement["current_balance"] == bs.balance(
-        "prod_prepaid_alpha", "settlement_funds_container"
-    )
+    assert alpha_settlement["current_balance"] == _claim_balance(bs)
     # Opening balance is preserved separately for diagnostics.
     assert alpha_settlement["opening_balance"] == opening
 
@@ -1464,7 +1499,7 @@ async def test_v4_snapshot_sink_container_balance_negative_allowed():
     assert scheme is not None
     assert scheme["is_sink"] is True
     # Non-sink Alpha settlement container must remain ≥ 0.
-    alpha_settlement = by_key[("prod_prepaid_alpha", "settlement_funds_container")]
+    alpha_settlement = _claim_row(snap)
     assert alpha_settlement["is_sink"] is False
     assert alpha_settlement["current_balance"] >= 0
 

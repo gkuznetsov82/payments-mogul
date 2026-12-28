@@ -14,8 +14,14 @@ the intent being processed instead of from the bindings:
     ctx.upstream            the product that handed the intent to this product
     ctx.origin              the product that received the root from the Pop
     ctx.pop                 the Pop of the intent, as a settlement party
-                            (ADR-0005 decision 37); `{ctx.pop}` in a path is
-                            the Pop's id
+                            (ADR-0005 decision 37)
+    ctx.holder              path placeholder only: the depositor of a
+                            context-scoped container row (ADR-0008 decision
+                            26), the Pop of the intent unless the caller
+                            names another holder
+
+`load_payer` (ADR-0008 decision 41) is a `debtor_role` token: the origin of
+the `Load` when that origin is a `CustodianProduct`, the Pop otherwise.
 
 A resolver is built per (product, intent) so the existing `resolve` /
 `expand_path` call sites need no extra argument.
@@ -29,8 +35,10 @@ from typing import Callable, Optional
 
 from engine.config.models import (
     CONTEXT_REF_PREFIX,
+    CTX_HOLDER_PLACEHOLDER,
     CTX_POP_OWN_FUNDS,
     CTX_POP_PLACEHOLDER,
+    LOAD_PAYER_ROLE,
     PipelineRoleBindings,
     PipelineRoleSelector,
 )
@@ -49,11 +57,14 @@ CTX_ORIGIN = "ctx.origin"
 # a settlement demand. `ctx.pop.own_funds` is retired (spec 50 §Stage 5
 # `E_POP_FUNDS_REF_INVALID`) and is no longer a context reference.
 CTX_POP = CTX_POP_PLACEHOLDER
+CTX_HOLDER = CTX_HOLDER_PLACEHOLDER
 CTX_POP_FUNDS = CTX_POP_OWN_FUNDS
 
 # Resolves (vendor_id, product_id) of a product to its role bindings. Used for
 # `ctx.instrument.<role>`, which reads the instrument product's bindings.
 BindingsLookup = Callable[[str, str], Optional[PipelineRoleBindings]]
+# Whether (vendor_id, product_id) is a `CustodianProduct`, for `load_payer`.
+CustodianLookup = Callable[[str, str], bool]
 
 
 class RoleResolutionError(Exception):
@@ -73,7 +84,7 @@ def context_ref_error(ref: str) -> Optional[str]:
     begins with `ctx.` but is not an allowed context reference, else None."""
     if not is_context_ref(ref):
         return None
-    if ref in (CTX_INSTRUMENT, CTX_UPSTREAM, CTX_ORIGIN, CTX_POP):
+    if ref in (CTX_INSTRUMENT, CTX_UPSTREAM, CTX_ORIGIN, CTX_POP, CTX_HOLDER):
         return None
     if ref == CTX_POP_FUNDS:
         return (f"'{ref}' is retired (ADR-0005 Stage 5): the Pop is a settlement party "
@@ -122,14 +133,28 @@ class RoleResolver:
     def __init__(self,
                  bindings: Optional[PipelineRoleBindings],
                  ctx: Optional[IntentContext] = None,
-                 bindings_lookup: Optional[BindingsLookup] = None) -> None:
+                 bindings_lookup: Optional[BindingsLookup] = None,
+                 custodian_lookup: Optional[CustodianLookup] = None) -> None:
         self.bindings = bindings or PipelineRoleBindings()
         self.ctx = ctx
         self._bindings_lookup = bindings_lookup
+        self._custodian_lookup = custodian_lookup
+
+    def load_payer_is_custodian(self) -> bool:
+        """ADR-0008 decision 41: `load_payer` is the origin of the root when
+        that origin is a `CustodianProduct`."""
+        ctx = self.ctx
+        return bool(ctx is not None and self._custodian_lookup is not None
+                    and self._custodian_lookup(ctx.origin_vendor_id, ctx.origin_product_id))
 
     # ------------------------------------------------------------------ public API
 
     def resolve(self, role: str) -> ResolvedRole:
+        if role == LOAD_PAYER_ROLE:
+            if self.ctx is None:
+                raise ContextResolutionError(
+                    f"'{LOAD_PAYER_ROLE}' used where no intent context is available")
+            return self._resolve_context(CTX_ORIGIN if self.load_payer_is_custodian() else CTX_POP)
         if is_context_ref(role):
             return self._resolve_context(role)
         sel = self.bindings.entity_roles.get(role)
@@ -139,11 +164,22 @@ class RoleResolver:
             )
         return _selector_to_resolved(role, sel)
 
-    def expand_path(self, pattern: str) -> str:
-        """Substitute {role} / {ctx.*} placeholders with resolved ID strings."""
+    def expand_path(self, pattern: str, holder_id: Optional[str] = None) -> str:
+        """Substitute {role} / {ctx.*} placeholders with resolved ID strings.
+        `{ctx.holder}` is `holder_id` when given, else the Pop of the intent."""
         def repl(match: re.Match) -> str:
             placeholder = match.group(1)
+            if placeholder == CTX_HOLDER:
+                if holder_id is not None:
+                    return holder_id
+                if self.ctx is None:
+                    raise ContextResolutionError(
+                        "path placeholder '{ctx.holder}' used where no holder is known"
+                    )
+                return self.ctx.pop_id
             if placeholder == CTX_POP:
+                # Still valid in a ledger path; the loader rejects it in a
+                # container path (`E_BALANCE_CONTAINER_INVALID`).
                 if self.ctx is None:
                     raise ContextResolutionError(
                         "path placeholder '{ctx.pop}' used where no intent context is available"
@@ -174,9 +210,9 @@ class RoleResolver:
             raise ContextResolutionError(
                 f"context reference {ref!r} used where no intent context is available"
             )
-        if ref == CTX_POP:
+        if ref in (CTX_POP, CTX_HOLDER):
             # Spec 33 §Stage 5: the Pop as a settlement party. It owns no
-            # product; payments reach its built-in own-funds container.
+            # product; payments reach its own funds (claim, then cash).
             return ResolvedRole(role=ref, agent_id=ctx.pop_id, product_id=None)
         if ref == CTX_INSTRUMENT:
             return ResolvedRole(role=ref, agent_id=ctx.instrument_vendor_id,

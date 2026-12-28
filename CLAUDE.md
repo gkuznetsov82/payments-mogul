@@ -342,18 +342,18 @@ Use `python dev.py [--port 8080]` instead. It watches `engine/` and `configs/`, 
 ```
 engine/
   config/
-    models.py       # Pydantic config schema (v0 + v2 foundations + pipeline + channel links + message patterns + own funds / link funding / balance_container_ref + world.mal + spending_needs / served_needs / coding_table / daily_attrition + non_payment_sequence steps)
+    models.py       # Pydantic config schema (v0 + v2 foundations + pipeline + channel links + message patterns + own funds / link funding / balance_container_ref + world.mal + spending_needs / served_needs / coding_table / daily_attrition + non_payment_sequence steps + ADR-0008 custodian, cash_share, claims, claim ends, deposit opening rows)
     loader.py       # YAML load, cross-entity validation (Stage 5: funding settlement demands, rail binding, opening cash, needs served), ADR-0005 static route walk per channel message and per issuer root (Load from the rail)
   agents/
-    product.py      # GenericProduct (instrument: balance reads, issuer-root ratios, per-counterparty gate of ADR-0007), RetailPaymentCardPrepaid (holds, friction), SinkProduct, SinkChannelProduct (pattern, open authorizations)
+    product.py      # GenericProduct (instrument: balance reads, issuer-root ratios, per-counterparty gate of ADR-0007), RetailPaymentCardPrepaid (holds, friction), SinkProduct, SinkChannelProduct (pattern, open authorizations), CustodianProduct (ADR-0008: holds deposits, accepts a banked `Load` root)
     vendor.py       # VendorAgent (mesa.Agent) — gates, hands Pop roots (channel- and issuer-directed) to the executor, Transact() submits due clearings
     pop.py          # GenericPop (mesa.Agent), ActionOutcome — cash-in-hand and custodian claims, income split, Onboard/Load/Spend/Return/Withdraw, spending needs, share-of-wallet split, attrition, MAL pass
     mal.py          # MarketAtLarge (mesa.Agent) — the built-in MAL terminal sink: absorbed counters in total and per Pop, sink container, no gates, no draw
   pipeline/
-    executor.py     # PipelineExecutor — route_root / route_clearing (ADR-0005), stages, transfer endpoints (containers, Pop rows), built-in Pop / MAL containers and policies, demand-triggered follow-ups, repeating settlement pass, invoices, autopay, tick totals, non-payment sequences after the pass (warning, penalty invoice, disable_tx)
+    executor.py     # PipelineExecutor — route_root / route_clearing (ADR-0005), stages, transfer endpoints (ordered stocks: containers, holder rows, claims at a custodian with their backing cash; claim first, then cash; custodian gate), built-in Pop / MAL containers and policies, demand-triggered follow-ups, repeating settlement pass, invoices, autopay, tick totals, non-payment sequences after the pass (warning, penalty invoice, disable_tx)
     intents.py      # TransactionIntent, IntentContext (message_kind, root_tick_id, need fields, mcc / threeds_rate)
-    role_resolver.py# bound roles + ctx.* context references ({ctx.pop} placeholder, ctx.pop party), path expansion
-    balances.py     # ContainerBalanceStore keyed (product_id, container_ref, pop_id)
+    role_resolver.py# bound roles + ctx.* context references ({ctx.holder} container placeholder, {ctx.pop} in ledger paths, ctx.pop party, `load_payer`), path expansion
+    balances.py     # ContainerBalanceStore keyed (product_id, container_ref, holder_id, claim_ref); `total_cash()` sums the rows that are not holder rows (ADR-0008 conservation)
     fees.py, invoices.py, postings.py, transfers.py, value_dates.py
   simulation/
     model.py        # PaymentsMogulModel (mesa.Model) — simulation core; iterates vendors, MAL, Pops
@@ -377,14 +377,15 @@ frontend/           # React + Tailwind simulation UI (ADR-0009). Vite starter un
 docs/
   RELEASE-NOTES.md  # per-stage notes incl. Agency Boundary Audit (ADR-0003)
 tests/
-  fixtures/v3_pipeline_full.yaml  # hermetic Stage 5 fixture: dual-message card channel + single-message QR channel, two Pops on one card with settled opening balances and no own funds, funding rail settlement (zero friction, no pacing)
+  fixtures/v3_pipeline_full.yaml  # hermetic Stage 5 fixture: dual-message card channel + single-message QR channel, two unbanked Pops on one card with settled opening balances and no own funds, issuer claims at a bank named `vendor_bank` (containers `vault`, `accounts`), funding rail settlement (zero friction, no pacing)
   test_config.py, test_engine.py, test_v2_foundations.py, test_pipeline.py,
   test_channel_routing.py (handoff 77 criteria 1–24, single-message world),
   test_message_patterns.py (handoff 78 criteria 1–24),
   test_funding_and_balances.py (handoff 79 criteria 1–28),
   test_market_at_large.py (handoff 80, the MAL contracts that survive Stage 5),
   test_share_of_wallet.py (handoff 81 criteria 1–36),
-  test_non_payment_consequences.py (handoff 91 criteria 1–11), test_world_builder.py, test_tui.py
+  test_non_payment_consequences.py (handoff 91 criteria 1–11),
+  test_money_storage.py (handoff 92 criteria 1–12 and 14), test_world_builder.py, test_tui.py
 ```
 
 ---
@@ -417,5 +418,5 @@ Current ADRs:
 - `0005` — Channel-directed spend and scheme-mediated routing. Closed 2026-12-27 after handoffs `88` and `89`. Pops spend at channels; spend reaches the issuer via acquirer, scheme and processor. Replaces the pop→issuer transact path in place, with no schema gate. Delivered in five stages, strictly in order, one handoff each under `docs/spec/`: `77-channel-routing-stage1-handoff.md` (delivered), `78-message-patterns-stage2-handoff.md` (delivered), `79-funding-and-balances-stage3-handoff.md` (delivered), `80-market-at-large-stage4-handoff.md` (`MAL` = Market At Large; delivered), `81-share-of-wallet-stage5-handoff.md` (delivered). Flood remediation `88` and load cadence `89` are delivered.
 - `0006` — Bounded client history and server event history. Closed 2026-12-27 after handoff `84`. The TUI holds a window of recent ticks (Stage 1 default `7`; from Stage 2 the default comes from `debug_history_default_ticks`, `--history-ticks` override) and keeps balances and totals whatever the depth; the server keeps `debug_history_max_ticks` ticks of stream events and serves them through `GET /history/events`. No client-side database. Delivered in three stages, in order, one handoff each under `docs/spec/`: `82-tui-bounded-history-stage1-handoff.md` (delivered 2026-12-27, `05b800c`), `83-event-history-store-stage2-handoff.md` (delivered 2026-12-27, `195b834`, clarification `95f3f27`), `84-tui-history-browse-stage3-handoff.md` (delivered 2026-12-27, `30fde73`, client only). The owner reviewed decisions 6–16 on 2026-12-25. Open questions 1–5 stay outside this close. Handoff `90` (TUI section layout) is delivered in the same commit as `82`.
 - `0007` — Non-payment consequences. Accepted 2026-12-27. The creditor authors a sequence of warning, penalty and disable_tx on each fee and settlement-demand contract. Handoff `91-non-payment-consequences-handoff.md` is delivered (2026-12-27). The owner ruled that only overdue invoices count in the unpaid aggregate (decision 18). Money storage stays in ADR-0008.
-- `0008` — Money storage. Accepted 2026-12-27. Generalizes the existing claim that a Pop has money at the provider into cash-in-hand versus a claim on a custodian, for every agent. Proto-Bank is a default vendor, not a built-in singleton. Handoff `92-money-storage-handoff.md` is ready.
+- `0008` — Money storage. Accepted 2026-12-27. Generalizes the existing claim that a Pop has money at the provider into cash-in-hand versus a claim on a custodian, for every agent. Proto-Bank is a default vendor, not a built-in singleton. Handoff `92-money-storage-handoff.md` is delivered (2026-12-28): `CustodianProduct` in `engine/agents/product.py`; claim rows, stock endpoints (`_Endpoint` / `_Part`), claim-first draw and the custodian gate in `engine/pipeline/executor.py`; `_validate_money_storage` in `engine/config/loader.py`. The default config through 2026-02-01 gives a funds-share sum of `0.2411`.
 - `0009` — Web client as primary UI. Accepted 2026-12-27. The browser UI is the primary operator surface. Vite builds it; the simulation server serves it. The TUI stays as basic server control; new TUI features are disabled unless they are world-level controls. Handoff `93-web-client-handoff.md` is ready and delivers TUI parity in one slice.

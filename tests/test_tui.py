@@ -3053,7 +3053,7 @@ async def test_h82_totals_and_balances_do_not_depend_on_window_depth():
     books, accounts, balances = results[0]
     assert books["prod_prepaid_alpha::[Funds][Settlement][vendor_alpha]"] == (280.0, 7)
     assert accounts["prod_scheme_access::[Container][prod_scheme_access][Settlement]"] == (140.0, 7)
-    assert balances[("card_alpha", "customer_funds_container", "pop_south")] == 400.0
+    assert balances[("card_alpha", "customer_funds_container", "pop_south|")] == 400.0
 
 
 def test_h82_history_options_defaults_and_usage_errors():

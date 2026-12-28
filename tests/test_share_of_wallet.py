@@ -42,7 +42,7 @@ BETA = ("vendor_beta", "prod_prepaid_beta")
 RAIL = ("vendor_funding_row", "prod_bank_transfer")
 ROUTE = [CHANNEL, ACQUIRER, SCHEME, PROCESSOR, ISSUER]
 CUSTOMER_FUNDS = "customer_funds_container"
-POP_FUNDS = "pop_own_funds"
+POP_FUNDS = "pop_cash"
 ROOT_IDS = {"Onboard", "Load", "Spend", "Return", "Withdraw"}
 STAGE5_HARD_CODES = {
     "E_SPENDING_NEEDS_INVALID", "E_CHANNEL_NEEDS_INVALID", "E_ATTRITION_OUT_OF_RANGE",
@@ -233,8 +233,10 @@ def _balance(eng: SimulationEngine, pop_id: str = "pop_main", key=ISSUER) -> flo
 
 
 def _total_money(eng: SimulationEngine) -> float:
-    """Spec 32 §Conservation: every container, Pop own funds and MAL included."""
-    return sum(c.current_balance for c in eng._pipeline_executor.balance_store.iter_containers())
+    """Spec 32 §Money storage §Conservation: every cash stock (cash-in-hand,
+    custodian cash, issuer customer-funds cash, vaults, the MAL sink). Claims
+    are rows on cash already counted and are not counted twice."""
+    return eng._pipeline_executor.balance_store.total_cash()
 
 
 def _index(events: list[dict], predicate) -> int:
@@ -681,7 +683,9 @@ async def test_load_settles_pop_to_rail_then_rail_to_issuer_then_credits_the_row
     assert r1[0]["final_status"] == "paid" and r2[0]["final_status"] == "paid"
     credit = _events(events, "value_transfer_event", tick=1, trigger_id="sd_load_rail_to_issuer")
     assert len(credit) == 1 and credit[0]["status"] == "executed" and credit[0]["pop_id"] == "pop_main"
-    assert credit[0]["source_container_ref"] == "settlement_funds_container"
+    # ADR-0008: out of the issuer's settlement claim at its correspondent.
+    assert credit[0]["source_product_id"] == "prod_bank_deposits"
+    assert credit[0]["source_container_path"].endswith("[settlement]")
     assert credit[0]["destination_container_ref"] == CUSTOMER_FUNDS
     assert _amount(credit[0]["amount"]) == amt
     # Order: the second demand accrues only after the first is paid; the row
@@ -801,6 +805,7 @@ def test_no_shipped_profile_names_ctx_pop_own_funds_and_naming_it_fails(tmp_path
         assert "ctx.pop.own_funds" not in path.read_text(encoding="utf-8")
     data = _dual_world()
     rule = _profile(data, "prepaid_card_pipeline")["asset_transfer_rules"][0]
+    rule.pop("source_claim", None)
     rule["source_container_ref"] = "ctx.pop.own_funds"
     assert _error_code(tmp_path, data) == "E_POP_FUNDS_REF_INVALID"
     data = _dual_world()
@@ -811,7 +816,9 @@ def test_no_shipped_profile_names_ctx_pop_own_funds_and_naming_it_fails(tmp_path
         {"container_ref": "ctx.pop.own_funds", "path_pattern": "[Own][{ctx.pop}]"})
     assert _error_code(tmp_path, data) == "E_POP_FUNDS_REF_INVALID"
     data = _dual_world()
-    _profile(data, "prepaid_card_pipeline")["settlement_payment_policies"][0]["source_container_ref"] = "ctx.pop.own_funds"
+    policy = _profile(data, "prepaid_card_pipeline")["settlement_payment_policies"][0]
+    policy.pop("source_claim", None)
+    policy["source_container_ref"] = "ctx.pop.own_funds"
     assert _error_code(tmp_path, data) == "E_POP_FUNDS_REF_INVALID"
 
 
@@ -1095,7 +1102,9 @@ def _case_attrition_out_of_range(d):
 
 
 def _case_own_funds_ref(d):
-    _profile(d, "prepaid_card_pipeline")["asset_transfer_rules"][0]["source_container_ref"] = "ctx.pop.own_funds"
+    rule = _profile(d, "prepaid_card_pipeline")["asset_transfer_rules"][0]
+    rule.pop("source_claim", None)
+    rule["source_container_ref"] = "ctx.pop.own_funds"
 
 
 def _case_rail_demand_missing(d):
@@ -1202,7 +1211,8 @@ def test_no_shipped_file_or_engine_path_depends_on_retired_behavior():
                  ROOT / "configs" / "prototype_v2_foundations_example.yaml"):
         text = path.read_text(encoding="utf-8")
         assert "daily_transact_count" not in text and "ctx.pop.own_funds" not in text
-        assert "Load-Funding" not in text
+        # ADR-0008 retirements: the Pop vault and `{ctx.pop}` container paths.
+        assert "pop_own_funds" not in text and "{ctx.pop}" not in text
 
 
 @pytest.mark.parametrize("path", [DEFAULT_CONFIG, FIXTURE], ids=lambda p: p.name)

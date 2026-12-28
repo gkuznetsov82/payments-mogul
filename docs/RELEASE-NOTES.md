@@ -6,6 +6,113 @@ a stage is not delivered while any audit check fails.
 
 ---
 
+## Money storage, ADR-0008 (handoff 92)
+
+Money is now either cash a holder keeps, or a claim on a custodian. The Pop
+vault `pop_own_funds` and the issuer vaults `settlement_funds_container` and
+`own_funds_container` are retired in place, with no schema gate. Every shipped
+config, the pipeline fixture and the tests are migrated.
+
+**Contract**
+
+- **`CustodianProduct`** is a new product class. Its profile declares one cash
+  container and exactly one `{ctx.holder}` deposit container, under names it
+  chooses. A claim is a row of the deposit container keyed
+  `(custodian_product_id, holder_id, claim_ref)`. Opening rows are authored on
+  the custodian in `deposit_opening_balances[]`.
+- **The Pop** holds cash-in-hand (`pop_cash`, built in) and, when
+  `own_funds.custodian_product` is set, a claim there (`claim_ref`, default
+  `own_funds`). `cash_share` splits the opening amount and each day's income.
+  `own_funds` is the sum. A payment from own funds draws the claim first, then
+  cash, all or nothing across the two.
+- **The issuer** binds `correspondent_product`, declares `claims[]`,
+  `settlement_claim_ref` and `fee_claim_ref`, and its policies and
+  asset-transfer rules name claim ends with `source_claim` /
+  `destination_claim` `{custodian_role, claim_ref}`. The cash behind customer
+  balances stays at the issuer in `customer_funds_cash_container`.
+  `E_OPENING_CASH_SHORT` now compares that container's opening amount with the
+  links' opening balances.
+- **Banked `Load`.** The root is addressed to the Pop's custodian, which
+  forwards `Load-Funding` to the instrument's funding rail. The debtor
+  `load_payer` resolves to the custodian for such a load and to the Pop
+  otherwise, so one rail serves both. The demand is paid from that Pop's own
+  funds and reserves them while unpaid. A custodian that is closed, not
+  operational, or has disabled the holder fails the payment and leaves both
+  stocks unchanged.
+- **`{ctx.pop}` in a container path is rejected** (`E_BALANCE_CONTAINER_INVALID`);
+  instrument balances use `{ctx.holder}`. It stays valid in ledger paths.
+- **New hard errors**: `E_CUSTODIAN_INVALID`, `E_CASH_SHARE_INVALID`,
+  `E_CORRESPONDENT_UNBOUND`, `E_CUSTODIAN_CASH_SHORT`, `E_CLAIM_SOURCE_INVALID`,
+  `E_CLAIM_REF_INVALID`, `E_LOAD_FUNDING_UNFORWARDED`,
+  `E_CUSTOMER_FUNDS_CASH_MISSING`, `E_CUSTODIAN_DEPOSIT_CONTAINER_INVALID`.
+  `E_POP_SETTLEMENT_INVALID` also checks the `load_payer` / `ctx.pop` debtor.
+- **Snapshot.** A Pop carries `own_funds`, `cash_in_hand`, `bank_claim`,
+  `cash_share` and its custodian ids. Container rows carry `holder_id` and
+  `claim_ref`; `pop_id` is set only when the holder is a Pop. The TUI Pop
+  block shows the three amounts, and Accounts lists custodian cash, issuer
+  customer-funds cash and one deposit row per holder and claim.
+- **Conservation** counts stocks that are not holder rows
+  (`ContainerBalanceStore.total_cash()`): cash-in-hand, custodian cash, issuer
+  customer-funds cash, path-sink and rail vaults, and the `MAL` sink. Their
+  change per tick equals that tick's income.
+
+**Default world.** `vendor_proto_bank` / `prod_proto_bank_deposits` is an
+ordinary authored vendor; no engine code names it, and a test runs the world
+with the bank and its containers renamed. Each issuer opens with a settlement
+claim of `10000000.00` and a fee claim of `15000.00`; the Pop opens with 20%
+cash and 80% bank claim. Income, fee prices, load targets, cadences and the
+ADR-0007 terms are unchanged.
+
+**Funds share (criterion 13).** The default config run through the tick whose
+`simulation_date` is 2026-02-01 gives a sum of instrument `wallet_share` of
+`0.2411` (Alpha `0.1490`, Beta `0.0921`), inside `0.22`–`0.28`. That run emits
+no operator message and no failed transfer, and the bank's cash equals the sum
+of its deposit rows.
+
+**Implementation notes**
+
+- The engine models a payment source and destination as an ordered list of
+  stocks (`_Endpoint` of `_Part`s in `engine/pipeline/executor.py`). A claim
+  part carries the custodian's cash container as its backing, and a
+  customer-funds row carries `customer_funds_cash_container`; a debit or
+  credit of the row moves the backing with it.
+- **One `value_transfer_event` per stock drawn.** A payment that takes the
+  claim and then cash emits two events for one invoice and one settlement
+  resolution; the `transfer_id`s carry `_1`, `_2`. The event shape is
+  unchanged.
+- **Movement totals of backing cash.** Because the event shape is unchanged,
+  `movement_net` / `movement_count` of custodian cash and issuer
+  customer-funds cash count only events that name those containers. Their
+  `current_balance` is authoritative. Spec 52 describes no cash-leg field.
+- **The custodian's cash container** is the source of its payment policy,
+  else its first container that is not holder-scoped. The engine requires no
+  container name.
+- **The custodian gate** is checked on every debit of a claim, payments and
+  asset-transfer rules alike.
+- **The Pop's opening claim** is the row authored on the custodian. The loader
+  does not require it to equal the non-cash share of `opening_amount`.
+- **`deposit_opening_balances`** is read at product level, as the normative
+  text of spec 40 says. The form nested under `pipeline_role_bindings`, which
+  the illustrative fragment of spec 40 shows, is accepted and lifted.
+- **The pipeline fixture** keeps both Pops unbanked (debtor `ctx.pop`); its
+  bank is named `vendor_bank` with containers `vault` and `accounts`. Tests
+  bind a Pop to it where the banked path is the subject.
+- `tests/test_money_storage.py` (51 tests) covers criteria 1–12 and 14.
+
+### Agency Boundary Audit (ADR-0003)
+
+| # | Check | Result | Evidence |
+|---|---|---|---|
+| 1 | **Static boundary**: no pipeline module contains intent-generation behavior rules. | Pass | The executor gained stock endpoints, claim rows and the custodian gate. `Load-Funding` is an authored `outgoing_intent_id` of the custodian's profile, routed like any hop. The executor creates no root. |
+| 2 | **Contract**: Pop contract sections remain the sole authority for intent generation. | Pass | The Pop still emits `Onboard`, `Load`, `Spend`, `Return`, `Withdraw`. Only the addressee of a banked `Load` changed, and the Pop chooses it from its own config. |
+| 3 | **Config**: behavior-generation knobs sit under Pop config; pipeline config carries no behavior coefficients. | Pass | `custodian_product`, `cash_share` and `claim_ref` are under the Pop's `own_funds`. Claims, claim ends and opening rows are storage, not demand for spend. |
+| 4 | **Test**: tests demonstrate Pop-originated intent generation and pipeline non-generation. | Pass | `tests/test_money_storage.py` shows the banked `Load` root at the custodian with the Pop as origin and one routed `Load-Funding`; the existing suites are green. |
+| 5 | **Regression**: no new event implies pipeline-authored economic intent creation. | Pass | No new event type and no new event field outside the snapshot. |
+
+SUITE_LINE
+
+---
+
 ## Late-payment terms on the default world (owner instruction, 2026-12-27)
 
 Config only; no engine change. `configs/prototype_v3_runtime_example.yaml` now

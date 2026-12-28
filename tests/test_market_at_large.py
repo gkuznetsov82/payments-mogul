@@ -155,8 +155,10 @@ def _absorbed(events: list[dict], tick: int | None = None, pop_id: str | None = 
 
 
 def _total_money(eng: SimulationEngine) -> float:
-    """Spec 32 §Conservation: every container, Pop own funds and MAL included."""
-    return sum(c.current_balance for c in eng._pipeline_executor.balance_store.iter_containers())
+    """Spec 32 §Money storage §Conservation: every cash stock (cash-in-hand,
+    custodian cash, issuer customer-funds cash, vaults, the MAL sink). Claims
+    are rows on cash already counted and are not counted twice."""
+    return eng._pipeline_executor.balance_store.total_cash()
 
 
 # ================================================================ naming and validation

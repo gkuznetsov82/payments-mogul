@@ -15,9 +15,11 @@ Scope (v4 + ADR-0005 Stage 3):
 - Non-sink products enforce current_balance + delta >= 0 (`try_debit`). Sink
   products allow negative current balances.
 - All-or-nothing: `try_debit` returns (executed, reason); no partial path.
-- Context-scoped containers (spec 33 §Stage 3 §Instrument balance: a path with
-  `{ctx.pop}`) hold one balance per Pop: the key gains a `pop_id`. The
-  non-negative rule applies to each Pop's balance separately.
+- Context-scoped containers (spec 33 §Money storage: a path with
+  `{ctx.holder}`) hold one row per depositor: the key gains a `holder_id`. At
+  a custodian a holder may keep several claims, so the key also carries the
+  holder's `claim_ref` (ADR-0008 decision 54). The non-negative rule applies
+  to each row separately.
 
 Determinism: iteration order is by sorted key. The executor always writes in a
 deterministic order (profile iteration is sorted) so opening-balance seeding +
@@ -31,7 +33,8 @@ from datetime import date as _date_t
 from typing import Iterable, Optional
 
 
-Key = tuple[str, str, Optional[str]]  # (product_id, container_ref, pop_id or None)
+# (product_id, container_ref, holder_id or None, claim_ref or None)
+Key = tuple[str, str, Optional[str], Optional[str]]
 
 
 @dataclass
@@ -41,7 +44,8 @@ class _Container:
     path: str
     currency: str
     is_sink: bool
-    pop_id: Optional[str] = None
+    holder_id: Optional[str] = None
+    claim_ref: Optional[str] = None
     current_balance: float = 0.0
     # Spec 52 §Container balance visibility contract: authoritative opening
     # balance is preserved (separate from current_balance) so snapshot
@@ -72,12 +76,12 @@ class InsufficientFundsError(Exception):
         )
 
 
-def _sort_key(key: Key) -> tuple[str, str, str]:
-    return (key[0], key[1], key[2] or "")
+def _sort_key(key: Key) -> tuple[str, str, str, str]:
+    return (key[0], key[1], key[2] or "", key[3] or "")
 
 
 class ContainerBalanceStore:
-    """In-memory balance book keyed by (product_id, container_ref[, pop_id])."""
+    """In-memory balance book keyed by (product_id, container_ref[, holder_id[, claim_ref]])."""
 
     def __init__(self) -> None:
         self._containers: dict[Key, _Container] = {}
@@ -91,14 +95,15 @@ class ContainerBalanceStore:
                   currency: str,
                   is_sink: bool,
                   opening_amount: float = 0.0,
-                  pop_id: Optional[str] = None) -> None:
-        """Register a container; idempotent on (product_id, container_ref, pop_id).
+                  holder_id: Optional[str] = None,
+            claim_ref: Optional[str] = None) -> None:
+        """Register a container row; idempotent on its key.
 
         Called by the engine after profile index is built; opening amounts
         come from `pipeline_role_bindings.value_container_balances` or, for a
         Pop's balance in a context-scoped container, `product_links[].opening_balance`.
         """
-        key: Key = (product_id, container_ref, pop_id)
+        key: Key = (product_id, container_ref, holder_id, claim_ref)
         if key in self._containers:
             return  # preserve existing (reload path shouldn't wipe balance)
         self._containers[key] = _Container(
@@ -107,34 +112,58 @@ class ContainerBalanceStore:
             path=path,
             currency=currency,
             is_sink=is_sink,
-            pop_id=pop_id,
+            holder_id=holder_id,
+            claim_ref=claim_ref,
             current_balance=float(opening_amount),
             opening_balance=float(opening_amount),
         )
 
     def get(self, product_id: str, container_ref: str,
-            pop_id: Optional[str] = None) -> Optional[_Container]:
-        return self._containers.get((product_id, container_ref, pop_id))
+            holder_id: Optional[str] = None,
+            claim_ref: Optional[str] = None) -> Optional[_Container]:
+        return self._containers.get((product_id, container_ref, holder_id, claim_ref))
 
     # ------------------------------------------------------------------ balance ops
 
     def balance(self, product_id: str, container_ref: str,
-                pop_id: Optional[str] = None) -> float:
-        c = self._containers.get((product_id, container_ref, pop_id))
+                holder_id: Optional[str] = None,
+            claim_ref: Optional[str] = None) -> float:
+        c = self._containers.get((product_id, container_ref, holder_id, claim_ref))
         return c.current_balance if c is not None else 0.0
 
     def exists(self, product_id: str, container_ref: str,
-               pop_id: Optional[str] = None) -> bool:
-        return (product_id, container_ref, pop_id) in self._containers
+               holder_id: Optional[str] = None,
+            claim_ref: Optional[str] = None) -> bool:
+        return (product_id, container_ref, holder_id, claim_ref) in self._containers
 
-    def pop_balances(self, product_id: str, container_ref: str) -> dict[str, float]:
-        """Spec 33 §Stage 3: the per-Pop balances of a context-scoped container."""
-        return {
-            c.pop_id: c.current_balance
-            for key, c in sorted(self._containers.items(), key=lambda kv: _sort_key(kv[0]))
-            if c.product_id == product_id and c.container_ref == container_ref
-            and c.pop_id is not None
-        }
+    def holder_balances(self, product_id: str, container_ref: str) -> dict[str, float]:
+        """The per-holder balances of a context-scoped container, summed over
+        the holder's claims."""
+        out: dict[str, float] = {}
+        for key, c in sorted(self._containers.items(), key=lambda kv: _sort_key(kv[0])):
+            if (c.product_id == product_id and c.container_ref == container_ref
+                    and c.holder_id is not None):
+                out[c.holder_id] = out.get(c.holder_id, 0.0) + c.current_balance
+        return out
+
+    def can_debit(self, product_id: str, container_ref: str, amount: float,
+                  value_date: _date_t, simulation_date: _date_t,
+                  holder_id: Optional[str] = None,
+                  claim_ref: Optional[str] = None) -> tuple[bool, str]:
+        """Whether `try_debit` with the same arguments would succeed; nothing
+        is changed. Lets a movement over several rows stay all-or-nothing."""
+        c = self._containers.get((product_id, container_ref, holder_id, claim_ref))
+        if c is None:
+            return False, "CONTAINER_NOT_REGISTERED"
+        if c.is_sink:
+            return True, "OK"
+        if value_date <= simulation_date:
+            if (c.current_balance - amount) < -1e-9:
+                return False, "INSUFFICIENT_FUNDS"
+            return True, "OK"
+        if c.current_balance + c.scheduled_total - amount < -1e-9:
+            return False, "INSUFFICIENT_FUNDS_PROJECTED"
+        return True, "OK"
 
     def total_balance(self, product_id: str, container_ref: str) -> float:
         """Sum over every row of a container (one row, or one per Pop)."""
@@ -162,14 +191,15 @@ class ContainerBalanceStore:
                         value_date: _date_t,
                         amount: float,
                         reason: str = "",
-                        pop_id: Optional[str] = None) -> None:
+                        holder_id: Optional[str] = None,
+            claim_ref: Optional[str] = None) -> None:
         """Schedule a future-dated delta. Non-sink products cannot have a
         scheduled debit that would drop current_balance below zero *at the
         time the delta lands* — but this prototype enforces the check only at
         apply-time for simplicity. For immediate effect, pass a value_date <=
         simulation_date and call apply_due_deltas.
         """
-        c = self._containers.get((product_id, container_ref, pop_id))
+        c = self._containers.get((product_id, container_ref, holder_id, claim_ref))
         if c is None:
             return
         c.scheduled_deltas.append((value_date, amount, reason))
@@ -183,7 +213,8 @@ class ContainerBalanceStore:
                    value_date: _date_t,
                    simulation_date: _date_t,
                    reason: str = "",
-                   pop_id: Optional[str] = None) -> tuple[bool, str]:
+                   holder_id: Optional[str] = None,
+            claim_ref: Optional[str] = None) -> tuple[bool, str]:
         """Attempt to debit `amount` from the container.
 
         If value_date <= simulation_date the debit is applied immediately;
@@ -194,7 +225,7 @@ class ContainerBalanceStore:
 
         Missing container returns (False, "CONTAINER_NOT_REGISTERED").
         """
-        c = self._containers.get((product_id, container_ref, pop_id))
+        c = self._containers.get((product_id, container_ref, holder_id, claim_ref))
         if c is None:
             return False, "CONTAINER_NOT_REGISTERED"
         if value_date <= simulation_date:
@@ -217,11 +248,12 @@ class ContainerBalanceStore:
         return True, "OK"
 
     def adjust(self, product_id: str, container_ref: str, amount: float,
-               pop_id: Optional[str] = None) -> None:
+               holder_id: Optional[str] = None,
+            claim_ref: Optional[str] = None) -> None:
         """Apply an immediate delta with no value date (spec 33 §Stage 5: income
         and the opening amount credit the Pop's own-funds container from
         outside the model)."""
-        c = self._containers.get((product_id, container_ref, pop_id))
+        c = self._containers.get((product_id, container_ref, holder_id, claim_ref))
         if c is None:
             return
         c.current_balance += amount
@@ -233,10 +265,11 @@ class ContainerBalanceStore:
                 value_date: _date_t,
                 simulation_date: _date_t,
                 reason: str = "",
-                pop_id: Optional[str] = None) -> None:
+                holder_id: Optional[str] = None,
+            claim_ref: Optional[str] = None) -> None:
         """Credit `amount` to the container, applied immediately if value_date
         <= simulation_date, else scheduled."""
-        c = self._containers.get((product_id, container_ref, pop_id))
+        c = self._containers.get((product_id, container_ref, holder_id, claim_ref))
         if c is None:
             return
         if value_date <= simulation_date:
@@ -248,21 +281,25 @@ class ContainerBalanceStore:
 
     # ------------------------------------------------------------------ snapshots
 
-    def snapshot(self) -> list[dict]:
+    def snapshot(self, pop_ids: Iterable[str] = ()) -> list[dict]:
         """Return a deterministic snapshot of all container balances.
 
         Spec 52 §Container balance visibility contract: payload includes
         `current_balance` (authoritative), `opening_balance`, and
         `scheduled_total` for Accounts/Obligations diagnostics. A row of a
-        context-scoped container carries its `pop_id` (spec 52 §Stage 3);
-        ordinary rows carry `pop_id: None`.
+        context-scoped container carries `holder_id` and `claim_ref` (spec 52
+        §Money storage); `pop_id` is the holder when the holder is a Pop, and
+        None otherwise. Ordinary rows carry None for all three.
         """
+        pops = set(pop_ids)
         out: list[dict] = []
         for key, c in sorted(self._containers.items(), key=lambda kv: _sort_key(kv[0])):
             out.append({
                 "product_id": c.product_id,
                 "container_ref": c.container_ref,
-                "pop_id": c.pop_id,
+                "pop_id": c.holder_id if c.holder_id in pops else None,
+                "holder_id": c.holder_id,
+                "claim_ref": c.claim_ref,
                 "path": c.path,
                 "currency": c.currency,
                 "is_sink": c.is_sink,
@@ -272,6 +309,13 @@ class ContainerBalanceStore:
                 "scheduled_count": len(c.scheduled_deltas),
             })
         return out
+
+    def total_cash(self) -> float:
+        """Spec 32 §Money storage §Conservation: the cash stocks of the world
+        (cash-in-hand, custodian cash, issuer customer-funds cash, vaults and
+        sinks). A row of a context-scoped container is a claim on cash that is
+        already counted, so it is left out."""
+        return sum(c.current_balance for c in self._containers.values() if c.holder_id is None)
 
     def iter_containers(self) -> Iterable[_Container]:
         """Deterministic iteration (sorted by key)."""

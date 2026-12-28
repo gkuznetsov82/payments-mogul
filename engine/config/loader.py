@@ -12,9 +12,14 @@ from engine import yamlio
 from pydantic import ValidationError
 
 from engine.config.models import (
+    CORRESPONDENT_ROLE,
+    CTX_HOLDER_PLACEHOLDER,
     CTX_POP_OWN_FUNDS,
     CTX_POP_PLACEHOLDER,
+    CUSTOMER_FUNDS_CASH_CONTAINER_REF,
     FUNDING_RAIL_ROLE,
+    LOAD_FUNDING_INTENT_ID,
+    LOAD_PAYER_ROLE,
     ISSUER_ROOT_INTENT_IDS,
     POP_ROOT_INTENT_IDS,
     SD_LOAD_POP_TO_RAIL,
@@ -26,7 +31,8 @@ from engine.config.models import (
     PrototypeConfig,
     ProductConfig,
     VendorAgentConfig,
-    is_pop_scoped_pattern,
+    has_retired_pop_placeholder,
+    is_holder_scoped_pattern,
 )
 from engine.pipeline.intents import (
     MESSAGE_KIND_AUTHORIZATION,
@@ -430,10 +436,23 @@ def _validate_pipeline_contracts(cfg: PrototypeConfig) -> None:
                         "pipeline.pipeline_profiles[].posting_rules[].destination_ledger_ref",
                     )
 
+            # Spec 50 §Money storage `E_BALANCE_CONTAINER_INVALID`: `{ctx.pop}`
+            # in a container path is retired; a context-scoped path names
+            # `{ctx.holder}`.
+            for c in prof.value_container_construction:
+                if has_retired_pop_placeholder(c.path_pattern):
+                    raise ConfigValidationError(
+                        "E_BALANCE_CONTAINER_INVALID",
+                        f"Profile '{prof.pipeline_profile_id}' container '{c.container_ref}': "
+                        f"'{{{CTX_POP_PLACEHOLDER}}}' in a container path is retired (ADR-0008); "
+                        f"a context-scoped path contains '{{{CTX_HOLDER_PLACEHOLDER}}}'",
+                        "pipeline.pipeline_profiles[].value_container_construction[].path_pattern",
+                    )
+
             for r in prof.asset_transfer_rules:
                 for side, ref in (("source_container_ref", r.source_container_ref),
                                   ("destination_container_ref", r.destination_container_ref)):
-                    if ref not in container_refs:
+                    if ref is not None and ref not in container_refs:
                         raise ConfigValidationError(
                             "E_CONTAINER_REF_NOT_FOUND",
                             f"Profile '{prof.pipeline_profile_id}': asset_transfer_rules.{side} "
@@ -449,7 +468,7 @@ def _validate_pipeline_contracts(cfg: PrototypeConfig) -> None:
                         f"'{m.ledger_ref}' not defined",
                         "pipeline.pipeline_profiles[].ledger_value_container_map[].ledger_ref",
                     )
-                if m.container_ref not in container_refs:
+                if m.container_ref is not None and m.container_ref not in container_refs:
                     raise ConfigValidationError(
                         "E_CONTAINER_REF_NOT_FOUND",
                         f"Profile '{prof.pipeline_profile_id}': ledger_value_container_map.container_ref "
@@ -507,8 +526,10 @@ def _validate_pipeline_contracts(cfg: PrototypeConfig) -> None:
             # and cannot be context-scoped (spec 50 §Stage 3): a payment has no
             # Pop context.
             pop_scoped_refs = {c.container_ref for c in prof.value_container_construction
-                               if is_pop_scoped_pattern(c.path_pattern)}
+                               if is_holder_scoped_pattern(c.path_pattern)}
             for policy in prof.settlement_payment_policies:
+                if policy.source_container_ref is None:
+                    continue  # a claim source: checked per product below
                 if policy.source_container_ref not in container_refs:
                     raise ConfigValidationError(
                         "E_CONTAINER_REF_NOT_FOUND",
@@ -568,7 +589,7 @@ def _validate_pipeline_contracts(cfg: PrototypeConfig) -> None:
             profile = profiles_by_id[product.pipeline_profile_id]
             placeholders_seen: set[str] = {
                 ref for ref, _where in _profile_role_references(profile)
-                if not is_context_ref(ref)
+                if not is_context_ref(ref) and ref != LOAD_PAYER_ROLE
             }
             unresolved = placeholders_seen - known_roles
             if unresolved:
@@ -583,7 +604,7 @@ def _validate_pipeline_contracts(cfg: PrototypeConfig) -> None:
             # Spec 50 §Stage 3 `E_BALANCE_CONTAINER_INVALID`: the balance
             # container must be a context-scoped container of this profile.
             pop_scoped = {c.container_ref for c in profile.value_container_construction
-                          if is_pop_scoped_pattern(c.path_pattern)}
+                          if is_holder_scoped_pattern(c.path_pattern)}
             if product.balance_container_ref is not None:
                 if product.balance_container_ref not in {
                         c.container_ref for c in profile.value_container_construction}:
@@ -599,7 +620,7 @@ def _validate_pipeline_contracts(cfg: PrototypeConfig) -> None:
                         "E_BALANCE_CONTAINER_INVALID",
                         f"Vendor '{vendor.vendor_id}' product '{product.product_id}': "
                         f"balance_container_ref '{product.balance_container_ref}' is not "
-                        "context-scoped (its path_pattern has no {ctx.pop})",
+                        "context-scoped (its path_pattern has no {ctx.holder})",
                         "world.vendor_agents[].products[].balance_container_ref",
                     )
 
@@ -644,8 +665,10 @@ def _validate_pipeline_contracts(cfg: PrototypeConfig) -> None:
                             ".value_container_balances[].opening_amount",
                         )
 
-    # Spec 50 §Stage 5 `E_OPENING_CASH_SHORT`, once the opening balances
-    # themselves have been validated.
+    # Spec 50 §Money storage validation set (ADR-0008), then
+    # `E_OPENING_CASH_SHORT`, once the opening balances themselves have been
+    # validated.
+    _validate_money_storage(cfg, profiles_by_id)
     _validate_opening_cash(cfg, profiles_by_id)
 
 
@@ -673,19 +696,6 @@ def _profile_own_funds_mentions(profile: PipelineProfileConfig) -> list[tuple[st
     return out
 
 
-def _settlement_container_ref(profile: PipelineProfileConfig) -> Optional[str]:
-    """The container a profile pays settlement demands from: the source of its
-    `settlement_demand` payment policy, else its first container whose ref
-    names 'settlement' (the executor's own fallback)."""
-    for policy in profile.settlement_payment_policies:
-        if policy.applies_to_category == "settlement_demand":
-            return policy.source_container_ref
-    for c in profile.value_container_construction:
-        if "settlement" in c.container_ref.lower():
-            return c.container_ref
-    return None
-
-
 def _validate_funding_settlement(cfg: PrototypeConfig,
                                  profiles_by_id: dict[str, PipelineProfileConfig]) -> None:
     """Spec 50 §Stage 5: `E_FUNDING_RAIL_UNBOUND`, `E_POP_SETTLEMENT_INVALID`,
@@ -702,6 +712,7 @@ def _validate_funding_settlement(cfg: PrototypeConfig,
                     return d
         return None
 
+    any_banked = any(p.own_funds.custodian_product is not None for p in cfg.world.pops)
     for vendor in cfg.world.vendor_agents:
         for product in vendor.products:
             if not product.is_instrument or product.balance_container_ref is None:
@@ -740,25 +751,208 @@ def _validate_funding_settlement(cfg: PrototypeConfig,
                         f"'{demand_id}' (spec 40 §Stage 5)",
                         "pipeline.pipeline_profiles[].settlement_demand_sequences[].settlement_demands[]",
                     )
-                if pop_side is not None and getattr(d, pop_side) != CTX_POP_PLACEHOLDER:
+                # Spec 50 §Money storage: the debtor of the Pop's load demand
+                # is `load_payer` when any Pop binds a custodian, `ctx.pop`
+                # when none does.
+                expected = (LOAD_PAYER_ROLE if demand_id == SD_LOAD_POP_TO_RAIL and any_banked
+                            else CTX_POP_PLACEHOLDER)
+                if pop_side is not None and getattr(d, pop_side) != expected:
                     raise ConfigValidationError(
                         "E_POP_SETTLEMENT_INVALID",
                         f"{where}: settlement demand '{demand_id}' of the {owner} must name "
-                        f"'{CTX_POP_PLACEHOLDER}' as its {pop_side} (got '{getattr(d, pop_side)}')",
+                        f"'{expected}' as its {pop_side} (got '{getattr(d, pop_side)}')",
                         f"pipeline.pipeline_profiles[].settlement_demand_sequences[].settlement_demands[].{pop_side}",
                     )
 
 
+def _validate_money_storage(cfg: PrototypeConfig,
+                            profiles_by_id: dict[str, PipelineProfileConfig]) -> None:
+    """Spec 50 §Money storage validation set (ADR-0008): custodians,
+    correspondents, claims and their opening rows."""
+    products: dict[tuple[str, str], ProductConfig] = {
+        (v.vendor_id, p.product_id): p for v in cfg.world.vendor_agents for p in v.products}
+    by_product_id: dict[str, list[tuple[str, ProductConfig]]] = {}
+    for (vid, pid), product in products.items():
+        by_product_id.setdefault(pid, []).append((vid, product))
+
+    def bound(product: ProductConfig, role: str) -> Optional[tuple[str, ProductConfig]]:
+        """The (vendor_id, product) a bound role of `product` names, if it exists."""
+        bindings = product.pipeline_role_bindings
+        sel = bindings.entity_roles.get(role) if bindings is not None else None
+        if sel is None or not sel.product_id:
+            return None
+        owners = by_product_id.get(sel.product_id, [])
+        if sel.agent_id:
+            owners = [o for o in owners if o[0] == sel.agent_id]
+        return owners[0] if owners else None
+
+    # E_CUSTODIAN_INVALID: a Pop's custodian and every correspondent exist
+    # and are CustodianProducts.
+    for pop in cfg.world.pops:
+        ref = pop.own_funds.custodian_product
+        if ref is None:
+            continue
+        target = products.get((ref.vendor_id, ref.product_id))
+        if target is None or not target.is_custodian:
+            raise ConfigValidationError(
+                "E_CUSTODIAN_INVALID",
+                f"Pop '{pop.pop_id}' own_funds.custodian_product ({ref.vendor_id}, "
+                f"{ref.product_id}) is not an existing CustodianProduct",
+                "world.pops[].own_funds.custodian_product",
+            )
+    for vendor in cfg.world.vendor_agents:
+        for product in vendor.products:
+            bindings = product.pipeline_role_bindings
+            if bindings is None or CORRESPONDENT_ROLE not in bindings.entity_roles:
+                continue
+            target = bound(product, CORRESPONDENT_ROLE)
+            if target is None or not target[1].is_custodian:
+                raise ConfigValidationError(
+                    "E_CUSTODIAN_INVALID",
+                    f"Vendor '{vendor.vendor_id}' product '{product.product_id}': "
+                    f"'{CORRESPONDENT_ROLE}' does not name an existing CustodianProduct",
+                    "world.vendor_agents[].products[].pipeline_role_bindings.entity_roles"
+                    ".correspondent_product",
+                )
+
+    # Custodians: one deposit container, Load forwarded, cash covers the rows.
+    declared: dict[tuple[str, str], set[tuple[str, str]]] = {}
+    for vendor in cfg.world.vendor_agents:
+        for product in vendor.products:
+            for claim in product.claims:
+                target = bound(product, claim.custodian_role)
+                if target is None or not target[1].is_custodian:
+                    raise ConfigValidationError(
+                        "E_CLAIM_REF_INVALID",
+                        f"Vendor '{vendor.vendor_id}' product '{product.product_id}' claim "
+                        f"'{claim.claim_ref}': custodian_role '{claim.custodian_role}' does "
+                        "not name a CustodianProduct",
+                        "world.vendor_agents[].products[].claims[].custodian_role",
+                    )
+                declared.setdefault((target[0], target[1].product_id), set()).add(
+                    (product.product_id, claim.claim_ref))
+    for pop in cfg.world.pops:
+        ref = pop.own_funds.custodian_product
+        if ref is not None:
+            declared.setdefault((ref.vendor_id, ref.product_id), set()).add(
+                (pop.pop_id, pop.own_funds.claim_ref))
+
+    for vendor in cfg.world.vendor_agents:
+        for product in vendor.products:
+            if not product.is_custodian:
+                continue
+            where = f"Vendor '{vendor.vendor_id}' product '{product.product_id}'"
+            profile = profiles_by_id.get(product.pipeline_profile_id or "")
+            scoped = profile.holder_scoped_refs() if profile is not None else []
+            if len(scoped) != 1:
+                raise ConfigValidationError(
+                    "E_CUSTODIAN_DEPOSIT_CONTAINER_INVALID",
+                    f"{where}: a CustodianProduct profile declares exactly one context-scoped "
+                    f"deposit container (path with '{{{CTX_HOLDER_PLACEHOLDER}}}'); found {len(scoped)}",
+                    "pipeline.pipeline_profiles[].value_container_construction[]",
+                )
+            forwards = any(
+                intent.intent_id == "Load" and any(
+                    d.outgoing_intent_id == LOAD_FUNDING_INTENT_ID
+                    and d.destination_role == f"ctx.instrument.{FUNDING_RAIL_ROLE}"
+                    for d in intent.destinations)
+                for intent in profile.transaction_intents)
+            if not forwards:
+                raise ConfigValidationError(
+                    "E_LOAD_FUNDING_UNFORWARDED",
+                    f"{where}: profile '{profile.pipeline_profile_id}' does not forward 'Load' "
+                    f"as '{LOAD_FUNDING_INTENT_ID}' to 'ctx.instrument.{FUNDING_RAIL_ROLE}'",
+                    "pipeline.pipeline_profiles[].transaction_intents[].destinations[]",
+                )
+            holders = declared.get((vendor.vendor_id, product.product_id), set())
+            for row in product.deposit_opening_balances:
+                if (row.holder_id, row.claim_ref) not in holders:
+                    raise ConfigValidationError(
+                        "E_CLAIM_REF_INVALID",
+                        f"{where}: deposit_opening_balances[] names ({row.holder_id}, "
+                        f"{row.claim_ref}), a claim no holder declares at this custodian",
+                        "world.vendor_agents[].products[].deposit_opening_balances[]",
+                    )
+            cash_ref = profile.cash_container_ref()
+            bindings = product.pipeline_role_bindings
+            opening_cash = sum(
+                float(ob.opening_amount)
+                for ob in (bindings.value_container_balances if bindings else [])
+                if ob.container_ref == cash_ref)
+            rows_total = sum(float(r.opening_amount) for r in product.deposit_opening_balances)
+            if opening_cash + 1e-9 < rows_total:
+                raise ConfigValidationError(
+                    "E_CUSTODIAN_CASH_SHORT",
+                    f"{where}: opening cash {opening_cash:.2f} is below the sum of "
+                    f"deposit_opening_balances[] ({rows_total:.2f})",
+                    "world.vendor_agents[].products[].pipeline_role_bindings.value_container_balances[]",
+                )
+
+    # Claim ends of policies and asset-transfer rules, per product that binds
+    # the profile; issuer instruments that hold balances.
+    for vendor in cfg.world.vendor_agents:
+        for product in vendor.products:
+            profile = profiles_by_id.get(product.pipeline_profile_id or "")
+            if profile is None:
+                continue
+            where = f"Vendor '{vendor.vendor_id}' product '{product.product_id}'"
+            ends = [(policy.source_claim,
+                     f"settlement_payment_policies[{policy.applies_to_category}].source_claim")
+                    for policy in profile.settlement_payment_policies]
+            for rule in profile.asset_transfer_rules:
+                ends.append((rule.source_claim, f"asset_transfer_rules[{rule.trigger_id}].source_claim"))
+                ends.append((rule.destination_claim,
+                             f"asset_transfer_rules[{rule.trigger_id}].destination_claim"))
+            ends += [(m, f"ledger_value_container_map[{m.ledger_ref}]")
+                     for m in profile.ledger_value_container_map if m.claim_ref is not None]
+            for end, end_where in ends:
+                if end is None:
+                    continue
+                target = bound(product, end.custodian_role)
+                if target is None or not target[1].is_custodian:
+                    raise ConfigValidationError(
+                        "E_CLAIM_SOURCE_INVALID",
+                        f"{where} {end_where}: custodian_role '{end.custodian_role}' does not "
+                        "resolve to a CustodianProduct",
+                        f"pipeline.pipeline_profiles[].{end_where}",
+                    )
+                claim = product.claim(end.claim_ref)
+                if claim is None or claim.custodian_role != end.custodian_role:
+                    raise ConfigValidationError(
+                        "E_CLAIM_SOURCE_INVALID",
+                        f"{where} {end_where}: the product declares no claim "
+                        f"'{end.claim_ref}' at '{end.custodian_role}'",
+                        f"pipeline.pipeline_profiles[].{end_where}",
+                    )
+            if not product.is_instrument or product.balance_container_ref is None:
+                continue
+            bindings = product.pipeline_role_bindings
+            if bindings is None or CORRESPONDENT_ROLE not in bindings.entity_roles:
+                raise ConfigValidationError(
+                    "E_CORRESPONDENT_UNBOUND",
+                    f"{where} has balance_container_ref '{product.balance_container_ref}' and "
+                    f"binds no '{CORRESPONDENT_ROLE}' role",
+                    "world.vendor_agents[].products[].pipeline_role_bindings.entity_roles"
+                    ".correspondent_product",
+                )
+            if profile.container_pattern(CUSTOMER_FUNDS_CASH_CONTAINER_REF) is None:
+                raise ConfigValidationError(
+                    "E_CUSTOMER_FUNDS_CASH_MISSING",
+                    f"{where}: profile '{profile.pipeline_profile_id}' does not declare "
+                    f"'{CUSTOMER_FUNDS_CASH_CONTAINER_REF}'",
+                    "pipeline.pipeline_profiles[].value_container_construction[]",
+                )
+
+
 def _validate_opening_cash(cfg: PrototypeConfig,
                            profiles_by_id: dict[str, PipelineProfileConfig]) -> None:
-    """Spec 50 §Stage 5 `E_OPENING_CASH_SHORT`: opening balances on links are
-    settled customer funds the issuer must already hold in its settlement
-    container."""
+    """Spec 50 §Money storage `E_OPENING_CASH_SHORT`: opening balances on
+    links are settled customer funds; the issuer must already hold that cash
+    in its `customer_funds_cash_container`."""
     for vendor in cfg.world.vendor_agents:
         for product in vendor.products:
             if not product.is_instrument or product.balance_container_ref is None:
                 continue
-            issuer_profile = profiles_by_id.get(product.pipeline_profile_id or "")
             opening_links = sum(
                 float(link.opening_balance)
                 for pop in cfg.world.pops
@@ -767,19 +961,18 @@ def _validate_opening_cash(cfg: PrototypeConfig,
             )
             if opening_links <= 0:
                 continue
-            settlement_ref = _settlement_container_ref(issuer_profile) if issuer_profile else None
             bindings = product.pipeline_role_bindings
             opening_cash = sum(
                 float(ob.opening_amount)
                 for ob in (bindings.value_container_balances if bindings else [])
-                if ob.container_ref == settlement_ref
+                if ob.container_ref == CUSTOMER_FUNDS_CASH_CONTAINER_REF
             )
             if opening_cash + 1e-9 < opening_links:
                 raise ConfigValidationError(
                     "E_OPENING_CASH_SHORT",
                     f"Vendor '{vendor.vendor_id}' product '{product.product_id}': opening "
-                    f"settlement-container balance {opening_cash:.2f} is below the sum of "
-                    f"opening_balance on links to it ({opening_links:.2f})",
+                    f"'{CUSTOMER_FUNDS_CASH_CONTAINER_REF}' balance {opening_cash:.2f} is below "
+                    f"the sum of opening_balance on links to it ({opening_links:.2f})",
                     "world.vendor_agents[].products[].pipeline_role_bindings.value_container_balances[]",
                 )
 
@@ -871,16 +1064,25 @@ def _validate_channel_directed(cfg: PrototypeConfig, collected: list[ConfigWarni
                     "the Pop will never spend through it",
                 ))
             if link.known:
-                # Spec 50 §Stage 3 / §Stage 5: Onboard and Withdraw are walked
-                # from the instrument; Load from the instrument's funding rail.
+                # Spec 50 §Stage 3 / §Stage 5 / §Money storage: Onboard and
+                # Withdraw are walked from the instrument; Load from the
+                # Pop's custodian, or from the instrument's funding rail.
                 for root_id in ISSUER_ROOT_INTENT_IDS:
                     start = key
                     if root_id == "Load":
-                        rail_pid = instrument.bound_product_id(FUNDING_RAIL_ROLE)
-                        owners = [k for k in products if k[1] == rail_pid] if rail_pid else []
-                        if len(owners) != 1:
-                            continue
-                        start = owners[0]
+                        custodian = pop.own_funds.custodian_product
+                        if custodian is not None:
+                            # Spec 50 §Money storage: a banked Pop's Load walk
+                            # starts at its custodian.
+                            start = (custodian.vendor_id, custodian.product_id)
+                            if start not in products:
+                                continue
+                        else:
+                            rail_pid = instrument.bound_product_id(FUNDING_RAIL_ROLE)
+                            owners = [k for k in products if k[1] == rail_pid] if rail_pid else []
+                            if len(owners) != 1:
+                                continue
+                            start = owners[0]
                     walker.walk(
                         pop_id=pop.pop_id,
                         channel=start,

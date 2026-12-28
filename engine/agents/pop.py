@@ -152,13 +152,21 @@ class GenericPop(mesa.Agent):
         # behavior knob: share of the accepted `Spend` per instrument and
         # channel pair, same tick.
         self.refund_to_purchase_ratio = cfg.refund_to_purchase_ratio
-        # Spec 31 §Stage 5 §GenericPop: own funds are the balance of the Pop's
-        # built-in container; the executor registers it at the opening amount
-        # and binds it here. Income credits it each tick.
+        # Spec 31 §Money storage (ADR-0008): own funds are cash-in-hand (the
+        # built-in container `pop_cash`) plus the Pop's claim at its custodian.
+        # The executor registers both and binds them here. `cash_share` splits
+        # the opening amount and each tick's income between the two.
         self.daily_income: float = float(cfg.own_funds.daily_income)
         self.opening_own_funds: float = float(cfg.pop_count) * float(cfg.own_funds.opening_amount)
+        self.cash_share: float = cfg.own_funds.effective_cash_share
+        self.opening_cash: float = self.opening_own_funds * self.cash_share
+        bound = cfg.own_funds.custodian_product
+        self.custodian: tuple[str, str] | None = (
+            (bound.vendor_id, bound.product_id) if bound is not None else None)
+        self.claim_ref: str = cfg.own_funds.claim_ref
         self._funds_store = None
         self._funds_ref: str | None = None
+        self._claim = None
         self.last_income: float = 0.0
         sim = getattr(model, "cfg", None)
         self._amount_scale_dp: int = int(sim.simulation.amount_scale_dp) if sim is not None else 2
@@ -195,17 +203,34 @@ class GenericPop(mesa.Agent):
 
     # ------------------------------------------------------------------ own funds (Stage 5)
 
-    def bind_funds_store(self, store, container_ref: str) -> None:
-        """Called by the executor once the Pop's own-funds container is registered."""
+    def bind_funds_store(self, store, container_ref: str, claim=None) -> None:
+        """Called by the executor once the Pop's cash container is registered.
+        `claim` is the Pop's deposit row at its custodian (with the custodian
+        cash behind it), or None for an unbanked Pop."""
         self._funds_store = store
         self._funds_ref = container_ref
+        self._claim = claim
+
+    @property
+    def cash_in_hand(self) -> float:
+        """Spec 31 §Money storage: the balance of `pop_cash`."""
+        if self._funds_store is None:
+            return self.opening_cash
+        return float(self._funds_store.balance(self.pop_id, self._funds_ref))
+
+    @property
+    def bank_claim(self) -> float:
+        """The Pop's claim at its custodian; zero for an unbanked Pop."""
+        if self._funds_store is None or self._claim is None:
+            return 0.0
+        return float(self._funds_store.balance(*self._claim.key))
 
     @property
     def own_funds(self) -> float:
-        """Spec 31 §Stage 5: the balance of the Pop's own-funds container."""
+        """Spec 32 §Money storage: cash-in-hand plus the claim."""
         if self._funds_store is None:
             return self.opening_own_funds
-        return float(self._funds_store.balance(self.pop_id, self._funds_ref))
+        return self.cash_in_hand + self.bank_claim
 
     def _executor(self):
         return getattr(self.model, "pipeline_executor", None)
@@ -379,9 +404,22 @@ class GenericPop(mesa.Agent):
         self._mal_pass()
 
     def _income(self) -> None:
+        """Income is credited from outside the model: the cash share to
+        `pop_cash`, the rest to the claim and to the custodian cash behind it
+        (spec 31 §Money storage). An unbanked Pop takes all of it as cash."""
         self.last_income = float(self.pop_count) * self.daily_income
-        if self._funds_store is not None and self.last_income > 0:
-            self._funds_store.adjust(self.pop_id, self._funds_ref, self.last_income)
+        if self._funds_store is None or self.last_income <= 0:
+            return
+        to_cash = self.last_income if self._claim is None else self.last_income * self.cash_share
+        to_claim = self.last_income - to_cash
+        if to_cash:
+            self._funds_store.adjust(self.pop_id, self._funds_ref, to_cash)
+        if to_claim:
+            claim = self._claim
+            self._funds_store.adjust(claim.product_id, claim.container_ref, to_claim,
+                                     holder_id=claim.holder_id, claim_ref=claim.claim_ref)
+            if claim.backing is not None:
+                self._funds_store.adjust(claim.backing[0], claim.backing[1], to_claim)
 
     # ------------------------------------------------------------------ load
 
@@ -424,10 +462,12 @@ class GenericPop(mesa.Agent):
             self._rail_root(link, rail, count, amount)
 
     def _rail_root(self, link: ProductLinkState, rail: tuple[str, str], count: float, amount: float) -> None:
-        """Spec 31 §Stage 5: `Load` goes to the funding rail bound on the
-        instrument, with the instrument in the context. The outcome names the
-        rail as `vendor_id` / `product_id` (spec 52 §Stage 5)."""
-        rail_vendor_id, rail_product_id = rail
+        """Spec 31 §Money storage: a banked Pop addresses `Load` to its
+        custodian, which forwards `Load-Funding` to the instrument's rail; an
+        unbanked Pop addresses it to the rail. The instrument is in the
+        context. The outcome names the addressed product as `vendor_id` /
+        `product_id` (spec 52 §Money storage)."""
+        rail_vendor_id, rail_product_id = self.custodian or rail
         vendor = self.model.vendors.get(rail_vendor_id)
         if vendor is None:
             return
@@ -748,6 +788,12 @@ class GenericPop(mesa.Agent):
             "pop_label": self.pop_label,
             "pop_count": int(self.pop_count),
             "own_funds": round_amount(self.own_funds, amount_scale_dp, amount_mode),
+            # Spec 52 §Money storage: the two stocks of own funds.
+            "cash_in_hand": round_amount(self.cash_in_hand, amount_scale_dp, amount_mode),
+            "bank_claim": round_amount(self.bank_claim, amount_scale_dp, amount_mode),
+            "custodian_vendor_id": self.custodian[0] if self.custodian else None,
+            "custodian_product_id": self.custodian[1] if self.custodian else None,
+            "cash_share": self.cash_share,
             "daily_income": round_amount(self.daily_income, amount_scale_dp, amount_mode),
             "wallet_funds_total": round_amount(W, amount_scale_dp, amount_mode),
             "mal_wallet_share": (F / W) if W > 0 else 0.0,

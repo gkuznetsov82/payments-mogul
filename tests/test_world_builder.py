@@ -547,7 +547,7 @@ def test_analyze_returns_pipeline_aggregate(client: TestClient) -> None:
     agg = rep.get("pipeline_aggregate")
     assert agg is not None, "aggregate scope should be emitted"
     summary = agg["summary"]
-    assert summary["profile_count"] == 6
+    assert summary["profile_count"] == 7
     # All ADR-0005 profiles are present in the aggregate (Stage 3 adds the funding rail).
     assert set(agg["profiles"]) == {
         "card_acceptance_pipeline",
@@ -556,6 +556,8 @@ def test_analyze_returns_pipeline_aggregate(client: TestClient) -> None:
         "processor_services_pipeline",
         "prepaid_card_pipeline",
         "funding_rail_pipeline",
+        # ADR-0008: the custodian's profile.
+        "custodian_deposit_pipeline",
     }
     # Aggregate node count is the union over per-profile views.
     per_profile_total = sum(len(v["nodes"]) for v in rep["pipeline_views"])

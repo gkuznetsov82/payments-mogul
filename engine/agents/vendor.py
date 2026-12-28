@@ -190,8 +190,10 @@ class VendorAgent(mesa.Agent):
     def _route_load(self, pop_id: str, rail: GenericProduct, instrument: tuple[str, str],
                     requested_txn_count: float,
                     requested_total_amount: float) -> TransactDecisionResult:
-        """Spec 33 §Stage 5: a `Load` is addressed to the instrument's funding
-        rail. The rail is the origin; the instrument is named in the context
+        """Spec 33 §Stage 5 / §Money storage: a `Load` is addressed to the
+        Pop's custodian when it has one, else to the instrument's funding
+        rail (`rail` is the addressed product either way). It is the origin;
+        the instrument is named in the context
         so the rail's rules can bill it and name it as a settlement party.
         The Pop is debtor to the rail for the accepted amount; the instrument
         balance does not move here."""
@@ -201,7 +203,16 @@ class VendorAgent(mesa.Agent):
         if inst_product is None:
             return TransactDecisionResult.rejected(
                 requested_txn_count, requested_total_amount, REASON_INSTRUMENT_NOT_FOUND)
-        if inst_product.bound_product_id("funding_rail_product") != rail.product_id:
+        # Spec 33 §Money storage: a banked Pop addresses the Load to its
+        # custodian, which forwards `Load-Funding` to the rail; an unbanked
+        # Pop addresses the instrument's rail itself.
+        pop = self.model.pops.get(pop_id)
+        pop_custodian = getattr(pop, "custodian", None)
+        if pop_custodian is not None:
+            addressed_ok = rail.is_custodian and pop_custodian == (self.vendor_id, rail.product_id)
+        else:
+            addressed_ok = inst_product.bound_product_id("funding_rail_product") == rail.product_id
+        if not addressed_ok:
             return TransactDecisionResult.rejected(
                 requested_txn_count, requested_total_amount, REASON_NOT_FUNDING_RAIL)
         # Spec 33 §Stage 5 (ADR-0005 decision 46): the Load is rejected, and no

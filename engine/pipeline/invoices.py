@@ -126,3 +126,6 @@ class SettlementDemandAccrual:
     pop_id: Optional[str] = None
     # Spec 40 §settlement_demand_sequences `netting` (ADR-0005 decision 45).
     netting: bool = True
+    # ADR-0008 decisions 41/43/49: set when the debtor is the custodian a Pop
+    # instructed (`load_payer`): the Pop whose own funds pay the demand.
+    funding_pop_id: Optional[str] = None

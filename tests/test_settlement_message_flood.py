@@ -9,7 +9,8 @@ acknowledgement contract; spec 40 §Stage 3).
   are emitted when the condition first holds for the invoice, again only
   when the reason or the residual changes, and once more when the item
   leaves the condition. Every attempt still emits a settlement resolution.
-- Each issuer's `own_funds_container` opens at 15,000 and pays the fees.
+- Each issuer's fee money opens at 15,000 and pays the fees. Since ADR-0008
+  it is the issuer's `fees` claim at its correspondent bank, not a vault.
 
 Fixture: tests/fixtures/v3_pipeline_full.yaml (zero friction, no pacing).
 """
@@ -32,8 +33,9 @@ DEFAULT_CONFIG = ROOT / "configs" / "prototype_v3_runtime_example.yaml"
 QR_CHANNEL = ("vendor_qr_row", "prod_qr_acceptance")
 ISSUER = ("vendor_alpha", "prod_prepaid_alpha")
 RAIL = ("vendor_funding_row", "prod_bank_transfer")
-OWN_FUNDS = "own_funds_container"
-SETTLEMENT = "settlement_funds_container"
+# ADR-0008: the issuer's fee and settlement money are claims at its bank.
+OWN_FUNDS = "fees"
+SETTLEMENT = "settlement"
 
 
 # ---------------------------------------------------------------- helpers
@@ -64,13 +66,36 @@ def _pop(data: dict, pop_id: str = "pop_main") -> dict:
     return next(p for p in data["world"]["pops"] if p["pop_id"] == pop_id)
 
 
-def _opening(data: dict, container_ref: str, amount: float, key=ISSUER) -> None:
-    balances = _product(data, *key)["pipeline_role_bindings"]["value_container_balances"]
-    for ob in balances:
-        if ob["container_ref"] == container_ref:
-            ob["opening_amount"] = amount
-            return
-    balances.append({"container_ref": container_ref, "opening_amount": amount, "currency": "USD"})
+def _bank(data: dict) -> dict:
+    """The custodian product of the world, found by class (never by id)."""
+    return next(p for v in data["world"]["vendor_agents"] for p in v["products"]
+                if p["product_class"] == "CustodianProduct")
+
+
+def _opening(data: dict, claim_ref: str, amount: float, key=ISSUER) -> None:
+    """Set the opening amount of an issuer claim; the bank's cash opens at
+    the sum of its rows."""
+    bank = _bank(data)
+    for row in bank["deposit_opening_balances"]:
+        if (row["holder_id"], row["claim_ref"]) == (key[1], claim_ref):
+            row["opening_amount"] = amount
+    cash = bank["pipeline_role_bindings"]["value_container_balances"][0]
+    cash["opening_amount"] = sum(r["opening_amount"] for r in bank["deposit_opening_balances"])
+
+
+def _claim(eng: SimulationEngine, claim_ref: str, key=ISSUER) -> float:
+    ex = eng._pipeline_executor
+    part = ex._claim_part(next(iter(ex._custodians.values())), key[1], claim_ref)
+    return ex.balance_store.balance(*part.key)
+
+
+def _fund_claim(eng: SimulationEngine, claim_ref: str, amount: float, key=ISSUER) -> None:
+    """Money from outside the model onto a claim and the cash behind it."""
+    ex = eng._pipeline_executor
+    part = ex._claim_part(next(iter(ex._custodians.values())), key[1], claim_ref)
+    ex.balance_store.adjust(part.product_id, part.container_ref, amount,
+                            holder_id=part.holder_id, claim_ref=part.claim_ref)
+    ex.balance_store.adjust(*part.backing, amount)
 
 
 def _dual_world() -> dict:
@@ -208,7 +233,7 @@ async def test_message_repeats_only_when_the_condition_changes_or_ends(tmp_path)
     assert [r["final_status"] for r in _events(ev4, "settlement_resolution_event", tick=4, invoice_id=inv)] == ["failed"]
 
     # Funds arrive: paid, and the item leaving the condition is said once, as info.
-    eng._pipeline_executor.balance_store.adjust(ISSUER[1], OWN_FUNDS, 100000.0)
+    _fund_claim(eng, OWN_FUNDS, 100000.0)
     ev5 = await _run_ticks(eng, 1)
     res = _events(ev5, "settlement_resolution_event", tick=5, invoice_id=inv)
     assert [r["final_status"] for r in res] == ["paid"]
@@ -224,7 +249,7 @@ async def test_message_repeats_only_when_the_condition_changes_or_ends(tmp_path)
 
 @pytest.mark.asyncio
 async def test_failed_payable_is_retried_in_a_later_round_when_its_source_was_credited(tmp_path):
-    """Criteria 4 and 5: the issuer pays fees from its settlement container,
+    """Criteria 4 and 5: the issuer pays fees from its settlement claim,
     which opens almost empty; the rail's payment for the tick's load credits
     it in round two, so the fee that failed in round one is paid in round
     three of the same pass. Both load legs still settle in the tick."""
@@ -232,8 +257,8 @@ async def test_failed_payable_is_retried_in_a_later_round_when_its_source_was_cr
     prof = _profile(data, "prepaid_card_pipeline")
     for policy in prof["settlement_payment_policies"]:
         if policy["applies_to_category"] == "fee":
-            policy["source_container_ref"] = SETTLEMENT
-    # Keep the rail's payment in the settlement container (no row credit).
+            policy["source_claim"]["claim_ref"] = SETTLEMENT
+    # Keep the rail's payment in the settlement claim (no row credit).
     prof["asset_transfer_rules"] = [r for r in prof["asset_transfer_rules"]
                                     if r["trigger_id"] != "sd_load_rail_to_issuer"]
     _opening(data, SETTLEMENT, 100.0)
@@ -258,8 +283,7 @@ async def test_failed_payable_is_retried_in_a_later_round_when_its_source_was_cr
     paid = {r["settlement_demand_id"] for r in _events(ev, "settlement_resolution_event", tick=1)
             if r["final_status"] == "paid"}
     assert {"sd_load_pop_to_rail", "sd_load_rail_to_issuer"} <= paid, "criterion 5: both legs in the tick"
-    bs = eng._pipeline_executor.balance_store
-    assert bs.balance(ISSUER[1], SETTLEMENT) == pytest.approx(100.0 + 50000.0 - 250.0, abs=0.01)
+    assert _claim(eng, SETTLEMENT) == pytest.approx(100.0 + 50000.0 - 250.0, abs=0.01)
 
 
 # ================================================================ criterion 6
@@ -270,15 +294,19 @@ def test_issuers_open_own_funds_at_15000_and_pay_fees_from_them():
         issuers = [p for v in cfg.world.vendor_agents for p in v.products
                    if p.product_class == "RetailPayment-Card-Prepaid"]
         assert issuers
+        bank = next(p for v in cfg.world.vendor_agents for p in v.products
+                    if p.product_class == "CustodianProduct")
+        opening = {(r.holder_id, r.claim_ref): r.opening_amount
+                   for r in bank.deposit_opening_balances}
         for issuer in issuers:
-            opening = {ob.container_ref: ob.opening_amount
-                       for ob in issuer.pipeline_role_bindings.value_container_balances}
-            assert opening[OWN_FUNDS] == 15000.00, (path.name, issuer.product_id)
+            assert issuer.fee_claim_ref == OWN_FUNDS
+            assert opening[(issuer.product_id, OWN_FUNDS)] == 15000.00, (path.name, issuer.product_id)
             profile = next(p for p in cfg.pipeline.pipeline_profiles
                            if p.pipeline_profile_id == issuer.pipeline_profile_id)
             fee_policy = next(pol for pol in profile.settlement_payment_policies
                               if pol.applies_to_category == "fee")
-            assert fee_policy.source_container_ref == OWN_FUNDS
+            assert fee_policy.source_container_ref is None
+            assert fee_policy.source_claim.claim_ref == OWN_FUNDS
 
 
 @pytest.mark.asyncio
@@ -293,12 +321,15 @@ async def test_default_world_pays_its_first_fee_invoices_from_own_funds(tmp_path
     fee_paid = [r for r in _events(events, "settlement_resolution_event", invoice_category="fee")
                 if r["final_status"] == "paid"]
     assert fee_paid, "the February fee invoices were paid"
-    sources = {t["source_container_ref"] for t in _events(events, "value_transfer_event")
-               if t["trigger_id"].startswith("inv_fee_")}
-    assert sources == {OWN_FUNDS}
+    fee_payments = [t for t in _events(events, "value_transfer_event")
+                    if t["trigger_id"].startswith("inv_fee_")]
+    # ADR-0008: every fee is paid out of an issuer's fee claim at the bank.
+    assert fee_payments and all(t["source_container_path"].endswith(f"[{OWN_FUNDS}]")
+                                for t in fee_payments)
+    assert {t["source_product_id"] for t in fee_payments} == {"prod_proto_bank_deposits"}
     assert _events(events, "operator_message_event", message_type="insufficient_funds") == []
     for key in (ISSUER, ("vendor_beta", "prod_prepaid_beta")):
-        assert eng._pipeline_executor.balance_store.balance(key[1], OWN_FUNDS) < 15000.0
+        assert _claim(eng, OWN_FUNDS, key) < 15000.0
 
 
 @pytest.mark.asyncio

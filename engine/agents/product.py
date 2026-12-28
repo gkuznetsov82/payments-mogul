@@ -1,5 +1,6 @@
 """Product classes: GenericProduct, RetailPaymentCardPrepaid, SinkProduct,
-SinkChannelProduct (spec 31 §Product classes, ADR-0002, ADR-0005).
+SinkChannelProduct, CustodianProduct (spec 31 §Product classes, ADR-0002,
+ADR-0005, ADR-0008).
 
 Under ADR-0005 a Pop spends at a channel product; the spend reaches the
 instrument (issuer) product through the routed path. Products do not
@@ -156,8 +157,14 @@ class GenericProduct:
         # v3_runtime pipeline binding (spec 40 §pipeline + product_class).
         self.cfg_profile_id: str | None = cfg.pipeline_profile_id
         self.cfg_role_bindings = cfg.pipeline_role_bindings
+        # ADR-0008: the claims this product holds at custodians and the two
+        # that receive settlement and fee payments.
+        self.claims = list(cfg.claims)
+        self.settlement_claim_ref: str | None = cfg.settlement_claim_ref
+        self.fee_claim_ref: str | None = cfg.fee_claim_ref
         self.is_sink: bool = cfg.is_sink
         self.is_instrument: bool = cfg.is_instrument
+        self.is_custodian: bool = cfg.is_custodian
         # Spec 33 §Stage 3 §Instrument balance: the context-scoped container
         # that IS the instrument balance. The executor binds its balance store
         # here; the product reads balances through it and never copies them.
@@ -252,7 +259,7 @@ class GenericProduct:
         """The Pop's balance in the product's balance container (0 without one)."""
         if not self.has_balance_container:
             return 0.0
-        return self._balance_store.balance(self.product_id, self.balance_container_ref, pop_id=pop_id)
+        return self._balance_store.balance(self.product_id, self.balance_container_ref, holder_id=pop_id)
 
     def held_for_pop(self, pop_id: str) -> float:
         return 0.0
@@ -487,6 +494,25 @@ class RetailPaymentCardPrepaid(_FrictionMixin, GenericProduct):
         return snap
 
 
+class CustodianProduct(GenericProduct):
+    """Custodian of deposits (spec 31 §Money storage §CustodianProduct,
+    ADR-0008 decision 25).
+
+    An ordinary vendor product with the ordinary gates. It holds one deposit
+    row per `(holder_id, claim_ref)` and the cash behind them; the executor
+    moves both when a claim is paid from or into. A Pop addresses its `Load`
+    here; the profile forwards `Load-Funding` to the instrument's rail. It is
+    not an instrument: a Pop neither onboards to it nor spends with it.
+    """
+
+    def pop_root_rejection(self, intent_id: str, instrument_class: str) -> Optional[str]:
+        if intent_id == "Load":
+            return None
+        if intent_id in POP_ROOT_INTENT_IDS:
+            return REASON_POP_SPEND_REQUIRES_CHANNEL
+        return REASON_UNSUPPORTED_ROOT_INTENT
+
+
 class SinkProduct(GenericProduct):
     """Path sink (spec 31 §SinkProduct, ADR-0002/ADR-0005).
 
@@ -668,4 +694,6 @@ def build_product(
         return SinkChannelProduct(cfg, owner_vendor_id, accepting_onboard, accepting_transact)
     if cfg.product_class == "SinkProduct":
         return SinkProduct(cfg, owner_vendor_id, accepting_onboard, accepting_transact)
+    if cfg.product_class == "CustodianProduct":
+        return CustodianProduct(cfg, owner_vendor_id, accepting_onboard, accepting_transact)
     return GenericProduct(cfg, owner_vendor_id, accepting_onboard, accepting_transact)

@@ -765,6 +765,9 @@ def _build_pipeline_view(profile: dict[str, Any]) -> PipelineView:
                 "trigger_id": trigger,
                 "source_container_ref": src,
                 "destination_container_ref": dst,
+                # ADR-0008: a side may be a claim at a custodian instead.
+                "source_claim": r.get("source_claim"),
+                "destination_claim": r.get("destination_claim"),
                 "amount_basis": r.get("amount_basis"),
                 "value_date_policy": r.get("value_date_policy"),
                 "value_date_offset_days": r.get("value_date_offset_days"),
@@ -914,6 +917,7 @@ def _build_pipeline_view(profile: dict[str, Any]) -> PipelineView:
             attrs={
                 "applies_to_category": applies,
                 "source_container_ref": policy.get("source_container_ref"),
+                "source_claim": policy.get("source_claim"),
                 "auto_pay_enabled": policy.get("auto_pay_enabled"),
                 "hold_default": policy.get("hold_default"),
                 "grace_ticks": policy.get("grace_ticks"),

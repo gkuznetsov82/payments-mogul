@@ -41,7 +41,11 @@ ALPHA = ("vendor_alpha", "prod_prepaid_alpha")
 BETA = ("vendor_beta", "prod_prepaid_beta")
 PROCESSOR = ("vendor_processor", "prod_processor_services")
 CHANNEL = ("vendor_merchants_row", "prod_card_acceptance")
-OWN_FUNDS = "own_funds_container"
+# ADR-0008: an issuer pays its fees from its `fees` claim at the bank.
+OWN_FUNDS = "fees"
+BANK = ("vendor_bank", "prod_bank_deposits")
+BANK_DEPOSITS = "accounts"
+BANK_CASH = "vault"
 FEE = "fee_processor_card_issue"
 PENALTY = "fee_processor_late"
 DISABLED = "COUNTERPARTY_TX_DISABLED"
@@ -99,9 +103,14 @@ def _world(sequence: list[dict] | None, alpha_own_funds: float = 1.0,
     pop_beta.update(pop_id="pop_beta", pop_label="Beta Pop Segment")
     pop_beta["product_links"][0].update(vendor_id=BETA[0], product_id=BETA[1])
     data["world"]["pops"].append(pop_beta)
-    for balance in alpha["products"][0]["pipeline_role_bindings"]["value_container_balances"]:
-        if balance["container_ref"] == OWN_FUNDS:
-            balance["opening_amount"] = alpha_own_funds
+    bank = _vendor(data, BANK[0])["products"][0]
+    rows = bank["deposit_opening_balances"]
+    rows.extend(dict(copy.deepcopy(row), holder_id=BETA[1]) for row in list(rows))
+    for row in rows:
+        if (row["holder_id"], row["claim_ref"]) == (ALPHA[1], OWN_FUNDS):
+            row["opening_amount"] = alpha_own_funds
+    bank["pipeline_role_bindings"]["value_container_balances"][0]["opening_amount"] = sum(
+        row["opening_amount"] for row in rows)
     fee = _fee(data)
     fee.update({"invoice_issue_date_policy": "same_day", "invoice_issue_date_offset_days": 0,
                 "payment_due_date_policy": "same_day", "payment_due_date_offset_days": 0})
@@ -178,7 +187,9 @@ def _stop_onboarding(eng: SimulationEngine) -> None:
 
 
 def _fund_alpha(eng: SimulationEngine, amount: float = 100000.0) -> None:
-    eng._pipeline_executor.balance_store.adjust(ALPHA[1], OWN_FUNDS, amount)
+    store = eng._pipeline_executor.balance_store
+    store.adjust(BANK[1], BANK_DEPOSITS, amount, holder_id=ALPHA[1], claim_ref=OWN_FUNDS)
+    store.adjust(BANK[1], BANK_CASH, amount)
 
 
 def _cmd(command_type: str, key, counterparty: str | None, command_id: str = "c1") -> ControlCommand:
@@ -578,7 +589,7 @@ async def test_sequence_on_a_settlement_demand_contract():
     original = executor.run_post_adjudication
 
     def starve(tick_id, simulation_date):
-        store.adjust("pop_main", "pop_own_funds", -store.balance("pop_main", "pop_own_funds"))
+        store.adjust("pop_main", "pop_cash", -store.balance("pop_main", "pop_cash"))
         return original(tick_id=tick_id, simulation_date=simulation_date)
 
     executor.run_post_adjudication = starve
@@ -591,7 +602,7 @@ async def test_sequence_on_a_settlement_demand_contract():
     assert _disabled(eng, rail) == ["pop_main"]
     # Tick 2: pop_main has money again and asks to load; the rail refuses it
     # and serves the other Pop. The old demand is then paid in the pass.
-    store.adjust("pop_main", "pop_own_funds", 400000.0)
+    store.adjust("pop_main", "pop_cash", 400000.0)
     ev2 = await _run(eng)
     loads = {o["pop_id"]: o["reason_code"] for o in _events(ev2, "action_outcome")
              if o.get("intent_kind") == "Load"}

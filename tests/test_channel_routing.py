@@ -403,7 +403,13 @@ async def test_no_pipeline_section_pops_onboard_and_never_spend(tmp_path):
         for p in v["products"]:
             p.pop("pipeline_profile_id", None)
             p.pop("pipeline_role_bindings", None)
+            for key in ("claims", "settlement_claim_ref", "fee_claim_ref"):
+                p.pop(key, None)
             p.pop("balance_container_ref", None)
+    # A custodian needs a profile; a world without a pipeline has no bank.
+    data["world"]["vendor_agents"] = [
+        v for v in data["world"]["vendor_agents"]
+        if not any(p["product_class"] == "CustodianProduct" for p in v["products"])]
     _pop(data)["product_links"][0].update({"loads_per_month": 0, "opening_balance": 0.0})
     _pop(data)["own_funds"] = {"opening_amount": 10.0, "daily_income": 0.0}
     path = _write_tmp(tmp_path, data)

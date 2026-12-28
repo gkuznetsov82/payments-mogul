@@ -566,7 +566,7 @@ class MogulApp(App):
         self._accounts_by_path: dict[str, dict] = {}
         # Spec 52 §Container balance visibility contract: keyed by
         # (product_id, container_ref, pop_id) -> snapshot row dict.
-        self._container_balances: dict[tuple[str, str, str], dict] = {}
+        self._container_balances: dict[tuple[str, str, str], dict] = {}  # third: holder|claim_ref
         # Track world identity so we can detect a server restart (same process
         # reload OR new process via dev.py wrapper) and wipe stale state.
         # `world_generation` increments on in-process reloads; on a process
@@ -2263,7 +2263,10 @@ class MogulApp(App):
         if containers:
             new_balances: dict[tuple[str, str, str], dict] = {}
             for c in containers:
-                key = (c.get("product_id", ""), c.get("container_ref", ""), c.get("pop_id") or "")
+                # A `{ctx.holder}` container has one row per holder and, at a
+                # custodian, per the holder's claim_ref (spec 52 §Money storage).
+                key = (c.get("product_id", ""), c.get("container_ref", ""),
+                       f"{c.get('holder_id') or c.get('pop_id') or ''}|{c.get('claim_ref') or ''}")
                 new_balances[key] = c
             self._container_balances = new_balances
 
@@ -2558,6 +2561,14 @@ class MogulApp(App):
             pdata = pops[selected]
             head = (f"[bold]{_e(pdata.get('pop_label', selected))}[/] ({_e(selected)})  "
                     f"count={self._fmt_count(pdata.get('pop_count', 0))}")
+            # Spec 60 §View A (ADR-0008): cash-in-hand, the claim at the
+            # Pop's custodian, and own funds (their sum).
+            if "cash_in_hand" in pdata:
+                head += f"  cash_in_hand={self._fmt_amount(pdata['cash_in_hand'])}"
+            if "bank_claim" in pdata:
+                bank = (f"@{_e(pdata['custodian_product_id'])}"
+                        if pdata.get("custodian_product_id") else "")
+                head += f"  bank_claim{bank}={self._fmt_amount(pdata['bank_claim'])}"
             if "own_funds" in pdata:
                 head += f"  own_funds={self._fmt_amount(pdata['own_funds'])}"
             # Spec 60 §View A additions, Stage 5: share of wallet for MAL.
@@ -2644,7 +2655,7 @@ class MogulApp(App):
                                  product_ids[0] if product_ids else SCOPE_ALL)
         # Accounts / Balances: All, or one product, including the Pop and MAL
         # containers the snapshot carries as products of their own.
-        container_products = {pid for (pid, _cref, _pop) in self._container_balances.keys()}
+        container_products = {pid for (pid, _cref, _row) in self._container_balances.keys()}
         account_ids = sorted(set(product_ids) | container_products)
         acct_options = [("All", SCOPE_ALL)] + [(pid, pid) for pid in account_ids]
         self._set_select_options("accounts-scope-select", acct_options, "accounts-scope",
@@ -2655,9 +2666,9 @@ class MogulApp(App):
         """Pop ids that have a row on this product (snapshot balances and
         movement rows alike)."""
         pops: set[str] = set()
-        for (pid, _cref, pop) in self._container_balances.keys():
-            if pid == product_id and pop:
-                pops.add(pop)
+        for (pid, _cref, _row), bal in self._container_balances.items():
+            if pid == product_id and bal.get("pop_id"):
+                pops.add(bal["pop_id"])
         return sorted(pops)
 
     def _refresh_accounts_pop_select(self) -> None:
@@ -2741,11 +2752,13 @@ class MogulApp(App):
             by_pc[(entry["product_id"], entry.get("path") or "")] = entry
         # Group containers per product for the tree.
         per_product: dict[str, list[dict]] = {}
-        for (pid, cref, pop), bal in self._container_balances.items():
+        for (pid, cref, _row), bal in self._container_balances.items():
             per_product.setdefault(pid, []).append({
                 "product_id": pid,
                 "container_ref": cref,
-                "pop_id": pop or None,
+                "pop_id": bal.get("pop_id") or None,
+                "holder_id": bal.get("holder_id"),
+                "claim_ref": bal.get("claim_ref"),
                 "path": bal.get("path"),
                 "currency": bal.get("currency"),
                 "current_balance": bal.get("current_balance"),
@@ -2798,7 +2811,16 @@ class MogulApp(App):
                                  f"n={movement['n']}[/]")
                 else:
                     move_str = "[dim]movement_net=0 n=0[/]"
-                pop_tag = f" pop={_e(c['pop_id'])}" if c.get("pop_id") else ""
+                # Spec 60 §View D (ADR-0008): a deposit row names its holder
+                # and the holder's claim; a Pop row names the Pop.
+                if c.get("pop_id"):
+                    pop_tag = f" pop={_e(c['pop_id'])}"
+                elif c.get("holder_id"):
+                    pop_tag = f" holder={_e(c['holder_id'])}"
+                else:
+                    pop_tag = ""
+                if c.get("claim_ref"):
+                    pop_tag += f" claim={_e(c['claim_ref'])}"
                 lines.append(
                     f"  {_e(c.get('path') or c['container_ref'])}  "
                     f"[dim]ref={_e(c['container_ref'])}{pop_tag}[/]  "
