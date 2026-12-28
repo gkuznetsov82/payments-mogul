@@ -98,7 +98,7 @@ Within the simulated world, money is created only by income and destroyed only b
 | **Issuer settlement and fee claims** | Issuer instrument, at its correspondent | The issuer's money, kept at the correspondent. Holder is the instrument `product_id`. Each claim is named by the issuer's `claim_ref`. |
 
 - Pop `own_funds` = cash-in-hand + claims at the Pop's custodian.
-- `F` = unreserved cash + unreserved claims the Pop can pay from. An unpaid banked `Load` demand reserves those own funds even though the demand debtor is the custodian.
+- `F` = unreserved cash + unreserved claims the Pop can pay from. A claim counts only when its custodian can act. An unpaid banked `Load` demand reserves those own funds even though the demand debtor is the custodian.
 - Income credits cash and claims by `cash_share`.
 - Conservation counts cash containers, including `pop_cash`, custodian cash and issuer `customer_funds_cash_container`, plus path-sink and rail vaults and the `MAL` sink. Claims are not added again. The change in those cash stocks equals that tick's income.
 

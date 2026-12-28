@@ -103,6 +103,7 @@ The World Builder service provides at minimum:
     - entities (`vendor`, `product`, `pop`, `region`, `calendar`, pipeline profile),
     - references/edges (`product_links`, profile bindings, role resolutions),
     - unresolved-reference annotations.
+  - ADR-0008: analyze graphs `source_claim` and `destination_claim` ends to the resolved custodian product and `claim_ref`. Issuer transfers and payment policies that name a claim end are not dangling nodes.
   - Output should additionally support additive drill-down payloads when available:
     - `pipeline_views` (per-profile pipeline stage/interconnection model),
     - graph-target hints for diagnostics (`node_id`, optional `edge_id`, optional `graph_view`).

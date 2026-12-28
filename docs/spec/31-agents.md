@@ -616,10 +616,12 @@ Additional Stage 5 config:
 - A creditor product may author a non-payment sequence on each fee contract and each settlement-demand contract it issues. An omitted sequence means that contract has no non-payment consequences.
 - `DisableTx(vendor_id, product_id, counterparty_id)` and `EnableTx(vendor_id, product_id, counterparty_id)` are control commands. They change the per-counterparty gate of that product. They do not change `accepting_transact`. They follow the intake-window timing of the other agent commands.
 - While that gate is closed for a counterparty, the product refuses the service it delivers to that counterparty. Other counterparties of the same product continue.
-- On a scheme or processor product, the counterparty of a routed intent is the issuer of `ctx.instrument`. On a funding-rail product, the counterparty of a `Load` is the Pop, and the counterparty of a `Withdraw` leg is the issuer. On an issuer instrument, the counterparty of `Onboard`, `Load` and `Withdraw` is the Pop.
+- On a scheme or processor product, the counterparty of a routed intent is the issuer of `ctx.instrument`. On a funding-rail product, the counterparty of a `Load` or `Load-Funding` is the Pop, and the counterparty of a `Withdraw` leg is the issuer. On an issuer instrument, the counterparty of `Onboard`, `Load` and `Withdraw` is the Pop. On a custodian product, the counterparty of a Pop `Load` or of a Pop claim instruction is the Pop, and the counterparty of an issuer claim instruction is the issuer instrument.
 - If a processor has disabled a past-due issuer, every root that routes through that processor for that issuer is refused, including `Spend`, `Return`, their clearing, and `Onboard`.
 - A refused intent uses reason `COUNTERPARTY_TX_DISABLED`. A dual-message clearing that is refused for that reason stays open and is retried on a later tick, as a clearing stopped by a gate already does.
 - Paying the unpaid aggregate of the originating contract lifts a sequence `disable_tx` for that debtor. That aggregate counts only overdue invoices (spec `33`). `EnableTx` also lifts it. On a later tick, if the `disable_tx` step's time and amount conditions still hold, the sequence closes the gate again.
+- A payment that settles that overdue aggregate is accepted even when the gate is closed, so the payment can lift it. Other services of that product stay refused for that counterparty.
+- For `sd_load_pop_to_rail`, the non-payment debtor is the Pop of the demand, even when `load_payer` resolved to the custodian. The Pop pays a penalty of that contract from own funds, unreserved claim first, then unreserved cash. The rail receives that penalty in the cash container it already uses for fee receipts.
 - `MAL` is not addressable by `DisableTx` or `EnableTx`.
 
 ## Money storage (ADR-0008, handoff `92`)
@@ -632,7 +634,7 @@ Additional Stage 5 config:
 - A `CustodianProduct` names its own containers. Those names are unique within its profile. It declares exactly one context-scoped deposit container. It holds one deposit row per `(holder_id, claim_ref)`. `claim_ref` is the holder's reference. The custodian does not interpret that reference as settlement or fees. Each deposit path contains `{ctx.holder}`. The holder of an issuer claim is the issuer instrument `product_id`. The holder of a Pop claim is the `pop_id`.
 - An instrument balance remains a claim: holder the Pop, custodian the issuer. Its path uses `{ctx.holder}`.
 - A Pop's cash-in-hand is the built-in container `pop_cash`. The built-in vault `pop_own_funds` is retired.
-- Snapshot `own_funds` is cash plus the Pop's claims at its custodian. `F` is unreserved cash plus unreserved claims the Pop can pay from.
+- Snapshot `own_funds` is cash plus the Pop's claims at its custodian. `F` is unreserved cash plus unreserved claims the Pop can pay from. A claim counts in `F` only when its custodian can act. When the custodian is closed, cash remains payable for `MAL` and other own-funds payments.
 
 ### `GenericPop`
 
@@ -640,7 +642,8 @@ Additional Stage 5 config:
 - `own_funds.cash_share` (`float`, `0..1`, default `1` when no custodian is bound, otherwise required) - share of opening amount and of daily income that lands as cash. The rest lands as a claim.
 - `own_funds.claim_ref` (`string`, default `own_funds`) - the Pop's reference for its claim at the custodian.
 - Income still enters from outside the model. It is split by `cash_share`.
-- Payments from own funds draw the unreserved claim first, then unreserved cash.
+- Payments from own funds draw the unreserved claim first, then unreserved cash. The claim leg is `min(unreserved claim, amount due)` in internal float precision. The cash leg is the remainder. The two legs sum to the amount due.
+- When a custodian is bound and `cash_share` is below `1`, the Pop opens with the custodian row for `(pop_id, claim_ref)`. That row's opening amount is `(1 - cash_share) × own_funds.opening_amount × pop_count`.
 - When a custodian is bound, `Load` is addressed to that custodian product. The instrument stays in the intent context. The bank pays the funding rail. When no custodian is bound, `Load` is addressed to the rail and paid from cash.
 - A successful `Withdraw` credits the bank claim when a custodian is bound, and cash otherwise.
 - `MAL` absorption is paid from own funds by the same draw order.
@@ -650,14 +653,15 @@ Additional Stage 5 config:
 - Ordinary vendor product. Gates: vendor `operational`, product `accepting_transact`, and the per-counterparty gate of ADR-0007.
 - Accepts a Pop `Load`, forwards `Load-Funding` to the instrument's `funding_rail_product`, and pays the rail from that Pop's deposit row. If the claim is short, the Pop pays the remainder from `pop_cash` in the same demand. An unpaid banked `Load` demand reserves that Pop's own funds for the unpaid amount.
 - Holds issuer claims when an issuer binds it as `correspondent_product`. Deposit opening rows are authored on this product, keyed by `holder_id` and `claim_ref`. The custodian cash container pays every claim instruction.
-- A closed, non-operational or counterparty-disabled custodian fails the payment. The claim does not fall.
+- A closed, non-operational or counterparty-disabled custodian fails every claim movement, including a payment, an asset-transfer claim end, and a creditor credit. The claim does not change. The failed movement is retried under the existing settlement retry rule.
+- A banked `Load` fails entirely when the bank is closed.
 - The shipped default bank is an ordinary vendor. The engine does not special-case its ids.
 
 ### Issuer
 
 - Settlement cash and fee cash are claims at `correspondent_product`. The issuer declares those claims as `claims[]` and names `settlement_claim_ref` and `fee_claim_ref`. The issuer profile does not declare the correspondent's deposit containers. Payment policies pay from those claims with `source_claim` `{custodian_role, claim_ref}`. The holder of each claim is the issuer instrument `product_id`.
 - Customer-funds cash stays at the issuer in `customer_funds_cash_container`. The issuer is custodian of those claims. Opening cash is authored on the issuer product and covers `opening_balance` on links to that instrument.
-- The customer-funds credit still runs only when the rail has paid the issuer. The rail payment credits the settlement claim and the correspondent cash. The credit then moves cash from the correspondent to `customer_funds_cash_container`, lowers the settlement claim, and raises the customer-funds row. A spend moves cash from the issuer to the correspondent and raises the settlement claim. A withdraw debit moves cash the same way as a spend, and the issuer then pays the rail from the settlement claim.
+- The customer-funds credit still runs only when the rail has paid the issuer. The rail payment credits that instrument's `settlement_claim_ref` and the correspondent cash. The rail payment is not `paid` when the correspondent cannot make that credit. The credit then moves cash from the correspondent to `customer_funds_cash_container`, lowers the settlement claim, and raises the customer-funds row. A spend moves cash from the issuer to the correspondent and raises the settlement claim. A withdraw debit moves cash the same way as a spend, and the issuer then pays the rail from the settlement claim.
 
 ---
 
