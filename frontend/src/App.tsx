@@ -1,35 +1,128 @@
-import { useState } from 'react'
-import reactLogo from './assets/react.svg'
-import viteLogo from '/vite.svg'
-import './App.css'
+import { useEffect, useMemo } from 'react'
+import { LifecycleBanner } from './components/LifecycleBanner'
+import { RunStrip } from './components/RunStrip'
+import { Accounts } from './sections/Accounts'
+import { Books } from './sections/Books'
+import { Logs } from './sections/Logs'
+import { Messages } from './sections/Messages'
+import { Obligations } from './sections/Obligations'
+import { Pipeline } from './sections/Pipeline'
+import { World } from './sections/World'
+import { SessionContext, useSession, useSessionState } from './session/context'
+import { Session } from './session/session'
+import { SECTIONS, SUBTABS } from './nav'
 
-function App() {
-  const [count, setCount] = useState(0)
+function isTextEntry(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false
+  return target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable
+}
 
+function SectionNav() {
+  const session = useSession()
+  const state = useSessionState()
   return (
-    <>
-      <div>
-        <a href="https://vite.dev" target="_blank">
-          <img src={viteLogo} className="logo" alt="Vite logo" />
-        </a>
-        <a href="https://react.dev" target="_blank">
-          <img src={reactLogo} className="logo react" alt="React logo" />
-        </a>
-      </div>
-      <h1>Vite + React</h1>
-      <div className="card">
-        <button onClick={() => setCount((count) => count + 1)}>
-          count is {count}
+    <nav role="tablist" aria-label="Sections" className="flex flex-wrap gap-1">
+      {SECTIONS.map((section, index) => (
+        <button
+          key={section.id}
+          type="button"
+          role="tab"
+          aria-selected={state.ui.section === section.id}
+          className="btn"
+          onClick={() => session.setSection(section.id)}
+        >
+          <span className="tone-muted">{index + 1}</span> {section.label}
         </button>
-        <p>
-          Edit <code>src/App.tsx</code> and save to test HMR
-        </p>
-      </div>
-      <p className="read-the-docs">
-        Click on the Vite and React logos to learn more
-      </p>
-    </>
+      ))}
+    </nav>
   )
 }
 
-export default App
+function ActiveSection() {
+  const section = useSessionState().ui.section
+  switch (section) {
+    case 'world':
+      return <World />
+    case 'pipeline':
+      return <Pipeline />
+    case 'books':
+      return <Books />
+    case 'accounts':
+      return <Accounts />
+    case 'obligations':
+      return <Obligations />
+    case 'messages':
+      return <Messages />
+    case 'logs':
+      return <Logs />
+  }
+}
+
+function Shell() {
+  const session = useSession()
+
+  useEffect(() => {
+    const onKeyDown = (ev: KeyboardEvent) => {
+      // Browser autofill dispatches key events that carry no `key`.
+      if (typeof ev.key !== 'string') return
+      if (ev.ctrlKey || ev.metaKey || ev.altKey || isTextEntry(ev.target)) return
+      // `1`–`7` switch the primary sections.
+      // Shift is not excluded: on layouts where the top-row digits are typed
+      // with Shift (AZERTY) the browser reports the digit with shiftKey set.
+      if (ev.key.length === 1 && ev.key >= '1' && ev.key <= '7') {
+        ev.preventDefault()
+        session.setSection(SECTIONS[Number(ev.key) - 1].id)
+        return
+      }
+      // Shift+Left / Shift+Right step the sub-tabs of the active section.
+      if (ev.shiftKey && (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight')) {
+        const ui = session.getState().ui
+        if (ui.section !== 'world' && ui.section !== 'books' && ui.section !== 'accounts') return
+        const tabs: readonly string[] = SUBTABS[ui.section]
+        const index = tabs.indexOf(ui.subtab[ui.section])
+        const next = tabs[(index + (ev.key === 'ArrowRight' ? 1 : tabs.length - 1)) % tabs.length]
+        ev.preventDefault()
+        session.setSubtab(ui.section, next as never)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [session])
+
+  // Tab order: run strip, lifecycle banner, section switcher, section content.
+  return (
+    <div className="flex h-full flex-col gap-2 p-2">
+      <RunStrip />
+      <LifecycleBanner />
+      <SectionNav />
+      {/* The padding keeps the focus ring of a control at the edge of the
+          section inside the scroll area, where it is not clipped. */}
+      <main className="min-h-0 flex-1 overflow-auto p-1" aria-label="Section content">
+        <ActiveSection />
+      </main>
+      <footer className="tone-muted text-xs">
+        Keys: 1–7 sections · Shift+←/→ sub-tabs · ↑/↓ move the selected row in a focused list · Tab moves between controls
+      </footer>
+    </div>
+  )
+}
+
+interface Props {
+  /** Tests pass a session built on mocked `fetch` and `EventSource`. */
+  session?: Session
+}
+
+export default function App({ session: provided }: Props) {
+  const session = useMemo(() => provided ?? new Session(), [provided])
+
+  useEffect(() => {
+    session.start()
+    return () => session.stop()
+  }, [session])
+
+  return (
+    <SessionContext.Provider value={session}>
+      <Shell />
+    </SessionContext.Provider>
+  )
+}

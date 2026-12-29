@@ -1,50 +1,68 @@
-# React + TypeScript + Vite
+# Payments Mogul web client
 
-This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
+The browser UI of the simulation server (ADR-0009, handoff `93`). It is the
+primary operator surface: run controls, World, Pipeline, Books, Accounts,
+Obligations, Messages and Logs.
 
-Currently, two official plugins are available:
+## Play
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react/README.md) uses [Babel](https://babeljs.io/) for Fast Refresh
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react-swc) uses [SWC](https://swc.rs/) for Fast Refresh
-
-## Expanding the ESLint configuration
-
-If you are developing a production application, we recommend updating the configuration to enable type aware lint rules:
-
-- Configure the top-level `parserOptions` property like this:
-
-```js
-export default tseslint.config({
-  languageOptions: {
-    // other options...
-    parserOptions: {
-      project: ['./tsconfig.node.json', './tsconfig.app.json'],
-      tsconfigRootDir: import.meta.dirname,
-    },
-  },
-})
+```bash
+cd frontend
+npm install
+npm run build
 ```
 
-- Replace `tseslint.configs.recommended` to `tseslint.configs.recommendedTypeChecked` or `tseslint.configs.strictTypeChecked`
-- Optionally add `...tseslint.configs.stylisticTypeChecked`
-- Install [eslint-plugin-react](https://github.com/jsx-eslint/eslint-plugin-react) and update the config:
+Then start the simulation server from the repository root and open `/`:
 
-```js
-// eslint.config.js
-import react from 'eslint-plugin-react'
-
-export default tseslint.config({
-  // Set the react version
-  settings: { react: { version: '18.3' } },
-  plugins: {
-    // Add the react plugin
-    react,
-  },
-  rules: {
-    // other rules...
-    // Enable its recommended rules
-    ...react.configs.recommended.rules,
-    ...react.configs['jsx-runtime'].rules,
-  },
-})
+```bash
+python dev.py --port 8000
 ```
+
+The server serves `frontend/dist/index.html` at `GET /` and the built assets
+under `/ui/`. The page calls `/snapshot`, `/history/events`, `/events` and the
+control endpoints on the same origin. No separate UI server and no CORS are
+needed. When `frontend/dist` is absent, `GET /` returns a page that names the
+build command.
+
+A change to the UI source needs `npm run build` again before the served page
+changes.
+
+## Edit
+
+`npm run dev` starts the optional Vite dev server at `/ui/`. It forwards the
+API routes to a simulation server on `http://localhost:8000`
+(`vite.config.ts`). Play never requires it.
+
+## Test
+
+```bash
+npm test          # Vitest + Testing Library, mocked fetch and EventSource
+npm run lint
+```
+
+## Layout
+
+```
+src/
+  session/session.ts   connection, history fill, seq join, reconnect, window, Older / Live, commands
+  session/context.tsx  React binding of the session
+  format.ts            counts, amounts, event lines, detail-pane text
+  scope.ts             selector options built from the snapshot
+  nav.ts               sections (keys 1–7) and sub-tabs
+  components/          run strip, lifecycle banner, selectable list, detail pane, windowed list
+  sections/            World, Pipeline, Books, Accounts, Obligations, Messages, Logs
+  test/harness.ts      mocked server and stream for tests
+```
+
+Rules the client keeps:
+
+- Current state comes from the snapshot. Balances, obligations and ledger
+  totals are never accumulated from events.
+- No vendor, product or Pop id is written into the client. Selectors are built
+  from the snapshot.
+- A snapshot field is shown when present and omitted when absent.
+- Payload text is rendered as text, never as markup.
+- While no stream is live, run-strip commands, gate commands, obligation actions and
+  Older are disabled. Exit and Reconnect stay available.
+- The client generates no economic intent. It sends only the control, gate and
+  operator-action commands of spec `51`.

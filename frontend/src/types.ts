@@ -1,0 +1,266 @@
+// Shapes the web client reads from the simulation server (spec 51, 52).
+// The snapshot is typed loosely on purpose: a field is shown when present and
+// omitted when absent (ADR-0009 decision 11), so nothing here is required
+// beyond what the session join needs.
+
+export type Payload = Record<string, unknown>
+
+export interface Money {
+  amount: string | number
+  currency?: string
+}
+
+export interface Envelope {
+  event: string
+  data: Payload
+  seq?: number
+}
+
+export interface HistoryRecord {
+  seq: number
+  tick_id: number
+  event: string
+  data: Payload
+}
+
+export interface HistoryResponse {
+  world_generation: number
+  retained_from_tick: number | null
+  retained_to_tick: number | null
+  events: HistoryRecord[]
+  next_after_seq: number | null
+}
+
+export interface ProductSnap extends Payload {
+  product_id?: string
+  product_label?: string
+}
+
+export interface VendorSnap extends Payload {
+  vendor_id?: string
+  vendor_label?: string
+  operational?: boolean
+  products?: Record<string, ProductSnap>
+}
+
+export interface PopLinkSnap extends Payload {
+  vendor_id?: string
+  product_id?: string
+  known?: boolean
+}
+
+export interface PopSnap extends Payload {
+  pop_id?: string
+  pop_label?: string
+  product_links?: PopLinkSnap[]
+}
+
+export interface MalSnap extends Payload {
+  mal_id?: string
+  mal_label?: string
+}
+
+export interface ContainerRow extends Payload {
+  agent_id?: string | null
+  product_id?: string
+  container_ref?: string
+  pop_id?: string | null
+  path?: string
+  currency?: string
+  current_balance?: number | Money | null
+  movement_net?: number | Money | null
+  movement_count?: number
+}
+
+export interface LedgerRow extends Payload {
+  product_id?: string
+  ledger_ref?: string
+  path?: string
+  currency?: string
+  net_amount?: number | Money | null
+  posting_count?: number
+}
+
+export interface Obligation extends Payload {
+  invoice_id: string
+  invoice_category?: string
+  settlement_demand_id?: string | null
+  creditor_agent_id?: string | null
+  debtor_agent_id?: string | null
+  payable?: boolean
+  on_hold?: boolean
+  last_resolution?: Payload | null
+}
+
+export interface SnapshotConfig extends Payload {
+  intake_window_ms?: number
+  tick_wall_clock_base_ms?: number
+  amount_scale_dp?: number
+  debug_history_default_ticks?: number
+  debug_history_max_ticks?: number
+}
+
+export interface Snapshot extends Payload {
+  tick_id?: number
+  run_mode?: string
+  engine_state?: string
+  intake_open?: boolean
+  world_generation?: number
+  simulation_date?: string
+  scenario_start_date_resolved?: string
+  default_currency?: string
+  speed_multiplier?: number
+  effective_intake_window_ms?: number
+  effective_tick_wall_clock_base_ms?: number
+  config?: SnapshotConfig
+  last_event_seq?: number
+  obligations?: Obligation[]
+  ledgers?: LedgerRow[]
+  containers?: ContainerRow[]
+  vendors?: Record<string, VendorSnap>
+  pops?: Record<string, PopSnap>
+  mal?: MalSnap | null
+}
+
+// ---------------------------------------------------------------- client state
+
+export type SectionId = 'world' | 'pipeline' | 'books' | 'accounts' | 'obligations' | 'messages' | 'logs'
+
+/** The four windowed lists (spec 60 §Web client, Session and history). */
+export type LogId = 'pipeline' | 'books' | 'accounts' | 'logs'
+
+export type Tone = 'text' | 'muted' | 'accent' | 'ok' | 'warning' | 'alert'
+
+export interface LogEntry {
+  /** Client-local row key. Never sent to the server. */
+  id: number
+  /** Stream `seq`; null for a client notice. */
+  seq: number | null
+  /** The tick the line belongs to (spec 60 §Window). */
+  tick: number
+  /** Event name; null for a client notice with no stream payload. */
+  event: string | null
+  data: Payload | null
+  text: string
+  tone: Tone
+  /** Wall-clock time the client wrote the line, `HH:MM:SS`. */
+  ts: string
+}
+
+export interface Message extends Payload {
+  message_id?: string
+  severity?: string
+  message_type?: string
+  agent_id?: string | null
+  invoice_id?: string | null
+  settlement_demand_id?: string | null
+  body?: string
+  /** Client-local (spec 60 View F): mark read is never sent to the server. */
+  read: boolean
+}
+
+export interface MessageEntry {
+  /** Client-local row key. */
+  id: number
+  tick: number
+  message: Message
+}
+
+export type ConnState =
+  | 'idle' // nothing attempted yet
+  | 'connecting' // an attempt is in progress
+  | 'live' // the event stream is open and joined
+  | 'waiting' // between automatic retries
+  | 'offline' // retries halted (spec 52 §Shutdown: will_restart = false)
+  | 'exited' // the operator used Exit
+
+export interface Banner {
+  tone: 'accent' | 'warning' | 'alert'
+  text: string
+}
+
+export interface Timing {
+  inIntake: boolean
+  intakeStartedAt: number | null
+  intakeMs: number
+  /** Set at intake close: the processing slice of the same tick budget. */
+  processingStartedAt: number | null
+  processingMs: number
+  /** False between intake close and tick commit. */
+  committed: boolean
+}
+
+export interface ControlResult {
+  action: string
+  accepted: boolean | null
+  effect: string
+  runMode: string
+  reason: string
+}
+
+export interface OlderInfo {
+  /** Lines at the top of the list that Older fetched. */
+  fetchedLines: number
+  /** The oldest tick Older has looked back to; null when none was fetched. */
+  fetchedOldestTick: number | null
+  busy: boolean
+}
+
+export type WorldTab = 'summary' | 'agents' | 'pops' | 'controls'
+export type BooksTab = 'ledgers' | 'movements'
+export type AccountsTab = 'balances' | 'movements'
+
+export interface UiState {
+  section: SectionId
+  subtab: { world: WorldTab; books: BooksTab; accounts: AccountsTab }
+  /**
+   * Scope selector and filter values, by key. An absent key means "the
+   * default", which the section derives from the current snapshot
+   * (spec 60 §Scope selectors). No world id is ever a default in code.
+   */
+  scope: Record<string, string | undefined>
+  selected: {
+    pipeline: number | null
+    books: number | null
+    accounts: number | null
+    logs: number | null
+    /** `invoice_id` of the selected obligation. */
+    obligation: string | null
+    /** Client row id of the selected message. */
+    message: number | null
+  }
+}
+
+export interface SessionState {
+  conn: ConnState
+  banner: Banner | null
+  /** Wall-clock ms of the next automatic attempt; null when none is scheduled. */
+  reconnectAt: number | null
+  snapshot: Snapshot | null
+  runMode: string
+  intakeOpen: boolean
+  tickId: number
+  simulationDate: string
+  defaultCurrency: string
+  worldGeneration: number | null
+  speed: number
+  amountScaleDp: number
+  timing: Timing
+  /** Payload of the last `tick_committed` the client holds. */
+  lastTickSummary: Payload | null
+  lastControl: ControlResult | null
+  lastAck: string | null
+  /** Window depth N in ticks (spec 60 §Depth). */
+  historyTicks: number
+  historyMaxTicks: number | null
+  lineCap: number
+  logs: Record<LogId, LogEntry[]>
+  older: Record<LogId, OlderInfo>
+  /** Lowest tick the server said it retains; null when unknown. */
+  retainedFromTick: number | null
+  lastCommittedTick: number | null
+  messages: MessageEntry[]
+  ui: UiState
+  /** Rises by one on every world reset. */
+  resetCount: number
+}

@@ -6,6 +6,250 @@ a stage is not delivered while any audit check fails.
 
 ---
 
+## Web client review follow-ups and handoff 92 absorbed (handoff 93)
+
+**Handoff:** `docs/spec/93-web-client-handoff.md` §Review follow-ups (2026-12-28); spec 12
+§Web client; spec 60 §Web client (Shell, Sections), §Scope selectors; spec 52 §Money
+storage.
+**Delivered:** 2026-12-29 on branch `web-client`, not merged to `main`. `origin/main`
+(`fab28f5`: handoff 92 money storage and the architect's review of handoff 93) is merged
+into `web-client` (`ffb9b70`). Files: `frontend/` only. `client/`, `engine/`, `configs/`
+and `docs/spec/` carry what `main` carries.
+
+### What changed
+
+- **No live stream, no commands** (follow-up 1). While the stream is not live (before
+  the first join, during an attempt, between retries, offline, after Exit) Pause,
+  Resume, Next Day, the speed buttons, Reload and Shutdown are disabled. So are the six
+  gate buttons of World / Controls, the three obligation actions, and Older in all four
+  lists, each with its reason shown. Exit and Reconnect stay available. The session
+  refuses the same calls and sends nothing. Selecting, filtering, sub-tabs, Mark read,
+  Open in Obligations and Live stay available: they send nothing.
+- **No stale run mode.** While the stream is not live the strip shows the connection
+  state where the run mode was (`CONNECTING`, `NO STREAM`, `OFFLINE`, `DISCONNECTED`)
+  and the last mode the server reported as "last known". Intake shows `-`.
+- **Drill-through focus** (follow-up 2). A successful Open in Obligations moves
+  keyboard focus to the Obligations list, so the arrow keys act on the selected row at
+  once. A miss stays in Messages and moves nothing.
+- **Accounts holder scope** (follow-up 3). A container row names a Pop through `pop_id`,
+  or through `holder_id` when that id is a Pop of the snapshot. With one Pop selected
+  the view shows that Pop's rows and the rows that name no Pop, so the custodian's cash
+  row and every issuer claim row stay visible. Another Pop's row is hidden. The Pop
+  selector lists the Pops named either way.
+- **Handoff 92 fields.** Accounts shows one deposit row per `(holder_id, claim_ref)` with
+  its holder and claim. World / Pops shows cash in hand, bank claim, own funds, and the
+  custodian and cash share when the snapshot carries them. A transfer line shows `-`
+  for an end the event does not name (a backing-cash movement), as the TUI does.
+- **Confirmed by the review and unchanged:** the agent selectors list vendors, `MAL` and
+  Pops; obligation actions address the invoice; a drill-through miss stays in Messages;
+  a selection hidden by a filter returns; Controls start unselected; `null` counts as
+  absent; `last_event_seq` of `GET /snapshot` is the live counter.
+
+### Agency Boundary Audit (ADR-0003)
+
+| # | Check | Result | Evidence |
+|---|---|---|---|
+| 1 | **Static boundary**: no pipeline module contains intent-generation behavior rules. | Pass | This delivery changes `frontend/` only. Engine files differ from the previous web-client delivery only by the merge of `main`. |
+| 2 | **Contract**: Pop contract sections remain the sole authority for intent generation. | Pass | The client still emits no `Onboard`, `Load`, `Spend`, `Return` or `Withdraw`. |
+| 3 | **Config**: behavior-generation knobs sit under Pop config; pipeline config carries no behavior coefficients. | Pass | No config changed in this delivery. |
+| 4 | **Test**: tests demonstrate Pop-originated intent generation and pipeline non-generation. | Pass | Engine suites as on `main`. The frontend tests now also assert that every command is refused, with no request, while no stream is live. |
+| 5 | **Regression**: no new event implies pipeline-authored economic intent creation. | Pass | No event, snapshot field or API response added or changed. The client sends fewer requests than before, never more. |
+
+Results at delivery (2026-12-29, Node 22.24, Python 3.13):
+
+- Frontend: `npm test` 557 passed in 17 files; `tsc -b` and `eslint .` clean;
+  `npm run build` succeeds.
+- Python without `tests/test_tui.py`: 750 passed after the merge of `main`.
+- The built page was driven in headless Chromium against the default world after
+  handoff 92. After Exit, during retries after a killed server, and offline after
+  Shutdown, every command was disabled and the page sent no request until Reconnect.
+  A keyboard drill-through landed focus on the Obligations list. Accounts rows for
+  every product and Pop option matched `GET /snapshot`. No console error.
+- Review: two test-and-review passes and one browser audit. Found and fixed: the
+  last-control readout repeated a run mode without a stream and across a reconnect;
+  World / Summary showed the last run mode unmarked; an obligation action in flight at
+  Exit still read the snapshot afterwards; an untaken focus request could outlive a
+  section change or a world reset.
+
+Open points for the spec agent, none blocking:
+
+- Spec 60 §Web client > Shell names the strip in "does not present a stale `running`
+  mode as live". World / Summary shows the same mode, so it is now labelled "last
+  known, no live stream" there too. Speed, tick and date keep their last values
+  unmarked.
+- Between `server_shutdown` and the stream closing the stream is still live, so
+  commands stay enabled for that grace period.
+- Reconnect is shown but disabled while an attempt is in progress (spec 52 §Manual
+  reconnect: a no-op then). Shell says "Exit and Reconnect stay available".
+- World / Pops shows the Pop's custodian, as the TUI does. `cash_share` is in the
+  snapshot and is not shown: the TUI does not show it.
+- The Accounts Pop selector keeps the chosen Pop across products when that Pop has a
+  row on the new product, as the TUI does.
+
+---
+
+## Web client, ADR-0009 (handoff 93)
+
+**Handoff:** `docs/spec/93-web-client-handoff.md` (ADR-0009 decisions 1–16; spec 12
+§Web client, §Simulation controls, §Realtime robustness; spec 51 §Web client serving,
+§Event history query; spec 52 §Event history, §Shutdown and reconnect, §Manual reconnect,
+§Message and action acknowledgement contract; spec 60 §Web client, Views A–F, §TUI history
+window, §Section layout, §Selected-row detail; spec 62 §Web client tokens; spec 70
+§Web client).
+**Delivered:** 2026-12-28 on branch `web-client`, not merged to `main` (ADR-0009
+decision 8). Files: `frontend/` (the React app and its tests), `engine/api/server.py`
+(the web UI routes only), `tests/test_web_client_serving.py`. `client/`, `configs/`, the
+simulation code, World Builder and `docs/spec/` are unchanged.
+
+### What changed
+
+- **Serving** (spec 51 §Web client serving). `npm run build` in `frontend/` writes
+  `frontend/dist` with Vite base `/ui/`. The simulation server returns the built
+  `index.html` at `GET /`, `GET /ui` and `GET /ui/`, and the built files under
+  `/ui/<path>`. `frontend/dist` is read at request time, so a build made while the
+  server runs is served without a restart. When the build is absent `GET /` returns a
+  page that names `npm install` and `npm run build` in `frontend/`. A path that
+  resolves outside the build directory is answered `404`. The routes are not in the
+  OpenAPI schema. No CORS middleware was added. No existing route or response changed.
+- **Session** (`frontend/src/session/session.ts`). Connect order is `GET /snapshot`,
+  `GET /history/events` from `tick - N + 1`, then `EventSource` on `/events`. When the
+  stream opens the session reads the records above the last applied `seq` once more and
+  only then applies the envelopes that waited, so no event of the gap is skipped. One
+  check in `applyEnvelope` skips a `seq` that was already applied. A history response
+  for another `world_generation` is discarded and the snapshot read again.
+- **State from the snapshot.** World blocks, `obligations[]`, `ledgers[]` and container
+  `current_balance` / `movement_*` are the latest snapshot. The client sums nothing from
+  events. A field is shown when the snapshot carries it and omitted when it does not.
+- **Lifecycle.** Pause pending, `pause_cancelled`, `world_restarting`,
+  `world_restarted` and `server_shutdown` follow spec 12 and 52. A close after
+  `server_shutdown` is a notice with the server's `reconnect_after_ms`; after five
+  failed attempts with `will_restart = false` the page shows "Server offline". A close
+  with no `server_shutdown` is reported as unexpected and retried with backoff from
+  1 s to 30 s. Reconnect is in the lifecycle banner whenever no stream is live, sends
+  no control command and rebuilds from a new snapshot. Exit closes the stream, sends
+  nothing and leaves Reconnect available.
+- **World reset.** `world_restarted`, a changed `world_generation`, a tick that moved
+  backwards, a reconnect after `server_shutdown`, or a reconnect that finds the
+  server's `last_event_seq` below a `seq` the client applied clears the lists,
+  messages and their read state, fetched blocks, selections, scope selectors and
+  sub-tabs. The primary section stays.
+- **Run strip.** `tick_id`, `simulation_date`, `default_currency`, run mode, speed and
+  the single-budget countdown (intake, then the processing slice of the same tick,
+  "overrun" when the slice is spent before the commit). Pause, Resume, Next Day,
+  speed `1×` / `2×` / `3×`, Reload and Shutdown call the existing control endpoints
+  and show the returned `effect` and `run_mode`. Next Day is enabled only while paused.
+- **Sections**, keys `1`–`7`: World (Summary, Agents, Pops, Controls), Pipeline, Books
+  (Ledgers, Movements), Accounts (Balances, Movements), Obligations, Messages, Logs.
+  `Shift+Left` / `Shift+Right` step the sub-tabs. Every selector is built from the
+  snapshot. Every selectable list has a detail pane with literal `key: value` lines.
+- **World / Controls** sends `OpenOnboarding`, `CloseOnboarding`, `OpenTransacting`,
+  `CloseTransacting`, `DisableTx` and `EnableTx` through `POST /command`. The target
+  and the counterparty start unselected; the gate buttons need a target, and
+  `DisableTx` / `EnableTx` need both. `MAL` is not a counterparty option.
+- **Obligations** lists `obligations[]` with the party rules of spec 60 §Web client.
+  Pay now, Hold and Release hold post to `/actions/*` with `entity_type: "invoice"`
+  and the `invoice_id`, as the TUI does. A held row is marked. After an action the
+  snapshot is read again.
+- **Messages** lists `operator_message_event` items from the fill and the stream, with
+  severity, agent and unread filters. Mark read stays in the browser. Open in
+  Obligations selects the correlated obligation and moves the Obligations scope to its
+  creditor. The section has no payment action.
+- **History window.** Each of Pipeline, Books / Movements, Accounts / Movements and
+  Logs holds the last `debug_history_default_ticks` ticks (clamped to
+  `debug_history_max_ticks`) and at most 2000 lines. Older fetches the `N` ticks
+  before the oldest held tick with that list's event names and places them above.
+  Live drops them. Older states its reason when it is disabled.
+- **Tokens** (spec 62): the nine web colours, JetBrains Mono (bundled, served under
+  `/ui/`), radius 0, a solid focus ring. Counts are integers; amounts carry currency
+  and `amount_scale_dp`. Payload text is rendered as text only.
+
+### Decisions where the specs are silent
+
+Each is recorded here so the spec agent can confirm or change it.
+
+- **Obligation actions address the invoice.** `entity_type` is always `invoice` and
+  `entity_id` the `invoice_id`. A `settlement_demand_id` is shared by many open
+  invoices, so it cannot name one row.
+- **Agent selectors of Obligations and Messages** list vendors, then `MAL`, then Pops.
+  The TUI lists vendors only, which leaves the Stage 5 funding and `MAL` demands
+  (creditor or debtor a Pop or `MAL`) reachable from one side only.
+- **A field whose value is `null` counts as absent** and its label is not shown.
+- **Drill-through** uses the message's `invoice_id`. The `settlement_demand_id` is
+  used only when the message names no invoice. When no open obligation matches, the
+  page stays in Messages and says so.
+- **A hidden selection is kept.** A row hidden by a scope or filter change shows as
+  no selection and comes back selected when the filter returns. The TUI does the same.
+- **Sequence going backwards on reconnect is another world** (spec 52 does not say how
+  a client detects a server process replaced without `server_shutdown`).
+- **`GET /snapshot` `last_event_seq`.** Spec 52 §Sequence numbers says it equals that
+  of the latest `state_snapshot` event. The server returns the `seq` of the last event
+  emitted, which is higher in the middle of a tick. The client relies on the server's
+  behaviour. One of the two has to change in the spec or the engine.
+- **While no stream is live** (after Exit, between retries, offline) the run controls,
+  gate commands and obligation actions stay enabled and still post.
+- **Unknown paths under `/ui/`** return `404`; there is no fallback to `index.html`.
+  `index.html` is sent with `Cache-Control: no-cache`. Built files are read whole and
+  sent without `ETag` or `Last-Modified`, so a browser fetches them again on each
+  load. A cache policy for `/ui/` is not specified.
+- **An Older that finds no event** keeps its look-back only while the tick it started
+  from is still in the window. Spec 60 does not define "the oldest tick held" after
+  an empty block or after the line cap dropped the fetched block.
+- **Next Day keeps the strip on "paused"** for the tick this client asked for, so the
+  button stays enabled and keeps keyboard focus. An intake window opened with no
+  Next Day pending still shows "running" at once.
+- **Line timestamps** are the client clock when the line was written, so filled and
+  Older lines carry the time of the fetch.
+- **Not built, by the handoff's "no new observability" rule:** default-currency
+  roll-ups and mismatch highlighting of View D, a Reconnect shortcut (the TUI's
+  `Ctrl+O` opens a file in a browser), focus moving to the Obligations list after a
+  drill-through.
+
+### Known limits
+
+- Browsers allow six HTTP/1.1 connections per origin and each open page holds one SSE
+  stream. A seventh page on the same server waits.
+- Unread messages older than the window are not recovered by a page reload; the fill
+  reads the last `N` ticks. The TUI has the same limit.
+- Below about 1024×700 the list and the detail pane of a section can overlap. No
+  viewport rule exists for the web client yet.
+
+### Agency Boundary Audit (ADR-0003)
+
+| # | Check | Result | Evidence |
+|---|---|---|---|
+| 1 | **Static boundary**: no pipeline module contains intent-generation behavior rules. | Pass | No file under `engine/pipeline/`, `engine/agents/`, `engine/config/` or `engine/simulation/` changed. `engine/api/server.py` gains file-serving routes that read no engine state. |
+| 2 | **Contract**: Pop contract sections remain the sole authority for intent generation. | Pass | `engine/agents/pop.py` is unchanged. The client has no code that emits `Onboard`, `Load`, `Spend`, `Return` or `Withdraw`. |
+| 3 | **Config**: behavior-generation knobs sit under Pop config; pipeline config carries no behavior coefficients. | Pass | No config or config model changed. The client authors no amount, count or rate. |
+| 4 | **Test**: tests demonstrate Pop-originated intent generation and pipeline non-generation. | Pass | Existing engine suites unchanged and green. Frontend tests assert the full set of requests the client sends: `GET /snapshot`, `GET /history/events`, SSE `/events`, `POST /control/{pause,resume,next_day,speed,reload_config,shutdown}`, `POST /command` with the six gate types, `POST /actions/{pay_now,hold,release_hold}`. Exit sends nothing; Reconnect sends reads only. |
+| 5 | **Regression**: no new event implies pipeline-authored economic intent creation. | Pass | No event type, snapshot field or API response was added or changed. |
+
+Results at delivery (2026-12-28, Node 22.24, Python 3.13):
+
+- Frontend: `npm test` 416 passed in 16 files; `tsc -b` and `eslint .` clean;
+  `npm run build` succeeds.
+- Python without `tests/test_tui.py`: 599 passed, of which 81 are the new
+  `tests/test_web_client_serving.py`.
+- The served page was driven in headless Chromium against the running simulation
+  server: connect order, run controls, pause pending and its cancel, Next Day by
+  keyboard, Older / Live, obligation actions, gate commands, Exit / Reconnect and
+  Reload, with no console error.
+- `tests/test_tui.py`: 104 passed, 6 failed. The same six fail on a clean checkout of
+  `main` (`44f9ccd`) in the same environment, also with no server running: the four
+  `test_selectable_log_*` tests fail every time, and
+  `test_h84_older_and_live_are_keyboard_reachable_and_the_run_strip_is_unchanged`
+  (both sizes) fails in a full run of the file. `client/` and `tests/test_tui.py` are
+  unchanged by this handoff, which forbids editing the TUI, so they are left as they
+  are. Criterion 19 ("the existing Python test suite still passes") holds for
+  everything this handoff could affect; the TUI failures need their own look.
+- Review: each piece was reviewed against its criteria by an independent pass, and
+  the whole delivery by a five-part audit whose findings were each verified before
+  being fixed. Eleven defects were confirmed and fixed with tests. The audit also
+  found that `client/tui.py` has the stale Older look-back mark that was fixed here
+  (`_fetched_oldest_tick` is kept after the line cap drops the fetched block); the
+  TUI was not changed.
+
+---
+
 ## Money storage, ADR-0008 (handoff 92)
 
 Money is now either cash a holder keeps, or a claim on a custodian. The Pop

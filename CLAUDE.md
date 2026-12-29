@@ -363,7 +363,7 @@ engine/
     engine.py       # SimulationEngine — async orchestrator, SSE (`seq` per envelope), intake window, event history recording and retention, snapshot additions
     history.py      # EventHistoryStore (ADR-0006 Stage 2): in-memory SQLite record of every stream event with seq, paged/filtered reads, pruning; SnapshotAccumulator: open obligations, ledger and container movement totals from emitted events
   api/
-    server.py       # FastAPI app, REST routes, GET /history/events, SSE /events endpoint; serves the built web UI at GET / and /ui/ when handoff 93 is delivered
+    server.py       # FastAPI app, REST routes, GET /history/events, SSE /events endpoint; serves the built web UI (`frontend/dist`, read at request time) at GET / and under /ui/, or a page naming the build command when the build is absent (handoff 93, branch `web-client`). No CORS
   world_builder/    # validate / normalize / analyze service (analyze traces ADR-0008 claims: `holds_claim_at` edges, claim ends to the custodian's deposit container) + bundled UI
   yamlio.py         # YAML load/dump through libyaml when installed (ten times faster, same data); every YAML call in engine/ and tests/ goes through it
 configs/
@@ -376,7 +376,12 @@ configs/
 client/
   tui.py            # Textual TUI client (MogulApp): sections and sub-tabs, bounded window, fill on connect from GET /history/events joined to the stream by seq, Older / Live, obligations and totals from the snapshot. After ADR-0009, new TUI features are disabled unless they are world-level controls
   widgets.py        # SelectableRichLog: line cursor, click / keyboard selection, copy, drop_oldest (window), move_tail_to_front (Older blocks)
-frontend/           # React + Tailwind simulation UI (ADR-0009). Handoff 93 is delivered on branch web-client. Built assets are served by the simulation server
+frontend/           # React + Tailwind simulation UI (ADR-0009, handoff 93, branch `web-client`). `npm run build` writes `frontend/dist` (git-ignored, Vite base `/ui/`); `npm test` runs Vitest
+  src/session/session.ts  # Session: GET /snapshot, fill from GET /history/events, SSE /events, join by `seq` (single check in `applyEnvelope`), reconnect policy, window and line cap, Older / Live, commands. State is the latest snapshot; nothing is accumulated from events
+  src/format.ts, scope.ts, useScope.tsx, nav.ts  # event lines and detail text; selector options built from the snapshot; sections (keys 1–7) and sub-tabs
+  src/components/         # RunStrip, LifecycleBanner (Reconnect), SelectList, DetailPane, LogSection (windowed list + Older / Live)
+  src/sections/           # World (Summary, Agents, Pops, Controls), Pipeline, Books, Accounts, Obligations, Messages, Logs
+  src/test/harness.ts     # mocked fetch and EventSource for the frontend tests
 docs/
   RELEASE-NOTES.md  # per-stage notes incl. Agency Boundary Audit (ADR-0003)
 tests/
@@ -388,7 +393,8 @@ tests/
   test_market_at_large.py (handoff 80, the MAL contracts that survive Stage 5),
   test_share_of_wallet.py (handoff 81 criteria 1–36),
   test_non_payment_consequences.py (handoff 91 criteria 1–11),
-  test_money_storage.py (handoff 92 criteria 1–12, 14, 15 and ADR-0008 decisions 58–70), test_world_builder.py, test_tui.py
+  test_money_storage.py (handoff 92 criteria 1–12, 14, 15 and ADR-0008 decisions 58–70), test_world_builder.py, test_tui.py,
+  test_web_client_serving.py (handoff 93 criteria 1–2: GET /, /ui/, missing-build page, API routes unchanged)
 ```
 
 ---
