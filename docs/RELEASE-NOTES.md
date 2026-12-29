@@ -11,7 +11,8 @@ a stage is not delivered while any audit check fails.
 **Handoff:** `docs/spec/93-web-client-handoff.md` §Review follow-ups (2026-12-28); spec 12
 §Web client; spec 60 §Web client (Shell, Sections), §Scope selectors; spec 52 §Money
 storage.
-**Delivered:** 2026-12-29 on branch `web-client`, not merged to `main`. `origin/main`
+**Delivered:** 2026-12-29 on branch `web-client`. **Merged to `main` on 2026-12-29 by
+owner instruction.** Before that, `origin/main`
 (`fab28f5`: handoff 92 money storage and the architect's review of handoff 93) is merged
 into `web-client` (`ffb9b70`). Files: `frontend/` only. `client/`, `engine/`, `configs/`
 and `docs/spec/` carry what `main` carries.
