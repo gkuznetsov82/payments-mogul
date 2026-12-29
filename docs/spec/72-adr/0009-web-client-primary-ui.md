@@ -66,4 +66,4 @@ The no-branching rule in `CLAUDE.md` is lifted only for web-client implementatio
 | 1 | Numbered-spec update and parity handoff | Architect | Closed 2026-12-27: chapters updated; handoff `93` ready |
 | 2 | Deliver handoff `93` on `web-client` | Claude | Delivered and merged 2026-12-28 (`3825345`). |
 | 3 | Slim the TUI after `93` | Architect, then Claude | Unblocked. Handoff not written. |
-| 4 | Web filters, closed obligations, merged World / Agents | Architect, then Claude | Handoff `94` ready. |
+| 4 | Web filters, closed obligations, merged World / Agents, in-app links | Architect, then Claude | Handoff `94` ready. |

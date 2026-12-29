@@ -227,11 +227,11 @@ This prototype UI remains text-first and does not require graphical chart render
 
 ### Out of this handoff
 
-Charts, new filters, compare-by-tick, hierarchical expand/collapse, a dedicated intent-trace view, View A expand/collapse and quick jump, View B filters and phase-order sort, View C and View D default-currency roll-ups, and View D `unmapped` / `unbalanced` highlighting. Filters and the merged World / Agents pane are handoff `94`.
+Charts, new filters, compare-by-tick, hierarchical expand/collapse, a dedicated intent-trace view, View A expand/collapse and quick jump, View B filters and phase-order sort, View C and View D default-currency roll-ups, and View D `unmapped` / `unbalanced` highlighting. Filters, the merged World / Agents pane, and the in-app links are handoff `94`.
 
 ## Web client filters and World layout (handoff `94`)
 
-**Binding:** required when handoff **`94`** is delivered. Web client only. The TUI keeps the layout and lists of handoff `93`.
+**Binding:** required when handoff **`94`** is delivered. Web client only. The TUI keeps the layout and lists of handoff `93`. In-app links are **§In-app links**.
 
 ### Filter rules
 
@@ -244,6 +244,7 @@ Charts, new filters, compare-by-tick, hierarchical expand/collapse, a dedicated 
 - The filter bar sits above the list and wraps. Changing a filter refreshes the list at once. A selected row hidden by a filter follows **§Selected-row detail**.
 - Filters apply to the lines the section already holds, including Older blocks. They do not issue a new history query, except the closed-obligation read below.
 - Older still fetches the section's event names. A fetched block is then subject to the same filters.
+- A drill-through may set a filter to a value that no held row currently carries. The control shows that value. The list may be empty. Older still fetches that section's events.
 
 ### Books / Movements
 
@@ -265,6 +266,7 @@ Filters:
 - container: `All`, or one `source_container_ref` or `destination_container_ref`
 - counterparty: `All`, or one `source_agent_id` or `destination_agent_id`
 - holder: `All`, or one `pop_id`, `source_holder_id` or `destination_holder_id`
+- claim: `All`, or one `source_claim_ref` or `destination_claim_ref`
 - status: `All`, or one `status` present on a held row
 - tick from / tick to
 - text: transfer id, container refs, paths, claim refs, `reason_code`, `backing_of_transfer_id`
@@ -327,6 +329,50 @@ The web World sub-tabs are Summary, Agents, Pops. There is no separate Controls 
 - On a wide page the gate panel sits beside the product list. On a narrow page it sits under the selected product.
 - Gate commands stay disabled while no stream is live.
 - `Shift+Left` / `Shift+Right` move among the three web sub-tabs.
+
+### In-app links (handoff `94`)
+
+Web client only. A link is an in-app navigation. It is not a new browser page. Link text is the literal id or line label. A link is keyboard reachable. Enter activates it.
+
+Activating a link switches section and sub-tab, sets the scopes and filters named below, sets every other filter of the destination view to `All`, and moves focus to the destination list or pane. An id that the snapshot does not carry leaves the operator where they are and says that the party or product is not in the snapshot.
+
+The web hierarchy is party, then product, then ledger or container, then the movements of that line.
+
+Id resolution uses the snapshot only:
+
+- A vendor id opens Agents with that vendor selected.
+- `mal_id` opens Agents with `MAL` selected.
+- A Pop id opens Pops with that Pop selected.
+- A vendor product id opens Agents with that product's vendor selected and that product selected.
+- A built-in container whose `product_id` equals a Pop id is that Pop. A built-in container whose `product_id` equals `mal_id` is `MAL`.
+- A Books or Accounts product heading still filters Movements by the row's `product_id`, including a built-in Pop or `MAL` container.
+
+#### Books
+
+- A product heading on Ledgers opens Books / Movements with product set to that `product_id`.
+- A ledger row opens Books / Movements with product set to that row's `product_id` and ledger set to that row's `ledger_ref`. The whole row is the link.
+- Those movements are the held postings whose source or destination ledger ref is that ledger. Settlements stay hidden while the ledger filter is set.
+
+#### Accounts
+
+- A product heading on Balances opens Accounts / Movements with product set to that `product_id`.
+- A container row opens Accounts / Movements with product set to that row's `product_id` and container set to that row's `container_ref`. When the row carries `pop_id` or `holder_id`, holder is set to that id. When the row carries `claim_ref`, claim is set to that ref. The whole row is the link.
+- If Balances is scoped to one Pop, a container-row link also sets holder to that Pop when the row names no other holder.
+
+#### World
+
+- A vendor id, Pop id or `MAL` id shown on Summary, Agents or Pops opens that party's World view: a vendor or `MAL` opens Agents with that party selected; a Pop opens Pops with that Pop selected.
+- A vendor product id shown on World opens Agents with that product's vendor selected and that product selected, so the gate panel is open.
+- On Agents, each id in `disabled_counterparties` is a party link.
+- On Pops, the instrument-link vendor and product, the channel-link vendor and product, and the custodian vendor and product are links.
+- The selected product on Agents offers three jumps: Pipeline with product set to that product, Books / Ledgers scoped to that product, and Accounts / Balances scoped to that product.
+- `MAL` has a party link to its Agents row. It has no product jump.
+
+#### Detail panes
+
+- On Pipeline, Books / Movements, Accounts / Movements, Obligations and Messages, a party id, product id or invoice id in the detail pane is a link.
+- A party id opens that party's World view. A product id opens Agents with that product selected. An invoice id uses the Obligations drill-through already specified, including a closed retained invoice.
+- Messages keeps its existing drill-through from the selected message. The invoice id in the detail pane is the same action.
 
 ---
 
@@ -490,8 +536,8 @@ The fields are those already required by **View A**, including the ADR-0005 stag
 
 ### Books and Accounts
 
-- **Ledgers** shows the ledger hierarchy of View C for the selected scope. **Movements** shows the posting list and its detail pane.
-- **Balances** shows the container hierarchy of View D for the selected scope, with authoritative `current_balance` separate from `movement_net`. **Movements** shows the transfer list and its detail pane.
+- **Ledgers** shows the ledger hierarchy of View C for the selected scope. **Movements** shows the posting list and its detail pane. On the web client, handoff `94` makes a product heading and a ledger row open Movements prefiltered by that line.
+- **Balances** shows the container hierarchy of View D for the selected scope, with authoritative `current_balance` separate from `movement_net`. **Movements** shows the transfer list and its detail pane. On the web client, handoff `94` makes a product heading and a container row open Movements prefiltered by that line.
 - The running totals themselves are unchanged. A scope selector hides rows. It does not drop them.
 
 ---

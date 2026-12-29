@@ -50,7 +50,7 @@ Information architecture and interaction design for the industrial / command-cen
 - Reconnect sits in the lifecycle banner and is shown whenever no stream is live.
 - Charts stay out of this slice.
 - The web client is on `main` after the merge of handoff `93`. New TUI features are disabled unless they are world-level controls named in **ADR-0009** decision 2.
-- Handoff `94` adds web-client filters and merges World / Controls into World / Agents. The TUI layout does not change.
+- Handoff `94` adds web-client filters, in-app links from ledger and account lines to prefiltered movements, World party and product links, and merges World / Controls into World / Agents. The TUI layout does not change.
 - While no stream is live, run-strip commands, gate commands, obligation actions and Older are disabled. Exit and Reconnect stay available. The strip does not present a stale `running` mode as live.
 
 ## TUI scaling and accessibility (required)
