@@ -522,6 +522,7 @@ When a transaction intent routes from Product A to Product B:
   - `invoice_issue_date`,
   - `payment_due_date`.
 - Aggregation keys for emitted advisements/invoices must use `invoice_issue_date` (not `payment_due_date`).
+- A fee invoice and a netted settlement-demand invoice are per product. The grouping tuple includes the creditor product and the payer product when that side is a vendor product. Accruals of two instruments of one vendor do not share an invoice. Payment of that invoice uses the product named on it.
 - Overdue and late-payment semantics must use `payment_due_date`.
 - Fee contracts and settlement-demand contracts both must provide explicit issue/due date policy configuration.
 
@@ -542,6 +543,7 @@ When a transaction intent routes from Product A to Product B:
   - `invoice_id` target resolves directly to payable/advisement entity record,
   - `settlement_demand_id` target resolves via the currently open invoice/advisement mapped to that demand grouping.
 - Missing payer-side container mapping for payable invoice/demand must keep item in unpaid queue and emit operator-visible warning/critical message.
+- A creditor product with no claim for the invoice category and no payment policy for that category has no receipt container. The payment stays unpaid and emits `missing_container_mapping`. The engine does not credit a container because its ref contains `settlement`.
 - Non-payable statements (`non_payable_statement=true`) must not enter payable queues and must not expose payment actions.
 
 #### Container balance handling (required)
@@ -691,7 +693,7 @@ A role reference may be a context reference instead of a key of `entity_roles`:
 - `load_payer` - ADR-0008. Allowed only as `sd_load_pop_to_rail.debtor_role`. Resolves to `ctx.origin` when that origin is a `CustodianProduct`, and to `ctx.pop` otherwise.
 - `ctx.holder` - ADR-0008. Allowed only as a `{...}` placeholder of `path_pattern`.
 
-Allowed in: `destinations[].destination_role`, fee `beneficiary_role` / `beneficiary_product_role` / `payer_role`, settlement-demand `creditor_role` / `debtor_role`, `source_claim.custodian_role`, `destination_claim.custodian_role`, and `{...}` placeholders of `path_pattern`. `load_payer` and `ctx.holder` keep the narrower allowances above.
+Allowed in: `destinations[].destination_role`, fee `beneficiary_role` / `beneficiary_product_role` / `payer_role`, settlement-demand `creditor_role` / `debtor_role`, and `{...}` placeholders of `path_pattern`. `load_payer` and `ctx.holder` keep the narrower allowances above. `custodian_role` on `claims[]`, `source_claim`, `destination_claim`, `settlement_claim_ref`, `fee_claim_ref` and a ledger map is a bound role. A context reference in those positions is `E_PIPELINE_CONTEXT_REF_INVALID`.
 
 - Keys of `entity_roles` must not begin with `ctx.`.
 - Context references are not declared in `pipeline_role_bindings`; they resolve from the intent.
@@ -1269,13 +1271,15 @@ This section replaces the Stage 3 path placeholder `{ctx.pop}`, the Stage 3 and 
 - The issuer profile declares `customer_funds_container` with `{ctx.holder}` and local cash container `customer_funds_cash_container`. It does not declare the correspondent's deposit containers.
 - `world.vendor_agents[].products[]` additions for an issuer instrument:
   - `claims[]` - each entry `claim_ref` and `custodian_role`. `claim_ref` is unique for that product at that custodian.
-  - `settlement_claim_ref` and `fee_claim_ref` - must name entries of `claims[]`.
+  - `settlement_claim_ref` and `fee_claim_ref` - each is an object `{custodian_role, claim_ref}` that matches an entry of `claims[]`.
 - The holder of an issuer claim is the issuer instrument `product_id`.
 - A payment policy that pays a claim authors `source_claim` (`object`: `custodian_role`, `claim_ref`) and omits `source_container_ref`. `custodian_role` resolves to a `CustodianProduct`. The claim paid is the paying holder's row for that `claim_ref`.
 - An asset-transfer rule may name `source_claim` or `destination_claim` with the same shape. The holder is the product that owns the rule.
 - Claim opening rows are authored on the custodian product as `deposit_opening_balances[]`, beside `pipeline_role_bindings`: `holder_id`, `claim_ref`, `opening_amount`, `currency`. The loader reads claim openings only from that product-level array. A claim opening authored only under `value_container_balances` or `pipeline_role_bindings` is not read. Correspondent cash opening is authored on the custodian cash container in `value_container_balances` and must be at least the sum of those rows.
 - A `CustodianProduct` profile declares a cash container.
 - When a Pop binds a custodian and `cash_share` is below `1`, the custodian authors an opening row for `(pop_id, claim_ref)` whose `opening_amount` equals `(1 - cash_share) × own_funds.opening_amount × pop_count`.
+- When a Pop binds a custodian and `cash_share` is `1`, the custodian authors no opening row for that Pop's `(pop_id, claim_ref)`. Such a row is `E_POP_CLAIM_OPENING_INVALID`.
+- Every `deposit_opening_balances[]` row carries `currency`, and that currency equals `money.default_currency`.
 - A rail profile that can receive `Load-Funding` lists `Load-Funding` in the `trigger_ids` of `sd_load_pop_to_rail` and of `fee_funding_rail_load` when that fee is present.
 - Issuer vault openings for settlement and fees are retired in the shipped world. Shipped settlement claim opening stays `10000000.00`. Shipped fee claim opening stays `15000.00`. Issuer `customer_funds_cash_container` opens at the sum of `opening_balance` on links to that instrument.
 - `world.vendor_agents[].products[].deposit_opening_balances[]` is allowed only on a `CustodianProduct`.
@@ -1284,7 +1288,7 @@ This section replaces the Stage 3 path placeholder `{ctx.pop}`, the Stage 3 and 
 - A banked `Load` is addressed to the Pop's custodian. The custodian profile forwards `Load-Funding` to `ctx.instrument.funding_rail_product`. The rail profile accepts `Load` and `Load-Funding`. `Load-Funding` is not a reserved outgoing id.
 - `sd_load_pop_to_rail.debtor_role` is `load_payer` when any Pop binds a custodian, and `ctx.pop` when none does. Runtime resolves `load_payer` to `ctx.origin` when that origin is a `CustodianProduct`, and to `ctx.pop` otherwise.
 - `E_OPENING_CASH_SHORT` compares the issuer's `customer_funds_cash_container` opening amount to the sum of `opening_balance` on links to that instrument.
-- The issuer settlement ledger maps to the correspondent settlement claim. The map authors `custodian_role` `correspondent_product` and `claim_ref` equal to `settlement_claim_ref`.
+- The issuer settlement ledger maps to the correspondent settlement claim. The map authors the same `custodian_role` and `claim_ref` as `settlement_claim_ref`.
 
 Illustrative fragment:
 
@@ -1370,8 +1374,12 @@ world:
               custodian_role: "correspondent_product"
             - claim_ref: "fees"
               custodian_role: "correspondent_product"
-          settlement_claim_ref: "settlement"
-          fee_claim_ref: "fees"
+          settlement_claim_ref:
+            custodian_role: "correspondent_product"
+            claim_ref: "settlement"
+          fee_claim_ref:
+            custodian_role: "correspondent_product"
+            claim_ref: "fees"
 ```
 
 The cash opening `0.00` in this fragment is a placeholder. The authored cash must be at least the sum of `deposit_opening_balances[]`.

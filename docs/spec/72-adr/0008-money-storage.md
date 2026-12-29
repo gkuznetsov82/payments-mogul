@@ -121,7 +121,7 @@ ADR-0007 already parked this topic: money storage, container types, corresponden
 65. **For `sd_load_pop_to_rail`, the non-payment debtor is the Pop of the demand**, even when `load_payer` resolved to the custodian. The aggregate, `disable_tx` and penalty are per Pop. The Pop pays that penalty from own funds: unreserved claim first, then unreserved cash. The creditor product receives it in the cash container that product already uses for fee receipts.
 66. **A payment that settles the overdue aggregate of a `disable_tx` is accepted even when that gate is closed**, so paying can lift the gate. Other services of that product stay refused for that counterparty.
 67. **`F` counts a claim only when the custodian can pay from it.** When the custodian is closed, Pop cash remains payable for `MAL` and other own-funds payments. A banked `Load` still fails entirely when the bank is closed.
-68. **Wire identity of a claim is `holder_id` and `claim_ref`.** Every `value_transfer_event` carries `transfer_id`. A claim end also carries `holder_id` and `claim_ref`; its product id is the custodian product and its agent id is the custodian vendor. A two-stock payment emits one `settlement_resolution_event` and one transfer event per cash leg. The resolution carries `transfer_ids`, the `transfer_id` of each of those cash legs, claim backing cash first, then `pop_cash`. The singular resolution `transfer_id` is retired. Backing-cash movements emit transfer events. A custodian refusal uses the existing gate or payment-failure messages.
+68. **Amended by decision 73.** Snapshot claim identity is `holder_id` and `claim_ref`. Every `value_transfer_event` carries `transfer_id`. A claim end carries the per-end holder and claim fields of decision 73. A two-stock payment emits one `settlement_resolution_event` and one transfer event per stock. The singular resolution `transfer_id` is retired. A custodian refusal uses the existing gate or payment-failure messages.
 69. **A `CustodianProduct` profile declares a cash container.** A rail that can receive `Load-Funding` triggers `sd_load_pop_to_rail` and `fee_funding_rail_load` on `Load-Funding`.
 70. **`deposit_opening_balances[]` is authored on the custodian product**, beside `pipeline_role_bindings`. A claim opening authored only under `value_container_balances` or `pipeline_role_bindings` is not read.
 
@@ -129,6 +129,15 @@ ADR-0007 already parked this topic: money storage, container types, corresponden
 
 71. **An accepted `Spend` or `Withdraw` reduces available balance until its customer-funds debit executes or is terminally rejected.** The hold is the instruction waiting to be executed. A custodian that cannot act is not a terminal rejection. This delivery has no cancel instruction.
 72. **On a custodian, the counterparty of an issuer claim instruction is the issuer vendor.** `DisableTx` and `EnableTx` name that vendor. The claim row stays keyed by the instrument `product_id`.
+73. **Wire names follow the two ends of a transfer.** Snapshot claim identity stays `holder_id` and `claim_ref`. A claim end of a transfer carries `source_holder_id` and `source_claim_ref`, or `destination_holder_id` and `destination_claim_ref`. `transfer_ids` lists the stock transfers, claim transfer first, then `pop_cash`. Backing cash is its own event, marked `backing_of_transfer_id`. This amends decision 68.
+74. **An asset-transfer `transfer_id` includes the owning `product_id`.** When the same product, trigger, tick and Pop can emit more than one transfer, the id also carries a per-tick serial, starting at `1`, in emission order.
+75. **`custodian_role` is a bound role.** Context references are retired from `claims[]`, claim ends, `settlement_claim_ref`, `fee_claim_ref` and ledger maps.
+76. **`settlement_claim_ref` and `fee_claim_ref` are `{custodian_role, claim_ref}`.** Each matches an entry of `claims[]`.
+77. **Fee invoices and netted settlement-demand invoices are per product.** Payment uses the product named on the invoice. Two instruments of one vendor do not share an invoice.
+78. **Named validation codes cover the remaining money-storage shapes.** `E_HOLDER_CONTAINER_INVALID`, `E_CLAIM_CUSTODIAN_INVALID`, `E_CLAIM_OPENING_CURRENCY_INVALID` and `E_DEPOSIT_OPENING_INVALID`. A context reference in `custodian_role` is `E_PIPELINE_CONTEXT_REF_INVALID`.
+79. **A settlement cycle is the same demand id paid again in one pass for the same chain.** The chain is root kind, Pop, instrument, tick and need. A backlog and that day's own payment of the same demand id are different chains.
+80. **A banked Pop with `cash_share` `1` has no custodian opening row.** Such a row is `E_POP_CLAIM_OPENING_INVALID`.
+81. **The settlement-name receipt fallback is retired.** A creditor product with no claim and no payment policy for the category leaves the payment unpaid and emits `missing_container_mapping`.
 
 ### Out of scope
 
@@ -162,4 +171,4 @@ None.
 | 3 | Implementation against handoff `92` | Claude | Stopped 2026-12-27: clarification requested. Decisions 37–52 answer it. Handoff `92` remains the implementation contract. |
 | 4 | Claim naming | Project owner | Closed 2026-12-27: custodian names its containers; claim key is holder plus the holder's `claim_ref` (decisions 53–57). |
 | 5 | First implementation review | Architect | Closed 2026-12-28: defects stay defects; silent points ruled as decisions 58–70. Remaining holes closed the same day: opening-claim amount, Pop penalty payment, wire `transfer_ids`, World Builder claim ends. |
-| 6 | Delivery review | Architect | Open 2026-12-28: handoff `92` is not accepted. Owner ruled decisions 71–72. Other review items await a ruling. |
+| 6 | Delivery review | Architect | Open 2026-12-28: handoff `92` is not accepted. Owner ruled decisions 71–81. The TUI-suite failures of criterion 12 stay deferred. |

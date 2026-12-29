@@ -198,7 +198,7 @@ These artifacts formalize the unstructured transaction-pipeline notes and are no
 - Fee contracts and settlement-demand contracts both must define explicit issue-date and due-date policy behavior.
 - Lifecycle ordering:
   1. fee/settlement-demand accrual at pipeline stages,
-  2. invoice/advisement emission at `invoice_issue_date` (aggregating by category, recipient, and issue date),
+  2. invoice/advisement emission at `invoice_issue_date` (aggregating by category, recipient, product, and issue date),
   3. payment attempts up to/after `payment_due_date`,
   4. settlement resolution emitted after payment handling.
 - Transfer-backed settlement rule:
@@ -589,9 +589,9 @@ Stage 5 replaces the Stage 3 asset transfers that name `ctx.pop.own_funds`, and 
 - If a payment in the chain fails, later demands of that chain do not accrue, and the balances stay where the last successful payment left them.
 - `MAL` absorption accrues `sd_mal_absorb`: creditor `MAL`, debtor `ctx.pop`. `MAL` has a built-in sink container and no spend route. The Pop pays that demand from its own-funds container.
 - The stand-in rail and `MAL` use `same_day` issue, due and settlement dates. Payment runs in the normal post-step pass. A demand accrued during `Transact()` is unpaid when that tick's `Spend` runs.
-- The post-step pass repeats, in the existing payment order, until no demand that is due on that date and payable remains. A demand that accrues because an earlier demand was `paid` is paid in that same pass. A `Load` accepted in tick `T` is therefore settled in tick `T` and spendable from tick `T+1`. The pass has no fixed round cap. If a round pays a demand that has already been paid in this pass, the demands are triggering one another in a cycle: the pass stops and emits an operator message.
+- The post-step pass repeats, in the existing payment order, until no demand that is due on that date and payable remains. A demand that accrues because an earlier demand was `paid` is paid in that same pass. A `Load` accepted in tick `T` is therefore settled in tick `T` and spendable from tick `T+1`. The pass has no fixed round cap. A cycle is the same settlement-demand id paid again in this pass for the same chain: root kind, Pop, instrument, tick and need. The pass then stops and emits `settlement_cycle_detected`. The same demand id paid for a different chain, including a backlog paid when a custodian reopens and that day's own payment, is not a cycle.
 - A payable that failed in this pass is attempted again in a later round of the same pass only when its source container balance is higher than it was at that failure. A payable that has not yet been attempted in this tick is attempted in the ordinary order. The next tick attempts every unpaid due payable again.
-- Netting is a property of the settlement demand, `netting` in `40-yaml-config.md`. A demand with `netting` false is invoiced and paid for its own amount. The shipped funding demands and `sd_mal_absorb` set `netting` false. Purchase and refund demands keep `netting` true.
+- Netting is a property of the settlement demand, `netting` in `40-yaml-config.md`. A demand with `netting` false is invoiced and paid for its own amount. The shipped funding demands and `sd_mal_absorb` set `netting` false. Purchase and refund demands keep `netting` true. A netted invoice and a fee invoice name the product of each vendor side. Payment uses that product's claim or payment policy. Demands of two instruments of one vendor do not net together.
 - An unpaid demand of which the Pop is debtor reserves that amount of own funds. An unpaid banked `Load` demand also reserves the Pop's own funds, even though the debtor is the custodian. Own funds cannot be promised twice. `F` in the share-of-wallet split is own funds minus that reserved amount.
 - The issuer does not credit a customer balance before the rail has paid.
 

@@ -1,6 +1,6 @@
 # Money Storage Handoff
 
-**Status:** Ready for the delivery-review fixes. The implementation is on `main` at `7091103`. The delivery review of 2026-12-28 did not accept it. ADR-0008 decisions 1–11 and 13–72 are accepted or derived. Decision 12 was withdrawn. Decisions 71–72 answer the delivery review. The owner deferred the TUI-suite failures of criterion 12. Other review items stay open until the owner rules them.
+**Status:** Ready for the delivery-review fixes. The implementation is on `main` at `7091103`. The delivery review of 2026-12-28 did not accept it. ADR-0008 decisions 1–11 and 13–81 are accepted or derived. Decision 12 was withdrawn. Decisions 71–81 answer the delivery review. The owner deferred the TUI-suite failures of criterion 12.
 **Binding level:** Process-binding handoff; behavior is governed by ADR-0008 and chapters `11`, `20`, `31`, `32`, `33`, `40`, `41`, `50`, `52`, `60` and `74`.
 
 ## Problem
@@ -45,6 +45,9 @@ Read first:
 - Issuer vault balances as the source of fee and settlement payments in the shipped world.
 - `Load` addressed to the funding rail when the Pop has a custodian.
 - Any test that asserts one of the above.
+- Bare-string `settlement_claim_ref` and `fee_claim_ref`.
+- Context references in `custodian_role`.
+- The receipt fallback that credits a container whose ref contains `settlement`.
 
 Do not keep the Pop vault or issuer vault payments behind a switch.
 
@@ -72,13 +75,18 @@ Do not keep the Pop vault or issuer vault payments behind a switch.
 8. An instrument balance is the Pop's `{ctx.holder}` row at the issuer. `{ctx.pop}` in a path pattern is rejected with `E_BALANCE_CONTAINER_INVALID`.
 9. Conservation: after each tick, the change in cash-in-hand, custodian cash, issuer customer-funds cash, path-sink and rail vaults, and the `MAL` sink equals that tick's income. Claims are not counted twice.
 10. The engine does not special-case `vendor_proto_bank` or `prod_proto_bank_deposits`. A world that renames the default bank still loads and runs.
-11. Snapshot Pop entries carry `own_funds`, `cash_in_hand` and `bank_claim`. The TUI Pop block shows those three. Accounts shows custodian cash, issuer customer-funds cash, and one deposit row per `(holder_id, claim_ref)`. A two-stock payment emits one resolution whose `transfer_ids` match the cash-leg transfer events.
-12. The default config, `prototype_v0.yaml`, `prototype_v2_foundations_example.yaml` and the pipeline fixture load. The full test suite passes. Tests cover criteria 1–11. The ADR-0008 error codes, including `E_CUSTODIAN_CASH_SHORT`, `E_CLAIM_SOURCE_INVALID`, `E_CLAIM_REF_INVALID`, `E_CUSTODIAN_DEPOSIT_CONTAINER_INVALID`, `E_CUSTODIAN_CASH_MISSING`, `E_POP_CLAIM_OPENING_INVALID`, `E_LOAD_FUNDING_UNTRIGGERED`, `E_LOAD_FUNDING_UNFORWARDED` and `E_CUSTOMER_FUNDS_CASH_MISSING`, are returned exactly as written. A rail that serves both a banked Pop and an unbanked Pop loads and runs. The engine does not require custodian container names that mean settlement or fees. `DisableTx` on the funding rail for a Pop still stops that Pop's banked Load.
+11. Snapshot Pop entries carry `own_funds`, `cash_in_hand` and `bank_claim`. The TUI Pop block shows those three. Accounts shows custodian cash, issuer customer-funds cash, and one deposit row per `(holder_id, claim_ref)`. A two-stock payment emits one resolution whose `transfer_ids` name the claim transfer, then `pop_cash`. A claim end of a transfer carries `source_holder_id` and `source_claim_ref`, or `destination_holder_id` and `destination_claim_ref`. Backing cash is a separate event marked `backing_of_transfer_id`.
+12. The default config, `prototype_v0.yaml`, `prototype_v2_foundations_example.yaml` and the pipeline fixture load. The engine and API tests pass. The owner deferred the TUI-suite failures. Tests cover criteria 1–11 and 16–22. The ADR-0008 error codes, including `E_CUSTODIAN_CASH_SHORT`, `E_CLAIM_SOURCE_INVALID`, `E_CLAIM_REF_INVALID`, `E_CUSTODIAN_DEPOSIT_CONTAINER_INVALID`, `E_CUSTODIAN_CASH_MISSING`, `E_POP_CLAIM_OPENING_INVALID`, `E_LOAD_FUNDING_UNTRIGGERED`, `E_LOAD_FUNDING_UNFORWARDED`, `E_CUSTOMER_FUNDS_CASH_MISSING`, `E_HOLDER_CONTAINER_INVALID`, `E_CLAIM_CUSTODIAN_INVALID`, `E_CLAIM_OPENING_CURRENCY_INVALID` and `E_DEPOSIT_OPENING_INVALID`, are returned exactly as written. A rail that serves both a banked Pop and an unbanked Pop loads and runs. The engine does not require custodian container names that mean settlement or fees. `DisableTx` on the funding rail for a Pop still stops that Pop's banked Load.
 13. Run the default config through the tick whose `simulation_date` is `2026-02-01`. After that tick commits, the sum of the Pop's instrument `wallet_share` values is between `0.22` and `0.28`. If it misses, stop and report the observed sum. Do not change income, fee prices, or the load targets.
 14. World Builder `validate`, `normalize` and `analyze` succeed on the migrated default config. Analyze graphs claim ends, so issuer transfers and payment policies are not dangling nodes. Release notes record the change. The Agency Boundary Audit of ADR-0003 still passes. ADR-0007 tests still pass.
 15. With the default config and `daily_income` lowered to `5`, a 120-tick run produces no claim-then-cash payment failure caused by flooring the claim leg. A closed correspondent leaves the rail payment unpaid and retries the issuer credit. The TUI reads `holder_id` and `claim_ref` and does not fall back to a retired snapshot shape.
 16. While a correspondent is closed, an accepted `Spend` clearing or `Withdraw` reduces that Pop's available balance by the accepted amount. A later `Spend` or `Withdraw` cannot use that amount. The hold ends when the customer-funds debit executes, or when that debit is terminally rejected. Reopening the correspondent executes the waiting debit once.
 17. `DisableTx` on the correspondent, naming the issuer vendor, refuses that issuer's claim movements. `EnableTx` naming that vendor lifts the refusal.
+18. On the default world, a payment the Pop's claim covers leaves `pop_cash` unchanged. Criterion 15 covers the other side: when the claim is short, cash pays the rest.
+19. Two asset transfers of the shipped world that share a profile, trigger, tick and Pop have different `transfer_id` values. Each backing-cash event names exactly one of them.
+20. `settlement_claim_ref` and `fee_claim_ref` are `{custodian_role, claim_ref}`. A context reference in `custodian_role` is `E_PIPELINE_CONTEXT_REF_INVALID`.
+21. When one vendor owns two instruments, a fee invoice and a netted settlement invoice are per instrument, and each is paid from that instrument's claim.
+22. A banked Pop with `cash_share` `1` and a custodian opening row for that Pop is `E_POP_CLAIM_OPENING_INVALID`. A creditor product with no claim and no payment policy leaves the payment unpaid and emits `missing_container_mapping`. A reopened correspondent that pays a backlog and that day's payment of the same demand id does not emit `settlement_cycle_detected`.
 
 ## Out of scope
 
@@ -98,10 +106,10 @@ If the specs conflict, or a criterion cannot be met without a behavior the specs
 
 Implement the delivery-review fixes in `docs/spec/92-money-storage-handoff.md`. Read `CLAUDE.md` and the chapters listed under Read first before changing code.
 
-Apply decisions 71 and 72 only. When a `Spend` clearing, a single-message `Spend`, or a `Withdraw` is accepted, hold that amount against the Pop's available balance until the customer-funds debit executes or is terminally rejected. A closed correspondent is not a terminal rejection. Keep the hold while the debit waits, and execute the waiting debit once when the correspondent can act. On a custodian, the counterparty of an issuer claim instruction is the issuer vendor. `DisableTx` and `EnableTx` name that vendor. The claim row stays keyed by the instrument `product_id`.
+Apply decisions 71–81. Hold an accepted `Spend` or `Withdraw` against available balance until the customer-funds debit executes or is terminally rejected. On a custodian, the counterparty of an issuer claim is the issuer vendor. Write the wire names in spec 52: per-end `source_holder_id` / `source_claim_ref` and `destination_holder_id` / `destination_claim_ref`, `transfer_ids` naming the claim transfer then `pop_cash`, and backing cash as its own event. Put the owning `product_id` in each asset-transfer `transfer_id`, and a per-tick serial when one product, trigger, tick and Pop can emit more than one transfer. Retire context references from `custodian_role`. Author `settlement_claim_ref` and `fee_claim_ref` as `{custodian_role, claim_ref}`, and migrate the shipped configs and fixtures. Invoice and pay fees and netted settlement demands per product. Return the new validation codes exactly as written. Reject a custodian opening row for a banked Pop with `cash_share` `1`. Remove the settlement-name receipt fallback. Keep the cycle rule keyed by demand id and chain.
 
-Do not change wire field names, `transfer_ids`, transfer-id construction, invoice netting, validation codes, the cycle rule, `cash_share` `1` opening rows, or the settlement-container fallback. Those items are still open. Do not treat the TUI-suite failures as part of this pass. Leave income, fee prices, and load targets unchanged.
+Do not treat the TUI-suite failures as part of this pass. Leave income, fee prices, and load targets unchanged.
 
-Add tests for criteria 16 and 17. Run the default config through 2026-02-01 and check the funds-share band. If it misses, stop and report the observed sum.
+Add tests for criteria 16–22, including the default-world check that a claim-covered payment leaves `pop_cash` unchanged. Run the default config through 2026-02-01 and check the funds-share band. If it misses, stop and report the observed sum.
 
 Commit the work to `main` and push `origin/main`. If a criterion needs behavior these specs do not describe, stop and name the chapter and section.
