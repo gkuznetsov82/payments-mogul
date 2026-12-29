@@ -76,4 +76,4 @@ Specs in this folder define *what* to build; implementation should match these d
 | `91-non-payment-consequences-handoff.md` | Non-payment consequences handoff (ADR-0007; delivered) |
 | `92-money-storage-handoff.md` | Money storage handoff (ADR-0008; delivered) |
 | `93-web-client-handoff.md` | Web client TUI-parity handoff (ADR-0009; delivered and merged) |
-| `94-web-client-filters-handoff.md` | Web client filters, World layout and in-app links handoff (ADR-0009; ready) |
+| `94-web-client-filters-handoff.md` | Web client filters, World layout and in-app links handoff (ADR-0009; delivered on `web-client`, not merged) |

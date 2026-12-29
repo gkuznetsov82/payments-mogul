@@ -144,7 +144,7 @@ This track is separate from the main pipeline. Specs land on `main`. Implementat
 | Step | Delivers | Handoff | Starts when |
 |---|---|---|---|
 | TUI parity | Serve the React UI; session; run controls; World, Pipeline, Books, Accounts, Obligations, Messages, Logs | `93-web-client-handoff.md` | Delivered and merged 2026-12-28 (`3825345`). |
-| Filters and World layout | Web filters, closed obligations, merged World / Agents, in-app links | `94-web-client-filters-handoff.md` | Ready. |
+| Filters and World layout | Web filters, closed obligations, merged World / Agents, in-app links | `94-web-client-filters-handoff.md` | Delivered on `web-client` 2026-12-29 (`e88236f`, `b91f2de`). Not merged. |
 | Slim TUI | TUI reduced to world-level controls, status, a short live log and a world summary | later handoff | Unblocked. Handoff not written. |
 
 Done when every acceptance criterion of the handoff is met and covered by tests. Charts stay after this track. Filters, the merged World pane and the in-app links are handoff `94`.

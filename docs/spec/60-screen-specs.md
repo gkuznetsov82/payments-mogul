@@ -186,7 +186,7 @@ This prototype UI remains text-first and does not require graphical chart render
 
 ## Web client (ADR-0009)
 
-**Binding:** required. Handoff **`93`** is delivered and merged. The web client is the primary operator surface. It reaches parity with today’s TUI: the same sections, the same snapshot and history sources, the same commands. Charts stay out of handoff `93`. Filters and the merged World pane are handoff `94`.
+**Binding:** required. Handoff **`93`** is delivered and merged. The web client is the primary operator surface. It reaches parity with today’s TUI: the same sections, the same snapshot and history sources, the same commands. Charts stay out of handoff `93`. Filters, the merged World pane and the in-app links are handoff `94`, delivered on `web-client` and not merged.
 
 ### Shell
 
@@ -195,7 +195,7 @@ This prototype UI remains text-first and does not require graphical chart render
 - Reconnect is in the lifecycle banner and is shown whenever no stream is live.
 - Exit disconnects this browser session and leaves Reconnect available.
 - While no stream is live, including after Exit, between retries and while offline, run-strip commands, gate commands, obligation actions and Older are disabled. Exit and Reconnect stay available. The strip does not present a stale `running` mode as live.
-- Sections: World, Pipeline, Books, Accounts, Obligations, Messages, Logs. Keys `1`–`7` switch them in that order. Those keys are ignored while a selector has focus.
+- Sections: World, Pipeline, Books, Accounts, Obligations, Messages, Logs. Keys `1`–`7` switch them in that order. Those keys are ignored while a selector has focus. After handoff `94`, they are also ignored while a filter text box or tick box has focus.
 - There is no Reconnect shortcut. The TUI `Ctrl+O` is not used.
 
 ### Session and history
@@ -218,7 +218,7 @@ This prototype UI remains text-first and does not require graphical chart render
 - Obligations scoping matches today’s TUI: for the selected agent, creditor + issued keeps rows whose `creditor_agent_id` is that agent; creditor + received keeps rows whose creditor is that agent and whose debtor is not; debtor + issued keeps rows whose debtor is that agent and whose creditor is not; debtor + received keeps rows whose `debtor_agent_id` is that agent.
 - Pay now, hold and release hold post to `/actions/pay_now`, `/actions/hold` and `/actions/release_hold` with `entity_type` `invoice` and `entity_id` equal to the selected `invoice_id`. A `settlement_demand_id` is shared by many open invoices and does not name one row.
 - The Obligations and Messages agent selectors list vendors, then `MAL`, then Pops, all from the snapshot. The party rules above then apply to the selected id.
-- Drill-through uses the message `invoice_id`. The `settlement_demand_id` is used only when the message names no invoice. When no matching obligation is found, the page stays in Messages and says so. A successful drill-through moves keyboard focus to the Obligations list. After handoff `94`, a closed retained obligation is a match: Obligations switches to `Closed` or `All` as needed and selects that row.
+- Drill-through uses the message `invoice_id`. The `settlement_demand_id` is used only when the message names no invoice. When no matching obligation is found, the page stays in Messages and says so. A successful drill-through moves keyboard focus to the Obligations list. After handoff `94`, a closed retained obligation is a match: Obligations switches to `Closed` or `All` as needed and selects that row. A demand-only message matches as **§In-app links** states.
 - A snapshot field is shown when present and omitted when absent, so the client runs before and after handoff `92`. A key whose value is `null`, undefined or an empty string counts as absent. Zero and `false` are shown. A container row with no `current_balance` shows no balance figure.
 - Rates and cadences are shown as the literal number the snapshot carries.
 - A message timestamp is the tick the message arrived in, with `simulation_date` when present.
@@ -238,8 +238,10 @@ Charts, new filters, compare-by-tick, hierarchical expand/collapse, a dedicated 
 - A filter hides rows. It does not drop them from the client store, and it does not change snapshot totals.
 - Filter options are built from the rows the section currently holds and from the snapshot. No vendor, product, Pop, fee, ledger or container id is written into the client.
 - Every selector filter has an `All` value, which is the default. A `Clear filters` control restores every filter of that view to `All` and clears the text box and the tick bounds.
+- On Obligations, Clear filters resets category, hold, due, the tick bounds and the text box. Status, Agent, Role and Queue stay as they are.
+- On Messages, Clear filters also resets severity, agent and unread.
 - When a selector is not `All`, a row matches only if at least one of the fields named for that filter equals the selected value. A row that carries none of those fields is hidden.
-- A text box matches a case-insensitive substring of the row's visible line and of the payload ids named for that view. An empty text box matches every row.
+- A text box matches a case-insensitive substring of the row's visible line and of the payload ids named for that view. An empty text box matches every row. The client clock stamp at the start of a list line is not part of that match.
 - A tick range is inclusive. An empty bound means no bound on that side. A row with no `tick_id` is hidden when either tick bound is set.
 - The filter bar sits above the list and wraps. Changing a filter refreshes the list at once. A selected row hidden by a filter follows **§Selected-row detail**.
 - Filters apply to the lines the section already holds, including Older blocks. They do not issue a new history query, except the closed-obligation read below.
@@ -293,9 +295,12 @@ Filters:
 - Closed rows are reconstructed from `GET /history/events` with no `product_id`, no client-window tick limit, and event names `invoice_transaction_event` and `settlement_resolution_event`, paged by `next_after_seq` until `next_after_seq` is null. Records are applied in `seq` order. The latest invoice payload and the latest resolution are kept per `invoice_id`.
 - An invoice is open when it is in `obligations[]`. An invoice is closed when it is not open, its latest retained `invoice_transaction_event` is present, and either that event has `payable = false` or a later resolution for that `invoice_id` has `final_status = paid`. A paid resolution with no retained invoice event does not invent a row. An invoice that is still in `obligations[]` stays open even if history is incomplete.
 - Closed rows are not limited to the client history window. They last as long as the server retains the invoice event.
-- The closed-obligation read runs on connect, on reconnect, and when the operator selects `Closed` or `All`. A failed read is logged. Open rows stay visible. The view says that closed obligations could not be read.
+- The closed-obligation read runs on connect, on reconnect, and when the operator selects `Closed` or `All`. While `Closed` or `All` is shown, it also runs after each stream `state_snapshot`, so an invoice that has just left `obligations[]` appears as closed. It also runs when an invoice link or a Messages drill-through does not find its invoice among the held rows. The read is sent only while the stream is live. A late answer does not move an operator who has left the destination. A failed read is logged. Open rows stay visible. The view says that closed obligations could not be read.
+- Between a snapshot and the closed read that follows it, an invoice paid in that tick may be absent from both lists for the length of that request.
 - Closed rows outside retention are not shown. The view states `retained_from_tick`.
-- Pay now, hold and release hold stay disabled on a closed row. A closed row is not held.
+- Pay now, hold and release hold stay disabled on a closed row. A closed row is not held. A closed non-payable row may keep those three buttons, disabled, with the reason.
+- `overdue` applies to a closed row as well: a paid invoice whose due date is earlier than the snapshot date matches `overdue`.
+- A payable invoice that has left `obligations[]` and has no retained paid resolution is neither open nor closed and is listed nowhere.
 - Existing agent, role-side and queue switches still apply to open and closed rows.
 - Further filters: category (`All`, `fee`, `settlement_demand`), hold (`All`, `held`, `not held`), due (`All`, `overdue`, `not overdue`), tick from / tick to on the invoice `tick_id`, and text on invoice id, fee id and settlement demand id.
 - `overdue` means `payment_due_date` is earlier than the snapshot `simulation_date`. A row with no due date is not overdue.
@@ -324,7 +329,7 @@ Filters:
 The web World sub-tabs are Summary, Agents, Pops. There is no separate Controls sub-tab. The TUI keeps Summary, Agents, Pops, Controls.
 
 - Agents keeps the vendor or `MAL` selector and the View A product rows.
-- A product row is selectable. Selecting a product selects that product as the gate target. The target is explicit: no product is selected when the sub-tab opens, and gate buttons stay disabled until a product of the selected vendor is selected. Changing the vendor clears the product selection and the counterparty.
+- A product row is selectable. Selecting a product selects that product as the gate target. The target is explicit: no product is selected at the start of a session, and gate buttons stay disabled until a product of the selected vendor is selected. The selection is kept when the operator leaves World and returns. Changing the vendor clears the product selection and the counterparty. A world reset clears it. Selecting the already selected product does not clear it.
 - The selected product opens a gate panel that names that product. The panel shows the onboarding and transacting flags, Open/Close Onboarding, Open/Close Transacting, the disabled-counterparty list, a counterparty selector, and Disable Tx / Enable Tx. The counterparty starts unselected. `MAL` is not a counterparty. `MAL` itself has no product rows and no gate panel.
 - On a wide page the gate panel sits beside the product list. On a narrow page it sits under the selected product.
 - Gate commands stay disabled while no stream is live.
@@ -343,21 +348,22 @@ Id resolution uses the snapshot only:
 - A vendor id opens Agents with that vendor selected.
 - `mal_id` opens Agents with `MAL` selected.
 - A Pop id opens Pops with that Pop selected.
-- A vendor product id opens Agents with that product's vendor selected and that product selected.
+- A vendor product id opens Agents with that product's vendor selected and that product selected. When two vendors carry the same product id, the first vendor in sort order is opened.
 - A built-in container whose `product_id` equals a Pop id is that Pop. A built-in container whose `product_id` equals `mal_id` is `MAL`.
 - A Books or Accounts product heading still filters Movements by the row's `product_id`, including a built-in Pop or `MAL` container.
 
 #### Books
 
 - A product heading on Ledgers opens Books / Movements with product set to that `product_id`.
-- A ledger row opens Books / Movements with product set to that row's `product_id` and ledger set to that row's `ledger_ref`. The whole row is the link.
+- A ledger row opens Books / Movements with product set to that row's `product_id` and ledger set to that row's `ledger_ref`. The whole row is the link. The Ledgers list text is not selectable for copying. The same text stays copyable from the Movements detail pane.
 - Those movements are the held postings whose source or destination ledger ref is that ledger. Settlements stay hidden while the ledger filter is set.
 
 #### Accounts
 
 - A product heading on Balances opens Accounts / Movements with product set to that `product_id`.
 - A container row opens Accounts / Movements with product set to that row's `product_id` and container set to that row's `container_ref`. When the row carries `pop_id` or `holder_id`, holder is set to that id. When the row carries `claim_ref`, claim is set to that ref. The whole row is the link.
-- If Balances is scoped to one Pop, a container-row link also sets holder to that Pop when the row names no other holder.
+- If Balances is scoped to one Pop, a container-row link also sets holder to that Pop when the row names no other holder. The holder filter then hides every transfer that carries no holder field, so the Movements list can be empty.
+- The Balances list text is not selectable for copying. The same text stays copyable from the Movements detail pane.
 
 #### World
 
@@ -372,7 +378,9 @@ Id resolution uses the snapshot only:
 
 - On Pipeline, Books / Movements, Accounts / Movements, Obligations and Messages, a party id, product id or invoice id in the detail pane is a link.
 - A party id opens that party's World view. A product id opens Agents with that product selected. An invoice id uses the Obligations drill-through already specified, including a closed retained invoice.
+- A detail-pane field is a link when its name is a party, product or invoice id: `agent_id`, `vendor_id`, `pop_id`, `mal_id`, `counterparty_id` and their `*_` forms; `product_id` and `*_product_id`; `invoice_id` and `*_invoice_id`. A `holder_id` resolves as a party or a product. `trigger_id` is not an invoice link. Accounts / Movements therefore has no invoice link from a payment transfer.
 - Messages keeps its existing drill-through from the selected message. The invoice id in the detail pane is the same action.
+- A message that names only a `settlement_demand_id` matches an open invoice of that demand first, then the closed retained invoice of that demand issued last.
 
 ---
 

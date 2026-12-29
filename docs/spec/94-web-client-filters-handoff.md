@@ -1,6 +1,6 @@
 # Web Client Filters and World Layout Handoff
 
-**Status:** Ready for implementation. Owner request 2026-12-28: movement filters, closed obligations, Pipeline / Messages / Logs filters, a merged World / Agents pane, and in-app links from ledger, account and World lines.
+**Status:** Delivered on `web-client` 2026-12-29 (`e88236f`, `b91f2de`). Not merged to `main`. Architect review the same day accepted the delivery. The silent points are ruled in `60-screen-specs.md` §Web client filters and World layout and §In-app links.
 **Binding level:** Process-binding handoff; behavior is governed by ADR-0009 and chapters `12`, `51`, `52`, `60` and `70`.
 
 ## Problem
@@ -60,10 +60,12 @@ Read first:
 
 If the specs conflict, or a criterion cannot be met without a behavior the specs do not describe, stop and return a clarification request that names the chapter and section. Do not resolve it in code.
 
+## Review (2026-12-29)
+
+The delivery on `web-client` meets criteria 1–12. Recorded results: frontend 1221 passed; Python without `tests/test_tui.py` 750 passed; browser audit found no filter or link mismatch. No follow-up implementation is required.
+
+`web-client` was cut from `af38ba1`. `main` has since taken `50e5821`, a spec-only money-storage ruling. Absorb `origin/main` into `web-client` before any merge. Merge remains the owner's call.
+
 ## Prompt for Claude
 
-Implement `docs/spec/94-web-client-filters-handoff.md` on branch `web-client`. Start from current `main`. Read the specs on `origin/main`, including `60-screen-specs.md` §Web client filters and World layout and §In-app links.
-
-Add the filters, the closed-obligation view, the merged World / Agents pane, and the in-app links. Keep totals from the snapshot. Read closed obligations from retained history. Do not change the TUI, the API, or simulation rules.
-
-Commit on `web-client` and push `origin/web-client`. Do not merge to `main`. If a criterion needs behavior these specs do not describe, stop and name the chapter and section.
+Handoff `94` is delivered on `web-client` and accepted. Do not implement further unless the owner asks. Do not merge to `main`. If asked to prepare a merge, first merge `origin/main` into `web-client`, resolve any conflict, and leave the merge of `web-client` into `main` to the owner.

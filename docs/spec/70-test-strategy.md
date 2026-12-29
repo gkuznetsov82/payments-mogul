@@ -14,7 +14,7 @@ What to automate where: economics properties, API contracts, UI smoke.
 - The delivery was built and tested on Node 22.
 - A pytest asserts that `GET /` serves the built UI or the missing-build page, and that existing API routes still answer.
 - The existing Python suite still passes for every test this handoff can affect. This handoff does not edit the TUI. Pre-existing TUI failures that also fail on the handoff's base commit stay outside this handoff.
-- Handoff `94`: frontend tests cover each new filter, Clear filters, closed obligations from history, disabled actions on a closed row, the merged World / Agents gates, and the in-app links from Ledgers, Balances, World and the detail panes. The TUI is unchanged.
+- Handoff `94`: frontend tests cover each new filter, Clear filters, closed obligations from history, disabled actions on a closed row, the merged World / Agents gates, and the in-app links from Ledgers, Balances, World and the detail panes. The TUI is unchanged. Delivered on `web-client` 2026-12-29.
 
 ## Contents (to complete)
 
