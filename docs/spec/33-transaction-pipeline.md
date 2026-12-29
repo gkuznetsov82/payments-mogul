@@ -425,7 +425,7 @@ Not specified in any stage yet:
 - Quantity:
   - `Spend`: authorized count and authorized amount, each multiplied by the channel's `capture_rate`.
   - `Return`: the authorized quantity in full. `capture_rate` does not apply to refunds.
-- The clearing also carries the authorization quantity it closes (`authorized_txn_count`, `authorized_amount`), so the instrument product can release a `Spend` hold in full.
+- The clearing also carries the authorization quantity it closes (`authorized_txn_count`, `authorized_amount`). When the clearing is accepted, the instrument replaces that authorization hold with a hold for the cleared amount. The cleared-amount hold ends when the customer-funds debit of that clearing executes, or when that debit is terminally rejected.
 - It is a synchronous chain inside its own tick. It does not use `routing_completion_mode: asynchronous`; that mechanism is unchanged and unused here.
 - Own ratio of every product for a `clearing` message is `1` when its gates are open and `0` otherwise. No friction and no balance check apply. The path ratio is therefore `0` or `1`.
 - **Path ratio 1:** every product runs its stages with the cleared quantity; for a `Spend`, every product also commits that quantity to its successful counters. The channel closes the open authorization.
@@ -530,7 +530,7 @@ A complete issuer profile authors these asset-transfer rules:
 
 #### Available balance and the approval rule
 
-- **Available balance** of a Pop at an instrument = its balance in the balance container − the amount of its open authorizations.
+- **Available balance** of a Pop at an instrument = its balance in the balance container − the amount of its holds. Holds include open authorizations and the amounts of accepted `Spend` and `Withdraw` instructions whose customer-funds debit has not yet executed.
 - For `authorization` and `financial` messages of a `Spend`, the instrument's own ratio is `(1 − friction) × min(1, available balance / requested amount)`. When the requested amount is zero the second factor is `1`.
 - When the balance alone makes the ratio zero, the reason code is `INSUFFICIENT_BALANCE`.
 - Known limit (**ADR-0005**, open question 7): the balance is one stock per Pop segment. A decline for insufficient balance therefore appears only when the segment's whole available balance falls short of one tick's demand. In reality some customers run dry while others do not, so the real signal is earlier and smoother. A spread of balances within a segment is not modeled.
@@ -621,13 +621,13 @@ Stage 5 replaces the Stage 3 asset transfers that name `ctx.pop.own_funds`, and 
 - `Load`, when the Pop has no custodian: addressed to the rail as `Load` and paid from `pop_cash`. `load_payer` resolves to `ctx.pop`.
 - One rail profile serves both banked and unbanked Pops. `sd_load_pop_to_rail` and `fee_funding_rail_load` trigger on `Load` and on `Load-Funding`. `Load-Funding` is not a reserved outgoing id.
 - A settlement payment whose creditor is an issuer instrument with `correspondent_product` credits that instrument's `settlement_claim_ref` row and the correspondent cash. The credit uses the creditor product of the demand. When the correspondent cannot make that credit, the payment is not `paid`.
-- `Withdraw`: unchanged route. When the issuer pays the rail, cash leaves the correspondent and the settlement claim falls. The customer-funds debit then moves cash from `customer_funds_cash_container` to the correspondent and raises the settlement claim. A successful rail payment to the Pop credits the bank claim when a custodian is bound, and cash otherwise.
+- `Withdraw`: unchanged route. Acceptance of the `Withdraw` holds the accepted amount against available balance. When the issuer pays the rail, cash leaves the correspondent and the settlement claim falls. The customer-funds debit then moves cash from `customer_funds_cash_container` to the correspondent and raises the settlement claim, and the hold ends. A successful rail payment to the Pop credits the bank claim when a custodian is bound, and cash otherwise. While that debit waits, a later `Withdraw` or `Spend` sees the reduced available balance.
 - `sd_mal_absorb` is paid from own funds, claim first, then cash. When the claim pays, the bank instructs the payment.
 - Issuer fee and settlement payments use `source_claim` and instruct the correspondent. The cash leaves the correspondent's books.
 - Customer-funds cash stays at the issuer in `customer_funds_cash_container`. When the rail has paid the issuer, the load credit moves cash from the correspondent to that container, lowers the settlement claim, and raises the customer-funds row. A spend or refund does the reverse. The cardholder-fee sweep moves the settlement claim to the fee claim at the same correspondent; cash stays there.
 - Issuer asset-transfer rules name those claim ends with `source_claim` or `destination_claim` `{custodian_role, claim_ref}`. The holder is the issuer instrument `product_id`. The custodian resolves the row by that holder and `claim_ref`.
 - Path sinks and the stand-in rail keep cash vaults in this delivery.
-- The retry rule of handoff `88` is unchanged: a failed payable is retried in a later round only when its source balance has risen. For a claim, the source balance is the claim the holder can pay from. A claim movement refused because the custodian cannot act is retried on a later tick, and in a later round of the same pass when the custodian can act again.
+- The retry rule of handoff `88` is unchanged: a failed payable is retried in a later round only when its source balance has risen. For a claim, the source balance is the claim the holder can pay from. A claim movement refused because the custodian cannot act is retried on a later tick, and in a later round of the same pass when the custodian can act again. A customer-funds debit that waits for that retry keeps the hold of the `Spend` or `Withdraw` that instructed it.
 - An unpaid banked Load reserves the Pop of the demand, including when the custodian and the rail share a vendor.
 - Non-payment evaluation still runs after the settlement pass. A product debtor pays a penalty with the fee payment policy, which may now be a claim. A Pop debtor pays a penalty from own funds, unreserved claim first, then unreserved cash. The creditor product receives that Pop penalty in the cash container it already uses for fee receipts.
 

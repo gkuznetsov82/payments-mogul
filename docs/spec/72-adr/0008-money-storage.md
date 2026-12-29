@@ -125,6 +125,11 @@ ADR-0007 already parked this topic: money storage, container types, corresponden
 69. **A `CustodianProduct` profile declares a cash container.** A rail that can receive `Load-Funding` triggers `sd_load_pop_to_rail` and `fee_funding_rail_load` on `Load-Funding`.
 70. **`deposit_opening_balances[]` is authored on the custodian product**, beside `pipeline_role_bindings`. A claim opening authored only under `value_container_balances` or `pipeline_role_bindings` is not read.
 
+### Rulings after the delivery review (2026-12-28)
+
+71. **An accepted `Spend` or `Withdraw` reduces available balance until its customer-funds debit executes or is terminally rejected.** The hold is the instruction waiting to be executed. A custodian that cannot act is not a terminal rejection. This delivery has no cancel instruction.
+72. **On a custodian, the counterparty of an issuer claim instruction is the issuer vendor.** `DisableTx` and `EnableTx` name that vendor. The claim row stays keyed by the instrument `product_id`.
+
 ### Out of scope
 
 - Non-payment consequences (ADR-0007).
@@ -157,3 +162,4 @@ None.
 | 3 | Implementation against handoff `92` | Claude | Stopped 2026-12-27: clarification requested. Decisions 37–52 answer it. Handoff `92` remains the implementation contract. |
 | 4 | Claim naming | Project owner | Closed 2026-12-27: custodian names its containers; claim key is holder plus the holder's `claim_ref` (decisions 53–57). |
 | 5 | First implementation review | Architect | Closed 2026-12-28: defects stay defects; silent points ruled as decisions 58–70. Remaining holes closed the same day: opening-claim amount, Pop penalty payment, wire `transfer_ids`, World Builder claim ends. |
+| 6 | Delivery review | Architect | Open 2026-12-28: handoff `92` is not accepted. Owner ruled decisions 71–72. Other review items await a ruling. |

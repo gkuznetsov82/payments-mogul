@@ -388,12 +388,15 @@ Additional behavior:
 
 - `transaction_friction` is drawn and applied on `authorization` and `financial` messages of a `Spend`. It is not applied on `clearing`, nor on any message of a `Return`.
 - A refund authorization is declined only by gates. A closed instrument, or a vendor that is not operational, rejects it.
-- Holds (state) - Per Pop, the total amount of open authorizations on this product.
+- Holds (state) - Per Pop, the amount reserved on this product.
   - An accepted `Spend` authorization adds its authorized amount.
-  - An accepted `Spend` clearing subtracts the authorized amount it closes.
+  - An accepted `Spend` clearing replaces that authorization hold with a hold for the cleared amount. The cleared-amount hold stays until the customer-funds debit of that clearing executes, or until that debit is terminally rejected. A custodian that cannot act is not a terminal rejection: the debit waits and the hold stays.
+  - An accepted `Withdraw` adds its accepted amount. That hold stays until the customer-funds debit of that withdrawal executes, or until that debit is terminally rejected.
+  - A single-message `Spend` that is accepted adds its accepted amount, and that hold stays until the customer-funds debit executes or is terminally rejected.
   - A `Return` opens no hold.
   - The product reports `held_amount` (total over Pops) in its snapshot.
 - Holds are product state. They are not a value container and have no ledger postings.
+- Available balance is the row balance minus that Pop's holds. A waiting debit is an instruction already accepted. The same money cannot fund a later `Spend` or `Withdraw` while that hold stays.
 
 #### `GenericPop`
 
@@ -616,7 +619,7 @@ Additional Stage 5 config:
 - A creditor product may author a non-payment sequence on each fee contract and each settlement-demand contract it issues. An omitted sequence means that contract has no non-payment consequences.
 - `DisableTx(vendor_id, product_id, counterparty_id)` and `EnableTx(vendor_id, product_id, counterparty_id)` are control commands. They change the per-counterparty gate of that product. They do not change `accepting_transact`. They follow the intake-window timing of the other agent commands.
 - While that gate is closed for a counterparty, the product refuses the service it delivers to that counterparty. Other counterparties of the same product continue.
-- On a scheme or processor product, the counterparty of a routed intent is the issuer of `ctx.instrument`. On a funding-rail product, the counterparty of a `Load` or `Load-Funding` is the Pop, and the counterparty of a `Withdraw` leg is the issuer. On an issuer instrument, the counterparty of `Onboard`, `Load` and `Withdraw` is the Pop. On a custodian product, the counterparty of a Pop `Load` or of a Pop claim instruction is the Pop, and the counterparty of an issuer claim instruction is the issuer instrument.
+- On a scheme or processor product, the counterparty of a routed intent is the issuer of `ctx.instrument`. On a funding-rail product, the counterparty of a `Load` or `Load-Funding` is the Pop, and the counterparty of a `Withdraw` leg is the issuer. On an issuer instrument, the counterparty of `Onboard`, `Load` and `Withdraw` is the Pop. On a custodian product, the counterparty of a Pop `Load` or of a Pop claim instruction is the Pop, and the counterparty of an issuer claim instruction is the issuer vendor that owns the instrument. `DisableTx` and `EnableTx` name that vendor. The claim row stays keyed by the instrument `product_id`.
 - If a processor has disabled a past-due issuer, every root that routes through that processor for that issuer is refused, including `Spend`, `Return`, their clearing, and `Onboard`.
 - A refused intent uses reason `COUNTERPARTY_TX_DISABLED`. A dual-message clearing that is refused for that reason stays open and is retried on a later tick, as a clearing stopped by a gate already does.
 - Paying the unpaid aggregate of the originating contract lifts a sequence `disable_tx` for that debtor. That aggregate counts only overdue invoices (spec `33`). `EnableTx` also lifts it. On a later tick, if the `disable_tx` step's time and amount conditions still hold, the sequence closes the gate again.
@@ -653,7 +656,7 @@ Additional Stage 5 config:
 - Ordinary vendor product. Gates: vendor `operational`, product `accepting_transact`, and the per-counterparty gate of ADR-0007.
 - Accepts a Pop `Load`, forwards `Load-Funding` to the instrument's `funding_rail_product`, and pays the rail from that Pop's deposit row. If the claim is short, the Pop pays the remainder from `pop_cash` in the same demand. An unpaid banked `Load` demand reserves that Pop's own funds for the unpaid amount.
 - Holds issuer claims when an issuer binds it as `correspondent_product`. Deposit opening rows are authored on this product, keyed by `holder_id` and `claim_ref`. The custodian cash container pays every claim instruction.
-- A closed, non-operational or counterparty-disabled custodian fails every claim movement, including a payment, an asset-transfer claim end, and a creditor credit. The claim does not change. The failed movement is retried under the existing settlement retry rule.
+- A closed, non-operational or counterparty-disabled custodian fails every claim movement, including a payment, an asset-transfer claim end, and a creditor credit. The claim does not change. The failed movement is retried under the existing settlement retry rule. While a customer-funds debit waits on that retry, the instrument keeps the hold of the `Spend` or `Withdraw` that instructed it.
 - A banked `Load` fails entirely when the bank is closed.
 - The shipped default bank is an ordinary vendor. The engine does not special-case its ids.
 
