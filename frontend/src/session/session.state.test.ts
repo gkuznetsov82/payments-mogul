@@ -201,6 +201,9 @@ describe('criterion 15: current state is the snapshot', () => {
       [
         'amountScaleDp',
         'banner',
+        // Handoff 94: what the closed-obligation read returned from retained
+        // history. It is replaced by each read, never built up from events.
+        'closed',
         'conn',
         'defaultCurrency',
         'historyMaxTicks',
@@ -211,6 +214,8 @@ describe('criterion 15: current state is the snapshot', () => {
         'lastControl',
         'lastTickSummary',
         'lineCap',
+        // Handoff 94: the sentence of a link that led nowhere.
+        'linkNotice',
         'logs',
         'messages',
         'older',

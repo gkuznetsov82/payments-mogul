@@ -1,4 +1,4 @@
-import { memo, useMemo } from 'react'
+import { memo, useEffect, useMemo, useRef } from 'react'
 import { LogSection } from '../components/LogSection'
 import { ScopeSelect } from '../components/ScopeSelect'
 import { SubTabs } from '../components/SubTabs'
@@ -47,10 +47,29 @@ function scopeIds(snap: Snapshot | null, rows: LedgerRow[]): string[] {
 interface Group {
   productId: string
   rows: LedgerRow[]
+  /** One React key per row, in row order; see `rowKeys`. */
+  keys: string[]
 }
 
 function compare(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0
+}
+
+/**
+ * One React key per row, kept by the row when another row appears before it.
+ * A ledger row is a button (spec 60 §In-app links): a key made of the row's
+ * position would rebuild the button under the operator's focus each time a
+ * new ledger sorts above it (spec 60 §Display rules, Stable lists). Rows that
+ * share an identity are told apart by their order among themselves.
+ */
+function rowKeys(rows: LedgerRow[]): string[] {
+  const seen = new Map<string, number>()
+  return rows.map((row) => {
+    const id = `${text(row, 'ledger_ref')}\u0000${text(row, 'path')}`
+    const nth = seen.get(id) ?? 0
+    seen.set(id, nth + 1)
+    return `${id}\u0000${nth}`
+  })
 }
 
 /** Rows of the scope grouped by product, groups and rows in a stable order.
@@ -64,12 +83,12 @@ function groupRows(rows: LedgerRow[], scope: string): Group[] {
     if (list) list.push(row)
     else byProduct.set(id, [row])
   }
-  return [...byProduct.keys()].sort().map((productId) => ({
-    productId,
-    rows: (byProduct.get(productId) ?? [])
+  return [...byProduct.keys()].sort().map((productId) => {
+    const sorted = (byProduct.get(productId) ?? [])
       .slice()
-      .sort((a, b) => compare(text(a, 'path'), text(b, 'path')) || compare(text(a, 'ledger_ref'), text(b, 'ledger_ref'))),
-  }))
+      .sort((a, b) => compare(text(a, 'path'), text(b, 'path')) || compare(text(a, 'ledger_ref'), text(b, 'ledger_ref')))
+    return { productId, rows: sorted, keys: rowKeys(sorted) }
+  })
 }
 
 interface TableProps {
@@ -77,55 +96,100 @@ interface TableProps {
   dp: number
 }
 
+/** One ledger line: path, ref, posting count, net. The cells sit on the
+ *  columns of the list's grid, so a line that is a link keeps its layout. */
+function LedgerCells({ row, dp }: { row: LedgerRow; dp: number }) {
+  return (
+    <>
+      <span className="whitespace-pre pl-4" data-cell="path">
+        {text(row, 'path')}
+      </span>{' '}
+      <span className="tone-muted whitespace-pre" data-cell="ledger_ref">
+        {text(row, 'ledger_ref')}
+      </span>{' '}
+      <span className="whitespace-pre text-right" data-cell="posting_count">
+        {has(row, 'posting_count') ? fmtCount(row.posting_count) : ''}
+      </span>{' '}
+      <span className="whitespace-pre text-right" data-cell="net_amount">
+        {has(row, 'net_amount') ? fmtAmount(row.net_amount, dp, typeof row.currency === 'string' ? row.currency : undefined) : ''}
+      </span>
+    </>
+  )
+}
+
+/** Every line spans the four columns of the list and lays its cells on them. */
+const LINE = 'col-span-full grid grid-cols-subgrid px-2'
+
 /**
  * The ledger hierarchy of View C: product, then ledger path. Memoized so it is
  * rebuilt once per snapshot or scope change, not once per stream event
  * (spec 60 §Display rules, Once per tick). Paths and ids are text nodes, so
  * brackets in them are shown literally.
+ *
+ * A product heading and a ledger row are in-app links to Books / Movements
+ * (spec 60 §In-app links, Books). The whole row is one button, so it holds no
+ * other control and Tab and Enter reach it.
  */
 const LedgerTable = memo(function LedgerTable({ groups, dp }: TableProps) {
+  const session = useSession()
   return (
-    <table className="w-max min-w-full border-collapse text-xs">
-      <thead>
-        <tr className="tone-muted text-left">
-          <th scope="col" className="pr-4 font-normal">
-            Path
-          </th>
-          <th scope="col" className="pr-4 font-normal">
-            Ledger ref
-          </th>
-          <th scope="col" className="pr-4 text-right font-normal">
-            Postings
-          </th>
-          <th scope="col" className="text-right font-normal">
-            Net
-          </th>
-        </tr>
-      </thead>
+    <div className="grid w-max min-w-full grid-cols-[minmax(max-content,1fr)_max-content_max-content_max-content] gap-x-4 text-xs">
+      <div className={`${LINE} tone-muted`} data-testid="ledger-columns">
+        <span>Path</span>
+        <span>Ledger ref</span>
+        <span className="text-right">Postings</span>
+        <span className="text-right">Net</span>
+      </div>
       {groups.map((group) => (
-        <tbody key={group.productId} data-testid="ledger-group">
-          <tr>
-            <th colSpan={4} scope="rowgroup" className="tone-accent pt-2 text-left font-bold" data-testid="ledger-group-heading">
-              {group.productId || '(no product id)'}
-            </th>
-          </tr>
-          {group.rows.map((row, index) => (
-            <tr key={`${text(row, 'ledger_ref')}\u0000${text(row, 'path')}\u0000${index}`} data-testid="ledger-row">
-              <td className="whitespace-pre pl-4 pr-4">{text(row, 'path')}</td>
-              <td className="tone-muted whitespace-pre pr-4">{text(row, 'ledger_ref')}</td>
-              <td className="whitespace-pre pr-4 text-right">
-                {has(row, 'posting_count') ? fmtCount(row.posting_count) : ''}
-              </td>
-              <td className="whitespace-pre text-right">
-                {has(row, 'net_amount')
-                  ? fmtAmount(row.net_amount, dp, typeof row.currency === 'string' ? row.currency : undefined)
-                  : ''}
-              </td>
-            </tr>
-          ))}
-        </tbody>
+        <section
+          key={group.productId}
+          aria-label={`Ledgers of ${group.productId || '(no product id)'}`}
+          className="col-span-full grid grid-cols-subgrid"
+          data-testid="ledger-group"
+        >
+          <h3 className="tone-accent col-span-full m-0 px-2 pt-2 text-xs font-bold" data-testid="ledger-group-heading">
+            {group.productId ? (
+              <button
+                type="button"
+                className="link"
+                title="Open the movements of this product"
+                onClick={() => session.openBooksMovements({ product: group.productId })}
+              >
+                {group.productId}
+              </button>
+            ) : (
+              '(no product id)'
+            )}
+          </h3>
+          <ul className="col-span-full m-0 grid list-none grid-cols-subgrid p-0">
+            {group.rows.map((row, index) => {
+              const product = text(row, 'product_id') || undefined
+              // A row with no `ledger_ref` links by product only.
+              const ledger = text(row, 'ledger_ref') || undefined
+              return (
+                <li key={group.keys[index]} className="col-span-full grid grid-cols-subgrid" data-testid="ledger-row">
+                  {product !== undefined || ledger !== undefined ? (
+                    <button
+                      type="button"
+                      className={`${LINE} cursor-pointer border-0 bg-transparent py-0 text-left hover:bg-[var(--color-border)]`}
+                      title="Open the movements of this ledger"
+                      onClick={() => session.openBooksMovements({ product, ledger })}
+                    >
+                      <LedgerCells row={row} dp={dp} />
+                    </button>
+                  ) : (
+                    // Nothing to filter Movements by: the line is not a link.
+                    <div className={LINE}>
+                      <LedgerCells row={row} dp={dp} />
+                    </div>
+                  )}
+                </li>
+              )
+            })}
+          </ul>
+        </section>
       ))}
-    </table>
+    </div>
   )
 })
 
@@ -149,6 +213,13 @@ function Ledgers() {
   const [scope] = useScope(SCOPE_KEY, options, ids.length ? ids[0] : SCOPE_ALL)
   const groups = useMemo(() => groupRows(rows, scope), [rows, scope])
 
+  // An in-app link that lands on Ledgers moves keyboard focus to the totals
+  // (spec 60 §In-app links). The request is taken once.
+  const regionRef = useRef<HTMLElement | null>(null)
+  useEffect(() => {
+    if (session.consumeFocus('books-ledgers')) regionRef.current?.focus()
+  })
+
   let empty: string | null = null
   if (!rows.length) empty = '(no postings yet)'
   else if (!groups.length) empty = `(no postings for ${scope})`
@@ -158,10 +229,17 @@ function Ledgers() {
       <div className="flex flex-wrap items-center gap-3">
         <ScopeSelect label="Product" value={scope} options={options} onChange={(value) => session.setScope(SCOPE_KEY, value)} />
         <span className="tone-muted text-xs" data-testid="ledgers-note">
-          Running totals since tick 0, from the snapshot. Not limited by the history window.
+          Running totals since tick 0, from the snapshot. Not limited by the history window. A product heading or a
+          ledger row opens its movements.
         </span>
       </div>
-      <section role="region" aria-label="Ledger totals" tabIndex={0} className="panel min-h-32 flex-1 overflow-auto p-2">
+      <section
+        ref={regionRef}
+        role="region"
+        aria-label="Ledger totals"
+        tabIndex={0}
+        className="panel min-h-32 flex-1 overflow-auto p-2"
+      >
         {empty !== null ? <p className="tone-muted m-0 text-xs">{empty}</p> : <LedgerTable groups={groups} dp={state.amountScaleDp} />}
       </section>
     </div>
@@ -171,9 +249,9 @@ function Ledgers() {
 /**
  * Books (spec 60 View C, §Sub-tabs): Ledgers shows the snapshot's ledger
  * totals; Movements is the windowed list of `posting_entry_event` and
- * `settlement_resolution_event` with Older / Live and the detail pane, and has
- * no scope selector. The active sub-tab lives in the session store, so it
- * survives leaving the section and clears on a world reset.
+ * `settlement_resolution_event` with Older / Live, the movement filters of
+ * handoff 94 and the detail pane. The active sub-tab lives in the session
+ * store, so it survives leaving the section and clears on a world reset.
  */
 export function Books() {
   const session = useSession()
@@ -182,7 +260,7 @@ export function Books() {
     <div className="flex h-full min-h-0 flex-col gap-2">
       <SubTabs label="Books sub-tabs" tabs={TABS} active={tab} onChange={(id) => session.setSubtab('books', id)} />
       <div role="tabpanel" aria-label={TAB_LABELS[tab]} className="min-h-0 flex-1">
-        {tab === 'ledgers' ? <Ledgers /> : <LogSection log="books" label="Books movements" />}
+        {tab === 'ledgers' ? <Ledgers /> : <LogSection log="books" label="Books movements" filterView="books" focusTarget="books-movements" links />}
       </div>
     </div>
   )

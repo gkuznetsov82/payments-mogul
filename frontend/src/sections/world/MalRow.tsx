@@ -1,10 +1,12 @@
+import { IdLink } from '../../components/IdLink'
 import type { MalSnap } from '../../types'
 import { AmountField, Block, CountAmountField, Field, Fields, TextField } from './fields'
 
 /**
  * The `MAL` (Market At Large) row (spec 60 §View A additions, Stages 4–5):
  * shown apart from the vendor roster, with its absorbed spend and its sink
- * balance. It has no gates and no drill-down, so it renders no control.
+ * balance. It has no gates, no product rows and no product jump. Its id is a
+ * party link to its Agents row (spec 60 §In-app links, World).
  */
 export function MalRow({ mal }: { mal: MalSnap }) {
   // Label and id are world config (`world.mal`), so the heading is built from
@@ -16,7 +18,11 @@ export function MalRow({ mal }: { mal: MalSnap }) {
     <Block title={title} label="Market At Large row">
       <Fields>
         <TextField label="label" record={mal} field="mal_label" />
-        <TextField label="id" record={mal} field="mal_id" />
+        {id !== null && (
+          <Field label="id">
+            <IdLink id={id} kind="party" />
+          </Field>
+        )}
         <Field label="role">terminal sink, no gates</Field>
         <CountAmountField label="absorbed" record={mal} count="absorbed_txn_count" amount="absorbed_amount" />
         <CountAmountField

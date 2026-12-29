@@ -13,11 +13,13 @@ interface Props {
  *  (spec 60 §Scope selectors). */
 export function ScopeSelect({ label, value, options, onChange, disabled }: Props) {
   return (
-    <label className="flex items-center gap-2">
+    // A select is as wide as its longest option, and options carry the world's
+    // labels and ids: it must shrink inside a narrow container, not run past it.
+    <label className="flex max-w-full min-w-0 items-center gap-2">
       <span className="tone-muted">{label}</span>
       <select
         aria-label={label}
-        className="select"
+        className="select min-w-0"
         value={value}
         disabled={disabled}
         onChange={(ev) => onChange(ev.target.value)}

@@ -342,7 +342,7 @@ describe('review follow-up 1: commands are enabled only while the stream is live
     session.select('obligation', 'inv_sd_1')
     const [message] = session.getState().messages
     session.markRead(message.id)
-    expect(session.drillToObligation(message.id)).toBe(true)
+    expect(await session.drillToObligation(message.id)).toBe(true)
 
     const st = session.getState()
     expect(st.ui.section).toBe('obligations')
@@ -460,7 +460,7 @@ describe('review follow-up 2: the focus request of a drill-through', () => {
 
   it('a successful drill-through sets one, and it is taken exactly once', async () => {
     const { session, ids } = await withMessages()
-    expect(session.drillToObligation(ids[0])).toBe(true)
+    expect(await session.drillToObligation(ids[0])).toBe(true)
     expect(session.getState().ui.section).toBe('obligations')
     expect(session.consumeFocus('obligations')).toBe(true)
     expect(session.consumeFocus('obligations')).toBe(false)
@@ -470,11 +470,11 @@ describe('review follow-up 2: the focus request of a drill-through', () => {
 
   it('each successful drill-through sets a new one, by invoice id and by demand id', async () => {
     const { session, ids } = await withMessages()
-    expect(session.drillToObligation(ids[0])).toBe(true)
+    expect(await session.drillToObligation(ids[0])).toBe(true)
     expect(session.consumeFocus('obligations')).toBe(true)
 
     session.setSection('messages')
-    expect(session.drillToObligation(ids[1])).toBe(true)
+    expect(await session.drillToObligation(ids[1])).toBe(true)
     expect(session.getState().ui.selected.obligation).toBe('inv_sd_1')
     expect(session.consumeFocus('obligations')).toBe(true)
     expect(session.consumeFocus('obligations')).toBe(false)
@@ -483,10 +483,11 @@ describe('review follow-up 2: the focus request of a drill-through', () => {
 
   it('a drill-through that misses sets none and stays in Messages', async () => {
     const { session, ids } = await withMessages()
-    // No correlation id, an invoice that is not open, a message not held.
-    expect(session.drillToObligation(ids[2])).toBe(false)
-    expect(session.drillToObligation(ids[3])).toBe(false)
-    expect(session.drillToObligation(987_654)).toBe(false)
+    // No correlation id, an invoice that is neither open nor a closed
+    // obligation of retained history, a message not held.
+    expect(await session.drillToObligation(ids[2])).toBe(false)
+    expect(await session.drillToObligation(ids[3])).toBe(false)
+    expect(await session.drillToObligation(987_654)).toBe(false)
     expect(session.getState().ui.section).toBe('messages')
     expect(session.consumeFocus('obligations')).toBe(false)
 
@@ -498,7 +499,7 @@ describe('review follow-up 2: the focus request of a drill-through', () => {
 
   it('taking it changes no state and sends nothing', async () => {
     const { server, session, ids } = await withMessages()
-    session.drillToObligation(ids[0])
+    await session.drillToObligation(ids[0])
     const state = session.getState()
     const calls = server.calls.length
     expect(session.consumeFocus('obligations')).toBe(true)
@@ -511,7 +512,7 @@ describe('review follow-up 2: the focus request of a drill-through', () => {
     // Drill-through, then away and back by the section keys: opening
     // Obligations by key 5 must not move keyboard focus.
     const { session, ids } = await withMessages()
-    expect(session.drillToObligation(ids[0])).toBe(true)
+    expect(await session.drillToObligation(ids[0])).toBe(true)
     session.setSection('world')
     session.setSection('obligations')
     expect(session.consumeFocus('obligations')).toBe(false)
@@ -520,7 +521,7 @@ describe('review follow-up 2: the focus request of a drill-through', () => {
 
   it('a request nobody took does not survive a world reset', async () => {
     const { session, es, ids } = await withMessages()
-    expect(session.drillToObligation(ids[0])).toBe(true)
+    expect(await session.drillToObligation(ids[0])).toBe(true)
     const resets = session.getState().resetCount
 
     es.emit({

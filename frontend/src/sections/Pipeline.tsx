@@ -6,7 +6,13 @@ import { LogSection } from '../components/LogSection'
  * An intent line carries its `root_intent_id`, so an original intent and its
  * routed derivatives show the shared id. The selected line shows the full
  * payload.
+ *
+ * Handoff 94 (spec 60 §Web client filters and World layout, Pipeline; §In-app
+ * links): the list is filtered by product, counterparty, kind, root kind,
+ * message kind, category, status, root intent, tick range and text; a product
+ * jump from World / Agents lands here with product set; party, product and
+ * invoice ids of the detail pane are links.
  */
 export function Pipeline() {
-  return <LogSection log="pipeline" label="Pipeline events" />
+  return <LogSection log="pipeline" label="Pipeline events" filterView="pipeline" focusTarget="pipeline" links />
 }

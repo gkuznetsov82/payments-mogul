@@ -11,9 +11,11 @@ export const SECTIONS: readonly { id: SectionId; label: string }[] = [
   { id: 'logs', label: 'Logs' },
 ]
 
-/** Sub-tabs in order (spec 60 §Sub-tabs). */
+/** Sub-tabs in order (spec 60 §Sub-tabs). The web World has three: the gates
+ *  live on the selected product of Agents (spec 60 §World / Agents on the web
+ *  client), so there is no Controls sub-tab. */
 export const SUBTABS = {
-  world: ['summary', 'agents', 'pops', 'controls'],
+  world: ['summary', 'agents', 'pops'],
   books: ['ledgers', 'movements'],
   accounts: ['balances', 'movements'],
 } as const

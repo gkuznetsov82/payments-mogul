@@ -1,15 +1,24 @@
-import { useMemo } from 'react'
+import { useEffect, useMemo, useRef } from 'react'
+import { matchRow, readFilters } from '../filters'
+import type { FilterView } from '../filters'
 import { LOG_TITLES, NO_EVENT_PAYLOAD } from '../format'
 import { useSession, useSessionState } from '../session/context'
 import { olderState } from '../session/session'
-import type { LogId } from '../types'
+import type { FocusTarget, LogId } from '../types'
 import { DetailPane } from './DetailPane'
+import { FilterBar } from './FilterBar'
 import { SelectList } from './SelectList'
 
 interface Props {
   log: LogId
   /** Accessible name of the list, e.g. "Pipeline events". */
   label: string
+  /** The view's filters (handoff 94). Each windowed list has one. */
+  filterView: FilterView
+  /** An in-app link that lands here moves keyboard focus to the list. */
+  focusTarget?: FocusTarget
+  /** Party, product and invoice ids of the detail pane are links. */
+  links?: boolean
 }
 
 /**
@@ -17,7 +26,7 @@ interface Props {
  * (spec 60 §TUI history window, Stage 3; §Selected-row detail). Used by
  * Pipeline, Books / Movements, Accounts / Movements and Logs.
  */
-export function LogSection({ log, label }: Props) {
+export function LogSection({ log, label, filterView, focusTarget, links }: Props) {
   const session = useSession()
   const state = useSessionState()
   const entries = state.logs[log]
@@ -26,11 +35,26 @@ export function LogSection({ log, label }: Props) {
   const busy = state.older[log].busy
   const title = LOG_TITLES[log]
 
-  const items = useMemo(
-    () => entries.map((e) => ({ key: e.id, text: `${e.ts} ${e.text}`, tone: e.tone })),
-    [entries],
+  // Filters hide rows of the list the session holds, Older blocks included.
+  // They never query the server and never change what is held (spec 60
+  // §Web client filters and World layout, Filter rules).
+  // Kept until a scope value changes, so a render caused by anything else
+  // (a snapshot, a countdown) does not match every held line again.
+  const scope = state.ui.scope
+  const filters = useMemo(() => readFilters(scope, filterView), [scope, filterView])
+  const shown = useMemo(
+    () => (filters.active ? entries.filter((e) => matchRow(filterView, e, filters)) : entries),
+    [entries, filterView, filters],
   )
-  const selected = selectedId === null ? undefined : entries.find((e) => e.id === selectedId)
+  const items = useMemo(() => shown.map((e) => ({ key: e.id, text: `${e.ts} ${e.text}`, tone: e.tone })), [shown])
+  // A selected row hidden by a filter shows as no selection; the stored
+  // selection returns when the row is shown again (spec 60 §Selected-row detail).
+  const selected = selectedId === null ? undefined : shown.find((e) => e.id === selectedId)
+
+  const listRef = useRef<HTMLDivElement | null>(null)
+  useEffect(() => {
+    if (focusTarget && session.consumeFocus(focusTarget)) listRef.current?.focus()
+  })
 
   return (
     <div className="flex h-full min-h-0 flex-col gap-2">
@@ -59,20 +83,28 @@ export function LogSection({ log, label }: Props) {
       <p className="tone-muted m-0 text-xs" data-testid={`window-note-${log}`}>
         {title} holds the last {state.historyTicks} ticks, at most {state.lineCap} lines; older entries are not held.
       </p>
+      <FilterBar view={filterView} rows={entries} label={`${title} filters`} />
+      {filters.active && (
+        <p className="tone-muted m-0 text-xs" data-testid={`filter-note-${log}`}>
+          Filters show {shown.length} of {entries.length} held lines. Totals are not affected.
+        </p>
+      )}
       <div className="grid min-h-0 flex-1 grid-rows-[minmax(0,3fr)_minmax(0,2fr)] gap-2">
         <SelectList
           label={label}
           items={items}
-          selectedKey={selectedId}
+          selectedKey={selected ? selected.id : null}
           onSelect={(id) => session.select(log, id)}
-          placeholder="(no lines in the window)"
+          placeholder={entries.length && filters.active ? '(no held line matches the filters)' : '(no lines in the window)'}
           followEnd
+          listRef={listRef}
         />
         <DetailPane
           label={`${title} detail`}
           title={selected ? (selected.event ?? selected.text) : null}
           record={selected?.event ? selected.data : undefined}
           notice={selected && !selected.event ? NO_EVENT_PAYLOAD : undefined}
+          links={links}
         />
       </div>
     </div>

@@ -951,7 +951,7 @@ describe('messages (store side of criterion 12)', () => {
   })
 
   it('drill-through selects the obligation of the invoice_id and opens Obligations', async () => {
-    const { session } = await withMessages()
+    const { server, session } = await withMessages()
     session.setSection('messages')
     // Obligations was left on filters that would hide the row.
     session.setScope('obligationsAgent', 'v_issuer')
@@ -959,10 +959,16 @@ describe('messages (store side of criterion 12)', () => {
     session.setScope('obligationsQueue', 'received')
     session.setScope('booksProduct', 'p_card')
     const entry = session.getState().messages[0]
-    expect(session.drillToObligation(entry.id)).toBe(true)
+    const calls = server.calls.length
+    const going = session.drillToObligation(entry.id)
+    // An open obligation is in the snapshot: the page moves at once, before
+    // the promise settles, and nothing is requested.
     const st = session.getState()
     expect(st.ui.section).toBe('obligations')
     expect(st.ui.selected.obligation).toBe('inv_fee_1')
+    expect(await going).toBe(true)
+    expect(server.calls).toHaveLength(calls)
+    expect(session.getState()).toBe(st)
     // The Obligations filters move to the creditor the snapshot gives for
     // that obligation, so the selected row is in the list. Other scopes stay.
     const creditor = st.snapshot?.obligations?.find((o) => o.invoice_id === 'inv_fee_1')?.creditor_agent_id
@@ -981,7 +987,7 @@ describe('messages (store side of criterion 12)', () => {
     session.setSection('messages')
     const entry = session.getState().messages[1]
     expect(entry.message.invoice_id).toBeUndefined()
-    expect(session.drillToObligation(entry.id)).toBe(true)
+    expect(await session.drillToObligation(entry.id)).toBe(true)
     expect(session.getState().ui.section).toBe('obligations')
     expect(session.getState().ui.selected.obligation).toBe('inv_sd_1')
     session.stop()
@@ -994,28 +1000,33 @@ describe('messages (store side of criterion 12)', () => {
     await settle()
     const [, demandOnly, , both, closed] = session.getState().messages
     // The invoice the message names is selected, not the invoice of its demand.
-    expect(session.drillToObligation(both.id)).toBe(true)
+    expect(await session.drillToObligation(both.id)).toBe(true)
     expect(session.getState().ui.selected.obligation).toBe('inv_fee_1')
 
-    // `inv_closed` is not an open obligation. `inv_sd_1` is open and shares the
-    // demand id, but it is another invoice: nothing is selected.
+    // `inv_closed` is not an open obligation, and retained history does not
+    // hold it. `inv_sd_1` is open and shares the demand id, but it is another
+    // invoice: nothing is selected.
     session.setSection('messages')
     session.select('obligation', null)
     const calls = server.calls.length
     expect(session.getState().snapshot?.obligations?.some((o) => o.settlement_demand_id === 'sd_clearing')).toBe(true)
-    expect(session.drillToObligation(closed.id)).toBe(false)
+    expect(await session.drillToObligation(closed.id)).toBe(false)
     const st = session.getState()
     expect(st.ui.section).toBe('messages')
     expect(st.ui.selected.obligation).toBeNull()
-    const notice = st.logs.logs.find((e) => e.event === null && /no open obligation/.test(e.text))
+    const notice = st.logs.logs.find((e) => e.event === null && /no obligation matches/.test(e.text))
     expect(notice?.text).toMatch(/closed-invoice/)
     expect(notice?.text).toMatch(/inv_closed/)
     expect(notice?.text).not.toMatch(/sd_clearing/)
-    expect(server.calls).toHaveLength(calls)
+    // Handoff 94: the invoice was not among the rows held, so the closed
+    // obligations were read once from history before the answer. Nothing else
+    // was sent.
+    expect(server.calls.slice(calls).map((c) => `${c.method} ${c.path}`)).toEqual(['GET /history/events'])
+    expect(server.calls[calls].query.getAll('event')).toEqual(['invoice_transaction_event', 'settlement_resolution_event'])
 
     // A message that names only the demand still selects its open invoice.
     expect(demandOnly.message.invoice_id).toBeUndefined()
-    expect(session.drillToObligation(demandOnly.id)).toBe(true)
+    expect(await session.drillToObligation(demandOnly.id)).toBe(true)
     expect(session.getState().ui.selected.obligation).toBe('inv_sd_1')
     session.stop()
   })
@@ -1026,7 +1037,7 @@ describe('messages (store side of criterion 12)', () => {
     await settle()
     const entry = session.getState().messages[3]
     expect(entry.message.invoice_id).toBeUndefined()
-    expect(session.drillToObligation(entry.id)).toBe(true)
+    expect(await session.drillToObligation(entry.id)).toBe(true)
     expect(session.getState().ui.selected.obligation).toBe('inv_fee_1')
     session.stop()
   })
@@ -1040,19 +1051,24 @@ describe('messages (store side of criterion 12)', () => {
     const calls = server.calls.length
     const [, , none, gone] = session.getState().messages
 
-    // No correlation id at all.
-    expect(session.drillToObligation(none.id)).toBe(false)
-    // A correlation id that is not an open obligation.
-    expect(session.drillToObligation(gone.id)).toBe(false)
+    // No correlation id at all: there is nothing to look for, nothing is read.
+    expect(await session.drillToObligation(none.id)).toBe(false)
+    expect(server.calls).toHaveLength(calls)
+    expect(notices(session).some((t) => /^message m-fill-5: no obligation matches \(no correlation id\)/.test(t))).toBe(true)
+    // A correlation id that is neither an open obligation nor a closed one
+    // of retained history.
+    expect(await session.drillToObligation(gone.id)).toBe(false)
     // A message the client does not hold.
-    expect(session.drillToObligation(123_456)).toBe(false)
+    expect(await session.drillToObligation(123_456)).toBe(false)
 
     const st = session.getState()
     expect(st.ui.section).toBe('messages')
     expect(st.ui.selected.obligation).toBe('inv_sd_1')
-    expect(notices(session).some((t) => /no open obligation/.test(t) && /inv_closed/.test(t))).toBe(true)
-    // Drill-through is navigation: it sends nothing.
-    expect(server.calls).toHaveLength(calls)
+    expect(notices(session).some((t) => /^message gone: no obligation matches inv_closed: /.test(t))).toBe(true)
+    // Drill-through is navigation. Handoff 94 adds one read: the closed
+    // obligations, when the invoice is not among the rows held. No command.
+    expect(server.calls.slice(calls).map((c) => `${c.method} ${c.path}`)).toEqual(['GET /history/events'])
+    expect(posts(server)).toHaveLength(0)
     session.stop()
   })
 })

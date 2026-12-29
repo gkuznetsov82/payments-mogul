@@ -166,6 +166,49 @@ export interface MessageEntry {
   message: Message
 }
 
+/** What retained history holds for one `invoice_id` (spec 60 §Web client
+ *  filters and World layout, Obligations). */
+export interface InvoiceHistory {
+  invoice: Payload
+  /** `seq` of the latest retained `invoice_transaction_event`. */
+  invoiceSeq: number
+  /** Latest retained `settlement_resolution_event`, or null. */
+  resolution: Payload | null
+  /** `seq` of the latest retained resolution with `final_status = paid`; 0 when none. */
+  paidSeq: number
+}
+
+export interface ClosedObligations {
+  /**
+   * `none`: not read yet in this world. `loading`: a read is in flight; the
+   * entries of the last read stay in `records` meanwhile. `ok`: `records` is
+   * what the server retained at the last read. `failed`: the last read
+   * failed; `error` says why, and the entries read before it stay. The read
+   * that follows a tick while the last one is `ok` leaves `ok` as it is, so
+   * the view does not change once per tick.
+   */
+  status: 'none' | 'loading' | 'ok' | 'failed'
+  /** One entry per invoice whose invoice event is retained, open or closed,
+   *  in issue order. `closedObligations()` picks the closed ones. */
+  records: InvoiceHistory[]
+  /** `retained_from_tick` of the last successful read; null before one, and
+   *  when the server's store was empty. */
+  retainedFromTick: number | null
+  /** Reason of the last failed read; null after a read that succeeded. */
+  error: string | null
+}
+
+/** Where an in-app link asks keyboard focus to land (spec 60 §In-app links). */
+export type FocusTarget =
+  | 'obligations'
+  | 'pipeline'
+  | 'books-movements'
+  | 'books-ledgers'
+  | 'accounts-movements'
+  | 'accounts-balances'
+  | 'world-agents'
+  | 'world-pops'
+
 export type ConnState =
   | 'idle' // nothing attempted yet
   | 'connecting' // an attempt is in progress
@@ -206,7 +249,9 @@ export interface OlderInfo {
   busy: boolean
 }
 
-export type WorldTab = 'summary' | 'agents' | 'pops' | 'controls'
+/** Web World sub-tabs (spec 60 §Web client filters and World layout): the
+ *  gates live on the selected product of Agents; there is no Controls tab. */
+export type WorldTab = 'summary' | 'agents' | 'pops'
 export type BooksTab = 'ledgers' | 'movements'
 export type AccountsTab = 'balances' | 'movements'
 
@@ -260,6 +305,10 @@ export interface SessionState {
   retainedFromTick: number | null
   lastCommittedTick: number | null
   messages: MessageEntry[]
+  /** Closed obligations as read from retained history (handoff 94). */
+  closed: ClosedObligations
+  /** Says why an in-app link did not navigate; null when there is nothing to say. */
+  linkNotice: string | null
   ui: UiState
   /** Rises by one on every world reset. */
   resetCount: number

@@ -1,7 +1,9 @@
 // Handoff 93 criteria 17 and 18 for the shell: the section switcher, the
 // keys, keyboard reach, the order of the page and the web tokens (spec 60
 // §Web client "Shell", §Sub-tabs; spec 12 §Keyboard and focus behavior;
-// spec 62 §Web client tokens).
+// spec 62 §Web client tokens). Handoff 94: the three web World sub-tabs, the
+// keys while a filter has focus, and the notice of a link that did not
+// navigate (spec 60 §World / Agents on the web client, §In-app links).
 
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
@@ -212,14 +214,17 @@ describe('App shell: sections and keys (criterion 18)', () => {
     const left = '{Shift>}{ArrowLeft}{/Shift}'
 
     expect(subtab()).toEqual({ world: 'summary', books: 'ledgers', accounts: 'balances' })
-    for (const expected of ['agents', 'pops', 'controls']) {
+    // The web World sub-tabs are Summary, Agents, Pops (spec 60 §World /
+    // Agents on the web client): there is no Controls sub-tab to step to.
+    expect(SUBTABS.world).toEqual(['summary', 'agents', 'pops'])
+    for (const expected of ['agents', 'pops']) {
       await user.keyboard(right)
       await waitFor(() => expect(subtab().world).toBe(expected))
       expectSubtabBarAgrees('world', expected)
     }
     await user.keyboard(left)
-    await waitFor(() => expect(subtab().world).toBe('pops'))
-    expectSubtabBarAgrees('world', 'pops')
+    await waitFor(() => expect(subtab().world).toBe('agents'))
+    expectSubtabBarAgrees('world', 'agents')
     // Only the active section moved.
     expect(subtab().books).toBe('ledgers')
     expect(subtab().accounts).toBe('balances')
@@ -242,8 +247,8 @@ describe('App shell: sections and keys (criterion 18)', () => {
     // The sub-tab is kept for the session: returning shows the same one.
     await user.keyboard('1')
     await settle()
-    expect(subtab().world).toBe('pops')
-    expectSubtabBarAgrees('world', 'pops')
+    expect(subtab().world).toBe('agents')
+    expectSubtabBarAgrees('world', 'agents')
     session.stop()
   })
 
@@ -316,13 +321,287 @@ describe('App shell: sections and keys (criterion 18)', () => {
     session.stop()
   })
 
-  it('wraps the sub-tab step at either end, as the TUI does', async () => {
+  it('wraps the sub-tab step at either end, over the three World sub-tabs', async () => {
     const user = userEvent.setup()
     const { session } = await openApp()
-    await user.keyboard('{Shift>}{ArrowLeft}{/Shift}')
-    await waitFor(() => expect(session.getState().ui.subtab.world).toBe('controls'))
-    await user.keyboard('{Shift>}{ArrowRight}{/Shift}')
-    await waitFor(() => expect(session.getState().ui.subtab.world).toBe('summary'))
+    const right = '{Shift>}{ArrowRight}{/Shift}'
+    const left = '{Shift>}{ArrowLeft}{/Shift}'
+    const world = () => session.getState().ui.subtab.world
+
+    // Left from the first sub-tab lands on the last one, which is Pops.
+    await user.keyboard(left)
+    await waitFor(() => expect(world()).toBe('pops'))
+    expectSubtabBarAgrees('world', 'pops')
+    expect(within(within(content()).getAllByRole('tablist')[0]).getAllByRole('tab').map((tab) => tab.textContent)).toEqual([
+      'Summary',
+      'Agents',
+      'Pops',
+    ])
+    // Right from the last one lands on the first.
+    await user.keyboard(right)
+    await waitFor(() => expect(world()).toBe('summary'))
+
+    // A full turn each way visits the three and returns.
+    const seen: string[] = []
+    for (let i = 0; i < 3; i++) {
+      await user.keyboard(right)
+      seen.push(world())
+    }
+    expect(seen).toEqual(['agents', 'pops', 'summary'])
+    seen.length = 0
+    for (let i = 0; i < 3; i++) {
+      await user.keyboard(left)
+      seen.push(world())
+    }
+    expect(seen).toEqual(['pops', 'agents', 'summary'])
+
+    // Books and Accounts wrap over their two.
+    await user.keyboard('3')
+    await user.keyboard(left)
+    await waitFor(() => expect(session.getState().ui.subtab.books).toBe('movements'))
+    await user.keyboard(left)
+    await waitFor(() => expect(session.getState().ui.subtab.books).toBe('ledgers'))
+    session.stop()
+  })
+
+  it('names the keys in the footer, and when they are off', async () => {
+    const { session } = await openApp()
+    const footer = screen.getByRole('contentinfo')
+    expect(footer).toHaveTextContent('1–7 sections')
+    expect(footer).toHaveTextContent('Shift+←/→ sub-tabs')
+    expect(footer).toHaveTextContent('Enter opens a focused link')
+    expect(footer).toHaveTextContent('off while a selector or a filter box has focus')
+    session.stop()
+  })
+})
+
+// Handoff 94. Spec 60 §Web client, Shell: "Keys 1–7 switch them in that
+// order. Those keys are ignored while a selector has focus." A filter box is
+// a place to type, so it keeps its digits and its arrow keys.
+describe('App shell: keys while a filter has focus (handoff 94)', () => {
+  beforeEach(() => MockEventSource.reset())
+
+  const filterBar = (name: string) => within(screen.getByRole('group', { name }))
+
+  it.each(['Text', 'Tick from', 'Tick to'])('types a digit into the %s box of a filter bar instead of switching section', async (name) => {
+    const user = userEvent.setup()
+    const { session } = await openApp()
+    await user.keyboard('2')
+    const box = filterBar('Pipeline filters').getByLabelText(name) as HTMLInputElement
+    await user.click(box)
+    await user.keyboard('3')
+    await user.keyboard('7')
+    await settle()
+    expect(session.getState().ui.section).toBe('pipeline')
+    expect(selectedSections()).toEqual(['2 Pipeline'])
+    expect(box.value).toBe('37')
+    expect(box).toHaveFocus()
+
+    // Outside the box the same key switches.
+    box.blur()
+    await user.keyboard('3')
+    await waitFor(() => expect(selectedSections()).toEqual(['3 Books']))
+    session.stop()
+  })
+
+  it('does not switch on a digit while a filter selector has focus', async () => {
+    const user = userEvent.setup()
+    const { session } = await openApp()
+    await user.keyboard('2')
+    for (const select of filterBar('Pipeline filters').getAllByRole('combobox')) {
+      select.focus()
+      await user.keyboard('5')
+      expect(session.getState().ui.section, select.getAttribute('aria-label') ?? '').toBe('pipeline')
+    }
+    session.stop()
+  })
+
+  it.each(['Text', 'Tick from', 'Tick to', 'Product'])(
+    'leaves Shift+Left and Shift+Right to the %s control of a movements filter bar',
+    async (name) => {
+      const user = userEvent.setup()
+      const { session } = await openApp()
+      await user.keyboard('3')
+      await user.keyboard('{Shift>}{ArrowRight}{/Shift}')
+      await waitFor(() => expect(session.getState().ui.subtab.books).toBe('movements'))
+      const control = filterBar('Books filters').getByLabelText(name) as HTMLElement
+      control.focus()
+
+      await user.keyboard('{Shift>}{ArrowLeft}{/Shift}')
+      await user.keyboard('{Shift>}{ArrowRight}{/Shift}')
+      await settle()
+      // The sub-tab did not move, and the key was not taken from the control:
+      // in a text box Shift+Arrow extends the selection.
+      expect(session.getState().ui.subtab.books).toBe('movements')
+      expect(fireEvent.keyDown(control, { key: 'ArrowLeft', shiftKey: true })).toBe(true)
+      expect(fireEvent.keyDown(control, { key: 'ArrowRight', shiftKey: true })).toBe(true)
+      expect(session.getState().ui.subtab.books).toBe('movements')
+      expect(control).toHaveFocus()
+
+      // From the list of the same sub-tab the keys step as before.
+      screen.getByRole('listbox', { name: 'Books movements' }).focus()
+      await user.keyboard('{Shift>}{ArrowLeft}{/Shift}')
+      await waitFor(() => expect(session.getState().ui.subtab.books).toBe('ledgers'))
+      session.stop()
+    },
+  )
+
+  it('keeps plain arrows in a tick box for the box', async () => {
+    const { session } = await openApp()
+    await userEvent.setup().keyboard('2')
+    const box = filterBar('Pipeline filters').getByLabelText('Tick from')
+    box.focus()
+    for (const key of ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End']) {
+      expect(fireEvent.keyDown(box, { key }), key).toBe(true)
+    }
+    expect(session.getState().ui.section).toBe('pipeline')
+    session.stop()
+  })
+
+  it('switches on a digit while a link or Clear filters has focus: they are buttons', async () => {
+    const user = userEvent.setup()
+    const { session, es } = await openApp()
+    es.emit({ event: 'fee_accrual_event', data: { tick_id: 5, fee_id: 'fee_x', product_id: 'p_card' }, seq: 1 })
+    await user.keyboard('2')
+    const list = await screen.findByRole('listbox', { name: 'Pipeline events' })
+    await user.click(await within(list).findByRole('option'))
+    within(screen.getByRole('region', { name: 'Pipeline detail' })).getByRole('button', { name: 'p_card' }).focus()
+    await user.keyboard('7')
+    await waitFor(() => expect(selectedSections()).toEqual(['7 Logs']))
+
+    await user.keyboard('2')
+    session.setFilter('pipeline', 'text', 'fee')
+    const clear = await screen.findByRole('button', { name: 'Clear filters' })
+    await waitFor(() => expect(clear).toBeEnabled())
+    clear.focus()
+    await user.keyboard('3')
+    await waitFor(() => expect(selectedSections()).toEqual(['3 Books']))
+    session.stop()
+  })
+})
+
+// Handoff 94. Spec 60 §In-app links: "An id that the snapshot does not carry
+// leaves the operator where they are and says that the party or product is
+// not in the snapshot."
+describe('App shell: the link notice (handoff 94 criterion 10)', () => {
+  beforeEach(() => MockEventSource.reset())
+
+  const notice = () => screen.queryByRole('status', { name: 'Link notice' })
+
+  it('shows nothing until a link fails', async () => {
+    const { session } = await openApp()
+    expect(notice()).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Dismiss' })).not.toBeInTheDocument()
+    // A link that navigates says nothing.
+    expect(session.openParty('v_issuer')).toBe(true)
+    await settle()
+    expect(notice()).not.toBeInTheDocument()
+    session.stop()
+  })
+
+  it('says that the id is not in the snapshot, between the section tabs and the section, and stays put', async () => {
+    const { session } = await openApp()
+    session.setSection('books')
+    const shown = session.getState().ui
+
+    expect(session.openParty('v_not_there')).toBe(false)
+    const status = await screen.findByRole('status', { name: 'Link notice' })
+    expect(status).toHaveTextContent('v_not_there is not in the snapshot')
+    expect(screen.getByTestId('link-notice').textContent).toBe(session.getState().linkNotice)
+    expect(session.getState().ui).toEqual(shown)
+    expect(selectedSections()).toEqual(['3 Books'])
+    expect(before(screen.getByRole('tablist', { name: 'Sections' }), status)).toBe(true)
+    expect(before(status, content())).toBe(true)
+
+    // A product that is not there says so too, and replaces the text.
+    expect(session.openProduct('p_not_there')).toBe(false)
+    await waitFor(() => expect(status).toHaveTextContent('p_not_there is not in the snapshot'))
+    expect(status).not.toHaveTextContent('v_not_there')
+    session.stop()
+  })
+
+  it('renders the id of the notice literally', async () => {
+    const { session, container } = await openApp()
+    const hostile = '<img src=x onerror=alert(1)>[b]'
+    session.openParty(hostile)
+    expect(await screen.findByRole('status', { name: 'Link notice' })).toHaveTextContent(hostile)
+    expect(container.querySelector('img')).toBeNull()
+    session.stop()
+  })
+
+  it('is dismissed by its button, by mouse and by keyboard', async () => {
+    const user = userEvent.setup()
+    const { session } = await openApp()
+    session.openProduct('p_not_there')
+    const dismiss = await screen.findByRole('button', { name: 'Dismiss' })
+    expect(dismiss).toHaveAttribute('type', 'button')
+    await user.click(dismiss)
+    expect(notice()).not.toBeInTheDocument()
+    expect(session.getState().linkNotice).toBeNull()
+
+    session.openProduct('p_not_there')
+    ;(await screen.findByRole('button', { name: 'Dismiss' })).focus()
+    await user.keyboard('{Enter}')
+    expect(notice()).not.toBeInTheDocument()
+    session.stop()
+  })
+
+  it('reaches Dismiss by Tab after the section tabs and before the section', async () => {
+    const user = userEvent.setup()
+    const { session, container } = await openApp()
+    await user.keyboard('2')
+    session.openParty('v_not_there')
+    const dismiss = await screen.findByRole('button', { name: 'Dismiss' })
+    const stops = tabStops(container.firstElementChild as HTMLElement)
+    const at = stops.indexOf(dismiss)
+    expect(at).toBeGreaterThan(-1)
+    expect(stops[at - 1]).toBe(screen.getByRole('tab', { name: /Logs$/ }))
+    expect(content().contains(stops[at + 1])).toBe(true)
+
+    screen.getByRole('tab', { name: /Logs$/ }).focus()
+    await user.tab()
+    expect(dismiss).toHaveFocus()
+    session.stop()
+  })
+
+  it('leaves when the operator switches section, by key or by tab', async () => {
+    const user = userEvent.setup()
+    const { session } = await openApp()
+    session.openParty('v_not_there')
+    await screen.findByRole('status', { name: 'Link notice' })
+    await user.keyboard('4')
+    await waitFor(() => expect(notice()).not.toBeInTheDocument())
+
+    session.openParty('v_not_there')
+    await screen.findByRole('status', { name: 'Link notice' })
+    await user.click(screen.getByRole('tab', { name: /Messages$/ }))
+    await waitFor(() => expect(notice()).not.toBeInTheDocument())
+    session.stop()
+  })
+
+  it('leaves on the next link that navigates, and stays through a filter change', async () => {
+    const { session } = await openApp()
+    session.setSection('pipeline')
+    session.openParty('v_not_there')
+    await screen.findByRole('status', { name: 'Link notice' })
+
+    // A filter is not a navigation: the notice is still there to be read.
+    session.setFilter('pipeline', 'text', 'fee')
+    await settle()
+    expect(notice()).toBeInTheDocument()
+
+    expect(session.openParty('pop_a')).toBe(true)
+    await waitFor(() => expect(notice()).not.toBeInTheDocument())
+    expect(selectedSections()).toEqual(['1 World'])
+    session.stop()
+  })
+
+  it('does not survive a world reset', async () => {
+    const { session, es } = await openApp()
+    session.openParty('v_not_there')
+    await screen.findByRole('status', { name: 'Link notice' })
+    es.emit({ event: 'world_restarted', seq: 1, data: { world_generation: 1, tick_id: 0, snapshot: makeSnapshot({ world_generation: 1, tick_id: 0 }) } })
+    await waitFor(() => expect(notice()).not.toBeInTheDocument())
     session.stop()
   })
 })
@@ -408,7 +687,22 @@ describe('App shell: keyboard reach and page order (criterion 18)', () => {
 
     // Live: every run-strip command, Exit, the section tabs, then the section
     // with its controls, its list and its detail pane. No banner is shown.
-    const liveOrder = [...COMMANDS, 'Exit', ...TABS, 'Older', 'Live', 'Pipeline events', 'Pipeline detail']
+    // Handoff 94: the filter bar sits between Older / Live and the list.
+    // Clear filters is disabled while no filter is set, so Tab passes it.
+    const FILTERS = [
+      'Product',
+      'Counterparty',
+      'Kind',
+      'Root kind',
+      'Message kind',
+      'Category',
+      'Status',
+      'Root intent',
+      'Tick from',
+      'Tick to',
+      'Text',
+    ]
+    const liveOrder = [...COMMANDS, 'Exit', ...TABS, 'Older', 'Live', ...FILTERS, 'Pipeline events', 'Pipeline detail']
     let walked = await walk()
     expect(walked.map(name)).toEqual(liveOrder)
     expect(screen.queryByRole('button', { name: 'Reconnect' })).not.toBeInTheDocument()
@@ -423,7 +717,8 @@ describe('App shell: keyboard reach and page order (criterion 18)', () => {
     }
     walked = await walk()
     const names = walked.map(name)
-    expect(names).toEqual(['Exit', 'Reconnect', ...TABS, 'Live', 'Pipeline events', 'Pipeline detail'])
+    // The filters are client-local: they stay in the tab order with no stream.
+    expect(names).toEqual(['Exit', 'Reconnect', ...TABS, 'Live', ...FILTERS, 'Pipeline events', 'Pipeline detail'])
     expect(screen.getByRole('banner', { name: 'Run strip' }).contains(walked[0])).toBe(true)
     expect(screen.getByLabelText('Lifecycle banner').contains(walked[1])).toBe(true)
     expect(walked.slice(2, 2 + TABS.length).every((el) => screen.getByRole('tablist', { name: 'Sections' }).contains(el))).toBe(true)

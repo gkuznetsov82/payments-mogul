@@ -1,7 +1,8 @@
 // Handoff 93 criterion 16, checked mechanically: no vendor, product, Pop,
 // demand or fee id is written into the client (CLAUDE.md §No hardcoding of
 // world behavior). Every id the client shows comes from the snapshot or from
-// an event payload.
+// an event payload. Handoff 94 keeps the rule for filters and links (spec 60
+// §Web client filters and World layout, Filter rules): the scan covers them.
 //
 // The ids listed here are the ones the shipped configs and the test fixtures
 // use. They are allowed in test files and under src/test/ only.
@@ -101,6 +102,11 @@ const FIXTURE_IDS = [
   'card_profile',
   'inv_fee_1',
   'inv_sd_1',
+  // handoff 94 store tests
+  'inv_paid',
+  'inv_c1',
+  'p_other',
+  'v_host',
 ]
 
 const escape = (id: string) => id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
@@ -152,13 +158,22 @@ describe('criterion 16: no world id in client code', () => {
     expect(paths).toContain('src/App.tsx')
     expect(paths).toContain('src/format.ts')
     expect(paths).toContain('src/scope.ts')
+    // Handoff 94: the filter definitions, the filter bar and the in-app links
+    // build every option and resolve every id from held rows and the snapshot.
+    expect(paths).toContain('src/filters.ts')
+    expect(paths).toContain('src/useScope.tsx')
+    expect(paths).toContain('src/nav.ts')
+    expect(paths).toContain('src/components/FilterBar.tsx')
+    expect(paths).toContain('src/components/IdLink.tsx')
+    expect(paths).toContain('src/components/DetailPane.tsx')
+    expect(paths).toContain('src/components/LogSection.tsx')
     expect(paths).toContain('src/index.css')
     expect(paths).toContain('index.html')
     expect(paths.some((p) => p.startsWith('src/components/'))).toBe(true)
     expect(paths.some((p) => p.startsWith('src/sections/'))).toBe(true)
     expect(paths.some(isTestFile)).toBe(false)
     // The text of each file is what is on disk, the stylesheet included.
-    for (const path of ['src/session/session.ts', 'src/App.tsx', 'src/index.css', 'index.html']) {
+    for (const path of ['src/session/session.ts', 'src/App.tsx', 'src/index.css', 'index.html', 'src/filters.ts']) {
       expect(sources[path].trim().length).toBeGreaterThan(0)
     }
     expect(sources['src/session/session.ts']).toContain('export class Session')

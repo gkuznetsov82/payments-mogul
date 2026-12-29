@@ -5,9 +5,10 @@
 // present and omitted when absent (spec 60 §Web client, Sections; ADR-0009
 // decision 11). Values are rendered as React text nodes only.
 
+import { Fragment } from 'react'
 import type { ReactNode } from 'react'
 import { fmtAmount, fmtCount, fmtShare } from '../../format'
-import { useSessionState } from '../../session/context'
+import { useSession, useSessionState } from '../../session/context'
 import type { Payload, Tone } from '../../types'
 
 type Rec = Payload | null | undefined
@@ -34,16 +35,33 @@ export function Note({ children }: { children: ReactNode }) {
   return <p className="tone-muted m-0">{children}</p>
 }
 
+/** Holds one selector so it never grows wider than the block around it: the
+ *  dropdown shrinks instead of running past the edge of a narrow column. An
+ *  option label carries the world's own labels and ids, of any length. */
+export function SelectSlot({ children }: { children: ReactNode }) {
+  return <div className="max-w-full min-w-0 [&_select]:min-w-0">{children}</div>
+}
+
 interface BlockProps {
-  title: string
-  /** Accessible name when it differs from the title. */
+  /** Heading content: text, or text with a link or a button in it. */
+  title: ReactNode
+  /** Accessible name when it differs from the title. Needed when the title
+   *  is not plain text. */
   label?: string
+  /** Marks the block of the selected product and its gate panel. */
+  selected?: boolean
+  /** Placement classes of the caller's layout. */
+  className?: string
   children: ReactNode
 }
 
-export function Block({ title, label, children }: BlockProps) {
+export function Block({ title, label, selected, className, children }: BlockProps) {
+  const name = label ?? (typeof title === 'string' ? title : undefined)
   return (
-    <section aria-label={label ?? title} className="panel flex flex-col gap-1 p-2">
+    <section
+      aria-label={name}
+      className={`panel flex flex-col gap-1 p-2${selected ? ' border-accent' : ''}${className ? ` ${className}` : ''}`}
+    >
       <h3 className="m-0 font-bold">{title}</h3>
       {children}
     </section>
@@ -135,13 +153,26 @@ export function FlagField({ label, record, field, on, off }: FlagProps) {
 }
 
 /** `disabled_counterparties` of a product (spec 52 §Non-payment consequences):
- *  the parties whose gate is closed. A non-empty list is an alert. */
+ *  the parties whose gate is closed. A non-empty list is an alert. Each id is
+ *  a party link (spec 60 §In-app links, World). */
 export function DisabledCounterpartiesField({ record }: { record: Rec }) {
+  const session = useSession()
   const value = record && 'disabled_counterparties' in record ? record.disabled_counterparties : undefined
   if (!Array.isArray(value)) return null
+  const ids = value.map(String)
   return (
-    <Field label="tx disabled for" tone={value.length ? 'alert' : 'muted'}>
-      {value.length ? value.map(String).join(', ') : 'none'}
+    <Field label="tx disabled for" tone={ids.length ? 'alert' : 'muted'}>
+      {ids.length
+        ? ids.map((id, index) => (
+            <Fragment key={`${id}#${index}`}>
+              {index > 0 && ', '}
+              {/* A plain link button, not IdLink: the id keeps the alert tone. */}
+              <button type="button" className="link tone-alert" data-link-kind="party" onClick={() => session.openParty(id)}>
+                {id}
+              </button>
+            </Fragment>
+          ))
+        : 'none'}
     </Field>
   )
 }
