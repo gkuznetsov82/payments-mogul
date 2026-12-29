@@ -295,7 +295,8 @@ owner instruction. Income, fee prices and load targets are unchanged.
   `destination_claim_ref`; `transfer_ids` naming the claim transfer, then `pop_cash`;
   backing cash as its own event with `backing_of_transfer_id`, outside `transfer_ids`)
   and the cycle rule of decision 79 (demand id together with the chain: root kind, Pop,
-  instrument, tick and need).
+  instrument, tick and need). The code of the cycle rule is unchanged; tests cover its
+  tick and Pop components (see **Tests and checks**).
 
 ### Validation and config
 
