@@ -1,6 +1,6 @@
 # Web Client Handoff
 
-**Status:** Ready for implementation. ADR-0009 decisions 1–16 are accepted. The owner ruled on 2026-12-27 that this handoff delivers TUI parity in one slice.
+**Status:** Delivered on `web-client` 2026-12-28 (`45f8113`). Not merged to `main`. Architect review the same day accepted the delivery with two follow-ups: disable commands while no stream is live, and move focus on a successful drill-through. ADR-0009 decisions 1–16 are accepted.
 **Binding level:** Process-binding handoff; behavior is governed by ADR-0009 and chapters `12`, `51`, `52`, `60`, `62` and `70`.
 
 ## Problem
@@ -76,14 +76,29 @@ Read first:
 - CORS, a required Vite dev server, save/load, player chrome.
 - Handoff `92` implementation. Show ADR-0008 fields when the snapshot carries them.
 
+## Review follow-ups (2026-12-28)
+
+The delivery note is `docs/93-web-client-delivery-note.md` on `web-client`. Specs stay on `main`. The delivery note stays on `web-client`.
+
+Required before merge:
+
+1. While no stream is live, disable run-strip commands, gate commands, obligation actions and Older. Exit and Reconnect stay available. Do not present a stale `running` mode as live.
+2. A successful Messages drill-through moves keyboard focus to the Obligations list.
+
+Also required when `web-client` absorbs handoff `92` from `main`:
+
+3. Accounts, one Pop selected: show rows whose `pop_id` or `holder_id` is that Pop, and rows that name no Pop. Hide another Pop's rows. Issuer claim rows stay visible.
+
+Confirmed as built: `GET /snapshot` `last_event_seq` is the live counter; View D roll-ups and mismatch highlighting stay out of this handoff; Obligations and Messages list vendors, `MAL` and Pops; obligation actions address the invoice; a drill-through miss stays in Messages; a filter-hidden selection returns; Controls start unselected; `null` counts as absent.
+
 ## Escalation
 
 If the specs conflict, or a criterion cannot be met without a behavior the specs do not describe, stop and return a clarification request that names the chapter and section. Do not resolve it in code.
 
 ## Prompt for Claude
 
-Implement `docs/spec/93-web-client-handoff.md` on branch `web-client`. Start from current `main`. Read `CLAUDE.md` and the chapters listed under Read first before changing code.
+Work on branch `web-client`. Read the updated specs from `origin/main`: `CLAUDE.md`, `docs/spec/93-web-client-handoff.md`, and the chapters listed under Read first. Merge or rebase current `main` into `web-client` so the client sees handoff `92` snapshot fields. Do not copy spec files onto `web-client` as a substitute for that merge.
 
-Build the React UI in `frontend/`, serve it from the simulation server at `/` and `/ui/`, and deliver TUI parity: session, run controls, World, Pipeline, Books, Accounts, Obligations, Messages and Logs, including obligation actions and Older / Live. Do not add charts, CORS, or new observability features beyond today’s TUI. Do not change simulation rules or the TUI.
+Apply the three review follow-ups in that handoff: disable commands while no stream is live; move focus to the Obligations list after a successful drill-through; scope Accounts holder rows as `60` §Scope selectors now states. Keep the confirmed behaviors. Do not add charts, CORS, or new observability. Do not change simulation rules or the TUI. Do not merge to `main`.
 
-Commit on `web-client` and push `origin/web-client`. Do not merge to `main`. If a criterion needs behavior these specs do not describe, stop and name the chapter and section.
+Commit on `web-client` and push `origin/web-client`. If a follow-up needs behavior these specs do not describe, stop and name the chapter and section.

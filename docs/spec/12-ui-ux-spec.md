@@ -42,14 +42,15 @@ Information architecture and interaction design for the industrial / command-cen
 
 ## Web client (ADR-0009)
 
-**Binding:** required when handoff **`93`** is delivered. The browser UI is the primary operator surface. New observability features land there.
+**Binding:** required. Handoff **`93`** is delivered on `web-client`. The browser UI is the primary operator surface. New observability features land there.
 
 - Play URL is `GET /` on the simulation server. The page, `/snapshot`, `/events` and the control endpoints share one origin.
 - The always-visible run strip carries Pause, Resume, Next Day, speed, Reload, Shutdown and Exit, plus tick, date, currency, run mode and the single-budget countdown.
 - Primary sections match today’s TUI: World, Pipeline, Books, Accounts, Obligations, Messages, Logs. `1`–`7` switch those sections.
 - Reconnect sits in the lifecycle banner and is shown whenever no stream is live.
 - Charts stay out of this slice.
-- Until handoff `93` is delivered, the current TUI remains the operator console. New TUI features are disabled unless they are world-level controls named in **ADR-0009** decision 2.
+- Until the owner merges `web-client` to `main`, a checkout of `main` still uses the current TUI as the operator console. New TUI features are disabled unless they are world-level controls named in **ADR-0009** decision 2.
+- While no stream is live, run-strip commands, gate commands, obligation actions and Older are disabled. Exit and Reconnect stay available. The strip does not present a stale `running` mode as live.
 
 ## TUI scaling and accessibility (required)
 

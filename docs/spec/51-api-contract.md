@@ -164,7 +164,7 @@ Rules:
 - The query is read-only. It is not a control command and is never queued for a tick.
 - One tick is one simulated day, so a client converts a date period to ticks with `scenario_start_date_resolved`. The query takes no date parameters.
 
-`GET /snapshot` returns the snapshot additions of **`52`** §Event history. Its `last_event_seq` equals the `last_event_seq` of the latest `state_snapshot` event of the current world generation.
+`GET /snapshot` returns the snapshot additions of **`52`** §Event history. Its `last_event_seq` is the `seq` of the last event emitted so far in the current world generation, as **`52`** §Sequence numbers states.
 
 ### Minimum command acknowledgement envelope
 
@@ -191,11 +191,14 @@ For control-plane actions (`pause`, `resume`, `reload_config`, `shutdown`), prov
 
 ## Web client serving (ADR-0009)
 
-**Binding:** required when handoff **`93`** is delivered.
+**Binding:** required. Handoff **`93`** is delivered on `web-client`.
 
 - Vite builds `frontend/` to a production bundle. The simulation server serves that bundle. Play does not require a separate UI server.
 - `GET /` returns the built `index.html` when the build is present. When it is absent, `GET /` returns a short page that names the build command (`npm run build` in `frontend/`).
-- Built assets are served under `/ui/`. Existing API routes keep their paths and responses.
+- `GET /ui` and `GET /ui/` return the same page as `GET /`.
+- Built assets are served under `/ui/`. An unknown path under `/ui/` returns `404` and does not fall back to `index.html`. A path that resolves outside the build directory, including through a symlink, returns `404`.
+- `index.html` is sent with `Cache-Control: no-cache`. Built files may be sent without `ETag` or `Last-Modified`.
+- Existing API routes keep their paths and responses.
 - The server adds no CORS middleware for this slice. The browser loads the UI and calls the API on the same origin.
 - Serving the UI does not change simulation outcomes, snapshot shape, or history retention.
 
