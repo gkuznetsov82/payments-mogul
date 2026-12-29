@@ -543,7 +543,7 @@ When a transaction intent routes from Product A to Product B:
   - `invoice_id` target resolves directly to payable/advisement entity record,
   - `settlement_demand_id` target resolves via the currently open invoice/advisement mapped to that demand grouping.
 - Missing payer-side container mapping for payable invoice/demand must keep item in unpaid queue and emit operator-visible warning/critical message.
-- A creditor product with no claim for the invoice category and no payment policy for that category has no receipt container. The payment stays unpaid and emits `missing_container_mapping`. The engine does not credit a container because its ref contains `settlement`.
+- A product that can issue a fee or a settlement demand must have a receipt for that category: a claim for the category, or a payment policy that names a receipt for the category. A product with no such receipt is `E_CREDITOR_RECEIPT_MISSING`, and the world does not load. The engine does not credit a container because its ref contains `settlement`.
 - Non-payable statements (`non_payable_statement=true`) must not enter payable queues and must not expose payment actions.
 
 #### Container balance handling (required)

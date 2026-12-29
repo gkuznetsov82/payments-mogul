@@ -174,7 +174,7 @@ Warnings:
 
 | Code | Condition |
 |---|---|
-| `W_INSTRUMENT_NO_BALANCE_CONTAINER` | An instrument product has no `balance_container_ref`. Pops can onboard to it but can neither load nor spend. |
+| `W_INSTRUMENT_NO_BALANCE_CONTAINER` | An instrument product has no `balance_container_ref`, and its profile declares no `{ctx.holder}` container. Pops can onboard to it but can neither load nor spend. When that profile declares a `{ctx.holder}` container, the world is `E_HOLDER_CONTAINER_INVALID`. |
 | `W_BALANCE_NOT_FUNDED` | Stage 3 and Stage 4: an instrument has a balance container, but no asset-transfer rule triggered by `Load` credits it. Stage 5 replaces this: the warning is returned when no asset-transfer rule triggered by `sd_load_rail_to_issuer` credits the balance container. |
 | `W_POP_NEVER_LOADS` | A known instrument link has `opening_balance` of zero and either `load_target_amount` of zero, or `loads_per_month` of zero. The Pop will never spend through it. |
 | `W_SPEND_ROUTE_MISSES_INSTRUMENT` | Meaning strengthened: every `Spend` on that route is rejected at run time (`INSTRUMENT_NOT_ON_ROUTE`). |
@@ -246,7 +246,8 @@ Hard errors, binding when handoff `92` is delivered:
 | `E_CUSTODIAN_INVALID` | `own_funds.custodian_product` or `correspondent_product` names a missing product, or a product that is not `CustodianProduct`. |
 | `E_CASH_SHARE_INVALID` | `cash_share` missing when a custodian is bound; outside `[0, 1]`; or not `1` when no custodian is bound and the field is present with another value. |
 | `E_BALANCE_CONTAINER_INVALID` | Extended: a context-scoped path must contain `{ctx.holder}`. `{ctx.pop}` in a path is rejected. |
-| `E_HOLDER_CONTAINER_INVALID` | A `{ctx.holder}` container is neither the custodian's deposit container nor an instrument balance container. |
+| `E_HOLDER_CONTAINER_INVALID` | A `{ctx.holder}` container is neither the custodian's deposit container nor an instrument balance container. Also when an instrument has no `balance_container_ref` and its bound profile declares a `{ctx.holder}` container. |
+| `E_CREDITOR_RECEIPT_MISSING` | A product that can issue a fee or a settlement demand has no receipt for that category: no claim for the category, and no payment policy that names a receipt for the category. |
 | `E_CORRESPONDENT_UNBOUND` | An issuer instrument has a balance container and does not bind `correspondent_product`. |
 | `E_OPENING_CASH_SHORT` | Replaces the Stage 5 condition: an issuer's `customer_funds_cash_container` opening amount is below the sum of `opening_balance` on links to that instrument. |
 | `E_CUSTODIAN_CASH_SHORT` | A custodian's opening cash is below the sum of its `deposit_opening_balances[]`. |
