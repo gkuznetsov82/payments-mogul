@@ -924,10 +924,12 @@ def test_default_world_holders_are_connected_to_their_custodian() -> None:
                 and e.attrs["custodian_role"] == claim["custodian_role"]
             ]
             assert len(matches) == 1, (source, claim)
-            assert matches[0].attrs["settlement_claim"] == (
-                claim["claim_ref"] == product["settlement_claim_ref"])
-            assert matches[0].attrs["fee_claim"] == (
-                claim["claim_ref"] == product["fee_claim_ref"])
+            # `settlement_claim_ref` / `fee_claim_ref` are objects
+            # `{custodian_role, claim_ref}`: the edge of the claim they name.
+            assert matches[0].attrs["settlement_claim"] == (claim == product["settlement_claim_ref"])
+            assert matches[0].attrs["fee_claim"] == (claim == product["fee_claim_ref"])
+        assert sum(1 for e in claim_edges if e.source == source and e.attrs["settlement_claim"]) == 1
+        assert sum(1 for e in claim_edges if e.source == source and e.attrs["fee_claim"]) == 1
 
     # Every banked Pop is one edge to the custodian it names.
     banked = [p for p in cfg["world"]["pops"] if (p.get("own_funds") or {}).get("custodian_product")]
@@ -1088,8 +1090,9 @@ def test_claim_end_that_resolves_to_no_custodian_is_an_unresolved_ref() -> None:
     by_code: dict[str, list] = {}
     for d in rep.unresolved_refs:
         by_code.setdefault(d.code, []).append(d)
-    assert {d.node_id for d in by_code["E_CLAIM_REF_INVALID"]} == {issuer_node}
-    assert len(by_code["E_CLAIM_REF_INVALID"]) == len(issuer["claims"])
+    assert "E_CLAIM_REF_INVALID" not in by_code
+    assert {d.node_id for d in by_code["E_CLAIM_CUSTODIAN_INVALID"]} == {issuer_node}
+    assert len(by_code["E_CLAIM_CUSTODIAN_INVALID"]) == len(issuer["claims"])
     assert [d.node_id for d in by_code["E_CUSTODIAN_INVALID"]] == [f"pop:{pop['pop_id']}"]
     # One diagnostic per claim end of the issuer's profile, on its rule node.
     profile_id = issuer["pipeline_profile_id"]
@@ -1258,3 +1261,290 @@ def test_claim_ends_resolve_per_holder_through_role_bindings_and_class() -> None
         "pv:profile_b:container:rows_b", "pv:profile_b:transfer:0")
     assert own[0].attrs["claim_ref"] == "house" and own[0].attrs["trigger_id"] == "sweep"
     assert own[0] in agg.edges
+
+
+# -----------------------------------------------------------------------------
+# ADR-0008 delivery-review fixes (decisions 75, 76, 78, 80): the builder
+# reports the loader's codes, and analysis never raises on the new shapes.
+# The mutations name nothing of the shipped world: they find products by
+# class and by what they author.
+# -----------------------------------------------------------------------------
+
+def _holders(cfg: dict) -> list[dict]:
+    return [p for _, p in _products(cfg) if p.get("settlement_claim_ref") or p.get("fee_claim_ref")]
+
+
+def _holder(cfg: dict) -> dict:
+    return _holders(cfg)[0]
+
+
+def _profile_of(cfg: dict, product: dict) -> dict:
+    return next(p for p in cfg["pipeline"]["pipeline_profiles"]
+                if p["pipeline_profile_id"] == product["pipeline_profile_id"])
+
+
+def _plain_product(cfg: dict) -> dict:
+    """A product that is neither a custodian nor an instrument with balances,
+    and whose profile already builds a container."""
+    return next(p for _, p in _products(cfg)
+                if p.get("product_class") != CUSTODIAN_CLASS and not p.get("balance_container_ref")
+                and _profile_of(cfg, p).get("value_container_construction"))
+
+
+def _wb_settlement_ref_bare_string(cfg: dict) -> None:
+    holder = _holder(cfg)
+    holder["settlement_claim_ref"] = holder["settlement_claim_ref"]["claim_ref"]
+
+
+def _wb_fee_ref_bare_string(cfg: dict) -> None:
+    holder = _holder(cfg)
+    holder["fee_claim_ref"] = holder["fee_claim_ref"]["claim_ref"]
+
+
+def _wb_settlement_ref_a_list(cfg: dict) -> None:
+    ref = _holder(cfg)["settlement_claim_ref"]
+    _holder(cfg)["settlement_claim_ref"] = [ref["custodian_role"], ref["claim_ref"]]
+
+
+def _wb_fee_ref_a_number(cfg: dict) -> None:
+    _holder(cfg)["fee_claim_ref"] = 7
+
+
+def _wb_settlement_ref_not_in_claims(cfg: dict) -> None:
+    _holder(cfg)["settlement_claim_ref"]["claim_ref"] = "no_such_claim"
+
+
+def _wb_fee_ref_without_a_role(cfg: dict) -> None:
+    del _holder(cfg)["fee_claim_ref"]["custodian_role"]
+
+
+def _wb_ctx_in_claims(cfg: dict) -> None:
+    _holder(cfg)["claims"][0]["custodian_role"] = "ctx.origin"
+
+
+def _wb_ctx_in_settlement_ref(cfg: dict) -> None:
+    _holder(cfg)["settlement_claim_ref"]["custodian_role"] = "ctx.instrument.correspondent_product"
+
+
+def _wb_ctx_in_fee_ref(cfg: dict) -> None:
+    _holder(cfg)["fee_claim_ref"]["custodian_role"] = "load_payer"
+
+
+def _claim_end(cfg: dict, section: str, key: str) -> dict:
+    return next(entry[key] for entry in _profile_of(cfg, _holder(cfg))[section] if entry.get(key))
+
+
+def _wb_ctx_in_policy_source_claim(cfg: dict) -> None:
+    _claim_end(cfg, "settlement_payment_policies", "source_claim")["custodian_role"] = "ctx.pop"
+
+
+def _wb_ctx_in_rule_source_claim(cfg: dict) -> None:
+    _claim_end(cfg, "asset_transfer_rules", "source_claim")["custodian_role"] = "ctx.upstream"
+
+
+def _wb_ctx_in_rule_destination_claim(cfg: dict) -> None:
+    _claim_end(cfg, "asset_transfer_rules", "destination_claim")["custodian_role"] = "ctx.origin"
+
+
+def _wb_ctx_in_ledger_map(cfg: dict) -> None:
+    entry = next(m for m in _profile_of(cfg, _holder(cfg))["ledger_value_container_map"]
+                 if m.get("custodian_role"))
+    entry["custodian_role"] = "ctx.instrument"
+
+
+def _wb_holder_container_on_a_plain_product(cfg: dict) -> None:
+    _profile_of(cfg, _plain_product(cfg))["value_container_construction"].append(
+        {"container_ref": "per_holder", "path_pattern": "[Container][Held][" + HOLDER_PLACEHOLDER + "]"})
+
+
+def _wb_claim_at_an_unbound_role(cfg: dict) -> None:
+    _holder(cfg)["claims"].append({"claim_ref": "reserves", "custodian_role": "no_such_role"})
+
+
+def _wb_claim_at_a_role_that_is_no_custodian(cfg: dict) -> None:
+    holder = _holder(cfg)
+    roles = holder["pipeline_role_bindings"]["entity_roles"]
+    role = next(r for r, sel in roles.items()
+                if sel.get("product_id") and sel["product_id"] not in {p["product_id"] for _, p in _custodians(cfg)})
+    holder["claims"].append({"claim_ref": "reserves", "custodian_role": role})
+
+
+def _opening_row(cfg: dict) -> dict:
+    return _custodians(cfg)[0][1]["deposit_opening_balances"][0]
+
+
+def _wb_opening_row_without_a_currency(cfg: dict) -> None:
+    del _opening_row(cfg)["currency"]
+
+
+def _wb_opening_row_in_another_currency(cfg: dict) -> None:
+    _opening_row(cfg)["currency"] = "EUR" if cfg["money"]["default_currency"] != "EUR" else "USD"
+
+
+def _wb_opening_row_currency_not_a_code(cfg: dict) -> None:
+    _opening_row(cfg)["currency"] = ["USD"]
+
+
+def _wb_opening_rows_on_a_non_custodian(cfg: dict) -> None:
+    _plain_product(cfg)["deposit_opening_balances"] = [dict(_opening_row(cfg))]
+
+
+def _wb_opening_rows_nested_in_the_bindings(cfg: dict) -> None:
+    bank = _custodians(cfg)[0][1]
+    bank["pipeline_role_bindings"]["deposit_opening_balances"] = bank.pop("deposit_opening_balances")
+
+
+def _wb_cash_only_pop_with_an_opening_row(cfg: dict) -> None:
+    pop = next(p for p in cfg["world"]["pops"] if (p.get("own_funds") or {}).get("custodian_product"))
+    assert any(r["holder_id"] == pop["pop_id"] for _, c in _custodians(cfg)
+               for r in c["deposit_opening_balances"])
+    pop["own_funds"]["cash_share"] = 1.0
+
+
+DELIVERY_REVIEW_CASES = [
+    ("E_CLAIM_REF_INVALID", _wb_settlement_ref_bare_string),
+    ("E_CLAIM_REF_INVALID", _wb_fee_ref_bare_string),
+    ("E_CLAIM_REF_INVALID", _wb_settlement_ref_a_list),
+    ("E_CLAIM_REF_INVALID", _wb_fee_ref_a_number),
+    ("E_CLAIM_REF_INVALID", _wb_settlement_ref_not_in_claims),
+    ("E_CLAIM_REF_INVALID", _wb_fee_ref_without_a_role),
+    ("E_PIPELINE_CONTEXT_REF_INVALID", _wb_ctx_in_claims),
+    ("E_PIPELINE_CONTEXT_REF_INVALID", _wb_ctx_in_settlement_ref),
+    ("E_PIPELINE_CONTEXT_REF_INVALID", _wb_ctx_in_fee_ref),
+    ("E_PIPELINE_CONTEXT_REF_INVALID", _wb_ctx_in_policy_source_claim),
+    ("E_PIPELINE_CONTEXT_REF_INVALID", _wb_ctx_in_rule_source_claim),
+    ("E_PIPELINE_CONTEXT_REF_INVALID", _wb_ctx_in_rule_destination_claim),
+    ("E_PIPELINE_CONTEXT_REF_INVALID", _wb_ctx_in_ledger_map),
+    ("E_HOLDER_CONTAINER_INVALID", _wb_holder_container_on_a_plain_product),
+    ("E_CLAIM_CUSTODIAN_INVALID", _wb_claim_at_an_unbound_role),
+    ("E_CLAIM_CUSTODIAN_INVALID", _wb_claim_at_a_role_that_is_no_custodian),
+    ("E_CLAIM_OPENING_CURRENCY_INVALID", _wb_opening_row_without_a_currency),
+    ("E_CLAIM_OPENING_CURRENCY_INVALID", _wb_opening_row_in_another_currency),
+    ("E_CLAIM_OPENING_CURRENCY_INVALID", _wb_opening_row_currency_not_a_code),
+    ("E_DEPOSIT_OPENING_INVALID", _wb_opening_rows_on_a_non_custodian),
+    ("E_DEPOSIT_OPENING_INVALID", _wb_opening_rows_nested_in_the_bindings),
+    ("E_POP_CLAIM_OPENING_INVALID", _wb_cash_only_pop_with_an_opening_row),
+]
+_DELIVERY_REVIEW_IDS = [f"{c}:{m.__name__}" for c, m in DELIVERY_REVIEW_CASES]
+
+
+@pytest.mark.parametrize("config_path", [V3_RUNTIME_EXAMPLE, VALID_V3], ids=["default", "fixture"])
+def test_migrated_worlds_validate_normalize_and_analyze(client: TestClient, config_path: Path) -> None:
+    """The shipped default config and the fixture, with `settlement_claim_ref`
+    / `fee_claim_ref` as objects and a receipt for every fee creditor."""
+    body = config_path.read_text(encoding="utf-8")
+    validated = client.post("/validate", json={"yaml_text": body})
+    assert validated.status_code == 200 and validated.json()["valid"] is True, validated.text
+    assert validated.json()["errors"] == []
+    normalized = client.post("/normalize", json={"yaml_text": body})
+    assert normalized.status_code == 200 and normalized.json()["revalidates"] is True, normalized.text
+    kept = yamlio.load(normalized.json()["normalized_yaml"])
+    assert [(p["settlement_claim_ref"], p["fee_claim_ref"]) for p in _holders(kept)] == [
+        (p["settlement_claim_ref"], p["fee_claim_ref"]) for p in _holders(yamlio.load(body))]
+    analyzed = client.post("/analyze", json={"yaml_text": body})
+    assert analyzed.status_code == 200, analyzed.text
+    report = analyzed.json()
+    assert report["valid"] is True and report["errors"] == [] and report["unresolved_refs"] == []
+    nodes = {n["id"]: n for n in report["graph"]["nodes"]}
+    cfg = yamlio.load(body)
+    assert _holders(cfg)
+    for vid, product in _products(cfg):
+        node = nodes[f"product:{vid}/{product['product_id']}"]
+        for key in ("settlement_claim_ref", "fee_claim_ref"):
+            assert node["attrs"].get(key) == product.get(key)
+
+
+@pytest.mark.parametrize("code,mutate", DELIVERY_REVIEW_CASES, ids=_DELIVERY_REVIEW_IDS)
+def test_builder_reports_the_loader_code_for_each_delivery_review_error(
+        client: TestClient, code: str, mutate) -> None:
+    """validate, normalize and analyze answer with the code the loader
+    raises, exactly; analyze still returns a graph."""
+    from engine.config.loader import ConfigValidationError, load_config_from_string
+
+    cfg = yamlio.load(V3_RUNTIME_EXAMPLE.read_text(encoding="utf-8"))
+    mutate(cfg)
+    body = yamlio.dump(cfg)
+    with pytest.raises(ConfigValidationError) as exc:
+        load_config_from_string(body)
+    assert exc.value.code == code, exc.value.message
+
+    report = validate_yaml_string(body)
+    assert report.valid is False
+    assert [d.code for d in report.errors] == [code], [d.message for d in report.errors]
+    over_http = client.post("/validate", json={"yaml_text": body})
+    assert over_http.status_code == 200
+    assert [d["code"] for d in over_http.json()["errors"]] == [code]
+
+    normalized = client.post("/normalize", json={"yaml_text": body})
+    assert normalized.status_code == 200
+    assert normalized.json()["valid"] is False and normalized.json()["normalized_yaml"] is None
+    assert [d["code"] for d in normalized.json()["errors"]] == [code]
+
+    analyzed = client.post("/analyze", json={"yaml_text": body})
+    assert analyzed.status_code == 200, analyzed.text
+    assert analyzed.json()["valid"] is False
+    assert [d["code"] for d in analyzed.json()["errors"]] == [code]
+    assert analyzed.json()["graph"]["nodes"] and analyzed.json()["pipeline_views"]
+
+
+@pytest.mark.parametrize("bad", [
+    "settlement", ["correspondent_product", "settlement"], 7, 1.5, True,
+    {}, {"claim_ref": "settlement"}, {"custodian_role": ["a"], "claim_ref": {"b": 1}},
+    {"custodian_role": "correspondent_product", "claim_ref": None},
+], ids=lambda b: type(b).__name__ + ":" + str(b)[:28])
+@pytest.mark.parametrize("key", ["settlement_claim_ref", "fee_claim_ref"])
+def test_analyze_reports_a_malformed_claim_ref_and_does_not_raise(key: str, bad) -> None:
+    """Decision 76: anything but an object `{custodian_role, claim_ref}` that
+    matches `claims[]` is `E_CLAIM_REF_INVALID` on the product's node. The
+    graph is still built, with the holder's other claims connected."""
+    cfg = yamlio.load(V3_RUNTIME_EXAMPLE.read_text(encoding="utf-8"))
+    vid, holder = next((v, p) for v, p in _products(cfg) if p.get(key))
+    other_key = "fee_claim_ref" if key == "settlement_claim_ref" else "settlement_claim_ref"
+    holder[key] = bad
+    rep = analyze_yaml_string(yamlio.dump(cfg))
+    node_id = f"product:{vid}/{holder['product_id']}"
+    assert rep.valid is False and [d.code for d in rep.errors] == ["E_CLAIM_REF_INVALID"]
+    assert rep.nodes and rep.pipeline_views
+    flagged = [d for d in rep.unresolved_refs if d.node_id == node_id]
+    assert [d.code for d in flagged] == ["E_CLAIM_REF_INVALID"]
+    assert key in (flagged[0].path or "") or key in flagged[0].message
+    edges = [e for e in rep.edges if e.kind == "holds_claim_at" and e.source == node_id]
+    assert len(edges) == len(holder["claims"])
+    marker = "settlement_claim" if key == "settlement_claim_ref" else "fee_claim"
+    other_marker = "fee_claim" if marker == "settlement_claim" else "settlement_claim"
+    assert not [e for e in edges if e.attrs.get(marker)]
+    assert len([e for e in edges if e.attrs.get(other_marker)]) == 1
+    assert holder[other_key]["claim_ref"] in {e.attrs["claim_ref"] for e in edges if e.attrs.get(other_marker)}
+
+
+@pytest.mark.parametrize("mutate", [
+    _wb_ctx_in_claims, _wb_ctx_in_settlement_ref, _wb_ctx_in_fee_ref,
+], ids=lambda m: m.__name__)
+def test_analyze_marks_a_context_reference_in_a_product_custodian_role(mutate) -> None:
+    """Decision 75: the diagnostic sits on the product and carries the
+    loader's code; no claim edge is drawn through a context reference."""
+    cfg = yamlio.load(V3_RUNTIME_EXAMPLE.read_text(encoding="utf-8"))
+    mutate(cfg)
+    vid, holder = next((v, p) for v, p in _products(cfg) if p is _holder(cfg))
+    rep = analyze_yaml_string(yamlio.dump(cfg))
+    node_id = f"product:{vid}/{holder['product_id']}"
+    codes = [d.code for d in rep.unresolved_refs if d.node_id == node_id]
+    assert "E_PIPELINE_CONTEXT_REF_INVALID" in codes
+    assert "E_CLAIM_CUSTODIAN_INVALID" not in codes
+    for edge in rep.edges:
+        if edge.kind == "holds_claim_at":
+            assert not str(edge.attrs.get("custodian_role", "")).startswith("ctx.")
+
+
+@pytest.mark.parametrize("mutate", [
+    _wb_ctx_in_policy_source_claim, _wb_ctx_in_rule_source_claim, _wb_ctx_in_rule_destination_claim,
+], ids=lambda m: m.__name__)
+def test_analyze_marks_a_context_reference_in_a_claim_end(mutate) -> None:
+    cfg = yamlio.load(V3_RUNTIME_EXAMPLE.read_text(encoding="utf-8"))
+    mutate(cfg)
+    rep = analyze_yaml_string(yamlio.dump(cfg))
+    profile_id = _holder(cfg)["pipeline_profile_id"]
+    stage_ids = {n.id for v in rep.pipeline_views if v.profile_id == profile_id for n in v.nodes}
+    flagged = [d for d in rep.unresolved_refs if d.code == "E_PIPELINE_CONTEXT_REF_INVALID"]
+    assert flagged and all(d.node_id in stage_ids for d in flagged)
+    assert [d for d in rep.unresolved_refs if d.code == "E_CLAIM_SOURCE_INVALID"] == []

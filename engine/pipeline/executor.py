@@ -352,6 +352,10 @@ class _PendingTransfer:
     value_date: _date_t
     reason: str
     event: AssetTransfer
+    # Decision 71: `(instrument key, pop_id, instruction)` when this transfer
+    # is the customer-funds debit of an accepted Spend or Withdraw. The
+    # instrument keeps that instruction's hold while the transfer waits.
+    hold: Optional[tuple] = None
 
 
 @dataclass(frozen=True)
@@ -426,6 +430,14 @@ class PipelineExecutor:
         self._pop_claims: dict[str, _Part] = {}
         # Asset transfers a custodian refused, in the order they were refused.
         self._pending_transfers: list[_PendingTransfer] = []
+        # ADR-0008 decision 71: waiting customer-funds debits per held
+        # instruction, and the cached answer to "does this instrument's
+        # profile author a customer-funds debit for this incoming intent".
+        self._waiting_debits: dict[tuple, list[float]] = {}
+        self._debit_expected_cache: dict[tuple[str, str], bool] = {}
+        # Spec 52 (decision 74): per-tick serial of asset transfers, keyed
+        # (owning product, trigger, Pop).
+        self._transfer_serials: dict[tuple, int] = {}
         if self.is_runtime:
             self._register_opening_balances()
         self._register_custodians()
@@ -665,7 +677,9 @@ class PipelineExecutor:
         movement of a claim it holds: a payment from it, a credit to it, and
         either end of an asset-transfer rule. The gates are the ordinary
         vendor and product gates. The counterparty of a Pop's claim is the
-        Pop; of a product's claim, that product and the vendor that owns it.
+        Pop; of a product's claim, the vendor that owns that product (spec 31
+        §Non-payment consequences, decision 72: `DisableTx` and `EnableTx`
+        name the issuer vendor; the row stays keyed by the product).
 
         `payable`: the invoice this movement pays. A payment that settles the
         overdue aggregate behind a sequence `disable_tx` of this custodian is
@@ -681,19 +695,14 @@ class PipelineExecutor:
         if reason is not None:
             return reason
         holder = part.holder_id or ""
-        counterparties = [holder]
-        if not self._is_pop(holder):
-            owner = _vendor_of_product(self.model, holder)
-            if owner:
-                counterparties.append(owner)
-        for counterparty in counterparties:
-            if not product.is_tx_disabled(counterparty):
-                continue
-            if payable is not None and product.tx_disabled_only_by(
-                    counterparty, self._overdue_aggregate_keys(payable)):
-                continue
-            return REASON_COUNTERPARTY_TX_DISABLED
-        return None
+        counterparty = holder if self._is_pop(holder) else (
+            _vendor_of_product(self.model, holder) or holder)
+        if not product.is_tx_disabled(counterparty):
+            return None
+        if payable is not None and product.tx_disabled_only_by(
+                counterparty, self._overdue_aggregate_keys(payable)):
+            return None
+        return REASON_COUNTERPARTY_TX_DISABLED
 
     def _overdue_aggregate_keys(self, payable: _OpenPayable) -> set[tuple]:
         """The unpaid-aggregate keys (spec 33 §Non-payment consequences) an
@@ -1051,6 +1060,7 @@ class PipelineExecutor:
         self._tick_id = tick_id
         self._simulation_date = simulation_date
         self.tick_totals = self._empty_totals()
+        self._transfer_serials = {}
         self.balance_store.apply_due_deltas(simulation_date)
         if not self.is_runtime:
             return
@@ -1137,6 +1147,8 @@ class PipelineExecutor:
                 )
                 break
             paid_in_pass |= paid_now
+
+        self._release_finished_holds()
 
         # Spec 33 §Non-payment consequences: sequences are evaluated after the
         # settlement pass, so a payment that landed on this tick is counted
@@ -1749,6 +1761,7 @@ class PipelineExecutor:
                 ))
         node.product.commit_transact(node.ctx, accepted_count, accepted_amount,
                                      authorized_amount=auth_amount or 0.0)
+        self._hold_for_debit(node, accepted_amount)
         zero_quantity = accepted_count <= 0.0 and accepted_amount <= 0.0
         if node.profile is not None and not zero_quantity:
             self._run_profile_stages(
@@ -1760,6 +1773,158 @@ class PipelineExecutor:
                 simulation_date=simulation_date,
                 trigger_amounts=triggers,
             )
+
+    # ------------------------------------------------------------------ pending-debit holds (decision 71)
+
+    @staticmethod
+    def _instruction_key(ctx: IntentContext) -> tuple:
+        """One accepted root of a Pop at an instrument: root kind, Pop,
+        instrument, origin, root tick and need. A clearing shares it with
+        its authorization."""
+        return (ctx.root_kind, ctx.pop_id, ctx.instrument_vendor_id, ctx.instrument_product_id,
+                ctx.origin_vendor_id, ctx.origin_product_id, ctx.root_tick_id,
+                ctx.geography, ctx.category, ctx.presence)
+
+    def _debit_hold_of(self, product: GenericProduct, ctx: Optional[IntentContext]) -> Optional[tuple]:
+        """The hold an instruction of `ctx` places at `product`, or None: a
+        `Spend` message that moves money, or a `Withdraw`, at the instrument
+        of the context, when that instrument has a balance container."""
+        if ctx is None or ctx.instrument != product.key or not product.has_balance_container:
+            return None
+        if ctx.root_kind == "Spend":
+            if not ctx.moves_money:
+                return None
+        elif ctx.root_kind != "Withdraw":
+            return None
+        return (product.key, ctx.pop_id, self._instruction_key(ctx))
+
+    def _debit_expected(self, product: GenericProduct, incoming_intent_id: str) -> bool:
+        """Whether the instrument's profile authors a customer-funds debit
+        that an accepted `incoming_intent_id` leads to: an asset-transfer
+        rule that draws the balance container for the amount of an intent of
+        that chain, or of a settlement demand (of any profile) that follows
+        from one."""
+        cache_key = (product.product_id, incoming_intent_id)
+        known = self._debit_expected_cache.get(cache_key)
+        if known is not None:
+            return known
+        profile = self._profile_index.get(product.cfg_profile_id) if product.cfg_profile_id else None
+        expected = False
+        if profile is not None:
+            fee_ids = {f.fee_id for other in self._profile_index.values()
+                       for seq in other.fee_sequences for f in seq.fees}
+            # A rule that takes a fee from the row is not the debit of the
+            # instruction's own amount.
+            debit_triggers = {rule.trigger_id for rule in profile.asset_transfer_rules
+                              if rule.source_container_ref == product.balance_container_ref
+                              and rule.amount_basis != "fee_amount"
+                              and rule.trigger_id not in fee_ids}
+            # The intent ids of the chain the incoming intent belongs to, up
+            # and down the authored routes, then every fee and demand that
+            # follows from them. Reading too wide costs nothing: a hold with
+            # no debit left to wait for ends with the settlement pass.
+            reached = {incoming_intent_id}
+            grew = bool(debit_triggers)
+            while grew:
+                grew = False
+                for other in self._profile_index.values():
+                    for intent_cfg in other.transaction_intents:
+                        chain = {intent_cfg.intent_id} | {
+                            d.outgoing_intent_id for d in intent_cfg.destinations}
+                        if reached & chain and not chain <= reached:
+                            reached |= chain
+                            grew = True
+                    items = [(f.fee_id, f.trigger_ids) for seq in other.fee_sequences for f in seq.fees]
+                    items += [(d.settlement_demand_id, d.trigger_ids)
+                              for seq in other.settlement_demand_sequences
+                              for d in seq.settlement_demands]
+                    for item_id, trigger_ids in items:
+                        if item_id not in reached and reached.intersection(trigger_ids):
+                            reached.add(item_id)
+                            grew = True
+            expected = bool(debit_triggers & reached)
+        self._debit_expected_cache[cache_key] = expected
+        return expected
+
+    def _hold_for_debit(self, node: _PathNode, accepted_amount: float) -> None:
+        """Spec 31 §Holds (decision 71): an accepted `Spend` that moves money
+        and an accepted `Withdraw` reduce the Pop's available balance at the
+        instrument until their customer-funds debit executes or is
+        terminally rejected. No hold where the profile authors no such debit."""
+        hold = self._debit_hold_of(node.product, node.ctx)
+        if hold is None or accepted_amount <= 0.0:
+            return
+        if not self._debit_expected(node.product, node.incoming_intent_id):
+            return
+        node.product.hold_pending_debit(hold[1], hold[2], accepted_amount)
+
+    def _instrument_of_hold(self, hold: tuple) -> Optional[GenericProduct]:
+        vendor = self.model.vendors.get(hold[0][0])
+        return vendor.products.get(hold[0][1]) if vendor is not None else None
+
+    def _debit_waits(self, pending: "_PendingTransfer") -> None:
+        """A customer-funds debit was refused by a custodian that cannot act:
+        not a terminal rejection. The instruction's hold stays; a debit of
+        an instruction whose hold has already ended holds its own amount."""
+        hold = pending.hold
+        if hold is None:
+            return
+        waiting = self._waiting_debits.setdefault(hold, [])
+        waiting.append(pending.amount)
+        # The hold covers what will be drawn from the row: the waiting
+        # amounts as the transfers carry them (rounded for the wire).
+        product = self._instrument_of_hold(hold)
+        if product is not None:
+            product.hold_pending_debit_at_least(hold[1], hold[2], sum(waiting))
+
+    def _debit_done(self, pending: "_PendingTransfer", waited: bool) -> None:
+        """A customer-funds debit executed or was terminally rejected: its
+        amount leaves the hold of its instruction. A debit of that
+        instruction that still waits keeps its own amount held."""
+        hold = pending.hold
+        if hold is None:
+            return
+        product = self._instrument_of_hold(hold)
+        if waited:
+            waiting = self._waiting_debits.get(hold, [])
+            if pending.amount in waiting:
+                waiting.remove(pending.amount)
+            if not waiting:
+                self._waiting_debits.pop(hold, None)
+        still_waiting = self._waiting_debits.get(hold)
+        if product is None:
+            return
+        # The part of the hold this debit stood for ends; what is left of
+        # the instruction (another debit of it not yet run) stays held.
+        half_unit = 0.5 * 10 ** (-self.cfg.simulation.amount_scale_dp)
+        product.reduce_pending_debit(hold[1], hold[2], pending.amount, tolerance=half_unit)
+        if still_waiting:
+            product.hold_pending_debit_at_least(hold[1], hold[2], sum(still_waiting))
+
+    def _release_finished_holds(self) -> None:
+        """End of the settlement pass: an instruction with no debit waiting
+        and nothing of its chain outstanding (no demand still to be invoiced
+        or paid) has no customer-funds debit left to wait for."""
+        held = [(product, pop_id, instruction)
+                for vendor_id in sorted(self.model.vendors)
+                for product_id, product in sorted(self.model.vendors[vendor_id].products.items())
+                for pop_id, instruction in product.pending_debit_instructions()]
+        if not held:
+            return
+        outstanding: set[tuple] = set()
+        for group in self._demand_invoice_groups.values():
+            outstanding.update(self._instruction_key(c.ctx) for c in group.components
+                               if c.ctx is not None)
+        for payable in self._open_payables.values():
+            if not payable.resolved:
+                outstanding.update(self._instruction_key(c.ctx) for c in payable.components
+                                   if c.ctx is not None)
+        for product, pop_id, instruction in held:
+            if instruction in outstanding:
+                continue
+            if self._waiting_debits.get((product.key, pop_id, instruction)):
+                continue
+            product.release_pending_debit(pop_id, instruction)
 
     def _emit_rejected_legs(self, node: _PathNode, root_intent_id: str,
                             authorized: Optional[tuple[float, float]] = None) -> None:
@@ -1978,7 +2143,7 @@ class PipelineExecutor:
                 # fold into the fee invoice aggregation table. Aggregation key
                 # is invoice_issue_date, emission happens on that date.
                 if fee.settlement_trigger_event == "invoice_transaction_event":
-                    self._queue_fee_invoice_component(fee, fee_cfg)
+                    self._queue_fee_invoice_component(fee, fee_cfg, resolver.ctx)
 
         # Spec 40 §settlement_demand_sequences (v4): settlement-demand accruals
         # execute after fees in the profile so fee amounts can feed demand
@@ -2348,14 +2513,35 @@ class PipelineExecutor:
         rounded_amount = round_amount(amt, sim.amount_scale_dp, sim.amount_rounding_mode)
 
         pop_scoped = ctx is not None and bool(source.pop_id or destination.pop_id)
-        transfer_id = f"xfer_{profile.pipeline_profile_id}_{rule.trigger_id}_{tick_id}"
+        # Spec 52 (decision 74): the id names the owning product, and carries
+        # a per-tick serial, from 1 in emission order, among the transfers of
+        # that product, trigger and Pop. Any of them can repeat within a tick
+        # (several needs or channels, two rules on one trigger, an older
+        # chain settled late), so the serial is always present.
+        serial_key = (owning_product.product_id, rule.trigger_id,
+                      ctx.pop_id if pop_scoped else None)
+        serial = self._transfer_serials.get(serial_key, 0) + 1
+        self._transfer_serials[serial_key] = serial
+        transfer_id = f"xfer_{owning_product.product_id}_{rule.trigger_id}_{tick_id}"
         if pop_scoped:
             transfer_id = f"{transfer_id}_{ctx.pop_id}"
+        transfer_id = f"{transfer_id}_{serial}"
         src_part = source.parts[0]
         dst_part = destination.parts[0]
+        # Decision 71: this is the customer-funds debit of an accepted Spend
+        # or Withdraw when it draws the Pop's balance row for the amount of
+        # the instruction itself (the intent's or a demand's, not a fee's).
+        hold = None
+        if rule.amount_basis != "fee_amount" and rule.trigger_id in trigger_amounts:
+            hold = self._debit_hold_of(owning_product, ctx)
+        if hold is not None and not (
+                src_part.product_id == owning_product.product_id
+                and src_part.container_ref == owning_product.balance_container_ref
+                and src_part.holder_id == ctx.pop_id):
+            hold = None
         self._run_transfer(_PendingTransfer(
             source=source, destination=destination, amount=rounded_amount, value_date=v_date,
-            reason=f"transfer_rule:{rule.trigger_id}",
+            reason=f"transfer_rule:{rule.trigger_id}", hold=hold,
             event=AssetTransfer(
                 transfer_id=transfer_id,
                 tick_id=tick_id,
@@ -2401,6 +2587,7 @@ class PipelineExecutor:
             if first:
                 self._emit_transfer(replace(event, status="failed", reason_code=gate))
                 self._pending_transfers.append(pending)
+                self._debit_waits(pending)
             return False
         # Debit the source (non-sink enforced by the balance store; a claim
         # or a customer-funds row falls with the cash behind it), then the
@@ -2409,11 +2596,13 @@ class PipelineExecutor:
             pending.source, pending.amount, value_date, simulation_date, pending.reason)
         if not accepted:
             self._emit_transfer(replace(event, status="failed", reason_code=reason))
+            self._debit_done(pending, waited=not first)
             return True
         self._credit_endpoint(pending.destination, pending.amount, value_date, simulation_date,
                               pending.reason)
         self._emit_transfer(event)
         self._emit_backing_transfer(event, pending.source.parts[0], pending.destination.parts[0])
+        self._debit_done(pending, waited=not first)
         return True
 
     def _retry_pending_transfers(self, tick_id: int, simulation_date: _date_t) -> None:
@@ -2514,22 +2703,66 @@ class PipelineExecutor:
 
     # ------------------------------------------------------------------ invoice aggregation (v4)
 
+    def _party_product(self, agent_id: Optional[str], product_id: Optional[str],
+                       issuing_product_id: Optional[str],
+                       ctx: Optional[IntentContext]) -> Optional[str]:
+        """The product a vendor side of an invoice settles through (spec 40
+        §Lifecycle date semantics, decision 77: invoices are per product).
+        The product its role names; for a role that names the vendor only,
+        the product that accrued the item when the vendor owns it, else the
+        instrument of the chain when the vendor owns it, else the vendor's
+        only product. None for a Pop or `MAL`, and when none of these names
+        one."""
+        vendor = self.model.vendors.get(agent_id) if agent_id else None
+        if vendor is None:
+            return None
+        if product_id and product_id in vendor.products:
+            return product_id
+        if issuing_product_id and issuing_product_id in vendor.products:
+            return issuing_product_id
+        if (ctx is not None and ctx.instrument_vendor_id == agent_id
+                and ctx.instrument_product_id in vendor.products):
+            return ctx.instrument_product_id
+        if len(vendor.products) == 1:
+            return next(iter(vendor.products))
+        return None
+
+    def _own_product_or_none(self, agent_id: Optional[str],
+                             product_id: Optional[str]) -> Optional[str]:
+        """`product_id` when `agent_id` is a vendor that owns it, or is not a
+        vendor at all; None for a vendor's side labelled with a product of
+        another vendor."""
+        vendor = self.model.vendors.get(agent_id) if agent_id else None
+        if vendor is not None and product_id not in vendor.products:
+            return None
+        return product_id
+
     def _queue_fee_invoice_component(self, fee: FeeAccrual,
-                                      fee_cfg: FeeConfig) -> None:
+                                      fee_cfg: FeeConfig,
+                                      ctx: Optional[IntentContext] = None) -> None:
         """Fold an accrued fee into its invoice group (spec 33 §Invoice aggregation).
 
-        v4 key: `(fee_id, beneficiary_agent_id, beneficiary_product_id,
-        payer_agent_id, invoice_issue_date, currency, non_payable)`. Note that
-        non_payable splits payable vs informational groups so they don't mix.
+        Key: `(fee_id, beneficiary_agent_id, beneficiary_product_id,
+        payer_agent_id, payer_product_id, invoice_issue_date, currency,
+        non_payable)`. The invoice is per product on each vendor side
+        (decision 77): fees two instruments of one vendor owe do not share
+        an invoice. non_payable splits payable vs informational groups.
         """
         non_payable = bool(fee_cfg.non_payable_statement)
         issue_date_iso = fee.invoice_issue_date.isoformat()
+        beneficiary_product_id = self._party_product(
+            fee.beneficiary_agent_id, fee.beneficiary_product_id, fee.product_id, ctx
+        ) or fee.beneficiary_product_id
+        payer_product_id = self._party_product(
+            fee.payer_agent_id, fee.payer_product_id, fee.product_id, ctx
+        ) or fee.payer_product_id
         key = (
             "fee",
             fee.fee_id,
             fee.beneficiary_agent_id,
-            fee.beneficiary_product_id or "",
+            beneficiary_product_id or "",
             fee.payer_agent_id or "",
+            payer_product_id or "",
             issue_date_iso,
             fee.currency,
             non_payable,
@@ -2539,8 +2772,8 @@ class PipelineExecutor:
             suffix = "advisement" if non_payable else "payable"
             invoice_id = (
                 f"inv_{fee.fee_id}_{issue_date_iso}_"
-                f"{fee.beneficiary_product_id or fee.beneficiary_agent_id or 'self'}_"
-                f"{fee.payer_agent_id or 'self'}_{suffix}"
+                f"{beneficiary_product_id or fee.beneficiary_agent_id or 'self'}_"
+                f"{payer_product_id or fee.payer_agent_id or 'self'}_{suffix}"
             )
             group = _FeeInvoiceGroup(
                 key=key,
@@ -2548,9 +2781,9 @@ class PipelineExecutor:
                 pipeline_profile_id=fee.pipeline_profile_id,
                 fee_id=fee.fee_id,
                 beneficiary_agent_id=fee.beneficiary_agent_id,
-                beneficiary_product_id=fee.beneficiary_product_id or fee.product_id,
+                beneficiary_product_id=beneficiary_product_id or fee.product_id,
                 payer_agent_id=fee.payer_agent_id or "",
-                payer_product_id=fee.payer_product_id,
+                payer_product_id=payer_product_id,
                 invoice_issue_date=fee.invoice_issue_date,
                 payment_due_date=fee.payment_due_date,
                 currency=fee.currency,
@@ -2577,23 +2810,37 @@ class PipelineExecutor:
                                             ctx: Optional[IntentContext] = None,
                                             txn_count: float = 0.0) -> None:
         """Spec 40 §Refund/purchase netting rule: signed aggregation by
-        agent-pair + invoice_issue_date + issuer product scope. Canonical
-        direction: +amount if creditor == lexically-lower agent id. Each
-        accrual is kept as a component with its context (spec 33 §Stage 5).
-        A demand with `netting` false (ADR-0005 decision 45) gets a group of
-        its own and is invoiced and paid for its own amount.
+        agent-pair + the product of each vendor side + invoice_issue_date +
+        issuer product scope. Canonical direction: +amount if the creditor
+        is the lexically-lower (agent id, product id) side. Each accrual is kept as a component with
+        its context (spec 33 §Stage 5). The invoice is per product (decision
+        77): demands of two instruments of one vendor do not net together,
+        and each invoice is paid by, and to, the product it names. A demand
+        with `netting` false (ADR-0005 decision 45) gets a group of its own
+        and is invoiced and paid for its own amount.
         """
-        a, b = sorted([demand.creditor_agent_id, demand.debtor_agent_id])
-        creditor_is_a = (demand.creditor_agent_id == a)
+        creditor_product = self._party_product(
+            demand.creditor_agent_id, demand.creditor_product_id, issuing_product_id, ctx
+        ) or demand.creditor_product_id
+        debtor_product = self._party_product(
+            demand.debtor_agent_id, demand.debtor_product_id, issuing_product_id, ctx
+        ) or demand.debtor_product_id
+        # The canonical side is fixed by agent id, then by product id, so two
+        # products of one vendor keep one sign and their purchases and
+        # refunds net like those of two vendors.
+        creditor_side = (demand.creditor_agent_id, creditor_product or "")
+        debtor_side = (demand.debtor_agent_id, debtor_product or "")
+        side_a, side_b = sorted([creditor_side, debtor_side])
+        a, b = side_a[0], side_b[0]
+        creditor_is_a = (creditor_side == side_a)
         signed_amount = float(demand.amount) if creditor_is_a else -float(demand.amount)
-        # Preserve which product belongs to which canonical side so emission
-        # can populate beneficiary_product_id consistently.
+        # Which product belongs to which canonical side.
         if creditor_is_a:
-            agent_a_product = demand.creditor_product_id
-            agent_b_product = demand.debtor_product_id
+            agent_a_product = creditor_product
+            agent_b_product = debtor_product
         else:
-            agent_a_product = demand.debtor_product_id
-            agent_b_product = demand.creditor_product_id
+            agent_a_product = debtor_product
+            agent_b_product = creditor_product
 
         issue_date_iso = demand.invoice_issue_date.isoformat()
         key = (
@@ -2605,8 +2852,11 @@ class PipelineExecutor:
             # so cross-product accruals don't net accidentally.
             demand.pipeline_profile_id,
             issuing_product_id,
+            agent_a_product or "",
+            agent_b_product or "",
         )
-        invoice_id = f"inv_sd_{demand.pipeline_profile_id}_{a}_vs_{b}_{issue_date_iso}"
+        invoice_id = (f"inv_sd_{demand.pipeline_profile_id}_{agent_a_product or a}_vs_"
+                      f"{agent_b_product or b}_{issue_date_iso}")
         if demand.funding_pop_id is not None:
             # A demand one Pop's own funds pay never nets with another Pop's.
             key = key + ("funded", demand.funding_pop_id)
@@ -2688,7 +2938,12 @@ class PipelineExecutor:
                 pipeline_profile_id=group.pipeline_profile_id,
                 invoice_category="fee",
                 creditor_agent_id=group.beneficiary_agent_id,
-                creditor_product_id=group.beneficiary_product_id,
+                # The creditor product is a product of the beneficiary. A fee
+                # with no `beneficiary_product_role` is labelled with the
+                # product that accrued it, which another vendor may own: that
+                # is not where the beneficiary receives.
+                creditor_product_id=self._own_product_or_none(
+                    group.beneficiary_agent_id, group.beneficiary_product_id),
                 debtor_agent_id=group.payer_agent_id,
                 debtor_product_id=group.payer_product_id,
                 beneficiary_product_id=group.beneficiary_product_id,
@@ -3146,7 +3401,10 @@ class PipelineExecutor:
         # (spec 31 §CustodianProduct, decision 67).
         source = self._payer_endpoint(payable)
         destination = self._creditor_endpoint(payable)
-        dr_reason = self._movement_gate_reason(source, destination, payable)
+        # A creditor with no claim and no payment policy for the category has
+        # no receipt: nothing is drawn and the item stays unpaid (decision 81).
+        dr_reason = ("MISSING_CONTAINER_MAPPING" if destination is None
+                     else self._movement_gate_reason(source, destination, payable))
         accepted, draws = False, []
         if dr_reason is None:
             # Attempt the debit: all-or-nothing over the payer's parts (a
@@ -3183,34 +3441,32 @@ class PipelineExecutor:
             # or changes (spec 52).
             payable.failed_in_pass = True
             payable.failure_source_balance = self._source_balance(payable)
-            payable.failed_on_gate = self._payment_gate_reason(payable) is not None
+            payable.failed_on_gate = (destination is not None
+                                      and self._payment_gate_reason(payable) is not None)
             # Spec 52 §Money storage: a custodian's refusal is reported with
             # the existing payment-failure message; the gate reason is in the
             # condition, so a change of reason is reported again.
             message_type = "insufficient_funds" if payable.failed_on_gate else dr_reason.lower()
             self._report_condition(
                 payable, (message_type, dr_reason, amount), tick_id, simulation_date,
-                body=f"payment failed for {payable.invoice_id}: {dr_reason}")
+                body=(f"payment failed for {payable.invoice_id}: {dr_reason}"
+                      if destination is not None else
+                      f"no claim and no settlement_payment_policy receives "
+                      f"{payable.invoice_category} on creditor {payable.creditor_agent_id}"
+                      + (f" (product {payable.creditor_product_id})"
+                         if payable.creditor_product_id else "")
+                      + "; item stays unpaid"))
             return False
 
-        # Debit succeeded. Credit the creditor's destination if one is
-        # resolvable, else fall back to a symbolic sink path for the transfer
-        # event.
-        dest_part: Optional[_Part] = None
-        if destination is not None:
-            dest_part = self._credit_endpoint(destination, amount, simulation_date,
-                                              simulation_date, f"{reason}:{payable.invoice_id}")
-            dest_product_id = dest_part.product_id
-            dest_container_ref = dest_part.container_ref
-            dest_path = dest_part.path
-            # Spec 52 §value_transfer_event: the owner of the credited row. A
-            # claim is a row at the custodian, whoever holds it.
-            dest_agent_id = dest_part.agent_id
-        else:
-            dest_product_id = payable.creditor_product_id or payable.creditor_agent_id
-            dest_container_ref = "external_payments_received"
-            dest_path = f"[External][{payable.creditor_agent_id}][Payments-Received]"
-            dest_agent_id = payable.creditor_agent_id
+        # Debit succeeded. Credit the creditor's receipt.
+        dest_part: _Part = self._credit_endpoint(destination, amount, simulation_date,
+                                                 simulation_date, f"{reason}:{payable.invoice_id}")
+        dest_product_id = dest_part.product_id
+        dest_container_ref = dest_part.container_ref
+        dest_path = dest_part.path
+        # Spec 52 §value_transfer_event: the owner of the credited row. A
+        # claim is a row at the custodian, whoever holds it.
+        dest_agent_id = dest_part.agent_id
 
         transfer_id = f"xfer_pay_{payable.invoice_id}_{tick_id}"
         # Spec 52 §Stage 3 / §Stage 5: the Pop whose own funds moved.
@@ -3266,8 +3522,8 @@ class PipelineExecutor:
                 pop_id=transfer_pop_id,
                 source_holder_id=part.holder_id,
                 source_claim_ref=part.claim_ref,
-                destination_holder_id=dest_part.holder_id if dest_part is not None else None,
-                destination_claim_ref=dest_part.claim_ref if dest_part is not None else None,
+                destination_holder_id=dest_part.holder_id,
+                destination_claim_ref=dest_part.claim_ref,
             )
             self._emit_transfer(event)
             self._emit_backing_transfer(event, part, dest_part)
@@ -3362,9 +3618,9 @@ class PipelineExecutor:
         otherwise; `MAL` into its sink. A product that names
         `settlement_claim_ref` / `fee_claim_ref` receives a settlement / fee
         payment on that claim (spec 33 §Money storage). Otherwise: the
-        container the creditor product's own payment policy for the category
-        pays from, else the profile's first container whose ref names
-        'settlement'.
+        container or claim the creditor product's own payment policy for the
+        category pays from. A product with neither has no receipt for the
+        category and the payment is not made (ADR-0008 decision 81).
         """
         if not creditor_agent_id:
             return None
@@ -3380,16 +3636,12 @@ class PipelineExecutor:
             product = vendor.products.get(pid) if pid else None
             if product is None:
                 continue
-            claim_ref = (product.fee_claim_ref if invoice_category == "fee"
-                         else product.settlement_claim_ref)
-            claim = next((c for c in product.claims if c.claim_ref == claim_ref), None)
+            claim = (product.fee_claim_ref if invoice_category == "fee"
+                     else product.settlement_claim_ref)
             if claim is not None:
                 try:
-                    return self._claim_endpoint(
-                        product.cfg_role_bindings,
-                        ClaimEndpointConfig(custodian_role=claim.custodian_role,
-                                            claim_ref=claim.claim_ref),
-                        product.product_id)
+                    return self._claim_endpoint(product.cfg_role_bindings, claim,
+                                                product.product_id)
                 except RoleResolutionError:
                     pass
             if product.cfg_profile_id is None:
@@ -3417,12 +3669,6 @@ class PipelineExecutor:
                 found = vault(policy.source_container_ref)
                 if found is not None:
                     return found
-            # Fallback: any container with 'settlement' in the ref.
-            for c_cfg in profile.value_container_construction:
-                if "settlement" in c_cfg.container_ref.lower():
-                    found = vault(c_cfg.container_ref)
-                    if found is not None:
-                        return found
         return None
 
     # ------------------------------------------------------------------ operator messages + actions

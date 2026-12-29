@@ -41,7 +41,12 @@ import random
 from dataclasses import dataclass
 from typing import Optional
 
-from engine.config.models import ISSUER_ROOT_INTENT_IDS, POP_ROOT_INTENT_IDS, ProductConfig
+from engine.config.models import (
+    ISSUER_ROOT_INTENT_IDS,
+    POP_ROOT_INTENT_IDS,
+    ClaimEndpointConfig,
+    ProductConfig,
+)
 from engine.numeric import round_amount, round_count
 from engine.pipeline.intents import (
     MESSAGE_KIND_AUTHORIZATION,
@@ -158,10 +163,11 @@ class GenericProduct:
         self.cfg_profile_id: str | None = cfg.pipeline_profile_id
         self.cfg_role_bindings = cfg.pipeline_role_bindings
         # ADR-0008: the claims this product holds at custodians and the two
-        # that receive settlement and fee payments.
+        # that receive settlement and fee payments, each named as
+        # `{custodian_role, claim_ref}` (decision 76).
         self.claims = list(cfg.claims)
-        self.settlement_claim_ref: str | None = cfg.settlement_claim_ref
-        self.fee_claim_ref: str | None = cfg.fee_claim_ref
+        self.settlement_claim_ref: ClaimEndpointConfig | None = cfg.settlement_claim_ref
+        self.fee_claim_ref: ClaimEndpointConfig | None = cfg.fee_claim_ref
         self.is_sink: bool = cfg.is_sink
         self.is_instrument: bool = cfg.is_instrument
         self.is_custodian: bool = cfg.is_custodian
@@ -171,6 +177,9 @@ class GenericProduct:
         self.balance_container_ref: Optional[str] = cfg.balance_container_ref
         self._balance_store = None
         self._amount_scale_dp: int = 2
+        # ADR-0008 decision 71: pop_id -> instruction -> amount held for an
+        # accepted Spend or Withdraw whose customer-funds debit is waiting.
+        self._pending_debits: dict[str, dict[tuple, float]] = {}
         # ADR-0007 per-counterparty gate (spec 31 §Non-payment consequences).
         # A counterparty is closed by the operator (`DisableTx`), by one or
         # more non-payment sequences, or both. `accepting_transact` is a
@@ -278,11 +287,70 @@ class GenericProduct:
             return 0.0
         return self._balance_store.balance(self.product_id, self.balance_container_ref, holder_id=pop_id)
 
+    # Holds (spec 31 §Holds, ADR-0008 decision 71). An accepted `Spend` that
+    # moves money, or an accepted `Withdraw`, is an instruction waiting for
+    # its customer-funds debit. Its amount stays held, per Pop and per
+    # instruction, until that debit executes or is terminally rejected.
+
+    def hold_pending_debit(self, pop_id: str, instruction: tuple, amount: float) -> None:
+        if amount <= 0.0:
+            return
+        held = self._pending_debits.setdefault(pop_id, {})
+        held[instruction] = held.get(instruction, 0.0) + float(amount)
+
+    def hold_pending_debit_at_least(self, pop_id: str, instruction: tuple, amount: float) -> None:
+        """Hold no less than `amount` for one instruction: the amount of its
+        debit that is waiting, as it will be drawn from the row."""
+        if amount <= 0.0:
+            return
+        held = self._pending_debits.setdefault(pop_id, {})
+        if amount > held.get(instruction, 0.0):
+            held[instruction] = float(amount)
+
+    def reduce_pending_debit(self, pop_id: str, instruction: tuple, amount: float,
+                             tolerance: float = 0.0) -> None:
+        """A debit of `amount` for one instruction executed or was rejected
+        for good: that much of its hold ends. A remainder within `tolerance`
+        (the rounding of the transfer) ends with it."""
+        held = self._pending_debits.get(pop_id)
+        if not held or instruction not in held:
+            return
+        left = held[instruction] - float(amount)
+        if left <= tolerance:
+            self.release_pending_debit(pop_id, instruction)
+        else:
+            held[instruction] = left
+
+    def release_pending_debit(self, pop_id: str, instruction: tuple) -> float:
+        """End the hold of one instruction. Returns the amount released."""
+        held = self._pending_debits.get(pop_id)
+        if not held or instruction not in held:
+            return 0.0
+        amount = held.pop(instruction)
+        if not held:
+            del self._pending_debits[pop_id]
+        return amount
+
+    def pending_debit_instructions(self) -> list[tuple[str, tuple]]:
+        """Every `(pop_id, instruction)` that still holds an amount, sorted."""
+        return sorted(((pop_id, instruction) for pop_id, held in self._pending_debits.items()
+                       for instruction in held), key=repr)
+
+    def pending_debit_for_pop(self, pop_id: str) -> float:
+        return sum(self._pending_debits.get(pop_id, {}).values())
+
+    @property
+    def held_amount(self) -> float:
+        """Total held over Pops."""
+        return sum(sum(held.values()) for held in self._pending_debits.values())
+
     def held_for_pop(self, pop_id: str) -> float:
-        return 0.0
+        return self.pending_debit_for_pop(pop_id)
 
     def available_balance(self, pop_id: str) -> float:
-        """Spec 33 §Available balance: balance − open authorizations of the Pop."""
+        """Spec 33 §Available balance: the Pop's balance − its holds (open
+        authorizations, and accepted instructions whose customer-funds debit
+        has not yet executed)."""
         return max(0.0, self.instrument_balance(pop_id) - self.held_for_pop(pop_id))
 
     @property
@@ -431,6 +499,7 @@ class GenericProduct:
             snap["balance_container_ref"] = self.balance_container_ref
             snap["customer_balance_amount"] = round_amount(
                 self.customer_balance_amount, amount_scale_dp, amount_mode)
+            snap["held_amount"] = round_amount(self.held_amount, amount_scale_dp, amount_mode)
         return snap
 
 
@@ -460,7 +529,9 @@ class RetailPaymentCardPrepaid(_FrictionMixin, GenericProduct):
       the approval is further limited by the Pop's available balance.
     - `onboarding_friction` is drawn on `Onboard`.
     - Holds per Pop: an accepted Spend authorization adds its authorized
-      amount; its clearing subtracts the authorized amount it closes. Holds
+      amount; its clearing subtracts the authorized amount it closes and the
+      cleared amount stays held until its customer-funds debit executes
+      (`GenericProduct.hold_pending_debit`, ADR-0008 decision 71). Holds
       are product state, not a value container (ADR-0005 decision 20).
     """
 
@@ -483,10 +554,10 @@ class RetailPaymentCardPrepaid(_FrictionMixin, GenericProduct):
 
     @property
     def held_amount(self) -> float:
-        return sum(self._holds.values())
+        return sum(self._holds.values()) + super().held_amount
 
     def held_for_pop(self, pop_id: str) -> float:
-        return self._holds.get(pop_id, 0.0)
+        return self._holds.get(pop_id, 0.0) + self.pending_debit_for_pop(pop_id)
 
     def commit_transact(self, ctx: IntentContext, count: float, amount: float,
                         authorized_amount: float = 0.0) -> None:

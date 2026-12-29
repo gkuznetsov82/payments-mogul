@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 from datetime import date as _date_t
 from typing import Any, ClassVar, Literal, Optional
-from pydantic import BaseModel, field_validator, model_validator
+from pydantic import BaseModel, ValidationError, field_validator, model_validator
 
 
 # Rounding modes allowed by simulation.count_rounding_mode / amount_rounding_mode (spec 40).
@@ -201,6 +201,15 @@ class PipelineRoleBindings(BaseModel):
         dropped: an opening balance or a role authored under a wrong key
         would otherwise load as absent."""
         if isinstance(data, dict):
+            # Spec 50 §Money storage `E_DEPOSIT_OPENING_INVALID` (ADR-0008
+            # decisions 70, 78): opening claim rows are authored on the
+            # custodian product, beside the bindings, never under them.
+            if "deposit_opening_balances" in data:
+                raise ValueError(
+                    "E_DEPOSIT_OPENING_INVALID: deposit_opening_balances[] is nested under "
+                    "pipeline_role_bindings; it is authored on the CustodianProduct, beside "
+                    "pipeline_role_bindings"
+                )
             unknown = sorted(str(k) for k in data if k not in cls.model_fields)
             if unknown:
                 raise ValueError(
@@ -313,21 +322,15 @@ class ProductClaimConfig(BaseModel):
 class DepositOpeningBalanceConfig(BaseModel):
     """Spec 40 §Money storage `deposit_opening_balances[]` (ADR-0008 decision
     57): the opening amount of one claim row at a custodian. `currency` is
-    a field of every row; the loader reports a row that omits it, with
-    `E_POP_CLAIM_OPENING_INVALID` when it is a Pop's row (spec 50)."""
+    a field of every row and equals `money.default_currency`; it is not
+    typed here: a row that omits it, or carries anything else, is
+    `E_CLAIM_OPENING_CURRENCY_INVALID`, which the loader reports
+    (`_validate_money_storage`) with the other checks on the rows (spec 50
+    §Money storage). A loaded config always carries an ISO 4217 code."""
     holder_id: str
     claim_ref: str
     opening_amount: float
-    currency: Optional[str] = None
-
-    @field_validator("currency")
-    @classmethod
-    def iso_alpha3(cls, v: Optional[str]) -> Optional[str]:
-        if v is not None and not _ISO_4217_ALPHA3.match(v):
-            raise ValueError(
-                f"E_OPENING_BALANCE_CURRENCY_INVALID: currency must be ISO 4217 alpha-3, got '{v}'"
-            )
-        return v
+    currency: Any = None
 
     @field_validator("opening_amount")
     @classmethod
@@ -371,15 +374,31 @@ class ProductConfig(BaseModel):
     # holds at custodians, named by its own `claim_ref`. `settlement_claim_ref`
     # / `fee_claim_ref` name the claims that receive settlement and fee
     # payments. `deposit_opening_balances[]`: opening claim rows, on a
-    # `CustodianProduct` only. Every `E_CLAIM_REF_INVALID` condition on these
-    # fields (a claim declared twice, a settlement or fee claim ref that is
-    # not in `claims[]`, opening rows on another class or authored twice) is
-    # checked by the loader, after `E_CORRESPONDENT_UNBOUND` (spec 50 §Money
-    # storage, validation order); the model only types them.
+    # `CustodianProduct` only. `settlement_claim_ref` / `fee_claim_ref` are
+    # objects `{custodian_role, claim_ref}` (decision 76) and load as
+    # `ClaimEndpointConfig`. They are not typed here: every
+    # `E_CLAIM_REF_INVALID` condition on these fields (a claim declared
+    # twice, a settlement or fee claim ref that is not such an object or
+    # matches no entry of `claims[]`, opening rows authored twice) and
+    # `E_DEPOSIT_OPENING_INVALID` (opening rows on another class) is checked
+    # by the loader, after `E_CORRESPONDENT_UNBOUND` (spec 50 §Money storage,
+    # validation order). A loaded config carries `None` or the object.
     claims: list[ProductClaimConfig] = []
-    settlement_claim_ref: Optional[str] = None
-    fee_claim_ref: Optional[str] = None
+    settlement_claim_ref: Any = None
+    fee_claim_ref: Any = None
     deposit_opening_balances: list[DepositOpeningBalanceConfig] = []
+
+    @field_validator("settlement_claim_ref", "fee_claim_ref", mode="before")
+    @classmethod
+    def claim_ref_object(cls, v):
+        """An authored `{custodian_role, claim_ref}` becomes the claim end it
+        names. Any other value is kept as authored for the loader to report."""
+        if isinstance(v, dict):
+            try:
+                return ClaimEndpointConfig.model_validate(v, strict=True)
+            except ValidationError:
+                return v
+        return v
 
     @property
     def is_custodian(self) -> bool:
@@ -1106,6 +1125,11 @@ _CURRENCY_CATALOG_FORMATS = ("yaml", "json")
 _FX_LOCAL_FORMATS = ("yaml", "json", "csv")
 _ISO_3166_ALPHA2 = re.compile(r"^[A-Z]{2}$")
 _ISO_4217_ALPHA3 = re.compile(r"^[A-Z]{3}$")
+
+
+def is_currency_code(value: Any) -> bool:
+    """Whether `value` is an ISO 4217 alpha-3 code as this config spells one."""
+    return isinstance(value, str) and bool(_ISO_4217_ALPHA3.match(value))
 
 
 class MoneyConfig(BaseModel):
