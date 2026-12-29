@@ -484,7 +484,7 @@ async def test_failed_settlement_keeps_the_obligation_and_on_hold_follows_the_ac
     failed = {k: v for k, v in target.items() if k not in ("on_hold", "last_resolution")}
     failed.update({"settled_amount": {"amount": "0.00", "currency": "USD"},
                    "residual_amount": target["amount"], "mode": "failed",
-                   "final_status": "failed", "transfer_id": None})
+                   "final_status": "failed", "transfer_ids": []})
     await eng._emit("settlement_resolution_event", failed)
     row = next(o for o in eng.build_snapshot()["obligations"] if o["invoice_id"] == inv_id)
     assert row["last_resolution"]["final_status"] == "failed"
@@ -504,7 +504,7 @@ async def test_failed_settlement_keeps_the_obligation_and_on_hold_follows_the_ac
     paid = dict(failed)
     paid.update({"settled_amount": target["amount"],
                  "residual_amount": {"amount": "0.00", "currency": "USD"},
-                 "mode": "paid", "final_status": "paid", "transfer_id": "xfer-test"})
+                 "mode": "paid", "final_status": "paid", "transfer_ids": ["xfer-test"]})
     await eng._emit("settlement_resolution_event", paid)
     assert inv_id not in {o["invoice_id"] for o in eng.build_snapshot()["obligations"]}
 
@@ -558,12 +558,15 @@ async def test_container_movement_totals_equal_the_sums_over_non_failed_transfer
                 continue
             d = e["data"]
             amt = _amount(d["amount"])
-            dst = expected.setdefault((d["destination_product_id"], d["destination_container_path"]), [0.0, 0])
-            dst[0] += amt
-            dst[1] += 1
-            src = expected.setdefault((d["source_product_id"], d["source_container_path"]), [0.0, 0])
-            src[0] -= amt
-            src[1] += 1
+            # A backing-cash movement names only the side whose cash moved
+            # (spec 52 §Money storage); the other side is null.
+            for side, sign in (("destination", 1.0), ("source", -1.0)):
+                if d[f"{side}_container_path"] is None:
+                    assert d[f"{side}_product_id"] is None and d[f"{side}_container_ref"] is None
+                    continue
+                total = expected.setdefault((d[f"{side}_product_id"], d[f"{side}_container_path"]), [0.0, 0])
+                total[0] += sign * amt
+                total[1] += 1
         rows = {(c["product_id"], c["path"]): c for c in snap["containers"]}
         assert set(expected) <= set(rows), "every moved container has a snapshot row"
         for key, row in rows.items():

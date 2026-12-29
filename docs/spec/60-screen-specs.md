@@ -73,7 +73,7 @@ Each applies when its stage is delivered. Field sources: **`52-realtime-ui-proto
 - **Stage 3:** Pop block shows own funds and, per instrument, balance and available balance; instrument rows show total customer balance; world summary shows income, loaded and withdrawn amounts for the tick.
 - **Stage 4:** a `MAL` (Market At Large) row is shown apart from the vendor roster, with its population share and absorbed spend; it has no gates and no drill-down.
 - **Stage 5:** Pop block shows share of wallet per instrument and for `MAL`; the `MAL` row no longer shows a population share. Per instrument, the Pop block shows active and dormant counts. A spend line in the pipeline log shows category, presence and geography, and MCC once the channel has coded it. The Obligations view lists the Stage 5 funding and `MAL` settlement demands. A `Load` line names the funding rail.
-- **ADR-0008:** Pop block shows cash-in-hand, bank claim, and own funds. A `Load` line names the custodian when the Pop has one. Accounts shows custodian cash, issuer customer-funds cash, and one deposit row per holder.
+- **ADR-0008:** Pop block shows cash-in-hand, bank claim, and own funds. A `Load` line names the custodian when the Pop has one. Accounts shows custodian cash, issuer customer-funds cash, and one deposit row per `(holder_id, claim_ref)`.
 
 No stage of ADR-0005 adds a view or a key binding. Section layout for a growing world is **§Section layout**.
 
@@ -186,7 +186,7 @@ This prototype UI remains text-first and does not require graphical chart render
 
 ## Web client (ADR-0009)
 
-**Binding:** required when handoff **`93`** is delivered. The web client is the primary operator surface. It reaches parity with today’s TUI: the same sections, the same snapshot and history sources, the same commands. Charts stay out of this handoff.
+**Binding:** required. Handoff **`93`** is delivered on `web-client`. The web client is the primary operator surface. It reaches parity with today’s TUI: the same sections, the same snapshot and history sources, the same commands. Charts stay out of this handoff.
 
 ### Shell
 
@@ -194,11 +194,13 @@ This prototype UI remains text-first and does not require graphical chart render
 - Next Day is enabled only while paused.
 - Reconnect is in the lifecycle banner and is shown whenever no stream is live.
 - Exit disconnects this browser session and leaves Reconnect available.
-- Sections: World, Pipeline, Books, Accounts, Obligations, Messages, Logs. Keys `1`–`7` switch them in that order.
+- While no stream is live, including after Exit, between retries and while offline, run-strip commands, gate commands, obligation actions and Older are disabled. Exit and Reconnect stay available. The strip does not present a stale `running` mode as live.
+- Sections: World, Pipeline, Books, Accounts, Obligations, Messages, Logs. Keys `1`–`7` switch them in that order. Those keys are ignored while a selector has focus.
+- There is no Reconnect shortcut. The TUI `Ctrl+O` is not used.
 
 ### Session and history
 
-- Connect order: `GET /snapshot`, fill each windowed section from `GET /history/events`, then SSE `/events`. Join by `seq` and `last_event_seq` as **`52`** §Client use of history.
+- Connect order: `GET /snapshot`, fill from `GET /history/events`, then SSE `/events`. One unfiltered paged query may feed every windowed section. Join by `seq` and `last_event_seq` as **`52`** §Client use of history.
 - Window depth is `config.debug_history_default_ticks`, clamped to `config.debug_history_max_ticks`. Line cap is 2000 per windowed list.
 - Current state, `obligations[]`, `ledgers[]` and container `current_balance` / `movement_*` come from the snapshot.
 - Older / Live apply to Logs, Pipeline, Books / Movements and Accounts / Movements, with the same rules as **§TUI history window** Stage 3.
@@ -214,13 +216,18 @@ This prototype UI remains text-first and does not require graphical chart render
 - World fields are those of **View A**, including later stage additions, shown when the snapshot carries them.
 - Pipeline, Books, Accounts, Obligations, Messages and Logs follow Views B–F and **§Selected-row detail**.
 - Obligations scoping matches today’s TUI: for the selected agent, creditor + issued keeps rows whose `creditor_agent_id` is that agent; creditor + received keeps rows whose creditor is that agent and whose debtor is not; debtor + issued keeps rows whose debtor is that agent and whose creditor is not; debtor + received keeps rows whose `debtor_agent_id` is that agent.
-- Pay now, hold and release hold post to `/actions/pay_now`, `/actions/hold` and `/actions/release_hold` with `entity_type` and `entity_id`.
-- A snapshot field is shown when present and omitted when absent, so the client runs before and after handoff `92`.
+- Pay now, hold and release hold post to `/actions/pay_now`, `/actions/hold` and `/actions/release_hold` with `entity_type` `invoice` and `entity_id` equal to the selected `invoice_id`. A `settlement_demand_id` is shared by many open invoices and does not name one row.
+- The Obligations and Messages agent selectors list vendors, then `MAL`, then Pops, all from the snapshot. The party rules above then apply to the selected id.
+- Drill-through uses the message `invoice_id`. The `settlement_demand_id` is used only when the message names no invoice. When no open obligation matches, the page stays in Messages and says so. A successful drill-through moves keyboard focus to the Obligations list.
+- A snapshot field is shown when present and omitted when absent, so the client runs before and after handoff `92`. A key whose value is `null`, undefined or an empty string counts as absent. Zero and `false` are shown. A container row with no `current_balance` shows no balance figure.
+- Rates and cadences are shown as the literal number the snapshot carries.
+- A message timestamp is the tick the message arrived in, with `simulation_date` when present.
+- A list-line time is the client clock when the line was written. Filled and Older lines carry the fetch time.
 - No vendor, product or Pop id is written into the client.
 
 ### Out of this handoff
 
-Charts, new filters, compare-by-tick, hierarchical expand/collapse, and a dedicated intent-trace view.
+Charts, new filters, compare-by-tick, hierarchical expand/collapse, a dedicated intent-trace view, View A expand/collapse and quick jump, View B filters and phase-order sort, View C and View D default-currency roll-ups, and View D `unmapped` / `unbalanced` highlighting.
 
 ---
 
@@ -274,6 +281,10 @@ Charts, new filters, compare-by-tick, hierarchical expand/collapse, and a dedica
   - **Live** drops what **Older** fetched and returns the section to the window.
   - While a section holds fetched blocks, the tick window does not trim that section. The line cap still applies, oldest lines first.
   - When the cap is reached, **Older** is disabled until **Live** is used.
+  - After an Older that found no event, the next Older looks further back only while the tick it started from is still in the window.
+  - After the line cap has dropped a whole fetched block, the next Older starts before the oldest line actually held.
+  - A list whose Older fetch is in flight is not trimmed by the window. Live pressed during a fetch discards the late block.
+  - The web client does not have to move the view to the fetched block.
   - Both controls are keyboard reachable. Fetched lines are selectable and show their payload in the detail pane like live lines.
 - A failed fetch is logged with its reason. The section keeps what it showed.
 - The TUI has no control to jump to an arbitrary period.
@@ -318,6 +329,9 @@ Charts, new filters, compare-by-tick, hierarchical expand/collapse, and a dedica
   - intake phase countdown: remaining `intake_window_ms` slice (speed-adjusted),
   - processing phase countdown: remaining `tick_wall_clock_base_ms - intake_window_ms` slice (speed-adjusted).
 - Do not display intake and full tick as additive independent waits.
+- After `tick_committed` the web client may keep the processing label and count `inter_tick_wait_ms`. "Processing: overrun" shows when the slice is spent before the commit.
+- A client that connects in the middle of a phase shows no countdown until the next phase event.
+- For a Next Day this client asked for, the web strip may stay `paused` through the tick so Next Day keeps focus.
 
 ### Date/currency display contract (prototype extension)
 
@@ -339,7 +353,7 @@ As the world grows, World, Books and Accounts must not present every vendor, Pop
 
 - A section with sub-tabs shows a sub-tab bar under the section title. One sub-tab is active. The others are hidden, not merely scrolled out of view.
 - The active sub-tab of each section is kept for the client session. Leaving the section and returning shows the same sub-tab.
-- `Shift+Left` and `Shift+Right` move to the previous and next sub-tab of the active section. Both are listed in the footer while that section is active. The sub-tab bar is also keyboard reachable.
+- `Shift+Left` and `Shift+Right` move to the previous and next sub-tab of the active section, and wrap. Both are listed in the footer while that section is active. The sub-tab bar is also keyboard reachable.
 - A world reset returns every section to its first sub-tab and clears every scope selector.
 
 | Section | Sub-tabs, in order | First sub-tab |
@@ -357,12 +371,12 @@ A scope selector is a dropdown built from the current snapshot. Its options are 
 - **World / Agents.** Selector: one vendor, or `MAL`. Default: the first vendor id in sort order. The sub-tab shows that vendor's label, operational flag and product rows, or the `MAL` row. It does not show the other vendors.
 - **World / Pops.** Selector: one Pop. Default: the first Pop id in sort order. The sub-tab shows that Pop and its instrument links.
 - **World / Summary.** No selector. World totals, simulation context and the `MAL` row.
-- **World / Controls.** The existing agent-target selector and the gate buttons. A second selector names the counterparty for `DisableTx` and `EnableTx`: one vendor or one Pop from the snapshot. Those two buttons stay disabled until both the creditor product and the counterparty are selected. `MAL` is not a counterparty option.
+- **World / Controls.** The existing agent-target selector and the gate buttons. Both the target and the counterparty start unselected. A second selector names the counterparty for `DisableTx` and `EnableTx`: one vendor or one Pop from the snapshot. Those two buttons stay disabled until both the creditor product and the counterparty are selected. `MAL` is not a counterparty option.
 - **Books / Ledgers** and **Accounts / Balances.** Selector: `All`, or one product. Default: the first product id in sort order. `All` shows every product, grouped as today. One product shows only that product's rows.
-- **Accounts / Balances**, when the selected product has containers scoped to a Pop. A second selector: `All Pops`, or one Pop. Default: the first Pop id that has a row on that product. `All Pops` shows every Pop row of that product. A product with no Pop-scoped container has no second selector.
+- **Accounts / Balances**, when the selected product has containers scoped to a Pop. A second selector: `All Pops`, or one Pop. Default: the first Pop id that has a row on that product. `All Pops` shows every Pop row of that product. A product with no Pop-scoped container has no second selector. When one Pop is selected, the view shows rows whose `pop_id` or `holder_id` is that Pop, and rows that name no Pop. An issuer claim row names an instrument as `holder_id` and stays visible. Another Pop's row is hidden.
 - **Movements** sub-tabs have no scope selector. The movement list stays the windowed log of that section.
 
-A selector whose current value disappears from the snapshot moves to its default. Changing a selector refreshes that sub-tab at once.
+A selector whose current value disappears from the snapshot moves to its default and stays there if the id returns. Changing a selector refreshes that sub-tab at once.
 
 ### What each World sub-tab shows
 
@@ -403,5 +417,6 @@ Rules:
 - Payload text is shown literally. Brackets and other characters are never treated as markup.
 - Selecting another row replaces the pane. A refresh that keeps the same selected row keeps the pane on that row.
 - When the selected row leaves the list, the selection clears and the pane returns to no selection.
+- A scope or filter change that hides the selected row shows no selection and disables row actions. The stored selection returns if that row is shown again. A row removed by a snapshot or by the window clears for real.
 - The Obligations pane does not replace the action buttons. The buttons still act on the selected invoice. The Messages pane does not add payment actions.
 - The pane is vertically scrollable when the record is taller than the pane.

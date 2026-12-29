@@ -86,9 +86,11 @@ class SettlementResolution:
     currency: str
     mode: str                    # "paid" | "failed" (netting deferred per ADR-0002)
     final_status: str            # "paid" | "failed"
-    # Transfer correlation — the payment transfer_id that backs a paid
-    # resolution. None on failed resolution.
-    transfer_id: Optional[str] = None
+    # Transfer correlation (spec 52 §Money storage): the `transfer_id` of
+    # every transfer of the payment, in draw order. One id for a payment
+    # from one stock, two for a claim and then cash, none on a failed
+    # resolution. The singular `transfer_id` is retired.
+    transfer_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -126,3 +128,6 @@ class SettlementDemandAccrual:
     pop_id: Optional[str] = None
     # Spec 40 §settlement_demand_sequences `netting` (ADR-0005 decision 45).
     netting: bool = True
+    # ADR-0008 decisions 41/43/49: set when the debtor is the custodian a Pop
+    # instructed (`load_payer`): the Pop whose own funds pay the demand.
+    funding_pop_id: Optional[str] = None

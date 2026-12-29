@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import re
 from datetime import date as _date_t
-from typing import ClassVar, Literal, Optional
+from typing import Any, ClassVar, Literal, Optional
 from pydantic import BaseModel, field_validator, model_validator
 
 
@@ -40,7 +40,11 @@ _ALLOWED_PRODUCT_CLASSES = (
     # ADR-0005 decision 15 / spec 31 §SinkChannelProduct: Pop-facing
     # Rest-of-World acceptance channel (extends SinkProduct).
     "SinkChannelProduct",
+    # ADR-0008 decision 25 / spec 31 §CustodianProduct: holds deposit rows for
+    # its holders and the cash that backs them.
+    "CustodianProduct",
 )
+CUSTODIAN_PRODUCT_CLASS = "CustodianProduct"
 
 # Spec 31 §Sink semantics: sink balance rules (negative balances allowed,
 # payments always succeed) apply to SinkProduct and every class that extends it.
@@ -56,18 +60,33 @@ ALL_POP_ROOT_INTENT_IDS = POP_ROOT_INTENT_IDS + ISSUER_ROOT_INTENT_IDS
 # them; a channel lists them in accepted_instrument_classes). Sink classes are
 # path parties and never instruments.
 INSTRUMENT_PRODUCT_CLASSES = ("GenericProduct", "RetailPayment-Card-Prepaid")
-# Spec 33 §Stage 3: `{ctx.pop}` in a container path makes it context-scoped
-# (one balance per Pop). Spec 33 §Stage 5 (ADR-0005 decision 37): `ctx.pop`
-# is also a settlement role, the Pop of the intent or demand. The Stage 3
-# asset-transfer endpoint `ctx.pop.own_funds` is retired; its spelling is kept
-# only so the loader can reject it with `E_POP_FUNDS_REF_INVALID`.
+# Spec 33 §Money storage (ADR-0008 decision 26): `{ctx.holder}` in a container
+# path makes it context-scoped (one row per depositor). `{ctx.pop}` in a path
+# is retired and rejected (`E_BALANCE_CONTAINER_INVALID`). `ctx.pop` stays a
+# settlement role, the Pop of the intent or demand (ADR-0005 decision 37). The
+# Stage 3 asset-transfer endpoint `ctx.pop.own_funds` is retired; its spelling
+# is kept only so the loader can reject it with `E_POP_FUNDS_REF_INVALID`.
 CTX_POP_PLACEHOLDER = "ctx.pop"
+CTX_HOLDER_PLACEHOLDER = "ctx.holder"
 CTX_POP_OWN_FUNDS = "ctx.pop.own_funds"
-# Built-in container refs (spec 33 §Stage 5 §Settlement of funding and of MAL):
-# every Pop has one own-funds container; `MAL` has one sink container. The
-# world authors neither.
-POP_OWN_FUNDS_CONTAINER_REF = "pop_own_funds"
+# Built-in container refs (spec 31 §Money storage): every Pop has one
+# cash-in-hand container; `MAL` has one sink container. The world authors
+# neither. The Pop vault `pop_own_funds` is retired (ADR-0008 decision 27).
+POP_CASH_CONTAINER_REF = "pop_cash"
 MAL_SINK_CONTAINER_REF = "mal_sink_container"
+# Spec 40 §Money storage: contract tokens of ADR-0008.
+#   `load_payer`  debtor_role of `sd_load_pop_to_rail` (decision 41)
+#   `Load-Funding` the intent a custodian forwards to the rail (decision 42)
+#   `customer_funds_cash_container` the issuer's local customer-funds cash (45)
+#   `correspondent_product` the role an issuer binds its correspondent with (32)
+#   `fee_funding_rail_load` the rail's fee on a load, which a rail that can
+#                  receive `Load-Funding` triggers on it when present (69)
+LOAD_PAYER_ROLE = "load_payer"
+LOAD_FUNDING_INTENT_ID = "Load-Funding"
+FEE_FUNDING_RAIL_LOAD = "fee_funding_rail_load"
+CUSTOMER_FUNDS_CASH_CONTAINER_REF = "customer_funds_cash_container"
+CORRESPONDENT_ROLE = "correspondent_product"
+DEFAULT_POP_CLAIM_REF = "own_funds"
 # Spec 31 §Stage 5 §Spending needs: the closed value sets of a need.
 NEED_GEOGRAPHIES = ("domestic", "overseas")
 NEED_PRESENCES = ("in_person", "e_com")
@@ -97,9 +116,14 @@ CHANNEL_MESSAGE_IDS = (
 RESERVED_INTENT_IDS = CHANNEL_MESSAGE_IDS + ALL_POP_ROOT_INTENT_IDS
 
 
-def is_pop_scoped_pattern(path_pattern: str) -> bool:
-    """Spec 33 §Stage 3 §Instrument balance: a container whose path contains
-    `{ctx.pop}` holds one balance per Pop."""
+def is_holder_scoped_pattern(path_pattern: str) -> bool:
+    """Spec 33 §Money storage: a container whose path contains `{ctx.holder}`
+    is context-scoped: it holds one row per depositor."""
+    return "{" + CTX_HOLDER_PLACEHOLDER + "}" in path_pattern
+
+
+def has_retired_pop_placeholder(path_pattern: str) -> bool:
+    """`{ctx.pop}` in a container path is retired (ADR-0008 decision 26)."""
     return "{" + CTX_POP_PLACEHOLDER + "}" in path_pattern
 
 
@@ -169,6 +193,21 @@ class PipelineRoleBindings(BaseModel):
     # in the loader against product_class). Declared here because the bindings
     # object is product-instance-scoped.
     value_container_balances: list["ValueContainerOpeningBalanceConfig"] = []
+
+    @model_validator(mode="before")
+    @classmethod
+    def known_keys_only(cls, data):
+        """A key the bindings object does not define is rejected, never
+        dropped: an opening balance or a role authored under a wrong key
+        would otherwise load as absent."""
+        if isinstance(data, dict):
+            unknown = sorted(str(k) for k in data if k not in cls.model_fields)
+            if unknown:
+                raise ValueError(
+                    f"pipeline_role_bindings does not define {unknown}; "
+                    f"its keys are {sorted(cls.model_fields)}"
+                )
+        return data
 
     @field_validator("entity_roles")
     @classmethod
@@ -253,6 +292,54 @@ class CodingEntryConfig(BaseModel):
         return v
 
 
+class ClaimEndpointConfig(BaseModel):
+    """Spec 40 §Money storage (ADR-0008 decision 55): a claim end of a payment
+    policy or an asset-transfer rule. `custodian_role` is a role the owning
+    product binds to a `CustodianProduct`; the claim is the owning product's
+    row for `claim_ref` there."""
+    custodian_role: str
+    claim_ref: str
+
+
+class ProductClaimConfig(BaseModel):
+    """Spec 40 §Money storage `claims[]`: a claim a product holds at a custodian.
+    An empty `claim_ref` is `E_CLAIM_REF_INVALID`, reported by the loader
+    (`_validate_money_storage`) so that it follows `E_CORRESPONDENT_UNBOUND`
+    (spec 50 §Money storage, validation order)."""
+    claim_ref: str
+    custodian_role: str
+
+
+class DepositOpeningBalanceConfig(BaseModel):
+    """Spec 40 §Money storage `deposit_opening_balances[]` (ADR-0008 decision
+    57): the opening amount of one claim row at a custodian. `currency` is
+    a field of every row; the loader reports a row that omits it, with
+    `E_POP_CLAIM_OPENING_INVALID` when it is a Pop's row (spec 50)."""
+    holder_id: str
+    claim_ref: str
+    opening_amount: float
+    currency: Optional[str] = None
+
+    @field_validator("currency")
+    @classmethod
+    def iso_alpha3(cls, v: Optional[str]) -> Optional[str]:
+        if v is not None and not _ISO_4217_ALPHA3.match(v):
+            raise ValueError(
+                f"E_OPENING_BALANCE_CURRENCY_INVALID: currency must be ISO 4217 alpha-3, got '{v}'"
+            )
+        return v
+
+    @field_validator("opening_amount")
+    @classmethod
+    def non_negative(cls, v: float) -> float:
+        if v < 0:
+            raise ValueError(
+                f"E_OPENING_BALANCE_NEGATIVE_FOR_NON_SINK: deposit_opening_balances[]."
+                f"opening_amount must be >= 0, got {v}"
+            )
+        return v
+
+
 class ProductConfig(BaseModel):
     product_id: str
     product_label: str
@@ -280,6 +367,23 @@ class ProductConfig(BaseModel):
     # table it codes spend with. Channel product config only; required there.
     served_needs: Optional[list[ServedNeedConfig]] = None
     coding_table: Optional[dict[str, CodingEntryConfig]] = None
+    # ADR-0008 / spec 40 §Money storage. `claims[]`: the claims this product
+    # holds at custodians, named by its own `claim_ref`. `settlement_claim_ref`
+    # / `fee_claim_ref` name the claims that receive settlement and fee
+    # payments. `deposit_opening_balances[]`: opening claim rows, on a
+    # `CustodianProduct` only. Every `E_CLAIM_REF_INVALID` condition on these
+    # fields (a claim declared twice, a settlement or fee claim ref that is
+    # not in `claims[]`, opening rows on another class or authored twice) is
+    # checked by the loader, after `E_CORRESPONDENT_UNBOUND` (spec 50 §Money
+    # storage, validation order); the model only types them.
+    claims: list[ProductClaimConfig] = []
+    settlement_claim_ref: Optional[str] = None
+    fee_claim_ref: Optional[str] = None
+    deposit_opening_balances: list[DepositOpeningBalanceConfig] = []
+
+    @property
+    def is_custodian(self) -> bool:
+        return self.product_class == CUSTODIAN_PRODUCT_CLASS
 
     @field_validator("product_class")
     @classmethod
@@ -547,11 +651,38 @@ class OwnFundsConfig(BaseModel):
     daily_income: float
     opening_amount_currency: Optional[str] = None
     daily_income_currency: Optional[str] = None
+    # ADR-0008 / spec 40 §Money storage: the custodian that holds the Pop's
+    # claim (omitted: cash only), the share of opening amount and of income
+    # that lands as cash, and the Pop's reference for its claim. `claim_ref`
+    # is not typed here: a value that is not a non-empty string (null
+    # included) is `E_CLAIM_REF_INVALID`, which the loader reports after
+    # `E_CORRESPONDENT_UNBOUND` (spec 50 §Money storage, validation order).
+    # A loaded config always carries a non-empty string.
+    custodian_product: Optional["CustodianRefConfig"] = None
+    cash_share: Optional[float] = None
+    claim_ref: Any = DEFAULT_POP_CLAIM_REF
 
     @model_validator(mode="before")
     @classmethod
     def coerce_money_fields(cls, data):
         if isinstance(data, dict):
+            share = data.get("cash_share")
+            if share is not None and (isinstance(share, bool) or not isinstance(share, (int, float))
+                                      or not (0.0 <= float(share) <= 1.0)):
+                raise ValueError(
+                    f"E_CASH_SHARE_INVALID: own_funds.cash_share must be a number in [0, 1], "
+                    f"got {share!r}"
+                )
+            if data.get("custodian_product") is not None and share is None:
+                raise ValueError(
+                    "E_CASH_SHARE_INVALID: own_funds.cash_share is required when "
+                    "own_funds.custodian_product is set"
+                )
+            if data.get("custodian_product") is None and share is not None and float(share) != 1.0:
+                raise ValueError(
+                    f"E_CASH_SHARE_INVALID: own_funds.cash_share must be 1 when no custodian is "
+                    f"bound, got {share!r}"
+                )
             for key in ("opening_amount", "daily_income"):
                 if key not in data:
                     raise ValueError(
@@ -569,6 +700,23 @@ class OwnFundsConfig(BaseModel):
                 f"E_POP_OWN_FUNDS_INVALID: own_funds.{info.field_name} must be >= 0, got {v}"
             )
         return v
+
+
+    @property
+    def effective_cash_share(self) -> float:
+        """`1` for an unbanked Pop (spec 40 §Money storage)."""
+        if self.custodian_product is None or self.cash_share is None:
+            return 1.0
+        return float(self.cash_share)
+
+
+class CustodianRefConfig(BaseModel):
+    """Spec 40 §Money storage `own_funds.custodian_product`."""
+    vendor_id: str
+    product_id: str
+
+
+OwnFundsConfig.model_rebuild()
 
 
 class ChannelLinkConfig(BaseModel):
@@ -1534,13 +1682,36 @@ class ValueContainerConstructionConfig(BaseModel):
     path_pattern: str
 
 
+def _check_claim_side(side: str, container_ref, claim, where: str) -> None:
+    """Spec 50 `E_CLAIM_SOURCE_INVALID`: one side names a container or a
+    claim, never both and never neither."""
+    if (container_ref is None) == (claim is None):
+        both = "both" if claim is not None else "neither"
+        raise ValueError(
+            f"E_CLAIM_SOURCE_INVALID: {where} authors {both} of {side}_container_ref "
+            f"and {side}_claim; exactly one is required"
+        )
+
+
 class AssetTransferRuleConfig(BaseModel):
     trigger_id: str
-    source_container_ref: str
-    destination_container_ref: str
+    # Spec 40 §Money storage (ADR-0008 decision 46): each side names a local
+    # container or a claim of the owning product at a custodian.
+    source_container_ref: Optional[str] = None
+    destination_container_ref: Optional[str] = None
+    source_claim: Optional[ClaimEndpointConfig] = None
+    destination_claim: Optional[ClaimEndpointConfig] = None
     amount_basis: str = "transaction_intent_amount"
     value_date_policy: str
     value_date_offset_days: Optional[int] = None
+
+    @model_validator(mode="after")
+    def one_end_per_side(self) -> "AssetTransferRuleConfig":
+        where = f"asset_transfer_rules[{self.trigger_id}]"
+        _check_claim_side("source", self.source_container_ref, self.source_claim, where)
+        _check_claim_side("destination", self.destination_container_ref,
+                          self.destination_claim, where)
+        return self
 
     @field_validator("value_date_policy")
     @classmethod
@@ -1764,7 +1935,10 @@ class SettlementDemandSequenceConfig(BaseModel):
 
 class SettlementPaymentPolicyConfig(BaseModel):
     applies_to_category: str        # "fee" | "settlement_demand"
-    source_container_ref: str
+    # Spec 40 §Money storage (ADR-0008 decision 37): a policy pays from a local
+    # container, or from a claim of the paying product at a custodian.
+    source_container_ref: Optional[str] = None
+    source_claim: Optional[ClaimEndpointConfig] = None
     auto_pay_enabled: bool = True
     hold_default: bool = False
     grace_ticks: int = 0
@@ -1779,6 +1953,12 @@ class SettlementPaymentPolicyConfig(BaseModel):
                 f"{_INVOICE_CATEGORIES}, got '{v}'"
             )
         return v
+
+    @model_validator(mode="after")
+    def one_source(self) -> "SettlementPaymentPolicyConfig":
+        _check_claim_side("source", self.source_container_ref, self.source_claim,
+                          f"settlement_payment_policies[{self.applies_to_category}]")
+        return self
 
     @field_validator("grace_ticks")
     @classmethod
@@ -1813,8 +1993,27 @@ PipelineRoleBindings.model_rebuild()
 
 class LedgerValueContainerMapConfig(BaseModel):
     ledger_ref: str
-    container_ref: str
+    # Spec 40 §Money storage: a ledger maps to a local container, or to a
+    # claim (`custodian_role`, `claim_ref`) of the product at a custodian.
+    container_ref: Optional[str] = None
+    custodian_role: Optional[str] = None
+    claim_ref: Optional[str] = None
     mapping_mode: str = "one_to_one"
+
+    @model_validator(mode="after")
+    def one_target(self) -> "LedgerValueContainerMapConfig":
+        claim = self.custodian_role is not None or self.claim_ref is not None
+        if claim and (self.custodian_role is None or self.claim_ref is None):
+            raise ValueError(
+                f"E_CLAIM_SOURCE_INVALID: ledger_value_container_map[{self.ledger_ref}] "
+                "names a claim and must author both custodian_role and claim_ref"
+            )
+        if (self.container_ref is None) == (not claim):
+            raise ValueError(
+                f"E_CLAIM_SOURCE_INVALID: ledger_value_container_map[{self.ledger_ref}] "
+                "must author exactly one of container_ref and a claim"
+            )
+        return self
 
     @field_validator("mapping_mode")
     @classmethod
@@ -1841,6 +2040,32 @@ class PipelineProfileConfig(BaseModel):
     # controls per invoice category.
     settlement_payment_policies: list[SettlementPaymentPolicyConfig] = []
     ledger_value_container_map: list[LedgerValueContainerMapConfig] = []
+
+    def holder_scoped_refs(self) -> list[str]:
+        """Context-scoped containers of the profile (path has `{ctx.holder}`)."""
+        return [c.container_ref for c in self.value_container_construction
+                if is_holder_scoped_pattern(c.path_pattern)]
+
+    def cash_container_ref(self) -> Optional[str]:
+        """Spec 40 §Money storage: the cash container of a custodian profile
+        is the container its payment policies are sourced from (the
+        `settlement_demand` policy first); a profile without such a policy
+        falls back to its first container that is not context-scoped. The
+        custodian names its own containers, so no name is looked for."""
+        policies = sorted(self.settlement_payment_policies,
+                          key=lambda p: p.applies_to_category != "settlement_demand")
+        for policy in policies:
+            if policy.source_container_ref is not None:
+                return policy.source_container_ref
+        scoped = set(self.holder_scoped_refs())
+        for c in self.value_container_construction:
+            if c.container_ref not in scoped:
+                return c.container_ref
+        return None
+
+    def container_pattern(self, container_ref: Optional[str]) -> Optional[str]:
+        return next((c.path_pattern for c in self.value_container_construction
+                     if c.container_ref == container_ref), None)
 
     @model_validator(mode="after")
     def penalty_ids_distinct(self) -> "PipelineProfileConfig":

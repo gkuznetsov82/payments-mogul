@@ -95,7 +95,7 @@ To support pipeline/ledger observability sections in **`60-screen-specs.md`**, s
   - settlement-demand accrual details with explicit creditor/debtor roles and amount.
   - if issuer is debtor, counterparty recipient view must represent receivable expectation while payment execution remains debtor-side.
 - `value_transfer_event`
-  - source/destination container refs, amount, value date policy + resolved date, execution status.
+  - `transfer_id`, source/destination container refs, amount, value date policy + resolved date, execution status.
   - must include source/destination ownership context for correct Accounts attribution:
     - `source_product_id`, optional `source_agent_id`,
     - `destination_product_id`, optional `destination_agent_id`.
@@ -111,6 +111,7 @@ To support pipeline/ledger observability sections in **`60-screen-specs.md`**, s
 - `settlement_resolution_event`
   - emitted after invoice handling with final settlement outcome (`paid` or `failed`) and residual amount.
   - `final_status=paid` must only occur when transfer execution succeeded for settled amount.
+  - `transfer_ids` (`array` of strings) - the `transfer_id` of every cash movement of that payment. A one-leg payment has one id. The singular resolution `transfer_id` is retired.
 
 Event payloads should include consistent correlation keys for cross-view drill-down:
 
@@ -206,7 +207,10 @@ Stages 2 and 3 were delivered on 2026-12-25 and their fields are required. Stage
 ### Money storage (ADR-0008)
 
 - `state_snapshot` Pop entries keep `own_funds` as cash plus claims, and add `cash_in_hand` and `bank_claim`.
-- Container rows for a `{ctx.holder}` container carry `holder_id` and `claim_ref`. For a Pop claim, `holder_id` is the `pop_id` and `pop_id` remains populated. For an issuer claim, `holder_id` is the issuer instrument `product_id` and `pop_id` is null. `claim_ref` is the holder's reference.
+- Container rows for a `{ctx.holder}` container carry `holder_id` and `claim_ref`. For a Pop claim, `holder_id` is the `pop_id` and `pop_id` remains populated. For an issuer claim, `holder_id` is the issuer instrument `product_id` and `pop_id` is null. `claim_ref` is the holder's reference. Those two fields are the claim identity. A path may also contain `claim_ref`.
+- A two-stock payment emits one `settlement_resolution_event` and one `value_transfer_event` per cash leg. The resolution `transfer_ids` lists those `transfer_id` values, claim backing cash first, then `pop_cash`. A backing-cash movement emits its own `value_transfer_event`.
+- When a claim row is a transfer end, that end carries `holder_id` and `claim_ref`. Its product id is the custodian product and its agent id is the custodian vendor, on every code path that moves that row.
+- A custodian refusal uses the existing gate reason or payment-failure message. No new operator message type is added.
 - A `Load` outcome names the custodian as `vendor_id` / `product_id` when the Pop has a custodian, and the instrument as `instrument_vendor_id` / `instrument_product_id`.
 - `containers[]` includes custodian cash, deposit rows, Pop `pop_cash`, and issuer `customer_funds_cash_container`.
 - A refused intent carries reason `COUNTERPARTY_TX_DISABLED`.
@@ -256,7 +260,7 @@ Stages 2 and 3 were delivered on 2026-12-25 and their fields are required. Stage
 - Every stream envelope carries `seq` beside `event` and `data`: `{ "event": ..., "data": ..., "seq": ... }`.
 - `seq` is an integer. It starts at `1` for each world generation and rises by one per emitted event, in emission order.
 - `state_snapshot` carries `last_event_seq`: the `seq` of the last event emitted before it. The snapshot event's own `seq` is not included. When no event of this world generation has been emitted yet, `last_event_seq` is `0`.
-- `GET /snapshot` returns the same `last_event_seq` as the latest `state_snapshot` event of the current world generation. Reading the snapshot emits nothing and does not change `last_event_seq`.
+- `GET /snapshot` returns the `seq` of the last event emitted so far in the current world generation, snapshot events not included. In the middle of a tick that value is higher than the `last_event_seq` of the latest `state_snapshot`. Reading the snapshot emits nothing and does not change `last_event_seq`. The two values agree immediately after a `state_snapshot` and before any later event.
 - The snapshot embedded in `world_restarted` follows the same rule. It is built before `world_restarted` is emitted, so after a reload its `last_event_seq` is `0`. The `state_snapshot` that follows has `last_event_seq` equal to the `seq` of `world_restarted`.
 
 #### History store (Stage 2)
@@ -271,7 +275,7 @@ Stages 2 and 3 were delivered on 2026-12-25 and their fields are required. Stage
 #### Snapshot additions (Stage 2)
 
 - `config.debug_history_default_ticks` and `config.debug_history_max_ticks`.
-- `last_event_seq`, as defined under Sequence numbers. `GET /snapshot` and the latest `state_snapshot` event of the generation carry the same value.
+- `last_event_seq`, as defined under Sequence numbers.
 - `obligations` (`array`): every open obligation, that is every invoice that is payable and has no settlement with `final_status = paid`. Each entry carries:
   - the fields of its `invoice_transaction_event`,
   - `on_hold` (`boolean`),
@@ -284,7 +288,7 @@ Stages 2 and 3 were delivered on 2026-12-25 and their fields are required. Stage
 #### Client use of history (Stage 3)
 
 - On connect, a client fills its window from the history endpoint and then continues with the live stream.
-- It uses `seq` to join the two: an event is applied once, and no event between the fill and the live stream is skipped. `last_event_seq` is the highest `seq` already reflected in the snapshot. A recorded event with a higher `seq` is not yet in that snapshot.
+- It uses `seq` to join the two: an event is applied once, and no event between the fill and the live stream is skipped. `last_event_seq` on the snapshot the client just read is the highest `seq` already reflected in that snapshot. A recorded event with a higher `seq` is not yet in that snapshot.
 - A client that finds a different `world_generation` in a history response than in its snapshot discards the response and reads the snapshot again.
 
 ### Payload minimums for date/currency visibility
@@ -359,7 +363,8 @@ When pause is requested after tick `T` has committed (inter-tick wait):
 - Clients should treat stream close after `server_shutdown` as expected transition and reconnect using provided delay hint.
 - Clients should not surface a transport-error banner for expected close after `server_shutdown`; UI should show an expected lifecycle transition instead.
 - `server_shutdown.will_restart == true` is required for reload-driven restarts (`reason=config_reload_restart`).
-- When `server_shutdown.will_restart == false`, clients may switch from reconnect loop to explicit "server offline" state after bounded retries.
+- When `server_shutdown.will_restart == false`, clients may switch from reconnect loop to explicit "server offline" state after bounded retries. That offline notice uses the warning tone.
+- `world_restarted` and `world_restart_failed` end the expectation that a reload will close the stream.
 
 ### Manual reconnect (required)
 
@@ -367,9 +372,10 @@ The "server offline" state must not be terminal for the client session. The oper
 
 - **Available:** while offline (retries halted) and while waiting between automatic retries. In the second case it skips the remaining wait.
 - **No-op:** while the stream is live or an attempt is already in progress. A client must never hold more than one event stream or retry loop.
-- **Attempt:** starts immediately, with a bounded connect timeout (at most 10 seconds). The open stream itself has no read timeout.
+- **Attempt:** starts immediately, with a bounded connect timeout (at most 10 seconds) on each request of that attempt. The open stream itself has no read timeout.
 - **Retry budget:** a manual request resets the retry count and backoff delay. If the attempt fails, the automatic policy above resumes with that fresh budget, so a `will_restart=false` client may return to "server offline", where manual reconnect is available again.
 - **Success:** leave the offline state, clear the lifecycle banner, and rebuild displayed state from a new `/snapshot`. If the client had received `server_shutdown`, treat the server as a new session and clear accumulated world state (logs, books, accounts, obligations, messages) first, even if tick id and world generation do not show a change.
+- A client also treats the world as replaced, and clears accumulated state, when `world_generation` changes, when `tick_id` moves backwards, or when the new snapshot's `last_event_seq` is below a `seq` the client already applied. A server replaced with no `server_shutdown`, whose tick and `last_event_seq` are both at or above what the client applied, cannot be told from the same world. A server instance id is deferred.
 - **Failure:** keep the previously displayed state and logs.
 - Each manual request and its outcome, including the failure reason, is logged.
 
@@ -377,7 +383,7 @@ The "server offline" state must not be terminal for the client session. The oper
 
 ## Web client (ADR-0009)
 
-**Binding:** required when handoff **`93`** is delivered.
+**Binding:** required. Handoff **`93`** is delivered on `web-client`.
 
 - The web client uses the same SSE stream, snapshot, history fill and `seq` join as the TUI (**§Event history**, **§Manual reconnect**).
 - Commands stay on the existing HTTP endpoints. The stream remains one-way (ADR-0001).

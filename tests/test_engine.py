@@ -250,10 +250,12 @@ async def test_onboard_then_transact_ordering():
     assert any(o["accepted_pop_count"] > 0 for o in t1_onboard), "Expected onboard in tick 1"
 
     # Because Onboard ran first, Transact in the same tick sees stock > 0 and
-    # emits a Load for it, addressed to the funding rail.
+    # emits a Load for it, addressed to the Pop's bank.
     assert t1_load, "Expected a Load in tick 1 (Onboard runs first so stock is available)"
     assert all(o["successful_txn_count"] + o["failed_txn_count"] > 0 for o in t1_load)
-    assert all(o["vendor_id"] == "vendor_funding_row" for o in t1_load)
+    # ADR-0008: the default Pop is banked, so its Load is addressed to its
+    # custodian, which forwards it to the funding rail.
+    assert all(o["vendor_id"] == "vendor_proto_bank" for o in t1_load)
     assert t1_outcomes.index(t1_onboard[0]) < t1_outcomes.index(t1_load[0])
 
     # The v0 world, with no balance container, onboards and spends nothing

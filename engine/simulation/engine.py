@@ -1032,7 +1032,8 @@ class SimulationEngine:
             # Spec 52 §Stage 3 / §Stage 5 Pop fields: own funds, the wallet
             # total and per-link balances (shares stay floats).
             for pid, pop in snap.get("pops", {}).items():
-                for key in ("own_funds", "daily_income", "wallet_funds_total"):
+                for key in ("own_funds", "cash_in_hand", "bank_claim", "daily_income",
+                            "wallet_funds_total"):
                     if isinstance(pop.get(key), (int, float)):
                         pop[key] = self._amount_payload(pop[key])
                 for link in pop.get("product_links", []):
@@ -1054,7 +1055,7 @@ class SimulationEngine:
         # can render `current_balance` separately from movement-derived net
         # diagnostics (spec 60 §View D).
         containers_payload: list[dict] = []
-        for entry in self._pipeline_executor.balance_store.snapshot():
+        for entry in self._pipeline_executor.balance_store.snapshot(self.model.pops.keys()):
             # Resolve `agent_id` from product_id ownership for Accounts
             # attribution (spec 52: "owner identity (agent_id where applicable)").
             pid = entry.get("product_id", "")
@@ -1076,6 +1077,10 @@ class SimulationEngine:
                 "container_ref": entry["container_ref"],
                 # Spec 52 §Stage 3: one row per Pop for a context-scoped container.
                 "pop_id": entry.get("pop_id"),
+                # Spec 52 §Money storage: the depositor of a `{ctx.holder}` row
+                # and the holder's reference for the claim.
+                "holder_id": entry.get("holder_id"),
+                "claim_ref": entry.get("claim_ref"),
                 "path": entry["path"],
                 "currency": entry["currency"],
                 "is_sink": entry["is_sink"],

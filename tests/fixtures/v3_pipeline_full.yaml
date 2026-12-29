@@ -9,6 +9,13 @@ config_version: "v0"
 # to the funding rail and settle rail -> issuer; withdrawals settle issuer ->
 # rail -> Pop (spec 33 §Stage 5).
 #
+# ADR-0008: the issuer keeps its settlement and fee money as claims at a
+# correspondent bank (`vendor_bank` / `prod_bank_deposits`, deliberately not
+# the ids of the shipped default bank) and the cash behind customer balances
+# in `customer_funds_cash_container`. Both Pops are unbanked here (cash only),
+# so a Load is addressed to the rail and `sd_load_pop_to_rail` names `ctx.pop`;
+# tests that exercise a banked Pop bind the custodian themselves.
+#
 # Both Pops start with NO own funds and an ample settled opening balance on
 # the card, so that every spending need flows through the instrument (share
 # of wallet 1.0) and the quantities of the Stage 1 and Stage 2 tests stay
@@ -348,6 +355,9 @@ pipeline:
       transaction_intents:
         - intent_id: "Load"
           destinations: []
+        # A banked Pop's Load arrives from its custodian (ADR-0008 decision 42).
+        - intent_id: "Load-Funding"
+          destinations: []
       ledger_construction:
         - ledger_ref: "rail_fee_receivable"
           path_pattern: "[Receivables][{self_product}][From-{ctx.instrument}]"
@@ -366,7 +376,7 @@ pipeline:
         - sequence_id: "funding_rail_fee_sequence"
           fees:
             - fee_id: "fee_funding_rail_load"
-              trigger_ids: ["Load"]
+              trigger_ids: ["Load", "Load-Funding"]
               beneficiary_role: "self_agent"
               beneficiary_product_role: "self_product"
               payer_role: "ctx.instrument"
@@ -399,7 +409,7 @@ pipeline:
         - sequence_id: "funding_rail_settlement_sequence"
           settlement_demands:
             - settlement_demand_id: "sd_load_pop_to_rail"
-              trigger_ids: ["Load"]
+              trigger_ids: ["Load", "Load-Funding"]
               creditor_role: "self_agent"
               debtor_role: "ctx.pop"
               invoice_category: "settlement_demand"
@@ -471,32 +481,30 @@ pipeline:
       value_container_construction:
         - container_ref: "customer_funds_container"
           # Stage 3: context-scoped — one balance per Pop (spec 33 §Instrument balance).
-          path_pattern: "[Container][{product_role}][Customer][{ctx.pop}]"
-        - container_ref: "settlement_funds_container"
-          path_pattern: "[Container][{product_role}][Settlement]"
-        # Handoff 88 (spec 40 §Stage 3): the issuer's own money pays its fees.
-        - container_ref: "own_funds_container"
-          path_pattern: "[Container][Own-Funds][{self_agent}]"
+          path_pattern: "[Container][{product_role}][Customer][{ctx.holder}]"
+        # ADR-0008: the cash behind the customer-funds rows.
+        - container_ref: "customer_funds_cash_container"
+          path_pattern: "[Container][{product_role}][Customer-Cash]"
       asset_transfer_rules:
         # Stage 5 (spec 33 §Stage 5): credit the Pop's row when the rail has
         # paid the issuer; debit it when the issuer has paid the rail.
         - trigger_id: "sd_load_rail_to_issuer"
-          source_container_ref: "settlement_funds_container"
+          source_claim: { custodian_role: "correspondent_product", claim_ref: "settlement" }
           destination_container_ref: "customer_funds_container"
           amount_basis: "transaction_intent_amount"
           value_date_policy: "same_day"
         - trigger_id: "sd_withdraw_issuer_to_rail"
           source_container_ref: "customer_funds_container"
-          destination_container_ref: "settlement_funds_container"
+          destination_claim: { custodian_role: "correspondent_product", claim_ref: "settlement" }
           amount_basis: "transaction_intent_amount"
           value_date_policy: "same_day"
         - trigger_id: "Purchase-Clearing-Issuer"
           source_container_ref: "customer_funds_container"
-          destination_container_ref: "settlement_funds_container"
+          destination_claim: { custodian_role: "correspondent_product", claim_ref: "settlement" }
           amount_basis: "transaction_intent_amount"
           value_date_policy: "same_day"
         - trigger_id: "Refund-Clearing-Issuer"
-          source_container_ref: "settlement_funds_container"
+          source_claim: { custodian_role: "correspondent_product", claim_ref: "settlement" }
           destination_container_ref: "customer_funds_container"
           amount_basis: "transaction_intent_amount"
           value_date_policy: "same_day"
@@ -548,17 +556,51 @@ pipeline:
               netting: false
       settlement_payment_policies:
         - applies_to_category: "fee"
-          source_container_ref: "own_funds_container"
+          source_claim: { custodian_role: "correspondent_product", claim_ref: "fees" }
           auto_pay_enabled: true
           hold_default: false
         - applies_to_category: "settlement_demand"
-          source_container_ref: "settlement_funds_container"
+          source_claim: { custodian_role: "correspondent_product", claim_ref: "settlement" }
           auto_pay_enabled: true
           hold_default: false
       ledger_value_container_map:
         - ledger_ref: "settlement_funds"
-          container_ref: "settlement_funds_container"
+          custodian_role: "correspondent_product"
+          claim_ref: "settlement"
           mapping_mode: "aggregate"
+
+    # ADR-0008: the custodian. It names its own containers.
+    - pipeline_profile_id: "bank_pipeline"
+      transaction_intents:
+        - intent_id: "Load"
+          destinations:
+            - destination_role: "ctx.instrument.funding_rail_product"
+              outgoing_intent_id: "Load-Funding"
+              value_date_policy: "same_day"
+              value_date_offset_days: 0
+              amount_basis: "transaction_intent_amount"
+              currency_mode: "inherit"
+              routing_completion_mode: "synchronous"
+      ledger_construction: []
+      posting_rules: []
+      value_container_construction:
+        - container_ref: "vault"
+          path_pattern: "[Container][{self_product}][Cash]"
+        - container_ref: "accounts"
+          path_pattern: "[Container][{self_product}][Deposit][{ctx.holder}]"
+      asset_transfer_rules: []
+      fee_sequences: []
+      settlement_demand_sequences: []
+      settlement_payment_policies:
+        - applies_to_category: "fee"
+          source_container_ref: "vault"
+          auto_pay_enabled: true
+          hold_default: false
+        - applies_to_category: "settlement_demand"
+          source_container_ref: "vault"
+          auto_pay_enabled: true
+          hold_default: false
+      ledger_value_container_map: []
 
 world:
   vendor_agents:
@@ -586,17 +628,44 @@ world:
               scheme_access_product: { product_id: "prod_scheme_access" }
               processor_services_product: { product_id: "prod_processor_services" }
               funding_rail_product: { product_id: "prod_bank_transfer" }
+              correspondent_product: { product_id: "prod_bank_deposits" }
               cardholder_counterparty: { agent_id: "vendor_alpha" }
             default_product_role: "product_role"
             value_container_balances:
-              # Covers the settled opening balances of both Pops (E_OPENING_CASH_SHORT).
-              - container_ref: "settlement_funds_container"
-                opening_amount: 10000000.00
+              # The cash behind the settled opening balances of both Pops
+              # (E_OPENING_CASH_SHORT).
+              - container_ref: "customer_funds_cash_container"
+                opening_amount: 5500000.00
                 currency: "USD"
-              # Handoff 88: the issuer's own money, from which it pays its fees.
-              - container_ref: "own_funds_container"
-                opening_amount: 15000.00
+          # ADR-0008: settlement money and the money fees are paid from
+          # (handoff 88) are claims at the correspondent.
+          claims:
+            - claim_ref: "settlement"
+              custodian_role: "correspondent_product"
+            - claim_ref: "fees"
+              custodian_role: "correspondent_product"
+          settlement_claim_ref: "settlement"
+          fee_claim_ref: "fees"
+    - vendor_id: "vendor_bank"
+      vendor_label: "Test Bank"
+      operational: true
+      products:
+        - product_id: "prod_bank_deposits"
+          product_label: "Test Bank Deposits"
+          product_class: "CustodianProduct"
+          pipeline_profile_id: "bank_pipeline"
+          pipeline_role_bindings:
+            entity_roles:
+              self_agent: { agent_id: "vendor_bank" }
+              self_product: { product_id: "prod_bank_deposits" }
+            default_product_role: "self_product"
+            value_container_balances:
+              - container_ref: "vault"
+                opening_amount: 10015000.00
                 currency: "USD"
+          deposit_opening_balances:
+            - { holder_id: "prod_prepaid_alpha", claim_ref: "settlement", opening_amount: 10000000.00, currency: "USD" }
+            - { holder_id: "prod_prepaid_alpha", claim_ref: "fees", opening_amount: 15000.00, currency: "USD" }
     - vendor_id: "vendor_merchants_row"
       vendor_label: "Card-Accepting Merchants (RoTW)"
       operational: true

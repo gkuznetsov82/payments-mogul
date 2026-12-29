@@ -95,7 +95,7 @@ Several rules below depend on one load-time procedure.
 | `E_CHANNEL_LINK_DUPLICATE` | The same `(vendor_id, product_id)` appears twice in one Pop's `channel_links[]`. |
 | `E_CHANNEL_SHARE_INVALID` | `spend_share` outside `[0, 1]`, or the sum over one Pop's `channel_links[]` is greater than `1`. |
 | `E_PIPELINE_ROLE_NAME_RESERVED` | A key of `entity_roles` begins with `ctx.`. |
-| `E_PIPELINE_CONTEXT_REF_INVALID` | A reference begins with `ctx.` but is not one of `ctx.instrument`, `ctx.instrument.<role>`, `ctx.upstream`, `ctx.origin`. |
+| `E_PIPELINE_CONTEXT_REF_INVALID` | A reference begins with `ctx.` but is not one of `ctx.instrument`, `ctx.instrument.<role>`, `ctx.upstream`, `ctx.origin`, `ctx.pop`, or `ctx.holder`. `ctx.holder` is allowed only in a `path_pattern`. |
 | `E_PIPELINE_CONTEXT_REF_UNRESOLVED` | The static route walk meets a context reference that cannot resolve: `ctx.instrument.<role>` where the instrument product does not bind `<role>`; `ctx.upstream` in a rule triggered at the origin product by the root intent; or a destination that resolves to no existing product. |
 | `E_PIPELINE_ROUTE_CYCLE` | The static route walk visits the same `(product, incoming intent id)` twice on one path. |
 
@@ -255,6 +255,12 @@ Hard errors, binding when handoff `92` is delivered:
 | `E_LOAD_FUNDING_UNFORWARDED` | A `CustodianProduct` profile does not forward `Load` as `Load-Funding` to the instrument's funding rail. |
 | `E_CUSTOMER_FUNDS_CASH_MISSING` | An issuer instrument has a balance container and its profile does not declare `customer_funds_cash_container`. |
 | `E_CUSTODIAN_DEPOSIT_CONTAINER_INVALID` | A `CustodianProduct` profile does not declare exactly one context-scoped deposit container. |
+| `E_CUSTODIAN_CASH_MISSING` | A `CustodianProduct` profile does not declare a cash container, or that container is context-scoped. |
+| `E_POP_CLAIM_OPENING_INVALID` | A Pop binds a custodian and `cash_share` is below `1`, and the custodian has no product-level `deposit_opening_balances[]` row for `(pop_id, claim_ref)`, or that row's `opening_amount` is not `(1 - cash_share) × own_funds.opening_amount × pop_count`, or the row omits `currency`. |
+| `E_LOAD_FUNDING_UNTRIGGERED` | A rail that can receive `Load-Funding` does not list `Load-Funding` in the `trigger_ids` of `sd_load_pop_to_rail`, or of `fee_funding_rail_load` when that fee is present. |
+| `E_PIPELINE_CONTEXT_REF_INVALID` | Extended: `load_payer` outside `sd_load_pop_to_rail.debtor_role`, or `ctx.holder` outside a `path_pattern`. |
+
+Validation order: `E_CORRESPONDENT_UNBOUND` is reported even when `E_CLAIM_REF_INVALID` also holds. `claim_ref` uniqueness is per custodian and holder.
 
 Static route walk, replaced for `Load`:
 

@@ -197,7 +197,11 @@ def _outcomes(events: list[dict], kind: str | None = None, tick: int | None = No
 
 
 def _transfers(events, tick=None, **where):
-    return _events(events, "value_transfer_event", tick, **where)
+    """The transfers of the rules and payments themselves. The cash that
+    moves behind a row is a second event (spec 52 §Money storage), covered in
+    `tests/test_money_storage.py`."""
+    return [t for t in _events(events, "value_transfer_event", tick, **where)
+            if t["backing_of_transfer_id"] is None]
 
 
 def _commits(events: list[dict]) -> dict[int, dict]:
@@ -226,9 +230,22 @@ def _balance(eng: SimulationEngine, pop_id: str = "pop_main", key=ISSUER) -> flo
     return _issuer(eng, key).instrument_balance(pop_id)
 
 
+BANK = ("vendor_bank", "prod_bank_deposits")
+BANK_DEPOSITS = "accounts"
+BANK_CASH = "vault"
+
+
+def _settlement_claim(eng: SimulationEngine, claim_ref: str = "settlement") -> float:
+    """ADR-0008: the issuer's claim at its correspondent."""
+    return eng._pipeline_executor.balance_store.balance(
+        BANK[1], BANK_DEPOSITS, holder_id=ISSUER[1], claim_ref=claim_ref)
+
+
 def _total_money(eng: SimulationEngine) -> float:
-    """Spec 32 §Conservation: every container, Pop own funds and MAL included."""
-    return sum(c.current_balance for c in eng._pipeline_executor.balance_store.iter_containers())
+    """Spec 32 §Money storage §Conservation: every cash stock (cash-in-hand,
+    custodian cash, issuer customer-funds cash, vaults, the MAL sink). Claims
+    are rows on cash already counted and are not counted twice."""
+    return eng._pipeline_executor.balance_store.total_cash()
 
 
 def _snap_link(eng: SimulationEngine, pop_id: str = "pop_main", product_id: str = ISSUER[1]) -> dict:
@@ -252,7 +269,7 @@ def test_default_config_has_stage3_shape_and_no_stage3_warnings():
     profile = next(p for p in cfg.pipeline.pipeline_profiles
                    if p.pipeline_profile_id == issuers[0].pipeline_profile_id)
     container = next(c for c in profile.value_container_construction if c.container_ref == CUSTOMER_FUNDS)
-    assert "{ctx.pop}" in container.path_pattern
+    assert "{ctx.holder}" in container.path_pattern
     # Stage 5: the issuer routes Withdraw and Onboard; Load is addressed to the rail.
     assert {i.intent_id for i in profile.transaction_intents} >= {"Withdraw", "Onboard"}
     assert "Load" not in {i.intent_id for i in profile.transaction_intents}
@@ -262,10 +279,13 @@ def test_default_config_has_stage3_shape_and_no_stage3_warnings():
         assert issuer.bound_product_id("funding_rail_product") == RAIL[1]
     rail = next(p for v in cfg.world.vendor_agents for p in v.products if p.product_id == RAIL[1])
     assert rail.product_class == "SinkProduct"
-    rules = {(r.trigger_id, r.source_container_ref, r.destination_container_ref)
+    # ADR-0008: the other end of each rule is the issuer's settlement claim.
+    rules = {(r.trigger_id,
+              r.source_container_ref or r.source_claim.claim_ref,
+              r.destination_container_ref or r.destination_claim.claim_ref)
              for r in profile.asset_transfer_rules}
-    assert ("sd_load_rail_to_issuer", "settlement_funds_container", CUSTOMER_FUNDS) in rules
-    assert ("sd_withdraw_issuer_to_rail", CUSTOMER_FUNDS, "settlement_funds_container") in rules
+    assert ("sd_load_rail_to_issuer", "settlement", CUSTOMER_FUNDS) in rules
+    assert ("sd_withdraw_issuer_to_rail", CUSTOMER_FUNDS, "settlement") in rules
     assert not any("ctx.pop.own_funds" in (r.source_container_ref, r.destination_container_ref)
                    for r in profile.asset_transfer_rules)
 
@@ -323,7 +343,7 @@ def _case_balance_container_unknown(d):
 
 
 def _case_balance_container_not_scoped(d):
-    _product(d, *ISSUER)["balance_container_ref"] = "settlement_funds_container"
+    _product(d, *ISSUER)["balance_container_ref"] = "customer_funds_cash_container"
 
 
 def _case_scoped_container_seeded(d):
@@ -332,19 +352,23 @@ def _case_scoped_container_seeded(d):
 
 
 def _case_scoped_container_as_payment_source(d):
-    _profile(d, "prepaid_card_pipeline")["settlement_payment_policies"][0]["source_container_ref"] = CUSTOMER_FUNDS
+    policy = _profile(d, "prepaid_card_pipeline")["settlement_payment_policies"][0]
+    del policy["source_claim"]
+    policy["source_container_ref"] = CUSTOMER_FUNDS
 
 
 def _case_own_funds_as_transfer_source(d):
     """Stage 5: the Stage 3 endpoint may appear nowhere, not even as a same_day rule."""
     rule = next(r for r in _profile(d, "prepaid_card_pipeline")["asset_transfer_rules"]
                 if r["trigger_id"] == "sd_load_rail_to_issuer")
+    del rule["source_claim"]
     rule["source_container_ref"] = "ctx.pop.own_funds"
 
 
 def _case_own_funds_as_transfer_destination(d):
     rule = next(r for r in _profile(d, "prepaid_card_pipeline")["asset_transfer_rules"]
                 if r["trigger_id"] == "sd_withdraw_issuer_to_rail")
+    del rule["destination_claim"]
     rule["destination_container_ref"] = "ctx.pop.own_funds"
 
 
@@ -493,7 +517,10 @@ async def test_accepted_load_moves_exactly_its_amount_through_the_rail(tmp_path)
     assert _intents(events, tick=1, root_kind="Load", intent_stage="routed_outgoing") == []
     credit = _transfers(events, tick=1, trigger_id="sd_load_rail_to_issuer")
     assert len(credit) == 1 and credit[0]["status"] == "executed"
-    assert credit[0]["source_container_ref"] == "settlement_funds_container"
+    # ADR-0008: out of the issuer's settlement claim at its correspondent.
+    assert credit[0]["source_container_ref"] == BANK_DEPOSITS
+    assert credit[0]["source_product_id"] == BANK[1]
+    assert "[settlement]" in credit[0]["source_container_path"]
     assert credit[0]["destination_container_ref"] == CUSTOMER_FUNDS
     assert credit[0]["pop_id"] == "pop_main" and "pop_main" in credit[0]["destination_container_path"]
     assert _amount(credit[0]["amount"]) == amt
@@ -675,7 +702,7 @@ async def test_clearing_moves_cleared_amount_from_pop_balance_to_settlement(tmp_
     eng = _engine_for(_write(tmp_path, data))
     events = await _run_ticks(eng, 1)
     authorized = _amount(_outcomes(events, "Spend", tick=1)[0]["successful_total_amount"])
-    settlement_before = eng._pipeline_executor.balance_store.balance(ISSUER[1], "settlement_funds_container")
+    settlement_before = _settlement_claim(eng)
     balance_before = _balance(eng)
     events2 = await _run_ticks(eng, 1)
     debit = _transfers(events2, tick=2, trigger_id="Purchase-Clearing-Issuer")
@@ -683,13 +710,17 @@ async def test_clearing_moves_cleared_amount_from_pop_balance_to_settlement(tmp_
     assert _amount(debit[0]["amount"]) == round(authorized, 2)
     assert "pop_main" in debit[0]["source_container_path"]
     assert abs(_balance(eng) - (balance_before - authorized)) < 0.011
-    settlement_after = eng._pipeline_executor.balance_store.balance(ISSUER[1], "settlement_funds_container")
-    others = sum((_amount(t["amount"]) if t["destination_container_ref"] == "settlement_funds_container"
+    settlement_after = _settlement_claim(eng)
+
+    def is_claim(path: str) -> bool:
+        return ISSUER[1] in path and path.endswith("[settlement]")
+
+    others = sum((_amount(t["amount"]) if is_claim(t["destination_container_path"])
                   else -_amount(t["amount"]))
                  for t in _transfers(events2, tick=2, status="executed")
                  if t["trigger_id"] != "Purchase-Clearing-Issuer"
-                 and "settlement_funds_container" in (t["source_container_ref"], t["destination_container_ref"])
-                 and t["product_id"] == ISSUER[1])
+                 and (is_claim(t["source_container_path"])
+                      or is_claim(t["destination_container_path"])))
     assert abs(settlement_after - settlement_before - authorized - others) < 0.011
 
     # A single_message spend moves the money in its own tick.
@@ -786,6 +817,12 @@ async def test_spend_whose_route_misses_the_instrument_is_rejected(tmp_path):
             p.pop("pipeline_profile_id", None)
             p.pop("pipeline_role_bindings", None)
             p.pop("balance_container_ref", None)
+            for key in ("claims", "settlement_claim_ref", "fee_claim_ref"):
+                p.pop(key, None)
+    # A custodian needs a profile; a world without a pipeline has no bank.
+    data["world"]["vendor_agents"] = [
+        v for v in data["world"]["vendor_agents"]
+        if not any(p["product_class"] == "CustodianProduct" for p in v["products"])]
     path = _write(tmp_path, data, "nopipe.yaml")
     cfg, warns = load_config(path)
     assert cfg.pipeline is None

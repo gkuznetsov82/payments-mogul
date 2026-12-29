@@ -42,7 +42,7 @@ BETA = ("vendor_beta", "prod_prepaid_beta")
 RAIL = ("vendor_funding_row", "prod_bank_transfer")
 ROUTE = [CHANNEL, ACQUIRER, SCHEME, PROCESSOR, ISSUER]
 CUSTOMER_FUNDS = "customer_funds_container"
-POP_FUNDS = "pop_own_funds"
+POP_FUNDS = "pop_cash"
 ROOT_IDS = {"Onboard", "Load", "Spend", "Return", "Withdraw"}
 STAGE5_HARD_CODES = {
     "E_SPENDING_NEEDS_INVALID", "E_CHANNEL_NEEDS_INVALID", "E_ATTRITION_OUT_OF_RANGE",
@@ -182,6 +182,13 @@ def _events(events: list[dict], name: str, tick: int | None = None, **where) -> 
     return out
 
 
+def _legs(events, tick=None, **where):
+    """Transfers of rules and payments, without the second event for the
+    cash that moves behind a row (spec 52 §Money storage)."""
+    return [t for t in _events(events, "value_transfer_event", tick, **where)
+            if t["backing_of_transfer_id"] is None]
+
+
 def _intents(events, tick=None, **where):
     return _events(events, "transaction_intent_event", tick, **where)
 
@@ -233,8 +240,10 @@ def _balance(eng: SimulationEngine, pop_id: str = "pop_main", key=ISSUER) -> flo
 
 
 def _total_money(eng: SimulationEngine) -> float:
-    """Spec 32 §Conservation: every container, Pop own funds and MAL included."""
-    return sum(c.current_balance for c in eng._pipeline_executor.balance_store.iter_containers())
+    """Spec 32 §Money storage §Conservation: every cash stock (cash-in-hand,
+    custodian cash, issuer customer-funds cash, vaults, the MAL sink). Claims
+    are rows on cash already counted and are not counted twice."""
+    return eng._pipeline_executor.balance_store.total_cash()
 
 
 def _index(events: list[dict], predicate) -> int:
@@ -679,9 +688,11 @@ async def test_load_settles_pop_to_rail_then_rail_to_issuer_then_credits_the_row
     r1 = _events(events, "settlement_resolution_event", tick=1, settlement_demand_id="sd_load_pop_to_rail")
     r2 = _events(events, "settlement_resolution_event", tick=1, settlement_demand_id="sd_load_rail_to_issuer")
     assert r1[0]["final_status"] == "paid" and r2[0]["final_status"] == "paid"
-    credit = _events(events, "value_transfer_event", tick=1, trigger_id="sd_load_rail_to_issuer")
+    credit = _legs(events, tick=1, trigger_id="sd_load_rail_to_issuer")
     assert len(credit) == 1 and credit[0]["status"] == "executed" and credit[0]["pop_id"] == "pop_main"
-    assert credit[0]["source_container_ref"] == "settlement_funds_container"
+    # ADR-0008: out of the issuer's settlement claim at its correspondent.
+    assert credit[0]["source_product_id"] == "prod_bank_deposits"
+    assert credit[0]["source_container_path"].endswith("[settlement]")
     assert credit[0]["destination_container_ref"] == CUSTOMER_FUNDS
     assert _amount(credit[0]["amount"]) == amt
     # Order: the second demand accrues only after the first is paid; the row
@@ -701,10 +712,12 @@ async def test_load_settles_pop_to_rail_then_rail_to_issuer_then_credits_the_row
     assert _pop_agent(eng).own_funds == pytest.approx(100000.0 - amt - _absorbed(events, tick=1), abs=0.01)
     # The rail does not keep the principal; it is a sink with the fee receivable only.
     assert eng._pipeline_executor.balance_store.balance(RAIL[1], "rail_settlement_container") == pytest.approx(0.0, abs=0.01)
-    # The transfers that paid the demands are container to container.
-    pays = [t for t in _events(events, "value_transfer_event", tick=1) if t["trigger_id"].startswith("inv_sd_")]
+    # The transfers that paid the demands are container to container. The
+    # issuer is paid on its settlement claim, a row at its correspondent: the
+    # event names the owner of the credited row (spec 52 §value_transfer_event).
+    pays = [t for t in _legs(events, tick=1) if t["trigger_id"].startswith("inv_sd_")]
     assert {(t["source_agent_id"], t["destination_agent_id"]) for t in pays} == {
-        ("pop_main", RAIL[0]), (RAIL[0], ISSUER[0]), ("pop_main", "MAL")}
+        ("pop_main", RAIL[0]), (RAIL[0], "vendor_bank"), ("pop_main", "MAL")}
 
 
 @pytest.mark.asyncio
@@ -757,7 +770,7 @@ async def test_withdraw_chain_issuer_to_rail_then_rail_to_pop(tmp_path):
     assert _amount(d1[0]["amount"]) == _amount(d2[0]["amount"]) == amt
     for did in ("sd_withdraw_issuer_to_rail", "sd_withdraw_rail_to_pop"):
         assert _events(events, "settlement_resolution_event", tick=1, settlement_demand_id=did)[0]["final_status"] == "paid"
-    debit = _events(events, "value_transfer_event", tick=1, trigger_id="sd_withdraw_issuer_to_rail")
+    debit = _legs(events, tick=1, trigger_id="sd_withdraw_issuer_to_rail")
     assert len(debit) == 1 and debit[0]["source_container_ref"] == CUSTOMER_FUNDS and debit[0]["pop_id"] == "pop_main"
     i_paid1 = _index(events, lambda e: e["event"] == "settlement_resolution_event"
                      and e["data"]["settlement_demand_id"] == "sd_withdraw_issuer_to_rail")
@@ -801,6 +814,7 @@ def test_no_shipped_profile_names_ctx_pop_own_funds_and_naming_it_fails(tmp_path
         assert "ctx.pop.own_funds" not in path.read_text(encoding="utf-8")
     data = _dual_world()
     rule = _profile(data, "prepaid_card_pipeline")["asset_transfer_rules"][0]
+    rule.pop("source_claim", None)
     rule["source_container_ref"] = "ctx.pop.own_funds"
     assert _error_code(tmp_path, data) == "E_POP_FUNDS_REF_INVALID"
     data = _dual_world()
@@ -811,7 +825,9 @@ def test_no_shipped_profile_names_ctx_pop_own_funds_and_naming_it_fails(tmp_path
         {"container_ref": "ctx.pop.own_funds", "path_pattern": "[Own][{ctx.pop}]"})
     assert _error_code(tmp_path, data) == "E_POP_FUNDS_REF_INVALID"
     data = _dual_world()
-    _profile(data, "prepaid_card_pipeline")["settlement_payment_policies"][0]["source_container_ref"] = "ctx.pop.own_funds"
+    policy = _profile(data, "prepaid_card_pipeline")["settlement_payment_policies"][0]
+    policy.pop("source_claim", None)
+    policy["source_container_ref"] = "ctx.pop.own_funds"
     assert _error_code(tmp_path, data) == "E_POP_FUNDS_REF_INVALID"
 
 
@@ -1095,7 +1111,9 @@ def _case_attrition_out_of_range(d):
 
 
 def _case_own_funds_ref(d):
-    _profile(d, "prepaid_card_pipeline")["asset_transfer_rules"][0]["source_container_ref"] = "ctx.pop.own_funds"
+    rule = _profile(d, "prepaid_card_pipeline")["asset_transfer_rules"][0]
+    rule.pop("source_claim", None)
+    rule["source_container_ref"] = "ctx.pop.own_funds"
 
 
 def _case_rail_demand_missing(d):
@@ -1202,7 +1220,8 @@ def test_no_shipped_file_or_engine_path_depends_on_retired_behavior():
                  ROOT / "configs" / "prototype_v2_foundations_example.yaml"):
         text = path.read_text(encoding="utf-8")
         assert "daily_transact_count" not in text and "ctx.pop.own_funds" not in text
-        assert "Load-Funding" not in text
+        # ADR-0008 retirements: the Pop vault and `{ctx.pop}` container paths.
+        assert "pop_own_funds" not in text and "{ctx.pop}" not in text
 
 
 @pytest.mark.parametrize("path", [DEFAULT_CONFIG, FIXTURE], ids=lambda p: p.name)
@@ -1261,8 +1280,8 @@ async def test_funding_demands_are_not_netted_and_netting_demands_still_net(tmp_
     # by the load and fell by the withdrawal, each when its own chain paid.
     assert _pop_agent(eng).own_funds == pytest.approx(100000.0, abs=0.02)
     assert _balance(eng) == pytest.approx(50000.0, abs=0.02)
-    credits = _events(events, "value_transfer_event", tick=1, trigger_id="sd_load_rail_to_issuer")
-    debits = _events(events, "value_transfer_event", tick=1, trigger_id="sd_withdraw_issuer_to_rail")
+    credits = _legs(events, tick=1, trigger_id="sd_load_rail_to_issuer")
+    debits = _legs(events, tick=1, trigger_id="sd_withdraw_issuer_to_rail")
     assert len(credits) == 1 and len(debits) == 1
     assert _amount(credits[0]["amount"]) == _amount(debits[0]["amount"]) == pytest.approx(50000.0, abs=0.01)
 
@@ -1368,6 +1387,7 @@ async def test_settlement_pass_has_no_round_cap_and_stops_on_a_cycle(tmp_path):
     events = await _run_ticks(eng, 1)
     msgs = _events(events, "operator_message_event", tick=1, message_type="settlement_cycle_detected")
     assert len(msgs) == 1 and "sd_load_pop_to_rail" in msgs[0]["body"]
+    assert msgs[0]["message_id"] == "msg_1_warning_settlement_cycle_detected", "the same id on every run"
     pop_to_rail = [r for r in _events(events, "settlement_resolution_event", tick=1)
                    if r["settlement_demand_id"] == "sd_load_pop_to_rail"]
     assert len(pop_to_rail) == 2, "paid once, re-triggered, paid again, then stopped"

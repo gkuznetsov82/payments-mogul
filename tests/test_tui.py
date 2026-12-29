@@ -657,14 +657,21 @@ async def test_tui_books_and_accounts_trees_render_from_events():
                 "product_id": "prod_prepaid_alpha",
                 "transfer_id": "xfer-1",
                 "trigger_id": "Purchase-Clearing-Issuer",
+                # The cardholder's row at the issuer -> the issuer's
+                # settlement claim at its correspondent (spec 52 §Money storage).
                 "source_container_ref": "customer_funds_container",
-                "destination_container_ref": "settlement_funds_container",
-                "source_container_path": "[Container][prod_prepaid_alpha][Customer]",
-                "destination_container_path": "[Container][prod_prepaid_alpha][Settlement]",
+                "destination_container_ref": "accounts",
+                "source_container_path": "[Container][prod_prepaid_alpha][Customer][pop_main]",
+                "destination_container_path":
+                    "[Container][prod_bank_deposits][Deposit][prod_prepaid_alpha][settlement]",
                 "amount": {"amount": "100.00", "currency": "USD"},
                 "value_date_policy": "same_day",
                 "resolved_value_date": "2026-01-01",
                 "status": "executed",
+                "source_product_id": "prod_prepaid_alpha", "source_agent_id": "vendor_alpha",
+                "destination_product_id": "prod_bank_deposits",
+                "destination_agent_id": "vendor_bank",
+                "reason_code": None, "pop_id": "pop_main",
             },
         })
         await pilot.pause()
@@ -688,27 +695,27 @@ async def test_tui_books_and_accounts_trees_render_from_events():
                  "net_amount": {"amount": "100.00", "currency": "USD"}, "posting_count": 1},
             ],
             "containers": [
-                {"agent_id": "vendor_alpha", "product_id": "prod_prepaid_alpha",
-                 "container_ref": "customer_funds_container", "pop_id": None,
-                 "path": "[Container][prod_prepaid_alpha][Customer]", "currency": "USD",
-                 "is_sink": False, "current_balance": 900.0, "opening_balance": 1000.0,
-                 "scheduled_total": 0.0, "scheduled_count": 0,
-                 "movement_net": {"amount": "-100.00", "currency": "USD"}, "movement_count": 1},
-                {"agent_id": "vendor_alpha", "product_id": "prod_prepaid_alpha",
-                 "container_ref": "settlement_funds_container", "pop_id": None,
-                 "path": "[Container][prod_prepaid_alpha][Settlement]", "currency": "USD",
-                 "is_sink": False, "current_balance": 100.0, "opening_balance": 0.0,
-                 "scheduled_total": 0.0, "scheduled_count": 0,
-                 "movement_net": {"amount": "100.00", "currency": "USD"}, "movement_count": 1},
+                _h_container("vendor_alpha", "prod_prepaid_alpha", "customer_funds_container",
+                             "[Container][prod_prepaid_alpha][Customer][pop_main]", 900.0,
+                             holder_id="pop_main", pop_id="pop_main", opening_balance=1000.0,
+                             movement_net=-100.0, movement_count=1),
+                _h_container("vendor_bank", "prod_bank_deposits", "accounts",
+                             "[Container][prod_bank_deposits][Deposit][prod_prepaid_alpha][settlement]",
+                             100.0, holder_id="prod_prepaid_alpha", claim_ref="settlement",
+                             movement_net=100.0, movement_count=1),
             ],
         })
         await pilot.pause()
         # Books hierarchy: source path + destination path entries for the product.
         assert app._books_by_path["prod_prepaid_alpha::[Funds][prod_prepaid_alpha][Customer]"]["net"] == -100.0
         assert app._books_by_path["prod_prepaid_alpha::[Funds][prod_prepaid_alpha][Settlement]"]["net"] == 100.0
-        # Accounts hierarchy: source + destination container paths.
-        assert app._accounts_by_path["prod_prepaid_alpha::[Container][prod_prepaid_alpha][Customer]"]["net"] == -100.0
-        assert app._accounts_by_path["prod_prepaid_alpha::[Container][prod_prepaid_alpha][Settlement]"]["n"] == 1
+        # Accounts hierarchy: source + destination container paths, each under
+        # the product that holds the row.
+        assert app._accounts_by_path[
+            "prod_prepaid_alpha::[Container][prod_prepaid_alpha][Customer][pop_main]"]["net"] == -100.0
+        assert app._accounts_by_path[
+            "prod_bank_deposits::"
+            "[Container][prod_bank_deposits][Deposit][prod_prepaid_alpha][settlement]"]["n"] == 1
 
 
 @pytest.mark.asyncio
@@ -1590,10 +1597,8 @@ async def test_tui_world_restarted_event_clears_all_accumulated_state():
         })
         # Stage 3 of ADR-0006: the totals come from the snapshot.
         app._apply_snapshot(_h_snapshot(1, last_event_seq=0, containers=[
-            {"agent_id": "vendor_alpha", "product_id": "x", "container_ref": "c2",
-             "pop_id": None, "path": "[A][2]", "currency": "USD", "is_sink": False,
-             "current_balance": 5.0, "opening_balance": 0.0, "scheduled_total": 0.0,
-             "scheduled_count": 0, "movement_net": _usd(5), "movement_count": 1}],
+            _h_container("vendor_alpha", "x", "c2", "[A][2]", 5.0,
+                         movement_net=5.0, movement_count=1)],
             ledgers=[{"product_id": "x", "ledger_ref": "l", "path": "[L][1]",
                       "currency": "USD", "net_amount": _usd(1), "posting_count": 1}]))
         await pilot.pause()
@@ -1993,18 +1998,11 @@ async def test_tui_accounts_renders_authoritative_current_balance():
                        "count_rounding_mode": "half_up"},
             "vendors": {}, "pops": {},
             "containers": [
-                {
-                    "agent_id": "vendor_alpha",
-                    "product_id": "prod_prepaid_alpha",
-                    "container_ref": "settlement_funds_container",
-                    "path": "[Container][prod_prepaid_alpha][Settlement]",
-                    "currency": "USD",
-                    "is_sink": False,
-                    "current_balance": 999500.0,
-                    "opening_balance": 1000000.0,
-                    "scheduled_total": 0.0,
-                    "scheduled_count": 0,
-                },
+                # The issuer's settlement claim at its correspondent.
+                _h_container("vendor_bank", "prod_bank_deposits", "accounts",
+                             "[Container][prod_bank_deposits][Deposit][prod_prepaid_alpha][settlement]",
+                             999500.0, holder_id="prod_prepaid_alpha", claim_ref="settlement",
+                             opening_balance=1000000.0),
             ],
         })
         await pilot.pause()
@@ -2020,7 +2018,9 @@ async def test_tui_accounts_movement_attributes_to_destination_owner():
     """Spec 73 §R3 + RR2, as supplied by the snapshot since Stage 3 of
     ADR-0006: each container row carries its own `movement_net`, so a
     payment transfer from Alpha to Scheme shows on Scheme's row as +100 and
-    on Alpha's as -100. The transfer event itself writes the line only."""
+    on Alpha's as -100. Alpha's row is its settlement claim at its
+    correspondent (spec 52 §Money storage). The transfer event itself writes
+    the line only."""
     from textual.widgets import Static, TabbedContent
     app = MogulApp(base_url="http://127.0.0.1:0")
     async with app.run_test(size=(120, 36)) as pilot:
@@ -2032,41 +2032,40 @@ async def test_tui_accounts_movement_attributes_to_destination_owner():
             "data": {
                 "tick_id": 1,
                 "simulation_date": "2026-01-05",
-                "pipeline_profile_id": "prepaid_card_pipeline",
-                "product_id": "prod_prepaid_alpha",
+                "pipeline_profile_id": "scheme_access_pipeline",
+                "product_id": "prod_bank_deposits",
                 "trigger_id": "inv_test",
                 "transfer_id": "xfer_pay_inv_test_1",
-                "source_container_ref": "settlement_funds_container",
+                "source_container_ref": "accounts",
                 "destination_container_ref": "scheme_settlement_container",
-                "source_container_path": "[Container][prod_prepaid_alpha][Settlement]",
+                "source_container_path":
+                    "[Container][prod_bank_deposits][Deposit][prod_prepaid_alpha][settlement]",
                 "destination_container_path": "[Container][prod_scheme_access][Settlement]",
                 "amount": {"amount": "100.00", "currency": "USD"},
                 "value_date_policy": "same_day",
                 "resolved_value_date": "2026-01-05",
                 "status": "executed",
-                "source_product_id": "prod_prepaid_alpha",
-                "source_agent_id": "vendor_alpha",
+                "source_product_id": "prod_bank_deposits",
+                "source_agent_id": "vendor_bank",
                 "destination_product_id": "prod_scheme_access",
                 "destination_agent_id": "vendor_scheme",
-                "reason_code": None,
+                "reason_code": None, "pop_id": None,
             },
         })
         await pilot.pause()
         assert app._accounts_by_path == {}
-        row = {"currency": "USD", "is_sink": False, "opening_balance": 0.0,
-               "scheduled_total": 0.0, "scheduled_count": 0, "pop_id": None}
         app._apply_snapshot(_h_snapshot(1, last_event_seq=1, containers=[
-            {**row, "agent_id": "vendor_alpha", "product_id": "prod_prepaid_alpha",
-             "container_ref": "settlement_funds_container",
-             "path": "[Container][prod_prepaid_alpha][Settlement]", "current_balance": 900.0,
-             "movement_net": _usd(-100), "movement_count": 1},
-            {**row, "agent_id": "vendor_scheme", "product_id": "prod_scheme_access",
-             "container_ref": "scheme_settlement_container",
-             "path": "[Container][prod_scheme_access][Settlement]", "current_balance": 100.0,
-             "movement_net": _usd(100), "movement_count": 1},
+            _h_container("vendor_bank", "prod_bank_deposits", "accounts",
+                         "[Container][prod_bank_deposits][Deposit][prod_prepaid_alpha][settlement]",
+                         900.0, holder_id="prod_prepaid_alpha", claim_ref="settlement",
+                         movement_net=-100.0, movement_count=1),
+            _h_container("vendor_scheme", "prod_scheme_access", "scheme_settlement_container",
+                         "[Container][prod_scheme_access][Settlement]", 100.0, is_sink=True,
+                         movement_net=100.0, movement_count=1),
         ]))
         await pilot.pause()
-        alpha_key = "prod_prepaid_alpha::[Container][prod_prepaid_alpha][Settlement]"
+        alpha_key = ("prod_bank_deposits::"
+                     "[Container][prod_bank_deposits][Deposit][prod_prepaid_alpha][settlement]")
         scheme_key = "prod_scheme_access::[Container][prod_scheme_access][Settlement]"
         assert app._accounts_by_path[alpha_key]["net"] == -100.0
         assert app._accounts_by_path[scheme_key]["net"] == 100.0
@@ -2095,18 +2094,19 @@ async def test_tui_accounts_failed_transfer_does_not_contribute_to_movement_net(
                 "trigger_id": "Purchase-Clearing-Issuer",
                 "transfer_id": "xfer_failed_1",
                 "source_container_ref": "customer_funds_container",
-                "destination_container_ref": "settlement_funds_container",
-                "source_container_path": "[Container][prod_prepaid_alpha][Customer]",
-                "destination_container_path": "[Container][prod_prepaid_alpha][Settlement]",
+                "destination_container_ref": "accounts",
+                "source_container_path": "[Container][prod_prepaid_alpha][Customer][pop_main]",
+                "destination_container_path":
+                    "[Container][prod_bank_deposits][Deposit][prod_prepaid_alpha][settlement]",
                 "amount": {"amount": "500.00", "currency": "USD"},
                 "value_date_policy": "same_day",
                 "resolved_value_date": "2026-01-02",
                 "status": "failed",
                 "source_product_id": "prod_prepaid_alpha",
                 "source_agent_id": "vendor_alpha",
-                "destination_product_id": "prod_prepaid_alpha",
-                "destination_agent_id": "vendor_alpha",
-                "reason_code": "INSUFFICIENT_FUNDS",
+                "destination_product_id": "prod_bank_deposits",
+                "destination_agent_id": "vendor_bank",
+                "reason_code": "INSUFFICIENT_FUNDS", "pop_id": "pop_main",
             },
         })
         await pilot.pause()
@@ -2446,6 +2446,10 @@ async def test_tui_view_a_shows_stage3_additions_and_accounts_rows_per_pop():
                 "pop_main": {
                     "pop_id": "pop_main", "pop_label": "Main Pop Segment", "pop_count": 10000,
                     "own_funds": {"amount": "2845025.27", "currency": "USD"},
+                    "cash_in_hand": {"amount": "569005.05", "currency": "USD"},
+                    "bank_claim": {"amount": "2276020.22", "currency": "USD"},
+                    "custodian_vendor_id": "vendor_bank",
+                    "custodian_product_id": "prod_bank_deposits", "cash_share": 0.2,
                     "daily_income": {"amount": "30.00", "currency": "USD"},
                     "product_links": [{
                         "vendor_id": "vendor_alpha", "product_id": "prod_prepaid_alpha",
@@ -2460,21 +2464,29 @@ async def test_tui_view_a_shows_stage3_additions_and_accounts_rows_per_pop():
                 },
             },
             "containers": [
-                {"agent_id": "vendor_alpha", "product_id": "prod_prepaid_alpha",
-                 "container_ref": "customer_funds_container", "pop_id": "pop_main",
-                 "path": "[Container][prod_prepaid_alpha][Customer][pop_main]", "currency": "USD",
-                 "is_sink": False, "current_balance": 44912.37, "opening_balance": 0.0,
-                 "scheduled_total": 0.0, "scheduled_count": 0},
-                {"agent_id": "vendor_alpha", "product_id": "prod_prepaid_alpha",
-                 "container_ref": "customer_funds_container", "pop_id": "pop_qr",
-                 "path": "[Container][prod_prepaid_alpha][Customer][pop_qr]", "currency": "USD",
-                 "is_sink": False, "current_balance": 1200.5, "opening_balance": 0.0,
-                 "scheduled_total": 0.0, "scheduled_count": 0},
-                {"agent_id": "vendor_alpha", "product_id": "prod_prepaid_alpha",
-                 "container_ref": "settlement_funds_container", "pop_id": None,
-                 "path": "[Container][prod_prepaid_alpha][Settlement]", "currency": "USD",
-                 "is_sink": False, "current_balance": 10006453.52, "opening_balance": 10000000.0,
-                 "scheduled_total": 0.0, "scheduled_count": 0},
+                # The cardholders' rows and the cash behind them at the issuer.
+                _h_container("vendor_alpha", "prod_prepaid_alpha", "customer_funds_container",
+                             "[Container][prod_prepaid_alpha][Customer][pop_main]", 44912.37,
+                             holder_id="pop_main", pop_id="pop_main"),
+                _h_container("vendor_alpha", "prod_prepaid_alpha", "customer_funds_container",
+                             "[Container][prod_prepaid_alpha][Customer][pop_qr]", 1200.5,
+                             holder_id="pop_qr", pop_id="pop_qr"),
+                _h_container("vendor_alpha", "prod_prepaid_alpha", "customer_funds_cash_container",
+                             "[Container][prod_prepaid_alpha][Customer-Cash]", 46112.87),
+                # The custodian: its cash, the issuer's claim and the Pop's claim.
+                _h_container("vendor_bank", "prod_bank_deposits", "vault",
+                             "[Container][prod_bank_deposits][Cash]", 12282473.74,
+                             opening_balance=12276020.22),
+                _h_container("vendor_bank", "prod_bank_deposits", "accounts",
+                             "[Container][prod_bank_deposits][Deposit][prod_prepaid_alpha][settlement]",
+                             10006453.52, holder_id="prod_prepaid_alpha", claim_ref="settlement",
+                             opening_balance=10000000.0),
+                _h_container("vendor_bank", "prod_bank_deposits", "accounts",
+                             "[Container][prod_bank_deposits][Deposit][pop_main][own_funds]",
+                             2276020.22, holder_id="pop_main", claim_ref="own_funds",
+                             pop_id="pop_main", opening_balance=2276020.22),
+                # The Pop's built-in cash-in-hand container.
+                _h_container("pop_main", "pop_main", "pop_cash", "[Cash][pop_main]", 569005.05),
             ],
             "recent_outcomes": [],
         })
@@ -2483,6 +2495,8 @@ async def test_tui_view_a_shows_stage3_additions_and_accounts_rows_per_pop():
         assert "customer_balance=44,912.37 USD" in vendors
         pops = str(app.query_one("#pop-info", Static).render())
         assert "own_funds=2,845,025.27 USD" in pops
+        assert "cash_in_hand=569,005.05 USD" in pops
+        assert "bank_claim@prod_bank_deposits=2,276,020.22 USD" in pops
         assert "balance=44,912.37 USD" in pops and "available=35,314.25 USD" in pops
         # Accounts / Balances with `All` selected lists every product; one
         # row per Pop, tagged with its pop_id, bracketed paths shown in full
@@ -2493,6 +2507,11 @@ async def test_tui_view_a_shows_stage3_additions_and_accounts_rows_per_pop():
         assert "pop=pop_main" in accounts and "pop=pop_qr" in accounts
         assert accounts.count("ref=customer_funds_container") == 2
         assert "current=1,200.50 USD" in accounts and "current=44,912.37 USD" in accounts
+        # Spec 60 §View D (ADR-0008): a claim at the custodian names its
+        # holder and the holder's claim; the Pop's cash is a row of its own.
+        assert "ref=accounts pop=pop_main claim=own_funds" in accounts
+        assert "ref=accounts holder=prod_prepaid_alpha claim=settlement" in accounts
+        assert "[Cash][pop_main]" in accounts and "current=569,005.05 USD" in accounts
         assert "[Container][prod_prepaid_alpha][Customer][pop_main]" in accounts
         app.on_server_event({
             "event": "tick_committed",
@@ -2546,6 +2565,10 @@ async def test_tui_view_a_shows_mal_row_apart_from_the_roster_and_not_as_a_targe
                 "pop_main": {
                     "pop_id": "pop_main", "pop_label": "Main Pop Segment", "pop_count": 10000,
                     "own_funds": {"amount": "2597124.90", "currency": "USD"},
+                    "cash_in_hand": {"amount": "2597124.90", "currency": "USD"},
+                    "bank_claim": {"amount": "0.00", "currency": "USD"},
+                    "custodian_vendor_id": None, "custodian_product_id": None,
+                    "cash_share": 1.0,
                     "daily_income": {"amount": "30.00", "currency": "USD"},
                     "wallet_funds_total": {"amount": "2687124.90", "currency": "USD"},
                     "mal_wallet_share": 0.9665,
@@ -2628,6 +2651,47 @@ def _usd(amount) -> dict:
     return {"amount": f"{float(amount):.2f}", "currency": "USD"}
 
 
+def _h_container(agent_id: str, product_id: str, container_ref: str, path: str,
+                 current_balance: float, *, holder_id: str | None = None,
+                 claim_ref: str | None = None, pop_id: str | None = None,
+                 opening_balance: float = 0.0, is_sink: bool = False,
+                 movement_net: float = 0.0, movement_count: int = 0) -> dict:
+    """One `containers[]` row as `SimulationEngine.build_snapshot` emits it
+    (spec 52 §Container balance visibility contract, §Snapshot additions and
+    §Money storage). Every row carries `pop_id`, `holder_id` and `claim_ref`:
+    all three are None on an ordinary row; a holder's row names the holder,
+    with `pop_id` set when the holder is a Pop; a claim at a custodian names
+    the holder's `claim_ref` as well."""
+    return {"agent_id": agent_id, "product_id": product_id, "container_ref": container_ref,
+            "pop_id": pop_id, "holder_id": holder_id, "claim_ref": claim_ref,
+            "path": path, "currency": "USD", "is_sink": is_sink,
+            "current_balance": current_balance, "opening_balance": opening_balance,
+            "scheduled_total": 0.0, "scheduled_count": 0,
+            "movement_net": _usd(movement_net), "movement_count": movement_count}
+
+
+def _h_pop(pop_id: str, label: str, pop_count: int, *, cash_in_hand: float,
+           bank_claim: float = 0.0, custodian: tuple[str, str] | None = None,
+           daily_income: float = 0.0, wallet_funds_total: float | None = None,
+           mal_wallet_share: float = 1.0, product_links: list | None = None,
+           channel_links: list | None = None) -> dict:
+    """One `pops{}` entry in the snapshot shape of spec 52 §Money storage:
+    `own_funds` is cash-in-hand plus the claim at the Pop's custodian
+    (`custodian` = `(vendor_id, product_id)`, None for an unbanked Pop)."""
+    own_funds = cash_in_hand + bank_claim
+    return {"pop_id": pop_id, "pop_label": label, "pop_count": pop_count,
+            "own_funds": _usd(own_funds), "cash_in_hand": _usd(cash_in_hand),
+            "bank_claim": _usd(bank_claim),
+            "custodian_vendor_id": custodian[0] if custodian else None,
+            "custodian_product_id": custodian[1] if custodian else None,
+            "cash_share": 0.2 if custodian else 1.0, "daily_income": _usd(daily_income),
+            "wallet_funds_total": _usd(own_funds if wallet_funds_total is None
+                                       else wallet_funds_total),
+            "mal_wallet_share": mal_wallet_share,
+            "product_links": product_links if product_links is not None else [],
+            "channel_links": channel_links if channel_links is not None else []}
+
+
 def _h_snapshot(tick: int = 1, *, vendors: dict | None = None, pops: dict | None = None,
                 containers: list | None = None, mal: dict | None = None,
                 generation: int = 0, obligations: list | None = None,
@@ -2665,7 +2729,11 @@ def _h_product(pid: str, label: str, **extra) -> dict:
 
 
 def _h_world_snapshot(tick: int = 1) -> dict:
-    """Two issuers, a channel, two Pops, Pop-scoped and plain containers, MAL."""
+    """Two issuers, a channel, a custodian, two Pops (one banked, one not),
+    MAL. Containers in the shape of spec 52 §Money storage: a holder row per
+    Pop and the cash behind them at one issuer, the custodian's cash and the
+    claims on it (two per issuer, one for the banked Pop), and each Pop's
+    built-in cash."""
     vendors = {
         "issuer_beta": {"vendor_label": "Beta Bank", "operational": True, "products": {
             "card_beta": _h_product("card_beta", "Beta Card",
@@ -2679,53 +2747,68 @@ def _h_world_snapshot(tick: int = 1) -> dict:
                                        message_pattern="dual_message",
                                        open_authorization_count=2,
                                        open_authorization_amount=_usd(20))}},
+        "town_bank": {"vendor_label": "Town Bank", "operational": True, "products": {
+            "town_deposits": _h_product("town_deposits", "Town Deposits",
+                                        product_class="CustodianProduct",
+                                        onboarded_pop_count=0, successful_transact_count=0,
+                                        successful_transact_amount=_usd(0),
+                                        authorized_transact_count=0,
+                                        authorized_transact_amount=_usd(0))}},
     }
     pops = {
-        "pop_south": {"pop_id": "pop_south", "pop_label": "South Segment", "pop_count": 400,
-                      "own_funds": _usd(4000), "wallet_funds_total": _usd(4400),
-                      "mal_wallet_share": 0.9,
-                      "product_links": [{"vendor_id": "issuer_alpha", "product_id": "card_alpha",
-                                         "known": True, "onboarded_count": 40, "active_count": 38,
-                                         "dormant_count": 2, "instrument_balance": _usd(400),
-                                         "available_balance": _usd(390), "held_amount": _usd(10),
-                                         "wallet_share": 0.1}],
-                      "channel_links": []},
-        "pop_north": {"pop_id": "pop_north", "pop_label": "North Segment", "pop_count": 600,
-                      "own_funds": _usd(6000), "wallet_funds_total": _usd(6600),
-                      "mal_wallet_share": 0.8,
-                      "product_links": [{"vendor_id": "issuer_beta", "product_id": "card_beta",
-                                         "known": True, "onboarded_count": 60, "active_count": 55,
-                                         "dormant_count": 5, "instrument_balance": _usd(600),
-                                         "available_balance": _usd(590), "held_amount": _usd(10),
-                                         "wallet_share": 0.2}],
-                      "channel_links": []},
+        "pop_south": _h_pop(
+            "pop_south", "South Segment", 400, cash_in_hand=1000, bank_claim=3000,
+            custodian=("town_bank", "town_deposits"), wallet_funds_total=4400,
+            mal_wallet_share=0.9,
+            product_links=[{"vendor_id": "issuer_alpha", "product_id": "card_alpha",
+                            "known": True, "onboarded_count": 40, "active_count": 38,
+                            "dormant_count": 2, "instrument_balance": _usd(400),
+                            "available_balance": _usd(390), "held_amount": _usd(10),
+                            "wallet_share": 0.1}]),
+        "pop_north": _h_pop(
+            "pop_north", "North Segment", 600, cash_in_hand=6000, wallet_funds_total=6600,
+            mal_wallet_share=0.8,
+            product_links=[{"vendor_id": "issuer_beta", "product_id": "card_beta",
+                            "known": True, "onboarded_count": 60, "active_count": 55,
+                            "dormant_count": 5, "instrument_balance": _usd(600),
+                            "available_balance": _usd(590), "held_amount": _usd(10),
+                            "wallet_share": 0.2}]),
     }
+    deposit = "[Container][town_deposits][Deposit]"
     containers = [
-        {"agent_id": "issuer_alpha", "product_id": "card_alpha",
-         "container_ref": "customer_funds_container", "pop_id": "pop_south",
-         "path": "[Container][card_alpha][Customer][pop_south]", "currency": "USD",
-         "is_sink": False, "current_balance": 400.0, "opening_balance": 0.0,
-         "scheduled_total": 0.0, "scheduled_count": 0},
-        {"agent_id": "issuer_alpha", "product_id": "card_alpha",
-         "container_ref": "customer_funds_container", "pop_id": "pop_north",
-         "path": "[Container][card_alpha][Customer][pop_north]", "currency": "USD",
-         "is_sink": False, "current_balance": 70.0, "opening_balance": 0.0,
-         "scheduled_total": 0.0, "scheduled_count": 0},
-        {"agent_id": "issuer_alpha", "product_id": "card_alpha",
-         "container_ref": "settlement_funds_container", "pop_id": None,
-         "path": "[Container][card_alpha][Settlement]", "currency": "USD",
-         "is_sink": False, "current_balance": 15000.0, "opening_balance": 15000.0,
-         "scheduled_total": 0.0, "scheduled_count": 0},
-        {"agent_id": "issuer_beta", "product_id": "card_beta",
-         "container_ref": "settlement_funds_container", "pop_id": None,
-         "path": "[Container][card_beta][Settlement]", "currency": "USD",
-         "is_sink": False, "current_balance": 12000.0, "opening_balance": 12000.0,
-         "scheduled_total": 0.0, "scheduled_count": 0},
-        {"agent_id": "pop_south", "product_id": "pop_south",
-         "container_ref": "pop_own_funds", "pop_id": None,
-         "path": "[Pop][pop_south][OwnFunds]", "currency": "USD",
-         "is_sink": False, "current_balance": 4000.0, "opening_balance": 0.0,
-         "scheduled_total": 0.0, "scheduled_count": 0},
+        # Issuer: one holder row per Pop, and the cash that backs them.
+        _h_container("issuer_alpha", "card_alpha", "customer_funds_container",
+                     "[Container][card_alpha][Customer][pop_south]", 400.0,
+                     holder_id="pop_south", pop_id="pop_south"),
+        _h_container("issuer_alpha", "card_alpha", "customer_funds_container",
+                     "[Container][card_alpha][Customer][pop_north]", 70.0,
+                     holder_id="pop_north", pop_id="pop_north"),
+        _h_container("issuer_alpha", "card_alpha", "customer_funds_cash_container",
+                     "[Container][card_alpha][Customer-Cash]", 470.0),
+        _h_container("issuer_beta", "card_beta", "customer_funds_cash_container",
+                     "[Container][card_beta][Customer-Cash]", 0.0),
+        # Custodian: its cash, and one deposit row per holder and claim.
+        _h_container("town_bank", "town_deposits", "vault",
+                     "[Container][town_deposits][Cash]", 33500.0, opening_balance=33500.0),
+        _h_container("town_bank", "town_deposits", "accounts",
+                     f"{deposit}[card_alpha][settlement]", 15000.0,
+                     holder_id="card_alpha", claim_ref="settlement", opening_balance=15000.0),
+        _h_container("town_bank", "town_deposits", "accounts",
+                     f"{deposit}[card_alpha][fees]", 1500.0,
+                     holder_id="card_alpha", claim_ref="fees", opening_balance=1500.0),
+        _h_container("town_bank", "town_deposits", "accounts",
+                     f"{deposit}[card_beta][settlement]", 12000.0,
+                     holder_id="card_beta", claim_ref="settlement", opening_balance=12000.0),
+        _h_container("town_bank", "town_deposits", "accounts",
+                     f"{deposit}[card_beta][fees]", 2000.0,
+                     holder_id="card_beta", claim_ref="fees", opening_balance=2000.0),
+        _h_container("town_bank", "town_deposits", "accounts",
+                     f"{deposit}[pop_south][own_funds]", 3000.0,
+                     holder_id="pop_south", claim_ref="own_funds", pop_id="pop_south",
+                     opening_balance=3000.0),
+        # Each Pop's built-in cash-in-hand container.
+        _h_container("pop_north", "pop_north", "pop_cash", "[Cash][pop_north]", 6000.0),
+        _h_container("pop_south", "pop_south", "pop_cash", "[Cash][pop_south]", 1000.0),
     ]
     mal = {"mal_id": "MAL", "mal_label": "Market At Large", "absorbed_txn_count": 77,
            "absorbed_amount": _usd(770), "tick_absorbed_txn_count": 7,
@@ -2758,7 +2841,7 @@ def _ev_resolution(inv_id: str, tick: int, *, final_status="paid", amount=10.0) 
         "fee_id": None, "settlement_demand_id": f"sd_{inv_id}",
         "settled_amount": _usd(amount if final_status == "paid" else 0),
         "residual_amount": _usd(0 if final_status == "paid" else amount), "currency": "USD",
-        "mode": "autopay", "final_status": final_status, "transfer_id": f"xfer_{inv_id}",
+        "mode": "autopay", "final_status": final_status, "transfer_ids": [f"xfer_{inv_id}"],
         "reason_code": None if final_status == "paid" else "insufficient_funds"}}
 
 
@@ -2781,22 +2864,27 @@ def _ev_posting(post_id: str, tick: int, *, product="prod_prepaid_alpha", amount
         "resolved_value_date": f"2026-01-{min(28, tick + 1):02d}", "status": "posted"}}
 
 
-def _ev_transfer(xfer_id: str, tick: int, *, product="prod_prepaid_alpha", amount=50.0,
-                 status="executed",
-                 src="[Container][prod_prepaid_alpha][OwnFunds]",
-                 dst="[Container][prod_scheme_access][Settlement]") -> dict:
+_FEE_CLAIM_PATH = "[Container][prod_bank_deposits][Deposit][prod_prepaid_alpha][fees]"
+_SCHEME_SETTLEMENT_PATH = "[Container][prod_scheme_access][Settlement]"
+
+
+def _ev_transfer(xfer_id: str, tick: int, *, product="prod_bank_deposits", amount=50.0,
+                 status="executed", src=_FEE_CLAIM_PATH, dst=_SCHEME_SETTLEMENT_PATH) -> dict:
+    """A payment the issuer makes to the scheme: drawn from the issuer's fee
+    claim at its correspondent (a row of the custodian's deposit container),
+    credited to the scheme's settlement container."""
     return {"event": "value_transfer_event", "data": {
         "tick_id": tick, "simulation_date": f"2026-01-{min(28, tick + 1):02d}",
-        "pipeline_profile_id": "prepaid_card_pipeline", "product_id": product,
+        "pipeline_profile_id": "scheme_access_pipeline", "product_id": product,
         "transfer_id": xfer_id, "trigger_id": "sd_scheme_fee",
-        "source_container_ref": "own_funds_container",
-        "destination_container_ref": "settlement_funds_container",
+        "source_container_ref": "accounts",
+        "destination_container_ref": "scheme_settlement_container",
         "source_container_path": src, "destination_container_path": dst,
-        "source_product_id": product, "source_agent_id": "vendor_alpha",
+        "source_product_id": product, "source_agent_id": "vendor_bank",
         "destination_product_id": "prod_scheme_access", "destination_agent_id": "vendor_scheme",
         "amount": _usd(amount), "value_date_policy": "same_day",
         "resolved_value_date": f"2026-01-{min(28, tick + 1):02d}", "status": status,
-        "reason_code": None}}
+        "reason_code": None, "pop_id": None}}
 
 
 def _ev_intent(intent_id: str, tick: int, *, product="prod_prepaid_alpha") -> dict:
@@ -2849,8 +2937,7 @@ def _two_vendor_snapshot(tick: int = 1, generation: int = 0, **extra) -> dict:
             "prod_prepaid_alpha": _h_product("prod_prepaid_alpha", "Alpha Prepaid Card")}},
         "vendor_scheme": {"vendor_label": "Scheme", "operational": True, "products": {
             "prod_scheme_access": _h_product("prod_scheme_access", "Scheme Access")}},
-    }, pops={"pop_main": {"pop_id": "pop_main", "pop_label": "Main", "pop_count": 100,
-                          "own_funds": _usd(1000), "product_links": [], "channel_links": []}})
+    }, pops={"pop_main": _h_pop("pop_main", "Main", 100, cash_in_hand=1000)})
 
 
 def _totals_snapshot(tick: int = 1, generation: int = 0, **extra) -> dict:
@@ -2869,19 +2956,13 @@ def _totals_snapshot(tick: int = 1, generation: int = 0, **extra) -> dict:
          "path": "[Funds][Settlement][vendor_alpha]", "currency": "USD",
          "net_amount": _usd(net_posted), "posting_count": tick},
     ]
-    row = {"currency": "USD", "is_sink": False, "opening_balance": 0.0,
-           "scheduled_total": 0.0, "scheduled_count": 0, "pop_id": None}
     snap["containers"] = _h_world_snapshot(tick)["containers"] + [
-        {**row, "agent_id": "vendor_alpha", "product_id": "prod_prepaid_alpha",
-         "container_ref": "own_funds_container",
-         "path": "[Container][prod_prepaid_alpha][OwnFunds]",
-         "current_balance": 15000.0 - net_moved,
-         "movement_net": _usd(-net_moved), "movement_count": tick},
-        {**row, "agent_id": "vendor_scheme", "product_id": "prod_scheme_access",
-         "container_ref": "settlement_funds_container",
-         "path": "[Container][prod_scheme_access][Settlement]",
-         "current_balance": net_moved,
-         "movement_net": _usd(net_moved), "movement_count": tick},
+        _h_container("vendor_bank", "prod_bank_deposits", "accounts", _FEE_CLAIM_PATH,
+                     15000.0 - net_moved, holder_id="prod_prepaid_alpha", claim_ref="fees",
+                     opening_balance=15000.0, movement_net=-net_moved, movement_count=tick),
+        _h_container("vendor_scheme", "prod_scheme_access", "scheme_settlement_container",
+                     _SCHEME_SETTLEMENT_PATH, net_moved, is_sink=True,
+                     movement_net=net_moved, movement_count=tick),
     ]
     return snap
 
@@ -3053,7 +3134,15 @@ async def test_h82_totals_and_balances_do_not_depend_on_window_depth():
     books, accounts, balances = results[0]
     assert books["prod_prepaid_alpha::[Funds][Settlement][vendor_alpha]"] == (280.0, 7)
     assert accounts["prod_scheme_access::[Container][prod_scheme_access][Settlement]"] == (140.0, 7)
-    assert balances[("card_alpha", "customer_funds_container", "pop_south")] == 400.0
+    # Rows are keyed (product_id, container_ref, holder_id, claim_ref): a
+    # holder row at the issuer, two claims of one holder at the custodian,
+    # and a Pop's own cash.
+    assert balances[("card_alpha", "customer_funds_container", "pop_south", None)] == 400.0
+    assert balances[("card_alpha", "customer_funds_container", "pop_north", None)] == 70.0
+    assert balances[("town_deposits", "accounts", "card_alpha", "settlement")] == 15000.0
+    assert balances[("town_deposits", "accounts", "card_alpha", "fees")] == 1500.0
+    assert balances[("prod_bank_deposits", "accounts", "prod_prepaid_alpha", "fees")] == 14860.0
+    assert balances[("pop_south", "pop_cash", None, None)] == 1000.0
 
 
 def test_h82_history_options_defaults_and_usage_errors():
@@ -3321,7 +3410,7 @@ async def test_h82_bracketed_paths_appear_in_full_everywhere():
         app.query_one("#accounts-scope-select", _Select).value = "__all__"
         await pilot.pause()
         accounts = str(app.query_one("#accounts-tree", _Static).render())
-        assert "[Container][prod_prepaid_alpha][OwnFunds]" in accounts
+        assert _FEE_CLAIM_PATH in accounts
         log = app.query_one("#books-log", _Log)
         assert any("[Funds][OwnFunds][vendor_alpha] -> [Funds][Settlement][vendor_alpha]"
                    in strip.text for strip in log.lines), [s.text for s in log.lines]
@@ -3656,7 +3745,8 @@ async def test_h90_world_agents_selector_lists_vendors_and_mal_and_scopes_rows()
         app.query_one("#world-subtabs", _Tabs).active = "world-agents"
         await pilot.pause()
         sel = app.query_one("#world-agent-select", _Select)
-        assert [v for _, v in sel._options] == ["issuer_alpha", "issuer_beta", "merchants", "MAL"]
+        assert [v for _, v in sel._options] == [
+            "issuer_alpha", "issuer_beta", "merchants", "town_bank", "MAL"]
         assert sel.value == "issuer_alpha"
         text = str(app.query_one("#vendor-info", _Static).render())
         assert "Alpha Bank" in text and "Alpha Card" in text and "operational=True" in text
@@ -3687,12 +3777,17 @@ async def test_h90_world_pops_selector_lists_pops_and_scopes_links():
         text = str(app.query_one("#pop-info", _Static).render())
         assert "North Segment" in text and "issuer_beta/card_beta" in text
         assert "own_funds=6,000.00 USD" in text and "active=55" in text and "dormant=5" in text
+        # An unbanked Pop: all of its own funds are cash-in-hand.
+        assert "cash_in_hand=6,000.00 USD" in text and "bank_claim=0.00 USD" in text
         assert "share=20.0%" in text and "mal_share=80.0%" in text
         assert "South Segment" not in text and "card_alpha" not in text
         sel.value = "pop_south"
         await pilot.pause()
         text = str(app.query_one("#pop-info", _Static).render())
         assert "South Segment" in text and "issuer_alpha/card_alpha" in text
+        # A banked Pop: cash-in-hand, the claim at its custodian, and their sum.
+        assert "cash_in_hand=1,000.00 USD" in text
+        assert "bank_claim@town_deposits=3,000.00 USD" in text and "own_funds=4,000.00 USD" in text
         assert "North Segment" not in text
 
 
@@ -3736,7 +3831,7 @@ async def test_h90_world_summary_and_controls_sub_tabs():
         text = str(app.query_one("#world-summary-info", _Static).render())
         assert "tick=2" in text and "date=2026-01-03" in text and "mode=paused" in text
         assert "speed=1.0×" in text and "currency=USD" in text
-        assert "vendors=3" in text and "pops=2" in text
+        assert "vendors=4" in text and "pops=2" in text
         assert "population=1,000" in text and "onboarded=30" in text
         assert "income=3,000.00 USD" in text and "loaded=200.00 USD" in text
         assert "withdrawn=0.00 USD" in text and "absorbed=40/800.00 USD" in text
@@ -3790,7 +3885,7 @@ async def test_h91_controls_disable_and_enable_tx_for_one_counterparty():
         await pilot.pause()
         select = app.query_one("#counterparty-select", _Select)
         values = [v for _, v in select._options]
-        assert values == ["__none__", "issuer_alpha", "issuer_beta", "merchants",
+        assert values == ["__none__", "issuer_alpha", "issuer_beta", "merchants", "town_bank",
                           "pop_north", "pop_south"]
         assert snap["mal"]["mal_id"] not in values
         # The creditor product has a default; the counterparty has none.
@@ -3849,7 +3944,8 @@ async def test_h90_books_and_accounts_scope_selectors_list_all_and_products():
               snapshot=snap)
         await pilot.pause()
         books_sel = app.query_one("#books-scope-select", _Select)
-        assert [v for _, v in books_sel._options] == ["__all__", "card_alpha", "card_beta", "shop_channel"]
+        assert [v for _, v in books_sel._options] == [
+            "__all__", "card_alpha", "card_beta", "shop_channel", "town_deposits"]
         assert books_sel.value == "card_alpha"
         text = str(app.query_one("#books-tree", _Static).render())
         assert "[Funds][A][x]" in text and "[Funds][B][x]" not in text
@@ -3861,18 +3957,21 @@ async def test_h90_books_and_accounts_scope_selectors_list_all_and_products():
         await pilot.pause()
         text = str(app.query_one("#books-tree", _Static).render())
         assert "[Funds][A][x]" in text and "[Funds][B][x]" in text
-        # Accounts: the snapshot's containers add the Pop's own-funds product.
+        # Accounts: the snapshot's containers add each Pop's cash as a
+        # product of its own.
         acct_sel = app.query_one("#accounts-scope-select", _Select)
         assert [v for _, v in acct_sel._options] == [
-            "__all__", "card_alpha", "card_beta", "pop_south", "shop_channel"]
+            "__all__", "card_alpha", "card_beta", "pop_north", "pop_south", "shop_channel",
+            "town_deposits"]
         assert acct_sel.value == "card_alpha"
         text = str(app.query_one("#accounts-tree", _Static).render())
-        assert "[Container][card_alpha][Settlement]" in text
-        assert "[Container][card_beta][Settlement]" not in text
+        assert "[Container][card_alpha][Customer-Cash]" in text
+        assert "[Container][card_beta][Customer-Cash]" not in text
+        assert "[Container][town_deposits]" not in text
         acct_sel.value = "__all__"
         await pilot.pause()
         text = str(app.query_one("#accounts-tree", _Static).render())
-        assert "[Container][card_beta][Settlement]" in text and "[Pop][pop_south][OwnFunds]" in text
+        assert "[Container][card_beta][Customer-Cash]" in text and "[Cash][pop_south]" in text
         assert "current=15,000.00 USD" in text and "movement_net" in text
 
 
@@ -3896,17 +3995,134 @@ async def test_h90_accounts_pop_selector_appears_for_pop_scoped_containers_only(
         text = str(app.query_one("#accounts-tree", _Static).render())
         assert "pop=pop_north" in text and "pop=pop_south" not in text
         # The product's own (unscoped) container stays beside the Pop's row.
-        assert "[Container][card_alpha][Settlement]" in text
+        assert "[Container][card_alpha][Customer-Cash]" in text
         pop_sel.value = "__all__"
         await pilot.pause()
         text = str(app.query_one("#accounts-tree", _Static).render())
         assert "pop=pop_north" in text and "pop=pop_south" in text
-        assert "[Container][card_alpha][Settlement]" in text
+        assert "[Container][card_alpha][Customer-Cash]" in text
         app.query_one("#accounts-scope-select", _Select).value = "card_beta"
         await pilot.pause()
         assert pop_sel.display is False
         text = str(app.query_one("#accounts-tree", _Static).render())
-        assert "[Container][card_beta][Settlement]" in text and "pop=" not in text
+        assert "[Container][card_beta][Customer-Cash]" in text and "pop=" not in text
+
+
+@pytest.mark.asyncio
+async def test_accounts_keeps_two_claims_of_one_holder_and_the_pop_cash_as_distinct_rows():
+    """Spec 52 §Money storage and spec 60 §View D: a custodian's deposit
+    container has one row per holder and claim. Two claims of one holder stay
+    two rows, apart from the Pop's built-in cash, under the default scope."""
+    deposit = "[Container][mint_deposits][Deposit]"
+    snap = _h_snapshot(1, vendors={
+        "mint_bank": {"vendor_label": "Mint Bank", "operational": True, "products": {
+            "mint_deposits": _h_product("mint_deposits", "Mint Deposits",
+                                        product_class="CustodianProduct")}},
+        "zeta_wallet": {"vendor_label": "Zeta", "operational": True, "products": {
+            "zeta_prepaid": _h_product("zeta_prepaid", "Zeta Prepaid")}},
+    }, pops={"students": _h_pop("students", "Students", 5, cash_in_hand=50)}, containers=[
+        _h_container("mint_bank", "mint_deposits", "accounts",
+                     f"{deposit}[zeta_prepaid][settlement]", 700.0,
+                     holder_id="zeta_prepaid", claim_ref="settlement"),
+        _h_container("mint_bank", "mint_deposits", "accounts",
+                     f"{deposit}[zeta_prepaid][fees]", 30.0,
+                     holder_id="zeta_prepaid", claim_ref="fees"),
+        _h_container("students", "students", "pop_cash", "[Cash][students]", 50.0),
+    ])
+    app = MogulApp(base_url="http://127.0.0.1:0")
+    async with app.run_test(size=(140, 36)) as pilot:
+        await pilot.pause()
+        _feed(app, {"event": "state_snapshot", "data": snap})
+        await pilot.pause()
+        app.query_one("#tabs", _Tabs).active = "tab-accounts"
+        await pilot.pause()
+        # Three rows, three keys: the two claims differ by `claim_ref` only.
+        settlement_key = ("mint_deposits", "accounts", "zeta_prepaid", "settlement")
+        fees_key = ("mint_deposits", "accounts", "zeta_prepaid", "fees")
+        cash_key = ("students", "pop_cash", None, None)
+        assert set(app._container_balances) == {settlement_key, fees_key, cash_key}
+        assert app._container_balances[settlement_key]["current_balance"] == 700.0
+        assert app._container_balances[fees_key]["current_balance"] == 30.0
+        assert app._container_balances[cash_key]["current_balance"] == 50.0
+        # The default scope is the first product id: the custodian here.
+        assert app.query_one("#accounts-scope-select", _Select).value == "mint_deposits"
+        assert app.query_one("#accounts-pop-select", _Select).display is False
+        text = str(app.query_one("#accounts-tree", _Static).render())
+        assert text.count("ref=accounts") == 2
+        assert f"{deposit}[zeta_prepaid][settlement]" in text and "current=700.00 USD" in text
+        assert f"{deposit}[zeta_prepaid][fees]" in text and "current=30.00 USD" in text
+        assert "holder=zeta_prepaid claim=settlement" in text
+        assert "holder=zeta_prepaid claim=fees" in text
+        assert "[Cash][students]" not in text
+        # `All` adds the Pop's cash as a third row.
+        app.query_one("#accounts-scope-select", _Select).value = "__all__"
+        await pilot.pause()
+        text = str(app.query_one("#accounts-tree", _Static).render())
+        assert text.count("current=") == 3 and text.count("ref=accounts") == 2
+        assert "[Cash][students]" in text and "ref=pop_cash" in text
+
+
+@pytest.mark.asyncio
+async def test_accounts_custodian_scope_follows_the_pop_selector_and_joins_movements_per_claim():
+    """Spec 60 §View D with the custodian as the Accounts scope: the Pop
+    selector lists the Pops that hold a claim there; one Pop shows its claim
+    beside the custodian's cash and the claims of holders that are not Pops;
+    `All Pops` shows every claim. Movement totals stay on their own claim."""
+    deposit = "[Container][town_deposits][Deposit]"
+    snap = _h_world_snapshot(1)
+    snap["containers"].append(
+        _h_container("town_bank", "town_deposits", "accounts", f"{deposit}[pop_north][own_funds]",
+                     250.0, holder_id="pop_north", claim_ref="own_funds", pop_id="pop_north"))
+    for row in snap["containers"]:
+        if (row["holder_id"], row["claim_ref"]) == ("card_alpha", "fees"):
+            row["movement_net"], row["movement_count"] = _usd(-25), 2
+    app = MogulApp(base_url="http://127.0.0.1:0")
+    async with app.run_test(size=(160, 40)) as pilot:
+        await pilot.pause()
+        _feed(app, {"event": "state_snapshot", "data": snap})
+        await pilot.pause()
+        app.query_one("#tabs", _Tabs).active = "tab-accounts"
+        app.query_one("#accounts-scope-select", _Select).value = "town_deposits"
+        await pilot.pause()
+        pop_sel = app.query_one("#accounts-pop-select", _Select)
+        assert pop_sel.display is True
+        assert [v for _, v in pop_sel._options] == ["__all__", "pop_north", "pop_south"]
+        assert pop_sel.value == "pop_north"
+
+        def _lines() -> list[str]:
+            return str(app.query_one("#accounts-tree", _Static).render()).splitlines()
+
+        def _issuer_rows_and_cash(lines: list[str]) -> None:
+            text = "\n".join(lines)
+            assert "[Container][town_deposits][Cash]" in text and "ref=vault" in text
+            for holder in ("card_alpha", "card_beta"):
+                for claim in ("settlement", "fees"):
+                    assert f"holder={holder} claim={claim}" in text
+            # The movement total is on the claim it belongs to and on no other.
+            moved = [ln for ln in lines if "movement_net=-25.00 n=2" in ln]
+            assert len(moved) == 1 and "holder=card_alpha claim=fees" in moved[0]
+
+        lines = _lines()
+        assert sum("ref=accounts" in ln for ln in lines) == 5
+        assert any("pop=pop_north claim=own_funds" in ln and "current=250.00 USD" in ln
+                   for ln in lines)
+        assert not any("pop=pop_south" in ln for ln in lines)
+        _issuer_rows_and_cash(lines)
+        pop_sel.value = "pop_south"
+        await pilot.pause()
+        lines = _lines()
+        assert sum("ref=accounts" in ln for ln in lines) == 5
+        assert any("pop=pop_south claim=own_funds" in ln and "current=3,000.00 USD" in ln
+                   for ln in lines)
+        assert not any("pop=pop_north" in ln for ln in lines)
+        _issuer_rows_and_cash(lines)
+        pop_sel.value = "__all__"
+        await pilot.pause()
+        lines = _lines()
+        assert sum("ref=accounts" in ln for ln in lines) == 6
+        assert any("pop=pop_north claim=own_funds" in ln for ln in lines)
+        assert any("pop=pop_south claim=own_funds" in ln for ln in lines)
+        _issuer_rows_and_cash(lines)
 
 
 @pytest.mark.asyncio
@@ -3927,13 +4143,10 @@ async def test_h90_selector_options_come_from_the_snapshot_not_the_client():
         snap = _h_snapshot(1, vendors={
             "zeta_wallet": {"vendor_label": "Zeta", "operational": True, "products": {
                 "zeta_prepaid": _h_product("zeta_prepaid", "Zeta Prepaid")}},
-        }, pops={"students": {"pop_id": "students", "pop_label": "Students", "pop_count": 5,
-                              "own_funds": _usd(50), "product_links": [], "channel_links": []}},
-            containers=[{"agent_id": "zeta_wallet", "product_id": "zeta_prepaid",
-                         "container_ref": "customer_funds_container", "pop_id": "students",
-                         "path": "[C][zeta_prepaid][students]", "currency": "USD", "is_sink": False,
-                         "current_balance": 1.0, "opening_balance": 0.0,
-                         "scheduled_total": 0.0, "scheduled_count": 0}],
+        }, pops={"students": _h_pop("students", "Students", 5, cash_in_hand=50)},
+            containers=[_h_container("zeta_wallet", "zeta_prepaid", "customer_funds_container",
+                                     "[C][zeta_prepaid][students]", 1.0,
+                                     holder_id="students", pop_id="students")],
             mal={"mal_id": "OUTSIDE", "mal_label": "Outside World", "absorbed_txn_count": 0,
                  "absorbed_amount": _usd(0), "tick_absorbed_txn_count": 0,
                  "tick_absorbed_amount": _usd(0), "container_balance": _usd(0), "pops": {}})
@@ -3975,14 +4188,15 @@ async def test_h90_selector_change_updates_at_once_and_vanished_value_moves_to_d
         snap = _h_world_snapshot(2)
         del snap["vendors"]["merchants"]
         del snap["pops"]["pop_south"]
-        snap["containers"] = [c for c in snap["containers"] if c.get("pop_id") != "pop_south"]
+        snap["containers"] = [c for c in snap["containers"]
+                              if "pop_south" not in (c["product_id"], c["holder_id"])]
         _feed(app, {"event": "state_snapshot", "data": snap})
         await pilot.pause()
         assert sel.value == "issuer_alpha" and app._scope["world-agent"] == "issuer_alpha"
         assert "Alpha Bank" in str(app.query_one("#vendor-info", _Static).render())
         assert pop_sel.value == "pop_north"
         assert "North Segment" in str(app.query_one("#pop-info", _Static).render())
-        assert [v for _, v in sel._options] == ["issuer_alpha", "issuer_beta", "MAL"]
+        assert [v for _, v in sel._options] == ["issuer_alpha", "issuer_beta", "town_bank", "MAL"]
         # A kept value survives the snapshot.
         sel.value = "issuer_beta"
         await pilot.pause()
@@ -4181,7 +4395,10 @@ async def test_h90_pipeline_books_accounts_detail_panes_still_show_payloads():
             text = str(app.query_one(f"#{detail_id}", _Static).render())
             assert text.startswith(event_name) and marker in text, (detail_id, text)
             if detail_id == "accounts-detail":
-                assert "source_agent_id: vendor_alpha" in text
+                # The source is the issuer's claim at its correspondent: a
+                # row of the custodian's product, owned by the custodian.
+                assert "source_agent_id: vendor_bank" in text
+                assert "source_product_id: prod_bank_deposits" in text
                 assert "destination_agent_id: vendor_scheme" in text
 
 
@@ -4278,12 +4495,9 @@ async def test_h83_seq_and_new_snapshot_fields_are_accepted_and_the_layout_stays
     app._start_sse_worker = lambda: None
     async with app.run_test(size=(120, 36)) as pilot:
         await pilot.pause()
-        containers = [{"agent_id": "issuer_alpha", "product_id": "card_a",
-                       "container_ref": "settlement", "pop_id": None,
-                       "path": "[Funds][Settlement][card_a]", "currency": "USD",
-                       "is_sink": False, "current_balance": 100.0, "opening_balance": 100.0,
-                       "scheduled_total": 0.0, "scheduled_count": 0,
-                       "movement_net": _usd(3), "movement_count": 1}]
+        containers = [_h_container("issuer_alpha", "card_a", "settlement",
+                                   "[Funds][Settlement][card_a]", 100.0, opening_balance=100.0,
+                                   movement_net=3.0, movement_count=1)]
         snap = _h83_snapshot(
             1, default_ticks=3,
             last_event_seq=41,
@@ -4870,3 +5084,16 @@ async def test_h84_the_client_no_longer_accumulates_totals_or_open_obligations_f
                     "data": _totals_snapshot(1, last_event_seq=9, obligations=[])})
         await pilot.pause()
         assert "inv_reflected" not in app._invoices and "inv_newer" in app._invoices
+
+
+def test_a_backing_cash_transfer_line_shows_its_missing_side_as_a_dash():
+    """Spec 52 §Money storage: a backing-cash movement names only the side
+    whose cash moved. The Accounts line shows the other side as `-`."""
+    app = MogulApp(base_url="http://test")
+    target, line = app._format_event_line("value_transfer_event", {
+        "tick_id": 3, "pipeline_profile_id": "bank_pipeline", "transfer_id": "xfer_pay_inv_1_3_cash",
+        "backing_of_transfer_id": "xfer_pay_inv_1_3", "trigger_id": "inv_1",
+        "source_container_path": "[Container][town_deposits][Cash]", "destination_container_path": None,
+        "amount": {"amount": "12.50", "currency": "USD"}, "status": "executed"})
+    assert target == "accounts-log"
+    assert "Cash] -> - amt=" in line and "None" not in line
