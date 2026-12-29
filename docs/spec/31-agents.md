@@ -397,6 +397,7 @@ Additional behavior:
   - The product reports `held_amount` (total over Pops) in its snapshot.
 - Holds are product state. They are not a value container and have no ledger postings.
 - Available balance is the row balance minus that Pop's holds. A waiting debit is an instruction already accepted. The same money cannot fund a later `Spend` or `Withdraw` while that hold stays.
+- The customer-funds debit of that instruction is an asset-transfer rule that draws the Pop's row of the instrument's `balance_container_ref` for the amount of the instruction itself: the amount of an intent of its chain, or of a settlement demand that follows from one, in any profile. A rule that takes a fee from the row is not that debit. It neither places nor ends the hold. A hold is placed only when the instrument's profile authors such a debit on a trigger the accepted intent can lead to. An instruction with nothing left outstanding at the end of the settlement pass has its hold ended. An unpaid or operator-held settlement-demand invoice of the chain keeps the hold. A fee invoice carries no chain and keeps none.
 
 #### `GenericPop`
 

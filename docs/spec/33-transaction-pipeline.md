@@ -530,7 +530,7 @@ A complete issuer profile authors these asset-transfer rules:
 
 #### Available balance and the approval rule
 
-- **Available balance** of a Pop at an instrument = its balance in the balance container − the amount of its holds. Holds include open authorizations and the amounts of accepted `Spend` and `Withdraw` instructions whose customer-funds debit has not yet executed.
+- **Available balance** of a Pop at an instrument = its balance in the balance container − the amount of its holds. Holds include open authorizations and the amounts of accepted `Spend` and `Withdraw` instructions whose customer-funds debit has not yet executed. That debit is the instruction's own amount leaving the Pop's row of the balance container (ADR-0008 decision 82). A fee taken from the row neither places nor ends the hold.
 - For `authorization` and `financial` messages of a `Spend`, the instrument's own ratio is `(1 − friction) × min(1, available balance / requested amount)`. When the requested amount is zero the second factor is `1`.
 - When the balance alone makes the ratio zero, the reason code is `INSUFFICIENT_BALANCE`.
 - Known limit (**ADR-0005**, open question 7): the balance is one stock per Pop segment. A decline for insufficient balance therefore appears only when the segment's whole available balance falls short of one tick's demand. In reality some customers run dry while others do not, so the real signal is earlier and smoother. A spread of balances within a segment is not modeled.

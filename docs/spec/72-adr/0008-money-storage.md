@@ -138,6 +138,7 @@ ADR-0007 already parked this topic: money storage, container types, corresponden
 79. **A settlement cycle is the same demand id paid again in one pass for the same chain.** The chain is root kind, Pop, instrument, tick and need. A backlog and that day's own payment of the same demand id are different chains.
 80. **A banked Pop with `cash_share` `1` has no custodian opening row.** Such a row is `E_POP_CLAIM_OPENING_INVALID`.
 81. **The settlement-name receipt fallback is retired.** A creditor product with no claim and no payment policy for the category leaves the payment unpaid and emits `missing_container_mapping`.
+82. **The customer-funds debit is the instruction's own amount leaving the Pop's balance row.** It is an asset-transfer rule that draws that row for an intent of the chain, or for a settlement demand that follows from one. A fee taken from the row neither places nor ends the hold. A hold is placed only when the instrument's profile authors such a debit. An instruction with nothing outstanding at the end of the settlement pass ends its hold. An unpaid or operator-held settlement-demand invoice of the chain keeps the hold. A fee invoice does not.
 
 ### Out of scope
 
