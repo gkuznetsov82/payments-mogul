@@ -3,6 +3,7 @@
 
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { StrictMode } from 'react'
 import { beforeEach, describe, expect, it } from 'vitest'
 import { SessionContext } from '../session/context'
 import type { Session } from '../session/session'
@@ -112,6 +113,28 @@ async function choose(name: string, value: string): Promise<void> {
 async function clickRow(id: string): Promise<void> {
   fireEvent.click(row(id))
   await flush()
+}
+
+const ACTION_BUTTONS = ['Pay now', 'Hold', 'Release hold']
+const hint = () => screen.getByTestId('obligation-action-hint')
+const actionCalls = (server: { calls: { path: string }[] }) => server.calls.filter((c) => c.path.startsWith('/actions/'))
+
+/** Manual reconnect on the mocked server: the attempt reads the snapshot and
+ *  opens a new stream, which the test accepts. */
+async function reconnect(session: Session): Promise<void> {
+  session.reconnect()
+  await flush()
+  MockEventSource.last.open()
+  await flush()
+}
+
+/** A message that names one open invoice, as the stream delivers it. */
+function messageFor(invoiceId: string, seq: number) {
+  return {
+    event: 'operator_message_event',
+    data: { tick_id: 5, message_id: `msg_${seq}`, severity: 'warning', message_type: 'payment_overdue', invoice_id: invoiceId },
+    seq,
+  }
 }
 
 describe('Obligations section', () => {
@@ -498,6 +521,228 @@ describe('Obligations section', () => {
     expect(row('inv_sd_1')).toHaveAttribute('aria-selected', 'true')
     expect(pane()).toHaveTextContent('invoice_id: inv_sd_1')
     expect(button('Release hold')).toBeEnabled()
+    session.stop()
+  })
+
+  it('disables the three actions while no stream is live and sends nothing, until Reconnect', async () => {
+    // Spec 60 §Web client, Shell; spec 12 §Web client (handoff 93 review
+    // follow-up 1): obligation actions are disabled after Exit.
+    const { server, session } = await mount()
+    await choose('Role', 'debtor')
+    await clickRow('inv_fee_1')
+    for (const name of ACTION_BUTTONS) expect(button(name)).toBeEnabled()
+    expect(hint()).toHaveTextContent('Actions apply to inv_fee_1.')
+
+    act(() => session.exit())
+    await flush()
+    expect(session.getState().conn).toBe('exited')
+    for (const name of ACTION_BUTTONS) expect(button(name)).toBeDisabled()
+    // The reason is on the page, beside the buttons.
+    expect(hint()).toHaveTextContent('No live stream: actions are disabled. Reconnect first.')
+    const user = userEvent.setup()
+    for (const name of ACTION_BUTTONS) {
+      fireEvent.click(button(name))
+      await user.click(button(name))
+    }
+    await flush()
+    expect(actionCalls(server)).toHaveLength(0)
+    expect(server.calls.filter((c) => c.method !== 'GET')).toHaveLength(0)
+
+    // The selection and the detail pane are the operator's own view: unaffected.
+    expect(session.getState().ui.selected.obligation).toBe('inv_fee_1')
+    expect(row('inv_fee_1')).toHaveAttribute('aria-selected', 'true')
+    expect(pane()).toHaveTextContent('invoice_id: inv_fee_1')
+    expect(rowIds()).toEqual(['inv_sd_1', 'inv_fee_1'])
+    // Scope selectors and the list stay usable without a stream.
+    for (const name of ['Agent', 'Role', 'Queue']) expect(selector(name)).toBeEnabled()
+    await clickRow('inv_sd_1')
+    expect(pane()).toHaveTextContent('invoice_id: inv_sd_1')
+    for (const name of ACTION_BUTTONS) expect(button(name)).toBeDisabled()
+    await clickRow('inv_fee_1')
+
+    await reconnect(session)
+    expect(session.getState().conn).toBe('live')
+    for (const name of ACTION_BUTTONS) expect(button(name)).toBeEnabled()
+    expect(hint()).toHaveTextContent('Actions apply to inv_fee_1.')
+    expect(row('inv_fee_1')).toHaveAttribute('aria-selected', 'true')
+    fireEvent.click(button('Hold'))
+    await flush()
+    expect(actionCalls(server)).toHaveLength(1)
+    expect(server.callsTo('POST', '/actions/hold')[0].body).toEqual({ entity_type: 'invoice', entity_id: 'inv_fee_1' })
+    session.stop()
+  })
+
+  it('disables the actions between retries and while a reconnect attempt is running', async () => {
+    const { server, session, es } = await mount()
+    await clickRow('inv_self')
+    for (const name of ACTION_BUTTONS) expect(button(name)).toBeEnabled()
+
+    // The stream is lost: the client waits for its next automatic attempt.
+    act(() => es.fail())
+    await flush()
+    expect(session.getState().conn).toBe('waiting')
+    for (const name of ACTION_BUTTONS) expect(button(name)).toBeDisabled()
+    expect(hint()).toHaveTextContent('No live stream')
+
+    // The attempt has read the snapshot but its stream is not open yet.
+    act(() => session.reconnect())
+    await flush()
+    expect(session.getState().conn).toBe('connecting')
+    for (const name of ACTION_BUTTONS) {
+      expect(button(name)).toBeDisabled()
+      fireEvent.click(button(name))
+    }
+    await flush()
+    expect(actionCalls(server)).toHaveLength(0)
+    expect(row('inv_self')).toHaveAttribute('aria-selected', 'true')
+
+    act(() => MockEventSource.last.open())
+    await flush()
+    expect(session.getState().conn).toBe('live')
+    for (const name of ACTION_BUTTONS) expect(button(name)).toBeEnabled()
+    session.stop()
+  })
+
+  it('keeps the non-payable notice of the selected row while no stream is live', async () => {
+    const { session } = await mount()
+    await clickRow('inv_adv')
+    act(() => session.exit())
+    await flush()
+    // A non-payable advisement has no action with or without a stream.
+    for (const name of ACTION_BUTTONS) expect(screen.queryByRole('button', { name })).toBeNull()
+    expect(screen.getByTestId('obligation-no-action')).toHaveTextContent('inv_adv is a non-payable advisement')
+    expect(pane()).toHaveTextContent('invoice_id: inv_adv')
+    session.stop()
+  })
+
+  it('takes keyboard focus on its list when it opens after a drill-through, once', async () => {
+    // Spec 60 §Web client, Sections: a successful drill-through moves keyboard
+    // focus to the Obligations list. The section is rendered here as the shell
+    // renders it: after the drill-through switched to it.
+    const { session, es, view } = await mount()
+    view.unmount()
+    es.emit(messageFor('inv_sd_1', 1))
+    await settle()
+    const [entry] = session.getState().messages
+    expect(session.drillToObligation(entry.id)).toBe(true)
+
+    const shown = show(session)
+    await flush()
+    expect(row('inv_sd_1')).toHaveAttribute('aria-selected', 'true')
+    expect(list()).toHaveFocus()
+    // The keyboard goes on from the selected row.
+    const user = userEvent.setup()
+    await user.keyboard('{ArrowDown}')
+    await flush()
+    expect(session.getState().ui.selected.obligation).toBe('inv_fee_1')
+    expect(row('inv_fee_1')).toHaveAttribute('aria-selected', 'true')
+    expect(list()).toHaveFocus()
+
+    // Leaving and returning does not take focus again: the request was used.
+    shown.unmount()
+    expect(document.body).toHaveFocus()
+    show(session)
+    await flush()
+    expect(list()).not.toHaveFocus()
+    expect(document.body).toHaveFocus()
+    expect(session.consumeFocus('obligations')).toBe(false)
+    session.stop()
+  })
+
+  it('takes the drill-through focus under StrictMode, where effects run twice', async () => {
+    // frontend/src/main.tsx renders the app in StrictMode: in development the
+    // effect that takes the request runs, is cleaned up and runs again.
+    const { session, es, view } = await mount()
+    view.unmount()
+    es.emit(messageFor('inv_fee_1', 1))
+    await settle()
+    const [entry] = session.getState().messages
+    expect(session.drillToObligation(entry.id)).toBe(true)
+
+    render(
+      <StrictMode>
+        <SessionContext.Provider value={session}>
+          <Obligations />
+        </SessionContext.Provider>
+      </StrictMode>,
+    )
+    await flush()
+    expect(row('inv_fee_1')).toHaveAttribute('aria-selected', 'true')
+    expect(list()).toHaveFocus()
+    // Later renders of the same visit leave focus where the operator puts it.
+    selector('Role').focus()
+    await choose('Role', 'debtor')
+    expect(selector('Role')).toHaveFocus()
+    session.stop()
+  })
+
+  it('does not take focus when it is shown without a drill-through', async () => {
+    const { session, es } = await mount()
+    await flush()
+    expect(list()).not.toHaveFocus()
+    expect(document.body).toHaveFocus()
+
+    // A selection made in the list, by another section's store write or by a
+    // snapshot is not a drill-through.
+    act(() => session.select('obligation', 'inv_self'))
+    await flush()
+    expect(row('inv_self')).toHaveAttribute('aria-selected', 'true')
+    expect(list()).not.toHaveFocus()
+
+    // A drill-through that finds no open obligation asks for no focus either.
+    es.emit(messageFor('inv_already_paid', 1))
+    await settle()
+    const [entry] = session.getState().messages
+    let opened = true
+    act(() => {
+      opened = session.drillToObligation(entry.id)
+    })
+    await flush()
+    expect(opened).toBe(false)
+    expect(list()).not.toHaveFocus()
+    expect(session.consumeFocus('obligations')).toBe(false)
+    session.stop()
+  })
+
+  it('takes the drill-through focus when the target is the row already selected', async () => {
+    // The selection does not change, so nothing but the request itself says
+    // that a drill-through happened. A request left pending would move focus
+    // at some later, unrelated visit.
+    const { session, es } = await mount()
+    await choose('Agent', 'v_scheme')
+    await clickRow('inv_sd_1')
+    selector('Queue').focus()
+    expect(selector('Queue')).toHaveFocus()
+    es.emit(messageFor('inv_sd_1', 1))
+    await flush()
+    const [entry] = session.getState().messages
+    act(() => {
+      session.drillToObligation(entry.id)
+    })
+    await flush()
+    expect(session.getState().ui.selected.obligation).toBe('inv_sd_1')
+    expect(list()).toHaveFocus()
+    expect(session.consumeFocus('obligations')).toBe(false)
+    session.stop()
+  })
+
+  it('takes the drill-through focus on the list even when the scope shows no row', async () => {
+    // An obligation that names no creditor cannot move the agent selector to
+    // it, so the scoped list may not show the row. The list is still there.
+    const orphan = ob('inv_orphan', 'v_scheme', 'v_issuer')
+    delete orphan.creditor_agent_id
+    const { session, es, view } = await mount(fixture({ obligations: [orphan] }))
+    view.unmount()
+    es.emit(messageFor('inv_orphan', 1))
+    await settle()
+    const [entry] = session.getState().messages
+    expect(session.drillToObligation(entry.id)).toBe(true)
+    show(session)
+    await flush()
+    expect(rows()).toHaveLength(0)
+    expect(list()).toHaveTextContent('(no obligations matching current filters)')
+    expect(list()).toHaveFocus()
+    for (const name of ACTION_BUTTONS) expect(button(name)).toBeDisabled()
     session.stop()
   })
 

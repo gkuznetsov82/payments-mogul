@@ -3,16 +3,7 @@ import { SCOPE_NONE, popIds, popLabel } from '../../scope'
 import type { Option } from '../../scope'
 import { useSessionState } from '../../session/context'
 import type { Payload, PopSnap } from '../../types'
-import {
-  AmountField,
-  Block,
-  CountField,
-  Fields,
-  NoSnapshot,
-  Note,
-  ShareField,
-  TextField,
-} from './fields'
+import { AmountField, Block, CountField, Field, Fields, NoSnapshot, Note, ShareField, TextField } from './fields'
 import { useScope } from '../../useScope'
 
 function linkName(link: Payload): string {
@@ -24,6 +15,10 @@ function PopView({ popId, pop }: { popId: string; pop: PopSnap }) {
   const links = (Array.isArray(pop.product_links) ? pop.product_links : []).filter((link) => link.known !== false)
   const channelLinks = Array.isArray(pop.channel_links) ? (pop.channel_links as Payload[]) : null
   const label = typeof pop.pop_label === 'string' && pop.pop_label ? pop.pop_label : popId
+  // ADR-0008: where the bank claim is held, when the Pop binds a custodian.
+  const custodianProduct = typeof pop.custodian_product_id === 'string' && pop.custodian_product_id ? pop.custodian_product_id : null
+  const custodianVendor = typeof pop.custodian_vendor_id === 'string' && pop.custodian_vendor_id ? pop.custodian_vendor_id : null
+  const custodian = custodianProduct === null ? null : custodianVendor === null ? custodianProduct : `${custodianVendor}/${custodianProduct}`
   return (
     <>
       <Block title={`${label} (${popId})`} label={`Pop ${popId}`}>
@@ -33,6 +28,7 @@ function PopView({ popId, pop }: { popId: string; pop: PopSnap }) {
           {/* ADR-0008: cash-in-hand and the claim at the custodian. */}
           <AmountField label="cash in hand" record={pop} field="cash_in_hand" />
           <AmountField label="bank claim" record={pop} field="bank_claim" />
+          {custodian !== null && <Field label="custodian">{custodian}</Field>}
           <AmountField label="daily income" record={pop} field="daily_income" />
           <AmountField label="wallet funds" record={pop} field="wallet_funds_total" />
           <ShareField label="MAL wallet share" record={pop} field="mal_wallet_share" />

@@ -2,6 +2,7 @@ import { ScopeSelect } from '../../components/ScopeSelect'
 import { SCOPE_NONE, counterpartyOptions, productTargets } from '../../scope'
 import type { Option } from '../../scope'
 import { useSession, useSessionState } from '../../session/context'
+import { commandsEnabled } from '../../session/session'
 import type { GateCommand } from '../../session/session'
 import { Block, DisabledCounterpartiesField, Field, Fields, FlagField, NoSnapshot, Note } from './fields'
 import { useScope } from '../../useScope'
@@ -43,6 +44,8 @@ export function Controls() {
   if (!snap) return <NoSnapshot />
   const target = targets.find((t) => t.key === targetKey) ?? null
   const counterpartyId = party === SCOPE_NONE ? null : party
+  // Spec 60 §Web client, Shell: gate commands are disabled while no stream is live.
+  const live = commandsEnabled(state)
 
   return (
     <>
@@ -62,7 +65,7 @@ export function Controls() {
             key={command.type}
             type="button"
             className="btn"
-            disabled={target === null}
+            disabled={!live || target === null}
             onClick={() => {
               if (target) void session.command(command.type, target.vendorId, target.productId)
             }}
@@ -78,7 +81,7 @@ export function Controls() {
             key={command.type}
             type="button"
             className="btn"
-            disabled={target === null || counterpartyId === null}
+            disabled={!live || target === null || counterpartyId === null}
             onClick={() => {
               if (target && counterpartyId !== null) {
                 void session.command(command.type, target.vendorId, target.productId, counterpartyId)
@@ -90,6 +93,7 @@ export function Controls() {
         ))}
       </div>
 
+      {!live && <Note>No live stream: gate commands are disabled. Reconnect first.</Note>}
       <Note>
         Commands apply at a tick boundary. Gate commands need a target; Disable Tx and Enable Tx need a creditor
         product and a counterparty.

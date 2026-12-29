@@ -52,6 +52,25 @@ async function openTab(user: ReturnType<typeof userEvent.setup>, name: string) {
 
 const money = (amount: string) => ({ amount, currency: 'USD' })
 
+/** Manual reconnect on the mocked server: the attempt reads the snapshot and
+ *  opens a new stream, which the test accepts. */
+async function reconnect(session: Session) {
+  session.reconnect()
+  await settle()
+  MockEventSource.last.open()
+  await settle()
+}
+
+const GATE_BUTTONS = [
+  'Open Onboarding',
+  'Close Onboarding',
+  'Open Transacting',
+  'Close Transacting',
+  'Disable Tx',
+  'Enable Tx',
+]
+const NO_STREAM_NOTE = /No live stream: gate commands are disabled/
+
 /** Accessible name of the MAL block. It names no id: the heading carries the
  *  world's own label and id (spec 60: no id is written into the client). */
 const MAL_ROW = 'Market At Large row'
@@ -170,6 +189,41 @@ describe('World / Summary', () => {
 
     // No tick has committed in this session yet.
     expect(screen.queryByRole('region', { name: 'Last committed tick' })).toBeNull()
+    session.stop()
+  })
+
+  it('marks the mode as last known while no stream is live, and shows it as the mode again after Reconnect', async () => {
+    // Handoff 93 review follow-up 1: a stale `running` mode is not presented
+    // as live. The world was running when this browser session left it.
+    const { session } = await mount(makeSnapshot({ run_mode: 'running', engine_state: 'running' }))
+    expect(session.getState().conn).toBe('live')
+    expect(field(block('Simulation context'), 'mode')).toBe('running')
+    expect(field(block('Simulation context'), 'mode (last known, no live stream)')).toBeNull()
+
+    session.exit()
+    await settle()
+    const context = block('Simulation context')
+    // No field named plain "mode" claims that the world is running now.
+    expect(field(context, 'mode')).toBeNull()
+    expect(field(context, 'mode (last known, no live stream)')).toBe('running')
+    // The snapshot fields beside it are still the last snapshot's.
+    expect(field(context, 'tick')).toBe('5')
+    expect(field(context, 'currency')).toBe('USD')
+
+    await reconnect(session)
+    expect(session.getState().conn).toBe('live')
+    expect(field(block('Simulation context'), 'mode')).toBe('running')
+    expect(field(block('Simulation context'), 'mode (last known, no live stream)')).toBeNull()
+    session.stop()
+  })
+
+  it('marks the mode as last known between retries after the stream is lost', async () => {
+    const { session, es } = await mount(makeSnapshot({ run_mode: 'running', engine_state: 'running' }))
+    es.fail()
+    await settle()
+    expect(session.getState().conn).toBe('waiting')
+    expect(field(block('Simulation context'), 'mode')).toBeNull()
+    expect(field(block('Simulation context'), 'mode (last known, no live stream)')).toBe('running')
     session.stop()
   })
 
@@ -443,6 +497,97 @@ describe('World / Agents', () => {
     session.stop()
   })
 
+  it('renders a custodian product and a channel product of the snapshot shape after handoff 92 without a broken value', async () => {
+    // The key sets are those of a server snapshot after handoff 92 (ADR-0008),
+    // with the ids of an invented world. A custodian carries no field of its
+    // own class; a channel carries lists and a nested table that no View A
+    // field shows.
+    const counters = {
+      accepting_onboard: true,
+      accepting_transact: true,
+      onboarded_pop_count: 0,
+      successful_transact_count: 0,
+      successful_transact_amount: money('0.00'),
+      authorized_transact_count: 0,
+      authorized_transact_amount: money('0.00'),
+      disabled_counterparties: [],
+    }
+    const snapshot = makeSnapshot({
+      money_object_mode: true,
+      vendors: {
+        v_bank: {
+          vendor_id: 'v_bank',
+          vendor_label: 'Bank One',
+          operational: true,
+          products: {
+            p_deposits: {
+              product_id: 'p_deposits',
+              product_label: 'Deposits One',
+              product_class: 'CustodianProduct',
+              ...counters,
+            },
+          },
+        },
+        v_merchants: {
+          vendor_id: 'v_merchants',
+          vendor_label: 'Merchants One',
+          operational: true,
+          products: {
+            p_acceptance: {
+              product_id: 'p_acceptance',
+              product_label: 'Acceptance One',
+              product_class: 'SinkChannelProduct',
+              ...counters,
+              accepted_instrument_classes: ['RetailPayment-Card-Prepaid'],
+              message_pattern: 'dual_message',
+              capture_delay_days: 1,
+              capture_rate: 1.0,
+              open_authorization_count: 142,
+              open_authorization_amount: money('2543.22'),
+              open_refund_authorization_count: 1,
+              open_refund_authorization_amount: money('25.43'),
+              served_needs: [{ geography: 'domestic', category: 'fnb', presence: 'in_person' }],
+              coding_table: { default: { mcc: '5999', threeds_rate: 0 }, fnb: { mcc: '5812', threeds_rate: 0.1 } },
+            },
+          },
+        },
+      },
+    })
+    const { session, user } = await mount(snapshot)
+    await openTab(user, 'Agents')
+    expect(select('Agent').value).toBe('v_bank')
+
+    const custodian = block('Product p_deposits')
+    expect(within(custodian).getByRole('heading')).toHaveTextContent('Deposits One (p_deposits)')
+    expect(field(custodian, 'class')).toBe('CustodianProduct')
+    expect(field(custodian, 'onboarding')).toBe('open')
+    expect(field(custodian, 'transacting')).toBe('open')
+    expect(field(custodian, 'onboarded')).toBe('0')
+    // Zero is shown; it is not an absent value.
+    expect(field(custodian, 'authorized')).toBe('0 / 0.00 USD')
+    expect(field(custodian, 'cleared')).toBe('0 / 0.00 USD')
+    expect(field(custodian, 'tx disabled for')).toBe('none')
+    // Not carried by a custodian row: omitted, never invented.
+    for (const label of ['profile', 'pattern', 'open auth', 'customer balance', 'held', 'balance container']) {
+      expect(field(custodian, label)).toBeNull()
+    }
+
+    await user.selectOptions(select('Agent'), 'v_merchants')
+    await settle()
+    const channel = block('Product p_acceptance')
+    expect(field(channel, 'class')).toBe('SinkChannelProduct')
+    expect(field(channel, 'pattern')).toBe('dual_message')
+    expect(field(channel, 'capture delay days')).toBe('1')
+    expect(field(channel, 'capture rate')).toBe('1')
+    expect(field(channel, 'open auth')).toBe('142 / 2,543.22 USD')
+    expect(field(channel, 'open refund auth')).toBe('1 / 25.43 USD')
+
+    for (const el of [custodian, channel, screen.getByRole('tabpanel', { name: 'World Agents' })]) {
+      expect(el.textContent).not.toMatch(/\[object Object\]|undefined|NaN|null/)
+    }
+    session.stop()
+  })
+
   it('renders payload text literally, never as markup', async () => {
     const snapshot = makeSnapshot()
     snapshot.vendors!.v_issuer.vendor_label = '<b>[Issuer]</b>'
@@ -545,6 +690,97 @@ describe('World / Pops', () => {
     expect(field(link, 'load target')).toBe('200.00 USD')
 
     expect(field(block('Channel v_scheme/p_scheme'), 'spend share')).toBe('60.0%')
+    session.stop()
+  })
+
+  it('shows the custodian as vendor/product when the snapshot carries it', async () => {
+    // The Pop entry of a snapshot after handoff 92 (ADR-0008): cash in hand,
+    // the claim at the custodian and the custodian itself. The income split
+    // (`cash_share`) is not shown: the TUI does not show it (no new observability).
+    const snapshot = makeSnapshot()
+    snapshot.pops!.pop_a = {
+      ...snapshot.pops!.pop_a,
+      own_funds: money('3096403.32'),
+      cash_in_hand: money('760000.00'),
+      bank_claim: money('2336403.32'),
+      custodian_vendor_id: 'v_bank',
+      custodian_product_id: 'p_deposits',
+      cash_share: 0.2,
+      daily_income: money('30.00'),
+    }
+    const { session, user } = await mount(snapshot)
+    await openTab(user, 'Pops')
+    const head = block('Pop pop_a')
+    expect(field(head, 'own funds')).toBe('3,096,403.32 USD')
+    expect(field(head, 'cash in hand')).toBe('760,000.00 USD')
+    expect(field(head, 'bank claim')).toBe('2,336,403.32 USD')
+    expect(field(head, 'custodian')).toBe('v_bank/p_deposits')
+    expect(field(head, 'cash share')).toBeNull()
+    expect(field(head, 'daily income')).toBe('30.00 USD')
+    expect(screen.getByRole('tabpanel', { name: 'World Pops' }).textContent).not.toMatch(
+      /\[object Object\]|undefined|NaN|null/,
+    )
+    session.stop()
+  })
+
+  it('omits the custodian when the snapshot names none, and still shows zero funds', async () => {
+    const base = makeSnapshot()
+    const popA = base.pops!.pop_a
+    const pops = {
+      // An unbanked Pop after handoff 92: the custodian keys are present and null.
+      pop_a: {
+        ...popA,
+        cash_in_hand: money('50000.00'),
+        bank_claim: money('0.00'),
+        custodian_vendor_id: null,
+        custodian_product_id: null,
+        cash_share: 1,
+      },
+      // The keys are absent (a snapshot before handoff 92).
+      pop_b: { pop_id: 'pop_b', pop_label: 'Pop B', pop_count: 250 },
+      // An empty id is no custodian; zero amounts are values.
+      pop_c: {
+        pop_id: 'pop_c',
+        pop_count: 5,
+        own_funds: money('0.00'),
+        cash_in_hand: money('0.00'),
+        bank_claim: money('0.00'),
+        custodian_vendor_id: 'v_bank',
+        custodian_product_id: '',
+        cash_share: 0,
+      },
+      // A custodian product named without its vendor is shown as the product.
+      pop_d: { pop_id: 'pop_d', pop_count: 5, custodian_product_id: 'p_deposits', bank_claim: money('12.00') },
+    }
+    const { session, user } = await mount(makeSnapshot({ pops }))
+    await openTab(user, 'Pops')
+
+    let head = block('Pop pop_a')
+    expect(field(head, 'custodian')).toBeNull()
+    expect(field(head, 'cash in hand')).toBe('50,000.00 USD')
+    expect(field(head, 'bank claim')).toBe('0.00 USD')
+
+    await user.selectOptions(select('Pop'), 'pop_b')
+    await settle()
+    head = block('Pop pop_b')
+    for (const label of ['own funds', 'cash in hand', 'bank claim', 'custodian', 'cash share']) {
+      expect(field(head, label)).toBeNull()
+    }
+
+    await user.selectOptions(select('Pop'), 'pop_c')
+    await settle()
+    head = block('Pop pop_c')
+    expect(field(head, 'custodian')).toBeNull()
+    expect(field(head, 'own funds')).toBe('0.00 USD')
+    expect(field(head, 'cash in hand')).toBe('0.00 USD')
+    expect(field(head, 'bank claim')).toBe('0.00 USD')
+
+    await user.selectOptions(select('Pop'), 'pop_d')
+    await settle()
+    head = block('Pop pop_d')
+    expect(field(head, 'custodian')).toBe('p_deposits')
+    expect(field(head, 'bank claim')).toBe('12.00 USD')
+    expect(head.textContent).not.toMatch(/\[object Object\]|undefined|NaN|null/)
     session.stop()
   })
 
@@ -702,6 +938,95 @@ describe('World / Controls', () => {
     expect(server.callsTo('POST', '/command')).toHaveLength(6)
     // A gate command only posts the command: no other endpoint is touched.
     expect(server.calls.filter((c) => c.method === 'POST').every((c) => c.path === '/command')).toBe(true)
+    session.stop()
+  })
+
+  it('disables the six gate commands while no stream is live and sends nothing, until Reconnect', async () => {
+    // Spec 60 §Web client, Shell; spec 12 §Web client (handoff 93 review
+    // follow-up 1): gate commands are disabled after Exit.
+    const { session, server, user } = await mount()
+    await openTab(user, 'Controls')
+    await user.selectOptions(select('Creditor product / target'), 'v_issuer::p_card')
+    await user.selectOptions(select('Counterparty'), 'pop_a')
+    await settle()
+    for (const name of GATE_BUTTONS) expect(screen.getByRole('button', { name })).toBeEnabled()
+    expect(screen.queryByText(NO_STREAM_NOTE)).toBeNull()
+
+    session.exit()
+    await settle()
+    expect(session.getState().conn).toBe('exited')
+    for (const name of GATE_BUTTONS) expect(screen.getByRole('button', { name })).toBeDisabled()
+    // The reason is on the page, beside the buttons.
+    expect(screen.getByText(NO_STREAM_NOTE)).toBeInTheDocument()
+    for (const name of GATE_BUTTONS) await user.click(screen.getByRole('button', { name }))
+    await settle()
+    expect(server.callsTo('POST', '/command')).toHaveLength(0)
+    expect(server.calls.filter((c) => c.method !== 'GET')).toHaveLength(0)
+    expect(screen.queryByRole('status', { name: 'Last command acknowledgement' })).toBeNull()
+
+    // The selectors are client-local: they stay usable and keep their values.
+    const target = select('Creditor product / target')
+    const party = select('Counterparty')
+    expect(target).toBeEnabled()
+    expect(party).toBeEnabled()
+    expect(target.value).toBe('v_issuer::p_card')
+    expect(party.value).toBe('pop_a')
+    expect(field(block('Selected target'), 'product')).toBe('p_card')
+    await user.selectOptions(target, 'v_scheme::p_scheme')
+    await user.selectOptions(party, 'v_issuer')
+    await settle()
+    expect(select('Creditor product / target').value).toBe('v_scheme::p_scheme')
+    expect(select('Counterparty').value).toBe('v_issuer')
+    expect(field(block('Selected target'), 'product')).toBe('p_scheme')
+    // A complete selection still enables nothing without a stream.
+    for (const name of GATE_BUTTONS) expect(screen.getByRole('button', { name })).toBeDisabled()
+
+    await reconnect(session)
+    expect(session.getState().conn).toBe('live')
+    expect(screen.queryByText(NO_STREAM_NOTE)).toBeNull()
+    for (const name of GATE_BUTTONS) expect(screen.getByRole('button', { name })).toBeEnabled()
+    // The selection made without a stream is the one the command names.
+    await user.click(screen.getByRole('button', { name: 'Disable Tx' }))
+    await settle()
+    const calls = server.callsTo('POST', '/command')
+    expect(calls).toHaveLength(1)
+    expect(calls[0].body).toMatchObject({
+      command_type: 'DisableTx',
+      vendor_id: 'v_scheme',
+      product_id: 'p_scheme',
+      counterparty_id: 'v_issuer',
+    })
+    session.stop()
+  })
+
+  it('disables the gate commands between retries and while a reconnect attempt is running', async () => {
+    const { session, server, es, user } = await mount()
+    await openTab(user, 'Controls')
+    await user.selectOptions(select('Creditor product / target'), 'v_issuer::p_card')
+    await user.selectOptions(select('Counterparty'), 'pop_a')
+    await settle()
+    for (const name of GATE_BUTTONS) expect(screen.getByRole('button', { name })).toBeEnabled()
+
+    // The stream is lost: the client waits for its next automatic attempt.
+    es.fail()
+    await settle()
+    expect(session.getState().conn).toBe('waiting')
+    for (const name of GATE_BUTTONS) expect(screen.getByRole('button', { name })).toBeDisabled()
+    expect(screen.getByText(NO_STREAM_NOTE)).toBeInTheDocument()
+
+    // The attempt has read the snapshot but its stream is not open yet.
+    session.reconnect()
+    await settle()
+    expect(session.getState().conn).toBe('connecting')
+    for (const name of GATE_BUTTONS) expect(screen.getByRole('button', { name })).toBeDisabled()
+    for (const name of GATE_BUTTONS) await user.click(screen.getByRole('button', { name }))
+    await settle()
+    expect(server.callsTo('POST', '/command')).toHaveLength(0)
+
+    MockEventSource.last.open()
+    await settle()
+    expect(session.getState().conn).toBe('live')
+    for (const name of GATE_BUTTONS) expect(screen.getByRole('button', { name })).toBeEnabled()
     session.stop()
   })
 

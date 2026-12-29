@@ -382,46 +382,69 @@ describe('App shell: keyboard reach and page order (criterion 18)', () => {
   })
 
   it('reaches the run strip, Reconnect, the section tabs and the section by Tab, in that order', async () => {
+    // Spec 60 §Web client, Shell: while no stream is live the commands are
+    // disabled, so Tab skips them; Exit and Reconnect are still reached.
     const user = userEvent.setup()
     const { session, container } = await openApp()
     await user.keyboard('2')
     await screen.findByRole('listbox', { name: 'Pipeline events' })
+    const app = container.firstElementChild as HTMLElement
+    const name = (el: Element) => el.getAttribute('aria-label') ?? el.textContent ?? ''
+    const COMMANDS = ['Pause', 'Resume', 'Next Day', 'Speed 1×', 'Speed 2×', 'Speed 3×', 'Reload', 'Shutdown']
+    const TABS = LABELS.map((label, i) => `${i + 1} ${label}`)
+
+    /** Tab from the top of the page through every stop, once. */
+    const walk = async () => {
+      ;(document.activeElement as HTMLElement).blur()
+      const expected = tabStops(app)
+      const walked: Element[] = []
+      for (let i = 0; i < expected.length; i++) {
+        await user.tab()
+        walked.push(document.activeElement as Element)
+      }
+      expect(walked).toEqual(expected)
+      return walked
+    }
+
+    // Live: every run-strip command, Exit, the section tabs, then the section
+    // with its controls, its list and its detail pane. No banner is shown.
+    const liveOrder = [...COMMANDS, 'Exit', ...TABS, 'Older', 'Live', 'Pipeline events', 'Pipeline detail']
+    let walked = await walk()
+    expect(walked.map(name)).toEqual(liveOrder)
+    expect(screen.queryByRole('button', { name: 'Reconnect' })).not.toBeInTheDocument()
+    expect(walked.slice(COMMANDS.length + 1 + TABS.length).every((el) => content().contains(el))).toBe(true)
+
+    // No stream: the disabled commands and Older are skipped. What is left is
+    // the strip (Exit), the banner (Reconnect), the section tabs, the section.
     await user.click(screen.getByRole('button', { name: 'Exit' }))
     await screen.findByRole('button', { name: 'Reconnect' })
-    ;(document.activeElement as HTMLElement).blur()
-
-    const app = container.firstElementChild as HTMLElement
-    const expected = tabStops(app)
-    const walked: Element[] = []
-    for (let i = 0; i < expected.length; i++) {
-      await user.tab()
-      walked.push(document.activeElement as Element)
+    for (const command of [...COMMANDS, 'Older']) {
+      expect(screen.getByRole('button', { name: command }), command).toBeDisabled()
     }
-    expect(walked).toEqual(expected)
-
-    const name = (el: Element) => el.getAttribute('aria-label') ?? el.textContent ?? ''
+    walked = await walk()
     const names = walked.map(name)
-    expect(names.slice(0, 10)).toEqual([
-      'Pause',
-      'Resume',
-      'Next Day',
-      'Speed 1×',
-      'Speed 2×',
-      'Speed 3×',
-      'Reload',
-      'Shutdown',
-      'Exit',
-      'Reconnect',
-    ])
-    expect(names.slice(10, 17)).toEqual(LABELS.map((label, i) => `${i + 1} ${label}`))
-    // Then the section: its controls, its list, its detail pane.
-    const inSection = walked.slice(17)
-    expect(inSection.every((el) => content().contains(el))).toBe(true)
-    expect(names.slice(17)).toEqual(['Older', 'Live', 'Pipeline events', 'Pipeline detail'])
+    expect(names).toEqual(['Exit', 'Reconnect', ...TABS, 'Live', 'Pipeline events', 'Pipeline detail'])
+    expect(screen.getByRole('banner', { name: 'Run strip' }).contains(walked[0])).toBe(true)
+    expect(screen.getByLabelText('Lifecycle banner').contains(walked[1])).toBe(true)
+    expect(walked.slice(2, 2 + TABS.length).every((el) => screen.getByRole('tablist', { name: 'Sections' }).contains(el))).toBe(true)
+    expect(walked.slice(2 + TABS.length).every((el) => content().contains(el))).toBe(true)
 
     // And back.
     await user.tab({ shift: true })
     expect(screen.getByRole('listbox', { name: 'Pipeline events' })).toHaveFocus()
+
+    // Reconnect, reached and pressed by keyboard: the commands return to the
+    // tab order where they were.
+    ;(document.activeElement as HTMLElement).blur()
+    await user.tab()
+    await user.tab()
+    expect(screen.getByRole('button', { name: 'Reconnect' })).toHaveFocus()
+    await user.keyboard('{Enter}')
+    await settle()
+    MockEventSource.last.open()
+    await waitFor(() => expect(screen.queryByLabelText('Lifecycle banner')).not.toBeInTheDocument())
+    walked = await walk()
+    expect(walked.map(name)).toEqual(liveOrder)
     session.stop()
   })
 

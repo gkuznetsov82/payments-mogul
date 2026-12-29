@@ -3,7 +3,7 @@
 
 import { act, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { beforeEach, describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { NO_ROW_SELECTED } from '../format'
 import { SessionContext } from '../session/context'
 import { LINE_CAP } from '../session/session'
@@ -190,6 +190,232 @@ async function choose(select: HTMLSelectElement, label: string, session: Session
     await settle(1)
   })
 }
+
+// ---- Custodian claims (ADR-0008; spec 52 §Money storage; spec 60 §Scope
+// selectors, Accounts / Balances). An invented world with two Pops, one
+// issuer instrument and three custodian products.
+
+const BANK_CASH = '[Container][p_bank][Cash]'
+const BANK_ISSUER = '[Container][p_bank][Deposit][p_card]'
+const BANK_POP_A = '[Container][p_bank][Deposit][pop_a][own_funds]'
+const BANK_POP_B = '[Container][p_bank][Deposit][pop_b][own_funds]'
+const BANK_POP_B_HOLDER = '[Container][p_bank][Deposit][pop_b][savings]'
+const TRUST_CASH = '[Container][p_trust][Cash]'
+const TRUST_POP_B = '[Container][p_trust][Deposit][pop_b][escrow]'
+const CORR_CASH = '[Container][p_corr][Cash]'
+const CORR_ISSUER = '[Container][p_corr][Deposit][p_card][fees]'
+const CORR_STRANGER = '[Container][p_corr][Deposit][pop_gone][own_funds]'
+const CASH_POP_A = '[Cash][pop_a]'
+const CASH_POP_B = '[Cash][pop_b]'
+
+function claimRow(product: string, path: string, extra: Partial<ContainerRow>): ContainerRow {
+  return {
+    agent_id: 'v_bank',
+    product_id: product,
+    container_ref: 'deposit_container',
+    pop_id: null,
+    holder_id: null,
+    claim_ref: null,
+    path,
+    currency: 'USD',
+    is_sink: false,
+    current_balance: 100,
+    opening_balance: 0,
+    movement_net: money('100.00'),
+    movement_count: 1,
+    ...extra,
+  }
+}
+
+/** The rows spec 52 §Money storage lists: custodian cash, one deposit row per
+ *  `(holder_id, claim_ref)`, the Pops' own cash. A Pop claim names the Pop in
+ *  `pop_id` and `holder_id`; an issuer claim names the instrument in
+ *  `holder_id` with a null `pop_id`. One row names a Pop through `holder_id`
+ *  alone. The order is not the display order. */
+function claimContainers(): ContainerRow[] {
+  return [
+    claimRow('p_bank', BANK_POP_B_HOLDER, { holder_id: 'pop_b', claim_ref: 'savings', current_balance: null }),
+    claimRow('p_bank', BANK_POP_B, { pop_id: 'pop_b', holder_id: 'pop_b', claim_ref: 'own_funds', current_balance: 222 }),
+    // Two issuer claims that differ in nothing but `claim_ref`.
+    claimRow('p_bank', BANK_ISSUER, { holder_id: 'p_card', claim_ref: 'settlement' }),
+    claimRow('p_bank', BANK_ISSUER, { holder_id: 'p_card', claim_ref: 'fees' }),
+    claimRow('p_bank', BANK_POP_A, { pop_id: 'pop_a', holder_id: 'pop_a', claim_ref: 'own_funds', current_balance: 111 }),
+    claimRow('p_bank', BANK_CASH, { container_ref: 'custodian_cash_container', current_balance: 5000 }),
+    // A custodian where one Pop is named, and only through `holder_id`.
+    claimRow('p_trust', TRUST_CASH, { container_ref: 'custodian_cash_container' }),
+    claimRow('p_trust', TRUST_POP_B, { holder_id: 'pop_b', claim_ref: 'escrow' }),
+    // A custodian whose holders are not Pops: an instrument, and an id the
+    // snapshot's Pops do not carry.
+    claimRow('p_corr', CORR_CASH, { container_ref: 'custodian_cash_container' }),
+    claimRow('p_corr', CORR_ISSUER, { holder_id: 'p_card', claim_ref: 'fees' }),
+    claimRow('p_corr', CORR_STRANGER, { holder_id: 'pop_gone', claim_ref: 'own_funds' }),
+    // The built-in cash of each Pop, carried as a product of its own.
+    claimRow('pop_a', CASH_POP_A, { agent_id: 'pop_a', container_ref: 'pop_cash' }),
+    claimRow('pop_b', CASH_POP_B, { agent_id: 'pop_b', container_ref: 'pop_cash' }),
+  ]
+}
+
+function claimWorld(rows: ContainerRow[] = claimContainers()): Snapshot {
+  const base = makeSnapshot()
+  return makeSnapshot({
+    containers: rows,
+    // Listed out of sort order.
+    pops: { pop_b: { pop_id: 'pop_b', pop_label: 'Pop B', pop_count: 10 }, pop_a: base.pops!.pop_a },
+  })
+}
+
+/** `holder/claim` of every shown row, in display order; `-` for an absent tag. */
+function claimTags(): string[] {
+  const tag = (row: HTMLElement, field: string) =>
+    (row.querySelector(`[data-field="${field}"]`)?.textContent ?? '-').replace(/^[a-z]+=/, '')
+  return screen.getAllByTestId('container-row').map((row) => `${tag(row, 'holder_id')}/${tag(row, 'claim_ref')}`)
+}
+
+describe('Accounts / Balances with custodian claims', () => {
+  beforeEach(() => MockEventSource.reset())
+
+  it('offers every Pop a row names through pop_id or holder_id, and defaults to the first', async () => {
+    const { session } = await mount(claimWorld())
+    await choose(productSelect(), 'p_bank', session)
+    // pop_b is named by one row through pop_id and by another through holder_id
+    // alone: it is one option. The instrument that holds a claim is not a Pop.
+    expect(optionValues(popSelect()!)).toEqual(['All Pops', 'pop_a', 'pop_b'])
+    expect(popSelect()!.value).toBe('pop_a')
+
+    // A product on which a Pop is named only through holder_id has the selector.
+    await choose(productSelect(), 'p_trust', session)
+    expect(optionValues(popSelect()!)).toEqual(['All Pops', 'pop_b'])
+    expect(popSelect()!.value).toBe('pop_b')
+    expect(paths()).toEqual([TRUST_CASH, TRUST_POP_B])
+    session.stop()
+  })
+
+  it('shows the selected Pop, the rows that name no Pop and the issuer claims, and hides the other Pop', async () => {
+    const { session } = await mount(claimWorld())
+    await choose(productSelect(), 'p_bank', session)
+    expect(popSelect()!.value).toBe('pop_a')
+    // Custodian cash, both issuer claim rows, Pop A's deposit. Neither of
+    // Pop B's rows: not the one named by pop_id, not the one named by holder_id.
+    expect(paths()).toEqual([BANK_CASH, BANK_ISSUER, BANK_ISSUER, BANK_POP_A])
+    expect(screen.queryByText(BANK_POP_B)).toBeNull()
+    expect(screen.queryByText(BANK_POP_B_HOLDER)).toBeNull()
+
+    await choose(popSelect()!, 'pop_b', session)
+    expect(paths()).toEqual([BANK_CASH, BANK_ISSUER, BANK_ISSUER, BANK_POP_B, BANK_POP_B_HOLDER])
+    expect(screen.queryByText(BANK_POP_A)).toBeNull()
+
+    await choose(popSelect()!, 'All Pops', session)
+    expect(paths()).toEqual([BANK_CASH, BANK_ISSUER, BANK_ISSUER, BANK_POP_A, BANK_POP_B, BANK_POP_B_HOLDER])
+    // A scope selector hides rows, it does not drop them.
+    await choose(popSelect()!, 'pop_a', session)
+    expect(paths()).toEqual([BANK_CASH, BANK_ISSUER, BANK_ISSUER, BANK_POP_A])
+    session.stop()
+  })
+
+  it('shows one row per (holder_id, claim_ref), each with its holder and claim', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const { session } = await mount(claimWorld())
+    await choose(productSelect(), 'p_bank', session)
+    await choose(popSelect()!, 'All Pops', session)
+    // Two rows that differ only in claim_ref are two rows, in snapshot order.
+    expect(claimTags()).toEqual([
+      '-/-',
+      'p_card/settlement',
+      'p_card/fees',
+      'pop_a/own_funds',
+      'pop_b/own_funds',
+      'pop_b/savings',
+    ])
+    const issuerRows = screen.getAllByTestId('container-row').filter((row) => row.textContent?.includes(BANK_ISSUER))
+    expect(issuerRows).toHaveLength(2)
+    for (const row of issuerRows) {
+      expect(row.querySelector('[data-field="holder_id"]')).toHaveTextContent('holder=p_card')
+      // An issuer claim names no Pop.
+      expect(row.querySelector('[data-field="pop_id"]')).toBeNull()
+      expect(within(row).getByTestId('current-balance')).toHaveTextContent('100.00 USD')
+    }
+    // A Pop claim carries the Pop in both fields.
+    const popClaim = rowOf(BANK_POP_A)
+    expect(popClaim.querySelector('[data-field="pop_id"]')).toHaveTextContent('pop=pop_a')
+    expect(popClaim.querySelector('[data-field="holder_id"]')).toHaveTextContent('holder=pop_a')
+    expect(popClaim.querySelector('[data-field="claim_ref"]')).toHaveTextContent('claim=own_funds')
+    // Custodian cash names no holder and no claim.
+    const cash = rowOf(BANK_CASH)
+    expect(cash.querySelector('[data-field="holder_id"]')).toBeNull()
+    expect(cash.querySelector('[data-field="claim_ref"]')).toBeNull()
+    expect(within(cash).getByTestId('current-balance')).toHaveTextContent('5,000.00 USD')
+    // A row whose current_balance is null shows no balance figure.
+    const noBalance = rowOf(BANK_POP_B_HOLDER)
+    expect(within(noBalance).queryByTestId('current-balance')).toBeNull()
+    expect(within(noBalance).getByTestId('movement-net')).toHaveTextContent('100.00 USD · n=1')
+
+    // Each scope renders without a React key collision.
+    await choose(popSelect()!, 'pop_a', session)
+    await choose(productSelect(), 'All', session)
+    expect(screen.getAllByTestId('container-row')).toHaveLength(claimContainers().length)
+    expect(errors).not.toHaveBeenCalled()
+    errors.mockRestore()
+    session.stop()
+  })
+
+  it('has no Pop selector for a product whose holders are not Pops', async () => {
+    const { session } = await mount(claimWorld())
+    // First give the Pop scope a stored value on another product.
+    await choose(productSelect(), 'p_bank', session)
+    await choose(popSelect()!, 'pop_b', session)
+
+    // An instrument id and an id that is not a Pop of the snapshot are never
+    // treated as Pops: no selector, and every row is shown.
+    await choose(productSelect(), 'p_corr', session)
+    expect(popSelect()).toBeNull()
+    expect(paths()).toEqual([CORR_CASH, CORR_ISSUER, CORR_STRANGER])
+    expect(rowOf(CORR_STRANGER).querySelector('[data-field="holder_id"]')).toHaveTextContent('holder=pop_gone')
+    session.stop()
+  })
+
+  it('has no Pop selector for the built-in cash of a Pop, which names no Pop', async () => {
+    const { session } = await mount(claimWorld())
+    await choose(productSelect(), 'p_bank', session)
+    await choose(popSelect()!, 'pop_b', session)
+
+    // The row is carried as a product of its own (product_id is the Pop id)
+    // with null pop_id and holder_id: the product selector already scopes it.
+    await choose(productSelect(), 'pop_a', session)
+    expect(popSelect()).toBeNull()
+    expect(paths()).toEqual([CASH_POP_A])
+    const cash = rowOf(CASH_POP_A)
+    expect(cash.querySelector('[data-field="container_ref"]')).toHaveTextContent('ref=pop_cash')
+    expect(cash.querySelector('[data-field="pop_id"]')).toBeNull()
+    expect(cash.querySelector('[data-field="holder_id"]')).toBeNull()
+
+    // All shows every product's rows whatever Pop was chosen on one product.
+    await choose(productSelect(), 'All', session)
+    expect(popSelect()).toBeNull()
+    expect(screen.getAllByTestId('container-row')).toHaveLength(claimContainers().length)
+    expect(screen.getByText(BANK_POP_A)).toBeInTheDocument()
+    expect(screen.getByText(BANK_POP_B_HOLDER)).toBeInTheDocument()
+    session.stop()
+  })
+
+  it('follows the Pops of the snapshot: a holder is a Pop only while the snapshot carries that Pop', async () => {
+    const { session, es } = await mount(claimWorld())
+    await choose(productSelect(), 'p_trust', session)
+    expect(optionValues(popSelect()!)).toEqual(['All Pops', 'pop_b'])
+
+    // The same rows in a snapshot whose pops no longer carry pop_b: the holder
+    // of that row is no Pop of this world, so the product has no Pop scope.
+    const withoutPopB = claimWorld()
+    delete withoutPopB.pops!.pop_b
+    await emit(es, { event: 'state_snapshot', seq: 1, data: withoutPopB })
+    expect(popSelect()).toBeNull()
+    expect(paths()).toEqual([TRUST_CASH, TRUST_POP_B])
+
+    // The Pop is back in the next snapshot, and so is the selector.
+    await emit(es, { event: 'state_snapshot', seq: 2, data: claimWorld() })
+    expect(optionValues(popSelect()!)).toEqual(['All Pops', 'pop_b'])
+    session.stop()
+  })
+})
 
 describe('Accounts', () => {
   beforeEach(() => MockEventSource.reset())

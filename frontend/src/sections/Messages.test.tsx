@@ -4,12 +4,13 @@
 
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { StrictMode } from 'react'
 import { beforeEach, describe, expect, it } from 'vitest'
 import App from '../App'
 import { NO_ROW_SELECTED } from '../format'
 import { SessionContext } from '../session/context'
 import type { Session } from '../session/session'
-import { MockEventSource, connect, createServer, makeSnapshot, rec, settle } from '../test/harness'
+import { MockEventSource, connect, createServer, makeSnapshot, newSession, rec, settle } from '../test/harness'
 import type { MockServer } from '../test/harness'
 import type { Envelope, Payload } from '../types'
 import { Messages } from './Messages'
@@ -77,6 +78,20 @@ async function clickRow(pattern: RegExp) {
 
 function end(session: Session) {
   session.stop()
+}
+
+// The shell, as the page renders it (spec 60 §Web client, Sections).
+const obligationsList = () => screen.getByRole('listbox', { name: 'Obligations' })
+const obligationRows = () => within(obligationsList()).queryAllByRole('option')
+const selectedObligation = () => obligationRows().find((row) => row.getAttribute('aria-selected') === 'true')?.textContent ?? null
+const sectionTab = (name: RegExp) => screen.getByRole('tab', { name })
+
+/** The shell on a connected session, opened on Messages. */
+async function mountShell(server: MockServer = createServer()) {
+  const { session, es } = await connect(server)
+  session.setSection('messages')
+  const view = render(<App session={session} />)
+  return { session, es, server, view, user: userEvent.setup() }
 }
 
 describe('Messages section', () => {
@@ -383,6 +398,193 @@ describe('Messages section', () => {
     await userEvent.click(drill())
     await waitFor(() => expect(screen.getByRole('tab', { name: /Obligations/ })).toHaveAttribute('aria-selected', 'true'))
     await waitFor(() => expect(selectedListRow()?.textContent).toContain('inv_sd_1'))
+    end(session)
+  })
+
+  it('moves keyboard focus to the Obligations list after a drill-through by click', async () => {
+    // Spec 60 §Web client, Sections (handoff 93 review follow-up 2).
+    const { session, es, user } = await mountShell()
+    await emit(es, msg(1, 5, HELD))
+    await clickRow(/m_held/)
+    await user.click(drill())
+
+    await waitFor(() => expect(sectionTab(/Obligations/)).toHaveAttribute('aria-selected', 'true'))
+    expect(screen.queryByRole('listbox', { name: 'Messages' })).toBeNull()
+    expect(selectedObligation()).toContain('inv_sd_1')
+    expect(document.activeElement).toBe(obligationsList())
+
+    // The keyboard continues from the selected row, with focus still on the list.
+    const before = obligationRows().findIndex((row) => row.getAttribute('aria-selected') === 'true')
+    expect(obligationRows().length).toBeGreaterThan(before + 1)
+    await user.keyboard('{ArrowDown}')
+    await waitFor(() => expect(obligationRows()[before + 1]).toHaveAttribute('aria-selected', 'true'))
+    expect(session.getState().ui.selected.obligation).not.toBe('inv_sd_1')
+    expect(document.activeElement).toBe(obligationsList())
+    end(session)
+  })
+
+  it('moves keyboard focus to the Obligations list after a drill-through by keyboard', async () => {
+    const { session, es, user } = await mountShell()
+    await emit(es, msg(1, 5, OVERDUE))
+    await clickRow(/m_overdue/)
+    drill().focus()
+    expect(drill()).toHaveFocus()
+    await user.keyboard('{Enter}')
+
+    await waitFor(() => expect(sectionTab(/Obligations/)).toHaveAttribute('aria-selected', 'true'))
+    expect(selectedObligation()).toContain('inv_fee_1')
+    expect(document.activeElement).toBe(obligationsList())
+    // Focus did not fall to the page when the button that held it went away.
+    expect(document.activeElement).not.toBe(document.body)
+
+    await user.keyboard('{Home}')
+    await waitFor(() => expect(obligationRows()[0]).toHaveAttribute('aria-selected', 'true'))
+    expect(document.activeElement).toBe(obligationsList())
+    // The section keys still work from the list: it is not a text entry.
+    await user.keyboard('6')
+    await waitFor(() => expect(sectionTab(/Messages/)).toHaveAttribute('aria-selected', 'true'))
+    end(session)
+  })
+
+  it('moves keyboard focus to the Obligations list under StrictMode, as the page entry point renders the app', async () => {
+    // frontend/src/main.tsx wraps the app in StrictMode: effects run twice on
+    // mount in development. The focus request is taken once all the same.
+    const server = createServer()
+    const session = newSession(server)
+    session.setSection('messages')
+    render(
+      <StrictMode>
+        <App session={session} />
+      </StrictMode>,
+    )
+    await settle()
+    const es = MockEventSource.last
+    es.open()
+    await settle()
+    expect(session.getState().conn).toBe('live')
+    await emit(es, msg(1, 5, OVERDUE))
+    await clickRow(/m_overdue/)
+    await userEvent.click(drill())
+    await waitFor(() => expect(sectionTab(/Obligations/)).toHaveAttribute('aria-selected', 'true'))
+    expect(selectedObligation()).toContain('inv_fee_1')
+    expect(document.activeElement).toBe(obligationsList())
+    end(session)
+  })
+
+  it('leaves focus in Messages when the drill-through finds no open obligation', async () => {
+    const { session, es, user } = await mountShell()
+    await emit(es, msg(1, 5, { ...OVERDUE, message_id: 'm_paid', invoice_id: 'inv_already_paid' }))
+    await clickRow(/m_paid/)
+    drill().focus()
+    await user.keyboard('{Enter}')
+    expect(await screen.findByTestId('messages-drill-note')).toHaveTextContent('No open obligation matches inv_already_paid')
+    expect(sectionTab(/Messages/)).toHaveAttribute('aria-selected', 'true')
+    expect(screen.queryByRole('listbox', { name: 'Obligations' })).toBeNull()
+    // Focus stays on the control the operator used, inside Messages.
+    expect(document.activeElement).toBe(drill())
+    expect(selectedListRow()?.textContent).toContain('m_paid')
+
+    // The miss asked for no focus: opening Obligations afterwards takes none.
+    drill().blur()
+    await user.keyboard('5')
+    await waitFor(() => expect(sectionTab(/Obligations/)).toHaveAttribute('aria-selected', 'true'))
+    expect(document.activeElement).not.toBe(obligationsList())
+    expect(obligationsList().contains(document.activeElement)).toBe(false)
+    expect(selectedObligation()).toBeNull()
+    end(session)
+  })
+
+  it('does not move focus into the list when Obligations is opened by key 5 or by its tab', async () => {
+    const { session, user } = await mountShell()
+    await user.keyboard('5')
+    await waitFor(() => expect(sectionTab(/Obligations/)).toHaveAttribute('aria-selected', 'true'))
+    expect(document.activeElement).toBe(document.body)
+    expect(document.activeElement).not.toBe(obligationsList())
+
+    await user.keyboard('6')
+    await waitFor(() => expect(sectionTab(/Messages/)).toHaveAttribute('aria-selected', 'true'))
+    await user.click(sectionTab(/Obligations/))
+    await waitFor(() => expect(sectionTab(/Obligations/)).toHaveAttribute('aria-selected', 'true'))
+    // A click leaves focus on the tab that was clicked.
+    expect(document.activeElement).toBe(sectionTab(/Obligations/))
+    expect(document.activeElement).not.toBe(obligationsList())
+    end(session)
+  })
+
+  it('takes focus once per drill-through: a later visit to Obligations does not steal it', async () => {
+    const { session, es, user } = await mountShell()
+    await emit(es, msg(1, 5, OVERDUE), msg(2, 5, HELD))
+    await clickRow(/m_overdue/)
+    await user.click(drill())
+    await waitFor(() => expect(document.activeElement).toBe(obligationsList()))
+
+    // Back to Messages and to Obligations again by key: no drill, no focus move.
+    await user.keyboard('6')
+    await waitFor(() => expect(sectionTab(/Messages/)).toHaveAttribute('aria-selected', 'true'))
+    await user.keyboard('5')
+    await waitFor(() => expect(sectionTab(/Obligations/)).toHaveAttribute('aria-selected', 'true'))
+    expect(document.activeElement).not.toBe(obligationsList())
+    // The row the drill-through selected is still the selected row.
+    expect(selectedObligation()).toContain('inv_fee_1')
+
+    // By the section tab, with focus held by that tab.
+    await user.click(sectionTab(/Messages/))
+    await user.click(sectionTab(/Obligations/))
+    await waitFor(() => expect(sectionTab(/Obligations/)).toHaveAttribute('aria-selected', 'true'))
+    expect(document.activeElement).toBe(sectionTab(/Obligations/))
+
+    // A second drill-through is a new request and moves focus again.
+    await user.click(sectionTab(/Messages/))
+    await clickRow(/m_held/)
+    await user.click(drill())
+    await waitFor(() => expect(document.activeElement).toBe(obligationsList()))
+    expect(selectedObligation()).toContain('inv_sd_1')
+
+    // And a drill-through to the row that is already selected does too.
+    await user.click(sectionTab(/Messages/))
+    await clickRow(/m_held/)
+    drill().focus()
+    await user.keyboard('{Enter}')
+    await waitFor(() => expect(document.activeElement).toBe(obligationsList()))
+    expect(selectedObligation()).toContain('inv_sd_1')
+    end(session)
+  })
+
+  it('keeps Mark read and Open in Obligations available while no stream is live', async () => {
+    // Spec 60 §Web client, Shell (handoff 93 review follow-up 1): only
+    // commands are disabled without a stream. These two are client-local.
+    const { session, es, server, user } = await mountShell()
+    await emit(es, msg(1, 5, OVERDUE), msg(2, 5, PLAIN))
+    await clickRow(/m_overdue/)
+
+    session.exit()
+    await settle()
+    expect(session.getState().conn).toBe('exited')
+    expect(markRead()).toBeEnabled()
+    expect(markRead()).not.toHaveAttribute('aria-disabled', 'true')
+    expect(drill()).toBeEnabled()
+    // The filters and the list are usable too.
+    for (const name of ['Severity', 'Agent', 'Show']) expect(screen.getByRole('combobox', { name })).toBeEnabled()
+    await clickRow(/m_plain/)
+    expect(detail().textContent).toContain('m_plain')
+    expect(drill()).toBeDisabled()
+    await clickRow(/m_overdue/)
+
+    const callsBefore = server.calls.length
+    await user.click(markRead())
+    await waitFor(() => expect(rowTexts()[0]).toContain('(read)'))
+    expect(session.getState().messages[0].message.read).toBe(true)
+
+    await user.click(drill())
+    await waitFor(() => expect(sectionTab(/Obligations/)).toHaveAttribute('aria-selected', 'true'))
+    expect(selectedObligation()).toContain('inv_fee_1')
+    expect(document.activeElement).toBe(obligationsList())
+    // Nothing was sent, and the session is still closed.
+    expect(server.calls).toHaveLength(callsBefore)
+    expect(session.getState().conn).toBe('exited')
+    // In Obligations the row is selected and shown, and its actions are disabled.
+    for (const name of ['Pay now', 'Hold', 'Release hold']) expect(screen.getByRole('button', { name })).toBeDisabled()
+    expect(screen.getByRole('region', { name: 'Obligations detail' }).textContent).toContain('inv_fee_1')
     end(session)
   })
 

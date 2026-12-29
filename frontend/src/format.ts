@@ -84,6 +84,11 @@ export function detailLines(record: Payload | null | undefined): string[] {
     .map((key) => `${key}: ${fmtValue(record[key])}`)
 }
 
+/** One end of a transfer: its path, or `-` when the event names none. */
+function end(value: unknown): string {
+  return value === null || value === undefined || value === '' ? '-' : String(value)
+}
+
 function s(value: unknown): string {
   return value === null || value === undefined ? 'None' : String(value)
 }
@@ -291,7 +296,9 @@ export function formatEventLine(event: string, data: Payload, dp: number): Event
         log: 'accounts',
         text:
           `xfer ${tick} prof=${s(data.pipeline_profile_id)} id=${s(data.transfer_id)} trig=${s(data.trigger_id)} ` +
-          `${s(data.source_container_path)} -> ${s(data.destination_container_path)} amt=${amt(data.amount)} ` +
+          // A backing-cash movement names only the side whose cash moved
+          // (spec 52 §Money storage); the other side is shown as `-`.
+          `${end(data.source_container_path)} -> ${end(data.destination_container_path)} amt=${amt(data.amount)} ` +
           `status=${status}` +
           (data.reason_code ? ` reason=${s(data.reason_code)}` : ''),
         tone: status === 'failed' ? 'alert' : 'ok',

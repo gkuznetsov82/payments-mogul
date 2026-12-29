@@ -346,3 +346,102 @@ describe('LifecycleBanner, Exit and Reconnect (criteria 5, 6)', () => {
     session.stop()
   })
 })
+
+// Handoff 93 review follow-up 1 (2026-12-28). Spec 60 §Web client, Shell:
+// while no stream is live the commands are disabled; "Exit and Reconnect stay
+// available".
+describe('Reconnect and Exit while no stream is live (review follow-up 1)', () => {
+  beforeEach(() => MockEventSource.reset())
+
+  const COMMANDS = ['Pause', 'Resume', 'Next Day', 'Speed 1×', 'Speed 2×', 'Speed 3×', 'Reload', 'Shutdown']
+  const commandsDisabled = () => COMMANDS.map((name) => (screen.getByRole('button', { name }) as HTMLButtonElement).disabled)
+  const exitButton = () => screen.getByRole('button', { name: 'Exit' })
+
+  /** Each leaves the app without a stream. */
+  const SCENES: Record<string, (user: UserEvent, server: MockServer) => Promise<{ session: Awaited<ReturnType<typeof openApp>>['session'] }>> = {
+    'after Exit': async (user, server) => {
+      const { session } = await openApp(server)
+      await user.click(exitButton())
+      await waitFor(() => expect(banner()).toHaveTextContent('Session closed by Exit'))
+      return { session }
+    },
+    'between retries after an unexpected close': async (_user, server) => {
+      const { session, es } = await openApp(server)
+      // An automatic retry that starts during the test fails at once.
+      server.down = new Error('connection refused')
+      es.fail()
+      await waitFor(() => expect(banner()).toHaveTextContent('Event stream unavailable'))
+      return { session }
+    },
+    'between retries after server_shutdown': async (_user, server) => {
+      const { session, es } = await openApp(server)
+      es.emit({
+        event: 'server_shutdown',
+        data: { reason: 'dev_reload', grace_period_ms: 0, reconnect_after_ms: 60_000, will_restart: true },
+      })
+      es.fail()
+      await waitFor(() => expect(banner()).toHaveTextContent('Server shut down (will_restart=true)'))
+      return { session }
+    },
+    'while offline': async (_user, server) => {
+      const { session, es } = await openApp(server, { maxAttemptsNoRestart: 1 })
+      es.emit({
+        event: 'server_shutdown',
+        data: { reason: 'manual_shutdown', grace_period_ms: 0, reconnect_after_ms: 0, will_restart: false },
+      })
+      server.down = new Error('connection refused')
+      es.fail()
+      await waitFor(() => expect(banner()).toHaveTextContent('Server offline'))
+      return { session }
+    },
+  }
+
+  it.each(Object.keys(SCENES))('%s: Reconnect and Exit are available, the commands are not', async (when) => {
+    const user = userEvent.setup()
+    const server = createServer()
+    const { session } = await SCENES[when](user, server)
+
+    expect(reconnectButton()).toBeEnabled()
+    expect(exitButton()).toBeEnabled()
+    expect(commandsDisabled()).toEqual(COMMANDS.map(() => true))
+
+    // The attempt: Reconnect waits for it, Exit does not, the commands do.
+    server.down = null
+    const streams = MockEventSource.instances.length
+    await user.click(reconnectButton())
+    await waitFor(() => expect(MockEventSource.instances).toHaveLength(streams + 1))
+    expect(banner()).toHaveTextContent('Connecting')
+    expect(reconnectButton()).toBeDisabled()
+    expect(exitButton()).toBeEnabled()
+    expect(commandsDisabled()).toEqual(COMMANDS.map(() => true))
+    expect(screen.getByTestId('run-mode')).toHaveTextContent(/^CONNECTING$/)
+
+    MockEventSource.last.open()
+    await waitFor(() => expect(banner()).not.toBeInTheDocument())
+    expect(commandsDisabled()).toEqual(COMMANDS.map(() => false))
+    expect(exitButton()).toBeEnabled()
+    // Reconnect is a client-session action: no command was sent on the way.
+    expect(posts(server)).toHaveLength(0)
+    session.stop()
+  })
+
+  it('Exit is available during a connect attempt and abandons it', async () => {
+    const user = userEvent.setup()
+    const server = createServer()
+    const session = newSession(server)
+    render(<App session={session} />)
+    await waitFor(() => expect(MockEventSource.instances).toHaveLength(1))
+    expect(reconnectButton()).toBeDisabled()
+    expect(exitButton()).toBeEnabled()
+    expect(commandsDisabled()).toEqual(COMMANDS.map(() => true))
+
+    await user.click(exitButton())
+    await waitFor(() => expect(banner()).toHaveTextContent('Session closed by Exit'))
+    expect(MockEventSource.last.closed).toBe(true)
+    expect(reconnectButton()).toBeEnabled()
+    expect(exitButton()).toBeEnabled()
+    expect(commandsDisabled()).toEqual(COMMANDS.map(() => true))
+    expect(posts(server)).toHaveLength(0)
+    session.stop()
+  })
+})

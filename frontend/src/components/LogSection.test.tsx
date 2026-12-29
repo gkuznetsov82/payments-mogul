@@ -451,6 +451,409 @@ describe('LogSection: Older / Live and the window (criterion 13)', () => {
   })
 })
 
+// Handoff 93 review follow-up 1 (2026-12-28). Spec 60 §Web client, Shell:
+// "While no stream is live, including after Exit, between retries and while
+// offline, ... Older [is] disabled." Live is client-local and stays.
+describe('LogSection: Older while no stream is live (review follow-up 1)', () => {
+  beforeEach(() => MockEventSource.reset())
+
+  const reconnect = async (session: Session) => {
+    session.reconnect()
+    await settle()
+    MockEventSource.last.open()
+    await settle()
+  }
+
+  it.each<LogId>(['pipeline', 'books', 'accounts', 'logs'])(
+    '%s: after Exit Older is disabled with the reason beside it, Live is not, and Reconnect enables Older again',
+    async (log) => {
+      const user = userEvent.setup()
+      const server = deepServer(1)
+      const { session } = await connect(server)
+      renderLog(session, log)
+      const note = screen.getByTestId(`older-note-${log}`)
+      expect(olderButton()).toBeEnabled()
+      expect(note).toHaveTextContent('Older fetches ticks 4–6')
+
+      session.exit()
+      await waitFor(() => expect(olderButton()).toBeDisabled())
+      expect(note).toHaveTextContent(/^Older disabled: no live stream$/)
+      expect(liveButton()).toBeEnabled()
+
+      // A press on the disabled button fetches nothing.
+      const calls = server.calls.length
+      await user.click(olderButton())
+      await settle()
+      expect(server.calls).toHaveLength(calls)
+
+      await reconnect(session)
+      await waitFor(() => expect(olderButton()).toBeEnabled())
+      expect(note).toHaveTextContent('Older fetches ticks 4–6')
+      expect(note).not.toHaveTextContent('no live stream')
+      session.stop()
+    },
+  )
+
+  it('keeps a fetched block after Exit and names it; Live still returns to the window without a request', async () => {
+    const user = userEvent.setup()
+    const server = deepServer(1)
+    const { session } = await connect(server)
+    renderLog(session, 'pipeline')
+    const note = screen.getByTestId('older-note-pipeline')
+    await user.click(olderButton())
+    await waitFor(() => expect(feeIds()).toEqual(['fee_t4', 'fee_t5', 'fee_t6', 'fee_t7', 'fee_t8', 'fee_t9']))
+
+    session.exit()
+    await waitFor(() => expect(olderButton()).toBeDisabled())
+    expect(note).toHaveTextContent(/^Older disabled: no live stream · holding 3 older lines$/)
+    expect(feeIds()).toEqual(['fee_t4', 'fee_t5', 'fee_t6', 'fee_t7', 'fee_t8', 'fee_t9'])
+
+    const calls = server.calls.length
+    expect(liveButton()).toBeEnabled()
+    await user.click(liveButton())
+    await waitFor(() => expect(feeIds()).toEqual(['fee_t7', 'fee_t8', 'fee_t9']))
+    expect(note).toHaveTextContent(/^Older disabled: no live stream$/)
+    expect(olderButton()).toBeDisabled()
+    expect(server.calls).toHaveLength(calls)
+    session.stop()
+  })
+
+  it.each([
+    ['between retries', 60_000, 'waiting'],
+    ['while offline', 0, 'offline'],
+  ])('disables Older %s too, and leaves Live enabled', async (_when, reconnectAfterMs, conn) => {
+    const server = deepServer(1)
+    const { session, es } = await connect(server, { maxAttemptsNoRestart: 1 })
+    renderLog(session, 'pipeline')
+    const note = screen.getByTestId('older-note-pipeline')
+    expect(olderButton()).toBeEnabled()
+
+    es.emit({
+      event: 'server_shutdown',
+      data: { reason: 'manual_shutdown', grace_period_ms: 0, reconnect_after_ms: reconnectAfterMs, will_restart: false },
+    })
+    // Announced, and the stream is still open: Older still works.
+    await settle()
+    expect(olderButton()).toBeEnabled()
+
+    server.down = new Error('connection refused')
+    es.fail()
+    await waitFor(() => expect(session.getState().conn).toBe(conn))
+    await waitFor(() => expect(olderButton()).toBeDisabled())
+    expect(note).toHaveTextContent(/^Older disabled: no live stream$/)
+    expect(liveButton()).toBeEnabled()
+    session.stop()
+  })
+
+  it('selecting a line and reading its detail work without a stream', async () => {
+    const user = userEvent.setup()
+    const server = deepServer(7)
+    const { session } = await connect(server)
+    renderLog(session, 'pipeline')
+    session.exit()
+    await waitFor(() => expect(olderButton()).toBeDisabled())
+
+    const calls = server.calls.length
+    await user.click(rows()[1])
+    expect(rows()[1]).toHaveAttribute('aria-selected', 'true')
+    expect(pane()).toHaveTextContent('fee_id: fee_t8')
+    list().focus()
+    await user.keyboard('{ArrowDown}')
+    expect(rows()[2]).toHaveAttribute('aria-selected', 'true')
+    expect(server.calls).toHaveLength(calls)
+    session.stop()
+  })
+})
+
+// Handoff 92 payloads in the shared lists (spec 52 §Money storage): a
+// backing-cash `value_transfer_event` names only the side whose cash moved,
+// and a `settlement_resolution_event` carries `transfer_ids`.
+describe('LogSection: money storage payloads (spec 52 §Money storage)', () => {
+  beforeEach(() => MockEventSource.reset())
+
+  const leg = (extra: Payload): Payload => ({
+    tick_id: 5,
+    transfer_id: 'xfer-backing',
+    pipeline_profile_id: 'bank_profile',
+    trigger_id: 'sd_load_pop_to_rail',
+    amount: { amount: '40.00', currency: 'USD' },
+    status: 'executed',
+    ...extra,
+  })
+
+  it.each([
+    ['source', { source_container_path: null, destination_container_path: '[Cash][p_rail]' }, '- -> [Cash][p_rail] amt='],
+    ['destination', { source_container_path: '[Cash][p_bank]', destination_container_path: null }, '[Cash][p_bank] -> - amt='],
+    ['source (absent)', { destination_container_path: '[Cash][p_rail]' }, '- -> [Cash][p_rail] amt='],
+    ['destination (empty)', { source_container_path: '[Cash][p_bank]', destination_container_path: '' }, '[Cash][p_bank] -> - amt='],
+    ['source and destination', { source_container_path: null, destination_container_path: null }, '- -> - amt='],
+  ])('a transfer that names no %s shows "-" for that end', async (_which, ends, expected) => {
+    const server = createServer()
+    const { session, es } = await connect(server)
+    renderLog(session, 'accounts')
+    es.emit({ event: 'value_transfer_event', data: leg(ends), seq: 1 })
+    await waitFor(() => expect(rows()).toHaveLength(1))
+
+    const [text] = rowTexts()
+    expect(text).toBe(`xfer T5 prof=bank_profile id=xfer-backing trig=sd_load_pop_to_rail ${expected}40.00 USD status=executed`)
+    expect(text).not.toMatch(/None|null|undefined/)
+    session.stop()
+  })
+
+  it('a transfer that names both ends is unchanged, and a failed one keeps its reason', async () => {
+    const server = createServer()
+    const { session, es } = await connect(server)
+    renderLog(session, 'accounts')
+    es.emit({
+      event: 'value_transfer_event',
+      data: leg({ source_container_path: '[Cash][p_bank]', destination_container_path: '[Cash][p_rail]' }),
+      seq: 1,
+    })
+    es.emit({
+      event: 'value_transfer_event',
+      data: leg({ source_container_path: '[Cash][p_bank]', destination_container_path: null, status: 'failed', reason_code: 'insufficient_funds' }),
+      seq: 2,
+    })
+    await waitFor(() => expect(rows()).toHaveLength(2))
+    expect(rowTexts()[0]).toContain('[Cash][p_bank] -> [Cash][p_rail] amt=40.00 USD status=executed')
+    expect(rowTexts()[1]).toContain('[Cash][p_bank] -> - amt=40.00 USD status=failed reason=insufficient_funds')
+    session.stop()
+  })
+
+  it('renders the one-sided transfer the same from the fill, from Older and from the stream', async () => {
+    const user = userEvent.setup()
+    const oneSided = (id: string, tick: number) =>
+      leg({ tick_id: tick, transfer_id: id, source_container_path: null, destination_container_path: '[Cash][p_rail]' })
+    const records = [
+      rec(1, 5, 'value_transfer_event', oneSided('xfer-older', 5)),
+      rec(2, 5, 'tick_committed', {}),
+      rec(3, 7, 'value_transfer_event', oneSided('xfer-fill', 7)),
+      rec(4, 7, 'tick_committed', {}),
+    ]
+    const server = createServer({ snapshot: makeSnapshot({ tick_id: 9, last_event_seq: 4 }), records })
+    const { session, es } = await connect(server)
+    renderLog(session, 'accounts')
+    es.emit({ event: 'value_transfer_event', data: oneSided('xfer-live', 9), seq: 5 })
+    await waitFor(() => expect(rows()).toHaveLength(2))
+    expect(screen.getByTestId('older-note-accounts')).toHaveTextContent('Older fetches ticks 4–6')
+    await user.click(olderButton())
+    await waitFor(() => expect(rows()).toHaveLength(3))
+
+    expect(rowTexts().map((text) => /^xfer (T\d+) .* id=(\S+)/.exec(text)?.slice(1))).toEqual([
+      ['T5', 'xfer-older'],
+      ['T7', 'xfer-fill'],
+      ['T9', 'xfer-live'],
+    ])
+    const shape = (text: string) => text.replace(/^xfer T\d+ /, '').replace(/id=\S+/, 'id=*')
+    expect(new Set(rowTexts().map(shape))).toEqual(
+      new Set(['prof=bank_profile id=* trig=sd_load_pop_to_rail - -> [Cash][p_rail] amt=40.00 USD status=executed']),
+    )
+    session.stop()
+  })
+
+  it('shows the absent end as the payload has it in the detail pane', async () => {
+    const user = userEvent.setup()
+    const server = createServer()
+    const { session, es } = await connect(server)
+    renderLog(session, 'accounts')
+    es.emit({
+      event: 'value_transfer_event',
+      data: leg({
+        source_container_path: null,
+        destination_container_path: '[Deposits][p_bank][pop_a][main]',
+        destination_holder_id: 'pop_a',
+        destination_claim_ref: 'main',
+      }),
+      seq: 1,
+    })
+    await waitFor(() => expect(rows()).toHaveLength(1))
+    await user.click(rows()[0])
+    // The pane is the record, field by field: nothing is left out or renamed.
+    expect(paneLines()).toEqual([
+      'value_transfer_event',
+      '  amount: {"amount": "40.00", "currency": "USD"}',
+      '  destination_claim_ref: main',
+      '  destination_container_path: [Deposits][p_bank][pop_a][main]',
+      '  destination_holder_id: pop_a',
+      '  pipeline_profile_id: bank_profile',
+      '  source_container_path: null',
+      '  status: executed',
+      '  tick_id: 5',
+      '  transfer_id: xfer-backing',
+      '  trigger_id: sd_load_pop_to_rail',
+    ])
+    session.stop()
+  })
+
+  it('a settlement resolution that carries transfer_ids still renders its line, and the pane shows the array', async () => {
+    const user = userEvent.setup()
+    const server = createServer()
+    const { session, es } = await connect(server)
+    renderLog(session, 'books')
+    es.emit({
+      event: 'settlement_resolution_event',
+      data: {
+        tick_id: 5,
+        invoice_id: 'inv_load_1',
+        invoice_category: 'settlement_demand',
+        mode: 'autopay',
+        settled_amount: { amount: '40.00', currency: 'USD' },
+        residual_amount: { amount: '0.00', currency: 'USD' },
+        final_status: 'paid',
+        // Claim backing cash first, then the Pop's cash.
+        transfer_ids: ['xfer-claim', 'xfer-cash'],
+      },
+      seq: 1,
+    })
+    es.emit({
+      event: 'settlement_resolution_event',
+      data: {
+        tick_id: 5,
+        invoice_id: 'inv_fee_9',
+        mode: 'autopay',
+        settled_amount: { amount: '0.00', currency: 'USD' },
+        residual_amount: { amount: '7.00', currency: 'USD' },
+        final_status: 'failed',
+        transfer_ids: [],
+      },
+      seq: 2,
+    })
+    await waitFor(() => expect(rows()).toHaveLength(2))
+    expect(rowTexts()).toEqual([
+      'settle T5 inv=inv_load_1 category=settlement_demand mode=autopay settled=40.00 USD residual=0.00 USD final=paid',
+      'settle T5 inv=inv_fee_9 category=fee mode=autopay settled=0.00 USD residual=7.00 USD final=failed',
+    ])
+
+    await user.click(rows()[0])
+    expect(paneLines()[0]).toBe('settlement_resolution_event')
+    expect(paneLines()).toContain('  transfer_ids: ["xfer-claim", "xfer-cash"]')
+    await user.click(rows()[1])
+    expect(paneLines()).toContain('  transfer_ids: []')
+    session.stop()
+  })
+})
+
+// Handoff 93 review follow-up 2 (2026-12-28). Spec 60 §Web client, Sections:
+// "A successful drill-through moves keyboard focus to the Obligations list."
+// The section reaches the list element through `listRef`.
+describe('SelectList: listRef', () => {
+  const ITEMS = [0, 1, 2, 3].map((i) => ({ key: i, text: `line ${i}` }))
+
+  function Probe({ listRef, count = ITEMS.length }: { listRef?: { current: HTMLDivElement | null }; count?: number }) {
+    const [selected, setSelected] = useState<number | null>(null)
+    const [, repaint] = useState(0)
+    return (
+      <>
+        <button type="button" onClick={() => repaint((n) => n + 1)}>
+          repaint
+        </button>
+        <SelectList
+          label="Probe list"
+          items={ITEMS.slice(0, count)}
+          selectedKey={selected}
+          onSelect={setSelected}
+          placeholder="(empty)"
+          listRef={listRef}
+        />
+      </>
+    )
+  }
+
+  const box = () => screen.getByRole('listbox', { name: 'Probe list' })
+  const selectedRows = () =>
+    within(box())
+      .getAllByRole('option')
+      .map((row) => row.getAttribute('aria-selected'))
+
+  it('hands the listbox element to the ref, and focusing it puts the keyboard in the list', async () => {
+    const user = userEvent.setup()
+    const listRef: { current: HTMLDivElement | null } = { current: null }
+    render(<Probe listRef={listRef} />)
+    expect(listRef.current).toBe(box())
+    expect(listRef.current).toHaveAttribute('role', 'listbox')
+    expect(document.body).toHaveFocus()
+
+    listRef.current?.focus()
+    expect(box()).toHaveFocus()
+    // The keys of the list work from there, with no click and no Tab.
+    await user.keyboard('{ArrowDown}')
+    expect(selectedRows()).toEqual(['true', 'false', 'false', 'false'])
+    await user.keyboard('{End}')
+    expect(selectedRows()).toEqual(['false', 'false', 'false', 'true'])
+    expect(box()).toHaveFocus()
+  })
+
+  it('keeps the ref on the same element across renders and clears it when the list is removed', async () => {
+    const user = userEvent.setup()
+    const listRef: { current: HTMLDivElement | null } = { current: null }
+    const { unmount } = render(<Probe listRef={listRef} />)
+    const element = box()
+    listRef.current?.focus()
+
+    await user.click(screen.getByRole('button', { name: 'repaint' }))
+    await user.click(within(box()).getAllByRole('option')[2])
+    expect(box()).toBe(element)
+    expect(listRef.current).toBe(element)
+    expect(selectedRows()).toEqual(['false', 'false', 'true', 'false'])
+
+    unmount()
+    expect(listRef.current).toBeNull()
+  })
+
+  it('hands over the list when it has no rows too', () => {
+    const listRef: { current: HTMLDivElement | null } = { current: null }
+    render(<Probe listRef={listRef} count={0} />)
+    expect(listRef.current).toBe(box())
+    expect(box()).toHaveTextContent('(empty)')
+    listRef.current?.focus()
+    expect(box()).toHaveFocus()
+  })
+
+  it('is the same list with and without a ref: role, name, tab stop, active row, keys and clicks', async () => {
+    const user = userEvent.setup()
+    const scroll = vi.spyOn(Element.prototype, 'scrollIntoView').mockImplementation(() => {})
+    const describeList = async (listRef?: { current: HTMLDivElement | null }) => {
+      const { unmount } = render(<Probe listRef={listRef} />)
+      const el = box()
+      const seen: unknown[] = [el.getAttribute('role'), el.getAttribute('aria-label'), el.tabIndex, el.className]
+      expect(el).not.toHaveAttribute('aria-activedescendant')
+      await user.tab()
+      await user.tab()
+      seen.push(document.activeElement === el)
+      await user.keyboard('{ArrowDown}{ArrowDown}')
+      seen.push(selectedRows())
+      // The list names its active row, and scrolls it into view itself.
+      const active = el.getAttribute('aria-activedescendant')
+      seen.push(active !== null && document.getElementById(active) === within(el).getAllByRole('option')[1])
+      seen.push(scroll.mock.calls.length)
+      await user.keyboard('{ArrowUp}')
+      await user.click(within(el).getAllByRole('option')[3])
+      seen.push(selectedRows())
+      // Shift+Arrow is left to the shell.
+      await user.keyboard('{Shift>}{ArrowUp}{/Shift}')
+      seen.push(selectedRows())
+      unmount()
+      scroll.mockClear()
+      return seen
+    }
+    const plain = await describeList()
+    const withRef = await describeList({ current: null })
+    expect(withRef).toEqual(plain)
+    expect(plain).toEqual([
+      'listbox',
+      'Probe list',
+      0,
+      expect.any(String),
+      true,
+      ['false', 'true', 'false', 'false'],
+      true,
+      2,
+      ['false', 'false', 'false', 'true'],
+      ['false', 'false', 'false', 'true'],
+    ])
+  })
+})
+
 describe('SelectList: following the end of a log', () => {
   const ROW = 16
   const PAD = 4

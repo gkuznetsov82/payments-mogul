@@ -45,11 +45,25 @@ function accountIds(snapshot: Snapshot | null, rows: readonly ContainerRow[]): s
   return [...ids].sort()
 }
 
+/**
+ * The Pop a container row names, or null when it names none (spec 60 §Scope
+ * selectors; spec 52 §Money storage). A Pop row carries `pop_id`. A claim row
+ * names its holder in `holder_id`: the row is a Pop's when that id is a Pop of
+ * the snapshot. An issuer claim row names an instrument as `holder_id`, so it
+ * names no Pop.
+ */
+function popOf(row: ContainerRow, pops: ReadonlySet<string>): string | null {
+  const pop = text(row.pop_id)
+  if (pop !== null) return pop
+  const holder = text(row.holder_id)
+  return holder !== null && pops.has(holder) ? holder : null
+}
+
 /** Pop ids that have a row on one product, sorted (spec 60 §Scope selectors). */
-function popIdsOn(rows: readonly ContainerRow[], productId: string): string[] {
+function popIdsOn(rows: readonly ContainerRow[], productId: string, pops: ReadonlySet<string>): string[] {
   const ids = new Set<string>()
   for (const row of rows) {
-    const pop = text(row.pop_id)
+    const pop = popOf(row, pops)
     if (row.product_id === productId && pop !== null) ids.add(pop)
   }
   return [...ids].sort()
@@ -142,6 +156,8 @@ interface TreeProps {
   product: string
   /** `SCOPE_ALL`, or one Pop id when the product has Pop-scoped rows. */
   pop: string
+  /** The Pop ids of the snapshot: tells a Pop's claim row from an issuer's. */
+  pops: ReadonlySet<string>
   dp: number
 }
 
@@ -150,15 +166,17 @@ interface TreeProps {
  * sorted by path. Memoized on the snapshot's rows, so stream events that
  * carry no snapshot do no work here (spec 60 §Display rules, Once per tick).
  */
-const ContainerTree = memo(function ContainerTree({ rows, product, pop, dp }: TreeProps) {
+const ContainerTree = memo(function ContainerTree({ rows, product, pop, pops, dp }: TreeProps) {
   const groups = useMemo(() => {
     const byProduct = new Map<string, ContainerRow[]>()
     for (const row of rows) {
       const id = text(row.product_id) ?? ''
       if (product !== SCOPE_ALL) {
         if (id !== product) continue
-        // One Pop: its rows of the product, beside the product's unscoped rows.
-        const rowPop = text(row.pop_id)
+        // One Pop: rows whose `pop_id` or `holder_id` is that Pop, and rows
+        // that name no Pop (an issuer claim row stays visible). Another Pop's
+        // row is hidden.
+        const rowPop = popOf(row, pops)
         if (pop !== SCOPE_ALL && rowPop !== null && rowPop !== pop) continue
       }
       const list = byProduct.get(id)
@@ -170,7 +188,7 @@ const ContainerTree = memo(function ContainerTree({ rows, product, pop, dp }: Tr
     return [...byProduct.entries()]
       .sort(([a], [b]) => order(a, b))
       .map(([id, list]) => ({ id, rows: list.sort((a, b) => order(path(a), path(b))) }))
-  }, [rows, product, pop])
+  }, [rows, product, pop, pops])
 
   if (rows.length === 0) return <p className="tone-muted m-0 p-2">(no containers yet)</p>
   if (groups.length === 0) {
@@ -211,11 +229,11 @@ function Balances() {
   const state = useSessionState()
   const snapshot = state.snapshot
 
-  const { rows, productOptions, firstProduct } = useMemo(() => {
+  const { rows, productOptions, firstProduct, pops } = useMemo(() => {
     const all = rowsOf(snapshot)
     const ids = accountIds(snapshot, all)
     const options: Option[] = [{ value: SCOPE_ALL, label: 'All' }, ...ids.map((id) => ({ value: id, label: id }))]
-    return { rows: all, productOptions: options, firstProduct: ids[0] }
+    return { rows: all, productOptions: options, firstProduct: ids[0], pops: new Set(Object.keys(snapshot?.pops ?? {})) }
   }, [snapshot])
 
   // Default: the first product id in sort order; a value that left the
@@ -224,10 +242,10 @@ function Balances() {
 
   const popOptions = useMemo<Option[]>(() => {
     if (product === SCOPE_ALL) return []
-    const ids = popIdsOn(rows, product)
+    const ids = popIdsOn(rows, product, pops)
     if (ids.length === 0) return []
     return [{ value: SCOPE_ALL, label: 'All Pops' }, ...ids.map((id) => ({ value: id, label: id }))]
-  }, [rows, product])
+  }, [rows, product, pops])
 
   // A product with no Pop-scoped row has no second selector. Default: the
   // first Pop id that has a row on that product.
@@ -257,7 +275,7 @@ function Balances() {
         tabIndex={0}
         className="panel min-h-32 flex-1 overflow-auto text-xs"
       >
-        <ContainerTree rows={rows} product={product} pop={pop} dp={state.amountScaleDp} />
+        <ContainerTree rows={rows} product={product} pop={pop} pops={pops} dp={state.amountScaleDp} />
       </section>
     </div>
   )

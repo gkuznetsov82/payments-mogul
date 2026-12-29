@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react'
 import { fmtSpeed } from '../format'
 import { useSession, useSessionState } from '../session/context'
-import { countdownText } from '../session/session'
+import { commandsEnabled, countdownText } from '../session/session'
+import type { ConnState } from '../types'
 
 const SPEEDS = [1, 2, 3] as const
 
@@ -14,6 +15,18 @@ const MODE_TONE: Record<string, string> = {
   offline: 'tone-alert',
   idle: 'tone-muted',
 }
+
+/** What the strip shows in place of the run mode while no stream is live. */
+const NOT_LIVE_LABEL: Record<ConnState, string> = {
+  idle: 'NO STREAM',
+  connecting: 'CONNECTING',
+  live: '',
+  waiting: 'NO STREAM',
+  offline: 'OFFLINE',
+  exited: 'DISCONNECTED',
+}
+
+const NO_STREAM_TITLE = 'No live stream: commands are disabled. Reconnect first.'
 
 function Countdown() {
   const state = useSessionState()
@@ -41,9 +54,14 @@ function Countdown() {
 export function RunStrip() {
   const session = useSession()
   const state = useSessionState()
+  // Spec 60 §Web client, Shell: while no stream is live the commands are
+  // disabled and the strip does not present a stale run mode as live. Exit
+  // stays available; Reconnect is in the lifecycle banner.
+  const live = commandsEnabled(state)
   const paused = state.runMode === 'paused'
   const control = state.lastControl
   const intake = state.intakeOpen || state.runMode === 'paused' || state.runMode === 'pause_pending'
+  const lastMode = state.runMode.replace(/_/g, ' ')
 
   return (
     <header className="panel flex flex-col gap-2 p-2" aria-label="Run strip">
@@ -60,34 +78,48 @@ export function RunStrip() {
         </span>
         <span>
           Mode:{' '}
-          <span data-testid="run-mode" className={`font-bold ${MODE_TONE[state.runMode] ?? 'tone-text'}`}>
-            {state.runMode.replace(/_/g, ' ').toUpperCase()}
-          </span>
+          {live ? (
+            <span data-testid="run-mode" className={`font-bold ${MODE_TONE[state.runMode] ?? 'tone-text'}`}>
+              {lastMode.toUpperCase()}
+            </span>
+          ) : (
+            <>
+              <span data-testid="run-mode" className="tone-warning font-bold">
+                {NOT_LIVE_LABEL[state.conn]}
+              </span>
+              {state.snapshot !== null && state.runMode !== 'offline' && (
+                <span data-testid="run-mode-last" className="tone-muted">
+                  {' '}
+                  (last known: {lastMode})
+                </span>
+              )}
+            </>
+          )}
         </span>
         <span>
           Speed: <span data-testid="run-speed">{fmtSpeed(state.speed)}</span>
         </span>
         <span>
           Intake:{' '}
-          <span data-testid="run-intake" className={intake ? 'tone-ok' : 'tone-warning'}>
-            {intake ? 'OPEN' : 'CLOSED'}
+          <span data-testid="run-intake" className={!live ? 'tone-muted' : intake ? 'tone-ok' : 'tone-warning'}>
+            {!live ? '-' : intake ? 'OPEN' : 'CLOSED'}
           </span>
         </span>
         <Countdown />
         {state.worldGeneration !== null && <span className="tone-muted">gen={state.worldGeneration}</span>}
       </div>
       <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Run controls">
-        <button type="button" className="btn" onClick={() => void session.control('pause')}>
+        <button type="button" className="btn" disabled={!live} onClick={() => void session.control('pause')}>
           Pause
         </button>
-        <button type="button" className="btn" onClick={() => void session.control('resume')}>
+        <button type="button" className="btn" disabled={!live} onClick={() => void session.control('resume')}>
           Resume
         </button>
         <button
           type="button"
           className="btn"
-          disabled={!paused}
-          title={paused ? undefined : 'Next Day is available while paused'}
+          disabled={!live || !paused}
+          title={!live ? NO_STREAM_TITLE : paused ? undefined : 'Next Day is available while paused'}
           onClick={() => void session.control('next_day')}
         >
           Next Day
@@ -100,26 +132,34 @@ export function RunStrip() {
               className="btn"
               aria-pressed={state.speed === speed}
               aria-label={`Speed ${speed}×`}
+              disabled={!live}
               onClick={() => void session.setSpeed(speed)}
             >
               {speed}×
             </button>
           ))}
         </span>
-        <button type="button" className="btn" onClick={() => void session.control('reload_config')}>
+        <button type="button" className="btn" disabled={!live} onClick={() => void session.control('reload_config')}>
           Reload
         </button>
-        <button type="button" className="btn" onClick={() => void session.control('shutdown')}>
+        <button type="button" className="btn" disabled={!live} onClick={() => void session.control('shutdown')}>
           Shutdown
         </button>
         <button type="button" className="btn" onClick={() => session.exit()}>
           Exit
         </button>
+        {!live && (
+          <span data-testid="run-no-stream" className="tone-warning">
+            No live stream: commands are disabled.
+          </span>
+        )}
         {control && (
           <span data-testid="run-last-control" className={control.reason || control.accepted === false ? 'tone-alert' : 'tone-muted'}>
             {control.action}
             {control.effect ? `: ${control.effect}` : ''}
-            {control.runMode ? ` → ${control.runMode}` : ''}
+            {/* The run mode an answer carried is shown only while the stream
+                is live: after it, `→ running` would be a stale mode. */}
+            {live && control.runMode ? ` → ${control.runMode}` : ''}
             {control.reason ? ` (${control.reason})` : ''}
           </span>
         )}

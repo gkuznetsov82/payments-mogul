@@ -4,6 +4,10 @@
 **Subject:** `docs/spec/93-web-client-handoff.md` (ADR-0009) is implemented on branch `web-client`.
 **This file is not a spec.** It lists what was delivered and what the specs must now decide. It lives on `web-client`; nothing under `docs/spec/` was changed.
 
+## Addendum, 2026-12-29
+
+The architect review of 2026-12-28 ruled sections 2 to 4 (now in specs 12, 51, 52, 60, 62 and 70 on `main`) and set three follow-ups. `origin/main` at `fab28f5` is merged into `web-client`, and the three follow-ups are delivered. The record, with the open points that remain, is the entry "Web client review follow-ups and handoff 92 absorbed" in `docs/RELEASE-NOTES.md`. The rest of this note is the delivery of 2026-12-28, unchanged.
+
 ## What you are asked to do
 
 1. Review the delivery against the 20 criteria (section 1).

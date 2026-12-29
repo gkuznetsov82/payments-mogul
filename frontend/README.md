@@ -62,5 +62,7 @@ Rules the client keeps:
   from the snapshot.
 - A snapshot field is shown when present and omitted when absent.
 - Payload text is rendered as text, never as markup.
+- While no stream is live, run-strip commands, gate commands, obligation actions and
+  Older are disabled. Exit and Reconnect stay available.
 - The client generates no economic intent. It sends only the control, gate and
   operator-action commands of spec `51`.

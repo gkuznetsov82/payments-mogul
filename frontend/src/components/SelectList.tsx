@@ -1,5 +1,5 @@
 import { memo, useCallback, useId, useLayoutEffect, useRef } from 'react'
-import type { KeyboardEvent } from 'react'
+import type { KeyboardEvent, MutableRefObject } from 'react'
 import type { Tone } from '../types'
 
 export interface ListItem<K extends string | number> {
@@ -18,6 +18,8 @@ interface Props<K extends string | number> {
   placeholder: string
   /** Keep the newest line in view while the operator is at the end (logs). */
   followEnd?: boolean
+  /** Receives the list element, for a section that must move focus to it. */
+  listRef?: MutableRefObject<HTMLDivElement | null>
 }
 
 /** Distance from the end, in px, still read as "at the end": rounding only. */
@@ -47,8 +49,16 @@ const Row = memo(function Row({ id, rowKey, text, tone, selected, onPick }: RowP
  * scroll vertically and overflow horizontally, so long ids are never cut.
  * Row text is rendered as a text node: payload text is never markup.
  */
-export function SelectList<K extends string | number>({ label, items, selectedKey, onSelect, placeholder, followEnd }: Props<K>) {
-  const ref = useRef<HTMLDivElement>(null)
+export function SelectList<K extends string | number>({
+  label,
+  items,
+  selectedKey,
+  onSelect,
+  placeholder,
+  followEnd,
+  listRef,
+}: Props<K>) {
+  const ref = useRef<HTMLDivElement | null>(null)
   const atEnd = useRef(true)
   // Focus stays on the list while the selection moves, so the list names its
   // active row for assistive technology (WAI-ARIA listbox pattern).
@@ -101,7 +111,10 @@ export function SelectList<K extends string | number>({ label, items, selectedKe
 
   return (
     <div
-      ref={ref}
+      ref={(el) => {
+        ref.current = el
+        if (listRef) listRef.current = el
+      }}
       role="listbox"
       aria-label={label}
       aria-activedescendant={selectedIndex >= 0 ? `${baseId}-${selectedIndex}` : undefined}

@@ -1,5 +1,6 @@
 import { fmtCount, fmtSpeed } from '../../format'
 import { useSessionState } from '../../session/context'
+import { commandsEnabled } from '../../session/session'
 import type { Payload } from '../../types'
 import { MalRow } from './MalRow'
 import { AmountField, Block, CountAmountField, CountField, Field, Fields, NoSnapshot, TextField } from './fields'
@@ -35,6 +36,7 @@ export function Summary() {
   const population = 'pops' in snap ? sumCarried(pops, 'pop_count') : null
   const onboarded = 'vendors' in snap ? sumCarried(products, 'onboarded_pop_count') : null
   const tick = state.lastTickSummary
+  const live = commandsEnabled(state)
 
   return (
     <>
@@ -44,8 +46,17 @@ export function Summary() {
           <TextField label="date" record={snap} field="simulation_date" />
           <TextField label="start date" record={snap} field="scenario_start_date_resolved" />
           {/* Mode and speed are the session's, as in the run strip: they also
-              follow control responses and live events between snapshots. */}
-          <Field label="mode">{state.runMode}</Field>
+              follow control responses and live events between snapshots.
+              While no stream is live the mode is the last one this client
+              saw, and is labelled so (handoff 93 review follow-up 1: a stale
+              `running` mode is not presented as live). */}
+          {live ? (
+            <Field label="mode">{state.runMode}</Field>
+          ) : (
+            <Field label="mode (last known, no live stream)" tone="muted">
+              {state.runMode}
+            </Field>
+          )}
           <Field label="speed">{fmtSpeed(state.speed)}</Field>
           <TextField label="currency" record={snap} field="default_currency" />
           <TextField label="generation" record={snap} field="world_generation" />

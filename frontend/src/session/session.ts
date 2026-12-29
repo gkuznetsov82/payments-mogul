@@ -199,6 +199,8 @@ export function olderState(st: SessionState, log: LogId): { enabled: boolean; no
   const info = st.older[log]
   const held = info.fetchedLines ? ` · holding ${info.fetchedLines} older lines` : ''
   if (st.snapshot === null) return { enabled: false, note: `Older disabled: not connected${held}` }
+  // Spec 60 §Web client, Shell: Older is disabled while no stream is live.
+  if (!commandsEnabled(st)) return { enabled: false, note: `Older disabled: no live stream${held}` }
   if (info.busy) return { enabled: false, note: `Older: fetching…${held}` }
   if (st.logs[log].length >= st.lineCap) {
     return { enabled: false, note: `Older disabled: line cap ${st.lineCap} reached · Live returns to the window${held}` }
@@ -210,6 +212,16 @@ export function olderState(st: SessionState, log: LogId): { enabled: boolean; no
     return { enabled: false, note: `Older disabled: the server retains nothing before tick ${retained}${held}` }
   }
   return { enabled: true, note: `Older fetches ticks ${Math.max(0, oldest - st.historyTicks)}–${oldest - 1}${held}` }
+}
+
+/**
+ * Commands are sent only while the stream is live (spec 60 §Web client,
+ * Shell; spec 12 §Web client): run-strip commands, gate commands, obligation
+ * actions and Older. After Exit, between retries and while offline they are
+ * disabled; Exit and Reconnect stay available.
+ */
+export function commandsEnabled(st: Pick<SessionState, 'conn'>): boolean {
+  return st.conn === 'live'
 }
 
 /** Reconnect is offered whenever no stream is live and no attempt is running
@@ -282,6 +294,10 @@ export class Session {
   private emptyLookBackFrom: Record<LogId, number | null> = { pipeline: null, books: null, accounts: null, logs: null }
   /** A Next Day this client asked for whose tick has not opened yet. */
   private nextDayPending = false
+
+  /** One-shot request to move keyboard focus, set by a successful
+   *  drill-through and taken by the section that owns the target. */
+  private focusRequest: 'obligations' | null = null
 
   private refreshInFlight: Promise<void> | null = null
   private refreshAgain = false
@@ -460,6 +476,8 @@ export class Session {
     this.s.older = freshOlder()
     this.emptyLookBackFrom = { pipeline: null, books: null, accounts: null, logs: null }
     this.nextDayPending = false
+    // The obligation a drill-through selected is gone with its world.
+    this.focusRequest = null
     this.s.messages = []
     this.dirtyMessages = true
     this.s.snapshot = null
@@ -1182,6 +1200,10 @@ export class Session {
       }
     }
     this.s.conn = 'live'
+    // The answer to a control sent on an earlier stream describes a world
+    // that may have been replaced or paused since (spec 60 §Web client,
+    // Shell: no stale run mode). The new stream starts with none.
+    this.s.lastControl = null
     this.s.banner = null
     this.s.reconnectAt = null
     // The phase held from before the stream was lost belongs to another
@@ -1448,8 +1470,17 @@ export class Session {
     this.changed()
   }
 
+  /** The buttons are disabled while no stream is live; this is the same rule
+   *  for a caller that is not a button. Nothing is sent. */
+  private refuseWithoutStream(what: string): boolean {
+    if (commandsEnabled(this.s)) return false
+    this.notice(`${what} not sent: no live stream. Reconnect first.`, 'warning')
+    return true
+  }
+
   /** Pause, Resume, Next Day, Reload, Shutdown: POST /control/<action>. */
   async control(action: ControlAction): Promise<void> {
+    if (this.refuseWithoutStream(action)) return
     // Set before the request: the tick's events can arrive before its answer.
     if (action === 'next_day') this.nextDayPending = true
     try {
@@ -1467,6 +1498,7 @@ export class Session {
 
   /** Speed 1× / 2× / 3×: POST /control/speed. */
   async setSpeed(multiplier: number): Promise<void> {
+    if (this.refuseWithoutStream('speed')) return
     try {
       const { status, body } = await this.postJson('/control/speed', { multiplier })
       if (typeof body.speed_multiplier === 'number') this.s.speed = body.speed_multiplier
@@ -1479,6 +1511,7 @@ export class Session {
   /** A gate command for one product (spec 51 §Agent controls): POST /command.
    *  `DisableTx` / `EnableTx` also name one counterparty. */
   async command(type: GateCommand, vendorId: string, productId: string, counterpartyId?: string): Promise<void> {
+    if (this.refuseWithoutStream(type)) return
     const body: Payload = {
       command_id: newCommandId(),
       command_type: type,
@@ -1510,6 +1543,7 @@ export class Session {
    * can be shared by several open invoices, an `invoice_id` cannot.
    */
   async obligationAction(action: ObligationAction, invoiceId: string): Promise<void> {
+    if (this.refuseWithoutStream(action)) return
     try {
       const { status, body } = await this.postJson(`/actions/${action}`, {
         entity_type: 'invoice',
@@ -1523,7 +1557,9 @@ export class Session {
       this.notice(`${action} failed: ${errText(err)}`, 'alert')
     }
     this.changed()
-    await this.refreshSnapshot()
+    // The stream may have gone while the request was in flight (Exit, a lost
+    // stream): then nothing more is sent, and the next connect reads the snapshot.
+    if (commandsEnabled(this.s)) await this.refreshSnapshot()
   }
 
   // ---- client-local view state
@@ -1534,6 +1570,10 @@ export class Session {
 
   setSection(section: SectionId): void {
     if (this.s.ui.section === section) return
+    // A focus request belongs to the drill-through that made it. Once the
+    // operator switches section it is spent: opening Obligations later by
+    // its tab or key must not take keyboard focus.
+    this.focusRequest = null
     this.s.ui = { ...this.s.ui, section }
     this.changed()
     this.flush()
@@ -1559,6 +1599,13 @@ export class Session {
     this.s.ui = { ...this.s.ui, selected: { ...this.s.ui.selected, [list]: id } }
     this.changed()
     this.flush()
+  }
+
+  /** Take a pending focus request for `target`. True once per request. */
+  consumeFocus(target: 'obligations'): boolean {
+    if (this.focusRequest !== target) return false
+    this.focusRequest = null
+    return true
   }
 
   /** Mark one message read. Client-local: nothing is sent (spec 60 View F). */
@@ -1611,6 +1658,9 @@ export class Session {
       scope,
       selected: { ...this.s.ui.selected, obligation: target.invoice_id },
     }
+    // Spec 60 §Web client, Sections: a successful drill-through moves
+    // keyboard focus to the Obligations list.
+    this.focusRequest = 'obligations'
     this.changed()
     this.flush()
     return true

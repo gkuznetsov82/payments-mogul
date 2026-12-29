@@ -1,4 +1,4 @@
-import { useMemo } from 'react'
+import { useEffect, useMemo, useRef } from 'react'
 import { DetailPane } from '../components/DetailPane'
 import type { DetailSection } from '../components/DetailPane'
 import { ScopeSelect } from '../components/ScopeSelect'
@@ -9,6 +9,7 @@ import { SCOPE_NONE, agentOptions, resolveScope } from '../scope'
 import { useScope } from '../useScope'
 import type { Option } from '../scope'
 import { useSession, useSessionState } from '../session/context'
+import { commandsEnabled } from '../session/session'
 import type { ObligationAction } from '../session/session'
 import type { Obligation, Payload, Tone } from '../types'
 
@@ -130,7 +131,22 @@ export function Obligations() {
   // advisement exposes no payment action.
   const nonPayable = selected !== undefined && selected.payable === false
   const settled = selected !== undefined && statusOf(selected) === 'paid'
-  const actionable = selected !== undefined && !nonPayable && !settled
+  // Spec 60 §Web client, Shell: obligation actions are disabled while no
+  // stream is live.
+  const live = commandsEnabled(state)
+  const actionable = live && selected !== undefined && !nonPayable && !settled
+
+  // Spec 60 §Web client, Sections: a successful drill-through from Messages
+  // moves keyboard focus to this list. The request is taken once, so opening
+  // the section by key or tab, or returning to it, never moves focus. There
+  // is no dependency list: the request is looked for after every render, so
+  // a drill-through to the row that is already selected is honoured too and
+  // no request is left pending for a later visit. The list element is always
+  // rendered, also when the scope shows no row.
+  const listRef = useRef<HTMLDivElement | null>(null)
+  useEffect(() => {
+    if (session.consumeFocus('obligations')) listRef.current?.focus()
+  })
 
   let record: Payload | null = null
   let sections: DetailSection[] | undefined
@@ -142,7 +158,8 @@ export function Obligations() {
   }
 
   let hint: string
-  if (!selected) hint = 'Select an obligation to enable the actions.'
+  if (!live) hint = 'No live stream: actions are disabled. Reconnect first.'
+  else if (!selected) hint = 'Select an obligation to enable the actions.'
   else if (settled) hint = `${selected.invoice_id} is paid: no action remains.`
   else hint = `Actions apply to ${selected.invoice_id}.`
 
@@ -210,6 +227,7 @@ export function Obligations() {
           selectedKey={selected ? selected.invoice_id : null}
           onSelect={(id) => session.select('obligation', id)}
           placeholder={placeholder}
+          listRef={listRef}
         />
         <DetailPane
           label="Obligations detail"
