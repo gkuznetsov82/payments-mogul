@@ -135,9 +135,13 @@ function closedNote(closed: ClosedObligations, live: boolean): string {
     parts.push('Reading closed obligations from retained history…')
   }
   if (closed.retainedFromTick !== null) {
+    // The rule is the invoice event's tick, not the tick of the close: a paid
+    // resolution with no retained invoice event makes no row (spec 60
+    // Obligations).
     parts.push(
       `Closed obligations are read from retained history, which starts at tick ${fmtCount(closed.retainedFromTick)}. ` +
-        'Obligations closed before that are not shown.',
+        'A closed obligation is shown while its invoice event is retained; ' +
+        'one invoiced before that tick is not shown, even if it closed later.',
     )
   } else if (closed.status === 'ok') {
     parts.push('Closed obligations are read from retained history, which holds no event yet.')
@@ -338,7 +342,7 @@ export function Obligations() {
           the snapshot{closedState.records.length ? '; closed rows are as last read' : ''}.
         </p>
       )}
-      <div className="grid min-h-0 flex-1 grid-rows-[minmax(0,3fr)_minmax(0,2fr)] gap-2">
+      <div className="grid min-h-0 flex-1 grid-rows-[minmax(8rem,3fr)_minmax(6rem,2fr)] gap-2">
         <SelectList
           label="Obligations"
           items={items}

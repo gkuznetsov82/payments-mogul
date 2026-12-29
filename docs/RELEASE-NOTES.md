@@ -6,6 +6,147 @@ a stage is not delivered while any audit check fails.
 
 ---
 
+## Web client filters, closed obligations, World layout and in-app links (handoff 94)
+
+**Handoff:** `docs/spec/94-web-client-filters-handoff.md` (spec 60 §Web client filters and
+World layout, §In-app links, §Web client, §Selected-row detail, §TUI history window; spec 51
+§Event history query; spec 52 §Event history, §Snapshot additions; spec 12 §Web client;
+spec 70 §Web client).
+**Delivered:** 2026-12-29 on branch `web-client`, not merged to `main`. Files: `frontend/`
+only. `client/` (the TUI), `engine/`, `configs/`, `tests/` and `docs/spec/` are unchanged. No
+API route or response field was added.
+
+### What changed
+
+- **Filters** (`frontend/src/filters.ts`, `components/FilterBar.tsx`). Books / Movements,
+  Accounts / Movements, Pipeline, Obligations, Messages and Logs each have a filter bar
+  above the list: the selectors spec 60 lists for that view, tick from / tick to, a text
+  box and Clear filters. A filter hides rows of what the view already holds, Older blocks
+  included. It sends no request, changes no held row and no snapshot total. Options are
+  `All`, then the values the held rows and the snapshot carry. Filter values live in the
+  session: they survive a section switch and are cleared by a world reset.
+- **Closed obligations.** Obligations has an Open / Closed / All switch. Open rows are
+  `obligations[]`, as before. Closed rows are rebuilt from retained history: one paged
+  `GET /history/events` for `invoice_transaction_event` and `settlement_resolution_event`,
+  applied in `seq` order, keeping the latest invoice payload and the latest resolution per
+  `invoice_id`. An invoice is closed when it is not in `obligations[]`, its invoice event
+  is retained, and either that event is not payable or a later resolution is `paid`. A
+  closed row is never held and has no payment action. The list has a status column. The
+  view states the tick retention starts from, and says so when the read failed; open rows
+  stay visible then.
+- **Web World** has Summary, Agents and Pops. On Agents a product row is selectable; the
+  selected product opens a gate panel that names it: the two flags, Open / Close
+  Onboarding, Open / Close Transacting, the disabled counterparties, a counterparty
+  selector and Disable Tx / Enable Tx. No product is selected at first, so no gate
+  command can be sent without choosing one. `MAL` has no product rows and no panel. The
+  panel sits beside the product list from 1024 px of width and under the selected product
+  below that. `frontend/src/sections/world/Controls.tsx` and the scope keys
+  `controlTarget` / `controlCounterparty` are retired.
+- **In-app links** (`components/IdLink.tsx`, the `open*` methods of the session). A
+  Ledgers product heading or ledger row opens Books / Movements filtered by that line; a
+  Balances product heading or container row opens Accounts / Movements filtered by
+  product, container, holder and claim. World party and product ids open the matching
+  World view. A selected product jumps to Pipeline, Books / Ledgers and Accounts /
+  Balances. Party, product and invoice ids in the detail panes of Pipeline, Books /
+  Movements, Accounts / Movements, Obligations and Messages are links. A link resets the
+  other filters of its destination and moves keyboard focus to the destination list or
+  pane. An id the snapshot does not carry leaves the operator where they are and says so.
+- **Drill-through** from a message, and an invoice link, also match a closed retained
+  obligation: Obligations moves to Closed (or stays on All) and selects the row.
+
+### Decisions where the specs are silent
+
+Recorded so the spec agent can confirm or change each.
+
+- **Two more triggers for the closed-obligation read.** Spec 60 names connect, reconnect
+  and selecting Closed or All. The read also runs after each stream `state_snapshot`
+  while Closed or All is shown, so an invoice that has just left `obligations[]` shows as
+  closed and does not vanish from All. It also runs when an invoice link or a
+  drill-through does not find its invoice among the held rows. It is never sent without a
+  live stream; a read in flight when the stream ends is dropped.
+- **Clear filters and the switches.** Clear filters resets the filters of spec 60 §Filter
+  rules. In Obligations it leaves Status, Agent, Role and Queue as they are. In Messages
+  it also resets severity, agent and unread.
+- **"No product is selected when the sub-tab opens."** The selection starts empty, is kept
+  when the operator leaves World and returns, like every other scope, and is cleared by a
+  vendor change and a world reset. The product heading does not toggle off.
+- **The clock stamp** at the start of a list line is not searched by the text box. It is
+  the client's clock, and searching it would match lines by time of day.
+- **Tick range on Logs.** The rule reads the payload `tick_id`, so `command_ack`,
+  `speed_changed` and client notices are hidden once a bound is set.
+- **Which detail-pane fields are links** is decided by field name on top-level text
+  values: party for `agent_id`, `vendor_id`, `pop_id`, `mal_id` and their `*_` forms and
+  `counterparty_id`; product for `*product_id`; invoice for `*invoice_id`. A holder id
+  resolves as a party or a product.
+- **Whole-row links.** A ledger or container row is one button, so the Ledgers and
+  Balances lists are no longer tables and their text cannot be selected for copying
+  there. Paths and refs stay copyable from the Movements detail pane.
+- **A row that names no holder, with Balances scoped to one Pop,** links with holder set
+  to that Pop, as spec 60 states. The holder filter then hides every transfer that carries
+  no holder field, so the list can be empty.
+- **A message that names only a settlement demand** matches an open invoice of that demand
+  first, then the closed retained invoice of that demand issued last.
+- **A product id carried by two vendors.** `openProduct` opens the first vendor in sort
+  order. No validation rule makes product ids unique across vendors.
+- **A closed non-payable row** keeps the three action buttons, disabled, with the reason.
+  An open non-payable row still shows no payment action.
+- **Overdue** applies to closed rows as written: a paid invoice whose due date has passed
+  matches `overdue`.
+- **A payable invoice that left `obligations[]` with no retained paid resolution** is
+  neither open nor closed and is listed nowhere.
+- **Options beyond the listed values.** The Logs event filter also offers lifecycle event
+  names a held line carries. The Messages agent filter lists snapshot parties first, then
+  any agent only a held message names.
+
+Further points the review raised that the specs do not decide:
+
+- **Between a snapshot and the read that follows it,** an invoice paid in that tick is in
+  neither list under Closed or All for the length of one request.
+- **No invoice link on Accounts / Movements.** A payment transfer names its invoice only
+  in `trigger_id`, which the field-name rule does not treat as an invoice id.
+- **Keys `1`–`7` and `Shift+Left` / `Shift+Right`** are ignored while a filter text or
+  tick box has focus, as they are for a selector, because they are text editing there.
+- **A filter change that brings most of a full 2000-line list back** takes about a
+  quarter of a second on the test machine. Narrowing takes under 30 ms. The cost is
+  bounded by the line cap.
+- **Dismiss on the link notice** removes the focused button, so keyboard focus returns to
+  the page.
+
+### Agency Boundary Audit (ADR-0003)
+
+| # | Check | Result | Evidence |
+|---|---|---|---|
+| 1 | **Static boundary**: no pipeline module contains intent-generation behavior rules. | Pass | Only `frontend/` changed. |
+| 2 | **Contract**: Pop contract sections remain the sole authority for intent generation. | Pass | No engine file changed. The client still emits no `Onboard`, `Load`, `Spend`, `Return` or `Withdraw`. |
+| 3 | **Config**: behavior-generation knobs sit under Pop config; pipeline config carries no behavior coefficients. | Pass | No config changed. Filters and links are client-local view state. |
+| 4 | **Test**: tests demonstrate Pop-originated intent generation and pipeline non-generation. | Pass | Engine suites unchanged. Frontend tests assert that a filter change, a link and Clear filters send no request, and that the only new request is a read: `GET /history/events` for the two closed-obligation event names. |
+| 5 | **Regression**: no new event implies pipeline-authored economic intent creation. | Pass | No event, snapshot field, route or response field added or changed. |
+
+Results at delivery (2026-12-29, Node 22.24, Python 3.13):
+
+- Frontend: `npm test` 1221 passed in 24 files; `tsc -b` and `eslint .` clean;
+  `npm run build` succeeds.
+- Python without `tests/test_tui.py`: 750 passed. No Python file changed.
+- The built page was driven in headless Chromium against the default world. An
+  independent script computed, from `GET /history/events` and `GET /snapshot`, what
+  each filter value and the Open / Closed / All switch should show, and compared it
+  with the page: no mismatch. No request was made while a filter changed. Links were
+  followed by mouse and by keyboard. No console error.
+- Review: each piece was reviewed against its criteria by an independent pass, and the
+  whole delivery by a four-part audit whose findings were each verified. Seven defects
+  were confirmed and fixed with tests:
+  - A link or drill-through under Open could match a closed row the server had since
+    pruned, then lose it without a word.
+  - A late answer of the closed read could pull the operator back to Obligations after
+    they had moved on.
+  - A multi-page read kept asking for its remaining pages after Exit or a lost stream.
+  - The retention note described the rule wrongly.
+  - Below about 800×600 the list ran under the detail pane once the filter bar wrapped.
+  - A focused disabled-counterparty link lost keyboard focus when the list changed.
+  - One clause of the Messages text filter had no test.
+
+---
+
 ## Web client review follow-ups and handoff 92 absorbed (handoff 93)
 
 **Handoff:** `docs/spec/93-web-client-handoff.md` §Review follow-ups (2026-12-28); spec 12

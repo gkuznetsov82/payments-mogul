@@ -89,7 +89,7 @@ export function LogSection({ log, label, filterView, focusTarget, links }: Props
           Filters show {shown.length} of {entries.length} held lines. Totals are not affected.
         </p>
       )}
-      <div className="grid min-h-0 flex-1 grid-rows-[minmax(0,3fr)_minmax(0,2fr)] gap-2">
+      <div className="grid min-h-0 flex-1 grid-rows-[minmax(8rem,3fr)_minmax(6rem,2fr)] gap-2">
         <SelectList
           label={label}
           items={items}

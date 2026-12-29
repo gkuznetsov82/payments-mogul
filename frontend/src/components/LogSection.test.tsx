@@ -247,6 +247,29 @@ describe('LogSection: selection and the detail pane (criterion 14)', () => {
   })
 })
 
+describe('LogSection: the list / detail grid (handoff 94 criterion 7, LAY-1)', () => {
+  beforeEach(() => MockEventSource.reset())
+
+  // jsdom has no layout, so this pins the classes the layout depends on. Each
+  // grid track has a real minimum, no smaller than the minimum height of the
+  // element in it (`min-h-32` = 8rem, `min-h-24` = 6rem). With `minmax(0, …)`
+  // a wrapped filter bar left the tracks less room than those minimums, and
+  // the list ran under the detail pane. Now the section scrolls instead.
+  it.each<LogId>(['pipeline', 'books', 'accounts', 'logs'])('%s: both tracks carry the minimum of what they hold', async (log) => {
+    const server = createServer()
+    const { session } = await connect(server)
+    renderLog(session, log)
+    const grid = list().parentElement as HTMLElement
+    expect(pane().parentElement).toBe(grid)
+    expect(Array.from(grid.children)).toEqual([list(), pane()])
+    expect(grid).toHaveClass('grid', 'grid-rows-[minmax(8rem,3fr)_minmax(6rem,2fr)]')
+    expect(grid.className).not.toContain('minmax(0,')
+    expect(list()).toHaveClass('min-h-32', 'overflow-auto')
+    expect(pane()).toHaveClass('min-h-24', 'overflow-auto')
+    session.stop()
+  })
+})
+
 describe('LogSection: Older / Live and the window (criterion 13)', () => {
   beforeEach(() => MockEventSource.reset())
 

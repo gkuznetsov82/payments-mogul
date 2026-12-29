@@ -160,11 +160,20 @@ export function DisabledCounterpartiesField({ record }: { record: Rec }) {
   const value = record && 'disabled_counterparties' in record ? record.disabled_counterparties : undefined
   if (!Array.isArray(value)) return null
   const ids = value.map(String)
+  // Keyed by the id and its order among equal ids, not by position: a tick
+  // that adds a party sorting earlier must not rebuild the later links, or a
+  // focused one drops keyboard focus to the page (spec 60 §In-app links).
+  const seen = new Map<string, number>()
+  const keys = ids.map((id) => {
+    const nth = seen.get(id) ?? 0
+    seen.set(id, nth + 1)
+    return `${id}#${nth}`
+  })
   return (
     <Field label="tx disabled for" tone={ids.length ? 'alert' : 'muted'}>
       {ids.length
         ? ids.map((id, index) => (
-            <Fragment key={`${id}#${index}`}>
+            <Fragment key={keys[index]}>
               {index > 0 && ', '}
               {/* A plain link button, not IdLink: the id keeps the alert tone. */}
               <button type="button" className="link tone-alert" data-link-kind="party" onClick={() => session.openParty(id)}>

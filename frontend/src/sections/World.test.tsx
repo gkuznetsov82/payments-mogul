@@ -6,7 +6,7 @@
 
 import { render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { beforeEach, describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import App from '../App'
 import { filterKey, filterKeys } from '../filters'
 import { SCOPE_ALL, SCOPE_NONE } from '../scope'
@@ -1608,6 +1608,51 @@ describe('World in-app links', () => {
     expect(select('Pop').value).toBe('pop_b')
     expect(block('Pop pop_b')).toBeInTheDocument()
     expect(panel('Pops')).toHaveFocus()
+    session.stop()
+  })
+
+  it('keeps keyboard focus on a disabled-counterparty link when a tick adds a party that sorts before it', async () => {
+    // FOC-1. The links are keyed by id, not by position: a snapshot that
+    // inserts an earlier id must not rebuild the link the operator is on.
+    const snapshot = makeSnapshot()
+    snapshot.vendors!.v_issuer.products!.p_card.disabled_counterparties = ['pop_a', 'v_scheme']
+    const { session, es, user } = await mountApp(snapshot)
+    await openTab(user, 'Agents')
+    await pick(user, CARD)
+    const focused = link(block('Gate panel p_card'), 'v_scheme')
+    focused.focus()
+    expect(focused).toHaveFocus()
+
+    const next = makeSnapshot({ tick_id: 6, last_event_seq: 1 })
+    next.vendors!.v_issuer.products!.p_card.disabled_counterparties = ['pop_a', 'v_acquirer', 'v_scheme']
+    es.emit({ event: 'state_snapshot', data: next, seq: 2 })
+    await settle()
+
+    const gates = block('Gate panel p_card')
+    expect(field(gates, 'tx disabled for')).toBe('pop_a, v_acquirer, v_scheme')
+    // The same element, still in the page, still focused: not a rebuilt one
+    // with focus dropped to the page.
+    expect(focused).toBeInTheDocument()
+    expect(link(gates, 'v_scheme')).toBe(focused)
+    expect(focused).toHaveFocus()
+    expect(document.body).not.toHaveFocus()
+    // Enter still activates it.
+    await user.keyboard('{Enter}')
+    await settle()
+    expect(session.getState().ui.scope.worldAgent).toBe('v_scheme')
+
+    // The same id twice: each link has a key of its own (the id and its order
+    // among equal ids), so React reports no duplicate key.
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const twice = makeSnapshot({ tick_id: 7, last_event_seq: 2 })
+    twice.vendors!.v_issuer.products!.p_card.disabled_counterparties = ['pop_a', 'pop_a', 'v_scheme']
+    es.emit({ event: 'state_snapshot', data: twice, seq: 3 })
+    await settle()
+    await user.selectOptions(select('Agent'), 'v_issuer')
+    await settle()
+    expect(field(block('Product p_card'), 'tx disabled for')).toBe('pop_a, pop_a, v_scheme')
+    expect(within(block('Product p_card')).getAllByRole('button', { name: 'pop_a' })).toHaveLength(2)
+    expect(errors).not.toHaveBeenCalled()
     session.stop()
   })
 

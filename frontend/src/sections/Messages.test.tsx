@@ -1007,6 +1007,68 @@ describe('Messages section: filters, closed drill-through and links (handoff 94)
     end(session)
   })
 
+  it('filters by text on the visible line: tokens no searched payload field carries', async () => {
+    // Spec 60 Filter rules: the text box matches the row's visible line as
+    // well as the payload ids named for the view. Each token below is on the
+    // line only: `agent_id`, `severity`, `tick_id` and `simulation_date` are
+    // not text fields of Messages, and the tags are the line's own.
+    const { session } = await mountFive()
+    expect(rowTexts()[2]).toBe(
+      'critical · advisement_unmapped · agent=v_scheme · entity=- · T5 [2030-03-06] · id=m_plain · unsolicited advisement with no mapping',
+    )
+    const cases: [string, string[]][] = [
+      // The agent tag; the match ignores case.
+      ['agent=v_scheme', ['m_plain', 'm_overdue_2']],
+      ['AGENT=V_ISS', ['m_overdue', 'm_held']],
+      // A message that names no agent shows `agent=-`.
+      ['agent=-', ['m_bare']],
+      // The entity tag of an uncorrelated message.
+      ['entity=-', ['m_plain', 'm_bare']],
+      // The entity tag shows the invoice when a message carries both ids, so
+      // the demand's tag is on one line though two payloads name the demand.
+      ['entity=sd_clearing', ['m_held']],
+      // The tick tag and the date beside it.
+      ['t4 [2030-03-06]', ['m_held']],
+      ['· T3 ', ['m_overdue']],
+      // The severity column.
+      ['critical · ', ['m_plain', 'm_overdue_2']],
+      // The separator between the id tag and the body.
+      ['id=m_held · autopay', ['m_held']],
+      // No line says `(read)` yet.
+      ['(read)', []],
+      ['', ALL_FIVE],
+    ]
+    for (const [text, expected] of cases) {
+      type(textBox(), text)
+      await waitFor(() => expect(ids()).toEqual(expected))
+    }
+    // `(read)` is client-local and written on the line alone: no payload
+    // field carries it.
+    await clickRow(/id=m_held/)
+    await userEvent.click(markRead())
+    await waitFor(() => expect(rowTexts()[1]).toContain('(read)'))
+    type(textBox(), '(READ)')
+    await waitFor(() => expect(ids()).toEqual(['m_held']))
+    expect(session.getState().messages.find((entry) => entry.message.message_id === 'm_held')?.message.read).toBe(true)
+    type(textBox(), '')
+    await waitFor(() => expect(ids()).toEqual(ALL_FIVE))
+    end(session)
+  })
+
+  it('gives the list and the detail pane grid tracks with real minimums, so neither runs under the other', async () => {
+    // LAY-1. jsdom has no layout: this pins the classes. The track minimums
+    // are those of the list (`min-h-32` = 8rem) and the pane (`min-h-24` =
+    // 6rem); the same grid as LogSection and Obligations.
+    const { session } = await mountFive()
+    const grid = list().parentElement as HTMLElement
+    expect(Array.from(grid.children)).toEqual([list(), detail()])
+    expect(grid).toHaveClass('grid', 'grid-rows-[minmax(8rem,3fr)_minmax(6rem,2fr)]')
+    expect(grid.className).not.toContain('minmax(0,')
+    expect(list()).toHaveClass('min-h-32', 'overflow-auto')
+    expect(detail()).toHaveClass('min-h-24', 'overflow-auto')
+    end(session)
+  })
+
   it('combines the filters and resets all of them with Clear filters', async () => {
     const { session, es } = await mountFive()
     expect(clear()).toBeDisabled()

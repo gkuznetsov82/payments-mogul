@@ -1385,7 +1385,9 @@ describe('Obligations section: status switch, filters and links (handoff 94)', (
     await choose('Status', 'closed')
     await waitFor(() => expect(rowIds()).toEqual(CLOSED_IDS))
     expect(closedNote()).toHaveTextContent(
-      'Closed obligations are read from retained history, which starts at tick 2. Obligations closed before that are not shown.',
+      'Closed obligations are read from retained history, which starts at tick 2. ' +
+        'A closed obligation is shown while its invoice event is retained; ' +
+        'one invoiced before that tick is not shown, even if it closed later.',
     )
     // The server has pruned: the next read says so.
     server.retainedFrom = 4
@@ -1394,6 +1396,65 @@ describe('Obligations section: status switch, filters and links (handoff 94)', (
     expect(closedNote()).not.toHaveTextContent('Reading closed obligations')
     await choose('Status', 'open')
     expect(screen.queryByTestId('obligations-closed-note')).toBeNull()
+    session.stop()
+  })
+
+  it('states the invoice-event rule: an obligation invoiced before retention and closed after it has no row', async () => {
+    // OBL-2. Retention starts at tick 4. `inv_early` was invoiced before that
+    // (its invoice event is gone) and paid at tick 5, inside retention: the
+    // rule is the invoice event, not the tick of the close.
+    const { server, session } = await mount94({
+      snapshot: fixture94({ last_event_seq: 3, obligations: [ob('inv_open', 'v_issuer', 'v_scheme')] }),
+      records: [
+        invoice(1, 4, 'inv_kept', 'v_issuer', 'v_scheme', { invoice_issue_date: '2030-03-04' }),
+        resolution(2, 5, 'inv_kept', 'paid'),
+        resolution(3, 5, 'inv_early', 'paid'),
+      ],
+      before: (s) => {
+        s.retainedFrom = 4
+      },
+    })
+    await choose('Status', 'all')
+    await waitFor(() => expect(rowIds()).toEqual(['inv_kept', 'inv_open']))
+    // The paid resolution was served at tick 5, after the retained-from tick;
+    // it makes no row under any party scope.
+    expect(server.records.filter((r) => r.data.invoice_id === 'inv_early').map((r) => [r.event, r.tick_id])).toEqual([
+      ['settlement_resolution_event', 5],
+    ])
+    expect(session.getState().closed.status).toBe('ok')
+    expect(session.getState().closed.retainedFromTick).toBe(4)
+    for (const [agent, role] of [
+      ['v_issuer', 'creditor'],
+      ['v_issuer', 'debtor'],
+      ['v_scheme', 'creditor'],
+      ['v_scheme', 'debtor'],
+    ]) {
+      await choose('Agent', agent)
+      await choose('Role', role)
+      expect(rowIds()).not.toContain('inv_early')
+    }
+    expect(list()).not.toHaveTextContent('inv_early')
+    // The note names the tick and the rule that was applied.
+    const note = closedNote().textContent ?? ''
+    expect(note).toContain('which starts at tick 4.')
+    expect(note).toContain('A closed obligation is shown while its invoice event is retained')
+    expect(note).toContain('one invoiced before that tick is not shown, even if it closed later.')
+    // The retired sentence named the tick of the close, which is not the rule.
+    expect(note).not.toContain('closed before that')
+    session.stop()
+  })
+
+  it('gives the list and the detail pane grid tracks with real minimums, so neither runs under the other', async () => {
+    // LAY-1. jsdom has no layout: this pins the classes. The track minimums
+    // are those of the list (`min-h-32` = 8rem) and the pane (`min-h-24` =
+    // 6rem); the same grid as LogSection and Messages.
+    const { session } = await mount94()
+    const grid = list().parentElement as HTMLElement
+    expect(Array.from(grid.children)).toEqual([list(), pane()])
+    expect(grid).toHaveClass('grid', 'grid-rows-[minmax(8rem,3fr)_minmax(6rem,2fr)]')
+    expect(grid.className).not.toContain('minmax(0,')
+    expect(list()).toHaveClass('min-h-32', 'overflow-auto')
+    expect(pane()).toHaveClass('min-h-24', 'overflow-auto')
     session.stop()
   })
 

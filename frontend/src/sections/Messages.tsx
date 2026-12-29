@@ -211,7 +211,7 @@ export function Messages() {
         {fmtCount(state.historyTicks)} ticks). The list holds at most {fmtCount(state.lineCap)} messages, oldest dropped
         first. Mark read stays in this browser. Payment actions are in Obligations.
       </p>
-      <div className="grid min-h-0 flex-1 grid-rows-[minmax(0,3fr)_minmax(0,2fr)] gap-2">
+      <div className="grid min-h-0 flex-1 grid-rows-[minmax(8rem,3fr)_minmax(6rem,2fr)] gap-2">
         <SelectList
           label="Messages"
           items={items}

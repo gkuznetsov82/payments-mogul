@@ -377,10 +377,11 @@ client/
   tui.py            # Textual TUI client (MogulApp): sections and sub-tabs, bounded window, fill on connect from GET /history/events joined to the stream by seq, Older / Live, obligations and totals from the snapshot. After ADR-0009, new TUI features are disabled unless they are world-level controls
   widgets.py        # SelectableRichLog: line cursor, click / keyboard selection, copy, drop_oldest (window), move_tail_to_front (Older blocks)
 frontend/           # React + Tailwind simulation UI (ADR-0009, handoff 93). `npm run build` writes `frontend/dist` (git-ignored, Vite base `/ui/`); `npm test` runs Vitest
-  src/session/session.ts  # Session: GET /snapshot, fill from GET /history/events, SSE /events, join by `seq` (single check in `applyEnvelope`), reconnect policy, window and line cap, Older / Live, commands. State is the latest snapshot; nothing is accumulated from events
+  src/session/session.ts  # Session: GET /snapshot, fill from GET /history/events, SSE /events, join by `seq` (single check in `applyEnvelope`), reconnect policy, window and line cap, Older / Live, commands. State is the latest snapshot; nothing is accumulated from events. Handoff 94 (branch `web-client`): closed obligations read from retained history (`readClosedObligations`, `closedObligations`), in-app navigation (`open*`, one-shot focus requests), filter values in `ui.scope`
   src/format.ts, scope.ts, useScope.tsx, nav.ts  # event lines and detail text; selector options built from the snapshot; sections (keys 1–7) and sub-tabs
-  src/components/         # RunStrip, LifecycleBanner (Reconnect), SelectList, DetailPane, LogSection (windowed list + Older / Live)
-  src/sections/           # World (Summary, Agents, Pops, Controls), Pipeline, Books, Accounts, Obligations, Messages, Logs
+  src/filters.ts          # handoff 94: the filter rules of every view (`FILTER_VIEWS`, `matchRow`, options from held rows and the snapshot) and which detail-pane fields are links (`linkKindOf`)
+  src/components/         # RunStrip, LifecycleBanner (Reconnect), SelectList, DetailPane, LogSection (windowed list + Older / Live + filters), FilterBar, IdLink (in-app link)
+  src/sections/           # World (Summary, Agents with the gate panel of the selected product, Pops), Pipeline, Books, Accounts, Obligations (Open / Closed / All), Messages, Logs
   src/test/harness.ts     # mocked fetch and EventSource for the frontend tests
 docs/
   RELEASE-NOTES.md  # per-stage notes incl. Agency Boundary Audit (ADR-0003)

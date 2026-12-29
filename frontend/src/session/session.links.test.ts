@@ -28,6 +28,7 @@ import {
   resolutionRec,
   settle,
 } from '../test/harness'
+import type { MockServer } from '../test/harness'
 import type { FocusTarget, HistoryRecord, Payload, SessionState } from '../types'
 
 const notices = (session: Session): string[] =>
@@ -858,6 +859,337 @@ describe('invoice links and the Messages drill-through', () => {
     expect(session.getState().linkNotice).toBe('message m-none: no obligation matches (no correlation id)')
     expect(session.getState().ui.section).toBe('messages')
     expect(takeFocus(session)).toBeNull()
+    session.stop()
+  })
+})
+
+describe('a closed row held while Open is shown is read again before the link navigates', () => {
+  // Spec 60 §Web client filters and World layout, Obligations: closed rows
+  // outside retention are not shown. Under Open the closed rows held are those
+  // of the connect read, however old. §Web client, Sections: when no matching
+  // obligation is found, the page stays in Messages and says so.
+
+  /** The server now retains ticks `from` and later, and the world moved on
+   *  one tick. Under Open no read follows the snapshot. */
+  async function pruneBelow(server: MockServer, es: MockEventSource, from: number): Promise<void> {
+    server.records = server.records.filter((r) => r.tick_id >= from)
+    server.snapshot = makeSnapshot({ tick_id: 6, last_event_seq: 12 })
+    es.emit({ event: 'tick_committed', data: { tick_id: 6, inter_tick_wait_ms: 0 }, seq: 12 })
+    es.emit({ event: 'state_snapshot', data: server.snapshot, seq: 13 })
+    await settle()
+  }
+
+  it('still retained: nothing moves while the read is in flight, then the row is selected, for one read', async () => {
+    const { server, session } = await scene()
+    session.setSection('messages')
+    expect(obligationStatus(session.getState())).toBe('open')
+    expect(closedObligations(session.getState()).map((o) => o.invoice_id)).toContain('inv_c3')
+    const held = holdClosedReads(server)
+    const calls = server.calls.length
+
+    const going = session.openInvoice('inv_c3')
+    await settle()
+    // The row is of the connect read: the link waits for what the server
+    // retains now.
+    expect(held).toHaveLength(1)
+    let st = session.getState()
+    expect(st.ui.section).toBe('messages')
+    expect(obligationStatus(st)).toBe('open')
+    expect(st.ui.selected.obligation).toBeNull()
+    expect(st.linkNotice).toBeNull()
+    expect(takeFocus(session)).toBeNull()
+
+    held[0].answer()
+    expect(await going).toBe(true)
+    st = session.getState()
+    expect(st.ui.section).toBe('obligations')
+    expect(st.ui.selected.obligation).toBe('inv_c3')
+    expect(obligationStatus(st)).toBe('closed')
+    expect(takeFocus(session)).toBe('obligations')
+    await settle()
+    // Exactly one request after the click: the read. The switch moving to
+    // Closed asks for no second one.
+    expect(held).toHaveLength(1)
+    expect(server.calls.slice(calls)).toEqual([held[0].call])
+    expect(closedReads(server)).toContain(held[0].call)
+    session.stop()
+  })
+
+  it('pruned since the connect read: the link stays, the switch stays on Open, and it says so', async () => {
+    const { server, session, es } = await scene()
+    session.setSection('pipeline')
+    session.select('obligation', 'inv_sd_1')
+    const reads = closedReads(server).length
+    // The invoice event of `inv_c3` was of tick 4. Its paid resolution, of
+    // tick 5, is still retained: alone it makes no row.
+    await pruneBelow(server, es, 5)
+    expect(closedReads(server)).toHaveLength(reads)
+    // The rows held still have it.
+    expect(closedObligations(session.getState()).map((o) => o.invoice_id)).toContain('inv_c3')
+    const ui = session.getState().ui
+
+    expect(await session.openInvoice('inv_c3')).toBe(false)
+    const st = session.getState()
+    expect(st.ui).toEqual(ui)
+    expect(st.ui.section).toBe('pipeline')
+    expect(obligationStatus(st)).toBe('open')
+    expect(st.ui.selected.obligation).toBe('inv_sd_1')
+    expect(st.linkNotice).toBe('No obligation matches inv_c3: it is not open and retained history does not hold it.')
+    expect(notices(session)).toContain(st.linkNotice)
+    expect(takeFocus(session)).toBeNull()
+    expect(closedReads(server)).toHaveLength(reads + 1)
+    // The read also brought the rows up to date.
+    expect(closedObligations(st)).toEqual([])
+    session.stop()
+  })
+
+  it('a drill-through to a pruned invoice stays in Messages and says so', async () => {
+    const { server, session, es, messageId } = await scene()
+    session.setSection('messages')
+    await pruneBelow(server, es, 5)
+    const ui = session.getState().ui
+
+    expect(await session.drillToObligation(messageId('m-closed'))).toBe(false)
+    const st = session.getState()
+    expect(st.ui).toEqual(ui)
+    expect(st.ui.section).toBe('messages')
+    expect(obligationStatus(st)).toBe('open')
+    expect(st.linkNotice).toBe(
+      'message m-closed: no obligation matches inv_c3: it is not open and retained history does not hold it.',
+    )
+    expect(notices(session)).toContain(st.linkNotice)
+    expect(takeFocus(session)).toBeNull()
+    session.stop()
+  })
+
+  it('by demand id: the latest closed invoice of the demand the server still retains', async () => {
+    const { server, session, es, messageId } = await scene()
+    session.setSection('messages')
+    // `inv_c2` (tick 4) was the latest closed invoice of the demand at
+    // connect. The server has pruned it and closed a newer one since.
+    server.records.push(
+      invoiceRec(14, 6, 'inv_c9', { invoice_category: 'settlement_demand', settlement_demand_id: 'sd_net', fee_id: null }),
+      resolutionRec(15, 6, 'inv_c9'),
+    )
+    await pruneBelow(server, es, 5)
+
+    expect(await session.drillToObligation(messageId('m-closed-demand'))).toBe(true)
+    expect(session.getState().ui.selected.obligation).toBe('inv_c9')
+    expect(obligationStatus(session.getState())).toBe('closed')
+    session.stop()
+  })
+
+  it('a read that fails keeps the rows held: the link navigates, and the state says the read failed', async () => {
+    const { server, session } = await scene()
+    session.setSection('messages')
+    const reads = closedReads(server).length
+    server.handlers['GET /history/events'] = () => ({ status: 503, body: {} })
+
+    expect(await session.openInvoice('inv_c3')).toBe(true)
+    const st = session.getState()
+    expect(st.ui.section).toBe('obligations')
+    expect(st.ui.selected.obligation).toBe('inv_c3')
+    expect(obligationStatus(st)).toBe('closed')
+    expect(st.closed.status).toBe('failed')
+    expect(st.linkNotice).toBeNull()
+    expect(takeFocus(session)).toBe('obligations')
+    await settle()
+    expect(closedReads(server)).toHaveLength(reads + 1)
+    session.stop()
+  })
+
+  it('the stream is lost while the read is in flight: the row as last read, and nothing more is sent', async () => {
+    const { server, session, es } = await scene()
+    session.setSection('messages')
+    const held = holdClosedReads(server)
+    const going = session.openInvoice('inv_c3')
+    await settle()
+    const calls = server.calls.length
+
+    es.fail()
+    expect(await going).toBe(true)
+    expect(session.getState().conn).toBe('waiting')
+    expect(session.getState().ui.selected.obligation).toBe('inv_c3')
+    expect(obligationStatus(session.getState())).toBe('closed')
+    held[0].answer()
+    await settle()
+    expect(server.calls).toHaveLength(calls)
+    session.stop()
+  })
+
+  it('while Closed or All is shown the rows follow every tick: the link asks for nothing', async () => {
+    for (const status of ['closed', 'all'] as const) {
+      const { server, session } = await scene()
+      session.setObligationStatus(status)
+      await settle()
+      session.setSection('messages')
+      const calls = server.calls.length
+      void session.openInvoice('inv_c3')
+      // At once, before any answer could arrive.
+      expect(session.getState().ui.section).toBe('obligations')
+      expect(session.getState().ui.selected.obligation).toBe('inv_c3')
+      await settle()
+      expect(server.calls).toHaveLength(calls)
+      session.stop()
+    }
+  })
+})
+
+describe('the answer of a read does not move an operator who has moved on', () => {
+  // Spec 60 §In-app links: a link moves the operator. An invoice link whose
+  // invoice is not among the rows held waits for the closed-obligation read.
+
+  const DROPPED = 'dropped: the section or sub-tab was changed while closed obligations were read'
+
+  /** In Messages, the read held, a link waiting on it for `invoice`. */
+  async function waiting(invoice: string, records?: HistoryRecord[]) {
+    const s = await scene()
+    s.session.setSection('messages')
+    if (records) s.server.records.push(...records)
+    const held = holdClosedReads(s.server)
+    const going = s.session.openInvoice(invoice)
+    await settle()
+    expect(held).toHaveLength(1)
+    return { ...s, held, going }
+  }
+
+  const late = [invoiceRec(12, 5, 'inv_late'), resolutionRec(13, 5, 'inv_late')]
+
+  it('a section change while the read is in flight: the link is dropped, and Logs says so', async () => {
+    const { session, held, going } = await waiting('inv_late', late)
+    session.setSection('books')
+    const ui = session.getState().ui
+
+    held[0].answer()
+    expect(await going).toBe(false)
+    await settle()
+    const st = session.getState()
+    expect(st.ui).toEqual(ui)
+    expect(st.ui.section).toBe('books')
+    expect(st.ui.selected.obligation).toBeNull()
+    expect(obligationStatus(st)).toBe('open')
+    expect(takeFocus(session)).toBeNull()
+    expect(st.linkNotice).toBeNull()
+    expect(notices(session)).toContain(`link to inv_late ${DROPPED}`)
+    // The read itself was written: the row is there for the next link.
+    expect(closedObligations(st).map((o) => o.invoice_id)).toContain('inv_late')
+    session.stop()
+  })
+
+  it('a sub-tab change counts too, also one of another section', async () => {
+    const { session, held, going } = await waiting('inv_late', late)
+    session.setSubtab('books', 'movements')
+    held[0].answer()
+    expect(await going).toBe(false)
+    expect(session.getState().ui.section).toBe('messages')
+    expect(takeFocus(session)).toBeNull()
+    expect(session.getState().linkNotice).toBeNull()
+    expect(notices(session)).toContain(`link to inv_late ${DROPPED}`)
+    session.stop()
+  })
+
+  it('leaving and coming back is still a move', async () => {
+    const { session, held, going } = await waiting('inv_late', late)
+    session.setSection('logs')
+    session.setSection('messages')
+    held[0].answer()
+    expect(await going).toBe(false)
+    expect(session.getState().ui.section).toBe('messages')
+    expect(takeFocus(session)).toBeNull()
+    session.stop()
+  })
+
+  it('a miss is not said to an operator who has moved on: Logs only', async () => {
+    const { session, held, going } = await waiting('inv_nowhere')
+    session.setSection('accounts')
+    held[0].answer()
+    expect(await going).toBe(false)
+    await settle()
+    expect(session.getState().ui.section).toBe('accounts')
+    expect(session.getState().linkNotice).toBeNull()
+    expect(notices(session)).toContain(`link to inv_nowhere ${DROPPED}`)
+    expect(notices(session).some((t) => t.startsWith('No obligation matches'))).toBe(false)
+    session.stop()
+  })
+
+  it('a link that navigates at once is a move of the operator: its focus request stays its own', async () => {
+    const { session, held, going } = await waiting('inv_late', late)
+    expect(session.openParty('pop_a')).toBe(true)
+    held[0].answer()
+    expect(await going).toBe(false)
+    const st = session.getState()
+    expect(st.ui.section).toBe('world')
+    expect(st.ui.subtab.world).toBe('pops')
+    expect(st.ui.selected.obligation).toBeNull()
+    expect(st.linkNotice).toBeNull()
+    expect(takeFocus(session)).toBe('world-pops')
+    expect(notices(session)).toContain(`link to inv_late ${DROPPED}`)
+    session.stop()
+  })
+
+  it('a closed row waiting to be read again is dropped the same way', async () => {
+    const { session, held, going } = await waiting('inv_c3')
+    session.setSection('logs')
+    held[0].answer()
+    expect(await going).toBe(false)
+    const st = session.getState()
+    expect(st.ui.section).toBe('logs')
+    expect(obligationStatus(st)).toBe('open')
+    expect(st.ui.selected.obligation).toBeNull()
+    expect(takeFocus(session)).toBeNull()
+    expect(notices(session)).toContain(`link to inv_c3 ${DROPPED}`)
+    session.stop()
+  })
+
+  it('a dropped drill-through names its message', async () => {
+    const { server, session, messageId } = await scene()
+    session.setSection('messages')
+    const held = holdClosedReads(server)
+    const byInvoice = session.drillToObligation(messageId('m-closed'))
+    const byDemand = session.drillToObligation(messageId('m-closed-demand'))
+    await settle()
+    session.setSection('world')
+    held[0].answer()
+    expect(await byInvoice).toBe(false)
+    expect(await byDemand).toBe(false)
+    expect(session.getState().ui.section).toBe('world')
+    expect(session.getState().linkNotice).toBeNull()
+    expect(notices(session)).toContain(`message m-closed: link to inv_c3 ${DROPPED}`)
+    expect(notices(session)).toContain(`message m-closed-demand: link to sd_net ${DROPPED}`)
+    session.stop()
+  })
+
+  it('a dropped link asks for no further read', async () => {
+    const { server, session } = await scene()
+    session.setSection('messages')
+    const held = holdClosedReads(server)
+    // A read sent before the link: a miss would be decided by one more.
+    void session.readClosedObligations()
+    const going = session.openInvoice('inv_nowhere')
+    await settle()
+    session.setSection('pipeline')
+    held[0].answer()
+    await settle()
+    expect(held).toHaveLength(1)
+    expect(await going).toBe(false)
+    session.stop()
+  })
+
+  it('filters, selections, scopes, Dismiss and the section already shown are no move: the link navigates', async () => {
+    const { session, held, going } = await waiting('inv_late', late)
+    session.setSection('messages')
+    session.setSubtab('books', 'ledgers')
+    session.setFilter('messages', 'text', 'x')
+    session.setScope('booksProduct', 'p_card')
+    session.select('message', null)
+    session.select('pipeline', null)
+    session.dismissLinkNotice()
+    held[0].answer()
+    expect(await going).toBe(true)
+    expect(session.getState().ui.section).toBe('obligations')
+    expect(session.getState().ui.selected.obligation).toBe('inv_late')
+    expect(takeFocus(session)).toBe('obligations')
+    expect(notices(session).some((t) => t.includes('dropped'))).toBe(false)
     session.stop()
   })
 })

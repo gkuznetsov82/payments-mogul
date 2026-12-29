@@ -48,8 +48,10 @@ src/
   session/context.tsx  React binding of the session
   format.ts            counts, amounts, event lines, detail-pane text
   scope.ts             selector options built from the snapshot
+  filters.ts           filter rules of every view; which detail-pane fields are links
   nav.ts               sections (keys 1–7) and sub-tabs
-  components/          run strip, lifecycle banner, selectable list, detail pane, windowed list
+  components/          run strip, lifecycle banner, selectable list, detail pane, windowed list,
+                       filter bar, in-app link
   sections/            World, Pipeline, Books, Accounts, Obligations, Messages, Logs
   test/harness.ts      mocked server and stream for tests
 ```
@@ -64,5 +66,8 @@ Rules the client keeps:
 - Payload text is rendered as text, never as markup.
 - While no stream is live, run-strip commands, gate commands, obligation actions and
   Older are disabled. Exit and Reconnect stay available.
+- A filter hides rows. It sends no request and changes no total. Closed obligations are
+  read from retained history; open ones come from the snapshot.
+- A link is in-app navigation resolved from the snapshot, never a new page.
 - The client generates no economic intent. It sends only the control, gate and
   operator-action commands of spec `51`.

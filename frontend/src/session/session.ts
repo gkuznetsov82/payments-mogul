@@ -409,6 +409,11 @@ export class Session {
   /** One-shot request to move keyboard focus, set by an in-app link that
    *  navigated and taken by the view that owns the target. */
   private focusRequest: FocusTarget | null = null
+  /** Rises with each move the operator makes themselves: a section or
+   *  sub-tab change, or a link that navigates at once. A link that waits for
+   *  a read compares it, so a late answer does not move an operator who has
+   *  moved on (spec 60 §In-app links). */
+  private moves = 0
 
   // The closed-obligation read (handoff 94). One is in flight at most.
   // `closedToken` names it: an answer that arrives after the stream ended,
@@ -750,8 +755,15 @@ export class Session {
 
   // ---- history
 
-  /** Every record of one query to GET /history/events, following
-   *  `next_after_seq` until it is null (spec 51 §Event history query). */
+  /**
+   * Every record of one query to GET /history/events, following
+   * `next_after_seq` until it is null (spec 51 §Event history query).
+   *
+   * Null when the read was given up between two pages: `cancelled` is asked
+   * before each further page, and once it says so no request follows (spec 12
+   * §Web client: after Exit, and while no stream is live, nothing is sent).
+   * The pages already read are no whole answer, so none is returned.
+   */
   private async fetchHistory(q: {
     fromTick: number
     toTick?: number
@@ -760,7 +772,9 @@ export class Session {
     generation: number | null
     /** Bound on each page request; set while a connect attempt waits on it. */
     timeoutMs?: number
-  }): Promise<HistoryPage> {
+    /** True once whoever asked no longer waits for the answer. */
+    cancelled?: () => boolean
+  }): Promise<HistoryPage | null> {
     const records: HistoryRecord[] = []
     let retainedFrom: number | null = null
     let retainedTo: number | null = null
@@ -806,6 +820,7 @@ export class Session {
       const next = int(body.next_after_seq)
       // A cursor that does not advance would ask for the same page for ever.
       if (next === null || (afterSeq !== null && next <= afterSeq)) break
+      if (q.cancelled?.()) return null
       afterSeq = next
     }
     return { records, retainedFrom, retainedTo }
@@ -1196,8 +1211,14 @@ export class Session {
         const tick = this.s.tickId
         fromTick = Math.max(0, tick - this.s.historyTicks + 1)
         try {
-          const page = await this.fetchHistory({ fromTick, generation, timeoutMs: timeout })
-          if (epoch !== this.epoch) return
+          const page = await this.fetchHistory({
+            fromTick,
+            generation,
+            timeoutMs: timeout,
+            // Exit, stop or another attempt: this one asks for no further page.
+            cancelled: () => epoch !== this.epoch,
+          })
+          if (page === null || epoch !== this.epoch) return
           this.noteRetention(page)
           const applied = this.applyRecords(page.records)
           // Lines held from before a reconnect that are now outside the
@@ -1308,8 +1329,10 @@ export class Session {
           afterSeq: this.maxAppliedSeq,
           generation: this.s.worldGeneration,
           timeoutMs: timeout,
+          // Exit or a stream lost during the join: no further page is asked for.
+          cancelled: gone,
         })
-        if (gone()) return
+        if (page === null || gone()) return
         this.noteRetention(page)
         const applied = this.applyRecords(page.records)
         // Spec 52 §Client use of history: a recorded event with a `seq` above
@@ -1469,11 +1492,15 @@ export class Session {
     const resetCount = this.s.resetCount
     const generation = this.s.worldGeneration
     const liveCount = this.liveCount[log]
+    // The stream the block was asked on has ended: Exit, a lost stream, or
+    // another connect since. Nothing more is sent for it then.
+    const epoch = this.epoch
+    const streamGone = () => epoch !== this.epoch || !commandsEnabled(this.s)
     try {
       const oldest = oldestHeldTick(this.getState(), log)
       const toTick = oldest - 1
       const fromTick = Math.max(0, oldest - this.s.historyTicks)
-      let page: HistoryPage
+      let page: HistoryPage | null
       try {
         page = await this.fetchHistory({
           fromTick,
@@ -1482,15 +1509,19 @@ export class Session {
           generation,
           // Bounded, so a request that never answers cannot leave the list on "fetching".
           timeoutMs: this.deps.connectTimeoutMs ?? CONNECT_TIMEOUT_MS,
+          cancelled: streamGone,
         })
       } catch (err) {
         if (err instanceof GenerationMismatch) {
+          // The snapshot is read again only on the stream that asked: the
+          // next connect reads it anyway.
+          const again = !streamGone()
           this.notice(
             `Older (${title}) discarded: the response is for world generation ${String(err.got)}, ` +
-              `the snapshot for ${String(err.expected)}; reading the snapshot again`,
+              `the snapshot for ${String(err.expected)}${again ? '; reading the snapshot again' : ''}`,
             'warning',
           )
-          await this.refreshSnapshot()
+          if (again) await this.refreshSnapshot()
         } else {
           // Spec 60: a failed fetch is logged with its reason; the list keeps
           // what it showed.
@@ -1499,6 +1530,11 @@ export class Session {
         return
       }
       if (this.s.resetCount !== resetCount || this.s.worldGeneration !== generation) return
+      if (page === null) {
+        // Given up between two pages: part of a block is no block.
+        this.notice(`Older (${title}): the stream ended while fetching; nothing placed`)
+        return
+      }
       this.noteRetention(page)
       if (this.liveCount[log] !== liveCount) {
         // Live was used while the fetch was in flight. The list is back in
@@ -1727,6 +1763,7 @@ export class Session {
     // switches section it is spent: opening Obligations later by its tab or
     // key must not take keyboard focus.
     this.focusRequest = null
+    this.moves += 1
     this.s.linkNotice = null
     this.s.ui = { ...this.s.ui, section }
     this.changed()
@@ -1738,6 +1775,7 @@ export class Session {
     // As for a section: a request nobody took does not wait for a later
     // sub-tab change of the operator's own.
     this.focusRequest = null
+    this.moves += 1
     this.s.ui = { ...this.s.ui, subtab: { ...this.s.ui.subtab, [section]: tab } }
     this.changed()
     this.flush()
@@ -1834,11 +1872,14 @@ export class Session {
         generation: this.s.worldGeneration,
         // Bounded, so a request that never answers cannot leave the view on "reading".
         timeoutMs: this.deps.connectTimeoutMs ?? CONNECT_TIMEOUT_MS,
+        // Given up (`cancelClosedRead`): no further page is asked for.
+        cancelled: () => token !== this.closedToken,
       })
     } catch (err) {
       failure = err
     }
-    // Cancelled while in flight (`cancelClosedRead`): nothing is written.
+    // Cancelled while in flight (`cancelClosedRead`): nothing is written. A
+    // read given up between two pages ends here too, with no page.
     if (token !== this.closedToken) return
     if (page !== null) {
       this.s.closed = {
@@ -1922,17 +1963,23 @@ export class Session {
   }
 
   /** One in-app navigation: section, sub-tab, scopes, selection, and where
-   *  keyboard focus lands (spec 60 §In-app links). */
-  private navigate(to: {
-    section: SectionId
-    subtab?: Partial<UiState['subtab']>
-    /** `undefined` values remove the key. */
-    scope?: Record<string, string | undefined>
-    /** Views whose filters are first set to `All`. */
-    clear?: FilterView[]
-    selected?: Partial<UiState['selected']>
-    focus: FocusTarget
-  }): void {
+   *  keyboard focus lands (spec 60 §In-app links). `late` is the navigation
+   *  of a link that waited for a read: the others are the operator moving
+   *  now, and count as a move. */
+  private navigate(
+    to: {
+      section: SectionId
+      subtab?: Partial<UiState['subtab']>
+      /** `undefined` values remove the key. */
+      scope?: Record<string, string | undefined>
+      /** Views whose filters are first set to `All`. */
+      clear?: FilterView[]
+      selected?: Partial<UiState['selected']>
+      focus: FocusTarget
+    },
+    late = false,
+  ): void {
+    if (!late) this.moves += 1
     const scope = { ...this.s.ui.scope }
     for (const view of to.clear ?? []) for (const key of filterKeys(view)) delete scope[key]
     for (const [key, value] of Object.entries(to.scope ?? {})) {
@@ -2071,51 +2118,72 @@ export class Session {
   /** Obligations with one row selected. The scope moves to that row's
    *  creditor so it is in the list, the further filters are `All`, and the
    *  status switch moves only as far as needed to show the row. */
-  private showObligation(row: Obligation, closed: boolean): void {
+  private showObligation(row: Obligation, closed: boolean, late: boolean): void {
     const current = obligationStatus(this.s)
     let status: ObligationStatus = current
     if (closed && current === 'open') status = 'closed'
     if (!closed && current === 'closed') status = 'open'
-    this.navigate({
-      section: 'obligations',
-      clear: ['obligations'],
-      scope: {
-        obligationsRole: 'creditor',
-        obligationsQueue: 'issued',
-        obligationsStatus: status === 'open' ? undefined : status,
-        ...(typeof row.creditor_agent_id === 'string' && row.creditor_agent_id
-          ? { obligationsAgent: row.creditor_agent_id }
-          : {}),
+    this.navigate(
+      {
+        section: 'obligations',
+        clear: ['obligations'],
+        scope: {
+          obligationsRole: 'creditor',
+          obligationsQueue: 'issued',
+          obligationsStatus: status === 'open' ? undefined : status,
+          ...(typeof row.creditor_agent_id === 'string' && row.creditor_agent_id
+            ? { obligationsAgent: row.creditor_agent_id }
+            : {}),
+        },
+        selected: { obligation: row.invoice_id },
+        focus: 'obligations',
       },
-      selected: { obligation: row.invoice_id },
-      focus: 'obligations',
-    })
+      late,
+    )
   }
 
   /**
    * Open Obligations on the obligation that matches: an open row of the
-   * snapshot, or a closed row of retained history. When the rows held have
-   * none, the closed obligations are read once and the rows looked at again;
-   * a read that was already in flight is followed by one more before a miss.
-   * `miss` starts the sentence said when nothing matches; the operator then
-   * stays where they are.
+   * snapshot, or a closed row of retained history. `miss` starts the sentence
+   * said when nothing matches; the operator then stays where they are. `link`
+   * names the link in Logs.
+   *
+   * The closed rows are read once before the link decides, in two cases:
+   *   - the rows held have no match;
+   *   - the match is a closed row and the switch is on Open. The rows held
+   *     are then those of the connect read, however old, and the server may
+   *     have pruned the invoice since: a closed row outside retention is not
+   *     shown (spec 60 §Web client filters and World layout, Obligations).
+   *     While Closed or All is shown the rows follow every tick, and the link
+   *     asks for nothing.
+   * A read that was already in flight was sent before the link was pressed:
+   * when it has no match, one more follows before a miss. A read that fails
+   * keeps the rows held, and the view says that it failed. Without a live
+   * stream nothing is read: the rows held decide.
+   *
+   * The answer of that read does not move an operator who has moved on
+   * meanwhile (spec 60 §In-app links: a link moves the operator, a late
+   * answer does not): the link is dropped, and Logs says so.
    */
-  private async goToObligation(match: (row: Obligation) => boolean, miss: string): Promise<boolean> {
+  private async goToObligation(match: (row: Obligation) => boolean, miss: string, link: string): Promise<boolean> {
     const resetCount = this.s.resetCount
+    const moves = this.moves
     let found = matchObligation(this.s, match)
     let read = false
-    if (!found && commandsEnabled(this.s)) {
-      // A read already in flight was sent before the link was pressed, and
-      // may have been answered before the invoice closed. Only a read sent
-      // after the link may say that history does not hold the invoice.
+    const unverified = found !== null && found.closed && obligationStatus(this.s) === 'open'
+    if ((!found || unverified) && commandsEnabled(this.s)) {
       let reads = this.closedInFlight !== null ? 2 : 1
-      while (!found && reads-- > 0 && commandsEnabled(this.s)) {
+      do {
         await this.readClosedObligations()
         // The world was replaced meanwhile: the link was of the old one.
         if (resetCount !== this.s.resetCount) return false
+        if (moves !== this.moves) {
+          this.notice(`${link} dropped: the section or sub-tab was changed while closed obligations were read`)
+          return false
+        }
         read = true
         found = matchObligation(this.s, match)
-      }
+      } while (!found && --reads > 0 && commandsEnabled(this.s))
     }
     if (!found) {
       const closed = this.s.closed
@@ -2124,11 +2192,7 @@ export class Session {
       else if (closed.status === 'failed') why = `it is not open, and closed obligations could not be read (${String(closed.error)})`
       return this.linkMiss(`${miss}: ${why}.`)
     }
-    const before = obligationStatus(this.s)
-    this.showObligation(found.row, found.closed)
-    // The link moved the switch from Open to Closed. That is the operator
-    // selecting Closed: the closed rows, last read at connect, are read again.
-    if (found.closed && before === 'open' && !read) void this.readClosedObligations()
+    this.showObligation(found.row, found.closed, read)
     return true
   }
 
@@ -2138,7 +2202,11 @@ export class Session {
    * panes). Returns false, and stays, when nothing matches.
    */
   openInvoice(invoiceId: string): Promise<boolean> {
-    return this.goToObligation((o) => o.invoice_id === invoiceId, `No obligation matches ${invoiceId}`)
+    return this.goToObligation(
+      (o) => o.invoice_id === invoiceId,
+      `No obligation matches ${invoiceId}`,
+      `link to ${invoiceId}`,
+    )
   }
 
   /**
@@ -2154,12 +2222,20 @@ export class Session {
     if (!entry) return false
     const invoiceId = entry.message.invoice_id
     const demandId = entry.message.settlement_demand_id
-    const miss = `message ${String(entry.message.message_id ?? '')}: no obligation matches`
-    if (invoiceId) return this.goToObligation((o) => o.invoice_id === invoiceId, `${miss} ${String(invoiceId)}`)
+    const from = `message ${String(entry.message.message_id ?? '')}`
+    const miss = `${from}: no obligation matches`
+    if (invoiceId) {
+      return this.goToObligation(
+        (o) => o.invoice_id === invoiceId,
+        `${miss} ${String(invoiceId)}`,
+        `${from}: link to ${String(invoiceId)}`,
+      )
+    }
     if (demandId) {
       return this.goToObligation(
         (o) => o.settlement_demand_id === demandId || o.invoice_id === demandId,
         `${miss} ${String(demandId)}`,
+        `${from}: link to ${String(demandId)}`,
       )
     }
     return this.linkMiss(`${miss} (no correlation id)`)
