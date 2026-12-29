@@ -186,7 +186,7 @@ This prototype UI remains text-first and does not require graphical chart render
 
 ## Web client (ADR-0009)
 
-**Binding:** required. Handoff **`93`** is delivered on `web-client`. The web client is the primary operator surface. It reaches parity with today’s TUI: the same sections, the same snapshot and history sources, the same commands. Charts stay out of this handoff.
+**Binding:** required. Handoff **`93`** is delivered and merged. The web client is the primary operator surface. It reaches parity with today’s TUI: the same sections, the same snapshot and history sources, the same commands. Charts stay out of handoff `93`. Filters and the merged World pane are handoff `94`.
 
 ### Shell
 
@@ -212,13 +212,13 @@ This prototype UI remains text-first and does not require graphical chart render
 
 ### Sections
 
-- World, Books and Accounts use the sub-tabs and scope selectors in **§Section layout**.
+- World, Books and Accounts use the sub-tabs and scope selectors in **§Section layout**. After handoff `94`, web World uses Summary, Agents and Pops.
 - World fields are those of **View A**, including later stage additions, shown when the snapshot carries them.
 - Pipeline, Books, Accounts, Obligations, Messages and Logs follow Views B–F and **§Selected-row detail**.
 - Obligations scoping matches today’s TUI: for the selected agent, creditor + issued keeps rows whose `creditor_agent_id` is that agent; creditor + received keeps rows whose creditor is that agent and whose debtor is not; debtor + issued keeps rows whose debtor is that agent and whose creditor is not; debtor + received keeps rows whose `debtor_agent_id` is that agent.
 - Pay now, hold and release hold post to `/actions/pay_now`, `/actions/hold` and `/actions/release_hold` with `entity_type` `invoice` and `entity_id` equal to the selected `invoice_id`. A `settlement_demand_id` is shared by many open invoices and does not name one row.
 - The Obligations and Messages agent selectors list vendors, then `MAL`, then Pops, all from the snapshot. The party rules above then apply to the selected id.
-- Drill-through uses the message `invoice_id`. The `settlement_demand_id` is used only when the message names no invoice. When no open obligation matches, the page stays in Messages and says so. A successful drill-through moves keyboard focus to the Obligations list.
+- Drill-through uses the message `invoice_id`. The `settlement_demand_id` is used only when the message names no invoice. When no matching obligation is found, the page stays in Messages and says so. A successful drill-through moves keyboard focus to the Obligations list. After handoff `94`, a closed retained obligation is a match: Obligations switches to `Closed` or `All` as needed and selects that row.
 - A snapshot field is shown when present and omitted when absent, so the client runs before and after handoff `92`. A key whose value is `null`, undefined or an empty string counts as absent. Zero and `false` are shown. A container row with no `current_balance` shows no balance figure.
 - Rates and cadences are shown as the literal number the snapshot carries.
 - A message timestamp is the tick the message arrived in, with `simulation_date` when present.
@@ -227,7 +227,106 @@ This prototype UI remains text-first and does not require graphical chart render
 
 ### Out of this handoff
 
-Charts, new filters, compare-by-tick, hierarchical expand/collapse, a dedicated intent-trace view, View A expand/collapse and quick jump, View B filters and phase-order sort, View C and View D default-currency roll-ups, and View D `unmapped` / `unbalanced` highlighting.
+Charts, new filters, compare-by-tick, hierarchical expand/collapse, a dedicated intent-trace view, View A expand/collapse and quick jump, View B filters and phase-order sort, View C and View D default-currency roll-ups, and View D `unmapped` / `unbalanced` highlighting. Filters and the merged World / Agents pane are handoff `94`.
+
+## Web client filters and World layout (handoff `94`)
+
+**Binding:** required when handoff **`94`** is delivered. Web client only. The TUI keeps the layout and lists of handoff `93`.
+
+### Filter rules
+
+- A filter hides rows. It does not drop them from the client store, and it does not change snapshot totals.
+- Filter options are built from the rows the section currently holds and from the snapshot. No vendor, product, Pop, fee, ledger or container id is written into the client.
+- Every selector filter has an `All` value, which is the default. A `Clear filters` control restores every filter of that view to `All` and clears the text box and the tick bounds.
+- When a selector is not `All`, a row matches only if at least one of the fields named for that filter equals the selected value. A row that carries none of those fields is hidden.
+- A text box matches a case-insensitive substring of the row's visible line and of the payload ids named for that view. An empty text box matches every row.
+- A tick range is inclusive. An empty bound means no bound on that side. A row with no `tick_id` is hidden when either tick bound is set.
+- The filter bar sits above the list and wraps. Changing a filter refreshes the list at once. A selected row hidden by a filter follows **§Selected-row detail**.
+- Filters apply to the lines the section already holds, including Older blocks. They do not issue a new history query, except the closed-obligation read below.
+- Older still fetches the section's event names. A fetched block is then subject to the same filters.
+
+### Books / Movements
+
+Filters, in this order:
+
+- product: `All`, or one `product_id`
+- ledger: `All`, or one `source_ledger_ref` or `destination_ledger_ref` present on a held posting
+- counterparty: `All`, or one `creditor_agent_id` or `debtor_agent_id` present on a held settlement
+- category: `All`, `posting`, `fee`, `settlement_demand`. `posting` matches `posting_entry_event`. `fee` and `settlement_demand` match a `settlement_resolution_event` with that `invoice_category`
+- status: `All`, or one `status` or `final_status` present on a held row
+- tick from / tick to
+- text: posting id, trigger id, ledger refs, ledger paths, invoice id, fee id, settlement demand id
+
+### Accounts / Movements
+
+Filters:
+
+- product: `All`, or one `product_id`, `source_product_id` or `destination_product_id`
+- container: `All`, or one `source_container_ref` or `destination_container_ref`
+- counterparty: `All`, or one `source_agent_id` or `destination_agent_id`
+- holder: `All`, or one `pop_id`, `source_holder_id` or `destination_holder_id`
+- status: `All`, or one `status` present on a held row
+- tick from / tick to
+- text: transfer id, container refs, paths, claim refs, `reason_code`, `backing_of_transfer_id`
+
+### Pipeline
+
+Filters:
+
+- product: `All`, or one `product_id` or `destination_product_id`
+- counterparty: `All`, or one id the held rows name in `creditor_agent_id`, `debtor_agent_id`, `beneficiary_agent_id`, `payer_agent_id`, `destination_vendor_id`, `instrument_vendor_id`, `instrument_product_id` or `pop_id`
+- kind: `All`, `transaction_intent_event`, `fee_accrual_event`, `invoice_transaction_event`, `settlement_demand_event`
+- root kind: `All`, or one `root_kind` present on a held intent
+- message kind: `All`, or one `message_kind` present on a held intent
+- category: `All`, `fee`, `settlement_demand`. `fee` matches a `fee_accrual_event` or an invoice or demand with `invoice_category = fee`. `settlement_demand` matches a `settlement_demand_event` or an invoice or demand with that category. An intent is hidden when category is not `All`
+- status: `All`, or one `status` present on a held row
+- root: `All`, or one `root_intent_id` present on a held intent
+- tick from / tick to
+- text: intent id, root intent id, fee id, invoice id, settlement demand id, trigger id, reason code
+
+### Obligations
+
+- A status switch: `Open` (default), `Closed`, `All`.
+- Open rows are `obligations[]` from the snapshot. Current state still comes from the snapshot.
+- Closed rows are reconstructed from `GET /history/events` with no `product_id`, no client-window tick limit, and event names `invoice_transaction_event` and `settlement_resolution_event`, paged by `next_after_seq` until `next_after_seq` is null. Records are applied in `seq` order. The latest invoice payload and the latest resolution are kept per `invoice_id`.
+- An invoice is open when it is in `obligations[]`. An invoice is closed when it is not open, its latest retained `invoice_transaction_event` is present, and either that event has `payable = false` or a later resolution for that `invoice_id` has `final_status = paid`. A paid resolution with no retained invoice event does not invent a row. An invoice that is still in `obligations[]` stays open even if history is incomplete.
+- Closed rows are not limited to the client history window. They last as long as the server retains the invoice event.
+- The closed-obligation read runs on connect, on reconnect, and when the operator selects `Closed` or `All`. A failed read is logged. Open rows stay visible. The view says that closed obligations could not be read.
+- Closed rows outside retention are not shown. The view states `retained_from_tick`.
+- Pay now, hold and release hold stay disabled on a closed row. A closed row is not held.
+- Existing agent, role-side and queue switches still apply to open and closed rows.
+- Further filters: category (`All`, `fee`, `settlement_demand`), hold (`All`, `held`, `not held`), due (`All`, `overdue`, `not overdue`), tick from / tick to on the invoice `tick_id`, and text on invoice id, fee id and settlement demand id.
+- `overdue` means `payment_due_date` is earlier than the snapshot `simulation_date`. A row with no due date is not overdue.
+- A closed obligation's detail pane shows the invoice fields and the latest resolution when history has one.
+- The list shows a status column so an open row and a closed row can be told apart when `All` is selected.
+
+### Messages
+
+Keep severity, agent and unread. Add:
+
+- message type: `All`, or one `message_type` present on a held message
+- tick from / tick to
+- correlation: `All`, `with invoice or demand`, `without correlation`
+- text: message type, body, invoice id, settlement demand id, message id
+
+### Logs
+
+Filters:
+
+- event: `All`, or one event name of the Logs window, plus `client notice` for a line with no stream payload
+- tick from / tick to
+- text: the visible line and the payload ids
+
+### World / Agents on the web client
+
+The web World sub-tabs are Summary, Agents, Pops. There is no separate Controls sub-tab. The TUI keeps Summary, Agents, Pops, Controls.
+
+- Agents keeps the vendor or `MAL` selector and the View A product rows.
+- A product row is selectable. Selecting a product selects that product as the gate target. The target is explicit: no product is selected when the sub-tab opens, and gate buttons stay disabled until a product of the selected vendor is selected. Changing the vendor clears the product selection and the counterparty.
+- The selected product opens a gate panel that names that product. The panel shows the onboarding and transacting flags, Open/Close Onboarding, Open/Close Transacting, the disabled-counterparty list, a counterparty selector, and Disable Tx / Enable Tx. The counterparty starts unselected. `MAL` is not a counterparty. `MAL` itself has no product rows and no gate panel.
+- On a wide page the gate panel sits beside the product list. On a narrow page it sits under the selected product.
+- Gate commands stay disabled while no stream is live.
+- `Shift+Left` / `Shift+Right` move among the three web sub-tabs.
 
 ---
 
@@ -362,6 +461,8 @@ As the world grows, World, Books and Accounts must not present every vendor, Pop
 | Books | Ledgers, Movements | Ledgers |
 | Accounts | Balances, Movements | Balances |
 
+The TUI keeps those four World sub-tabs. The web client uses Summary, Agents, Pops, as **§Web client filters and World layout** states.
+
 Pipeline, Obligations, Messages and Logs have no sub-tabs.
 
 ### Scope selectors
@@ -371,10 +472,10 @@ A scope selector is a dropdown built from the current snapshot. Its options are 
 - **World / Agents.** Selector: one vendor, or `MAL`. Default: the first vendor id in sort order. The sub-tab shows that vendor's label, operational flag and product rows, or the `MAL` row. It does not show the other vendors.
 - **World / Pops.** Selector: one Pop. Default: the first Pop id in sort order. The sub-tab shows that Pop and its instrument links.
 - **World / Summary.** No selector. World totals, simulation context and the `MAL` row.
-- **World / Controls.** The existing agent-target selector and the gate buttons. Both the target and the counterparty start unselected. A second selector names the counterparty for `DisableTx` and `EnableTx`: one vendor or one Pop from the snapshot. Those two buttons stay disabled until both the creditor product and the counterparty are selected. `MAL` is not a counterparty option.
+- **World / Controls.** TUI only after handoff `94`. The existing agent-target selector and the gate buttons. Both the target and the counterparty start unselected. A second selector names the counterparty for `DisableTx` and `EnableTx`: one vendor or one Pop from the snapshot. Those two buttons stay disabled until both the creditor product and the counterparty are selected. `MAL` is not a counterparty option.
 - **Books / Ledgers** and **Accounts / Balances.** Selector: `All`, or one product. Default: the first product id in sort order. `All` shows every product, grouped as today. One product shows only that product's rows.
 - **Accounts / Balances**, when the selected product has containers scoped to a Pop. A second selector: `All Pops`, or one Pop. Default: the first Pop id that has a row on that product. `All Pops` shows every Pop row of that product. A product with no Pop-scoped container has no second selector. When one Pop is selected, the view shows rows whose `pop_id` or `holder_id` is that Pop, and rows that name no Pop. An issuer claim row names an instrument as `holder_id` and stays visible. Another Pop's row is hidden.
-- **Movements** sub-tabs have no scope selector. The movement list stays the windowed log of that section.
+- **Movements** sub-tabs have no scope selector. The movement list stays the windowed log of that section. On the web client, handoff `94` adds the movement filters in **§Web client filters and World layout**.
 
 A selector whose current value disappears from the snapshot moves to its default and stays there if the id returns. Changing a selector refreshes that sub-tab at once.
 
@@ -383,9 +484,9 @@ A selector whose current value disappears from the snapshot moves to its default
 The fields are those already required by **View A**, including the ADR-0005 stage additions. This section only says which sub-tab shows them.
 
 - **Summary:** simulation context; world totals the snapshot supports (population, onboarded, and the tick's income, loaded, withdrawn and absorbed amounts when those fields are present); the `MAL` row.
-- **Agents:** the selected vendor or `MAL`, with the per-product rows of View A.
+- **Agents:** the selected vendor or `MAL`, with the per-product rows of View A. On the web client, handoff `94` also puts the gate panel of the selected product on this sub-tab.
 - **Pops:** the selected Pop, with own funds, share of wallet, and per instrument the balance, available balance, held amount, active count, dormant count and wallet share.
-- **Controls:** the target selector and Open/Close Onboarding and Transacting. The gate commands still require an explicit target.
+- **Controls:** the TUI target selector and Open/Close Onboarding and Transacting. The gate commands still require an explicit target. The web client has no Controls sub-tab.
 
 ### Books and Accounts
 

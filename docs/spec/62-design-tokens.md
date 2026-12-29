@@ -8,7 +8,7 @@ Industrial/command-center visual system: Tailwind-oriented tokens.
 
 ## Web client tokens (ADR-0009)
 
-**Binding:** required. Handoff **`93`** is delivered on `web-client`. Tailwind-oriented. Sharp, industrial, no plastic.
+**Binding:** required. Handoff **`93`** is delivered and merged. Tailwind-oriented. Sharp, industrial, no plastic.
 
 - `web.color.bg`: `#0f1419`
 - `web.color.panel`: `#1a222c`

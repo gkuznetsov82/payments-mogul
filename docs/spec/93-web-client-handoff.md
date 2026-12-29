@@ -1,6 +1,6 @@
 # Web Client Handoff
 
-**Status:** Delivered on `web-client` 2026-12-28 (`45f8113`). Not merged to `main`. Architect review the same day accepted the delivery with two follow-ups: disable commands while no stream is live, and move focus on a successful drill-through. ADR-0009 decisions 1–16 are accepted.
+**Status:** Delivered and merged to `main` 2026-12-28 (`3825345`). ADR-0009 decisions 1–16 are accepted. Filters and the merged World pane are handoff `94`.
 **Binding level:** Process-binding handoff; behavior is governed by ADR-0009 and chapters `12`, `51`, `52`, `60`, `62` and `70`.
 
 ## Problem

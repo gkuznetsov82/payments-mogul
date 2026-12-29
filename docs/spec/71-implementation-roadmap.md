@@ -143,7 +143,8 @@ This track is separate from the main pipeline. Specs land on `main`. Implementat
 
 | Step | Delivers | Handoff | Starts when |
 |---|---|---|---|
-| TUI parity | Serve the React UI; session; run controls; World, Pipeline, Books, Accounts, Obligations, Messages, Logs | `93-web-client-handoff.md` | Delivered on `web-client` 2026-12-28 (`45f8113`). Not merged. Review follow-ups remain. |
+| TUI parity | Serve the React UI; session; run controls; World, Pipeline, Books, Accounts, Obligations, Messages, Logs | `93-web-client-handoff.md` | Delivered and merged 2026-12-28 (`3825345`). |
+| Filters and World layout | Web filters, closed obligations, merged World / Agents | `94-web-client-filters-handoff.md` | Ready. |
 | Slim TUI | TUI reduced to world-level controls, status, a short live log and a world summary | later handoff | Unblocked. Handoff not written. |
 
-Done when every acceptance criterion of the handoff is met and covered by tests. Charts, new filters and drill-down stay after this track.
+Done when every acceptance criterion of the handoff is met and covered by tests. Charts and drill-down stay after this track. Filters and the merged World pane are handoff `94`.

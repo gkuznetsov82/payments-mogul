@@ -191,7 +191,7 @@ For control-plane actions (`pause`, `resume`, `reload_config`, `shutdown`), prov
 
 ## Web client serving (ADR-0009)
 
-**Binding:** required. Handoff **`93`** is delivered on `web-client`.
+**Binding:** required. Handoff **`93`** is delivered and merged.
 
 - Vite builds `frontend/` to a production bundle. The simulation server serves that bundle. Play does not require a separate UI server.
 - `GET /` returns the built `index.html` when the build is present. When it is absent, `GET /` returns a short page that names the build command (`npm run build` in `frontend/`).

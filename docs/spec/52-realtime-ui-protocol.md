@@ -383,7 +383,7 @@ The "server offline" state must not be terminal for the client session. The oper
 
 ## Web client (ADR-0009)
 
-**Binding:** required. Handoff **`93`** is delivered on `web-client`.
+**Binding:** required. Handoff **`93`** is delivered and merged.
 
 - The web client uses the same SSE stream, snapshot, history fill and `seq` join as the TUI (**§Event history**, **§Manual reconnect**).
 - Commands stay on the existing HTTP endpoints. The stream remains one-way (ADR-0001).
