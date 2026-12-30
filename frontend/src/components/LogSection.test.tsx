@@ -1,6 +1,7 @@
 // Handoff 93 criteria 13 and 14 for the shared windowed list: selection, the
 // detail pane, Older / Live and the window note (spec 60 §Selected-row detail,
 // §TUI history window Stage 3, §Display rules). Ids are fixture data.
+// The filters of handoff 94 are in LogSection.filters.test.tsx.
 
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
@@ -20,7 +21,7 @@ const LABEL = 'Lines under test'
 function renderLog(session: Session, log: LogId) {
   return render(
     <SessionContext.Provider value={session}>
-      <LogSection log={log} label={LABEL} />
+      <LogSection log={log} label={LABEL} filterView={log} />
     </SessionContext.Provider>,
   )
 }
@@ -246,6 +247,29 @@ describe('LogSection: selection and the detail pane (criterion 14)', () => {
   })
 })
 
+describe('LogSection: the list / detail grid (handoff 94 criterion 7, LAY-1)', () => {
+  beforeEach(() => MockEventSource.reset())
+
+  // jsdom has no layout, so this pins the classes the layout depends on. Each
+  // grid track has a real minimum, no smaller than the minimum height of the
+  // element in it (`min-h-32` = 8rem, `min-h-24` = 6rem). With `minmax(0, …)`
+  // a wrapped filter bar left the tracks less room than those minimums, and
+  // the list ran under the detail pane. Now the section scrolls instead.
+  it.each<LogId>(['pipeline', 'books', 'accounts', 'logs'])('%s: both tracks carry the minimum of what they hold', async (log) => {
+    const server = createServer()
+    const { session } = await connect(server)
+    renderLog(session, log)
+    const grid = list().parentElement as HTMLElement
+    expect(pane().parentElement).toBe(grid)
+    expect(Array.from(grid.children)).toEqual([list(), pane()])
+    expect(grid).toHaveClass('grid', 'grid-rows-[minmax(8rem,3fr)_minmax(6rem,2fr)]')
+    expect(grid.className).not.toContain('minmax(0,')
+    expect(list()).toHaveClass('min-h-32', 'overflow-auto')
+    expect(pane()).toHaveClass('min-h-24', 'overflow-auto')
+    session.stop()
+  })
+})
+
 describe('LogSection: Older / Live and the window (criterion 13)', () => {
   beforeEach(() => MockEventSource.reset())
 
@@ -428,7 +452,7 @@ describe('LogSection: Older / Live and the window (criterion 13)', () => {
     session.stop()
   })
 
-  it('reaches Older, Live, the list and the detail pane by keyboard, in that order', async () => {
+  it('reaches Older, Live, the filters, the list and the detail pane by keyboard, in that order', async () => {
     const user = userEvent.setup()
     const server = deepServer(1)
     const { session } = await connect(server)
@@ -438,6 +462,18 @@ describe('LogSection: Older / Live and the window (criterion 13)', () => {
     expect(olderButton()).toHaveFocus()
     await user.tab()
     expect(liveButton()).toHaveFocus()
+    // Handoff 94: the filter bar sits between the two controls and the list.
+    // Clear filters is disabled while no filter is set, so Tab passes it.
+    const filters = within(screen.getByRole('group', { name: 'Pipeline filters' }))
+    for (const name of ['Product', 'Counterparty', 'Kind', 'Root kind', 'Message kind', 'Category', 'Status', 'Root intent']) {
+      await user.tab()
+      expect(filters.getByRole('combobox', { name })).toHaveFocus()
+    }
+    for (const name of ['Tick from', 'Tick to', 'Text']) {
+      await user.tab()
+      expect(filters.getByLabelText(name)).toHaveFocus()
+    }
+    expect(filters.getByRole('button', { name: 'Clear filters' })).toBeDisabled()
     await user.tab()
     expect(list()).toHaveFocus()
     await user.tab()

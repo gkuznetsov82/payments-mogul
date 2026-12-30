@@ -8,19 +8,36 @@
 //     ledger totals are never accumulated from events;
 //   - the windowed lists (Pipeline, Books, Accounts, Logs) and Messages;
 //   - Older / Live;
+//   - closed obligations, read from retained history (handoff 94);
+//   - view state: section, sub-tabs, scopes, filters, selections, and the
+//     in-app links that set them (spec 60 §In-app links);
+//   - the Flows view state (focus, hop count, layers) and the mark of the
+//     lowest tick whose events are held in full (handoff 95; spec 60
+//     §Neighborhood flows). Flow figures are not held here: the section sums
+//     the held lines of the snapshot's tick when it draws;
 //   - the commands, which only call the existing HTTP endpoints.
 //
 // It holds no vendor, product or Pop id: every id comes from the snapshot or
 // from an event payload.
 
+import { filterKey, filterKeys } from '../filters'
+import type { FilterView } from '../filters'
+import { HOPS_DEFAULT, clampHops, defaultLayers, focusInSnapshot } from '../flows'
 import { LOG_TITLES, SECTION_EVENTS, fmtMs, formatEventLine } from '../format'
+import { partyKind, productVendor } from '../scope'
 import type {
+  ClosedObligations,
   ConnState,
   Envelope,
+  FlowLayer,
+  FlowNodeRef,
+  FocusTarget,
   HistoryRecord,
+  InvoiceHistory,
   LogEntry,
   LogId,
   Message,
+  Obligation,
   OlderInfo,
   Payload,
   SectionId,
@@ -163,9 +180,112 @@ function initialState(): SessionState {
     retainedFromTick: null,
     lastCommittedTick: null,
     messages: [],
+    closed: freshClosed(),
+    linkNotice: null,
+    flows: { focus: null, hops: HOPS_DEFAULT, layers: defaultLayers() },
+    flowsHeldFrom: null,
     ui: initialUi(),
     resetCount: 0,
   }
+}
+
+function freshClosed(): ClosedObligations {
+  return { status: 'none', records: [], retainedFromTick: null, error: null }
+}
+
+/** Event names the closed-obligation read asks for (spec 60 §Web client
+ *  filters and World layout, Obligations). */
+const CLOSED_OBLIGATION_EVENTS = ['invoice_transaction_event', 'settlement_resolution_event'] as const
+
+/** Obligations status switch values; `open` is the default. */
+export type ObligationStatus = 'open' | 'closed' | 'all'
+
+export function obligationStatus(st: Pick<SessionState, 'ui'>): ObligationStatus {
+  const value = st.ui.scope.obligationsStatus
+  return value === 'closed' || value === 'all' ? value : 'open'
+}
+
+/**
+ * What retained history holds per `invoice_id` (spec 60 §Web client filters
+ * and World layout, Obligations): the records are applied in `seq` order,
+ * whatever order they were read in, and the latest invoice payload and the
+ * latest resolution are kept. A resolution whose invoice event is not
+ * retained makes no entry. The entries are in issue order.
+ */
+function invoiceHistory(records: readonly HistoryRecord[]): InvoiceHistory[] {
+  const byInvoice = new Map<string, InvoiceHistory>()
+  const ordered = [...records].sort((a, b) => (int(a.seq) ?? 0) - (int(b.seq) ?? 0))
+  for (const rec of ordered) {
+    const data: Payload | null = rec.data && typeof rec.data === 'object' ? rec.data : null
+    const id = data?.invoice_id
+    const seq = int(rec.seq)
+    // `seq` starts at 1 (spec 52 §Sequence numbers): a record without one
+    // cannot be ordered against the others.
+    if (data === null || typeof id !== 'string' || id === '' || seq === null || seq < 1) continue
+    const held = byInvoice.get(id)
+    if (rec.event === 'invoice_transaction_event') {
+      byInvoice.set(id, {
+        invoice: data,
+        invoiceSeq: seq,
+        resolution: held?.resolution ?? null,
+        paidSeq: held?.paidSeq ?? 0,
+      })
+    } else if (rec.event === 'settlement_resolution_event') {
+      // Kept without an invoice (`invoiceSeq` 0) until the end: the invoice
+      // event of this id may follow it in `seq` order.
+      byInvoice.set(id, {
+        invoice: held?.invoice ?? {},
+        invoiceSeq: held?.invoiceSeq ?? 0,
+        resolution: data,
+        paidSeq: data.final_status === 'paid' ? seq : (held?.paidSeq ?? 0),
+      })
+    }
+  }
+  return [...byInvoice.values()].filter((r) => r.invoiceSeq > 0).sort((a, b) => a.invoiceSeq - b.invoiceSeq)
+}
+
+/**
+ * Closed obligations, from what retained history holds (spec 60 §Web client
+ * filters and World layout, Obligations). An invoice is closed when it is not
+ * in `obligations[]`, its invoice event is retained, and either that event is
+ * not payable or a later resolution is `paid`. A paid resolution with no
+ * retained invoice event makes no row. A closed row is never held.
+ */
+export function closedObligations(st: Pick<SessionState, 'closed' | 'snapshot'>): Obligation[] {
+  const open = new Set((st.snapshot?.obligations ?? []).map((o) => o.invoice_id))
+  const out: Obligation[] = []
+  for (const rec of st.closed.records) {
+    const id = rec.invoice.invoice_id
+    if (typeof id !== 'string' || id === '' || open.has(id)) continue
+    if (rec.invoice.payable !== false && !(rec.paidSeq > rec.invoiceSeq)) continue
+    out.push({ ...rec.invoice, invoice_id: id, on_hold: false, last_resolution: rec.resolution })
+  }
+  return out
+}
+
+/** The first obligation that matches: an open row of the snapshot first
+ *  (current state), then a closed row of retained history, the latest issued
+ *  first. */
+function matchObligation(
+  st: Pick<SessionState, 'closed' | 'snapshot'>,
+  match: (row: Obligation) => boolean,
+): { row: Obligation; closed: boolean } | null {
+  const open = (st.snapshot?.obligations ?? []).find(match)
+  if (open) return { row: open, closed: false }
+  const closed = closedObligations(st)
+  for (let i = closed.length - 1; i >= 0; i--) {
+    if (match(closed[i])) return { row: closed[i], closed: true }
+  }
+  return null
+}
+
+/** One obligation by `invoice_id`: an open row of the snapshot first, then a
+ *  closed row of retained history. */
+export function findObligation(
+  st: Pick<SessionState, 'closed' | 'snapshot'>,
+  invoiceId: string,
+): { row: Obligation; closed: boolean } | null {
+  return matchObligation(st, (o) => o.invoice_id === invoiceId)
 }
 
 // ---------------------------------------------------------------- pure selectors
@@ -295,12 +415,38 @@ export class Session {
   /** A Next Day this client asked for whose tick has not opened yet. */
   private nextDayPending = false
 
-  /** One-shot request to move keyboard focus, set by a successful
-   *  drill-through and taken by the section that owns the target. */
-  private focusRequest: 'obligations' | null = null
+  /** One-shot request to move keyboard focus, set by an in-app link that
+   *  navigated and taken by the view that owns the target. */
+  private focusRequest: FocusTarget | null = null
+  /** Rises with each move the operator makes themselves: a section or
+   *  sub-tab change, or a link that navigates at once. A link that waits for
+   *  a read compares it, so a late answer does not move an operator who has
+   *  moved on (spec 60 §In-app links). */
+  private moves = 0
+
+  // The closed-obligation read (handoff 94). One is in flight at most.
+  // `closedToken` names it: an answer that arrives after the stream ended,
+  // after Exit or after a world reset belongs to no read and is not written.
+  private closedInFlight: Promise<void> | null = null
+  private closedRelease: (() => void) | null = null
+  private closedToken = 0
+  /** A snapshot arrived while a read was in flight: read once more after it. */
+  private closedAgain = false
+  /** `closed.status` before the read in flight set it to `loading`. */
+  private closedBefore: ClosedObligations['status'] = 'none'
 
   private refreshInFlight: Promise<void> | null = null
   private refreshAgain = false
+
+  /**
+   * Flows section (handoff 95): the snapshot shown is of a tick whose events
+   * the lists may not hold yet. That is so between the snapshot read of a
+   * connect and its fill, and after a read made while the stream is live
+   * overtook the stream. While it is so, `flowsHeldFrom` is given out as
+   * null: the mark itself (`s.flowsHeldFrom`) is kept, because it is still
+   * true of the events applied so far.
+   */
+  private frameAhead = false
   /** Rises with each Live, so an Older answer that arrives after it is not placed. */
   private liveCount: Record<LogId, number> = { pipeline: 0, books: 0, accounts: 0, logs: 0 }
 
@@ -325,6 +471,7 @@ export class Session {
       for (const id of this.dirtyLogs) logs[id] = this.s.logs[id].slice()
       this.view = {
         ...this.s,
+        flowsHeldFrom: this.frameAhead ? null : this.s.flowsHeldFrom,
         logs,
         messages: this.dirtyMessages ? this.s.messages.slice() : this.view.messages,
       }
@@ -476,10 +623,20 @@ export class Session {
     this.s.older = freshOlder()
     this.emptyLookBackFrom = { pipeline: null, books: null, accounts: null, logs: null }
     this.nextDayPending = false
-    // The obligation a drill-through selected is gone with its world.
+    // What a link selected is gone with its world.
     this.focusRequest = null
     this.s.messages = []
     this.dirtyMessages = true
+    // A read in flight is of the old world: its answer is not written.
+    this.cancelClosedRead()
+    this.s.closed = freshClosed()
+    this.s.linkNotice = null
+    // Spec 60 §Neighborhood flows: a world reload keeps the focus and the hop
+    // count (the focus is checked against the new snapshot when it arrives).
+    // The layer toggles return to their defaults like every other selector.
+    this.s.flows = { ...this.s.flows, layers: defaultLayers() }
+    this.s.flowsHeldFrom = null
+    this.frameAhead = false
     this.s.snapshot = null
     this.s.lastTickSummary = null
     this.s.retainedFromTick = null
@@ -527,7 +684,17 @@ export class Session {
       )
     }
     const s = this.s
+    // Handoff 95: a snapshot from the stream follows every event of its tick.
+    // A read made while the stream is live can overtake the stream: it is of
+    // a later tick whose commit the stream has not delivered yet, so that
+    // tick's events are still arriving. Its flows are not held until the
+    // commit has been applied (`applyEnvelope`).
+    if (authoritative) this.frameAhead = false
+    else if (tick > s.tickId && (s.lastCommittedTick === null || tick > s.lastCommittedTick)) this.frameAhead = true
     s.snapshot = snap
+    // A focus the snapshot no longer carries returns to the first vendor
+    // (spec 60 §Neighborhood flows); the hop count stays.
+    if (s.flows.focus !== null && !focusInSnapshot(snap, s.flows.focus)) s.flows = { ...s.flows, focus: null }
     s.worldGeneration = gen
     this.lastTickId = tick
     this.currentTick = Math.max(this.currentTick, tick)
@@ -554,12 +721,23 @@ export class Session {
 
     // Spec 60 §Selected-row detail: when the selected row leaves the list,
     // the selection clears.
-    const selected = s.ui.selected.obligation
-    if (selected !== null && !(snap.obligations ?? []).some((o) => o.invoice_id === selected)) {
-      s.ui = { ...s.ui, selected: { ...s.ui.selected, obligation: null } }
-    }
+    this.dropLostObligationSelection()
     this.changed()
     return true
+  }
+
+  /** Spec 60 §Selected-row detail: a row removed by a snapshot or by the
+   *  window clears for real. An invoice that left `obligations[]` is still a
+   *  row while retained history holds its invoice event: it is, or is about
+   *  to be read as, a closed obligation. */
+  private dropLostObligationSelection(): void {
+    const s = this.s
+    const selected = s.ui.selected.obligation
+    if (selected === null) return
+    if ((s.snapshot?.obligations ?? []).some((o) => o.invoice_id === selected)) return
+    if (s.closed.records.some((r) => r.invoice.invoice_id === selected)) return
+    s.ui = { ...s.ui, selected: { ...s.ui.selected, obligation: null } }
+    this.changed()
   }
 
   /** Run one request, aborted after `timeoutMs` when a bound is given
@@ -613,8 +791,15 @@ export class Session {
 
   // ---- history
 
-  /** Every record of one query to GET /history/events, following
-   *  `next_after_seq` until it is null (spec 51 §Event history query). */
+  /**
+   * Every record of one query to GET /history/events, following
+   * `next_after_seq` until it is null (spec 51 §Event history query).
+   *
+   * Null when the read was given up between two pages: `cancelled` is asked
+   * before each further page, and once it says so no request follows (spec 12
+   * §Web client: after Exit, and while no stream is live, nothing is sent).
+   * The pages already read are no whole answer, so none is returned.
+   */
   private async fetchHistory(q: {
     fromTick: number
     toTick?: number
@@ -623,7 +808,9 @@ export class Session {
     generation: number | null
     /** Bound on each page request; set while a connect attempt waits on it. */
     timeoutMs?: number
-  }): Promise<HistoryPage> {
+    /** True once whoever asked no longer waits for the answer. */
+    cancelled?: () => boolean
+  }): Promise<HistoryPage | null> {
     const records: HistoryRecord[] = []
     let retainedFrom: number | null = null
     let retainedTo: number | null = null
@@ -667,7 +854,9 @@ export class Session {
         if (rec && typeof rec === 'object') records.push(rec)
       }
       const next = int(body.next_after_seq)
-      if (next === null) break
+      // A cursor that does not advance would ask for the same page for ever.
+      if (next === null || (afterSeq !== null && next <= afterSeq)) break
+      if (q.cancelled?.()) return null
       afterSeq = next
     }
     return { records, retainedFrom, retainedTo }
@@ -687,6 +876,36 @@ export class Session {
       if (this.applyEnvelope(env, false, int(rec.tick_id))) applied += 1
     }
     return applied
+  }
+
+  /**
+   * Flows section (handoff 95). The fill or the join has just applied every
+   * record of the ticks from `fromTick` on that this client had not applied:
+   * those with a `seq` above `before`, the highest `seq` applied until then.
+   *
+   * - `before` is 0: nothing of this world had been applied, so every event
+   *   of those ticks is now held.
+   * - Otherwise the events up to `before` are the ones this client applied
+   *   itself, and they are whole only from the mark it held: a record with a
+   *   `seq` at or below `before` is skipped by the join, also when this
+   *   client never saw it (an earlier fill and join failed). The mark stays
+   *   where it was, or moves up to `fromTick`. With no mark, the first tick
+   *   that opens on the stream sets one.
+   */
+  private eventsHeld(fromTick: number, before: number): void {
+    const held = this.s.flowsHeldFrom
+    if (before === 0) this.s.flowsHeldFrom = fromTick
+    else if (held !== null) this.s.flowsHeldFrom = Math.max(held, fromTick)
+    this.frameAhead = false
+    this.changed()
+  }
+
+  /** Events may be missing from here on: no tick is held in full until one
+   *  has been seen from its start. */
+  private eventsNotHeld(): void {
+    this.s.flowsHeldFrom = null
+    this.frameAhead = false
+    this.changed()
   }
 
   // ---- events
@@ -716,7 +935,16 @@ export class Session {
       const last = int(snap.last_event_seq)
       const sameWorld = this.s.worldGeneration !== null && snap.world_generation === this.s.worldGeneration
       if (sameWorld && last !== null && last < this.lastSnapshotSeq) return false
-      return this.applySnapshot(snap, true)
+      const applied = this.applySnapshot(snap, true)
+      // While Closed or All is shown, an invoice that has just left
+      // `obligations[]` must appear as closed, not vanish: its closing is in
+      // retained history, so that is read again. A read already in flight may
+      // have been answered before this tick's events: one more follows it.
+      if (applied && obligationStatus(this.s) !== 'open' && commandsEnabled(this.s)) {
+        if (this.closedInFlight) this.closedAgain = true
+        else void this.startClosedRead(true)
+      }
+      return applied
     }
     if (seq !== null && seq <= this.maxAppliedSeq && !LIFECYCLE_EVENTS.has(event)) return false
 
@@ -736,6 +964,8 @@ export class Session {
     switch (event) {
       case 'tick_intake_window_opened':
         if (live) {
+          // A tick whose first event arrives on the stream is seen in full.
+          if (s.flowsHeldFrom === null && payloadTick !== null) s.flowsHeldFrom = payloadTick
           const intakeMs = Number(data.intake_window_ms)
           const tickMs = Number(data.tick_wall_clock_base_ms)
           s.timing = {
@@ -779,6 +1009,9 @@ export class Session {
           }
           s.intakeOpen = false
           if (typeof data.simulation_date === 'string' && data.simulation_date) s.simulationDate = data.simulation_date
+          // Every event of a tick precedes its commit on the stream: the
+          // events of the tick of a snapshot that overtook the stream are in.
+          if (payloadTick !== null && payloadTick >= s.tickId) this.frameAhead = false
         }
         if (payloadTick !== null) {
           if (s.lastCommittedTick === null || payloadTick >= s.lastCommittedTick) {
@@ -1000,6 +1233,9 @@ export class Session {
     }
     this.buffering = false
     this.buffer = []
+    // The closed-obligation read belongs to the stream it was sent on. The
+    // next join reads again.
+    this.cancelClosedRead()
   }
 
   /**
@@ -1042,14 +1278,25 @@ export class Session {
           }
         }
         this.applySnapshot(snap, true)
+        // The lists do not hold this snapshot's tick until the fill, or the
+        // join after a failed fill, has been applied.
+        this.frameAhead = true
         generation = this.s.worldGeneration
         const tick = this.s.tickId
         fromTick = Math.max(0, tick - this.s.historyTicks + 1)
         try {
-          const page = await this.fetchHistory({ fromTick, generation, timeoutMs: timeout })
-          if (epoch !== this.epoch) return
+          const page = await this.fetchHistory({
+            fromTick,
+            generation,
+            timeoutMs: timeout,
+            // Exit, stop or another attempt: this one asks for no further page.
+            cancelled: () => epoch !== this.epoch,
+          })
+          if (page === null || epoch !== this.epoch) return
           this.noteRetention(page)
+          const before = this.maxAppliedSeq
           const applied = this.applyRecords(page.records)
+          this.eventsHeld(fromTick, before)
           // Lines held from before a reconnect that are now outside the
           // window leave at once, not at the next commit.
           this.trimWindow(this.s.lastCommittedTick ?? tick)
@@ -1071,6 +1318,9 @@ export class Session {
             continue
           }
           this.notice(`history fill failed: ${errText(err)}; showing live events only`, 'alert')
+          // The events of the snapshot's tick are not held (`frameAhead`
+          // stays): the Flows section says so until the join has read them,
+          // or one tick has been seen from its start.
           break
         }
       }
@@ -1153,15 +1403,19 @@ export class Session {
     const gone = () => epoch !== this.epoch || this.es !== es
     for (let attempt = 0; ; attempt++) {
       try {
+        const before = this.maxAppliedSeq
         const page = await this.fetchHistory({
           fromTick,
-          afterSeq: this.maxAppliedSeq,
+          afterSeq: before,
           generation: this.s.worldGeneration,
           timeoutMs: timeout,
+          // Exit or a stream lost during the join: no further page is asked for.
+          cancelled: gone,
         })
-        if (gone()) return
+        if (page === null || gone()) return
         this.noteRetention(page)
         const applied = this.applyRecords(page.records)
+        this.eventsHeld(fromTick, before)
         // Spec 52 §Client use of history: a recorded event with a `seq` above
         // `last_event_seq` is not yet in that snapshot. When the fill or the
         // gap held such events, the snapshot read before them is stale, and
@@ -1177,6 +1431,8 @@ export class Session {
         if (gone()) return
         if (!(err instanceof GenerationMismatch) || attempt >= 2) {
           this.notice(`history join failed: ${errText(err)}; continuing with the live stream`, 'alert')
+          // Events between the fill and the stream may be missing.
+          this.eventsNotHeld()
           break
         }
         // Spec 52 §Client use of history: discard and read the snapshot
@@ -1191,10 +1447,14 @@ export class Session {
           const snap = await this.readSnapshot(timeout)
           if (gone()) return
           this.applySnapshot(snap, true)
+          // As in `runConnect`: not held until the next pass has read it.
+          this.frameAhead = true
           fromTick = Math.max(0, this.s.tickId - this.s.historyTicks + 1)
         } catch (inner) {
           if (gone()) return
           this.notice(`snapshot read failed: ${errText(inner)}`, 'alert')
+          // The join did not complete.
+          this.eventsNotHeld()
           break
         }
       }
@@ -1216,6 +1476,9 @@ export class Session {
     this.notice(`event stream connected${manual ? ' after manual reconnect' : ''}`, 'ok')
     this.flushBuffer()
     this.changed()
+    // Spec 60 §Web client filters and World layout: the closed-obligation
+    // read runs on connect and on reconnect.
+    void this.readClosedObligations()
   }
 
   /** The open stream ended. Expected after `server_shutdown`; otherwise an
@@ -1316,11 +1579,15 @@ export class Session {
     const resetCount = this.s.resetCount
     const generation = this.s.worldGeneration
     const liveCount = this.liveCount[log]
+    // The stream the block was asked on has ended: Exit, a lost stream, or
+    // another connect since. Nothing more is sent for it then.
+    const epoch = this.epoch
+    const streamGone = () => epoch !== this.epoch || !commandsEnabled(this.s)
     try {
       const oldest = oldestHeldTick(this.getState(), log)
       const toTick = oldest - 1
       const fromTick = Math.max(0, oldest - this.s.historyTicks)
-      let page: HistoryPage
+      let page: HistoryPage | null
       try {
         page = await this.fetchHistory({
           fromTick,
@@ -1329,15 +1596,19 @@ export class Session {
           generation,
           // Bounded, so a request that never answers cannot leave the list on "fetching".
           timeoutMs: this.deps.connectTimeoutMs ?? CONNECT_TIMEOUT_MS,
+          cancelled: streamGone,
         })
       } catch (err) {
         if (err instanceof GenerationMismatch) {
+          // The snapshot is read again only on the stream that asked: the
+          // next connect reads it anyway.
+          const again = !streamGone()
           this.notice(
             `Older (${title}) discarded: the response is for world generation ${String(err.got)}, ` +
-              `the snapshot for ${String(err.expected)}; reading the snapshot again`,
+              `the snapshot for ${String(err.expected)}${again ? '; reading the snapshot again' : ''}`,
             'warning',
           )
-          await this.refreshSnapshot()
+          if (again) await this.refreshSnapshot()
         } else {
           // Spec 60: a failed fetch is logged with its reason; the list keeps
           // what it showed.
@@ -1346,6 +1617,11 @@ export class Session {
         return
       }
       if (this.s.resetCount !== resetCount || this.s.worldGeneration !== generation) return
+      if (page === null) {
+        // Given up between two pages: part of a block is no block.
+        this.notice(`Older (${title}): the stream ended while fetching; nothing placed`)
+        return
+      }
       this.noteRetention(page)
       if (this.liveCount[log] !== liveCount) {
         // Live was used while the fetch was in flight. The list is back in
@@ -1570,10 +1846,12 @@ export class Session {
 
   setSection(section: SectionId): void {
     if (this.s.ui.section === section) return
-    // A focus request belongs to the drill-through that made it. Once the
-    // operator switches section it is spent: opening Obligations later by
-    // its tab or key must not take keyboard focus.
+    // A focus request belongs to the link that made it. Once the operator
+    // switches section it is spent: opening Obligations later by its tab or
+    // key must not take keyboard focus.
     this.focusRequest = null
+    this.moves += 1
+    this.s.linkNotice = null
     this.s.ui = { ...this.s.ui, section }
     this.changed()
     this.flush()
@@ -1581,6 +1859,10 @@ export class Session {
 
   setSubtab<K extends keyof UiState['subtab']>(section: K, tab: UiState['subtab'][K]): void {
     if (this.s.ui.subtab[section] === tab) return
+    // As for a section: a request nobody took does not wait for a later
+    // sub-tab change of the operator's own.
+    this.focusRequest = null
+    this.moves += 1
     this.s.ui = { ...this.s.ui, subtab: { ...this.s.ui.subtab, [section]: tab } }
     this.changed()
     this.flush()
@@ -1589,7 +1871,24 @@ export class Session {
   /** Set one scope selector or filter. `undefined` returns it to its default. */
   setScope(key: string, value: string | undefined): void {
     if (this.s.ui.scope[key] === value) return
-    this.s.ui = { ...this.s.ui, scope: { ...this.s.ui.scope, [key]: value } }
+    const scope = { ...this.s.ui.scope }
+    if (value === undefined) delete scope[key]
+    else scope[key] = value
+    // Spec 60 §World / Agents on the web client: changing the vendor clears
+    // the product selection and the counterparty. A counterparty is chosen
+    // for one gate target, so another product clears it too. Kept here so no
+    // caller can change one without the other.
+    if (key === 'worldAgent') {
+      delete scope.worldProduct
+      delete scope.worldCounterparty
+    } else if (key === 'worldProduct') {
+      delete scope.worldCounterparty
+    } else if (key === 'accountsProduct' || key === 'accountsPop') {
+      // Handoff 96: the row a link asked Balances to show is marked until
+      // the Balances product or Pop selector changes.
+      delete scope.accountsRow
+    }
+    this.s.ui = { ...this.s.ui, scope }
     this.changed()
     this.flush()
   }
@@ -1602,7 +1901,7 @@ export class Session {
   }
 
   /** Take a pending focus request for `target`. True once per request. */
-  consumeFocus(target: 'obligations'): boolean {
+  consumeFocus(target: FocusTarget): boolean {
     if (this.focusRequest !== target) return false
     this.focusRequest = null
     return true
@@ -1619,51 +1918,537 @@ export class Session {
     this.flush()
   }
 
+  // ---- closed obligations (handoff 94)
+
+  /**
+   * Read closed obligations from retained history: every retained
+   * `invoice_transaction_event` and `settlement_resolution_event`, with no
+   * product filter and no client-window tick limit, paged to the end (spec 60
+   * §Web client filters and World layout, Obligations). A failed read is
+   * logged; the open rows of the snapshot and the closed rows already read
+   * stay. It is a read of the live server, so it is sent only while the
+   * stream is live. Calls made while one read is in flight share that read.
+   */
+  readClosedObligations(): Promise<void> {
+    return this.startClosedRead(false)
+  }
+
+  /** `quiet` is the read that follows a tick: while the rows of the last read
+   *  are good it refreshes them without showing `loading`, so the view does
+   *  not change once per tick (spec 60 §Display rules, Stable lists). */
+  private startClosedRead(quiet: boolean): Promise<void> {
+    if (!commandsEnabled(this.s)) return Promise.resolve()
+    if (this.closedInFlight) return this.closedInFlight
+    const token = ++this.closedToken
+    this.closedBefore = this.s.closed.status
+    if (!(quiet && this.s.closed.status === 'ok')) {
+      this.s.closed = { ...this.s.closed, status: 'loading' }
+      this.changed()
+    }
+    const done = new Promise<void>((resolve) => {
+      this.closedRelease = resolve
+    })
+    this.closedInFlight = done
+    void this.runClosedRead(token)
+    return done
+  }
+
+  private async runClosedRead(token: number): Promise<void> {
+    let page: HistoryPage | null = null
+    let failure: unknown = null
+    try {
+      page = await this.fetchHistory({
+        fromTick: 0,
+        events: CLOSED_OBLIGATION_EVENTS,
+        generation: this.s.worldGeneration,
+        // Bounded, so a request that never answers cannot leave the view on "reading".
+        timeoutMs: this.deps.connectTimeoutMs ?? CONNECT_TIMEOUT_MS,
+        // Given up (`cancelClosedRead`): no further page is asked for.
+        cancelled: () => token !== this.closedToken,
+      })
+    } catch (err) {
+      failure = err
+    }
+    // Cancelled while in flight (`cancelClosedRead`): nothing is written. A
+    // read given up between two pages ends here too, with no page.
+    if (token !== this.closedToken) return
+    if (page !== null) {
+      this.s.closed = {
+        status: 'ok',
+        records: invoiceHistory(page.records),
+        retainedFromTick: page.retainedFrom,
+        error: null,
+      }
+      this.noteRetention(page)
+      // A closed row the server no longer retains has left the list.
+      this.dropLostObligationSelection()
+    } else {
+      const reason = errText(failure)
+      this.s.closed = { ...this.s.closed, status: 'failed', error: reason }
+      const otherWorld = failure instanceof GenerationMismatch
+      this.notice(
+        `closed obligations could not be read: ${reason}${otherWorld ? '; reading the snapshot again' : ''}`,
+        'alert',
+      )
+      // Spec 52 §Client use of history: a response for another world
+      // generation is discarded and the snapshot read again.
+      if (otherWorld) void this.refreshSnapshot()
+    }
+    const release = this.closedRelease
+    this.closedInFlight = null
+    this.closedRelease = null
+    this.changed()
+    release?.()
+    if (this.closedAgain) {
+      this.closedAgain = false
+      // The follow-up is owed to the Closed / All view. Once the operator is
+      // back on Open nothing is read per tick.
+      if (obligationStatus(this.s) !== 'open') void this.startClosedRead(true)
+    }
+  }
+
+  /** Give up the read in flight: the stream it was sent on ended, or its
+   *  world was replaced. Its answer is not written, the state it left on
+   *  `loading` returns to what it was, and whoever waits for it goes on. */
+  private cancelClosedRead(): void {
+    this.closedAgain = false
+    if (!this.closedInFlight) return
+    this.closedToken += 1
+    const release = this.closedRelease
+    this.closedInFlight = null
+    this.closedRelease = null
+    if (this.s.closed.status === 'loading') {
+      this.s.closed = { ...this.s.closed, status: this.closedBefore }
+      this.changed()
+    }
+    release?.()
+  }
+
+  /** The Obligations status switch. Selecting Closed or All reads the closed
+   *  obligations again. */
+  setObligationStatus(status: ObligationStatus): void {
+    this.setScope('obligationsStatus', status === 'open' ? undefined : status)
+    if (status !== 'open') void this.readClosedObligations()
+  }
+
+  // ---- filters and in-app links (handoff 94)
+
+  /** Set one filter of a view. `undefined` returns it to `All` (or empty). */
+  setFilter(view: FilterView, key: string, value: string | undefined): void {
+    this.setScope(filterKey(view, key), value === '' ? undefined : value)
+  }
+
+  /** Clear filters: every selector of the view back to `All`, the text box
+   *  and the tick bounds emptied. */
+  clearFilters(view: FilterView): void {
+    const scope = { ...this.s.ui.scope }
+    let changed = false
+    for (const key of filterKeys(view)) {
+      if (scope[key] !== undefined) changed = true
+      delete scope[key]
+    }
+    if (!changed) return
+    this.s.ui = { ...this.s.ui, scope }
+    this.changed()
+    this.flush()
+  }
+
+  /** One in-app navigation: section, sub-tab, scopes, selection, and where
+   *  keyboard focus lands (spec 60 §In-app links). `late` is the navigation
+   *  of a link that waited for a read: the others are the operator moving
+   *  now, and count as a move. */
+  private navigate(
+    to: {
+      section: SectionId
+      subtab?: Partial<UiState['subtab']>
+      /** `undefined` values remove the key. */
+      scope?: Record<string, string | undefined>
+      /** Views whose filters are first set to `All`. */
+      clear?: FilterView[]
+      selected?: Partial<UiState['selected']>
+      focus: FocusTarget
+    },
+    late = false,
+  ): void {
+    if (!late) this.moves += 1
+    const scope = { ...this.s.ui.scope }
+    for (const view of to.clear ?? []) for (const key of filterKeys(view)) delete scope[key]
+    for (const [key, value] of Object.entries(to.scope ?? {})) {
+      if (value === undefined || value === '') delete scope[key]
+      else scope[key] = value
+    }
+    this.s.ui = {
+      section: to.section,
+      subtab: { ...this.s.ui.subtab, ...to.subtab },
+      scope,
+      selected: { ...this.s.ui.selected, ...to.selected },
+    }
+    this.s.linkNotice = null
+    this.focusRequest = to.focus
+    this.changed()
+    this.flush()
+  }
+
+  /** A link that leads nowhere: stay, and say so. */
+  private linkMiss(text: string): false {
+    this.s.linkNotice = text
+    this.notice(text, 'warning')
+    this.changed()
+    this.flush()
+    return false
+  }
+
+  dismissLinkNotice(): void {
+    if (this.s.linkNotice === null) return
+    this.s.linkNotice = null
+    this.changed()
+    this.flush()
+  }
+
+  /** World / Agents: choose the vendor or `MAL`. Changing it clears the
+   *  selected product and the counterparty (`setScope`). */
+  setWorldAgent(id: string): void {
+    this.setScope('worldAgent', id)
+  }
+
+  /** World / Agents: select the product that is the gate target, or none.
+   *  Selecting another product clears the counterparty (`setScope`). */
+  selectWorldProduct(productId: string | null): void {
+    this.setScope('worldProduct', productId ?? undefined)
+  }
+
+  /** A vendor id, the `MAL` id or a Pop id opens that party's World view. */
+  openParty(id: string): boolean {
+    const kind = partyKind(this.s.snapshot, id)
+    if (kind === 'vendor' || kind === 'mal') return this.openAgent(id)
+    if (kind === 'pop') {
+      this.navigate({ section: 'world', subtab: { world: 'pops' }, scope: { worldPop: id }, focus: 'world-pops' })
+      return true
+    }
+    return this.linkMiss(`${id} is not in the snapshot: no party has that id.`)
+  }
+
+  private openAgent(id: string, productId?: string): true {
+    this.navigate({
+      section: 'world',
+      subtab: { world: 'agents' },
+      scope: { worldAgent: id, worldProduct: productId, worldCounterparty: undefined },
+      focus: 'world-agents',
+    })
+    return true
+  }
+
+  /** A vendor product id opens Agents with its vendor and that product
+   *  selected. A built-in container product is its party: the `product_id`
+   *  of a Pop's or of `MAL`'s container is that party's id. */
+  openProduct(id: string): boolean {
+    const vendorId = productVendor(this.s.snapshot, id)
+    if (vendorId !== null) return this.openAgent(vendorId, id)
+    if (partyKind(this.s.snapshot, id) !== null) return this.openParty(id)
+    return this.linkMiss(`${id} is not in the snapshot: no party or product has that id.`)
+  }
+
+  /** An id that may be a party or a product (a holder id). */
+  openId(id: string): boolean {
+    return partyKind(this.s.snapshot, id) !== null ? this.openParty(id) : this.openProduct(id)
+  }
+
+  /**
+   * The holder a Balances row names (spec 60 §Container kinds, Links): a Pop
+   * opens that Pop's World view; a product opens Agents with that product
+   * selected. A holder is a Pop or an instrument product, never a vendor or
+   * `MAL` (spec 52 §Money storage), so an id that is a product and also a
+   * vendor's or `MAL`'s id opens the product, where `openId` would open the
+   * party. An id that is neither a Pop nor a product resolves as a party
+   * (`openProduct` does that), and one the snapshot does not carry stays and
+   * says so.
+   */
+  openHolder(id: string): boolean {
+    // The Pop map is read directly: `openParty` resolves a vendor before a
+    // Pop, and a holder that is a Pop opens that Pop also when a vendor
+    // carries the same id.
+    const pops = this.s.snapshot?.pops
+    if (pops != null && Object.prototype.hasOwnProperty.call(pops, id)) {
+      this.navigate({ section: 'world', subtab: { world: 'pops' }, scope: { worldPop: id }, focus: 'world-pops' })
+      return true
+    }
+    return this.openProduct(id)
+  }
+
+  /** Books / Movements with the given filters; every other filter is `All`. */
+  openBooksMovements(f: { product?: string; ledger?: string }): void {
+    this.navigate({
+      section: 'books',
+      subtab: { books: 'movements' },
+      clear: ['books'],
+      scope: { [filterKey('books', 'product')]: f.product, [filterKey('books', 'ledger')]: f.ledger },
+      focus: 'books-movements',
+    })
+  }
+
+  /** Accounts / Movements with the given filters; every other filter is `All`. */
+  openAccountsMovements(f: { product?: string; container?: string; holder?: string; claim?: string }): void {
+    this.navigate({
+      section: 'accounts',
+      subtab: { accounts: 'movements' },
+      clear: ['accounts'],
+      scope: {
+        [filterKey('accounts', 'product')]: f.product,
+        [filterKey('accounts', 'container')]: f.container,
+        [filterKey('accounts', 'holder')]: f.holder,
+        [filterKey('accounts', 'claim')]: f.claim,
+      },
+      focus: 'accounts-movements',
+    })
+  }
+
+  // ---- Flows section (handoff 95): client state, never a command
+
+  /** Focus one node of the diagram. The hop count stays. */
+  setFlowFocus(focus: FlowNodeRef): void {
+    const held = this.s.flows.focus
+    if (held !== null && held.kind === focus.kind && held.id === focus.id) return
+    // Only a node of the snapshot can be the focus: a stored focus is always
+    // in the snapshot it was last checked against (`applySnapshot`).
+    if (!focusInSnapshot(this.s.snapshot, focus)) return
+    this.s.flows = { ...this.s.flows, focus: { kind: focus.kind, id: focus.id } }
+    this.changed()
+    this.flush()
+  }
+
+  /** Set the hop count, kept within `0` through `8`. The focus stays. */
+  setFlowHops(hops: number): void {
+    // A value that is no number changes nothing.
+    if (typeof hops !== 'number' || Number.isNaN(hops)) return
+    const next = clampHops(hops)
+    if (next === this.s.flows.hops) return
+    this.s.flows = { ...this.s.flows, hops: next }
+    this.changed()
+    this.flush()
+  }
+
+  /** Turn one layer on or off. The focus and the hop count stay. */
+  setFlowLayer(layer: FlowLayer, on: boolean): void {
+    if (this.s.flows.layers[layer] === on) return
+    this.s.flows = { ...this.s.flows, layers: { ...this.s.flows.layers, [layer]: on } }
+    this.changed()
+    this.flush()
+  }
+
+  /**
+   * A flow of the diagram opens the list that holds its events, with the
+   * tick range set to that tick and every other filter `All` (spec 60
+   * §Neighborhood flows, Clicks): a money edge opens Accounts / Movements
+   * (with `product` when the focus is a product end of the edge), a
+   * settlement edge Books / Movements, a message edge Pipeline with the text
+   * set to its `intent_id`.
+   */
+  openFlow(layer: 'money' | 'settlement' | 'messages', tick: number, opts: { product?: string; intentId?: string } = {}): void {
+    // A tick bound is a whole tick id; anything else is no flow of a tick.
+    if (!Number.isInteger(tick) || tick < 0) return
+    const bound = String(tick)
+    if (layer === 'money') {
+      this.navigate({
+        section: 'accounts',
+        subtab: { accounts: 'movements' },
+        clear: ['accounts'],
+        scope: {
+          [filterKey('accounts', 'tickFrom')]: bound,
+          [filterKey('accounts', 'tickTo')]: bound,
+          [filterKey('accounts', 'product')]: opts.product,
+        },
+        focus: 'accounts-movements',
+      })
+    } else if (layer === 'settlement') {
+      this.navigate({
+        section: 'books',
+        subtab: { books: 'movements' },
+        clear: ['books'],
+        scope: { [filterKey('books', 'tickFrom')]: bound, [filterKey('books', 'tickTo')]: bound },
+        focus: 'books-movements',
+      })
+    } else {
+      this.navigate({
+        section: 'pipeline',
+        clear: ['pipeline'],
+        scope: {
+          [filterKey('pipeline', 'tickFrom')]: bound,
+          [filterKey('pipeline', 'tickTo')]: bound,
+          [filterKey('pipeline', 'text')]: opts.intentId,
+        },
+        focus: 'pipeline',
+      })
+    }
+  }
+
+  /** Pipeline with product set to one product; every other filter is `All`. */
+  openPipelineForProduct(productId: string): void {
+    this.navigate({
+      section: 'pipeline',
+      clear: ['pipeline'],
+      scope: { [filterKey('pipeline', 'product')]: productId },
+      focus: 'pipeline',
+    })
+  }
+
+  /** Books / Ledgers scoped to one product. */
+  openBooksLedgers(productId: string): void {
+    this.navigate({ section: 'books', subtab: { books: 'ledgers' }, scope: { booksProduct: productId }, focus: 'books-ledgers' })
+  }
+
+  /** Accounts / Balances scoped to one product. The Pop selector returns to
+   *  its default for that product. */
+  openAccountsBalances(productId: string): void {
+    this.navigate({
+      section: 'accounts',
+      subtab: { accounts: 'balances' },
+      scope: { accountsProduct: productId, accountsPop: undefined, accountsRow: undefined },
+      focus: 'accounts-balances',
+    })
+  }
+
+  /**
+   * Accounts / Balances on one product, with the Pop selector set when the
+   * link names a Pop, and one row shown when exactly one row answers the link
+   * (spec 60 §Container kinds: backing cash, a Pop's cash in hand, bank claim
+   * and instrument balance). `row` is a `rowKey` of `containers.ts`. The row
+   * is marked until the Balances product or Pop scope changes (`setScope`),
+   * and a link that names no row removes the mark. The filters of Accounts /
+   * Movements stay as they are.
+   */
+  openBalancesRow(target: { productId: string; popId?: string; row?: string }): void {
+    this.navigate({
+      section: 'accounts',
+      subtab: { accounts: 'balances' },
+      scope: { accountsProduct: target.productId, accountsPop: target.popId, accountsRow: target.row },
+      focus: 'accounts-balances',
+    })
+  }
+
+  /** Obligations with one row selected. The scope moves to that row's
+   *  creditor so it is in the list, the further filters are `All`, and the
+   *  status switch moves only as far as needed to show the row. */
+  private showObligation(row: Obligation, closed: boolean, late: boolean): void {
+    const current = obligationStatus(this.s)
+    let status: ObligationStatus = current
+    if (closed && current === 'open') status = 'closed'
+    if (!closed && current === 'closed') status = 'open'
+    this.navigate(
+      {
+        section: 'obligations',
+        clear: ['obligations'],
+        scope: {
+          obligationsRole: 'creditor',
+          obligationsQueue: 'issued',
+          obligationsStatus: status === 'open' ? undefined : status,
+          ...(typeof row.creditor_agent_id === 'string' && row.creditor_agent_id
+            ? { obligationsAgent: row.creditor_agent_id }
+            : {}),
+        },
+        selected: { obligation: row.invoice_id },
+        focus: 'obligations',
+      },
+      late,
+    )
+  }
+
+  /**
+   * Open Obligations on the obligation that matches: an open row of the
+   * snapshot, or a closed row of retained history. `miss` starts the sentence
+   * said when nothing matches; the operator then stays where they are. `link`
+   * names the link in Logs.
+   *
+   * The closed rows are read once before the link decides, in two cases:
+   *   - the rows held have no match;
+   *   - the match is a closed row and the switch is on Open. The rows held
+   *     are then those of the connect read, however old, and the server may
+   *     have pruned the invoice since: a closed row outside retention is not
+   *     shown (spec 60 §Web client filters and World layout, Obligations).
+   *     While Closed or All is shown the rows follow every tick, and the link
+   *     asks for nothing.
+   * A read that was already in flight was sent before the link was pressed:
+   * when it has no match, one more follows before a miss. A read that fails
+   * keeps the rows held, and the view says that it failed. Without a live
+   * stream nothing is read: the rows held decide.
+   *
+   * The answer of that read does not move an operator who has moved on
+   * meanwhile (spec 60 §In-app links: a link moves the operator, a late
+   * answer does not): the link is dropped, and Logs says so.
+   */
+  private async goToObligation(match: (row: Obligation) => boolean, miss: string, link: string): Promise<boolean> {
+    const resetCount = this.s.resetCount
+    const moves = this.moves
+    let found = matchObligation(this.s, match)
+    let read = false
+    const unverified = found !== null && found.closed && obligationStatus(this.s) === 'open'
+    if ((!found || unverified) && commandsEnabled(this.s)) {
+      let reads = this.closedInFlight !== null ? 2 : 1
+      do {
+        await this.readClosedObligations()
+        // The world was replaced meanwhile: the link was of the old one.
+        if (resetCount !== this.s.resetCount) return false
+        if (moves !== this.moves) {
+          this.notice(`${link} dropped: the section or sub-tab was changed while closed obligations were read`)
+          return false
+        }
+        read = true
+        found = matchObligation(this.s, match)
+      } while (!found && --reads > 0 && commandsEnabled(this.s))
+    }
+    if (!found) {
+      const closed = this.s.closed
+      let why = 'it is not open and retained history does not hold it'
+      if (!commandsEnabled(this.s)) why = 'it is not open, and closed obligations are not read while no stream is live'
+      else if (closed.status === 'failed') why = `it is not open, and closed obligations could not be read (${String(closed.error)})`
+      return this.linkMiss(`${miss}: ${why}.`)
+    }
+    this.showObligation(found.row, found.closed, read)
+    return true
+  }
+
+  /**
+   * Open Obligations on one invoice: an open obligation of the snapshot, or
+   * a closed obligation of retained history (spec 60 §In-app links, Detail
+   * panes). Returns false, and stays, when nothing matches.
+   */
+  openInvoice(invoiceId: string): Promise<boolean> {
+    return this.goToObligation(
+      (o) => o.invoice_id === invoiceId,
+      `No obligation matches ${invoiceId}`,
+      `link to ${invoiceId}`,
+    )
+  }
+
   /**
    * Drill-through from a message to Obligations with the correlated entity
-   * selected (spec 60 View F). The Obligations scope moves to the creditor of
-   * that obligation so the selected row is in the list. Returns false, and
-   * stays in Messages, when no open obligation matches (for example the
-   * invoice the message names has been paid).
+   * selected (spec 60 View F; §Web client, Sections). The message's
+   * `invoice_id` is used; the `settlement_demand_id` only when the message
+   * names no invoice, because a demand id is shared by many invoices. A
+   * closed retained obligation is a match. Returns false, and stays in
+   * Messages, when nothing matches.
    */
-  drillToObligation(messageId: number): boolean {
+  async drillToObligation(messageId: number): Promise<boolean> {
     const entry = this.s.messages.find((m) => m.id === messageId)
     if (!entry) return false
     const invoiceId = entry.message.invoice_id
     const demandId = entry.message.settlement_demand_id
-    const obligations = this.s.snapshot?.obligations ?? []
-    // The demand id is consulted only when the message names no invoice, as
-    // the TUI does: a demand id is shared by many invoices, so falling back to
-    // it for an invoice that is no longer open would select another invoice.
-    const target = invoiceId
-      ? obligations.find((o) => o.invoice_id === invoiceId)
-      : demandId
-        ? obligations.find((o) => o.settlement_demand_id === demandId || o.invoice_id === demandId)
-        : undefined
-    if (!target) {
-      this.notice(
-        `message ${String(entry.message.message_id ?? '')}: no open obligation matches ` +
-          `${String(invoiceId || demandId || '(no correlation id)')}`,
-        'warning',
+    const from = `message ${String(entry.message.message_id ?? '')}`
+    const miss = `${from}: no obligation matches`
+    if (invoiceId) {
+      return this.goToObligation(
+        (o) => o.invoice_id === invoiceId,
+        `${miss} ${String(invoiceId)}`,
+        `${from}: link to ${String(invoiceId)}`,
       )
-      return false
     }
-    const scope: UiState['scope'] = { ...this.s.ui.scope, obligationsRole: 'creditor', obligationsQueue: 'issued' }
-    if (typeof target.creditor_agent_id === 'string' && target.creditor_agent_id) {
-      scope.obligationsAgent = target.creditor_agent_id
+    if (demandId) {
+      return this.goToObligation(
+        (o) => o.settlement_demand_id === demandId || o.invoice_id === demandId,
+        `${miss} ${String(demandId)}`,
+        `${from}: link to ${String(demandId)}`,
+      )
     }
-    this.s.ui = {
-      ...this.s.ui,
-      section: 'obligations',
-      scope,
-      selected: { ...this.s.ui.selected, obligation: target.invoice_id },
-    }
-    // Spec 60 §Web client, Sections: a successful drill-through moves
-    // keyboard focus to the Obligations list.
-    this.focusRequest = 'obligations'
-    this.changed()
-    this.flush()
-    return true
+    return this.linkMiss(`${miss} (no correlation id)`)
   }
 }
 

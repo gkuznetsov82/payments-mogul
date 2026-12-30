@@ -1,30 +1,22 @@
 import { useMemo, useState } from 'react'
 import { DetailPane } from '../components/DetailPane'
+import { FilterBar } from '../components/FilterBar'
 import { ScopeSelect } from '../components/ScopeSelect'
 import { SelectList } from '../components/SelectList'
 import type { ListItem } from '../components/SelectList'
+import { matchRow, readFilters } from '../filters'
+import type { FilterRow } from '../filters'
 import { fmtCount } from '../format'
-import { SCOPE_ALL, agentOptions, resolveScope } from '../scope'
+import { SCOPE_ALL, agentOptions } from '../scope'
 import { useScope } from '../useScope'
 import type { Option } from '../scope'
 import { useSession, useSessionState } from '../session/context'
+import { commandsEnabled } from '../session/session'
 import type { Message, MessageEntry, Payload, Tone } from '../types'
 
-// The severity set is the contract itself (spec 52 §Message and action
-// acknowledgement contract), not a world id.
-const SEVERITY_OPTIONS: readonly Option[] = [
-  { value: SCOPE_ALL, label: 'All' },
-  { value: 'info', label: 'info' },
-  { value: 'warning', label: 'warning' },
-  { value: 'critical', label: 'critical' },
-]
-
-const SHOW_ALL = 'all'
-const SHOW_UNREAD = 'unread'
-const SHOW_OPTIONS: readonly Option[] = [
-  { value: SHOW_ALL, label: 'All' },
-  { value: SHOW_UNREAD, label: 'Unread' },
-]
+// The agent selector is drawn here, not by the filter bar, to keep the order
+// spec 60 §Web client, Sections gives it: vendors, then `MAL`, then Pops.
+const OWN_SELECTORS = ['agent'] as const
 
 function present(value: unknown): boolean {
   return value !== null && value !== undefined && value !== ''
@@ -66,57 +58,98 @@ function rowText(entry: MessageEntry): string {
   return parts.join(' · ') + (m.read ? ' (read)' : '')
 }
 
+interface Row {
+  entry: MessageEntry
+  text: string
+  /** What the filters of the view look at: the message payload, its visible
+   *  line and the client-local read flag. */
+  filter: FilterRow
+}
+
 /**
- * Messages: the operator attention queue (spec 60 View F, criterion 12).
- * Informational and navigation only: mark read is client-local and the one
- * way out is the drill-through to Obligations, where the entity-bound
+ * Messages: the operator attention queue (spec 60 View F; §Web client filters
+ * and World layout, Messages). Informational and navigation only: mark read
+ * is client-local, the filters only hide rows, and the ways out are in-app
+ * links, of which the drill-through to Obligations is where the entity-bound
  * actions live. No payment or control action is offered here.
  */
 export function Messages() {
   const session = useSession()
   const state = useSessionState()
-  // The message whose drill-through found no open obligation. Shown only
-  // while that message stays selected.
-  const [drillMiss, setDrillMiss] = useState<number | null>(null)
+  const scope = state.ui.scope
+  // The message whose drill-through found no obligation, and why. A transient
+  // note, shown only while that message stays selected. The reason is the one
+  // of that attempt: it is not worked out again from a later state, which
+  // would claim a look at retained history that was never made.
+  const [drillMiss, setDrillMiss] = useState<{ id: number; why: string } | null>(null)
 
-  // Spec 60 §Scope selectors: agent options are the ids the snapshot carries.
-  const agentChoices = useMemo<Option[]>(
-    () => [{ value: SCOPE_ALL, label: 'All agents' }, ...agentOptions(state.snapshot)],
-    [state.snapshot],
-  )
-  const severity = resolveScope(state.ui.scope.messagesSeverity, SEVERITY_OPTIONS, SCOPE_ALL)
-  const [agent] = useScope('messagesAgent', agentChoices, SCOPE_ALL)
-  const show = resolveScope(state.ui.scope.messagesRead, SHOW_OPTIONS, SHOW_ALL)
-
-  const filtered = useMemo(
+  const held = useMemo<Row[]>(
     () =>
-      state.messages.filter(({ message }) => {
-        if (severity !== SCOPE_ALL && message.severity !== severity) return false
-        if (agent !== SCOPE_ALL && message.agent_id !== agent) return false
-        if (show === SHOW_UNREAD && message.read) return false
-        return true
+      state.messages.map((entry) => {
+        const text = rowText(entry)
+        return { entry, text, filter: { event: null, data: entry.message, text, read: entry.message.read } }
       }),
-    [state.messages, severity, agent, show],
+    [state.messages],
   )
+  const filterRows = useMemo(() => held.map((row) => row.filter), [held])
+
+  // Spec 60 §Filter rules: options come from the snapshot and from the held
+  // rows. The parties the snapshot names come first, in its order; an agent
+  // only a held message names follows.
+  const agentChoices = useMemo<Option[]>(() => {
+    const options = agentOptions(state.snapshot)
+    const known = new Set(options.map((option) => option.value))
+    const extra = new Set<string>()
+    for (const { message } of state.messages) {
+      if (typeof message.agent_id === 'string' && message.agent_id && !known.has(message.agent_id)) extra.add(message.agent_id)
+    }
+    return [
+      { value: SCOPE_ALL, label: 'All agents' },
+      ...options,
+      ...[...extra].sort().map((id) => ({ value: id, label: id })),
+    ]
+  }, [state.snapshot, state.messages])
+  // A stored agent that neither source offers any more moves to `All agents`.
+  const [agent] = useScope('messagesAgent', agentChoices, SCOPE_ALL)
+
+  const filters = useMemo(() => {
+    const read = readFilters(scope, 'messages')
+    return { ...read, selectors: { ...read.selectors, agent } }
+  }, [scope, agent])
+  const filtered = useMemo(() => held.filter((row) => matchRow('messages', row.filter, filters)), [held, filters])
   const items = useMemo<ListItem<number>[]>(
-    () => filtered.map((entry) => ({ key: entry.id, text: rowText(entry), tone: rowTone(entry.message) })),
+    () => filtered.map((row) => ({ key: row.entry.id, text: row.text, tone: rowTone(row.entry.message) })),
     [filtered],
   )
   const unread = useMemo(() => state.messages.filter((entry) => !entry.message.read).length, [state.messages])
 
   // A selection the filters hide counts as no selection: the controls are
-  // selection-scoped and must act on a row the operator can see.
+  // selection-scoped and must act on a row the operator can see. The stored
+  // selection returns when the row is shown again (spec 60 §Selected-row detail).
   const selectedId = state.ui.selected.message
-  const selected = selectedId === null ? undefined : filtered.find((entry) => entry.id === selectedId)
+  const selected = selectedId === null ? undefined : filtered.find((row) => row.entry.id === selectedId)?.entry
   const correlated = selected ? correlationId(selected.message) : null
 
   const onSelect = (id: number) => {
     setDrillMiss(null)
     session.select('message', id)
   }
-  const onDrill = () => {
+  // Spec 60 §Web client, Sections: an open obligation or a closed retained
+  // one is a match; the session may have to read retained history first. On
+  // a miss the page stays here and says so.
+  const onDrill = async () => {
     if (!selected) return
-    setDrillMiss(session.drillToObligation(selected.id) ? null : selected.id)
+    const id = selected.id
+    setDrillMiss(null)
+    if (await session.drillToObligation(id)) return
+    // An obligation is looked for among the open rows of the snapshot and the
+    // closed rows of retained history; the latter can only be read while the
+    // stream is live. This is the state the session has just judged.
+    const now = session.getState()
+    let why = 'it is not open and retained history does not hold it'
+    if (!commandsEnabled(now)) why = 'it is not open, and closed obligations are not read while no stream is live'
+    else if (now.closed.status === 'failed') why = 'it is not open, and closed obligations could not be read'
+    setDrillMiss({ id, why })
   }
 
   let title: string | null = null
@@ -129,27 +162,22 @@ export function Messages() {
     record = { ...m, arrival_tick: selected.tick }
   }
 
+  // Why the drill-through stayed here.
+  const missText =
+    selected && drillMiss?.id === selected.id
+      ? `No obligation matches ${correlated ?? '(no correlation id)'}: ${drillMiss.why}.`
+      : ''
+
   return (
     <div className="flex h-full min-h-0 flex-col gap-2">
       <div className="flex flex-wrap items-center gap-3">
         <ScopeSelect
-          label="Severity"
-          value={severity}
-          options={SEVERITY_OPTIONS}
-          onChange={(value) => session.setScope('messagesSeverity', value)}
-        />
-        <ScopeSelect
           label="Agent"
           value={agent}
           options={agentChoices}
-          onChange={(value) => session.setScope('messagesAgent', value)}
+          onChange={(value) => session.setFilter('messages', 'agent', value === SCOPE_ALL ? undefined : value)}
         />
-        <ScopeSelect
-          label="Show"
-          value={show}
-          options={SHOW_OPTIONS}
-          onChange={(value) => session.setScope('messagesRead', value)}
-        />
+        <FilterBar view="messages" rows={filterRows} label="Messages filters" omit={OWN_SELECTORS} />
         <span className="tone-muted" data-testid="messages-counts">
           {fmtCount(filtered.length)} shown · {fmtCount(unread)} unread · {fmtCount(state.messages.length)} held
         </span>
@@ -167,12 +195,12 @@ export function Messages() {
         >
           Mark read
         </button>
-        <button type="button" className="btn" disabled={!selected || correlated === null} onClick={onDrill}>
+        <button type="button" className="btn" disabled={!selected || correlated === null} onClick={() => void onDrill()}>
           Open in Obligations
         </button>
-        {selected && drillMiss === selected.id ? (
+        {missText ? (
           <span role="status" className="tone-warning" data-testid="messages-drill-note">
-            No open obligation matches {correlated ?? '(no correlation id)'}. It may already be paid.
+            {missText}
           </span>
         ) : null}
       </div>
@@ -183,7 +211,7 @@ export function Messages() {
         {fmtCount(state.historyTicks)} ticks). The list holds at most {fmtCount(state.lineCap)} messages, oldest dropped
         first. Mark read stays in this browser. Payment actions are in Obligations.
       </p>
-      <div className="grid min-h-0 flex-1 grid-rows-[minmax(0,3fr)_minmax(0,2fr)] gap-2">
+      <div className="grid min-h-0 flex-1 grid-rows-[minmax(8rem,3fr)_minmax(6rem,2fr)] gap-2">
         <SelectList
           label="Messages"
           items={items}
@@ -191,7 +219,9 @@ export function Messages() {
           onSelect={onSelect}
           placeholder={state.messages.length ? '(no messages matching current filters)' : '(no messages)'}
         />
-        <DetailPane label="Messages detail" title={title} record={record} />
+        {/* Spec 60 §In-app links, Detail panes: the invoice id is the same
+            drill-through; party and product ids open the World view. */}
+        <DetailPane label="Messages detail" title={title} record={record} links />
       </div>
     </div>
   )

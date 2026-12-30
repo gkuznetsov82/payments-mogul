@@ -1,5 +1,8 @@
-import { NO_ROW_SELECTED, detailLines } from '../format'
+import type { ReactNode } from 'react'
+import { linkKindOf } from '../filters'
+import { NO_ROW_SELECTED, fmtValue } from '../format'
 import type { Payload } from '../types'
+import { IdLink } from './IdLink'
 
 export interface DetailSection {
   heading: string
@@ -16,6 +19,32 @@ interface Props {
   sections?: DetailSection[]
   /** A plain statement shown under the title, e.g. for a client notice. */
   notice?: string
+  /** Party, product and invoice ids are in-app links (spec 60 §In-app links,
+   *  Detail panes). The text of the pane is the same with and without. */
+  links?: boolean
+}
+
+/** `key: value` lines in a stable (sorted) order. With `links`, the value of
+ *  a field that names a party, a product or an invoice is a link whose text
+ *  is the literal id. */
+function fieldLines(record: Payload | null | undefined, links: boolean | undefined): ReactNode[] {
+  if (!record) return []
+  return Object.keys(record)
+    .sort()
+    .map((key) => {
+      const value = record[key]
+      const kind = links && typeof value === 'string' && value !== '' ? linkKindOf(key) : null
+      return (
+        <span key={key}>
+          {`\n  ${key}: `}
+          {kind ? (
+            <IdLink id={value as string} kind={kind} />
+          ) : (
+            fmtValue(value)
+          )}
+        </span>
+      )
+    })
 }
 
 /**
@@ -24,7 +53,7 @@ interface Props {
  * text is rendered as text nodes, never as markup. With no row selected the
  * pane says so.
  */
-export function DetailPane({ label, title, record, sections, notice }: Props) {
+export function DetailPane({ label, title, record, sections, notice, links }: Props) {
   return (
     <section
       role="region"
@@ -39,12 +68,12 @@ export function DetailPane({ label, title, record, sections, notice }: Props) {
         <pre className="m-0 whitespace-pre-wrap break-all font-mono">
           <span className="font-bold">{title}</span>
           {notice ? `\n${notice}` : ''}
-          {detailLines(record).map((line) => `\n  ${line}`)}
+          {fieldLines(record, links)}
           {(sections ?? []).map((section) => (
             <span key={section.heading}>
               {'\n'}
               <span className="font-bold">{section.heading}</span>
-              {section.record ? detailLines(section.record).map((line) => `\n  ${line}`) : '\n  (none)'}
+              {section.record ? fieldLines(section.record, links) : '\n  (none)'}
             </span>
           ))}
         </pre>

@@ -76,14 +76,6 @@ export function fmtValue(value: unknown): string {
   return String(value)
 }
 
-/** `key: value` lines in a stable (sorted) order, one field per line. */
-export function detailLines(record: Payload | null | undefined): string[] {
-  if (!record) return []
-  return Object.keys(record)
-    .sort()
-    .map((key) => `${key}: ${fmtValue(record[key])}`)
-}
-
 /** One end of a transfer: its path, or `-` when the event names none. */
 function end(value: unknown): string {
   return value === null || value === undefined || value === '' ? '-' : String(value)

@@ -31,9 +31,17 @@ export interface HistoryResponse {
   next_after_seq: number | null
 }
 
+/** One `pipeline_role_bindings` entry that names a product (spec 52
+ *  §Neighborhood flows, ADR-0011 decision 6). */
+export interface BoundProduct {
+  role?: string
+  product_id?: string
+}
+
 export interface ProductSnap extends Payload {
   product_id?: string
   product_label?: string
+  bound_products?: BoundProduct[]
 }
 
 export interface VendorSnap extends Payload {
@@ -64,7 +72,14 @@ export interface ContainerRow extends Payload {
   agent_id?: string | null
   product_id?: string
   container_ref?: string
+  /** The holder when the holder is a Pop; null otherwise (spec 52 §Money storage). */
   pop_id?: string | null
+  /** The depositor of a `{ctx.holder}` row: a Pop id or an instrument product
+   *  id. With `claim_ref` it is the claim identity (spec 52 §Money storage). */
+  holder_id?: string | null
+  /** The holder's reference of a claim at a custodian. */
+  claim_ref?: string | null
+  is_sink?: boolean
   path?: string
   currency?: string
   current_balance?: number | Money | null
@@ -124,7 +139,7 @@ export interface Snapshot extends Payload {
 
 // ---------------------------------------------------------------- client state
 
-export type SectionId = 'world' | 'pipeline' | 'books' | 'accounts' | 'obligations' | 'messages' | 'logs'
+export type SectionId = 'world' | 'pipeline' | 'books' | 'accounts' | 'obligations' | 'messages' | 'logs' | 'flows'
 
 /** The four windowed lists (spec 60 §Web client, Session and history). */
 export type LogId = 'pipeline' | 'books' | 'accounts' | 'logs'
@@ -164,6 +179,69 @@ export interface MessageEntry {
   id: number
   tick: number
   message: Message
+}
+
+/** What retained history holds for one `invoice_id` (spec 60 §Web client
+ *  filters and World layout, Obligations). */
+export interface InvoiceHistory {
+  invoice: Payload
+  /** `seq` of the latest retained `invoice_transaction_event`. */
+  invoiceSeq: number
+  /** Latest retained `settlement_resolution_event`, or null. */
+  resolution: Payload | null
+  /** `seq` of the latest retained resolution with `final_status = paid`; 0 when none. */
+  paidSeq: number
+}
+
+export interface ClosedObligations {
+  /**
+   * `none`: not read yet in this world. `loading`: a read is in flight; the
+   * entries of the last read stay in `records` meanwhile. `ok`: `records` is
+   * what the server retained at the last read. `failed`: the last read
+   * failed; `error` says why, and the entries read before it stay. The read
+   * that follows a tick while the last one is `ok` leaves `ok` as it is, so
+   * the view does not change once per tick.
+   */
+  status: 'none' | 'loading' | 'ok' | 'failed'
+  /** One entry per invoice whose invoice event is retained, open or closed,
+   *  in issue order. `closedObligations()` picks the closed ones. */
+  records: InvoiceHistory[]
+  /** `retained_from_tick` of the last successful read; null before one, and
+   *  when the server's store was empty. */
+  retainedFromTick: number | null
+  /** Reason of the last failed read; null after a read that succeeded. */
+  error: string | null
+}
+
+/** Where an in-app link asks keyboard focus to land (spec 60 §In-app links). */
+export type FocusTarget =
+  | 'obligations'
+  | 'pipeline'
+  | 'books-movements'
+  | 'books-ledgers'
+  | 'accounts-movements'
+  | 'accounts-balances'
+  | 'world-agents'
+  | 'world-pops'
+
+/** A node of the neighborhood diagram (spec 60 §Neighborhood flows). */
+export type FlowNodeKind = 'vendor' | 'product' | 'pop' | 'mal'
+
+export interface FlowNodeRef {
+  kind: FlowNodeKind
+  id: string
+}
+
+export type FlowLayer = 'money' | 'settlement' | 'population' | 'messages'
+
+/** Client state of the Flows section. It is not a command and is never
+ *  written to the world. */
+export interface FlowsUi {
+  /** The focused node; null means the first vendor in snapshot order. */
+  focus: FlowNodeRef | null
+  /** Hop count, `0` through `8`. */
+  hops: number
+  layers: Record<FlowLayer, boolean>
 }
 
 export type ConnState =
@@ -206,7 +284,9 @@ export interface OlderInfo {
   busy: boolean
 }
 
-export type WorldTab = 'summary' | 'agents' | 'pops' | 'controls'
+/** Web World sub-tabs (spec 60 §Web client filters and World layout): the
+ *  gates live on the selected product of Agents; there is no Controls tab. */
+export type WorldTab = 'summary' | 'agents' | 'pops'
 export type BooksTab = 'ledgers' | 'movements'
 export type AccountsTab = 'balances' | 'movements'
 
@@ -217,6 +297,9 @@ export interface UiState {
    * Scope selector and filter values, by key. An absent key means "the
    * default", which the section derives from the current snapshot
    * (spec 60 §Scope selectors). No world id is ever a default in code.
+   * `accountsRow` is the Balances row a link asked to show (a `rowKey` of
+   * `containers.ts`, handoff 96): set by `openBalancesRow`, removed when the
+   * Balances product or Pop scope changes.
    */
   scope: Record<string, string | undefined>
   selected: {
@@ -260,6 +343,22 @@ export interface SessionState {
   retainedFromTick: number | null
   lastCommittedTick: number | null
   messages: MessageEntry[]
+  /** Closed obligations as read from retained history (handoff 94). */
+  closed: ClosedObligations
+  /** Says why an in-app link did not navigate; null when there is nothing to say. */
+  linkNotice: string | null
+  /** Flows section: focus, hop count and layers (handoff 95). */
+  flows: FlowsUi
+  /**
+   * The lowest tick whose events this client holds in full, as far as the
+   * fill, the join and the stream go. Null when it cannot say: after a fill
+   * and a join that both failed, until one tick has been seen from its
+   * start; and while the snapshot is of a tick whose events are not in yet
+   * (between the snapshot read of a connect and its fill, and after a read
+   * that overtook the stream, until that tick's commit arrives). A held-tick
+   * mark, not an accumulator. The line cap is judged apart, per list.
+   */
+  flowsHeldFrom: number | null
   ui: UiState
   /** Rises by one on every world reset. */
   resetCount: number

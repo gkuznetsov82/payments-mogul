@@ -1,7 +1,7 @@
 // Scope selector helpers (spec 60 §Scope selectors). Every option is read
 // from the current snapshot. No vendor, product or Pop id is fixed here.
 
-import type { ProductSnap, Snapshot } from './types'
+import type { Snapshot } from './types'
 
 export interface Option {
   value: string
@@ -36,6 +36,19 @@ export function malId(snap: Snapshot | null): string | null {
   return typeof id === 'string' && id ? id : null
 }
 
+/**
+ * What kind of party an id names in the snapshot, or null when it names none
+ * (spec 60 §In-app links: id resolution uses the snapshot only). Own keys
+ * only: an id that happens to be a property of every object names no party.
+ */
+export function partyKind(snap: Snapshot | null, id: string): 'vendor' | 'mal' | 'pop' | null {
+  const own = (map: object | null | undefined) => map != null && Object.prototype.hasOwnProperty.call(map, id)
+  if (own(snap?.vendors)) return 'vendor'
+  if (malId(snap) === id) return 'mal'
+  if (own(snap?.pops)) return 'pop'
+  return null
+}
+
 export function vendorLabel(snap: Snapshot | null, vendorId: string): string {
   const label = snap?.vendors?.[vendorId]?.vendor_label
   return typeof label === 'string' && label ? label : vendorId
@@ -55,36 +68,16 @@ export function productIds(snap: Snapshot | null): string[] {
   return [...ids].sort()
 }
 
-export interface ProductTarget {
-  /** Selector value: `vendor_id` and `product_id` joined by a separator. */
-  key: string
-  vendorId: string
-  productId: string
-  label: string
-  product: ProductSnap
-}
-
-const TARGET_SEPARATOR = '::'
-
-/** Every `(vendor_id, product_id)` pair of the snapshot: the explicit target
- *  of a gate command (spec 51 §Agent controls). */
-export function productTargets(snap: Snapshot | null): ProductTarget[] {
-  const out: ProductTarget[] = []
+/**
+ * The vendor whose products carry `productId`, or null when none does; the
+ * first in id order when several do. Own keys only, as for `partyKind`.
+ */
+export function productVendor(snap: Snapshot | null, productId: string): string | null {
   for (const vendorId of vendorIds(snap)) {
-    const vendor = snap?.vendors?.[vendorId]
-    for (const productId of Object.keys(vendor?.products ?? {}).sort()) {
-      const product = vendor?.products?.[productId] ?? {}
-      const productLabel = typeof product.product_label === 'string' && product.product_label ? product.product_label : productId
-      out.push({
-        key: `${vendorId}${TARGET_SEPARATOR}${productId}`,
-        vendorId,
-        productId,
-        label: `${vendorLabel(snap, vendorId)} / ${productLabel}`,
-        product,
-      })
-    }
+    const products = snap?.vendors?.[vendorId]?.products
+    if (products != null && Object.prototype.hasOwnProperty.call(products, productId)) return vendorId
   }
-  return out
+  return null
 }
 
 /** Vendors, then `MAL`, then Pops: every party the snapshot names. */
@@ -97,7 +90,7 @@ export function agentOptions(snap: Snapshot | null): Option[] {
 }
 
 /** Counterparty options for `DisableTx` / `EnableTx`: one vendor or one Pop.
- *  `MAL` is never a counterparty (spec 60 §Scope selectors, World / Controls). */
+ *  `MAL` is never a counterparty (spec 60 §World / Agents on the web client). */
 export function counterpartyOptions(snap: Snapshot | null): Option[] {
   return [
     ...vendorIds(snap).map((id) => ({ value: id, label: `vendor · ${vendorLabel(snap, id)} (${id})` })),

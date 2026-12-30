@@ -178,7 +178,7 @@ export function createServer(init: { snapshot?: Snapshot; records?: HistoryRecor
 }
 
 /** GET /history/events as spec 51 §Event history query defines it. */
-function historyResponse(server: MockServer, query: URLSearchParams) {
+export function historyResponse(server: MockServer, query: URLSearchParams) {
   const num = (name: string): number | null => (query.has(name) ? Number(query.get(name)) : null)
   const fromTick = num('from_tick')
   const toTick = num('to_tick')
@@ -209,6 +209,48 @@ export function rec(seq: number, tick: number, event: string, data: Payload = {}
 }
 
 const money = (amount: string, currency = 'USD') => ({ amount, currency })
+
+/** One `invoice_transaction_event` record: a payable fee invoice of the
+ *  invented world unless `extra` says otherwise (spec 52). */
+export function invoiceRec(seq: number, tick: number, invoiceId: string, extra: Payload = {}): HistoryRecord {
+  return rec(seq, tick, 'invoice_transaction_event', {
+    product_id: 'p_scheme',
+    invoice_id: invoiceId,
+    invoice_category: 'fee',
+    fee_id: 'fee_scheme',
+    settlement_demand_id: null,
+    payment_due_date: '2030-03-09',
+    creditor_agent_id: 'v_scheme',
+    debtor_agent_id: 'v_issuer',
+    amount: money('42.10'),
+    status: 'invoiced',
+    payable: true,
+    ...extra,
+  })
+}
+
+/** One `settlement_resolution_event` record of an invoice; `paid` unless
+ *  another `final_status` is given. */
+export function resolutionRec(
+  seq: number,
+  tick: number,
+  invoiceId: string,
+  finalStatus = 'paid',
+  extra: Payload = {},
+): HistoryRecord {
+  return rec(seq, tick, 'settlement_resolution_event', {
+    product_id: 'p_scheme',
+    invoice_id: invoiceId,
+    invoice_category: 'fee',
+    creditor_agent_id: 'v_scheme',
+    debtor_agent_id: 'v_issuer',
+    settled_amount: money(finalStatus === 'paid' ? '42.10' : '0.00'),
+    residual_amount: money(finalStatus === 'paid' ? '0.00' : '42.10'),
+    mode: 'autopay',
+    final_status: finalStatus,
+    ...extra,
+  })
+}
 
 /** A small invented world: two vendors, one Pop, `MAL`. */
 export function makeSnapshot(overrides: Partial<Snapshot> = {}): Snapshot {
@@ -423,6 +465,47 @@ export function makeSnapshot(overrides: Partial<Snapshot> = {}): Snapshot {
   }
 }
 
+/** The event names of the closed-obligation read (spec 60 §Web client
+ *  filters and World layout, Obligations). */
+export const CLOSED_READ_EVENTS = ['invoice_transaction_event', 'settlement_resolution_event']
+
+/** Whether a request is the closed-obligation read: those two event names
+ *  and no upper tick bound (an Older block always has one). */
+export function isClosedRead(call: Call): boolean {
+  return (
+    call.method === 'GET' &&
+    call.path === '/history/events' &&
+    !call.query.has('to_tick') &&
+    call.query.getAll('event').join() === CLOSED_READ_EVENTS.join()
+  )
+}
+
+export function closedReads(server: MockServer): Call[] {
+  return server.calls.filter(isClosedRead)
+}
+
+export interface HeldRead {
+  call: Call
+  /** Answer it: with what the server holds now, or with the given response. */
+  answer(response?: { status?: number; body: unknown }): void
+}
+
+/**
+ * Hold every closed-obligation read from now on until the test answers it.
+ * Other history requests are served as usual. Returns the reads held, in the
+ * order they were made.
+ */
+export function holdClosedReads(server: MockServer): HeldRead[] {
+  const held: HeldRead[] = []
+  server.handlers['GET /history/events'] = (call) => {
+    if (!isClosedRead(call)) return { body: historyResponse(server, call.query) }
+    return new Promise((resolve) => {
+      held.push({ call, answer: (response) => resolve(response ?? { body: historyResponse(server, call.query) }) })
+    })
+  }
+  return held
+}
+
 /** Let pending promise chains and zero-delay timers run. */
 export async function settle(rounds = 6): Promise<void> {
   for (let i = 0; i < rounds; i++) {
@@ -432,7 +515,9 @@ export async function settle(rounds = 6): Promise<void> {
 
 /**
  * A session on the mocked server, connected and joined: snapshot read, window
- * filled, stream open. Returns the session and its stream.
+ * filled, stream open. Returns the session and its stream. The join is
+ * followed by the closed-obligation read (handoff 94): one more
+ * GET /history/events, which `closedReads` picks out.
  */
 export async function connect(
   server: MockServer,

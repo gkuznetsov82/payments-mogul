@@ -201,8 +201,18 @@ describe('criterion 15: current state is the snapshot', () => {
       [
         'amountScaleDp',
         'banner',
+        // Handoff 94: what the closed-obligation read returned from retained
+        // history. It is replaced by each read, never built up from events.
+        'closed',
         'conn',
         'defaultCurrency',
+        // Handoff 95: the Flows view state (focus, hop count, layers). The
+        // operator sets it; no event adds to it.
+        'flows',
+        // Handoff 95: a mark, the lowest tick whose events are held in full.
+        // It is set by a fill, a join or a tick opening, never summed. Flow
+        // figures are computed from the held lines of one tick when drawn.
+        'flowsHeldFrom',
         'historyMaxTicks',
         'historyTicks',
         'intakeOpen',
@@ -211,6 +221,8 @@ describe('criterion 15: current state is the snapshot', () => {
         'lastControl',
         'lastTickSummary',
         'lineCap',
+        // Handoff 94: the sentence of a link that led nowhere.
+        'linkNotice',
         'logs',
         'messages',
         'older',
@@ -227,6 +239,11 @@ describe('criterion 15: current state is the snapshot', () => {
         'worldGeneration',
       ].sort(),
     )
+    // Neither holds an amount or a count of the world: the Flows state is
+    // ids, an integer from 0 through 8 and four switches, the mark a tick id.
+    const st = session.getState()
+    expect(st.flows).toEqual({ focus: null, hops: 1, layers: { money: true, settlement: true, population: false, messages: false } })
+    expect(st.flowsHeldFrom).toBe(3)
     session.stop()
   })
 

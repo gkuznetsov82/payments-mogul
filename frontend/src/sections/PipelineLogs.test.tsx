@@ -1,5 +1,7 @@
 // Handoff 93 criteria 8, 13 and 14 for the Pipeline and Logs sections
-// (spec 60 View B, §Web client "Windowed event names", §Selected-row detail).
+// (spec 60 View B, §Web client "Windowed event names", §Selected-row detail),
+// and handoff 94 criteria 3, 6 and 10 (spec 60 §Web client filters and World
+// layout: Pipeline, Logs; §In-app links, Detail panes).
 // Ids are fixture data of an invented world.
 
 import { render, screen, waitFor, within } from '@testing-library/react'
@@ -8,7 +10,10 @@ import { beforeEach, describe, expect, it } from 'vitest'
 import App from '../App'
 import { SessionContext } from '../session/context'
 import type { Session } from '../session/session'
+import { filterKey } from '../filters'
+import { SCOPE_ALL } from '../scope'
 import { MockEventSource, connect, createServer, makeSnapshot, rec, settle } from '../test/harness'
+import type { MockServer } from '../test/harness'
 import type { Envelope, HistoryRecord, Payload } from '../types'
 import { Logs } from './Logs'
 import { Pipeline } from './Pipeline'
@@ -522,6 +527,1018 @@ describe('Logs (criteria 13, 14)', () => {
 
     await user.click(screen.getByRole('button', { name: 'Live' }))
     await waitFor(() => expect(texts(logList()).some((line) => line.startsWith('tick_committed T4'))).toBe(false))
+    session.stop()
+  })
+})
+
+// ---------------------------------------------------------------- handoff 94
+
+const selector = (name: string) => screen.getByRole('combobox', { name }) as HTMLSelectElement
+const optionsOf = (name: string) => [...selector(name).options].map((o) => o.value)
+const tickFrom = () => screen.getByLabelText('Tick from') as HTMLInputElement
+const tickTo = () => screen.getByLabelText('Tick to') as HTMLInputElement
+const textBox = () => screen.getByLabelText('Text') as HTMLInputElement
+const clearButton = () => screen.getByRole('button', { name: 'Clear filters' })
+
+/** One pipeline world: three intents of two roots, a fee, two invoices, a demand. */
+const P_ORIGINAL: Payload = {
+  tick_id: 5,
+  product_id: 'p_scheme',
+  pipeline_profile_id: 'channel_profile',
+  intent_id: 'Spend-Authorization',
+  root_intent_id: 'root-5-a',
+  root_kind: 'Spend',
+  message_kind: 'authorization',
+  intent_stage: 'original_incoming',
+  pop_id: 'pop_a',
+  instrument_vendor_id: 'v_issuer',
+  instrument_product_id: 'p_card',
+  txn_count: 31,
+  amount: { amount: '1234.50', currency: 'USD' },
+}
+const P_ROUTED: Payload = {
+  tick_id: 5,
+  product_id: 'p_scheme',
+  pipeline_profile_id: 'channel_profile',
+  intent_id: 'to_issuer',
+  root_intent_id: 'root-5-a',
+  root_kind: 'Spend',
+  message_kind: 'authorization',
+  intent_stage: 'routed_outgoing',
+  destination_role: 'issuer_processor',
+  destination_vendor_id: 'v_issuer',
+  destination_product_id: 'p_card',
+  txn_count: 31,
+  amount: { amount: '1234.50', currency: 'USD' },
+  status: 'executed',
+  reason_code: 'OK',
+}
+const P_REJECTED: Payload = {
+  tick_id: 6,
+  product_id: 'p_card',
+  pipeline_profile_id: 'card_profile',
+  intent_id: 'to_processor',
+  root_intent_id: 'root-6-b',
+  root_kind: 'Return',
+  message_kind: 'clearing',
+  intent_stage: 'routed_outgoing',
+  destination_role: 'processor',
+  destination_product_id: 'p_proc',
+  txn_count: 2,
+  amount: { amount: '20.00', currency: 'USD' },
+  status: 'rejected',
+  reason_code: 'INSUFFICIENT_BALANCE',
+}
+const P_FEE: Payload = {
+  tick_id: 6,
+  product_id: 'p_scheme',
+  pipeline_profile_id: 'channel_profile',
+  fee_id: 'fee_scheme',
+  trigger_id: 'Spend-Clearing',
+  beneficiary_agent_id: 'v_scheme',
+  beneficiary_product_id: 'p_scheme',
+  payer_agent_id: 'v_issuer',
+  fee_amount: { amount: '12.66', currency: 'USD' },
+  status: 'accrued',
+}
+const P_INVOICE_FEE: Payload = {
+  tick_id: 6,
+  product_id: 'p_scheme',
+  invoice_id: 'inv_fee_1',
+  invoice_category: 'fee',
+  fee_id: 'fee_scheme',
+  creditor_agent_id: 'v_scheme',
+  debtor_agent_id: 'v_issuer',
+  amount: { amount: '42.10', currency: 'USD' },
+  payable: true,
+  status: 'invoiced',
+}
+const P_INVOICE_SD: Payload = {
+  tick_id: 7,
+  product_id: 'p_scheme',
+  invoice_id: 'inv_sd_1',
+  invoice_category: 'settlement_demand',
+  settlement_demand_id: 'sd_clearing',
+  creditor_agent_id: 'v_scheme',
+  debtor_agent_id: 'pop_a',
+  amount: { amount: '1234.50', currency: 'USD' },
+  payable: true,
+  status: 'invoiced',
+}
+const P_DEMAND: Payload = {
+  tick_id: 7,
+  settlement_demand_id: 'sd_clearing',
+  creditor_agent_id: 'v_scheme',
+  debtor_agent_id: 'v_issuer',
+  amount: { amount: '1234.50', currency: 'USD' },
+}
+const PIPELINE_WORLD: [string, Payload][] = [
+  ['transaction_intent_event', P_ORIGINAL],
+  ['transaction_intent_event', P_ROUTED],
+  ['transaction_intent_event', P_REJECTED],
+  ['fee_accrual_event', P_FEE],
+  ['invoice_transaction_event', P_INVOICE_FEE],
+  ['invoice_transaction_event', P_INVOICE_SD],
+  ['settlement_demand_event', P_DEMAND],
+]
+/** Short names of the seven lines, in stream order. */
+const NAMES = ['original', 'routed', 'rejected', 'fee', 'invoice_fee', 'invoice_sd', 'demand']
+
+/** Which of the seven lines are shown, by short name. */
+function shownNames(): string[] {
+  const marks: [string, RegExp][] = [
+    ['original', /^intent\[original\]/],
+    ['routed', /^intent\[routed\/executed\]/],
+    ['rejected', /^intent\[routed\/rejected\]/],
+    ['fee', /^fee T/],
+    ['invoice_fee', /^invoice .*id=inv_fee_1/],
+    ['invoice_sd', /^invoice .*id=inv_sd_1/],
+    ['demand', /^demand T/],
+  ]
+  return texts(pipelineList()).map((line) => marks.find(([, mark]) => mark.test(line))?.[0] ?? `? ${line}`)
+}
+
+async function pipelineWorld(events: [string, Payload][] = PIPELINE_WORLD) {
+  const server = createServer()
+  const { session, es } = await connect(server)
+  renderIn(session, 'pipeline')
+  emitAll(es, events, 1)
+  await waitFor(() => expect(texts(pipelineList())).toHaveLength(events.length))
+  return { server, session, es }
+}
+
+describe('Pipeline filters (handoff 94 criterion 3)', () => {
+  beforeEach(() => MockEventSource.reset())
+
+  it('shows every held line while every filter is All', async () => {
+    const { session } = await pipelineWorld()
+    expect(shownNames()).toEqual(NAMES)
+    for (const name of ['Product', 'Counterparty', 'Kind', 'Root kind', 'Message kind', 'Category', 'Status', 'Root intent']) {
+      expect(selector(name).value).toBe(SCOPE_ALL)
+    }
+    expect(clearButton()).toBeDisabled()
+    expect(screen.queryByTestId('filter-note-pipeline')).not.toBeInTheDocument()
+    session.stop()
+  })
+
+  it('product: one product_id or destination_product_id', async () => {
+    const user = userEvent.setup()
+    const { session } = await pipelineWorld()
+    // The snapshot's products and the ones only a held line names.
+    expect(optionsOf('Product')).toEqual([SCOPE_ALL, 'p_card', 'p_proc', 'p_scheme'])
+
+    await user.selectOptions(selector('Product'), 'p_card')
+    // Routed to p_card, and sent from p_card.
+    expect(shownNames()).toEqual(['routed', 'rejected'])
+    await user.selectOptions(selector('Product'), 'p_proc')
+    expect(shownNames()).toEqual(['rejected'])
+    await user.selectOptions(selector('Product'), 'p_scheme')
+    // The demand names no product: it is hidden.
+    expect(shownNames()).toEqual(['original', 'routed', 'fee', 'invoice_fee', 'invoice_sd'])
+    session.stop()
+  })
+
+  it('counterparty: each of the eight fields the spec names', async () => {
+    const user = userEvent.setup()
+    const FIELDS = [
+      'creditor_agent_id',
+      'debtor_agent_id',
+      'beneficiary_agent_id',
+      'payer_agent_id',
+      'destination_vendor_id',
+      'instrument_vendor_id',
+      'instrument_product_id',
+      'pop_id',
+    ]
+    // One line per field, told apart by its fee id, and one that names no party.
+    const events: [string, Payload][] = [
+      ...FIELDS.map((field, i): [string, Payload] => ['fee_accrual_event', { tick_id: 5, fee_id: `fee_${i}`, [field]: `cp_${field}` }]),
+      ['fee_accrual_event', { tick_id: 5, fee_id: 'fee_none', product_id: 'cp_pop_id', source_agent_id: 'cp_pop_id' }],
+    ]
+    const { session } = await pipelineWorld(events)
+    expect(optionsOf('Counterparty')).toEqual([SCOPE_ALL, ...FIELDS.map((field) => `cp_${field}`).sort()])
+
+    for (const [i, field] of FIELDS.entries()) {
+      await user.selectOptions(selector('Counterparty'), `cp_${field}`)
+      const lines = texts(pipelineList())
+      expect(lines, field).toHaveLength(1)
+      expect(lines[0], field).toContain(`id=fee_${i} `)
+    }
+    await user.selectOptions(selector('Counterparty'), SCOPE_ALL)
+    expect(texts(pipelineList())).toHaveLength(9)
+    session.stop()
+  })
+
+  it('counterparty: one id matches whichever field carries it', async () => {
+    const user = userEvent.setup()
+    const { session } = await pipelineWorld()
+    expect(optionsOf('Counterparty')).toEqual([SCOPE_ALL, 'p_card', 'pop_a', 'v_issuer', 'v_scheme'])
+    await user.selectOptions(selector('Counterparty'), 'v_issuer')
+    // instrument vendor, destination vendor, payer, debtor, debtor.
+    expect(shownNames()).toEqual(['original', 'routed', 'fee', 'invoice_fee', 'demand'])
+    await user.selectOptions(selector('Counterparty'), 'pop_a')
+    expect(shownNames()).toEqual(['original', 'invoice_sd'])
+    await user.selectOptions(selector('Counterparty'), 'p_card')
+    expect(shownNames()).toEqual(['original'])
+    session.stop()
+  })
+
+  it('kind: the four event names', async () => {
+    const user = userEvent.setup()
+    const { session } = await pipelineWorld()
+    expect(optionsOf('Kind')).toEqual([
+      SCOPE_ALL,
+      'transaction_intent_event',
+      'fee_accrual_event',
+      'invoice_transaction_event',
+      'settlement_demand_event',
+    ])
+    await user.selectOptions(selector('Kind'), 'transaction_intent_event')
+    expect(shownNames()).toEqual(['original', 'routed', 'rejected'])
+    await user.selectOptions(selector('Kind'), 'fee_accrual_event')
+    expect(shownNames()).toEqual(['fee'])
+    await user.selectOptions(selector('Kind'), 'invoice_transaction_event')
+    expect(shownNames()).toEqual(['invoice_fee', 'invoice_sd'])
+    await user.selectOptions(selector('Kind'), 'settlement_demand_event')
+    expect(shownNames()).toEqual(['demand'])
+    session.stop()
+  })
+
+  it('root kind and message kind: the values held intents carry', async () => {
+    const user = userEvent.setup()
+    const { session } = await pipelineWorld()
+    expect(optionsOf('Root kind')).toEqual([SCOPE_ALL, 'Return', 'Spend'])
+    expect(optionsOf('Message kind')).toEqual([SCOPE_ALL, 'authorization', 'clearing'])
+
+    await user.selectOptions(selector('Root kind'), 'Spend')
+    expect(shownNames()).toEqual(['original', 'routed'])
+    await user.selectOptions(selector('Root kind'), 'Return')
+    expect(shownNames()).toEqual(['rejected'])
+    await user.selectOptions(selector('Root kind'), SCOPE_ALL)
+
+    await user.selectOptions(selector('Message kind'), 'authorization')
+    expect(shownNames()).toEqual(['original', 'routed'])
+    await user.selectOptions(selector('Message kind'), 'clearing')
+    expect(shownNames()).toEqual(['rejected'])
+    session.stop()
+  })
+
+  it('category: fee and settlement_demand, and an intent is hidden whenever it is not All', async () => {
+    const user = userEvent.setup()
+    const { session } = await pipelineWorld()
+    expect(optionsOf('Category')).toEqual([SCOPE_ALL, 'fee', 'settlement_demand'])
+
+    await user.selectOptions(selector('Category'), 'fee')
+    // The fee accrual and the invoice whose invoice_category is fee.
+    expect(shownNames()).toEqual(['fee', 'invoice_fee'])
+    await user.selectOptions(selector('Category'), 'settlement_demand')
+    // The invoice of that category and the settlement demand event.
+    expect(shownNames()).toEqual(['invoice_sd', 'demand'])
+    await user.selectOptions(selector('Category'), SCOPE_ALL)
+    expect(shownNames()).toEqual(NAMES)
+    session.stop()
+  })
+
+  it('category: a demand whose invoice_category is fee is a fee line too', async () => {
+    const user = userEvent.setup()
+    const { session } = await pipelineWorld([
+      ...PIPELINE_WORLD,
+      ['settlement_demand_event', { ...P_DEMAND, settlement_demand_id: 'sd_fee_like', invoice_category: 'fee' }],
+    ])
+    await user.selectOptions(selector('Category'), 'fee')
+    expect(texts(pipelineList()).map((line) => line.split(' ').slice(0, 3).join(' '))).toEqual([
+      'fee T6 prof=channel_profile',
+      'invoice T6 date=None',
+      'demand T7 sd_fee_like',
+    ])
+    await user.selectOptions(selector('Category'), 'settlement_demand')
+    expect(texts(pipelineList()).filter((line) => line.startsWith('demand T7'))).toHaveLength(2)
+    session.stop()
+  })
+
+  it('status: one status a held line carries', async () => {
+    const user = userEvent.setup()
+    const { session } = await pipelineWorld()
+    expect(optionsOf('Status')).toEqual([SCOPE_ALL, 'accrued', 'executed', 'invoiced', 'rejected'])
+    await user.selectOptions(selector('Status'), 'rejected')
+    expect(shownNames()).toEqual(['rejected'])
+    await user.selectOptions(selector('Status'), 'invoiced')
+    expect(shownNames()).toEqual(['invoice_fee', 'invoice_sd'])
+    await user.selectOptions(selector('Status'), 'accrued')
+    expect(shownNames()).toEqual(['fee'])
+    // The original intent and the demand carry no status: hidden under any.
+    await user.selectOptions(selector('Status'), 'executed')
+    expect(shownNames()).toEqual(['routed'])
+    session.stop()
+  })
+
+  it('root intent: the original intent and its routed derivatives', async () => {
+    const user = userEvent.setup()
+    const { session } = await pipelineWorld()
+    expect(optionsOf('Root intent')).toEqual([SCOPE_ALL, 'root-5-a', 'root-6-b'])
+    await user.selectOptions(selector('Root intent'), 'root-5-a')
+    expect(shownNames()).toEqual(['original', 'routed'])
+    await user.selectOptions(selector('Root intent'), 'root-6-b')
+    expect(shownNames()).toEqual(['rejected'])
+    session.stop()
+  })
+
+  it('tick range: inclusive, either bound alone, and emptied again', async () => {
+    const user = userEvent.setup()
+    const { session } = await pipelineWorld()
+    await user.type(tickFrom(), '6')
+    expect(shownNames()).toEqual(['rejected', 'fee', 'invoice_fee', 'invoice_sd', 'demand'])
+    await user.type(tickTo(), '6')
+    expect(shownNames()).toEqual(['rejected', 'fee', 'invoice_fee'])
+    await user.clear(tickFrom())
+    expect(shownNames()).toEqual(['original', 'routed', 'rejected', 'fee', 'invoice_fee'])
+    await user.clear(tickTo())
+    await user.type(tickTo(), '4')
+    expect(shownNames()).toEqual([])
+    await user.clear(tickTo())
+    expect(shownNames()).toEqual(NAMES)
+    session.stop()
+  })
+
+  it('text: the visible line, whatever the letter case', async () => {
+    const user = userEvent.setup()
+    const { session } = await pipelineWorld()
+    // `[[` types one `[`.
+    await user.type(textBox(), 'INTENT[[ROUTED')
+    expect(textBox().value).toBe('INTENT[ROUTED')
+    expect(shownNames()).toEqual(['routed', 'rejected'])
+    await user.clear(textBox())
+    await user.type(textBox(), 'amt=1,234.50 usd')
+    expect(shownNames()).toEqual(['original', 'routed', 'invoice_sd', 'demand'])
+    await user.clear(textBox())
+    await user.type(textBox(), 'no line says this')
+    expect(shownNames()).toEqual([])
+    expect(pipelineList()).toHaveTextContent('(no held line matches the filters)')
+    session.stop()
+  })
+
+  it('text: intent id, root intent id, fee id, invoice id, settlement demand id, trigger id and reason code', async () => {
+    const user = userEvent.setup()
+    const FIELDS = ['intent_id', 'root_intent_id', 'fee_id', 'invoice_id', 'trigger_id', 'reason_code']
+    // A demand line shows none of these fields, and an invoice line does not
+    // show its settlement demand id: each is found through the payload alone.
+    const events: [string, Payload][] = [
+      ...FIELDS.map((field, i): [string, Payload] => [
+        'settlement_demand_event',
+        { tick_id: 5, settlement_demand_id: `sd_${i}`, creditor_agent_id: 'v_scheme', debtor_agent_id: 'v_issuer', [field]: `Needle-${field}` },
+      ]),
+      ['invoice_transaction_event', { tick_id: 5, invoice_id: 'inv_9', invoice_category: 'fee', settlement_demand_id: 'Needle-settlement_demand_id' }],
+      // Not a field the spec names: never found.
+      ['settlement_demand_event', { tick_id: 5, settlement_demand_id: 'sd_other', pipeline_profile_id: 'Needle-pipeline_profile_id' }],
+    ]
+    const { session } = await pipelineWorld(events)
+    for (const line of texts(pipelineList())) {
+      if (line.startsWith('demand')) expect(line).not.toContain('Needle')
+      else expect(line).not.toContain('Needle-settlement_demand_id')
+    }
+
+    for (const [i, field] of FIELDS.entries()) {
+      await user.clear(textBox())
+      await user.type(textBox(), `needle-${field}`)
+      const lines = texts(pipelineList())
+      expect(lines, field).toHaveLength(1)
+      expect(lines[0], field).toContain(`demand T5 sd_${i} `)
+    }
+    await user.clear(textBox())
+    await user.type(textBox(), 'NEEDLE-SETTLEMENT_DEMAND_ID')
+    expect(texts(pipelineList())).toEqual([expect.stringContaining('id=inv_9')])
+
+    await user.clear(textBox())
+    await user.type(textBox(), 'needle-pipeline_profile_id')
+    expect(texts(pipelineList())).toEqual([])
+    // Every named field at once: the seven lines that carry a needle.
+    await user.clear(textBox())
+    await user.type(textBox(), 'needle-')
+    expect(texts(pipelineList())).toHaveLength(7)
+    session.stop()
+  })
+
+  it('combines the filters, and Clear filters restores the full held list', async () => {
+    const user = userEvent.setup()
+    const { session } = await pipelineWorld()
+    await user.selectOptions(selector('Product'), 'p_scheme')
+    await user.selectOptions(selector('Counterparty'), 'v_issuer')
+    expect(shownNames()).toEqual(['original', 'routed', 'fee', 'invoice_fee'])
+    await user.selectOptions(selector('Kind'), 'transaction_intent_event')
+    expect(shownNames()).toEqual(['original', 'routed'])
+    await user.selectOptions(selector('Status'), 'executed')
+    expect(shownNames()).toEqual(['routed'])
+    await user.type(tickFrom(), '5')
+    await user.type(tickTo(), '5')
+    await user.type(textBox(), 'to_issuer')
+    expect(shownNames()).toEqual(['routed'])
+    expect(screen.getByTestId('filter-note-pipeline')).toHaveTextContent('Filters show 1 of 7 held lines. Totals are not affected.')
+    // One more filter that the line fails hides it.
+    await user.selectOptions(selector('Category'), 'fee')
+    expect(shownNames()).toEqual([])
+
+    await user.click(clearButton())
+    expect(shownNames()).toEqual(NAMES)
+    for (const name of ['Product', 'Counterparty', 'Kind', 'Root kind', 'Message kind', 'Category', 'Status', 'Root intent']) {
+      expect(selector(name).value).toBe(SCOPE_ALL)
+    }
+    expect(tickFrom().value).toBe('')
+    expect(tickTo().value).toBe('')
+    expect(textBox().value).toBe('')
+    expect(clearButton()).toBeDisabled()
+    // The session held all seven lines throughout.
+    expect(session.getState().logs.pipeline).toHaveLength(7)
+    session.stop()
+  })
+
+  it('issues no request on a filter change, and leaves the snapshot alone', async () => {
+    const user = userEvent.setup()
+    const { session, server } = await pipelineWorld()
+    await settle()
+    const before = server.calls.length
+    const snapshot = session.getState().snapshot
+
+    await user.selectOptions(selector('Product'), 'p_card')
+    await user.selectOptions(selector('Counterparty'), 'v_issuer')
+    await user.selectOptions(selector('Kind'), 'transaction_intent_event')
+    await user.selectOptions(selector('Root kind'), 'Spend')
+    await user.selectOptions(selector('Message kind'), 'authorization')
+    await user.selectOptions(selector('Category'), 'fee')
+    await user.selectOptions(selector('Status'), 'executed')
+    await user.selectOptions(selector('Root intent'), 'root-5-a')
+    await user.type(tickFrom(), '5')
+    await user.type(tickTo(), '7')
+    await user.type(textBox(), 'intent')
+    await user.click(clearButton())
+    await settle()
+    expect(server.calls).toHaveLength(before)
+    expect(session.getState().snapshot).toBe(snapshot)
+    session.stop()
+  })
+
+  it('shows no selection while a filter hides the selected line, and returns it with the line', async () => {
+    const user = userEvent.setup()
+    const { session } = await pipelineWorld()
+    await user.click(rowWith(pipelineList(), 'id=fee_scheme trig='))
+    expect(paneLines()[0]).toBe('fee_accrual_event')
+    const selected = session.getState().ui.selected.pipeline
+
+    await user.selectOptions(selector('Kind'), 'transaction_intent_event')
+    expect(pane()).toHaveTextContent(/^\(no row selected\)$/)
+    expect(within(pipelineList()).getAllByRole('option').some((row) => row.getAttribute('aria-selected') === 'true')).toBe(false)
+    expect(session.getState().ui.selected.pipeline).toBe(selected)
+
+    await user.selectOptions(selector('Kind'), 'fee_accrual_event')
+    expect(paneLines()[0]).toBe('fee_accrual_event')
+    expect(within(pipelineList()).getByRole('option')).toHaveAttribute('aria-selected', 'true')
+    await user.click(clearButton())
+    expect(paneLines()).toContain('  fee_id: fee_scheme')
+    session.stop()
+  })
+
+  it('keeps the filters while the operator is in another section, in the shell', async () => {
+    const user = userEvent.setup()
+    const server = createServer()
+    const { session, es } = await connect(server)
+    render(<App session={session} />)
+    emitAll(es, PIPELINE_WORLD, 1)
+    await user.keyboard('2')
+    await waitFor(() => expect(texts(pipelineList())).toHaveLength(7))
+    await user.selectOptions(selector('Kind'), 'fee_accrual_event')
+    await user.type(textBox(), 'fee_scheme')
+    expect(shownNames()).toEqual(['fee'])
+
+    // A digit typed in the text box or with a selector focused is text, not a section key.
+    await user.type(textBox(), '7')
+    expect(textBox().value).toBe('fee_scheme7')
+    expect(session.getState().ui.section).toBe('pipeline')
+    await user.type(textBox(), '{Backspace}')
+    selector('Kind').focus()
+    await user.keyboard('3')
+    expect(session.getState().ui.section).toBe('pipeline')
+
+    selector('Kind').blur()
+    await user.keyboard('7')
+    await screen.findByRole('listbox', { name: 'Log lines' })
+    // Logs has its own filters: nothing of Pipeline's shows there.
+    expect(textBox().value).toBe('')
+    await user.keyboard('2')
+    await screen.findByRole('listbox', { name: 'Pipeline events' })
+    expect(selector('Kind').value).toBe('fee_accrual_event')
+    expect(textBox().value).toBe('fee_scheme')
+    expect(shownNames()).toEqual(['fee'])
+    session.stop()
+  })
+
+  // Spec 60 §In-app links: a link "sets every other filter of the destination
+  // view to All, and moves focus to the destination list or pane".
+  it('a product jump lands here with product set, every other filter All and keyboard focus on the list', async () => {
+    const user = userEvent.setup()
+    const server = createServer()
+    const { session, es } = await connect(server)
+    render(<App session={session} />)
+    emitAll(es, PIPELINE_WORLD, 1)
+    await user.keyboard('2')
+    await waitFor(() => expect(texts(pipelineList())).toHaveLength(7))
+    await user.selectOptions(selector('Kind'), 'fee_accrual_event')
+    await user.type(tickFrom(), '6')
+    await user.type(textBox(), 'fee_scheme')
+    expect(shownNames()).toEqual(['fee'])
+    textBox().blur()
+    await user.keyboard('1')
+    await waitFor(() => expect(screen.queryByRole('listbox', { name: 'Pipeline events' })).not.toBeInTheDocument())
+
+    session.openPipelineForProduct('p_card')
+    const list = await screen.findByRole('listbox', { name: 'Pipeline events' })
+    await waitFor(() => expect(list).toHaveFocus())
+    expect(selector('Product').value).toBe('p_card')
+    expect(selector('Kind').value).toBe(SCOPE_ALL)
+    expect(tickFrom().value).toBe('')
+    expect(textBox().value).toBe('')
+    expect(shownNames()).toEqual(['routed', 'rejected'])
+
+    // The request is spent: opening Pipeline by its key later takes no focus.
+    await user.keyboard('7')
+    await screen.findByRole('listbox', { name: 'Log lines' })
+    await user.keyboard('2')
+    expect(await screen.findByRole('listbox', { name: 'Pipeline events' })).not.toHaveFocus()
+    expect(selector('Product').value).toBe('p_card')
+    session.stop()
+  })
+})
+
+describe('Logs filters (handoff 94 criterion 6)', () => {
+  beforeEach(() => MockEventSource.reset())
+
+  const logWorld = async () => {
+    const server = createServer()
+    const { session, es } = await connect(server)
+    renderIn(session, 'logs')
+    emitAll(
+      es,
+      LOG_EVENTS.map(([event, data]) => [event, data]),
+      1,
+    )
+    await waitFor(() => expect(session.getState().logs.logs.filter((line) => line.event !== null)).toHaveLength(11))
+    await settle()
+    return { server, session, es }
+  }
+  const shownEvents = (session: Session) => {
+    const lines = texts(logList())
+    return session
+      .getState()
+      .logs.logs.filter((line) => lines.includes(line.text))
+      .map((line) => line.event)
+  }
+
+  it('offers All, the eleven event names of the Logs window and client notice', async () => {
+    const { session } = await logWorld()
+    expect(optionsOf('Event')).toEqual([SCOPE_ALL, ...LOG_EVENTS.map(([event]) => event), 'client notice'])
+    expect(selector('Event').value).toBe(SCOPE_ALL)
+    // The only filters of Logs: event, the tick range and the text box.
+    expect(within(screen.getByRole('group', { name: 'Logs filters' })).getAllByRole('combobox')).toHaveLength(1)
+    session.stop()
+  })
+
+  it('event: each held event name shows the lines of that event alone', async () => {
+    const user = userEvent.setup()
+    const { session } = await logWorld()
+    for (const [event, , fragment] of LOG_EVENTS) {
+      await user.selectOptions(selector('Event'), event)
+      const lines = texts(logList())
+      expect(lines, event).toHaveLength(1)
+      expect(lines[0], event).toContain(fragment)
+      expect(shownEvents(session), event).toEqual([event])
+    }
+    session.stop()
+  })
+
+  it('event: client notice shows the lines that have no stream payload', async () => {
+    const user = userEvent.setup()
+    const { session } = await logWorld()
+    const notices = session.getState().logs.logs.filter((line) => line.event === null)
+    expect(notices.length).toBeGreaterThan(0)
+
+    await user.selectOptions(selector('Event'), 'client notice')
+    expect(texts(logList())).toEqual(notices.map((line) => line.text))
+    expect(texts(logList()).some((line) => line.includes('event stream connected'))).toBe(true)
+    await user.click(within(logList()).getAllByRole('option')[0])
+    expect(paneLines()[1]).toBe('client notice: this line has no event payload')
+
+    await user.selectOptions(selector('Event'), SCOPE_ALL)
+    expect(texts(logList())).toHaveLength(notices.length + 11)
+    session.stop()
+  })
+
+  it('event: a held lifecycle event outside the window list is offered and filtered too', async () => {
+    const user = userEvent.setup()
+    const { session, es } = await logWorld()
+    es.emit({ event: 'an_event_this_client_does_not_know', data: { tick_id: 6 }, seq: 50 })
+    await waitFor(() => expect(optionsOf('Event')).toContain('an_event_this_client_does_not_know'))
+    await user.selectOptions(selector('Event'), 'an_event_this_client_does_not_know')
+    expect(texts(logList())).toEqual(['an_event_this_client_does_not_know'])
+    session.stop()
+  })
+
+  it('tick range: the lines of those ticks; a line with no tick_id is hidden once a bound is set', async () => {
+    const user = userEvent.setup()
+    const { session, es } = await logWorld()
+    es.emit({ event: 'tick_committed', data: { tick_id: 7, simulation_date: '2030-03-08' }, seq: 60 })
+    es.emit({ event: 'pause_requested', data: { tick_id: 8 }, seq: 61 })
+    await waitFor(() => expect(texts(logList()).some((line) => line.startsWith('pause_requested T8'))).toBe(true))
+    const withTick = (from: number, to: number) =>
+      session
+        .getState()
+        .logs.logs.filter((line) => typeof line.data?.tick_id === 'number' && line.data.tick_id >= from && line.data.tick_id <= to)
+        .map((line) => line.text)
+
+    await user.type(tickFrom(), '7')
+    expect(texts(logList())).toEqual(withTick(7, 99))
+    expect(texts(logList())).toHaveLength(2)
+    await user.type(tickTo(), '7')
+    expect(texts(logList())).toEqual([expect.stringMatching(/^tick_committed T7 /)])
+
+    await user.clear(tickFrom())
+    await user.clear(tickTo())
+    await user.type(tickTo(), '6')
+    expect(texts(logList())).toEqual(withTick(0, 6))
+    // The nine lines of tick 6: a client notice, command_ack and
+    // speed_changed carry no tick_id, so a bound hides them.
+    expect(texts(logList())).toHaveLength(9)
+    for (const hidden of ['event stream connected', 'command_ack', 'speed_changed']) {
+      expect(texts(logList()).some((line) => line.includes(hidden)), hidden).toBe(false)
+    }
+
+    await user.selectOptions(selector('Event'), 'client notice')
+    expect(texts(logList())).toEqual([])
+    await user.clear(tickTo())
+    expect(texts(logList()).length).toBeGreaterThan(0)
+    session.stop()
+  })
+
+  it('text: the visible line and the payload ids', async () => {
+    const user = userEvent.setup()
+    const { session } = await logWorld()
+    // The visible line, case-insensitive.
+    await user.type(textBox(), 'INPUTS_PROCESSED t6')
+    expect(texts(logList())).toEqual([expect.stringContaining('inputs_processed T6 commands=2')])
+    // A client notice is found by its line.
+    await user.clear(textBox())
+    await user.type(textBox(), 'stream connected')
+    expect(texts(logList())).toEqual([expect.stringContaining('event stream connected')])
+
+    // A payload id the line does not show in full: the command id is cut to
+    // eight characters in the line.
+    await user.clear(textBox())
+    await user.type(textBox(), '3333-444455556666')
+    expect(texts(logList())).toEqual([expect.stringContaining('command_ack c0ffee00...')])
+    // `message_id` is not in the message line.
+    await user.clear(textBox())
+    await user.type(textBox(), 'MSG-1')
+    expect(texts(logList())).toEqual([expect.stringContaining('msg/warning insufficient_funds')])
+    // An id shared by several lines finds each of them.
+    await user.clear(textBox())
+    await user.type(textBox(), 'inv_fee_1')
+    expect(texts(logList())).toEqual([
+      expect.stringContaining('msg/warning insufficient_funds'),
+      expect.stringContaining('action_ack hold invoice=inv_fee_1'),
+    ])
+    session.stop()
+  })
+
+  it('text: a payload field that is neither in the line nor an id is not searched', async () => {
+    const user = userEvent.setup()
+    const { session, es } = await logWorld()
+    es.emit({
+      event: 'operator_message_event',
+      data: { tick_id: 6, message_id: 'msg-2', severity: 'info', message_type: 'note', agent_id: 'v_scheme', body: 'a body the line omits' },
+      seq: 70,
+    })
+    await waitFor(() => expect(texts(logList()).some((line) => line.includes('msg/info note'))).toBe(true))
+    await user.type(textBox(), 'body the line omits')
+    expect(texts(logList())).toEqual([])
+    await user.clear(textBox())
+    await user.type(textBox(), 'msg-2')
+    expect(texts(logList())).toEqual([expect.stringContaining('msg/info note')])
+    session.stop()
+  })
+
+  it('combines event, tick range and text; Clear filters restores the full held list without a request', async () => {
+    const user = userEvent.setup()
+    const { session, server } = await logWorld()
+    const all = texts(logList())
+    const before = server.calls.length
+
+    await user.selectOptions(selector('Event'), 'action_outcome')
+    await user.type(tickFrom(), '6')
+    await user.type(tickTo(), '6')
+    await user.type(textBox(), 'pop_a')
+    expect(texts(logList())).toEqual([expect.stringContaining('Spend T6 pop=pop_a')])
+    expect(screen.getByTestId('filter-note-logs')).toHaveTextContent(`Filters show 1 of ${all.length} held lines.`)
+    await user.type(textBox(), 'x')
+    expect(texts(logList())).toEqual([])
+    expect(logList()).toHaveTextContent('(no held line matches the filters)')
+
+    await user.click(clearButton())
+    expect(texts(logList())).toEqual(all)
+    expect(selector('Event').value).toBe(SCOPE_ALL)
+    expect(session.getState().ui.scope[filterKey('logs', 'event')]).toBeUndefined()
+    await settle()
+    expect(server.calls).toHaveLength(before)
+    session.stop()
+  })
+})
+
+describe('detail-pane links of the windowed lists (handoff 94 criterion 10)', () => {
+  beforeEach(() => MockEventSource.reset())
+
+  const POSTING: Payload = {
+    tick_id: 5,
+    posting_id: 'post-1',
+    product_id: 'p_card',
+    source_ledger_ref: 'fee_payable',
+    destination_ledger_ref: 'cash',
+  }
+  const SETTLEMENT: Payload = {
+    tick_id: 5,
+    invoice_id: 'inv_fee_1',
+    invoice_category: 'fee',
+    creditor_agent_id: 'v_scheme',
+    debtor_agent_id: 'v_issuer',
+    final_status: 'failed',
+  }
+  const TRANSFER: Payload = {
+    tick_id: 5,
+    transfer_id: 'xfer-1',
+    product_id: 'p_card',
+    source_agent_id: 'v_issuer',
+    destination_agent_id: 'MAL_X',
+    source_holder_id: 'pop_a',
+    destination_holder_id: 'p_card',
+    pop_id: 'pop_a',
+    status: 'executed',
+  }
+  /** An invoice that was paid and left `obligations[]`: closed, and retained. */
+  const CLOSED: HistoryRecord[] = [
+    rec(1, 3, 'invoice_transaction_event', {
+      invoice_id: 'inv_old',
+      invoice_category: 'fee',
+      creditor_agent_id: 'v_scheme',
+      debtor_agent_id: 'v_issuer',
+      payable: true,
+      status: 'invoiced',
+    }),
+    rec(2, 4, 'settlement_resolution_event', { invoice_id: 'inv_old', invoice_category: 'fee', final_status: 'paid' }),
+  ]
+
+  async function shell(server: MockServer = createServer()) {
+    const { session, es } = await connect(server)
+    render(<App session={session} />)
+    return { server, session, es, user: userEvent.setup() }
+  }
+  const ui = (session: Session) => session.getState().ui
+  const selectedSection = () =>
+    within(screen.getByRole('tablist', { name: 'Sections' }))
+      .getAllByRole('tab')
+      .filter((tab) => tab.getAttribute('aria-selected') === 'true')
+      .map((tab) => tab.textContent)
+  const paneLink = (name: string) => within(pane()).getAllByRole('button', { name })[0]
+  const linkNotice = () => screen.queryByRole('status', { name: 'Link notice' })
+
+  /** Open Pipeline with the seven lines and select the one containing `fragment`. */
+  async function pipelineLine(fragment: string, server?: MockServer) {
+    const ctx = await shell(server)
+    emitAll(ctx.es, PIPELINE_WORLD, 100)
+    await ctx.user.keyboard('2')
+    await waitFor(() => expect(texts(pipelineList())).toHaveLength(7))
+    await ctx.user.click(rowWith(pipelineList(), fragment))
+    return ctx
+  }
+
+  it('Pipeline: the pane links its party, product and invoice ids, and only those', async () => {
+    const { session } = await pipelineLine('id=inv_fee_1')
+    expect(within(pane()).getAllByRole('button').map((link) => link.textContent)).toEqual([
+      'v_scheme', // creditor_agent_id
+      'v_issuer', // debtor_agent_id
+      'inv_fee_1', // invoice_id
+      'p_scheme', // product_id
+    ])
+    // The pane reads as it did: one field per line, the id as its text.
+    expect(paneLines()).toEqual([
+      'invoice_transaction_event',
+      '  amount: {"amount": "42.10", "currency": "USD"}',
+      '  creditor_agent_id: v_scheme',
+      '  debtor_agent_id: v_issuer',
+      '  fee_id: fee_scheme',
+      '  invoice_category: fee',
+      '  invoice_id: inv_fee_1',
+      '  payable: true',
+      '  product_id: p_scheme',
+      '  status: invoiced',
+      '  tick_id: 6',
+    ])
+    session.stop()
+  })
+
+  it('Pipeline: a party id opens World / Agents with that vendor selected', async () => {
+    const { session, user } = await pipelineLine('id=inv_fee_1')
+    await user.click(paneLink('v_issuer'))
+    await waitFor(() => expect(selectedSection()).toEqual(['1 World']))
+    expect(ui(session)).toMatchObject({ section: 'world', subtab: { world: 'agents' }, scope: { worldAgent: 'v_issuer' } })
+    expect(ui(session).scope.worldProduct).toBeUndefined()
+    expect(screen.getByRole('tab', { name: 'Agents' })).toHaveAttribute('aria-selected', 'true')
+    expect(linkNotice()).not.toBeInTheDocument()
+    session.stop()
+  })
+
+  it('Pipeline: a Pop id opens World / Pops with that Pop selected', async () => {
+    const { session, user } = await pipelineLine('intent[original]')
+    await user.click(paneLink('pop_a'))
+    await waitFor(() => expect(selectedSection()).toEqual(['1 World']))
+    expect(ui(session)).toMatchObject({ section: 'world', subtab: { world: 'pops' }, scope: { worldPop: 'pop_a' } })
+    expect(screen.getByRole('tab', { name: 'Pops' })).toHaveAttribute('aria-selected', 'true')
+    session.stop()
+  })
+
+  it('Pipeline: a product id opens World / Agents with its vendor and that product selected', async () => {
+    const { session, user } = await pipelineLine('intent[original]')
+    // `instrument_product_id` of the intent.
+    await user.click(paneLink('p_card'))
+    await waitFor(() => expect(selectedSection()).toEqual(['1 World']))
+    expect(ui(session)).toMatchObject({
+      section: 'world',
+      subtab: { world: 'agents' },
+      scope: { worldAgent: 'v_issuer', worldProduct: 'p_card' },
+    })
+    session.stop()
+  })
+
+  it('Pipeline: an invoice id opens Obligations with that open row selected, by Enter', async () => {
+    const { session, user } = await pipelineLine('id=inv_fee_1')
+    paneLink('inv_fee_1').focus()
+    await user.keyboard('{Enter}')
+    await waitFor(() => expect(selectedSection()).toEqual(['5 Obligations']))
+    expect(ui(session).selected.obligation).toBe('inv_fee_1')
+    expect(ui(session).scope.obligationsStatus).toBeUndefined()
+    session.stop()
+  })
+
+  it('Pipeline: an invoice id opens a closed obligation that history retains', async () => {
+    const server = createServer({ snapshot: makeSnapshot({ last_event_seq: 2 }), records: CLOSED })
+    const { session, es, user } = await shell(server)
+    // The window (ticks 3..5) was filled with the invoice line of tick 3.
+    es.emit({ event: 'tick_intake_window_closed', data: { tick_id: 6 }, seq: 3 })
+    await user.keyboard('2')
+    await user.click(await waitFor(() => rowWith(pipelineList(), 'id=inv_old')))
+    await user.click(paneLink('inv_old'))
+    await waitFor(() => expect(selectedSection()).toEqual(['5 Obligations']))
+    expect(ui(session).selected.obligation).toBe('inv_old')
+    // Obligations switched to Closed, as far as needed to show the row.
+    expect(ui(session).scope.obligationsStatus).toBe('closed')
+    expect(linkNotice()).not.toBeInTheDocument()
+    session.stop()
+  })
+
+  it('Books / Movements: the party and invoice ids of a settlement and the product id of a posting are links', async () => {
+    const { session, es, user } = await shell()
+    emitAll(
+      es,
+      [
+        ['posting_entry_event', POSTING],
+        ['settlement_resolution_event', SETTLEMENT],
+      ],
+      1,
+    )
+    await user.keyboard('3')
+    await user.keyboard('{Shift>}{ArrowRight}{/Shift}')
+    const list = await screen.findByRole('listbox', { name: 'Books movements' })
+    await waitFor(() => expect(within(list).getAllByRole('option')).toHaveLength(2))
+
+    await user.click(rowWith(list, 'id=post-1'))
+    expect(within(pane()).getAllByRole('button').map((link) => link.textContent)).toEqual(['p_card'])
+    await user.click(paneLink('p_card'))
+    await waitFor(() => expect(selectedSection()).toEqual(['1 World']))
+    expect(ui(session).scope).toMatchObject({ worldAgent: 'v_issuer', worldProduct: 'p_card' })
+
+    await user.keyboard('3')
+    await user.click(rowWith(await screen.findByRole('listbox', { name: 'Books movements' }), 'inv=inv_fee_1'))
+    expect(within(pane()).getAllByRole('button').map((link) => link.textContent)).toEqual(['v_scheme', 'v_issuer', 'inv_fee_1'])
+    await user.click(paneLink('v_scheme'))
+    await waitFor(() => expect(selectedSection()).toEqual(['1 World']))
+    expect(ui(session)).toMatchObject({ subtab: { world: 'agents' }, scope: { worldAgent: 'v_scheme' } })
+    // The party link cleared the product the earlier link had selected.
+    expect(ui(session).scope.worldProduct).toBeUndefined()
+
+    await user.keyboard('3')
+    await user.click(paneLink('inv_fee_1'))
+    await waitFor(() => expect(selectedSection()).toEqual(['5 Obligations']))
+    expect(ui(session).selected.obligation).toBe('inv_fee_1')
+    session.stop()
+  })
+
+  it('Accounts / Movements: a holder that is a Pop opens Pops, one that is an instrument opens Agents, MAL opens Agents', async () => {
+    const { session, es, user } = await shell()
+    emitAll(es, [['value_transfer_event', TRANSFER]], 1)
+    await user.keyboard('4')
+    await user.keyboard('{Shift>}{ArrowRight}{/Shift}')
+    const list = await screen.findByRole('listbox', { name: 'Accounts movements' })
+    await user.click(await waitFor(() => rowWith(list, 'id=xfer-1')))
+    const kinds = within(pane())
+      .getAllByRole('button')
+      .map((link) => `${link.getAttribute('data-link-kind')}:${link.textContent}`)
+    expect(kinds).toEqual([
+      'party:MAL_X', // destination_agent_id
+      'any:p_card', // destination_holder_id
+      'party:pop_a', // pop_id
+      'product:p_card', // product_id
+      'party:v_issuer', // source_agent_id
+      'any:pop_a', // source_holder_id
+    ])
+
+    // source_holder_id: a Pop.
+    await user.click(within(pane()).getAllByRole('button', { name: 'pop_a' })[1])
+    await waitFor(() => expect(selectedSection()).toEqual(['1 World']))
+    expect(ui(session)).toMatchObject({ subtab: { world: 'pops' }, scope: { worldPop: 'pop_a' } })
+
+    // destination_holder_id: an instrument product.
+    await user.keyboard('4')
+    await user.click(within(pane()).getAllByRole('button', { name: 'p_card' })[0])
+    await waitFor(() => expect(selectedSection()).toEqual(['1 World']))
+    expect(ui(session)).toMatchObject({ subtab: { world: 'agents' }, scope: { worldAgent: 'v_issuer', worldProduct: 'p_card' } })
+
+    // destination_agent_id: MAL.
+    await user.keyboard('4')
+    await user.click(paneLink('MAL_X'))
+    await waitFor(() => expect(selectedSection()).toEqual(['1 World']))
+    expect(ui(session)).toMatchObject({ subtab: { world: 'agents' }, scope: { worldAgent: 'MAL_X' } })
+    session.stop()
+  })
+
+  it('an id the snapshot does not carry stays on the view and says so; Dismiss removes the notice', async () => {
+    const { session, es, user } = await shell()
+    emitAll(
+      es,
+      [
+        ['fee_accrual_event', { tick_id: 5, fee_id: 'fee_x', product_id: 'p_gone', beneficiary_agent_id: 'v_gone', invoice_id: 'inv_gone' }],
+      ],
+      1,
+    )
+    await user.keyboard('2')
+    await user.click(await waitFor(() => rowWith(pipelineList(), 'id=fee_x')))
+    const before = ui(session)
+
+    for (const id of ['v_gone', 'p_gone', 'inv_gone']) {
+      await user.click(paneLink(id))
+      const notice = await screen.findByRole('status', { name: 'Link notice' })
+      await waitFor(() => expect(notice).toHaveTextContent(id))
+      // Still on Pipeline, with the same line selected and its pane.
+      expect(selectedSection()).toEqual(['2 Pipeline'])
+      expect(ui(session)).toEqual(before)
+      expect(paneLines()[0]).toBe('fee_accrual_event')
+      // The reason is in the Logs list too.
+      expect(session.getState().logs.logs.some((line) => line.event === null && line.text.includes(id))).toBe(true)
+    }
+    expect(screen.getByRole('status', { name: 'Link notice' })).toHaveTextContent(/not in the snapshot|No obligation matches/)
+
+    await user.click(screen.getByRole('button', { name: 'Dismiss' }))
+    expect(linkNotice()).not.toBeInTheDocument()
+    expect(session.getState().linkNotice).toBeNull()
+    expect(selectedSection()).toEqual(['2 Pipeline'])
+    session.stop()
+  })
+
+  it('the notice leaves on the next link that navigates', async () => {
+    const { session, es, user } = await shell()
+    emitAll(es, [['fee_accrual_event', { tick_id: 5, fee_id: 'fee_x', product_id: 'p_gone', beneficiary_agent_id: 'v_scheme' }]], 1)
+    await user.keyboard('2')
+    await user.click(await waitFor(() => rowWith(pipelineList(), 'id=fee_x')))
+    await user.click(paneLink('p_gone'))
+    expect(await screen.findByRole('status', { name: 'Link notice' })).toHaveTextContent('p_gone')
+
+    await user.click(paneLink('v_scheme'))
+    await waitFor(() => expect(selectedSection()).toEqual(['1 World']))
+    expect(linkNotice()).not.toBeInTheDocument()
+    session.stop()
+  })
+
+  it('Logs: the detail pane has no links', async () => {
+    const { session, es, user } = await shell()
+    emitAll(
+      es,
+      LOG_EVENTS.map(([event, data]) => [event, data]),
+      1,
+    )
+    await user.keyboard('7')
+    const list = await screen.findByRole('listbox', { name: 'Log lines' })
+    // A line whose payload names a Pop, a vendor and a product.
+    await user.click(await waitFor(() => rowWith(list, 'Spend T6 pop=pop_a')))
+    expect(paneLines()).toContain('  pop_id: pop_a')
+    expect(paneLines()).toContain('  product_id: p_scheme')
+    expect(within(pane()).queryAllByRole('button')).toHaveLength(0)
+    // And one that names an invoice.
+    await user.click(rowWith(list, 'msg/warning insufficient_funds'))
+    expect(paneLines()).toContain('  invoice_id: inv_fee_1')
+    expect(within(pane()).queryAllByRole('button')).toHaveLength(0)
     session.stop()
   })
 })
