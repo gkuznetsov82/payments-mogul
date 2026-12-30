@@ -1,6 +1,6 @@
 # Web Gate Actions and Container Kinds Handoff
 
-**Status:** Ready for implementation.
+**Status:** Delivered on `web-client` 2026-12-30 (`d9589ad`, `4387b28`). Not merged to `main`. Architect review the same day accepted the delivery. The silent points are ruled in `60-screen-specs.md` §Gate actions and container kinds.
 **Binding level:** Process-binding handoff; behavior is governed by ADR-0009 and chapter `60`.
 
 ## Problem

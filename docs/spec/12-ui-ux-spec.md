@@ -53,7 +53,7 @@ Information architecture and interaction design for the industrial / command-cen
 - Handoff `94` adds web-client filters, in-app links from ledger and account lines to prefiltered movements, World party and product links, and merges World / Controls into World / Agents. The TUI layout does not change. Delivered on `web-client` 2026-12-29. Not merged.
 - While no stream is live, run-strip commands, gate commands, obligation actions and Older are disabled. Exit and Reconnect stay available. The strip does not present a stale `running` mode as live.
 - Handoff `95` adds the web section Flows. The operator focuses one party or product and sees the neighborhood around it. The hop count is adjustable while the view is open, from `0` through `8`, default `1`. Key `8` opens the section. The TUI does not gain it. Time-series charts stay deferred. Delivered on `web-client` 2026-12-30. Not merged.
-- Handoff `96` splits web gate actions into every-counterparty and one-counterparty groups, and labels each Balances row as cash in hand, a claim, or cash, with links to the holder and the custodian. The TUI does not change.
+- Handoff `96` splits web gate actions into every-counterparty and one-counterparty groups, and labels each Balances row as cash in hand, a claim, or cash, with links to the holder and the custodian. The TUI does not change. Delivered on `web-client` 2026-12-30. Not merged.
 
 ## TUI scaling and accessibility (required)
 

@@ -186,7 +186,7 @@ This prototype UI remains text-first and does not require graphical chart render
 
 ## Web client (ADR-0009)
 
-**Binding:** required. Handoff **`93`** is delivered and merged. The web client is the primary operator surface. It reaches parity with today’s TUI: the same sections, the same snapshot and history sources, the same commands. Charts stay out of handoff `93`. Filters, the merged World pane and the in-app links are handoff `94`, delivered on `web-client` and not merged. The neighborhood diagram is handoff `95`, delivered on `web-client` and not merged. Gate labels and container kinds are handoff `96`.
+**Binding:** required. Handoff **`93`** is delivered and merged. The web client is the primary operator surface. It reaches parity with today’s TUI: the same sections, the same snapshot and history sources, the same commands. Charts stay out of handoff `93`. Filters, the merged World pane and the in-app links are handoff `94`, delivered on `web-client` and not merged. The neighborhood diagram is handoff `95`, delivered on `web-client` and not merged. Gate labels and container kinds are handoff `96`, delivered on `web-client` and not merged.
 
 ### Shell
 
@@ -652,23 +652,33 @@ Each Accounts / Balances row states its kind in words. The kind comes from the s
 |---|---|
 | Cash in hand | `product_id` equals a Pop id. The holder is that Pop. There is no custodian. |
 | Claim | the row carries `holder_id` and `claim_ref`. The custodian is the row's `product_id`, and the vendor that owns that product when the snapshot names one. |
+| Instrument balance | the row carries a holder and no `claim_ref`, and `product_id` is not a Pop. This is the Pop's balance on that instrument. |
 | Customer-funds cash | `container_ref` is `customer_funds_cash_container` and the row has no holder. |
 | Custodian cash | the product's `product_class` is `CustodianProduct`, the row has no holder, and the row is not a sink. |
 | `MAL` sink | `product_id` equals `mal_id`. |
 | Sink | `is_sink` is true and the row is not the `MAL` sink. |
 | Cash | any other row with no holder. |
 
-A claim row shows `Claim of <holder> · <claim_ref>, held at <custodian product>`. A cash-in-hand row shows `Cash in hand of <Pop>`. A customer-funds cash row shows `Customer-funds cash of <product>`. A custodian cash row shows `Custodian cash of <product>`.
+A claim row shows `Claim of <holder> · <claim_ref>, held at <custodian product>`. An instrument-balance row shows `Instrument balance of <holder>, held at <product>`. A cash-in-hand row shows `Cash in hand of <Pop>`. A customer-funds cash row shows `Customer-funds cash of <product>`. A custodian cash row shows `Custodian cash of <product>`. A sink shows `Sink of <product>`. Any other cash row shows `Cash of <product>`. The `MAL` sink shows `MAL sink`.
 
 Links, in addition to the existing row link that opens Movements:
 - The holder id opens that Pop's World view, or Agents with that product selected when the holder is a product.
 - The custodian product opens Agents with that product selected.
 - The vendor that owns the custodian opens Agents with that vendor selected.
-- A claim row offers `Backing cash`, which opens Balances on the same product and shows the cash row that backs the claim: the row of that product with no holder and `is_sink` not true. When several such rows exist, Balances stays on the product and the cash rows are the ones with no holder.
+- A claim row and an instrument-balance row offer `Backing cash`, which opens Balances on the same product and shows the cash row that backs the claim: the row of that product with no holder and `is_sink` not true. When several such rows exist, Balances stays on the product and the cash rows are the ones with no holder.
 - On World / Pops, `cash in hand` opens Balances on that Pop's cash-in-hand row. `bank claim` opens Balances on the custodian product with the Pop selector set to that Pop. An instrument `balance` opens Balances on that instrument with the Pop selector set to that Pop.
 - A Flows stock uses the same kind words. A Pop `cash in hand` stock opens the same Balances row as the World link. A Pop `bank claim` stock opens the custodian Balances row for that Pop.
 
 The whole-row Movements link stays. A link inside the row does not also fire the Movements link.
+
+### Review rulings (handoff `96`)
+
+- A holder row with no `claim_ref` is an instrument balance. The kind table now names it.
+- Until a counterparty is selected, the two buttons may read `Disable transactions with one counterparty` and `Enable transactions with one counterparty`.
+- A gate button that matches the current state may use `aria-disabled`. A press does nothing.
+- Between a press and the tick boundary the state word stays as the snapshot has it. The acknowledgement says the command is queued.
+- A Pop instrument-balance stock on Flows still opens World / Pops. The same figure on World / Pops opens Balances.
+- When a vendor and a Pop carry the same id, the counterparty selector cannot tell them apart. No shipped world does that. A later handoff can split those options.
 
 ---
 
