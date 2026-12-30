@@ -130,7 +130,7 @@ ADR-0007 already parked this topic: money storage, container types, corresponden
 71. **An accepted `Spend` or `Withdraw` reduces available balance until its customer-funds debit executes or is terminally rejected.** The hold is the instruction waiting to be executed. A custodian that cannot act is not a terminal rejection. This delivery has no cancel instruction.
 72. **On a custodian, the counterparty of an issuer claim instruction is the issuer vendor.** `DisableTx` and `EnableTx` name that vendor. The claim row stays keyed by the instrument `product_id`.
 73. **Wire names follow the two ends of a transfer.** Snapshot claim identity stays `holder_id` and `claim_ref`. A claim end of a transfer carries `source_holder_id` and `source_claim_ref`, or `destination_holder_id` and `destination_claim_ref`. `transfer_ids` lists the stock transfers, claim transfer first, then `pop_cash`. Backing cash is its own event, marked `backing_of_transfer_id`. This amends decision 68.
-74. **An asset-transfer `transfer_id` includes the owning `product_id`.** When the same product, trigger, tick and Pop can emit more than one transfer, the id also carries a per-tick serial, starting at `1`, in emission order.
+74. **An asset-transfer `transfer_id` includes the owning `product_id` and a per-tick serial.** The serial starts at `1` and counts the transfers of that product, trigger, tick and Pop in emission order. It is present on every asset-transfer id.
 75. **`custodian_role` is a bound role.** Context references are retired from `claims[]`, claim ends, `settlement_claim_ref`, `fee_claim_ref` and ledger maps.
 76. **`settlement_claim_ref` and `fee_claim_ref` are `{custodian_role, claim_ref}`.** Each matches an entry of `claims[]`.
 77. **Fee invoices and netted settlement-demand invoices are per product.** Payment uses the product named on the invoice. Two instruments of one vendor do not share an invoice.
@@ -142,6 +142,13 @@ ADR-0007 already parked this topic: money storage, container types, corresponden
 83. **The hold includes every fee that instruction will take from the same balance row.** The hold is the accepted amount plus those fees. A fee debit ends its own part of the hold when that fee has left the row. The hold of a debit ends when that debit has left the row, or when that debit is terminally rejected. A debit whose value date is still ahead has not left the row, so the hold stays.
 84. **An instrument with no `balance_container_ref`, on a profile that declares a `{ctx.holder}` container, is `E_HOLDER_CONTAINER_INVALID`.** `W_INSTRUMENT_NO_BALANCE_CONTAINER` remains for an instrument whose profile declares no holder container.
 85. **A creditor product that can issue a fee or a settlement demand, and has no receipt for that category, is `E_CREDITOR_RECEIPT_MISSING`.** The world does not load. An overdue unpaid invoice counts in the non-payment aggregate.
+86. **Every vendor side of a fee or a settlement demand names a product when that vendor owns more than one product.** A role that names only the vendor is `E_INVOICE_PARTY_PRODUCT_MISSING`. A vendor with one product may still be named by agent only, and that product is the party.
+87. **Demands whose creditor and debtor are the same vendor are not netted.** Each such demand is invoiced and paid for its own amount, even when `netting` is true.
+88. **When the debtor is a vendor, the non-payment aggregate, the penalty, and sequence `disable_tx` are per debtor product.** A fixed penalty fires once per unpaid episode of that product. Three overdue invoices of one episode draw one fixed charge. Operator `DisableTx` still names a vendor or a Pop.
+89. **Money-storage validation reports one code, in this order when more than one holds:** `E_CUSTODIAN_INVALID` for a `correspondent_product` of another class; `E_CORRESPONDENT_UNBOUND` before `E_CLAIM_REF_INVALID`; `E_CLAIM_OPENING_CURRENCY_INVALID` before a wrong opening amount.
+90. **An opening claim row requires `money.default_currency`.** A world with a `deposit_opening_balances[]` row and no `money` section is `E_CLAIM_OPENING_CURRENCY_INVALID`.
+91. **An authored `deposit_opening_balances` key on a product that is not a custodian is `E_DEPOSIT_OPENING_INVALID`, including an empty list.** An omitted key loads.
+92. **A missing receipt is reported before a closed payer custodian.** The payment is not marked as waiting on that gate.
 
 ### Out of scope
 

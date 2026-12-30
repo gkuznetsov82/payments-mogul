@@ -33,6 +33,7 @@ Money storage is a separate later discussion. It is not part of this ADR.
 16. **After `EnableTx`, a `disable_tx` step fires again on a later tick** when its time and amount conditions still hold. That is how the sequence disables the debtor again. **Accepted by the owner 2026-12-27.**
 17. **A continuing penalty uses the existing date-policy tokens for its recurrence**, counted from the previous penalty fire or from `payment_due_date` as the step authors. Recurrence stops when the originating unpaid aggregate is paid. The penalty invoices themselves stay outside that aggregate (decision 14). **Accepted by the owner 2026-12-27.**
 18. **Only overdue invoices count in the unpaid aggregate.** An unpaid payable invoice whose `payment_due_date` has not been reached is outside the aggregate. It neither starts an episode nor keeps one open. **Ruled by the owner 2026-12-27.**
+19. **When the debtor is a vendor, the unpaid aggregate, the penalty, and sequence `disable_tx` are per debtor product.** A fixed penalty fires once per unpaid episode of that product. Operator `DisableTx` still names a vendor or a Pop. **Ruled by the owner 2026-12-29.**
 
 ### Out of scope
 

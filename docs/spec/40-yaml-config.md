@@ -394,7 +394,7 @@ This section formalizes transaction-pipeline config contracts. Binding depends o
     - `trigger_ids` (`array[string]`) - transaction intent IDs and/or prior fee IDs
     - `beneficiary_role` (`string`) - role of fee beneficiary agent (creditor side)
     - optional `payer_role` (`string`) - role of fee payer agent (debtor side) when direction must be explicit
-    - optional `beneficiary_product_role` (`string`) - role of beneficiary product when beneficiary has more than one product and target product must be unambiguous
+    - optional `beneficiary_product_role` (`string`) - role of beneficiary product. Required when the beneficiary vendor owns more than one product.
     - `invoice_issue_date_policy` (`string`) - invoice/advisement issue-date policy token
     - `invoice_issue_date_offset_days` (`integer`, `>= 0`) - required when issue-date policy contains `plus_x`
     - `payment_due_date_policy` (`string`) - payment due-date policy token
@@ -457,7 +457,7 @@ This section formalizes transaction-pipeline config contracts. Binding depends o
 - Use `beneficiary_product_role` when:
   - beneficiary agent has multiple products, or
   - product-specific fee contracts differ within the same beneficiary agent.
-- It may be omitted only when beneficiary product is unambiguous from role bindings.
+- It may be omitted only when the beneficiary vendor owns one product. When that vendor owns more than one product, a fee or a settlement demand whose vendor side names only the agent is `E_INVOICE_PARTY_PRODUCT_MISSING`. The same rule applies to the payer, the creditor, and the debtor.
 
 #### Intent of `payer_role` for fee directionality
 
@@ -523,6 +523,7 @@ When a transaction intent routes from Product A to Product B:
   - `payment_due_date`.
 - Aggregation keys for emitted advisements/invoices must use `invoice_issue_date` (not `payment_due_date`).
 - A fee invoice and a netted settlement-demand invoice are per product. The grouping tuple includes the creditor product and the payer product when that side is a vendor product. Accruals of two instruments of one vendor do not share an invoice. Payment of that invoice uses the product named on it.
+- When the creditor and the debtor of a settlement demand are the same vendor, the demand is not netted. It is invoiced and paid for its own amount, even when `netting` is true.
 - Overdue and late-payment semantics must use `payment_due_date`.
 - Fee contracts and settlement-demand contracts both must provide explicit issue/due date policy configuration.
 
@@ -544,6 +545,7 @@ When a transaction intent routes from Product A to Product B:
   - `settlement_demand_id` target resolves via the currently open invoice/advisement mapped to that demand grouping.
 - Missing payer-side container mapping for payable invoice/demand must keep item in unpaid queue and emit operator-visible warning/critical message.
 - A product that can issue a fee or a settlement demand must have a receipt for that category: a claim for the category, or a payment policy that names a receipt for the category. A product with no such receipt is `E_CREDITOR_RECEIPT_MISSING`, and the world does not load. The engine does not credit a container because its ref contains `settlement`.
+- At run time, a missing receipt is reported before a closed payer custodian. The payment is not marked as waiting on that gate.
 - Non-payable statements (`non_payable_statement=true`) must not enter payable queues and must not expose payment actions.
 
 #### Container balance handling (required)
@@ -564,7 +566,7 @@ When a transaction intent routes from Product A to Product B:
 
 #### Refund/purchase netting direction rule (required default)
 
-- Opposing-direction settlement-demand accruals (for example purchase settlement vs refund settlement) should net naturally by aggregation of signed directional accruals in the same grouping tuple, when each of those demands has `netting` true.
+- Opposing-direction settlement-demand accruals (for example purchase settlement vs refund settlement) should net naturally by aggregation of signed directional accruals in the same grouping tuple, when each of those demands has `netting` true, and when the creditor and the debtor are not the same vendor.
 - A demand with `netting` false is invoiced and paid for its own amount. The engine does not decide this from the demand id. The shipped funding demands and the built-in `sd_mal_absorb` set `netting` false.
 - This default netting-by-direction path does not require special `formula_ref` semantics.
 - `formula_ref` remains available for later advanced use-cases and is out of scope for this phase's semantic expansion.
@@ -1279,10 +1281,10 @@ This section replaces the Stage 3 path placeholder `{ctx.pop}`, the Stage 3 and 
 - A `CustodianProduct` profile declares a cash container.
 - When a Pop binds a custodian and `cash_share` is below `1`, the custodian authors an opening row for `(pop_id, claim_ref)` whose `opening_amount` equals `(1 - cash_share) × own_funds.opening_amount × pop_count`.
 - When a Pop binds a custodian and `cash_share` is `1`, the custodian authors no opening row for that Pop's `(pop_id, claim_ref)`. Such a row is `E_POP_CLAIM_OPENING_INVALID`.
-- Every `deposit_opening_balances[]` row carries `currency`, and that currency equals `money.default_currency`.
+- Every `deposit_opening_balances[]` row carries `currency`, and that currency equals `money.default_currency`. A world that authors any such row and has no `money` section is `E_CLAIM_OPENING_CURRENCY_INVALID`.
 - A rail profile that can receive `Load-Funding` lists `Load-Funding` in the `trigger_ids` of `sd_load_pop_to_rail` and of `fee_funding_rail_load` when that fee is present.
 - Issuer vault openings for settlement and fees are retired in the shipped world. Shipped settlement claim opening stays `10000000.00`. Shipped fee claim opening stays `15000.00`. Issuer `customer_funds_cash_container` opens at the sum of `opening_balance` on links to that instrument.
-- `world.vendor_agents[].products[].deposit_opening_balances[]` is allowed only on a `CustodianProduct`.
+- `world.vendor_agents[].products[].deposit_opening_balances[]` is allowed only on a `CustodianProduct`. An authored key on any other product, including an empty list, is `E_DEPOSIT_OPENING_INVALID`. An omitted key loads.
 - The shipped default world includes vendor `vendor_proto_bank` and product `prod_proto_bank_deposits`. The engine does not require those ids. A world may replace them.
 - Shipped Pop `cash_share` is `0.20`. Opening amount and daily income stay `200` and `30` per pop unit. Shipped Pop `claim_ref` is `own_funds`. A Pop claim opening is `(1 - cash_share) × own_funds.opening_amount × pop_count`, authored as a row with that Pop's `holder_id` and `claim_ref`.
 - A banked `Load` is addressed to the Pop's custodian. The custodian profile forwards `Load-Funding` to `ctx.instrument.funding_rail_product`. The rail profile accepts `Load` and `Load-Funding`. `Load-Funding` is not a reserved outgoing id.

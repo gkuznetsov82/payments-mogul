@@ -254,8 +254,9 @@ Hard errors, binding when handoff `92` is delivered:
 | `E_CLAIM_SOURCE_INVALID` | A payment policy or asset-transfer side authors both a claim endpoint and a container ref, or authors neither; `source_claim` or `destination_claim` names a bound role that is not a `CustodianProduct`; or names a `claim_ref` the paying or owning holder does not declare. |
 | `E_CLAIM_REF_INVALID` | A holder declares a duplicate `claim_ref` at one custodian; an issuer `settlement_claim_ref` or `fee_claim_ref` does not match an entry of its `claims[]`; a Pop `claim_ref` is empty; or a `deposit_opening_balances[]` row names a `(holder_id, claim_ref)` that no holder declares at that custodian. |
 | `E_CLAIM_CUSTODIAN_INVALID` | `claims[].custodian_role` does not resolve to a `CustodianProduct`. |
-| `E_CLAIM_OPENING_CURRENCY_INVALID` | A `deposit_opening_balances[]` row omits `currency`, or its currency differs from `money.default_currency`. |
-| `E_DEPOSIT_OPENING_INVALID` | `deposit_opening_balances[]` is authored on a product that is not a `CustodianProduct`, or nested under `pipeline_role_bindings`. |
+| `E_CLAIM_OPENING_CURRENCY_INVALID` | A `deposit_opening_balances[]` row omits `currency`, its currency differs from `money.default_currency`, or the world authors such a row and has no `money` section. |
+| `E_DEPOSIT_OPENING_INVALID` | `deposit_opening_balances` is authored on a product that is not a `CustodianProduct`, including an empty list, or nested under `pipeline_role_bindings`. |
+| `E_INVOICE_PARTY_PRODUCT_MISSING` | A fee or a settlement demand names a vendor that owns more than one product, and that side does not name the product. |
 | `E_POP_SETTLEMENT_INVALID` | Extended: `sd_load_pop_to_rail.debtor_role` is not `load_payer` when any Pop binds a custodian, and not `ctx.pop` when no Pop binds a custodian. |
 | `E_LOAD_FUNDING_UNFORWARDED` | A `CustodianProduct` profile does not forward `Load` as `Load-Funding` to the instrument's funding rail. |
 | `E_CUSTOMER_FUNDS_CASH_MISSING` | An issuer instrument has a balance container and its profile does not declare `customer_funds_cash_container`. |
@@ -265,7 +266,7 @@ Hard errors, binding when handoff `92` is delivered:
 | `E_LOAD_FUNDING_UNTRIGGERED` | A rail that can receive `Load-Funding` does not list `Load-Funding` in the `trigger_ids` of `sd_load_pop_to_rail`, or of `fee_funding_rail_load` when that fee is present. |
 | `E_PIPELINE_CONTEXT_REF_INVALID` | Extended: `load_payer` outside `sd_load_pop_to_rail.debtor_role`, `ctx.holder` outside a `path_pattern`, or a context reference in `custodian_role`. |
 
-Validation order: `E_CORRESPONDENT_UNBOUND` is reported even when `E_CLAIM_REF_INVALID` also holds. `claim_ref` uniqueness is per custodian and holder.
+Validation order: one code is reported. `E_CUSTODIAN_INVALID` is reported when `correspondent_product` is another class. `E_CORRESPONDENT_UNBOUND` is reported even when `E_CLAIM_REF_INVALID` also holds. A row wrong in both currency and amount reports `E_CLAIM_OPENING_CURRENCY_INVALID`. `claim_ref` uniqueness is per custodian and holder.
 
 Static route walk, replaced for `Load`:
 

@@ -101,7 +101,7 @@ To support pipeline/ledger observability sections in **`60-screen-specs.md`**, s
     - `destination_product_id`, optional `destination_agent_id`.
   - when an end is a claim row, that end also carries `source_holder_id` and `source_claim_ref`, or `destination_holder_id` and `destination_claim_ref`. Those fields are null on an ordinary container. Snapshot rows keep the unprefixed names `holder_id` and `claim_ref`.
   - a backing-cash movement is its own `value_transfer_event`. Its `transfer_id` is the stock transfer's id with `_cash`, and `backing_of_transfer_id` names that stock transfer. `backing_of_transfer_id` is null on every other transfer.
-  - an asset-transfer `transfer_id` includes the owning `product_id`. When the same product, trigger, tick and Pop can emit more than one transfer, the id also carries a per-tick serial, starting at `1`, in emission order.
+  - an asset-transfer `transfer_id` includes the owning `product_id` and a per-tick serial, starting at `1`, in emission order among the transfers of that product, trigger, tick and Pop. The serial is present on every asset-transfer id.
   - when transfer fails (for example insufficient funds), event must indicate failed execution status and include failure reason (`reason_code` or equivalent explicit failure field).
 - `posting_entry_event`
   - source/destination ledger refs, debit/credit amount, posting date/status.

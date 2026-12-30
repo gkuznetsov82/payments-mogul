@@ -131,7 +131,7 @@ This step starts after ADR-0007 handoff `91` is delivered.
 
 | Step | Delivers | Handoff | Starts when |
 |---|---|---|---|
-| Money storage | Cash-in-hand and claims on a custodian; default bank; issuer cash at the correspondent | `92-money-storage-handoff.md` | Implemented 2026-12-28 (`7091103`). Fix pass `1c46a11` is on `main` and not accepted. Decisions 83–85 are ready for the next pass. Readings 1, 3, 4, 5, 6, 8, 9, 10 and 12 stay open. |
+| Money storage | Cash-in-hand and claims on a custodian; default bank; issuer cash at the correspondent | `92-money-storage-handoff.md` | Implemented 2026-12-28 (`7091103`). Fix pass `1c46a11` is on `main` and not accepted. Decisions 83–92 are ready for the next pass. Reading 1 stays open. |
 
 Done when every acceptance criterion of the handoff is met and covered by tests, and the full test suite passes.
 
