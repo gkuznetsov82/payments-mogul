@@ -186,7 +186,7 @@ This prototype UI remains text-first and does not require graphical chart render
 
 ## Web client (ADR-0009)
 
-**Binding:** required. Handoff **`93`** is delivered and merged. The web client is the primary operator surface. It reaches parity with today’s TUI: the same sections, the same snapshot and history sources, the same commands. Charts stay out of handoff `93`. Filters, the merged World pane and the in-app links are handoff `94`, delivered on `web-client` and not merged.
+**Binding:** required. Handoff **`93`** is delivered and merged. The web client is the primary operator surface. It reaches parity with today’s TUI: the same sections, the same snapshot and history sources, the same commands. Charts stay out of handoff `93`. Filters, the merged World pane and the in-app links are handoff `94`, delivered on `web-client` and not merged. The neighborhood diagram is handoff `95`.
 
 ### Shell
 
@@ -195,7 +195,7 @@ This prototype UI remains text-first and does not require graphical chart render
 - Reconnect is in the lifecycle banner and is shown whenever no stream is live.
 - Exit disconnects this browser session and leaves Reconnect available.
 - While no stream is live, including after Exit, between retries and while offline, run-strip commands, gate commands, obligation actions and Older are disabled. Exit and Reconnect stay available. The strip does not present a stale `running` mode as live.
-- Sections: World, Pipeline, Books, Accounts, Obligations, Messages, Logs. Keys `1`–`7` switch them in that order. Those keys are ignored while a selector has focus. After handoff `94`, they are also ignored while a filter text box or tick box has focus.
+- Sections: World, Pipeline, Books, Accounts, Obligations, Messages, Logs. Keys `1`–`7` switch them in that order. Those keys are ignored while a selector has focus. After handoff `94`, they are also ignored while a filter text box or tick box has focus. After handoff `95`, key `8` opens Flows.
 - There is no Reconnect shortcut. The TUI `Ctrl+O` is not used.
 
 ### Session and history
@@ -227,7 +227,7 @@ This prototype UI remains text-first and does not require graphical chart render
 
 ### Out of this handoff
 
-Charts, new filters, compare-by-tick, hierarchical expand/collapse, a dedicated intent-trace view, View A expand/collapse and quick jump, View B filters and phase-order sort, View C and View D default-currency roll-ups, and View D `unmapped` / `unbalanced` highlighting. Filters, the merged World / Agents pane, and the in-app links are handoff `94`.
+Charts, new filters, compare-by-tick, hierarchical expand/collapse, a dedicated intent-trace view, View A expand/collapse and quick jump, View B filters and phase-order sort, View C and View D default-currency roll-ups, and View D `unmapped` / `unbalanced` highlighting. Filters, the merged World / Agents pane, and the in-app links are handoff `94`. The neighborhood diagram is handoff `95`.
 
 ## Web client filters and World layout (handoff `94`)
 
@@ -547,6 +547,63 @@ The fields are those already required by **View A**, including the ADR-0005 stag
 - **Ledgers** shows the ledger hierarchy of View C for the selected scope. **Movements** shows the posting list and its detail pane. On the web client, handoff `94` makes a product heading and a ledger row open Movements prefiltered by that line.
 - **Balances** shows the container hierarchy of View D for the selected scope, with authoritative `current_balance` separate from `movement_net`. **Movements** shows the transfer list and its detail pane. On the web client, handoff `94` makes a product heading and a container row open Movements prefiltered by that line.
 - The running totals themselves are unchanged. A scope selector hides rows. It does not drop them.
+
+---
+
+## Neighborhood flows (handoff `95`)
+
+**Binding:** required. ADR-0011. Web client only. The TUI does not gain this section.
+
+The operator focuses one node and sees the neighborhood within the current hop count. Stocks are the latest snapshot. Flows are the committed tick. The diagram does not invent a state between ticks.
+
+### Focus and hops
+
+- Nodes are vendors, products, Pops and `MAL`. Ids and labels come from the snapshot.
+- A structural edge joins:
+  - a vendor and each product it owns,
+  - a Pop and each `product_links[]` product,
+  - a Pop and each `channel_links[]` product,
+  - a Pop and its `custodian_product_id` when that id is set,
+  - a product and each `bound_products[].product_id`,
+  - a container's `holder_id` and that container's `product_id` when the holder is a Pop or a product and the two ids differ,
+  - `MAL` and every Pop.
+- Two nodes joined by more than one of those rules still have one structural edge. The edge is undirected for hop counting.
+- Hop distance is the shortest path on that graph.
+- The focus is one node. Hop `0` is the focus. When the focus is a vendor, hop `0` also includes every product that vendor owns.
+- Hop count `N` shows every node whose distance from the hop-`0` set is at most `N`, and every structural edge whose two ends are both shown.
+- The hop control is labeled `Hops`. It shows the current integer and has a decrease and an increase control. The range is `0` through `8`. The default is `1`. Decrease is disabled at `0`. Increase is disabled at `8`.
+- Changing the hop count redraws at once. The focus stays. The run may be paused or running. The change is client state. It is not a command and it is not written to the world.
+- When a higher count adds no node, the view says the neighborhood is complete.
+- Clicking a shown node makes that node the focus and redraws at the current hop count.
+- The first focus, when the page opens, is the first vendor in snapshot order. Leaving Flows and returning keeps the focus and the hop count. A world reload keeps them when the focus id is still in the snapshot. Otherwise the focus returns to the first vendor and the hop count stays.
+
+### Layers
+
+- **Money** is on by default. Each shown node lists the stocks `52` §Neighborhood flows names for that node. A money edge is drawn when both ends of a committed-tick transfer resolve to shown nodes. The amount is the sum of those transfers. A transfer whose status is `failed` is omitted.
+- A transfer end resolves to `source_holder_id` or `destination_holder_id` when that holder is a shown Pop or product. Otherwise it resolves to the end's product id. A product id that equals a Pop id is that Pop. A product id that equals `mal_id` is `MAL`.
+- **Settlement** is on by default. A settlement edge is drawn for each committed-tick `settlement_resolution_event` with `final_status` `paid` whose two ends are shown. The payer end is `payer_product_id` when that product is shown, otherwise `debtor_agent_id`. The creditor end is `beneficiary_product_id` when that product is shown, otherwise `creditor_agent_id`. The amount is `settled_amount`. Edges with the same two ends are summed.
+- **Population** is off by default. When it is on, a Pop–instrument structural edge shows that link's `onboarded_count` and `active_count`, and a Pop–`MAL` edge shows that Pop's absorbed amount of the committed tick.
+- **Messages** is off by default. When it is on, each committed-tick `transaction_intent_event` with `status` accepted draws an edge from `product_id` to `destination_product_id` when both products are shown. The label is `intent_id` and `amount`. Rejected intents stay in Pipeline.
+- A layer toggle redraws at once and keeps the focus and the hop count.
+
+### Tick and missing history
+
+- The frame is the latest `state_snapshot` and the events of that snapshot's `tick_id`.
+- While the run is paused, the frame stays. Next Day replaces it with the next committed tick. Speed changes how often a new frame arrives. It does not change the figures.
+- When the held window does not contain that `tick_id`, stocks and structural edges still show, flow edges do not, and the view says the flows of that tick are not held.
+- Before the first commit, stocks show and flow edges do not.
+
+### Clicks
+
+- A stock on a product or container opens Accounts / Balances for that product. A stock on a Pop opens World / Pops for that Pop. A stock on `MAL` opens World / Agents with `MAL` selected.
+- A money edge opens Accounts / Movements with the tick range set to that tick. Product is the focus when the focus is a product end of that edge. Otherwise product stays `All`.
+- A settlement edge opens Books / Movements with the tick range set to that tick.
+- A message edge opens Pipeline with the tick range set to that tick and text set to that `intent_id`.
+
+### Empty and offline
+
+- With no snapshot, the section says that no world is loaded.
+- While no stream is live, the last frame stays visible and the hop control stays usable. Flow figures are the last held tick.
 
 ---
 

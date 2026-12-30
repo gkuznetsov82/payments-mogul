@@ -106,7 +106,7 @@ _Still to add: MDR, interchange and other fee terms, with **`21-fee-economics.md
 
 - **`70-test-strategy.md`** — Property tests on economics, golden scenarios, API contract tests, UI smoke scope.
 - **`71-implementation-roadmap.md`** — Phases and explicit “done” per phase.
-- **`72-adr/`** — Architecture Decision Records for costly-to-reverse choices only. `0007` (non-payment consequences) is accepted; handoff `91` was delivered 2026-12-27. `0008` (money storage) is accepted; handoff `92` is implemented and not accepted. Decisions 71–94 answer the delivery review. Decision 93 rules the `Spend` ledger. Decision 94 rules the `Withdraw` ledger. `0009` (web client as primary UI) is accepted; handoff `93` is delivered and merged. Handoff `94` (web filters, World layout and in-app links) is delivered on `web-client` and not merged. `0010` (pop lifecycle and cohort vintages) is proposed.
+- **`72-adr/`** — Architecture Decision Records for costly-to-reverse choices only. `0007` (non-payment consequences) is accepted; handoff `91` was delivered 2026-12-27. `0008` (money storage) is accepted; handoff `92` is implemented and not accepted. Decisions 71–94 answer the delivery review. Decision 93 rules the `Spend` ledger. Decision 94 rules the `Withdraw` ledger. `0009` (web client as primary UI) is accepted; handoff `93` is delivered and merged. Handoff `94` (web filters, World layout and in-app links) is delivered on `web-client` and not merged. `0010` (pop lifecycle and cohort vintages) is proposed. `0011` (neighborhood flow diagram) is accepted; handoff `95` is ready.
 - **`73-transaction-pipeline-handoff.md`** — RACI boundaries and prioritized implementation handoff backlog for transaction pipeline delivery.
 - **`74-world-builder-config-designer.md`** — Standalone World Builder (`v0_viewer`) product and contract spec for YAML validate/normalize/visualize/export flow.
 - **`75-world-builder-handoff.md`** — RACI boundaries and prioritized implementation handoff backlog for World Builder delivery.
@@ -129,6 +129,7 @@ _Still to add: MDR, interchange and other fee terms, with **`21-fee-economics.md
 - **`92-money-storage-handoff.md`** — Handoff for ADR-0008: cash-in-hand and claims on a custodian, default bank, issuer cash at the correspondent. Implemented 2026-12-28 (`7091103`). Delivery review did not accept it. Decisions 71–81 are the current fixes.
 - **`93-web-client-handoff.md`** — Handoff for ADR-0009: browser UI at TUI parity, served by the simulation server. Delivered and merged 2026-12-28 (`3825345`).
 - **`94-web-client-filters-handoff.md`** — Handoff for web-client filters, closed obligations, a merged World / Agents pane, and in-app links. Delivered on `web-client` 2026-12-29 (`e88236f`, `b91f2de`). Not merged.
+- **`95-neighborhood-flows-handoff.md`** — Handoff for the web neighborhood diagram, an adjustable hop count, and snapshot `bound_products`. Ready.
 
 ### Ideation notes (non-authoritative)
 
