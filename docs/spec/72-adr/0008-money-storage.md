@@ -149,6 +149,7 @@ ADR-0007 already parked this topic: money storage, container types, corresponden
 90. **An opening claim row requires `money.default_currency`.** A world with a `deposit_opening_balances[]` row and no `money` section is `E_CLAIM_OPENING_CURRENCY_INVALID`.
 91. **An authored `deposit_opening_balances` key on a product that is not a custodian is `E_DEPOSIT_OPENING_INVALID`, including an empty list.** An omitted key loads.
 92. **A missing receipt is reported before a closed payer custodian.** The payment is not marked as waiting on that gate.
+93. **A `Spend` reduces the cardholder's available balance on the issuer ledger, in the tick the money-moving message is accepted.** The posting moves `customer_funds` to `settlement_funds` for that holder. The correspondent asset transfer may wait. Available balance does not wait for it. A dual-message authorization still holds the authorized amount until the clearing is accepted. An accepted clearing, and an accepted single-message `Spend`, place no pending-debit hold.
 
 ### Out of scope
 

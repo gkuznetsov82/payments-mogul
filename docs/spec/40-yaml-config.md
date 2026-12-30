@@ -1271,6 +1271,7 @@ This section replaces the Stage 3 path placeholder `{ctx.pop}`, the Stage 3 and 
   - `claim_ref` (`string`, default `own_funds`) - the Pop's reference for its claim at the custodian.
 - An issuer instrument product binds `correspondent_product` in `entity_roles`.
 - The issuer profile declares `customer_funds_container` with `{ctx.holder}` and local cash container `customer_funds_cash_container`. It does not declare the correspondent's deposit containers.
+- The issuer `customer_funds` ledger path contains `{ctx.holder}`. An accepted purchase posts that holder's `customer_funds` to `settlement_funds` in the tick the money-moving message is accepted. An accepted refund posts the reverse. The load credit posts to that ledger when `sd_load_rail_to_issuer` is paid. A link `opening_balance` opens the ledger row. Available balance reads that ledger row.
 - `world.vendor_agents[].products[]` additions for an issuer instrument:
   - `claims[]` - each entry `claim_ref` and `custodian_role`. `claim_ref` is unique for that product at that custodian.
   - `settlement_claim_ref` and `fee_claim_ref` - each is an object `{custodian_role, claim_ref}` that matches an entry of `claims[]`.

@@ -425,7 +425,7 @@ Not specified in any stage yet:
 - Quantity:
   - `Spend`: authorized count and authorized amount, each multiplied by the channel's `capture_rate`.
   - `Return`: the authorized quantity in full. `capture_rate` does not apply to refunds.
-- The clearing also carries the authorization quantity it closes (`authorized_txn_count`, `authorized_amount`). When the clearing is accepted, the instrument replaces that authorization hold with a hold for the cleared amount. The cleared-amount hold, including every fee that clearing will take from the same balance row, ends when each of those debits has left the row, or when that debit is terminally rejected. A debit whose value date is still ahead has not left the row, so the hold stays.
+- The clearing also carries the authorization quantity it closes (`authorized_txn_count`, `authorized_amount`). When the clearing is accepted, the instrument ends that authorization hold. The issuer posts the cleared amount from that Pop's `customer_funds` ledger to `settlement_funds` in the same tick. The correspondent asset transfer may wait. No pending-debit hold is placed.
 - It is a synchronous chain inside its own tick. It does not use `routing_completion_mode: asynchronous`; that mechanism is unchanged and unused here.
 - Own ratio of every product for a `clearing` message is `1` when its gates are open and `0` otherwise. No friction and no balance check apply. The path ratio is therefore `0` or `1`.
 - **Path ratio 1:** every product runs its stages with the cleared quantity; for a `Spend`, every product also commits that quantity to its successful counters. The channel closes the open authorization.
@@ -530,7 +530,10 @@ A complete issuer profile authors these asset-transfer rules:
 
 #### Available balance and the approval rule
 
-- **Available balance** of a Pop at an instrument = its balance in the balance container − the amount of its holds. Holds include open authorizations and the amounts of accepted `Spend` and `Withdraw` instructions whose customer-funds debit has not yet left the row, plus every fee that instruction will take from the same row (ADR-0008 decision 83). That debit is the instruction's own amount leaving the Pop's row of the balance container (ADR-0008 decision 82). The hold ends when the amount has left the row, or when the debit is terminally rejected.
+- **Available balance** of a Pop at an instrument = that Pop's `customer_funds` ledger balance − the amount of its open authorization holds − the amount of its `Withdraw` holds. An accepted `Spend` has already reduced the ledger. The correspondent asset transfer does not decide available balance.
+- The issuer profile posts an accepted purchase, of kind `financial` or `clearing`, from `customer_funds` to `settlement_funds`. The `customer_funds` path contains `{ctx.holder}`. That posting runs when the message is accepted, including when the correspondent cannot act.
+- An accepted refund posts `settlement_funds` to that holder's `customer_funds` in the same tick. The correspondent asset transfer may wait.
+- The load credit posts `settlement_funds` to that holder's `customer_funds` when `sd_load_rail_to_issuer` is paid. A link `opening_balance` opens the ledger row at that amount.
 - For `authorization` and `financial` messages of a `Spend`, the instrument's own ratio is `(1 − friction) × min(1, available balance / requested amount)`. When the requested amount is zero the second factor is `1`.
 - When the balance alone makes the ratio zero, the reason code is `INSUFFICIENT_BALANCE`.
 - Known limit (**ADR-0005**, open question 7): the balance is one stock per Pop segment. A decline for insufficient balance therefore appears only when the segment's whole available balance falls short of one tick's demand. In reality some customers run dry while others do not, so the real signal is earlier and smoother. A spread of balances within a segment is not modeled.
