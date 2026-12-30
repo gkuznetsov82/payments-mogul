@@ -10,7 +10,7 @@ Short ADRs for costly-to-reverse choices. Keep one decision per file.
 
 Use `NNNN-title-in-kebab-case.md` (e.g., `0001-mesa-as-abm-engine.md`).
 
-Current ADRs: `0001` SSE, `0002` pipeline `v3_runtime`, `0003` agent-owned intents, `0004` pause completes the tick, `0005` channel-directed spend (closed 2026-12-27), `0006` bounded client history (closed 2026-12-27), `0007` non-payment consequences (accepted; handoff `91` delivered 2026-12-27), `0008` money storage (accepted; handoff `92` ready), `0009` web client as primary UI (accepted; handoff `93` ready), `0010` pop lifecycle and cohort vintages (proposed), `0011` neighborhood flow diagram (accepted; handoff `95` delivered on `web-client`), `0012` World Builder editor, design assistant, and local fee-document tools (proposed on `world-builder`).
+Current ADRs: `0001` SSE, `0002` pipeline `v3_runtime`, `0003` agent-owned intents, `0004` pause completes the tick, `0005` channel-directed spend (closed 2026-12-27), `0006` bounded client history (closed 2026-12-27), `0007` non-payment consequences (accepted; handoff `91` delivered 2026-12-27), `0008` money storage (accepted; handoff `92` ready), `0009` web client as primary UI (accepted; handoff `93` ready), `0010` pop lifecycle and cohort vintages (proposed), `0011` neighborhood flow diagram (accepted; handoff `95` delivered on `web-client`), `0012` World Builder editor, design assistant, and local fee-document tools (accepted; handoffs `98` and `100` ready on `world-builder`).
 
 ## Template (copy into new ADR)
 

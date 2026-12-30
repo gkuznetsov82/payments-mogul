@@ -1,6 +1,6 @@
 # World Builder fee documents
 
-**Status:** Draft. Binding after ADR-0012 is accepted.
+**Status:** Ready. Binding with accepted ADR-0012.
 **Binding level:** Product and contract spec for local fee-document tools used by World Builder. Simulation fee runtime stays in chapters `21`, `33`, and `40`.
 
 ## Purpose

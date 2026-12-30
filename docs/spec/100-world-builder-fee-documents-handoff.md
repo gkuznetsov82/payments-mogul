@@ -1,6 +1,6 @@
 # World Builder Fee Documents Handoff
 
-**Status:** Not ready. Waits for owner acceptance of ADR-0012, and for the editor operations `add_fee` and `set_fee_price`.
+**Status:** Ready for implementation. Starts after handoff `98` can `add_fee` and `set_fee_price`.
 **Binding level:** Process-binding handoff; behavior is governed by ADR-0012 and chapter `99`.
 
 ## Problem
@@ -8,8 +8,6 @@
 The owner wants to give World Builder a confidential processor contract or an MCBS guide and receive a fee schedule in World Builder terms. Interchange is outside this handoff. Those documents cannot live in the public repository. A model reading a PDF is not a parser.
 
 ## Scope
-
-When this handoff is marked ready, it delivers chapter `99`:
 
 - Local vault and synthetic fixtures.
 - Parser adapters, catalogue, billing link, fee template, and import preview.
@@ -24,6 +22,8 @@ Read first:
 - `72-adr/0012-world-builder-editor-and-assistant.md`
 - `99-world-builder-fee-documents.md`
 - `97-world-builder-editor.md`
+- `101-world-builder-mcp.md`
+- `102-world-builder-learning-path.md`
 
 ## Must not change
 
@@ -37,7 +37,7 @@ A runnable imported fee uses the existing fee accrual and payment path. Creditor
 
 ## Acceptance criteria
 
-The criteria are those of `99` §Acceptance criteria, items 1–11. This handoff is not ready for implementation until the owner accepts ADR-0012 and the editor fee operations exist.
+The criteria are those of `99` §Acceptance criteria, items 1–11.
 
 ## Out of scope
 

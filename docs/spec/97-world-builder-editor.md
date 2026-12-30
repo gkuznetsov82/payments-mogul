@@ -1,13 +1,13 @@
 # World Builder editor
 
-**Status:** Draft. Binding after ADR-0012 is accepted.
+**Status:** Ready. Binding with accepted ADR-0012.
 **Binding level:** Product and contract spec for World Builder `v0.5_editor`. Simulation behavior stays in chapters `31`, `33`, `40`, and `50`.
 
 ## Purpose
 
-Specify how World Builder creates and modifies a world config. Chapter `74` remains the contract for load, validate, normalize, visualize, and export. This chapter adds the edit document, the operation catalog, kits, rename and delete rules, and the design assistant.
+Specify how World Builder creates and modifies a world config. Chapter `74` remains the contract for load, validate, normalize, visualize, and export. This chapter adds the edit document, the operation catalog, kits, rename and guided delete, saved drafts, structured inspect widgets, and the design assistant.
 
-**Cross-references:** World Builder viewer **`74`**; config **`40`**; validation **`50`**; agents **`31`**; pipeline **`33`**; ADR-0008 money storage; ADR-0012.
+**Cross-references:** World Builder viewer **`74`**; config **`40`**; validation **`50`**; agents **`31`**; pipeline **`33`**; ADR-0008 money storage; ADR-0012; MCP **`101`**; learning path **`102`**.
 
 ---
 
@@ -21,11 +21,14 @@ Specify how World Builder creates and modifies a world config. Chapter `74` rema
 
 ### In scope for `v0.5_editor`
 
-- An in-memory draft document, opened from a file, a shipped template, or a blank `v3_runtime` skeleton.
+- An in-memory draft document, opened from a file, a shipped template, a blank `v3_runtime` skeleton, or a saved local draft.
 - Named create, modify, rename, clone, and delete operations for every authorable section of chapter `40` that the current loader accepts.
 - Kits that create a usable party in one confirmed batch.
 - Preview, confirm, undo, and redo.
+- Save and reopen of a draft, including a draft that still has hard errors.
+- Structured inspect and edit widgets for the selected party. The raw analysis payload is a collapsed secondary view.
 - Forms and graph actions that call those operations.
+- Guided delete when references remain: cancel, rebind, remove dependents, or cascade.
 - Diagnostics that stay live after every confirmed batch.
 - Export of a loader-accepted document, as `74` already requires.
 - An MCP server and an optional in-app assistant, both limited to the same operations.
@@ -48,6 +51,8 @@ Specify how World Builder creates and modifies a world config. Chapter `74` rema
 - The service holds one draft per editor session: the current YAML text, the parsed object when parse succeeds, the latest validation report, and the latest analysis graph.
 - Operations apply to the parsed object. The service then serializes, normalizes for preview, and validates with the same loader path as `POST /validate`.
 - A draft that fails hard validation stays open. The graph shows the parseable structure, as `74` already requires. Export is refused until `valid` is true.
+- Save writes the current document, including an invalid draft, to a local draft file. Default directory is outside the repository, for example `~/.payments-mogul/world-builder/drafts/`. Reopen restores that draft, its diagnostics, and undo history when the save included it. Closing the process with unsaved changes asks the author to save, discard, or cancel.
+- Git ignores a drafts directory if one is created inside the tree by mistake. A saved draft is not an export.
 - Unknown keys the loader rejects stay rejected. The editor does not keep a parallel schema.
 - `MAL` is not created. Every world has it. The editor may rename it through `world.mal`.
 - Built-in containers `pop_cash` and the `MAL` sink are not authored.
@@ -58,13 +63,15 @@ The viewer endpoints of `74` stay. The editor adds:
 
 | Endpoint | Role |
 |---|---|
-| `POST /session/open` | Open a draft from YAML, from a named template (`blank_v3`, `prototype_v3_runtime_example`, `v3_pipeline_full`), or from an empty session. Returns `session_id`, the document, validation, and analysis. |
-| `GET /session/{id}` | Current document, validation, analysis, undo depth. |
+| `POST /session/open` | Open a draft from YAML, from a named template (`blank_v3`, `prototype_v3_runtime_example`, `v3_pipeline_full`), from a saved draft id, or from an empty session. Returns `session_id`, the document, validation, and analysis. |
+| `GET /session/{id}` | Current document, validation, analysis, undo depth, dirty flag. |
 | `POST /session/{id}/preview` | Apply a list of operations to a copy. Returns the proposed document, validation, analysis, and a field-level diff. The session document is unchanged. |
 | `POST /session/{id}/apply` | Apply a previously previewed batch, identified by `preview_id`. Rejects a stale preview. |
 | `POST /session/{id}/undo` | Restore the document before the last applied batch. |
 | `POST /session/{id}/redo` | Reapply the last undone batch. |
 | `GET /session/{id}/operations` | The operation catalog: name, arguments, required companions, and the validation codes the operation is written to satisfy. |
+| `POST /session/{id}/save` | Write the current draft, valid or not, to the local drafts directory. Returns `draft_id` and path. |
+| `GET /drafts` | Saved drafts: id, label, saved-at, valid flag. |
 | `POST /session/{id}/export` | Normalized YAML, refused when validation has any hard error. |
 
 An operation the catalog does not name is rejected. A batch is atomic: if any operation in the batch cannot be applied to the object, the preview fails and the draft is unchanged. Validation errors after a successful object edit do not roll the preview back; they are returned so the author can see what the batch still leaves open. Confirming a batch whose preview still has hard errors is allowed, because a draft may be invalid. Exporting it is not.
@@ -93,8 +100,8 @@ An operation that creates an entity requires a stable id that is unused in the d
 
 | Operation | Creates or changes |
 |---|---|
-| `create_calendar` / `update_calendar` / `delete_calendar` | `calendar_id`, weekend profile, holiday sources, policy, non-working overrides. Delete is refused while a region references the calendar. |
-| `create_region` / `update_region` / `delete_region` | `region_id`, `calendar_id`, label. Delete is refused while a vendor or Pop references the region. |
+| `create_calendar` / `update_calendar` / `delete_calendar` | `calendar_id`, weekend profile, holiday sources, policy, non-working overrides. Delete follows §Delete. |
+| `create_region` / `update_region` / `delete_region` | `region_id`, `calendar_id`, label. Delete follows §Delete. |
 | `set_vendor_region` / `set_pop_region` | `region_id` on that entity |
 
 Calendar runtime stays deferred. The editor still authors the fields the loader validates.
@@ -107,11 +114,11 @@ A vendor must keep at least one product (`E_WORLD_MISSING_VENDOR`). `create_vend
 |---|---|
 | `create_vendor` | `vendor_id`, `vendor_label`, `operational`, optional `region_id`, and one product |
 | `update_vendor` | label, `operational`, `region_id` |
-| `delete_vendor` | Removes the vendor and its products. Refused while a Pop link, a role binding, a custodian reference, or a deposit opening row names the vendor or one of its products. |
+| `delete_vendor` | Removes the vendor and its products. Follows §Delete while a Pop link, a role binding, a custodian reference, or a deposit opening row names the vendor or one of its products. |
 | `clone_vendor` | Copies the vendor and its products under new ids. Role bindings that pointed at the source products are rewritten to the copies. Bindings that pointed outside the vendor stay pointed outside. |
 | `create_product` | Adds a product to an existing vendor. Required fields depend on `product_class` (see class rules below). |
 | `update_product` | label, friction, class-specific fields listed below |
-| `delete_product` | Refused while a link, binding, claim opening, or custodian reference names it. |
+| `delete_product` | Follows §Delete while a link, binding, claim opening, or custodian reference names it. |
 | `clone_product` | Copies the product onto the same or another vendor under a new `product_id`, and rewrites `self_product` when that role named the source. |
 | `bind_pipeline_profile` | `pipeline_profile_id` |
 | `set_role_binding` | One `entity_roles` entry: role name and exactly one selector (`agent_id`, `product_id`, or `local`) |
@@ -142,7 +149,7 @@ Class rules the create and update operations enforce before the loader runs, so 
 |---|---|
 | `create_pop` | `pop_id`, label, `pop_count`, `daily_onboard`, `daily_active`, `daily_transact_amount`, `refund_to_purchase_ratio`, `own_funds`, a non-empty `spending_needs` list whose shares sum to 1, optional `region_id`. `product_links` may start empty only when the author will add them before export; a world with no Pop is `E_WORLD_MISSING_POP`. |
 | `update_pop` | label, counts, rates, spend amount, refund ratio, region |
-| `delete_pop` | Refused while a custodian opening row names the Pop, unless the same batch clears that row. |
+| `delete_pop` | Follows §Delete while a custodian opening row names the Pop. |
 | `clone_pop` | Copies the Pop under a new `pop_id`, including links, needs, and own funds. Does not copy a custodian opening row; the author sets the new opening with `set_deposit_opening`, and the kit `bank_pop` does both. |
 | `set_own_funds` | `opening_amount`, `daily_income`, optional `custodian_product`, `cash_share`, `claim_ref` |
 | `bind_pop_custodian` | Sets `custodian_product` and requires `cash_share`. When `cash_share` is below 1, the same batch must include the matching `set_deposit_opening` on that custodian, amount `(1 - cash_share) × opening_amount × pop_count`. |
@@ -158,7 +165,7 @@ Class rules the create and update operations enforce before the loader runs, so 
 | Operation | Creates or changes |
 |---|---|
 | `create_pipeline` | Adds the `pipeline` section with `pipeline_schema_version` `v3_runtime` when the document has none |
-| `create_profile` / `clone_profile` / `delete_profile` | `pipeline_profile_id` and empty rule lists, or a copy. Delete is refused while a product binds the profile. |
+| `create_profile` / `clone_profile` / `delete_profile` | `pipeline_profile_id` and empty rule lists, or a copy. Delete follows §Delete while a product binds the profile. |
 | `rename_profile` | Rewrites every product `pipeline_profile_id` |
 | `add_intent` / `update_intent` / `delete_intent` | `intent_id` and its destinations |
 | `add_destination` / `update_destination` / `delete_destination` | `destination_role`, `outgoing_intent_id`, value-date policy and offset, `amount_basis`, `currency_mode`, `routing_completion_mode` |
@@ -203,6 +210,19 @@ The shipped default world's late-payment terms are ordinary authored sequences. 
 | `rename_ledger` / `rename_container` | the ref and every rule, map, opening row, and `balance_container_ref` that named it |
 
 A rename that would collide with an existing id is refused.
+
+### Delete
+
+A delete operation takes `on_reference`, default `refuse`.
+
+| `on_reference` | What the preview does |
+|---|---|
+| `refuse` | If any reference remains, the preview fails and lists every reference. Nothing is removed. |
+| `rebind` | Requires `rebind_map`: each remaining reference is pointed at another valid target of the same kind. A missing or invalid target fails the preview. |
+| `remove_dependents` | Removes the dependent links, openings, and bindings that name the target, then deletes the target. Parties that can stand without those dependents stay. |
+| `cascade` | Also deletes dependents that cannot stand without the target, for example a product when its last remaining use is the deleted profile, or a vendor's products when the vendor is deleted. The preview lists every entity the cascade will remove. |
+
+The author chooses the path in the UI. The assistant may propose a path. Confirm applies the previewed batch. A silent delete of referenced entities is refused. `delete_product` that would leave a vendor with no product is refused unless the same batch adds another product or deletes the vendor.
 
 ---
 
@@ -259,14 +279,17 @@ This chapter adds no money movement. The table is the authoring map for amounts 
 
 The viewer of `74` stays. The editor adds:
 
-- **New world**, **Open**, **Save / Export**.
-- A mode switch: Inspect (current viewer) and Edit.
-- In Edit, the details pane becomes a form for the selected vendor, product, Pop, link, profile, fee, demand, container, or ledger. Saving the form previews one operation or a small batch.
+- **New world**, **Open**, **Save draft**, **Reopen draft**, **Export**.
+- A mode switch: Inspect and Edit.
+- In both modes, the details pane shows labeled fields for the selected vendor, product, Pop, link, profile, fee, demand, container, or ledger. The current raw `attrs` JSON dump is not the main content. A collapsed **Raw analysis payload** view may still show `attrs`.
+- In Inspect, those fields are read-only. A kit catalogue names each kit and the party shape it creates, so a prepaid issuer, custodian, channel, or rail is recognisable on the graph.
+- In Edit, the same pane is a form. Saving the form previews one operation or a small batch.
 - Graph actions: add vendor, add product, add Pop, connect a product link, connect a channel link, bind a role. Each action opens the form for that operation.
 - A kit menu for the kits above.
+- A delete dialog that lists remaining references and offers cancel, rebind, remove dependents, and cascade. The chosen path is previewed before confirm.
 - A diagnostics list that updates after every preview and every confirm. Selecting a diagnostic still focuses the graph, and in Edit it also opens the form field the diagnostic names when the location is known.
 - Undo and redo.
-- A draft banner when the document has hard errors: the world can be edited and visualized, and it cannot be exported.
+- A draft banner when the document has hard errors: the world can be edited, saved, and visualized, and it cannot be exported.
 - An Assistant panel, described below.
 
 The UI calls the session API. It does not apply validation rules of its own beyond required-field hints that match the class table.
@@ -288,8 +311,10 @@ Two surfaces, one operation catalog.
 World Builder runs a local MCP server beside the editor service. The tools are:
 
 - read: `get_world_summary`, `get_entity`, `list_diagnostics`, `list_operations`, `explain_diagnostic`
+- draft: `save_draft`, `list_drafts`
 - propose: `preview_operations`
 - commit: `apply_preview`, only with a confirmation token the editor UI issued, or with an explicit `confirm: true` that the MCP client is configured to require from the user
+- learning: MCP resources and prompts, including the brief in `102`
 - fee documents, after chapter `99`: `ingest_local_document`, `list_catalogues`, `search_catalogue`, `get_catalogue_entry`, `link_billing_extract`, `propose_fee_template`, `preview_fee_template_import`
 
 The user adds that MCP server to Cursor, Claude Code, Claude Desktop, or another MCP host. The user talks to the model in that host. The model calls World Builder tools. The user's existing client login is the credential. World Builder does not see that credential. The host may attach other MCP servers in the same session. The interoperability contract is `101-world-builder-mcp.md`.
@@ -336,7 +361,7 @@ The first delivery uses one OpenAI-compatible adapter because several providers 
 4. Preview of a batch that omits a Pop claim opening row returns `E_POP_CLAIM_OPENING_INVALID` or the kit's missing-fact refusal, and the session document is unchanged.
 5. Confirming a preview updates the graph. Undo restores the previous graph and YAML.
 6. `rename_product` on an instrument updates Pop links, role bindings, and custodian opening `holder_id` rows that named it.
-7. `delete_product` is refused while a Pop link names the product, and the refusal lists that link.
+7. `delete_product` with default `on_reference` is refused while a Pop link names the product, and the refusal lists that link. The same delete previewed with `remove_dependents` lists the link it will remove. Confirm applies that batch. Undo restores the product and the link.
 8. Export is refused while any hard error remains, and succeeds after the author closes those errors. The exported YAML loads in the simulation loader.
 9. The UI never reports a world valid when `POST /validate` does not.
 10. The MCP tools can read the open session, preview a batch, and apply it only after confirmation. An unconfirmed apply is refused.
@@ -344,17 +369,23 @@ The first delivery uses one OpenAI-compatible adapter because several providers 
 12. Disconnecting the assistant drops the key from the process.
 13. `v0_viewer` load, validate, visualize, and export still work on a document the editor did not change.
 14. No simulation outcome changes. The editor writes config the current loader already accepts.
+15. An invalid draft can be saved and reopened. The reopened session shows the same hard errors. Export of that draft is still refused.
+16. Closing a dirty session asks to save, discard, or cancel.
+17. Selecting a product, Pop, fee, or profile in Inspect shows labeled fields. The raw `attrs` JSON is not the main content of the pane.
+18. Inspect shows the kit catalogue. Applying a kit remains an Edit action.
+19. A delete with `rebind` that names a missing target fails preview and leaves the session unchanged.
+20. MCP `resources/list` includes `payments-mogul://brief`, and that resource is the text of `102`.
 
 ---
 
 ## Delivery order
 
-1. Session, preview, apply, undo, export gate.
+1. Session, preview, apply, undo, save, reopen, export gate.
 2. Primitive operations for scenario, world parties, links, money, and MAL.
 3. Pipeline, pricing, and non-payment operations.
-4. Rename, clone, delete rules, and kits.
-5. Editor UI on the existing graph.
-6. MCP server.
+4. Rename, clone, guided delete, and kits.
+5. Structured inspect widgets, editor forms, and delete dialog on the existing graph.
+6. MCP server, including resources and prompts from `101` and `102`.
 7. In-app assistant with the OpenAI-compatible adapter.
 8. Local fee-document tools of chapter `99`, after `add_fee` and `set_fee_price` exist.
 

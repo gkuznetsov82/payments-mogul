@@ -1,7 +1,7 @@
 # World Builder MCP
 
-**Status:** Draft. Binding after ADR-0012 is accepted.
-**Binding level:** Interoperability contract for the World Builder MCP server. Tool behavior stays in chapters `97` and `99`.
+**Status:** Ready. Binding with accepted ADR-0012.
+**Binding level:** Interoperability contract for the World Builder MCP server. Tool behavior stays in chapters `97` and `99`. The learning-path brief is `102`.
 
 ## Purpose
 
@@ -9,7 +9,9 @@ Specify the MCP surface so Claude Code, Cursor, Claude Desktop, and any other MC
 
 World Builder is the MCP **server**. The AI application is the MCP **host**. The host may attach other MCP servers in the same session, for example an enterprise query server. World Builder does not call those servers.
 
-**Cross-references:** editor **`97`**; fee documents **`99`**; ADR-0012. Protocol: Model Context Protocol, JSON-RPC 2.0.
+Other tools learn Payments Mogul from this server's resources and prompts, and from the brief in `102`. They are not asked to ingest the whole repository.
+
+**Cross-references:** editor **`97`**; fee documents **`99`**; learning path **`102`**; ADR-0012. Protocol: Model Context Protocol, JSON-RPC 2.0.
 
 ---
 
@@ -18,9 +20,10 @@ World Builder is the MCP **server**. The AI application is the MCP **host**. The
 1. The user starts the local World Builder process.
 2. The user adds the World Builder MCP server to the host's MCP config: a command the host launches, or a local URL.
 3. The host starts a client connection, sends `initialize`, and reads the server capabilities.
-4. The host calls `tools/list`. The model sees those tools next to tools from every other attached server.
-5. When the user asks for a world change, the model calls World Builder tools. A mutation is a preview. Confirm stays a user action, as `97` requires.
-6. If the same host also has a query server, the model may call that server first, then call World Builder with the numbers it received. World Builder treats those numbers as ordinary operation arguments. It does not know the query server's name.
+4. The host reads the brief resource `payments-mogul://brief` and lists tools, resources, and prompts.
+5. The host calls `tools/list`. The model sees those tools next to tools from every other attached server.
+6. When the user asks for a world change, the model calls World Builder tools. A mutation is a preview. Confirm stays a user action, as `97` requires.
+7. If the same host also has a query server, the model may call that server first, then call World Builder with the numbers it received. World Builder treats those numbers as ordinary operation arguments. It does not know the query server's name.
 
 ---
 
@@ -29,7 +32,7 @@ World Builder is the MCP **server**. The AI application is the MCP **host**. The
 - MCP protocol. JSON-RPC 2.0.
 - First delivery transport: **stdio**. The host launches the server as a local process. This is the form Claude Code, Cursor, and Claude Desktop all accept.
 - Optional later transport: Streamable HTTP on localhost, for a World Builder process that is already running. Stdio remains required.
-- Capabilities advertised at `initialize`: `tools`. `resources` and `prompts` are optional in the first delivery.
+- Capabilities advertised at `initialize`: `tools`, `resources`, and `prompts`.
 - No Cursor-only, Claude-only, or Grok-only field in a tool schema.
 - Tool names are stable. A rename is a breaking change and needs a spec update.
 
@@ -46,7 +49,7 @@ The process talks MCP on stdin/stdout. Logs go to stderr. Stdout carries only MC
 ## Session
 
 - Tools that read or change a world take `session_id`.
-- `open_session` creates a session from YAML, a named template, or the draft already open in the editor UI.
+- `open_session` creates a session from YAML, a named template, a saved draft id, or the draft already open in the editor UI.
 - If the editor UI has a draft open, stdio MCP attaches to that draft when the user starts MCP from the same World Builder process. A second process opens its own session and says so.
 - A tool result is JSON. It includes `session_id`, and for a mutation `preview_id` when a preview was created.
 
@@ -60,7 +63,7 @@ Every tool has a description a host can show the model, and a JSON Schema for it
 
 | Tool | Mutates | Arguments |
 |---|---|---|
-| `open_session` | opens | `yaml_text` or `template` |
+| `open_session` | opens | `yaml_text`, `template`, or `draft_id` |
 | `get_world_summary` | no | `session_id` |
 | `get_entity` | no | `session_id`, `kind`, `id` |
 | `list_diagnostics` | no | `session_id` |
@@ -68,6 +71,8 @@ Every tool has a description a host can show the model, and a JSON Schema for it
 | `explain_diagnostic` | no | `session_id`, `code` |
 | `preview_operations` | no | `session_id`, `operations[]` |
 | `apply_preview` | yes, after confirm | `session_id`, `preview_id`, `confirm` |
+| `save_draft` | local draft only | `session_id`, optional `label` |
+| `list_drafts` | no | none |
 
 ### Fee-document tools (`99`)
 
@@ -82,6 +87,26 @@ Every tool has a description a host can show the model, and a JSON Schema for it
 | `preview_fee_template_import` | no | `session_id`, `template_id`, `bindings` |
 
 `apply_preview` with `confirm` other than `true` is refused. The editor UI confirm token is accepted in place of `confirm: true` when the UI issued it.
+
+---
+
+## Resources and prompts
+
+The host is not given the whole repository as its lesson. The server exposes:
+
+| Resource URI | Content |
+|---|---|
+| `payments-mogul://brief` | The text of `102-world-builder-learning-path.md` |
+| `payments-mogul://operations` | The operation catalog of the open session, or of the blank catalog when no session is open |
+| `payments-mogul://session/{session_id}/summary` | The same summary `get_world_summary` returns |
+
+| Prompt | Purpose |
+|---|---|
+| `design_world` | Start from the brief, read the summary, propose operations, wait for confirm |
+| `add_party` | Create one kit party and name any missing money facts |
+| `fee_from_document` | Run the local fee-document workflow of `99` |
+
+A resource or prompt contains no confidential rate and no vault file contents.
 
 ---
 
@@ -132,12 +157,13 @@ The working directory is the Payments Mogul checkout, or the command uses the in
 4. The same server config works in at least two hosts that speak MCP stdio, with no host-specific tool names.
 5. Stdout of the MCP process contains only MCP messages.
 6. World Builder MCP starts and serves tools when no other MCP server is present.
+7. `resources/list` returns `payments-mogul://brief`, and reading it returns the learning-path brief.
+8. `prompts/list` returns `design_world`, `add_party`, and `fee_from_document`.
 
 ---
 
 ## Deferred
 
 - Streamable HTTP transport.
-- MCP resources for the open YAML and the catalogue.
-- MCP prompts for the fee-document workflow.
+- A resource that returns the full open YAML or a confidential catalogue source.
 - Any World Builder tool that queries an enterprise database. That remains a separate MCP server owned by that environment.
