@@ -29,8 +29,10 @@ import yaml
 from engine import yamlio
 
 from engine.config.models import (
+    CONTEXT_REF_PREFIX,
     CUSTODIAN_PRODUCT_CLASS,
     DEFAULT_POP_CLAIM_REF,
+    LOAD_PAYER_ROLE,
     is_holder_scoped_pattern,
 )
 from engine.world_builder.validation import (
@@ -255,6 +257,15 @@ def _claim_of(end: Any) -> Optional[tuple[str, str]]:
     return role, ref
 
 
+def _is_context_reference(role: Any) -> bool:
+    """Whether an authored `custodian_role` is a context reference: a value
+    that begins with `ctx.`, or `load_payer`. A `custodian_role` is a bound
+    role (spec 50 §Money storage, `E_PIPELINE_CONTEXT_REF_INVALID`)."""
+    return isinstance(role, str) and (
+        role.startswith(CONTEXT_REF_PREFIX) or role == LOAD_PAYER_ROLE
+    )
+
+
 def _add_custody_to_graph(
     data: dict[str, Any],
     nodes: list[GraphNode],
@@ -270,8 +281,11 @@ def _add_custody_to_graph(
     - The claim facts authored on a product or a Pop are added to its node
       attrs; a custodian's node carries its `deposit_opening_balances[]`.
 
-    A claim whose custodian is missing or is not a `CustodianProduct` is an
-    unresolved reference with the loader's code.
+    A claim whose custodian is missing or is not a `CustodianProduct`, a
+    `custodian_role` that is a context reference, and a `settlement_claim_ref`
+    / `fee_claim_ref` that is not an object `{custodian_role, claim_ref}`
+    matching an entry of `claims[]` are unresolved references with the
+    loader's code.
     """
     by_key, owners = _product_index(data)
     nodes_by_id = {n.id: n for n in nodes}
@@ -287,9 +301,49 @@ def _add_custody_to_graph(
                 {"claim_ref": c.get("claim_ref"), "custodian_role": c.get("custodian_role")}
                 for c in claims
             ]
+        declared = {
+            (c.get("custodian_role"), c.get("claim_ref")) for c in claims
+            if isinstance(c.get("custodian_role"), str) and isinstance(c.get("claim_ref"), str)
+        }
+        named: dict[str, Optional[tuple[str, str]]] = {}
         for key in ("settlement_claim_ref", "fee_claim_ref"):
-            if product.get(key) is not None:
-                node.attrs[key] = product.get(key)
+            authored = product.get(key)
+            if authored is None:
+                continue
+            node.attrs[key] = dict(authored) if isinstance(authored, dict) else authored
+            named[key] = _claim_of(authored)
+            path = f"world.vendor_agents[{vid}].products[{pid}].{key}"
+            if named[key] is None:
+                unresolved.append(Diagnostic(
+                    code="E_CLAIM_REF_INVALID",
+                    message=(
+                        f"Vendor '{vid}' product '{pid}' {key} must be an object "
+                        f"{{custodian_role, claim_ref}} naming an entry of its claims[]"
+                    ),
+                    path=path,
+                    node_id=node.id,
+                ))
+            elif _is_context_reference(named[key][0]):
+                unresolved.append(Diagnostic(
+                    code="E_PIPELINE_CONTEXT_REF_INVALID",
+                    message=(
+                        f"Vendor '{vid}' product '{pid}' {key}: custodian_role "
+                        f"'{named[key][0]}' is a context reference; custodian_role is a bound role"
+                    ),
+                    path=f"{path}.custodian_role",
+                    node_id=node.id,
+                ))
+            elif named[key] not in declared:
+                unresolved.append(Diagnostic(
+                    code="E_CLAIM_REF_INVALID",
+                    message=(
+                        f"Vendor '{vid}' product '{pid}' {key} (custodian_role "
+                        f"'{named[key][0]}', claim_ref '{named[key][1]}') matches no entry "
+                        "of its claims[]"
+                    ),
+                    path=path,
+                    node_id=node.id,
+                ))
         opening_rows = _deposit_opening_rows(product)
         if opening_rows:
             node.attrs["deposit_opening_balances"] = [dict(r) for r in opening_rows]
@@ -297,13 +351,24 @@ def _add_custody_to_graph(
         for claim in claims:
             ref = claim.get("claim_ref")
             role = claim.get("custodian_role")
+            if _is_context_reference(role):
+                unresolved.append(Diagnostic(
+                    code="E_PIPELINE_CONTEXT_REF_INVALID",
+                    message=(
+                        f"Vendor '{vid}' product '{pid}' claim '{ref}': custodian_role "
+                        f"'{role}' is a context reference; custodian_role is a bound role"
+                    ),
+                    path=f"world.vendor_agents[{vid}].products[{pid}].claims[{ref}].custodian_role",
+                    node_id=node.id,
+                ))
+                continue
             target = _resolve_role_product(product, role, by_key, owners)
             if target is None or not _is_custodian(by_key.get(target)):
                 unresolved.append(Diagnostic(
-                    code="E_CLAIM_REF_INVALID",
+                    code="E_CLAIM_CUSTODIAN_INVALID",
                     message=(
                         f"Vendor '{vid}' product '{pid}' claim '{ref}': custodian_role "
-                        f"'{role}' does not name a {CUSTODIAN_PRODUCT_CLASS}"
+                        f"'{role}' does not resolve to a {CUSTODIAN_PRODUCT_CLASS}"
                     ),
                     path=f"world.vendor_agents[{vid}].products[{pid}].claims[{ref}].custodian_role",
                     node_id=node.id,
@@ -316,8 +381,8 @@ def _add_custody_to_graph(
                 attrs={
                     "claim_ref": ref,
                     "custodian_role": role,
-                    "settlement_claim": ref == product.get("settlement_claim_ref"),
-                    "fee_claim": ref == product.get("fee_claim_ref"),
+                    "settlement_claim": named.get("settlement_claim_ref") == (role, ref),
+                    "fee_claim": named.get("fee_claim_ref") == (role, ref),
                     "opening_amount": _opening_of_claim(by_key[target], pid, ref),
                 },
             ))
@@ -1588,12 +1653,17 @@ def _connect_claim_ends(
                 )
                 c_profile, refs = deposits.get(custodian, ("", [])) if custodian else ("", [])
                 if not refs:
+                    context_ref = _is_context_reference(end.custodian_role)
                     unresolved.append(Diagnostic(
-                        code="E_CLAIM_SOURCE_INVALID",
+                        code=("E_PIPELINE_CONTEXT_REF_INVALID" if context_ref
+                              else "E_CLAIM_SOURCE_INVALID"),
                         message=(
                             f"Vendor '{hvid}' product '{hpid}' {end.where}: custodian_role "
-                            f"'{end.custodian_role}' does not resolve to the deposit "
-                            f"container of a {CUSTODIAN_PRODUCT_CLASS}"
+                            f"'{end.custodian_role}' "
+                            + ("is a context reference; custodian_role is a bound role"
+                               if context_ref else
+                               "does not resolve to the deposit "
+                               f"container of a {CUSTODIAN_PRODUCT_CLASS}")
                         ),
                         path=f"pipeline.pipeline_profiles[{view.profile_id}].{end.where}",
                         node_id=end.node_id,

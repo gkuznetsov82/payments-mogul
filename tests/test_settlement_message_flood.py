@@ -299,14 +299,15 @@ def test_issuers_open_own_funds_at_15000_and_pay_fees_from_them():
         opening = {(r.holder_id, r.claim_ref): r.opening_amount
                    for r in bank.deposit_opening_balances}
         for issuer in issuers:
-            assert issuer.fee_claim_ref == OWN_FUNDS
+            assert (issuer.fee_claim_ref.custodian_role, issuer.fee_claim_ref.claim_ref) == (
+                "correspondent_product", OWN_FUNDS)
             assert opening[(issuer.product_id, OWN_FUNDS)] == 15000.00, (path.name, issuer.product_id)
             profile = next(p for p in cfg.pipeline.pipeline_profiles
                            if p.pipeline_profile_id == issuer.pipeline_profile_id)
             fee_policy = next(pol for pol in profile.settlement_payment_policies
                               if pol.applies_to_category == "fee")
             assert fee_policy.source_container_ref is None
-            assert fee_policy.source_claim.claim_ref == OWN_FUNDS
+            assert fee_policy.source_claim == issuer.fee_claim_ref
 
 
 @pytest.mark.asyncio

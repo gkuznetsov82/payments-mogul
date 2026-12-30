@@ -321,6 +321,13 @@ pipeline:
           source_container_ref: "scheme_settlement_container"
           auto_pay_enabled: true
           hold_default: false
+        # ADR-0008 decision 81: a creditor receives a payment where its
+        # claim or its payment policy for the category points. Scheme
+        # fees are received in scheme_settlement_container.
+        - applies_to_category: "fee"
+          source_container_ref: "scheme_settlement_container"
+          auto_pay_enabled: true
+          hold_default: false
       ledger_value_container_map: []
 
     # Processor (sink). In the path: hands the intent to the issuer; bills the issuer.
@@ -459,7 +466,14 @@ pipeline:
                   date_offset_days: 19
                   text: "Processor card-issue fee unpaid for 20 working days: service stopped."
       settlement_demand_sequences: []
-      settlement_payment_policies: []
+      settlement_payment_policies:
+        # ADR-0008 decision 81: a creditor receives a payment where its
+        # claim or its payment policy for the category points. Processor
+        # fees are received in processor_settlement_container.
+        - applies_to_category: "fee"
+          source_container_ref: "processor_settlement_container"
+          auto_pay_enabled: true
+          hold_default: false
       ledger_value_container_map: []
 
     # Custodian (ADR-0008, spec 31 §Money storage): the bank that holds
@@ -603,6 +617,13 @@ pipeline:
               netting: false
       settlement_payment_policies:
         - applies_to_category: "settlement_demand"
+          source_container_ref: "rail_settlement_container"
+          auto_pay_enabled: true
+          hold_default: false
+        # ADR-0008 decision 81: a creditor receives a payment where its
+        # claim or its payment policy for the category points. Rail
+        # fees are received in rail_settlement_container.
+        - applies_to_category: "fee"
           source_container_ref: "rail_settlement_container"
           auto_pay_enabled: true
           hold_default: false
@@ -818,8 +839,8 @@ world:
               custodian_role: "correspondent_product"
             - claim_ref: "fees"
               custodian_role: "correspondent_product"
-          settlement_claim_ref: "settlement"
-          fee_claim_ref: "fees"
+          settlement_claim_ref: { custodian_role: "correspondent_product", claim_ref: "settlement" }
+          fee_claim_ref: { custodian_role: "correspondent_product", claim_ref: "fees" }
 
     # Stage 5 (spec 11 §World shape, Stage 5): a second resolved issuer with
     # its own card on the same scheme, processor and funding rail. Not a
@@ -860,8 +881,8 @@ world:
               custodian_role: "correspondent_product"
             - claim_ref: "fees"
               custodian_role: "correspondent_product"
-          settlement_claim_ref: "settlement"
-          fee_claim_ref: "fees"
+          settlement_claim_ref: { custodian_role: "correspondent_product", claim_ref: "settlement" }
+          fee_claim_ref: { custodian_role: "correspondent_product", claim_ref: "fees" }
 
     - vendor_id: "vendor_merchants_row"
       vendor_label: "Card-Accepting Merchants (RoTW)"

@@ -251,6 +251,13 @@ pipeline:
           source_container_ref: "scheme_settlement_container"
           auto_pay_enabled: true
           hold_default: false
+        # ADR-0008 decision 81: a creditor receives a payment where its
+        # claim or its payment policy for the category points. Scheme
+        # fees are received in scheme_settlement_container.
+        - applies_to_category: "fee"
+          source_container_ref: "scheme_settlement_container"
+          auto_pay_enabled: true
+          hold_default: false
       ledger_value_container_map: []
 
     # Processor (sink).
@@ -343,7 +350,14 @@ pipeline:
                 amount: 0.50
                 currency: "USD"
       settlement_demand_sequences: []
-      settlement_payment_policies: []
+      settlement_payment_policies:
+        # ADR-0008 decision 81: a creditor receives a payment where its
+        # claim or its payment policy for the category points. Processor
+        # fees are received in processor_settlement_container.
+        - applies_to_category: "fee"
+          source_container_ref: "processor_settlement_container"
+          auto_pay_enabled: true
+          hold_default: false
       ledger_value_container_map: []
 
     # Funding rail (Rest-of-World sink, Stage 5): the Pop addresses its Load
@@ -434,6 +448,13 @@ pipeline:
               netting: false
       settlement_payment_policies:
         - applies_to_category: "settlement_demand"
+          source_container_ref: "rail_settlement_container"
+          auto_pay_enabled: true
+          hold_default: false
+        # ADR-0008 decision 81: a creditor receives a payment where its
+        # claim or its payment policy for the category points. Rail
+        # fees are received in rail_settlement_container.
+        - applies_to_category: "fee"
           source_container_ref: "rail_settlement_container"
           auto_pay_enabled: true
           hold_default: false
@@ -644,8 +665,8 @@ world:
               custodian_role: "correspondent_product"
             - claim_ref: "fees"
               custodian_role: "correspondent_product"
-          settlement_claim_ref: "settlement"
-          fee_claim_ref: "fees"
+          settlement_claim_ref: { custodian_role: "correspondent_product", claim_ref: "settlement" }
+          fee_claim_ref: { custodian_role: "correspondent_product", claim_ref: "fees" }
     - vendor_id: "vendor_bank"
       vendor_label: "Test Bank"
       operational: true

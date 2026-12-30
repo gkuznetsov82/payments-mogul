@@ -46,12 +46,13 @@ Information architecture and interaction design for the industrial / command-cen
 
 - Play URL is `GET /` on the simulation server. The page, `/snapshot`, `/events` and the control endpoints share one origin.
 - The always-visible run strip carries Pause, Resume, Next Day, speed, Reload, Shutdown and Exit, plus tick, date, currency, run mode and the single-budget countdown.
-- Primary sections match today’s TUI: World, Pipeline, Books, Accounts, Obligations, Messages, Logs. `1`–`7` switch those sections.
+- Primary sections match today’s TUI: World, Pipeline, Books, Accounts, Obligations, Messages, Logs. `1`–`7` switch those sections. After handoff `95`, `8` opens Flows.
 - Reconnect sits in the lifecycle banner and is shown whenever no stream is live.
 - Charts stay out of this slice.
 - The web client is on `main` after the merge of handoff `93`. New TUI features are disabled unless they are world-level controls named in **ADR-0009** decision 2.
-- Handoff `94` adds web-client filters, in-app links from ledger and account lines to prefiltered movements, World party and product links, and merges World / Controls into World / Agents. The TUI layout does not change.
+- Handoff `94` adds web-client filters, in-app links from ledger and account lines to prefiltered movements, World party and product links, and merges World / Controls into World / Agents. The TUI layout does not change. Delivered on `web-client` 2026-12-29. Not merged.
 - While no stream is live, run-strip commands, gate commands, obligation actions and Older are disabled. Exit and Reconnect stay available. The strip does not present a stale `running` mode as live.
+- Handoff `95` adds the web section Flows. The operator focuses one party or product and sees the neighborhood around it. The hop count is adjustable while the view is open, from `0` through `8`, default `1`. Key `8` opens the section. The TUI does not gain it. Time-series charts stay deferred.
 
 ## TUI scaling and accessibility (required)
 

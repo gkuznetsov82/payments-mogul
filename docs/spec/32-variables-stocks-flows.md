@@ -35,7 +35,7 @@ System dynamics layer explicitly: feedback loops named and linked to ABM outputs
 
 Identities:
 
-- Available balance = instrument balance − holds.
+- Available balance = the Pop's `customer_funds` ledger balance − open authorization holds. An accepted `Spend` and an accepted `Withdraw` reduce the ledger in the tick they are accepted.
 - `MAL` mass = `pop_count − Σ onboarded_count` (Stage 4).
 - Instrument balance `>= 0`, holds `>= 0`, `own_funds >= 0`, at every tick boundary.
 

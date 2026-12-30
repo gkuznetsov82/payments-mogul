@@ -131,7 +131,7 @@ This step starts after ADR-0007 handoff `91` is delivered.
 
 | Step | Delivers | Handoff | Starts when |
 |---|---|---|---|
-| Money storage | Cash-in-hand and claims on a custodian; default bank; issuer cash at the correspondent | `92-money-storage-handoff.md` | Ready. Clarified 2026-12-28 after the first implementation review. |
+| Money storage | Cash-in-hand and claims on a custodian; default bank; issuer cash at the correspondent | `92-money-storage-handoff.md` | Implemented 2026-12-28 (`7091103`). Fix pass `1c46a11` is on `main` and not accepted. Decisions 83–94 are ready for the next pass. Decision 94 rules the `Withdraw` ledger. |
 
 Done when every acceptance criterion of the handoff is met and covered by tests, and the full test suite passes.
 
@@ -144,7 +144,8 @@ This track is separate from the main pipeline. Specs land on `main`. Implementat
 | Step | Delivers | Handoff | Starts when |
 |---|---|---|---|
 | TUI parity | Serve the React UI; session; run controls; World, Pipeline, Books, Accounts, Obligations, Messages, Logs | `93-web-client-handoff.md` | Delivered and merged 2026-12-28 (`3825345`). |
-| Filters and World layout | Web filters, closed obligations, merged World / Agents, in-app links | `94-web-client-filters-handoff.md` | Ready. |
+| Filters and World layout | Web filters, closed obligations, merged World / Agents, in-app links | `94-web-client-filters-handoff.md` | Delivered on `web-client` 2026-12-29 (`e88236f`, `b91f2de`). Not merged. |
+| Neighborhood flows | Web Flows section, adjustable hop count, snapshot `bound_products` | `95-neighborhood-flows-handoff.md` | Ready. Starts after `web-client` has absorbed `main` and kept handoff `94`. |
 | Slim TUI | TUI reduced to world-level controls, status, a short live log and a world summary | later handoff | Unblocked. Handoff not written. |
 
-Done when every acceptance criterion of the handoff is met and covered by tests. Charts stay after this track. Filters, the merged World pane and the in-app links are handoff `94`.
+Done when every acceptance criterion of the handoff is met and covered by tests. Time-series charts stay after this track. The neighborhood diagram is handoff `95`. Filters, the merged World pane and the in-app links are handoff `94`.

@@ -99,6 +99,9 @@ To support pipeline/ledger observability sections in **`60-screen-specs.md`**, s
   - must include source/destination ownership context for correct Accounts attribution:
     - `source_product_id`, optional `source_agent_id`,
     - `destination_product_id`, optional `destination_agent_id`.
+  - when an end is a claim row, that end also carries `source_holder_id` and `source_claim_ref`, or `destination_holder_id` and `destination_claim_ref`. Those fields are null on an ordinary container. Snapshot rows keep the unprefixed names `holder_id` and `claim_ref`.
+  - a backing-cash movement is its own `value_transfer_event`. Its `transfer_id` is the stock transfer's id with `_cash`, and `backing_of_transfer_id` names that stock transfer. `backing_of_transfer_id` is null on every other transfer.
+  - an asset-transfer `transfer_id` includes the owning `product_id` and a per-tick serial, starting at `1`, in emission order among the transfers of that product, trigger, tick and Pop. The serial is present on every asset-transfer id.
   - when transfer fails (for example insufficient funds), event must indicate failed execution status and include failure reason (`reason_code` or equivalent explicit failure field).
 - `posting_entry_event`
   - source/destination ledger refs, debit/credit amount, posting date/status.
@@ -111,7 +114,7 @@ To support pipeline/ledger observability sections in **`60-screen-specs.md`**, s
 - `settlement_resolution_event`
   - emitted after invoice handling with final settlement outcome (`paid` or `failed`) and residual amount.
   - `final_status=paid` must only occur when transfer execution succeeded for settled amount.
-  - `transfer_ids` (`array` of strings) - the `transfer_id` of every cash movement of that payment. A one-leg payment has one id. The singular resolution `transfer_id` is retired.
+  - `transfer_ids` (`array` of strings) - the `transfer_id` of each stock transfer of that payment, in draw order: the claim transfer, then `pop_cash`. A one-leg payment has one id. Backing-cash events are not in this list. The singular resolution `transfer_id` is retired.
 
 Event payloads should include consistent correlation keys for cross-view drill-down:
 
@@ -208,8 +211,8 @@ Stages 2 and 3 were delivered on 2026-12-25 and their fields are required. Stage
 
 - `state_snapshot` Pop entries keep `own_funds` as cash plus claims, and add `cash_in_hand` and `bank_claim`.
 - Container rows for a `{ctx.holder}` container carry `holder_id` and `claim_ref`. For a Pop claim, `holder_id` is the `pop_id` and `pop_id` remains populated. For an issuer claim, `holder_id` is the issuer instrument `product_id` and `pop_id` is null. `claim_ref` is the holder's reference. Those two fields are the claim identity. A path may also contain `claim_ref`.
-- A two-stock payment emits one `settlement_resolution_event` and one `value_transfer_event` per cash leg. The resolution `transfer_ids` lists those `transfer_id` values, claim backing cash first, then `pop_cash`. A backing-cash movement emits its own `value_transfer_event`.
-- When a claim row is a transfer end, that end carries `holder_id` and `claim_ref`. Its product id is the custodian product and its agent id is the custodian vendor, on every code path that moves that row.
+- A two-stock payment emits one `settlement_resolution_event` and one `value_transfer_event` per stock. The resolution `transfer_ids` lists those stock-transfer ids, the claim transfer first, then `pop_cash`. A backing-cash movement emits its own `value_transfer_event` and is not listed in `transfer_ids`.
+- When a claim row is a transfer end, that end carries `source_holder_id` and `source_claim_ref`, or `destination_holder_id` and `destination_claim_ref`. Its product id is the custodian product and its agent id is the custodian vendor, on every code path that moves that row.
 - A custodian refusal uses the existing gate reason or payment-failure message. No new operator message type is added.
 - A `Load` outcome names the custodian as `vendor_id` / `product_id` when the Pop has a custodian, and the instrument as `instrument_vendor_id` / `instrument_product_id`.
 - `containers[]` includes custodian cash, deposit rows, Pop `pop_cash`, and issuer `customer_funds_cash_container`.
@@ -380,6 +383,22 @@ The "server offline" state must not be terminal for the client session. The oper
 - Each manual request and its outcome, including the failure reason, is logged.
 
 ---
+
+### Neighborhood flows (ADR-0011)
+
+**Binding:** required when handoff `95` is delivered. The diagram contract is `60-screen-specs.md` §Neighborhood flows. This section names the snapshot and event fields that diagram reads.
+
+- Each `state_snapshot` product entry carries `bound_products` (`array`). Each element is `{ "role": <role name>, "product_id": <product id> }` for a `pipeline_role_bindings` entry that names a product. A role that names only an agent is omitted. A context reference is omitted. The array is ordered by `role` ascending. It is empty when the product binds no product.
+- `bound_products` is observability. It does not change routing, settlement or any other simulation outcome. The TUI ignores it.
+- Stocks the Money layer shows, from the latest snapshot:
+  - a Pop: `cash_in_hand`, `bank_claim`, and each `product_links[]` `instrument_balance` and `held_amount`,
+  - a product: each `containers[]` row of that `product_id`, `current_balance`, and `held_amount` when the product carries it,
+  - `MAL`: `mal.container_balance`,
+  - a vendor: no stock of its own. Its products carry the stocks.
+- A money flow uses `value_transfer_event` of the committed `tick_id`: `amount`, `status`, `source_product_id`, `destination_product_id`, `source_holder_id`, `destination_holder_id`.
+- A settlement flow uses `settlement_resolution_event` of that tick: `final_status`, `settled_amount`, `payer_product_id`, `beneficiary_product_id`, `debtor_agent_id`, `creditor_agent_id`.
+- A population absorption uses `action_outcome` of that tick with `intent_kind` `Absorb`: `pop_id` and `successful_total_amount`.
+- A message edge uses `transaction_intent_event` of that tick: `status`, `product_id`, `destination_product_id`, `intent_id`, `amount`.
 
 ## Web client (ADR-0009)
 
