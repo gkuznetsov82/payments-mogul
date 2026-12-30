@@ -98,6 +98,25 @@ out["product_refused"] = refused
 # A path that cannot be used, asked for all the same.
 out["product_remove_dependents_refused"] = preview(
     sid, [with_args(DELETE_PRODUCT, on_reference="remove_dependents")], 422)
+# A rebind asked on the last product is refused for the product, whatever the map.
+asked = preview(sid, [with_args(DELETE_PRODUCT, on_reference="rebind",
+                                rebind_map={"*": {"product_id": "prod_prepaid_alpha"}})], 422)
+assert asked["body"]["refusal"]["reason"] == "would_leave_vendor_without_product", asked["body"]["refusal"]
+assert asked["body"]["refusal"]["details"]["choices"] == ["cancel", "cascade"]
+out["product_rebind_refused"] = asked
+# In a batch whose later operation adds another product to the vendor, the
+# paths hold for that batch: remove_dependents can be used, a cascade cannot.
+SECOND_PRODUCT = {"op": "create_product", "args": {
+    "vendor_id": "vendor_beta", "product_id": "prod_beta_second", "product_label": "Beta second",
+    "product_class": "SinkProduct", "pipeline_profile_id": "acquiring_pipeline",
+    "entity_roles": {"self_agent": {"agent_id": "vendor_beta"},
+                     "self_product": {"product_id": "prod_beta_second"}},
+    "default_product_role": "self_product"}}
+in_batch = preview(sid, [DELETE_PRODUCT, SECOND_PRODUCT], 422)
+details = in_batch["body"]["refusal"]["details"]
+assert details["choices"] == ["cancel", "remove_dependents"], details["choices"]
+assert set(details["unavailable"]) == {"rebind", "cascade"}, details["unavailable"]
+out["product_batch_refused"] = in_batch
 # The cascade is previewed and lists the vendor; only that list is kept.
 pv = preview(sid, [with_args(DELETE_PRODUCT, on_reference="cascade")])
 assert ("vendor", "vendor_beta") in [(r["kind"], r["id"]) for r in pv["body"]["removed"]]

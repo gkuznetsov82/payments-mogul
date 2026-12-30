@@ -11,7 +11,9 @@
 //
 // The tray holds no state: App.tsx owns the queue. It empties when the
 // preview of the batch is confirmed and is kept when that preview is
-// cancelled or refused.
+// cancelled or refused. A companion fix the author accepts in that preview
+// (spec 97 §Companion fixes) joins the queue at its end, so the tray stays
+// the batch the preview shows.
 //
 // PROPS
 //   operations  the queued operations, in batch order

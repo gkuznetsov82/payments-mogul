@@ -30,15 +30,17 @@ import {
   type PendingChoice,
 } from "./lib/deleteFlow";
 import type { OpenSource } from "./lib/editorApi";
-import { downloadText, exportFileName, knownValuesByKey } from "./lib/editorFormat";
+import { downloadText, exportFileName } from "./lib/editorFormat";
 import type {
   CatalogEntry,
+  CompanionFix,
   DirtyChoice,
   DraftListing,
   EditorMode,
   OnReference,
   OperationCall,
   PreviewBody,
+  Refusal,
   SaveResult,
 } from "./lib/editorTypes";
 import {
@@ -124,6 +126,27 @@ interface FormState {
   initialValues: Record<string, unknown>;
   /** Remounts the form when the same operation is opened again. */
   nonce: number;
+  /** The refusal of the form's last preview, when the form takes it back on
+   *  the arguments it names. */
+  refusal: Refusal | null;
+}
+
+/** The reasons of a refused preview that ask the author for an argument of
+ *  the same call: the form stays open on those fields, with the candidates
+ *  the refusal lists (spec 97 §Editor UI). Every other refusal is shown by
+ *  the preview dialog. */
+const FORM_REFUSAL_REASONS = new Set(["missing_argument", "missing_money_fact"]);
+
+/** Whether a refusal names arguments of the refused call. */
+function namesArguments(refusal: Refusal | null): refusal is Refusal {
+  const details = refusal?.details;
+  if (!details || typeof details !== "object") return false;
+  return (
+    (Array.isArray(details.missing) && details.missing.length > 0) ||
+    (details.candidates !== null && typeof details.candidates === "object") ||
+    (Array.isArray(details.fields) && details.fields.length > 0) ||
+    typeof details.argument === "string"
+  );
 }
 
 /** A dirty session was about to be closed: what for, and what to do once it is. */
@@ -1171,14 +1194,19 @@ export default function App() {
   /** Open the form for one operation of the catalog (the generic path every
    *  graph action, kit and entity form goes through). */
   const openOperation = useCallback(
-    (op: string, args?: Record<string, unknown>) => {
+    (op: string, args?: Record<string, unknown>, refusal?: Refusal | null) => {
       const catalog = editor.catalog;
       const entry = catalog
         ? [...catalog.operations, ...catalog.kits].find((e) => e.name === op)
         : undefined;
       if (!entry) return;
       formNonceRef.current += 1;
-      setFormState({ entry, initialValues: args ?? {}, nonce: formNonceRef.current });
+      setFormState({
+        entry,
+        initialValues: args ?? {},
+        nonce: formNonceRef.current,
+        refusal: refusal ?? null,
+      });
     },
     [editor.catalog],
   );
@@ -1189,6 +1217,30 @@ export default function App() {
     setTrayPreviewOpen(false);
     const result = await editor.preview(operations);
     if (result) setFormState(null);
+  }
+
+  /** Preview the operation of the open form. A proposal opens in the preview
+   *  dialog and the form closes. A refusal that asks for an argument of the
+   *  call (a missing argument or money fact, with the candidates it lists)
+   *  goes back to the form, which stays open on those fields with what the
+   *  author typed. Any other refusal is the preview dialog's. */
+  async function previewFromForm(call: OperationCall) {
+    setTrayPreviewOpen(false);
+    const result = await editor.preview([call], {
+      holdRefusal: (refused) =>
+        FORM_REFUSAL_REASONS.has(refused.refusal?.reason ?? "") && namesArguments(refused.refusal),
+    });
+    if (!result) return;
+    if (
+      result.kind === "refused" &&
+      FORM_REFUSAL_REASONS.has(result.refusal?.reason ?? "") &&
+      namesArguments(result.refusal)
+    ) {
+      const refusal = result.refusal;
+      setFormState((open) => (open && open.entry.name === call.op ? { ...open, refusal } : open));
+      return;
+    }
+    setFormState(null);
   }
 
   /** Preview the queued operations as one batch, in the order of the tray. */
@@ -1282,6 +1334,18 @@ export default function App() {
     editor.cancelPreview();
   }
 
+  /** The author accepted a companion fix of the open preview (spec 97
+   *  §Companion fixes): preview the same batch with the fix's operations
+   *  added. The new preview replaces the open one, so Confirm applies the
+   *  batch and the fix as one batch. When the batch is the tray's, the tray
+   *  takes the fix too: it stays the batch the dialog shows, and Cancel
+   *  keeps what the author accepted. */
+  async function acceptCompanionFix(fix: CompanionFix) {
+    const fromTray = trayPreviewOpen;
+    const next = await editor.acceptCompanionFix(fix);
+    if (next && fromTray) setBatch(next.operations);
+  }
+
   /** A refusal named a companion operation: queue what was refused (the tray
    *  already holds it when the preview was the tray's) and open the
    *  companion's form, whose "Add to batch" puts it in the same batch. When
@@ -1309,8 +1373,11 @@ export default function App() {
     const open = editor.currentPreview;
     if (!open || open.operations.length !== 1) return;
     const call = open.operations[0];
+    // A refusal that names arguments of the call goes with it: the form marks
+    // those fields and says what was refused.
+    const refusal = open.kind === "refused" && namesArguments(open.refusal) ? open.refusal : null;
     cancelPreview();
-    openOperation(call.op, call.args ?? {});
+    openOperation(call.op, call.args ?? {}, refusal);
   }
 
   /** A delete was refused while references remain, and the author chose how
@@ -1384,12 +1451,6 @@ export default function App() {
     window.addEventListener("focus", onFocus);
     return () => window.removeEventListener("focus", onFocus);
   }, [sessionId, refreshSession]);
-
-  // Ids and refs already in the draft, offered as suggestions in the forms.
-  const knownValues = useMemo(
-    () => knownValuesByKey(session?.document.parsed ?? null),
-    [session?.document.parsed],
-  );
 
   // Proposals of the assistant or an MCP host that wait for the user.
   const waitingPreviews = (session?.pending_previews ?? []).filter(
@@ -2099,14 +2160,11 @@ export default function App() {
             key={`${formState.entry.name}-${formState.nonce}`}
             entry={formState.entry}
             initialValues={formState.initialValues}
-            knownValues={knownValues}
-            suggestedIds={
-              formState.entry.name.startsWith("create_")
-                ? editor.catalog?.helpers.suggested_ids
-                : undefined
-            }
+            references={editor.catalog?.helpers.references ?? null}
+            suggestedIds={editor.catalog?.helpers.suggested_ids ?? null}
+            refusal={formState.refusal}
             busy={editor.busy}
-            onSubmit={(call) => void previewOperations([call])}
+            onSubmit={(call) => void previewFromForm(call)}
             onAddToBatch={
               editorMode === "edit"
                 ? (call) => {
@@ -2132,6 +2190,7 @@ export default function App() {
           onIssueConfirmToken={editor.issueConfirmToken}
           companionOperations={editorMode === "edit" ? catalogNames : undefined}
           onAddCompanion={editorMode === "edit" ? addCompanionToBatch : undefined}
+          onAcceptFix={(fix) => void acceptCompanionFix(fix)}
           refusalActions={
             activeDeleteFlow ? (
               <DeleteDialog

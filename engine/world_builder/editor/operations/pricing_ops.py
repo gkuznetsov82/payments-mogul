@@ -30,13 +30,21 @@ from engine.config import models as m
 from engine.world_builder.editor import document as d
 from engine.world_builder.editor.errors import OperationError
 from engine.world_builder.editor.registry import (
-    BOOLEAN, INTEGER, MONEY, NUMBER, STRING, OpContext, array_of, choice, described, enum,
+    BOOLEAN, INTEGER, MONEY, NUMBER, STRING, OpContext, any_of, array_of, choice, described, enum,
     new_id, operation, option, ref, required_when, when,
 )
 
 _DRIVERS = ("count_cost", "amount_percentage", "formula_ref")
 # The value-date policy tokens of chapter 40; the schema is their one source.
 _DATE_POLICIES = tuple(m._VALUE_DATE_POLICIES)
+# The policies that need their offset (chapter 40 §Value-date offset rules).
+_PLUS_X_POLICIES = tuple(p for p in _DATE_POLICIES if "plus_x" in p)
+
+
+def _offset(description: str, policy_field: str) -> dict[str, Any]:
+    """The offset of a date policy in a new step: required while the policy
+    named beside it is a `plus_x` policy."""
+    return required_when(described(INTEGER, description), **{policy_field: _PLUS_X_POLICIES})
 
 _COUNT_COST = {
     "type": "object",
@@ -382,15 +390,18 @@ _DEMAND_TERMS_CLEARABLE = (_ISSUE[1], _DUE[1])
             _DEMAND_ID, "The settlement demand to change. Give exactly one of fee_id / settlement_demand_id"),
         "invoice_issue_date_policy": enum(_DATE_POLICIES, "When the invoice is issued"),
         "invoice_issue_date_offset_days": described(
-            INTEGER, "Offset of the issue date (>= 0); required when its policy contains plus_x"),
+            INTEGER,
+            "Offset of the issue date (>= 0); a plus_x policy needs it, here or already on the contract"),
         "payment_due_date_policy": enum(_DATE_POLICIES, "When payment is due"),
         "payment_due_date_offset_days": described(
-            INTEGER, "Offset of the due date (>= 0); required when its policy contains plus_x"),
+            INTEGER,
+            "Offset of the due date (>= 0); a plus_x policy needs it, here or already on the contract"),
         "settlement_value_date_policy": enum(
             _DATE_POLICIES, "Fee only: the settlement value date. A settlement demand has none"),
         "settlement_value_date_offset_days": described(
             INTEGER,
-            "Fee only: offset of the settlement date (>= 0); required when its policy contains plus_x"),
+            "Fee only: offset of the settlement date (>= 0); a plus_x policy needs it, here or "
+            "already on the contract"),
         "settlement_trigger_event": described(
             STRING, "Fee only: invoice_transaction_event for deferred fee collection"),
         "clear": array_of(
@@ -457,7 +468,8 @@ _STEP_PROPERTIES: dict[str, dict[str, Any]] = {
     "date_policy": enum(
         _DATE_POLICIES,
         "When the step fires, counted from the payment_due_date of the oldest overdue invoice"),
-    "date_offset_days": described(INTEGER, "Offset (>= 0); required when date_policy contains plus_x"),
+    "date_offset_days": _offset(
+        "Offset (>= 0); required when date_policy contains plus_x", "date_policy"),
     "text": described(STRING, "The message of the step (non-empty)"),
     "overdue_amount": described(
         _MONEY,
@@ -483,18 +495,24 @@ _STEP_PROPERTIES: dict[str, dict[str, Any]] = {
     "recurrence_date_policy": when(required_when(enum(
         _DATE_POLICIES, "Penalty step with continue_while_unpaid: when it repeats"),
         **_RECURRING_ONLY), **_RECURRING_ONLY),
-    "recurrence_date_offset_days": when(described(
-        INTEGER, "Offset of the recurrence (>= 0); required when its policy contains plus_x"),
-        **_RECURRING_ONLY),
+    "recurrence_date_offset_days": when(_offset(
+        "Offset of the recurrence (>= 0); required when its policy contains plus_x",
+        "recurrence_date_policy"), **_RECURRING_ONLY),
     "recurrence_anchor": when(required_when(enum(
         m.NON_PAYMENT_RECURRENCE_ANCHORS, "What the recurrence is counted from"),
         **_RECURRING_ONLY), **_RECURRING_ONLY),
 }
 _STEP = {
     "type": "object",
+    "description": "One step of the sequence: a warning, a penalty or disable_tx",
     "properties": _STEP_PROPERTIES,
     "required": ["event_type", "date_policy", "text"],
     "additionalProperties": False,
+    # The step contract of ADR-0007, which the loader reports
+    # (E_NON_PAYMENT_PENALTY_INVALID).
+    "x-any-of": [any_of(
+        "amount_percentage", "fixed_amount",
+        text="A penalty needs amount_percentage, fixed_amount, or both", when=_PENALTY_ONLY)],
 }
 
 

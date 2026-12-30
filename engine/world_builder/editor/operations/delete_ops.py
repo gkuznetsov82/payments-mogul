@@ -17,12 +17,14 @@ what happens to them:
   (`unavailable`), and lists what a cascade deletes beyond the entity
   (`also_deletes`).
 - `rebind`: every reference is pointed at the target `rebind_map` gives for
-  it. A missing target, one that does not exist, one of the wrong class, or
-  one this delete removes fails with `rebind_target_invalid`. So does a
-  target the reference cannot name: an opening claim row handed to a holder
-  that declares no such claim at that custodian or already has a row for it,
-  and an opening row or a payment-policy source pointed at a context-scoped
-  container.
+  it. The map has one shape per operation: the path of a reference, or `*`
+  for every reference the map does not name, to a closed group that carries
+  the id of the new target. A missing target, one that does not exist, one
+  of the wrong class, or one this delete removes fails with
+  `rebind_target_invalid`. So does a target the reference cannot name: an
+  opening claim row handed to a holder that declares no such claim at that
+  custodian or already has a row for it, and an opening row or a
+  payment-policy source pointed at a context-scoped container.
 - `remove_dependents`: the rows that hold the references are removed (links,
   opening rows, role bindings, a Pop's custodian binding, trigger entries,
   and rules that have no id of their own and name the entity), then the
@@ -39,7 +41,17 @@ The last product of a vendor. A vendor keeps at least one product, so
 `cascade`, whether or not anything references the product. On every other
 path it is refused with `would_leave_vendor_without_product`, unless the
 batch leaves the vendor with a product or without the vendor; the refusal
-offers `cascade`.
+offers `cascade`. A rebind asked there is refused the same way whatever its
+map. A product is a mapping entry of the vendor's `products`; an entry of a
+malformed draft that is not one counts as no product, for the refusal and
+for the cascade alike.
+
+The paths of a refusal are true for the batch it is raised in. The delete
+judges them on the document as it stands when it runs. When the batch holds
+other operations the batch runner tries each path in the batch
+(`registry.run_batch`) and the refusal is restated: a later operation may
+add the product that lets the vendor stand, or fail once a cascade has
+removed what it addresses.
 
 `delete_pop` offers no `rebind`: the opening row of a Pop's claim follows
 from that Pop's own funds. A call that asks for it is refused with
@@ -70,9 +82,10 @@ from engine.config.models import (
 )
 from engine.world_builder.editor import document as d
 from engine.world_builder.editor import references as refs
-from engine.world_builder.editor.errors import OperationError
+from engine.world_builder.editor.errors import OperationError, PathTrial
 from engine.world_builder.editor.registry import (
-    ON_REFERENCE, REBIND_MAP, STRING, FinalIds, OpContext, argument_guard, described, operation,
+    ON_REFERENCE, STRING, FinalIds, OpContext, any_of, argument_guard, described, mapping_of,
+    operation, ref, when,
 )
 
 #: The class a channel link names (spec 50 `E_CHANNEL_LINK_CLASS_INVALID`).
@@ -154,20 +167,27 @@ class _Plan:
         if self.primary.kind != "product" or self.primary.vendor is None:
             return None
         vendor = self.primary.vendor
-        if all(id(p) in self._ids for p in d.products_of(vendor) if isinstance(p, dict)):
+        if all(id(p) in self._ids for p in d.rows(vendor, "products")):
             return vendor
         return None
 
     def paths(self, remaining: list[refs.Reference]) -> tuple[list[str], dict[str, str]]:
         """The paths that can settle `remaining` (`cancel` first), and for
-        each path that cannot, the reason."""
+        each path that cannot, the reason. Judged on the document as it
+        stands now."""
         offered = [p for p in _PATHS if p != "rebind" or self.offers_rebind]
-        unavailable: dict[str, str] = {}
         vendor = self.last_product_vendor()
         if vendor is not None:
             why = _last_product_reason(self.primary.own_id, vendor.get("vendor_id"))
             unavailable = {p: why for p in offered if p != "cascade"}
-            return ["cancel", "cascade"], unavailable
+        else:
+            unavailable = self.unsettled_by(remaining)
+        return ["cancel"] + [p for p in offered if p not in unavailable], unavailable
+
+    def unsettled_by(self, remaining: list[refs.Reference]) -> dict[str, str]:
+        """The paths that cannot settle `remaining` because of what the
+        references are, each with the reason."""
+        unavailable: dict[str, str] = {}
         if self.offers_rebind:
             stuck = [r for r in remaining if not self._rebind_possible(r, remaining)]
             if stuck:
@@ -179,7 +199,7 @@ class _Plan:
             unavailable["remove_dependents"] = (
                 f"the owner cannot stand without the {_NOUNS[self.primary.kind]} and there "
                 "is no dependent row to remove: " + "; ".join(r.path for r in blocking))
-        return ["cancel"] + [p for p in offered if p not in unavailable], unavailable
+        return unavailable
 
     def cascade_also_deletes(self) -> list[dict[str, Any]]:
         """The entities a cascade deletes beyond the entity and what goes
@@ -193,17 +213,59 @@ class _Plan:
                 remaining: Optional[list[refs.Reference]] = None) -> OperationError:
         """A `references_remain` refusal that lists `listed`. The paths are
         judged on every remaining reference (`remaining`, default `listed`)."""
-        choices, unavailable = self.paths(listed if remaining is None else remaining)
+        return self.question("references_remain", message, listed, remaining=remaining)
+
+    def question(self, reason: str, head: str, listed: list[refs.Reference], *,
+                 remaining: Optional[list[refs.Reference]] = None,
+                 otherwise: Optional[OperationError] = None, **extra: Any) -> OperationError:
+        """A refusal that asks the author to choose a path: `head`, then the
+        paths that can be used, why the others cannot, and what a cascade
+        deletes beyond the entity. Built before the delete changes anything.
+
+        `otherwise`: the refusal that holds instead when the batch turns out
+        to leave the vendor of a last product standing.
+        """
+        remaining = listed if remaining is None else remaining
+        choices, unavailable = self.paths(remaining)
         also_deletes = self.cascade_also_deletes()
-        return OperationError(
-            "references_remain", message + _how_to_go_on(choices, unavailable, also_deletes),
+        error = OperationError(
+            reason, head + _how_to_go_on(choices, unavailable, also_deletes),
             details={
                 "target": {"kind": self.primary.kind, **self.primary.key},
                 "references": [r.to_dict() for r in listed],
                 "choices": choices,
                 "unavailable": unavailable,
                 "also_deletes": also_deletes,
+                **extra,
             })
+        # On a last product the paths are refused for the vendor's sake. What
+        # the references allow is kept for a batch that lets the vendor stand.
+        last_product = self.last_product_vendor() is not None
+        by_references = self.unsettled_by(remaining) if last_product else {}
+        offers_rebind = self.offers_rebind
+
+        def in_batch(trials: dict[str, PathTrial]) -> Optional[OperationError]:
+            details = error.details
+            probe = trials.get("remove_dependents")
+            if last_product and probe is not None and probe.usable:
+                # The batch stands with the product removed on a path other
+                # than cascade, so it leaves the vendor standing and the
+                # last-product reason does not hold in it.
+                if otherwise is not None:
+                    return otherwise
+                if offers_rebind:
+                    reasons = {p: why for p, why in details["unavailable"].items() if p != "rebind"}
+                    if "rebind" in by_references:
+                        reasons["rebind"] = by_references["rebind"]
+                    usable = [p for p in details["choices"] if p != "cancel"] + ["rebind"]
+                    details["unavailable"] = {p: reasons[p] for p in _PATHS if p in reasons}
+                    details["choices"] = ["cancel"] + [p for p in _PATHS if p in usable and p not in reasons]
+            error.retell(head + _how_to_go_on(
+                details["choices"], details["unavailable"], details["also_deletes"]))
+            return None
+
+        error.in_batch = in_batch
+        return error
 
     # -- rebind ---------------------------------------------------------------
 
@@ -263,10 +325,8 @@ class _Plan:
                 f"{self.op}: cannot rebind {ref.path} to {target!r}: {why}", remaining,
                 path=ref.path, target=target, **extra)
 
-        if isinstance(target, str):
-            target = {id_field: target}
         if not isinstance(target, dict) or not isinstance(target.get(id_field), str) or not target[id_field]:
-            raise bad(f"a {noun} target is its {id_field} (a string, or an object that carries it)")
+            raise bad(f"the target of a reference to a {noun} carries its {id_field}")
         new_id = target[id_field]
 
         if kind == "intent":
@@ -368,15 +428,19 @@ class _Plan:
         rebind target. Which of them the reference may name is
         `_rebind_key`'s answer."""
         kind, doc = ref.target_kind, self.doc
+        if kind == "product":
+            return [{"vendor_id": v.get("vendor_id"), "product_id": p.get("product_id")}
+                    for v, p in d.iter_products(doc)]
+        return [{refs.OWN_ID_FIELD[kind]: own_id} for own_id in self._candidate_ids(ref)]
+
+    def _candidate_ids(self, ref: refs.Reference) -> list[Any]:
+        kind, doc = ref.target_kind, self.doc
         if kind == "calendar":
             return [row.get("calendar_id") for row in d.rows(doc, "calendars")]
         if kind == "region":
             return [row.get("region_id") for row in d.rows(doc, "regions")]
         if kind == "vendor":
             return [v.get("vendor_id") for v in d.vendors(doc) if isinstance(v, dict)]
-        if kind == "product":
-            return [{"vendor_id": v.get("vendor_id"), "product_id": p.get("product_id")}
-                    for v, p in d.iter_products(doc)]
         profiles = [p for p in d.profiles(doc) if isinstance(p, dict)]
         if kind == "profile":
             return [p.get("pipeline_profile_id") for p in profiles]
@@ -466,7 +530,7 @@ class _Plan:
                        else f"no trigger is left to it: '{ref.current}' goes with {_target(ref)}")
                 grew = self.add(owner, why, cascaded=True) or grew
             for vendor in d.vendors(self.doc):
-                products = d.products_of(vendor) if isinstance(vendor, dict) else []
+                products = d.rows(vendor, "products")
                 if not products or id(vendor) in self._ids:
                     continue
                 if all(id(p) in self._ids for p in products):
@@ -606,14 +670,17 @@ def _how_to_go_on(choices: list[str], unavailable: dict[str, str],
     """The end of a refusal message: the paths that can be used, why the
     others cannot, and what a cascade deletes beyond the entity."""
     named = ["rebind (with rebind_map)" if c == "rebind" else c for c in choices if c != "cancel"]
-    text = " Choose on_reference: " + " or ".join(
-        ([", ".join(named[:-1])] if len(named) > 1 else []) + named[-1:]) + "."
+    if named:
+        text = " Choose on_reference: " + " or ".join(
+            ([", ".join(named[:-1])] if len(named) > 1 else []) + named[-1:]) + "."
+    else:
+        text = " No on_reference path can be used as the batch stands."
     reasons: dict[str, list[str]] = {}
     for path, why in unavailable.items():
         reasons.setdefault(why, []).append(path)
     for why, paths in reasons.items():
         text += f" {' and '.join(paths)} cannot be used: {why}."
-    if also_deletes:
+    if also_deletes and "cascade" in choices:
         text += " cascade also deletes " + ", ".join(
             f"{_NOUNS[e['kind']]} '" + "/".join(str(e[f]) for f in refs.ID_FIELDS[e["kind"]]) + "'"
             for e in also_deletes) + "."
@@ -639,16 +706,22 @@ def _guided_delete(ctx: OpContext, op: str, kind: str, key: dict[str, Any], args
         raise _rebind_not_offered(op, noun)
     plan = _Plan(ctx, op, entity, offers_rebind=offers_rebind)
     remaining = plan.references()
-    if mode != "cascade":
-        _keep_a_product(ctx, plan, remaining)
+    if remaining and mode == "refuse":
+        raise plan.refusal(
+            remaining,
+            f"{op}: {noun} '{entity.label}' is still referenced in {len(remaining)} place(s): "
+            + "; ".join(r.path for r in remaining) + ".")
+    last_product = mode != "cascade" and _keep_a_product(ctx, plan, mode, remaining)
     if remaining:
-        if mode == "refuse":
-            raise plan.refusal(
-                remaining,
-                f"{op}: {noun} '{entity.label}' is still referenced in {len(remaining)} place(s): "
-                + "; ".join(r.path for r in remaining) + ".")
         if mode == "rebind":
-            plan.rebind(remaining, args.get("rebind_map"))
+            try:
+                plan.rebind(remaining, args.get("rebind_map"))
+            except OperationError as exc:
+                if not last_product:
+                    raise
+                # No map makes a rebind stand while the vendor is left with
+                # no product, so the refusal is that one, whatever the map.
+                raise _leaves_no_product(plan, mode, remaining, otherwise=exc) from None
         elif mode == "remove_dependents":
             plan.require_removable(remaining)
     if mode == "cascade":
@@ -660,48 +733,75 @@ def _guided_delete(ctx: OpContext, op: str, kind: str, key: dict[str, Any], args
     return plan
 
 
-def _keep_a_product(ctx: OpContext, plan: _Plan, remaining: list[refs.Reference]) -> None:
+def _leaves_no_product(plan: _Plan, mode: str, remaining: list[refs.Reference], *,
+                       otherwise: Optional[OperationError] = None) -> OperationError:
+    """The refusal of a path other than `cascade` on a vendor's last product."""
+    vendor_id, product_id = plan.primary.key["vendor_id"], plan.primary.own_id
+    return plan.question(
+        "would_leave_vendor_without_product",
+        f"{plan.op}: on_reference={mode} would leave vendor '{vendor_id}' with no product.",
+        remaining, otherwise=otherwise,
+        vendor_id=vendor_id, product_id=product_id,
+        companion="create_product | delete_vendor", codes=["E_WORLD_MISSING_VENDOR"])
+
+
+def _keep_a_product(ctx: OpContext, plan: _Plan, mode: str, remaining: list[refs.Reference]) -> bool:
     """On a path other than `cascade`, a delete of a vendor's last product
     stands only when the batch leaves the vendor with a product or without
-    the vendor. Judged on the document the whole batch leaves."""
+    the vendor. Judged on the document the whole batch leaves. Returns
+    whether the product is a last one."""
     vendor = plan.last_product_vendor()
     if vendor is None:
-        return
-    op, product_id = plan.op, plan.primary.own_id
-    references = [r.to_dict() for r in remaining]
+        return False
+    # Built now: the refusal lists the references and the cascade as they
+    # are before the delete changes the document.
+    refused = _leaves_no_product(plan, mode, remaining)
 
     def vendor_keeps_a_product(doc: dict[str, Any]) -> None:
-        if not any(v is vendor for v in d.vendors(doc)) or d.products_of(vendor):
+        if not any(v is vendor for v in d.vendors(doc)) or d.rows(vendor, "products"):
             return
-        vendor_id = vendor.get("vendor_id")
-        why = _last_product_reason(product_id, vendor_id)
-        raise OperationError(
-            "would_leave_vendor_without_product",
-            f"{op}: '{product_id}' is the last product of vendor '{vendor_id}', and a vendor "
-            "keeps at least one product. Choose on_reference: cascade, which also deletes the "
-            "vendor, or add another product to the vendor or delete the vendor in the same batch.",
-            details={
-                "target": {"kind": "product", "vendor_id": vendor_id, "product_id": product_id},
-                "references": references,
-                "choices": ["cancel", "cascade"],
-                "unavailable": {"rebind": why, "remove_dependents": why},
-                "also_deletes": [{"kind": "vendor", "vendor_id": vendor_id}],
-                "vendor_id": vendor_id, "product_id": product_id,
-                "companion": "create_product | delete_vendor",
-                "codes": ["E_WORLD_MISSING_VENDOR"],
-            })
+        raise refused
 
     ctx.defer(vendor_keeps_a_product)
+    return True
 
 
 _REBIND_COMPANION = "rebind_map, when on_reference is rebind and references remain"
-_PROFILE_ID = described(STRING, "pipeline_profile_id of the profile that holds the entity")
+_PROFILE_ID = ref("profile", "pipeline_profile_id of the profile that holds the entity")
 
 
-def _rebind_map(target: str) -> dict[str, Any]:
-    return described(
-        REBIND_MAP,
-        REBIND_MAP["description"] + f" Here a target is {target}.")
+def _rebind_map(what: str, fields: dict[str, dict[str, Any]], *, required: tuple[str, ...] = (),
+                one_of: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    """The `rebind_map` of one delete: a map from the path of a remaining
+    reference, as the refusal lists it, to the new target of that reference.
+    The fixed key `*` gives the target of every reference the map does not
+    name. A target is one closed group of pickers, `fields`; `what` says in
+    words what it names. It applies while `on_reference` is `rebind`."""
+
+    def target(description: str) -> dict[str, Any]:
+        group: dict[str, Any] = {
+            "type": "object",
+            "description": description,
+            "properties": copy.deepcopy(fields),
+            "additionalProperties": False,
+        }
+        if required:
+            group["required"] = list(required)
+        if one_of is not None:
+            group["x-any-of"] = [copy.deepcopy(one_of)]
+        return group
+
+    return when(
+        mapping_of(
+            target(f"The new target of that reference: {what}"),
+            ("For on_reference=rebind: the new target of each remaining reference, by the path "
+             "the refusal lists it under (details.references[].path). The key * gives one target "
+             f"to every reference the map does not name. A target is {what}."),
+            key=described(STRING, "The path of a remaining reference, as the refusal lists it"),
+            fixed={"*": target(
+                f"The new target of every reference the map does not name by its path: {what}")},
+        ),
+        on_reference="rebind")
 
 
 # ------------------------------------------------------ calendars and regions
@@ -712,9 +812,12 @@ def _rebind_map(target: str) -> dict[str, Any]:
     group="calendars_regions",
     summary="Delete a calendar. Follows the guided delete while a region uses it.",
     params={
-        "calendar_id": described(STRING, "calendars[].calendar_id to delete"),
+        "calendar_id": ref("calendar", "calendars[].calendar_id to delete"),
         "on_reference": ON_REFERENCE,
-        "rebind_map": _rebind_map("a calendar_id"),
+        "rebind_map": _rebind_map(
+            "another calendar",
+            {"calendar_id": ref("calendar", "calendar_id of the calendar the region uses instead")},
+            required=("calendar_id",)),
     },
     required=("calendar_id",),
     companions=(
@@ -736,9 +839,12 @@ def delete_calendar(ctx: OpContext, args: dict[str, Any]) -> None:
     group="calendars_regions",
     summary="Delete a region. Follows the guided delete while a vendor or a Pop is in it.",
     params={
-        "region_id": described(STRING, "regions[].region_id to delete"),
+        "region_id": ref("region", "regions[].region_id to delete"),
         "on_reference": ON_REFERENCE,
-        "rebind_map": _rebind_map("a region_id"),
+        "rebind_map": _rebind_map(
+            "another region",
+            {"region_id": ref("region", "region_id of the region the vendor or the Pop is in instead")},
+            required=("region_id",)),
     },
     required=("region_id",),
     companions=(_REBIND_COMPANION,),
@@ -769,11 +875,23 @@ _PARTY_CODES = (
         "its products."
     ),
     params={
-        "vendor_id": described(STRING, "vendor_id of the vendor to delete"),
+        "vendor_id": ref("vendor", "vendor_id of the vendor to delete"),
         "on_reference": ON_REFERENCE,
         "rebind_map": _rebind_map(
-            "{product_id, optional vendor_id} for a reference to one of its products and "
-            "{vendor_id} for a role that names the vendor by agent_id; one object may carry both"),
+            ("another product for a reference to one of the vendor's products (product_id; "
+             "vendor_id narrows the lookup), another vendor for a role that names the vendor by "
+             "agent_id (vendor_id); one target may carry both"),
+            {
+                "product_id": ref(
+                    "product", "product_id of the product a reference to a product names instead",
+                    vendor="vendor_id"),
+                "vendor_id": ref(
+                    "vendor",
+                    ("vendor_id of the vendor a role that named the deleted vendor names instead; "
+                     "with product_id, the vendor that owns that product")),
+            },
+            one_of=any_of("product_id", "vendor_id",
+                          text="A target names a product, a vendor, or both")),
     },
     required=("vendor_id",),
     companions=(_REBIND_COMPANION,),
@@ -792,10 +910,20 @@ def delete_vendor(ctx: OpContext, args: dict[str, Any]) -> None:
         "cascade also deletes the vendor and every other path is refused."
     ),
     params={
-        "product_id": described(STRING, "product_id of the product to delete"),
-        "vendor_id": described(STRING, "vendor_id that owns it; narrows the lookup"),
+        "product_id": ref("product", "product_id of the product to delete", vendor="vendor_id"),
+        "vendor_id": ref("vendor", "vendor_id that owns it; narrows the lookup", of="product_id"),
         "on_reference": ON_REFERENCE,
-        "rebind_map": _rebind_map("a product_id, or {product_id, vendor_id}"),
+        "rebind_map": _rebind_map(
+            "another product",
+            {
+                "product_id": ref(
+                    "product", "product_id of the product the reference names instead",
+                    vendor="vendor_id"),
+                "vendor_id": ref(
+                    "vendor", "vendor_id that owns that product; narrows the lookup",
+                    of="product_id"),
+            },
+            required=("product_id",)),
     },
     required=("product_id",),
     companions=(
@@ -838,7 +966,7 @@ def _delete_pop_takes_no_rebind(args: dict[str, Any]) -> None:
         "rebind is not offered: remove_dependents removes the row."
     ),
     params={
-        "pop_id": described(STRING, "pop_id of the Pop to delete"),
+        "pop_id": ref("pop", "pop_id of the Pop to delete"),
         "on_reference": _on_reference_without_rebind(),
     },
     required=("pop_id",),
@@ -864,12 +992,23 @@ def delete_pop(ctx: OpContext, args: dict[str, Any]) -> None:
         "or by an intent only this profile declares or forwards."
     ),
     params={
-        "pipeline_profile_id": described(STRING, "pipeline_profile_id of the profile to delete"),
+        "pipeline_profile_id": ref("profile", "pipeline_profile_id of the profile to delete"),
         "on_reference": ON_REFERENCE,
         "rebind_map": _rebind_map(
-            "{pipeline_profile_id} for a product that binds the profile, {settlement_demand_id} "
-            "for a trigger on one of its demands and {intent_id} for a trigger on one of its "
-            "intents; one object may carry all three"),
+            ("another profile for a product that binds the deleted one (pipeline_profile_id), "
+             "another settlement demand for a trigger on one of its demands "
+             "(settlement_demand_id), another intent for a trigger on one of its intents "
+             "(intent_id); one target may carry all three"),
+            {
+                "pipeline_profile_id": ref(
+                    "profile", "pipeline_profile_id of the profile the product binds instead"),
+                "settlement_demand_id": ref(
+                    "demand", "settlement_demand_id some other profile declares, for the trigger"),
+                "intent_id": ref(
+                    "intent", "An intent id some other profile declares or forwards, for the trigger"),
+            },
+            one_of=any_of("pipeline_profile_id", "settlement_demand_id", "intent_id",
+                          text="A target names a profile, a settlement demand, an intent, or several")),
     },
     required=("pipeline_profile_id",),
     companions=(
@@ -902,9 +1041,14 @@ _TRIGGER_COMPANION = (
     ),
     params={
         "pipeline_profile_id": _PROFILE_ID,
-        "intent_id": described(STRING, "transaction_intents[].intent_id to delete"),
+        "intent_id": ref("intent", "transaction_intents[].intent_id to delete",
+                         profile="pipeline_profile_id"),
         "on_reference": ON_REFERENCE,
-        "rebind_map": _rebind_map("an intent_id some profile declares or forwards"),
+        "rebind_map": _rebind_map(
+            "another intent",
+            {"intent_id": ref(
+                "intent", "An intent id some profile declares or forwards, for the trigger")},
+            required=("intent_id",)),
     },
     required=("pipeline_profile_id", "intent_id"),
     companions=(_REBIND_COMPANION, _TRIGGER_COMPANION),
@@ -923,9 +1067,14 @@ def delete_intent(ctx: OpContext, args: dict[str, Any]) -> None:
     ),
     params={
         "pipeline_profile_id": _PROFILE_ID,
-        "ledger_ref": described(STRING, "ledger_construction[].ledger_ref to delete"),
+        "ledger_ref": ref("ledger", "ledger_construction[].ledger_ref to delete",
+                          profile="pipeline_profile_id"),
         "on_reference": ON_REFERENCE,
-        "rebind_map": _rebind_map("a ledger_ref of the same profile"),
+        "rebind_map": _rebind_map(
+            "another ledger of the same profile",
+            {"ledger_ref": ref("ledger", "ledger_ref of the ledger the rule or the map names instead",
+                               profile="pipeline_profile_id")},
+            required=("ledger_ref",)),
     },
     required=("pipeline_profile_id", "ledger_ref"),
     companions=(
@@ -948,9 +1097,15 @@ def delete_ledger(ctx: OpContext, args: dict[str, Any]) -> None:
     ),
     params={
         "pipeline_profile_id": _PROFILE_ID,
-        "container_ref": described(STRING, "value_container_construction[].container_ref to delete"),
+        "container_ref": ref("container", "value_container_construction[].container_ref to delete",
+                             profile="pipeline_profile_id"),
         "on_reference": ON_REFERENCE,
-        "rebind_map": _rebind_map("a container_ref of the same profile"),
+        "rebind_map": _rebind_map(
+            "another container of the same profile",
+            {"container_ref": ref(
+                "container", "container_ref of the container the rule, map or row names instead",
+                profile="pipeline_profile_id")},
+            required=("container_ref",)),
     },
     required=("pipeline_profile_id", "container_ref"),
     companions=(
@@ -973,9 +1128,13 @@ def delete_container(ctx: OpContext, args: dict[str, Any]) -> None:
     ),
     params={
         "pipeline_profile_id": _PROFILE_ID,
-        "fee_id": described(STRING, "fee_id of the fee to delete"),
+        "fee_id": ref("fee", "fee_id of the fee to delete", profile="pipeline_profile_id"),
         "on_reference": ON_REFERENCE,
-        "rebind_map": _rebind_map("a fee_id of the same profile"),
+        "rebind_map": _rebind_map(
+            "another fee of the same profile",
+            {"fee_id": ref("fee", "fee_id of the fee that triggers the rule instead",
+                           profile="pipeline_profile_id")},
+            required=("fee_id",)),
     },
     required=("pipeline_profile_id", "fee_id"),
     companions=(_REBIND_COMPANION, _TRIGGER_COMPANION),
@@ -995,9 +1154,14 @@ def delete_fee(ctx: OpContext, args: dict[str, Any]) -> None:
     ),
     params={
         "pipeline_profile_id": _PROFILE_ID,
-        "settlement_demand_id": described(STRING, "settlement_demand_id of the demand to delete"),
+        "settlement_demand_id": ref("demand", "settlement_demand_id of the demand to delete",
+                                    profile="pipeline_profile_id"),
         "on_reference": ON_REFERENCE,
-        "rebind_map": _rebind_map("a settlement_demand_id some profile declares"),
+        "rebind_map": _rebind_map(
+            "another settlement demand",
+            {"settlement_demand_id": ref(
+                "demand", "settlement_demand_id some profile declares, which triggers the rule instead")},
+            required=("settlement_demand_id",)),
     },
     required=("pipeline_profile_id", "settlement_demand_id"),
     companions=(_REBIND_COMPANION, _TRIGGER_COMPANION),
@@ -1017,9 +1181,14 @@ def delete_settlement_demand(ctx: OpContext, args: dict[str, Any]) -> None:
     ),
     params={
         "pipeline_profile_id": _PROFILE_ID,
-        "sequence_id": described(STRING, "fee_sequences[].sequence_id to delete"),
+        "sequence_id": ref("fee_sequence", "fee_sequences[].sequence_id to delete",
+                           profile="pipeline_profile_id"),
         "on_reference": ON_REFERENCE,
-        "rebind_map": _rebind_map("a fee_id of the same profile, outside the sequence"),
+        "rebind_map": _rebind_map(
+            "a fee of the same profile, outside the sequence",
+            {"fee_id": ref("fee", "fee_id of the fee that triggers the rule instead",
+                           profile="pipeline_profile_id")},
+            required=("fee_id",)),
     },
     required=("pipeline_profile_id", "sequence_id"),
     companions=(_REBIND_COMPANION, _TRIGGER_COMPANION),
@@ -1039,9 +1208,14 @@ def delete_fee_sequence(ctx: OpContext, args: dict[str, Any]) -> None:
     ),
     params={
         "pipeline_profile_id": _PROFILE_ID,
-        "sequence_id": described(STRING, "settlement_demand_sequences[].sequence_id to delete"),
+        "sequence_id": ref("demand_sequence", "settlement_demand_sequences[].sequence_id to delete",
+                           profile="pipeline_profile_id"),
         "on_reference": ON_REFERENCE,
-        "rebind_map": _rebind_map("a settlement_demand_id some profile declares, outside the sequence"),
+        "rebind_map": _rebind_map(
+            "a settlement demand some profile declares, outside the sequence",
+            {"settlement_demand_id": ref(
+                "demand", "settlement_demand_id some profile declares, which triggers the rule instead")},
+            required=("settlement_demand_id",)),
     },
     required=("pipeline_profile_id", "sequence_id"),
     companions=(_REBIND_COMPANION, _TRIGGER_COMPANION),

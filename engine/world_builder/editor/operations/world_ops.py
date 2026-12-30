@@ -53,8 +53,9 @@ from engine.config.models import (
 from engine.world_builder.editor import document as d
 from engine.world_builder.editor.errors import OperationError
 from engine.world_builder.editor.registry import (
-    BOOLEAN, INTEGER, NUMBER, STRING, OpContext, array_of, check_arguments, choice, described,
-    enum, get_spec, mapping_of, new_id, operation, option, ref, required_when, role_selector, when,
+    BOOLEAN, GIVEN, INTEGER, NUMBER, STRING, OpContext, array_of, check_arguments, choice, described,
+    enum, get_spec, mapping_of, new_id, operation, option, ref, required_when, role_selector, text,
+    when,
 )
 
 # Product classes (spec 31 §Product classes): contract tokens of chapter 40.
@@ -173,7 +174,7 @@ _HOLIDAY_SOURCES = {
                 "enabled": described(BOOLEAN, "Whether the source is read"),
                 "base_url": described(STRING, "Base URL of the service"),
                 "country_code": described(STRING, "ISO 3166-1 alpha-2"),
-                "types": array_of(STRING, "Holiday types to read"),
+                "types": array_of(described(STRING, "A holiday type of the service"), "Holiday types to read"),
             },
             "additionalProperties": False,
         },
@@ -186,7 +187,7 @@ _CALENDAR_PARAMS = {
     "holiday_source_policy": enum(
         _HOLIDAY_SOURCE_POLICIES, "calendars[].holiday_source_policy (loader default local_only)"),
     "non_working_overrides": array_of(
-        {"type": "string", "format": "date"},
+        {"type": "string", "format": "date", "description": "A YYYY-MM-DD date that is not a working day"},
         "calendars[].non_working_overrides: YYYY-MM-DD dates (replaces the whole list)"),
     "holiday_sources": described(
         _HOLIDAY_SOURCES, "calendars[].holiday_sources: local_file and/or nager_date (replaces the object)"),
@@ -683,9 +684,12 @@ def _amount(row: dict[str, Any]) -> dict[str, Any]:
 
 
 def _container_fact(ctx: OpContext, doc: dict[str, Any], product: dict[str, Any],
-                    row: dict[str, Any], op: str, kit: Optional[str]) -> None:
+                    row: dict[str, Any], op: str, kit: Optional[str], named: Any = None) -> None:
     """Name one `value_container_balances[]` amount (spec 97 §Money facts:
-    issuer customer-funds cash, custodian cash, path-sink or rail vault)."""
+    issuer customer-funds cash, custodian cash, path-sink or rail vault).
+    `named` is what the caller of `ctx.apply` said about the amount: a kit
+    that knows which row of the table the opening is says so, and its keys
+    replace the ones found here."""
     vendor = _owner_of(doc, product) or {}
     product_id, vendor_id = product.get("product_id"), vendor.get("vendor_id")
     product_class = product.get("product_class")
@@ -704,8 +708,8 @@ def _container_fact(ctx: OpContext, doc: dict[str, Any], product: dict[str, Any]
             for link in d.rows(pop, "product_links")
             if link.get("vendor_id") == vendor_id and link.get("product_id") == product_id)
         opening["at_least"] = links_total
-        ctx.money_fact(
-            amount="Issuer customer-funds cash", profile_and_field=field, holder=holder,
+        ctx.money_fact_as(
+            named, amount="Issuer customer-funds cash", profile_and_field=field, holder=holder,
             opening_amount=opening,
             payment_source=f"that cash container ('{container_ref}' of product '{product_id}')",
             runtime_resolution=(
@@ -720,8 +724,8 @@ def _container_fact(ctx: OpContext, doc: dict[str, Any], product: dict[str, Any]
             and container_ref == _cash_container_ref(profile)):
         rows_total = sum(d.money_amount(r.get("opening_amount")) for r in _deposit_rows(product))
         opening["at_least"] = rows_total
-        ctx.money_fact(
-            amount="Custodian cash", profile_and_field=field, holder=holder, opening_amount=opening,
+        ctx.money_fact_as(
+            named, amount="Custodian cash", profile_and_field=field, holder=holder, opening_amount=opening,
             payment_source=f"that cash container ('{container_ref}' of product '{product_id}')",
             runtime_resolution=(
                 "backs every claim row the custodian holds: it must be at least the sum of its "
@@ -739,7 +743,8 @@ def _container_fact(ctx: OpContext, doc: dict[str, Any], product: dict[str, Any]
     else:
         source = (f"no payment policy of profile '{profile_id}' is sourced from '{container_ref}'; "
                   "the amount leaves only through an asset-transfer rule that names the container")
-    ctx.money_fact(
+    ctx.money_fact_as(
+        named,
         amount=("Path-sink or rail vault" if product_class in SINK_PRODUCT_CLASSES
                 else "Product container opening"),
         profile_and_field=field, holder=holder, opening_amount=opening, payment_source=source,
@@ -752,9 +757,10 @@ def _container_fact(ctx: OpContext, doc: dict[str, Any], product: dict[str, Any]
 
 
 def _deposit_fact(ctx: OpContext, doc: dict[str, Any], custodian: dict[str, Any],
-                  row: dict[str, Any], op: str, kit: Optional[str]) -> None:
+                  row: dict[str, Any], op: str, kit: Optional[str], named: Any = None) -> None:
     """Name one `deposit_opening_balances[]` amount (spec 97 §Money facts: Pop
-    bank claim, issuer settlement claim, issuer fee claim)."""
+    bank claim, issuer settlement claim, issuer fee claim). `named`: as for
+    `_container_fact`."""
     vendor = _owner_of(doc, custodian) or {}
     custodian_id, vendor_id = custodian.get("product_id"), vendor.get("vendor_id")
     holder_id, claim_ref = row.get("holder_id"), row.get("claim_ref")
@@ -779,8 +785,8 @@ def _deposit_fact(ctx: OpContext, doc: dict[str, Any], custodian: dict[str, Any]
         if (isinstance(share, (int, float)) and not isinstance(share, bool)
                 and isinstance(count, (int, float)) and not isinstance(count, bool)):
             opening["expected"] = (1.0 - float(share)) * d.money_amount(own.get("opening_amount")) * count
-        ctx.money_fact(
-            amount="Pop bank claim", profile_and_field=field,
+        ctx.money_fact_as(
+            named, amount="Pop bank claim", profile_and_field=field,
             holder=f"Pop '{holder_id}', claim_ref '{claim_ref}' (own_funds.claim_ref)",
             opening_amount=opening, payment_source=cash,
             runtime_resolution=(
@@ -792,8 +798,8 @@ def _deposit_fact(ctx: OpContext, doc: dict[str, Any], custodian: dict[str, Any]
 
     found = d.find_product(doc, holder_id) if isinstance(holder_id, str) else None
     if found is None:
-        ctx.money_fact(
-            amount="Claim opening", profile_and_field=field,
+        ctx.money_fact_as(
+            named, amount="Claim opening", profile_and_field=field,
             holder=f"'{holder_id}', claim_ref '{claim_ref}' (no Pop or product of that id is in the document)",
             opening_amount=opening, payment_source=cash,
             runtime_resolution="none until a holder declares the claim (E_CLAIM_REF_INVALID)",
@@ -816,8 +822,8 @@ def _deposit_fact(ctx: OpContext, doc: dict[str, Any], custodian: dict[str, Any]
                       "moves only through a payment policy or an asset-transfer rule whose claim "
                       "end names it; claim first, then cash (ADR-0008)"))
     for label, key, resolution in kinds:
-        ctx.money_fact(
-            amount=label, profile_and_field=f"{field}; holder product {key}",
+        ctx.money_fact_as(
+            named, amount=label, profile_and_field=f"{field}; holder product {key}",
             holder=f"product '{holder_id}' of vendor '{found[0].get('vendor_id')}', claim_ref '{claim_ref}'",
             opening_amount=opening,
             payment_source=("correspondent cash: " + cash) if key != "claims[]" else cash,
@@ -839,7 +845,8 @@ def _defer_copied_fact(ctx: OpContext, name_fact: Any, product: dict[str, Any], 
     ctx.defer(name)
 
 
-def _defer_container_check(ctx: OpContext, product: dict[str, Any], operated_ref: Any, op: str) -> None:
+def _defer_container_check(ctx: OpContext, product: dict[str, Any], operated_ref: Any, op: str,
+                           named: Any = None) -> None:
     """After the batch, the opening row names a container the bound profile
     declares, and that container is not context-scoped. The amount is then
     named in the preview.
@@ -847,7 +854,8 @@ def _defer_container_check(ctx: OpContext, product: dict[str, Any], operated_ref
     The product is followed as the object the operation wrote into. The
     container is known by the reference it had then: a later `rename_container`
     of the product's profile rewrites the row, so the reference is asked from
-    `ctx.ids`."""
+    `ctx.ids`. `named`: what the caller of the operation said about the
+    amount (`ctx.fact_named_by_caller`)."""
     kit = ctx.in_kit
     operated_profile_id = product.get("pipeline_profile_id")
 
@@ -886,19 +894,20 @@ def _defer_container_check(ctx: OpContext, product: dict[str, Any], operated_ref
                 "is the custodian's deposit_opening_balances[] row",
                 details={"container_ref": container_ref, "pipeline_profile_id": profile_id,
                          "product_id": product_id, "codes": ["E_CONTEXT_CONTAINER_MISUSE"]})
-        _container_fact(ctx, doc, product, row, op, kit)
+        _container_fact(ctx, doc, product, row, op, kit, named)
 
     ctx.defer(check)
 
 
 def _defer_deposit_check(ctx: OpContext, custodian: dict[str, Any], operated_holder_id: Any,
-                         claim_ref: Any, op: str) -> None:
+                         claim_ref: Any, op: str, named: Any = None) -> None:
     """After the batch, a holder declares the claim the opening row names at
     this custodian. The amount is then named in the preview.
 
     The custodian is followed as the object the operation wrote into. The
     holder is known by the id it had then: a later rename of that Pop or
-    product rewrites the row, so the id is asked from `ctx.ids`."""
+    product rewrites the row, so the id is asked from `ctx.ids`. `named`: as
+    for `_defer_container_check`."""
     kit = ctx.in_kit
 
     def check(doc: dict[str, Any]) -> None:
@@ -925,7 +934,7 @@ def _defer_deposit_check(ctx: OpContext, custodian: dict[str, Any], operated_hol
                     "binds to this custodian",
                     details={**details, "companion": "set_product_claim"})
             raise d.not_found("claim holder", holder_id, **details)
-        _deposit_fact(ctx, doc, custodian, row, op, kit)
+        _deposit_fact(ctx, doc, custodian, row, op, kit, named)
 
     ctx.defer(check)
 
@@ -945,12 +954,14 @@ _FRICTION = {
     "required": ["min", "max"],
     "additionalProperties": False,
 }
-_SELECTOR = role_selector()
+_SELECTOR = role_selector("The selector of the role: a vendor, a product, or the local sink")
 # A role named inside create_product / create_vendor: the product is new, so
-# the roles on offer are the keys the same call gives in entity_roles.
-_NEW_PRODUCT_ROLE = {"keys_of": "entity_roles"}
+# the roles on offer are the keys the same call gives in entity_roles. The
+# scope on the new product id matches no role of the draft.
+_NEW_PRODUCT_ROLE = {"keys_of": "entity_roles", "product": "product_id"}
 _CLAIM = {
     "type": "object",
+    "description": "One claim the product holds at a custodian",
     "properties": {
         "claim_ref": new_id("claim", "The product's own name for the claim"),
         "custodian_role": ref("role", "A role the product binds to a CustodianProduct", **_NEW_PRODUCT_ROLE),
@@ -969,6 +980,7 @@ _CLAIM_END = {
 }
 _CONTAINER_OPENING = {
     "type": "object",
+    "description": "One opening row: a container of the bound profile and its opening amount",
     "properties": {
         "container_ref": ref(
             "container", "A container of the bound profile that is not context-scoped",
@@ -981,6 +993,7 @@ _CONTAINER_OPENING = {
 }
 _DEPOSIT_OPENING = {
     "type": "object",
+    "description": "One opening claim row: a holder, its claim and the opening amount",
     "properties": {
         "holder_id": ref("holder", "The product_id or pop_id that holds the claim"),
         "claim_ref": ref("claim", "The holder's claim_ref", holder="holder_id"),
@@ -992,6 +1005,7 @@ _DEPOSIT_OPENING = {
 }
 _SERVED_NEED = {
     "type": "object",
+    "description": "One need the channel serves",
     "properties": {
         "geography": enum(NEED_GEOGRAPHIES, "Where the need is spent"),
         "category": described(STRING, "The need category (free text)"),
@@ -1001,16 +1015,17 @@ _SERVED_NEED = {
     "additionalProperties": False,
 }
 # One `coding_table` entry (spec 40 §Stage 5). The table is a map from a
-# category the author names to an entry, so its keys are open and its entries
-# are checked by `_check_coding_table`.
-_CODING_ENTRY_KEYS = ("mcc", "threeds_rate")
+# category the author names to an entry of this closed shape. `mcc` is text
+# that a document may hold unquoted, so the integer form is taken as it is
+# and the loader judges the value.
 _CODING_ENTRY = {
     "type": "object",
+    "description": "The coding of one category: its merchant category code and 3DS rate",
     "properties": {
-        "mcc": described(STRING, "Merchant category code: four digits"),
+        "mcc": text("Merchant category code: four digits"),
         "threeds_rate": described(NUMBER, "3DS rate in [0, 1]"),
     },
-    "required": list(_CODING_ENTRY_KEYS),
+    "required": ["mcc", "threeds_rate"],
     "additionalProperties": False,
 }
 _CODING_TABLE = mapping_of(
@@ -1023,6 +1038,19 @@ _CODING_TABLE = mapping_of(
 )
 _CHANNEL_ONLY = {"product_class": _CHANNEL_CLASS}
 _DUAL_MESSAGE_ONLY = {"product_class": _CHANNEL_CLASS, "message_pattern": "dual_message"}
+# The class table of spec 97: what an instrument that names a balance
+# container must also hold (`_class_gaps` makes the refusal).
+_WITH_BALANCE_CONTAINER = {"product_class": INSTRUMENT_PRODUCT_CLASSES, "balance_container_ref": GIVEN}
+
+
+def _balance_role(role: str, what: str) -> dict[str, Any]:
+    """A role an instrument with a balance container binds to a product: a
+    key of entity_roles the form shows by name while that holds."""
+    schema = described(
+        _SELECTOR,
+        f"The {what} of the instrument: a selector that names a product. Required on an "
+        "instrument that names a balance_container_ref")
+    return when(required_when(schema, **_WITH_BALANCE_CONTAINER), **_WITH_BALANCE_CONTAINER)
 
 
 def _on_channel(schema: dict[str, Any], *, required: bool = True, **conditions: Any) -> dict[str, Any]:
@@ -1041,12 +1069,16 @@ _PRODUCT_OPTIONAL_PARAMS: dict[str, dict[str, Any]] = {
         "profile",
         "The pipeline profile the product binds; it must exist after the batch. Required for a "
         "CustodianProduct, and for a GenericProduct or SinkProduct when the document has a pipeline section"),
-        product_class=CUSTODIAN_PRODUCT_CLASS),
+        product_class=(CUSTODIAN_PRODUCT_CLASS,) + _PROFILE_WHEN_PIPELINE),
     "entity_roles": mapping_of(
         _SELECTOR,
         "pipeline_role_bindings.entity_roles: role name -> selector {agent_id} | {product_id} | "
         "{agent_id, product_id} | {local: true}. A role name may not begin with 'ctx.'",
-        key=new_id("role", "The role name; it may not begin with 'ctx.'")),
+        key=new_id("role", "The role name; it may not begin with 'ctx.'"),
+        fixed={
+            FUNDING_RAIL_ROLE: _balance_role(FUNDING_RAIL_ROLE, "funding rail"),
+            CORRESPONDENT_ROLE: _balance_role(CORRESPONDENT_ROLE, "correspondent custodian"),
+        }),
     "default_product_role": ref(
         "role", "pipeline_role_bindings.default_product_role", **_NEW_PRODUCT_ROLE),
     "value_container_balances": array_of(
@@ -1072,11 +1104,18 @@ _PRODUCT_OPTIONAL_PARAMS: dict[str, dict[str, Any]] = {
     "served_needs": _on_channel(array_of(
         _SERVED_NEED, "Needs the channel serves. SinkChannelProduct only, required there (may be empty)")),
     "coding_table": _on_channel(_CODING_TABLE),
-    "claims": array_of(_CLAIM, "claims[]: the claims the product holds at custodians"),
-    "settlement_claim_ref": described(
-        _CLAIM_END, "{custodian_role, claim_ref}: the claims[] entry that receives settlement payments"),
-    "fee_claim_ref": described(
-        _CLAIM_END, "{custodian_role, claim_ref}: the claims[] entry that receives and pays fees"),
+    "claims": required_when(array_of(
+        _CLAIM,
+        "claims[]: the claims the product holds at custodians. Required (not empty) on an "
+        "instrument that names a balance_container_ref"), **_WITH_BALANCE_CONTAINER),
+    "settlement_claim_ref": required_when(described(
+        _CLAIM_END,
+        "{custodian_role, claim_ref}: the claims[] entry that receives settlement payments. "
+        "Required on an instrument that names a balance_container_ref"), **_WITH_BALANCE_CONTAINER),
+    "fee_claim_ref": required_when(described(
+        _CLAIM_END,
+        "{custodian_role, claim_ref}: the claims[] entry that receives and pays fees. Required on "
+        "an instrument that names a balance_container_ref"), **_WITH_BALANCE_CONTAINER),
     "deposit_opening_balances": when(array_of(
         _DEPOSIT_OPENING, "Opening claim rows. CustodianProduct only"),
         product_class=CUSTODIAN_PRODUCT_CLASS),
@@ -1104,24 +1143,6 @@ _PRODUCT_COMPANIONS = (
     "set_role_binding / set_product_claim / set_settlement_claim_ref / set_fee_claim_ref: "
     f"balance_container_ref needs {FUNDING_RAIL_ROLE}, {CORRESPONDENT_ROLE}, claims and both claim refs",
 )
-
-
-def _check_coding_table(op: str, table: Any) -> None:
-    """Refuse a key a `coding_table` entry does not have, so a misnamed field
-    is told instead of written into a table the loader would read without it."""
-    if not isinstance(table, dict):
-        return
-    for category, entry in table.items():
-        if not isinstance(entry, dict):
-            continue
-        unknown = sorted(str(k) for k in entry if k not in _CODING_ENTRY_KEYS)
-        if unknown:
-            raise OperationError(
-                "unknown_argument",
-                f"{op}: coding_table entry '{category}' has unknown key(s) {unknown}; it takes "
-                f"{list(_CODING_ENTRY_KEYS)}",
-                details={"unknown": unknown, "accepted": list(_CODING_ENTRY_KEYS),
-                         "argument": "coding_table", "category": category})
 
 
 def _selector(role: Any, raw: Any, op: str) -> dict[str, Any]:
@@ -1192,7 +1213,6 @@ def _add_product(ctx: OpContext, vendor: dict[str, Any], args: dict[str, Any], o
     forbidden = _forbidden_keys(product_class, [k for k, v in args.items() if v is not None])
     if forbidden:
         raise _forbidden(op, product_class, forbidden)
-    _check_coding_table(op, args.get("coding_table"))
 
     product: dict[str, Any] = {
         "product_id": product_id,
@@ -1578,7 +1598,6 @@ def update_product(ctx: OpContext, args: dict[str, Any]) -> None:
     forbidden = _forbidden_keys(product_class, [k for k in _UPDATE_FIELDS if args.get(k) is not None])
     if forbidden:
         raise _forbidden("update_product", product_class, forbidden)
-    _check_coding_table("update_product", args.get("coding_table"))
     if ("deposit_opening_balances" in (args.get("clear") or [])
             and product_class == CUSTODIAN_PRODUCT_CLASS):
         raise OperationError(
@@ -1832,7 +1851,8 @@ def set_container_opening(ctx: OpContext, args: dict[str, Any]) -> None:
         d.container_openings(product, create=True).append(row)
     row["opening_amount"] = args["opening_amount"]
     row["currency"] = currency
-    _defer_container_check(ctx, product, container_ref, "set_container_opening")
+    _defer_container_check(
+        ctx, product, container_ref, "set_container_opening", ctx.fact_named_by_caller)
 
 
 @operation(
@@ -1840,7 +1860,9 @@ def set_container_opening(ctx: OpContext, args: dict[str, Any]) -> None:
     group="vendors_products",
     summary="Remove the opening row of one container of a product; the container then opens at zero.",
     params=_product_address({
-        "container_ref": ref("container", "The container whose opening row is removed", **_OF_PRODUCT)}),
+        "container_ref": ref(
+            "container", "The container whose opening row is removed: one the product opens",
+            where={"has_opening": True}, opening_products="product_id", **_OF_PRODUCT)}),
     required=("product_id", "container_ref"),
     codes=("E_CONTAINER_REF_NOT_FOUND", "E_CONTEXT_CONTAINER_MISUSE"),
 )
@@ -1895,26 +1917,55 @@ def _claim_references(doc: dict[str, Any], vendor: dict[str, Any], product: dict
     """What still names one claim of a product: its own settlement and fee
     claim refs, and the opening row its custodian holds for it."""
     path = _product_path(vendor, product)
+    product_id = product.get("product_id")
+    # Each reference is listed as a guided delete lists one (spec 97 §Delete):
+    # where it is, who holds it, what it names and its current value.
+    named = {"target_kind": "claim", "target": _claim_key(vendor, product, custodian_role, claim_ref)}
     references: list[dict[str, Any]] = []
     for key in ("settlement_claim_ref", "fee_claim_ref"):
         value = product.get(key)
         if (isinstance(value, dict) and value.get("custodian_role") == custodian_role
                 and value.get("claim_ref") == claim_ref):
-            references.append({"kind": key, "id": claim_ref, "path": f"{path}.{key}",
-                               "product_id": product.get("product_id")})
+            references.append({
+                "kind": key, "id": claim_ref, "path": f"{path}.{key}", "product_id": product_id,
+                "description": f"{key} of product '{product_id}' names the claim",
+                "owner": {"kind": "product", "vendor_id": vendor.get("vendor_id"), "product_id": product_id},
+                "current": copy.deepcopy(value), **named})
     target = d.resolve_role_product(doc, product, custodian_role)
     if target is not None:
-        row = _find_deposit_row(target[1], product.get("product_id"), claim_ref)
+        row = _find_deposit_row(target[1], product_id, claim_ref)
         if row is not None:
+            custodian_id = target[1].get("product_id")
             references.append({
                 "kind": "deposit_opening", "id": claim_ref,
                 "path": (f"{_product_path(target[0], target[1])}.deposit_opening_balances"
-                         f"[{product.get('product_id')},{claim_ref}]"),
-                "product_id": target[1].get("product_id"),
-                "holder_id": product.get("product_id"),
+                         f"[{product_id},{claim_ref}]"),
+                "product_id": custodian_id,
+                "holder_id": product_id,
                 "opening_amount": row.get("opening_amount"),
-            })
+                "description": (f"custodian '{custodian_id}' opens the claim at "
+                                f"{row.get('opening_amount')}"),
+                "owner": {"kind": "product", "vendor_id": target[0].get("vendor_id"),
+                          "product_id": custodian_id},
+                "current": copy.deepcopy(row), **named})
     return references
+
+
+def _claim_key(vendor: dict[str, Any], product: dict[str, Any], custodian_role: Any,
+               claim_ref: Any) -> dict[str, Any]:
+    return {"vendor_id": vendor.get("vendor_id"), "product_id": product.get("product_id"),
+            "custodian_role": custodian_role, "claim_ref": claim_ref}
+
+
+# The paths of spec 97 §Delete that clear_product_claim does not have, and why.
+_CLAIM_PATHS_UNAVAILABLE = {
+    "rebind": (
+        "the references name this one claim of the product; point them at another claim with "
+        "set_settlement_claim_ref, set_fee_claim_ref or set_deposit_opening before the claim is removed"),
+    "cascade": (
+        "nothing falls with a claim beyond the rows remove_dependents removes, so there is "
+        "nothing more for a cascade to delete"),
+}
 
 
 @operation(
@@ -1951,8 +2002,15 @@ def clear_product_claim(ctx: OpContext, args: dict[str, Any]) -> None:
             f"clear_product_claim: claim '{claim_ref}' of product '{product_id}' is still named by "
             + ", ".join(r["path"] for r in references)
             + "; preview again with on_reference: remove_dependents to remove them with the claim",
-            details={"references": references, "kind": "claim", "id": claim_ref,
-                     "product_id": product_id, "codes": ["E_CLAIM_REF_INVALID"]})
+            details={
+                # The shape of every references_remain refusal (spec 97 §Delete).
+                "target": {"kind": "claim", **_claim_key(vendor, product, custodian_role, claim_ref)},
+                "references": references,
+                "choices": ["cancel", "remove_dependents"],
+                "unavailable": dict(_CLAIM_PATHS_UNAVAILABLE),
+                "also_deletes": [],
+                "kind": "claim", "id": claim_ref, "product_id": product_id,
+                "codes": ["E_CLAIM_REF_INVALID"]})
     for reference in references:
         if reference["kind"] == "deposit_opening":
             target = d.resolve_role_product(doc, product, custodian_role)
@@ -2118,7 +2176,8 @@ def set_deposit_opening(ctx: OpContext, args: dict[str, Any]) -> None:
         rows.append(row)
     row["opening_amount"] = args["opening_amount"]
     row["currency"] = currency
-    _defer_deposit_check(ctx, custodian, holder_id, claim_ref, "set_deposit_opening")
+    _defer_deposit_check(
+        ctx, custodian, holder_id, claim_ref, "set_deposit_opening", ctx.fact_named_by_caller)
 
 
 @operation(
@@ -2130,7 +2189,9 @@ def set_deposit_opening(ctx: OpContext, args: dict[str, Any]) -> None:
     ),
     params=_product_address({
         "holder_id": ref("holder", "holder_id of the row to remove"),
-        "claim_ref": ref("claim", "claim_ref of the row to remove", holder="holder_id"),
+        "claim_ref": ref(
+            "claim", "claim_ref of the row to remove: a claim of the holder that has an opening row",
+            where={"has_opening": True}, holder="holder_id"),
     }, classes=(CUSTODIAN_PRODUCT_CLASS,)),
     required=("product_id", "holder_id", "claim_ref"),
     codes=("E_CLAIM_REF_INVALID", "E_POP_CLAIM_OPENING_INVALID", "E_DEPOSIT_OPENING_INVALID"),

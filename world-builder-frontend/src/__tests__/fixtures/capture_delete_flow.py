@@ -86,6 +86,8 @@ out = {
         "of the operations. The world is configs/prototype_v0.yaml with two more products on "
         "the issuer, a Pop link to one of them, a calendar, a region and the issuer in that "
         "region. The merchants vendor keeps its one product, the channel the Pop links to. "
+        "The `batch_*` and `channel_batch_*` entries are previews of two operations: the "
+        "paths of their refusals hold for the batch. "
         "Regenerate with capture_delete_flow.py rather than edit by hand."
     ),
 }
@@ -169,6 +171,43 @@ pv = preview(sid, [with_args(DELETE_CHANNEL, on_reference="cascade")])
 out["channel_cascade"] = pv
 out["channel_applied"] = apply(sid, pv)
 out["channel_undone"] = ok(call("POST", f"/session/{sid}/undo"))
+close(sid)
+
+# ---------------- family 4: two deletes in one batch, each with its own question
+# The paths of a refusal hold for the batch. The first delete asks first; with
+# its path chosen, the second asks its own.
+state, sid = fresh("delete-flow.yaml")
+refused = preview(sid, [DELETE_PRODUCT, DELETE_CALENDAR], 422)
+refusal = refused["body"]["refusal"]
+assert refusal["index"] == 0 and refusal["operation"] == "delete_product", refusal
+assert refusal["details"]["choices"] == ["cancel", "rebind", "remove_dependents", "cascade"], refusal
+out["batch_refused"] = refused
+second = preview(sid, [with_args(DELETE_PRODUCT, on_reference="remove_dependents"), DELETE_CALENDAR], 422)
+refusal = second["body"]["refusal"]
+assert refusal["index"] == 1 and refusal["operation"] == "delete_calendar", refusal
+assert refusal["details"]["choices"] == ["cancel", "cascade"], refusal
+out["batch_calendar_question"] = second
+out["batch_settled"] = preview(sid, [with_args(DELETE_PRODUCT, on_reference="remove_dependents"),
+                                     with_args(DELETE_CALENDAR, on_reference="cascade")])
+close(sid)
+
+# ------ family 5: a last product, and a later operation that adds another product
+# The vendor stands in this batch, so remove_dependents can be used; a cascade
+# would delete the vendor the later operation adds the product to.
+state, sid = fresh("delete-flow.yaml")
+SECOND_PRODUCT = {"op": "create_product", "args": {
+    "vendor_id": "vendor_merchants_row", "product_id": "prod_second_row",
+    "product_label": "Second product", "product_class": "GenericProduct"}}
+refused = preview(sid, [DELETE_CHANNEL, SECOND_PRODUCT], 422)
+details = refused["body"]["refusal"]["details"]
+assert details["choices"] == ["cancel", "remove_dependents"], details
+assert sorted(details["unavailable"]) == ["cascade", "rebind"], details
+assert "operation 2 (create_product)" in details["unavailable"]["cascade"], details
+out["channel_batch_refused"] = refused
+out["channel_batch_remove_dependents"] = preview(
+    sid, [with_args(DELETE_CHANNEL, on_reference="remove_dependents"), SECOND_PRODUCT])
+out["channel_batch_cascade_refused"] = preview(
+    sid, [with_args(DELETE_CHANNEL, on_reference="cascade"), SECOND_PRODUCT], 422)
 close(sid)
 
 # -------------------- a draft whose diagnostics name a node and a path

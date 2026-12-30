@@ -411,11 +411,29 @@ def _quoted(ids: list[str]) -> str:
     return ", ".join(f"'{i}'" for i in ids)
 
 
-def _mismatches(doc: Any) -> dict[tuple[Key, Key, str], tuple[dict[str, Any], tuple[Any, ...]]]:
-    """Every mismatch of a document, keyed by (channel, instrument, message),
-    each with the path of its route."""
-    world = World(doc)
-    found: dict[tuple[Key, Key, str], tuple[dict[str, Any], tuple[Any, ...]]] = {}
+def _same(left: Any, right: Any) -> bool:
+    """Whether two parsed values are equal. A value that cannot be compared
+    (a draft that contains itself) counts as changed."""
+    try:
+        return bool(left == right)
+    except RecursionError:
+        return False
+
+
+@dataclass(frozen=True)
+class _Mismatch:
+    """One mismatch of a document, with the route it is on."""
+
+    entry: dict[str, Any]
+    #: The legs of the route's walk: its path.
+    legs: tuple[Any, ...]
+    #: The channel, the instrument and every product the walk visited.
+    products: tuple[Key, ...]
+
+
+def _mismatches(world: World) -> dict[tuple[Key, Key, str], _Mismatch]:
+    """Every mismatch of a document, keyed by (channel, instrument, message)."""
+    found: dict[tuple[Key, Key, str], _Mismatch] = {}
     for route in world.routes(money_moving_only=True):
         walk = route.walk
         # A route that cannot be followed or misses the instrument is the
@@ -447,8 +465,23 @@ def _mismatches(doc: Any) -> dict[tuple[Key, Key, str], tuple[dict[str, Any], tu
             "consequence": CONSEQUENCES[direction],
             "text": text,
         }
-        found[(route.channel, route.instrument, route.message.message_id)] = (entry, tuple(walk.legs))
+        products = tuple(dict.fromkeys((route.channel, route.instrument, *walk.arrivals)))
+        found[(route.channel, route.instrument, route.message.message_id)] = _Mismatch(
+            entry, tuple(walk.legs), products)
     return found
+
+
+def _touched(before: World, after: World, products: Iterable[Key]) -> bool:
+    """Whether the batch created or changed one of `products`: the product is
+    new, its mapping differs, or the profile it binds differs."""
+    for key in products:
+        if key not in before.products:
+            return True
+        if not _same(before.products[key], after.products.get(key)):
+            return True
+        if not _same(before.profile_of(key), after.profile_of(key)):
+            return True
+    return False
 
 
 def route_mismatches(before: Optional[dict[str, Any]], after: dict[str, Any]) -> list[dict[str, Any]]:
@@ -458,12 +491,21 @@ def route_mismatches(before: Optional[dict[str, Any]], after: dict[str, Any]) ->
     instrument and none of the ids it arrives under is among the ids that
     instrument's profile posts on for the same direction. The list holds the
     mismatches the batch introduced and those on a route whose channel,
-    instrument or path the batch created or changed: a mismatch that is in
-    `before` with the same entry and the same path is not the batch's and is
-    left out. Sorted by channel, instrument, message."""
-    left = _mismatches(after)
+    instrument or path the batch created or changed. A mismatch that was in
+    `before` is left out only when its entry and its path are the same and the
+    batch changed none of the products on the route (the channel, the
+    instrument, every product the message visits) and none of the profiles
+    they bind. Sorted by channel, instrument, message."""
+    world = World(after)
+    left = _mismatches(world)
     if not left:
         return []
-    earlier = _mismatches(before) if isinstance(before, dict) else {}
-    return [entry for key, (entry, path) in sorted(left.items())
-            if earlier.get(key) != (entry, path)]
+    earlier_world = World(before if isinstance(before, dict) else None)
+    earlier = _mismatches(earlier_world)
+    reported: list[dict[str, Any]] = []
+    for key, found in sorted(left.items()):
+        was = earlier.get(key)
+        if (was is None or was.entry != found.entry or was.legs != found.legs
+                or _touched(earlier_world, world, found.products)):
+            reported.append(found.entry)
+    return reported

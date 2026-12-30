@@ -436,7 +436,7 @@ class EditorSession:
                 session_id=self.session_id)
         validation, analysis = _evaluate(text, ctx.doc)
         route_mismatches = _editor_finding(routes.route_mismatches, self.doc, ctx.doc)
-        fixes = _editor_finding(companion_fixes.companion_fixes, self.doc, ctx.doc, validation)
+        fixes = _editor_finding(_companion_fixes, self.doc, ctx, validation)
         preview_id = "prev_" + uuid.uuid4().hex[:12]
         body = {
             "ok": True,
@@ -800,6 +800,35 @@ def _editor_finding(finder: Any, *args: Any) -> list[dict[str, Any]]:
                     getattr(finder, "__name__", "finder"), type(exc).__name__, exc)
         return []
     return found if isinstance(found, list) else []
+
+
+def _companion_fixes(before: Any, ctx: registry.OpContext,
+                     validation: dict[str, Any]) -> list[dict[str, Any]]:
+    """The companion fixes of the document a batch leaves (spec 97
+    §Companion fixes). A batch that renamed something hands its rename record
+    to the finder, which then knows a vendor or a product of `before` by the
+    id it has now."""
+    renames = _batch_renames(ctx)
+    if renames is None:
+        return companion_fixes.companion_fixes(before, ctx.doc, validation)
+    return companion_fixes.companion_fixes(before, ctx.doc, validation, renames)
+
+
+def _batch_renames(ctx: registry.OpContext) -> Optional[registry.FinalIds]:
+    """The ids a batch renamed, as the resolver from an id of the session
+    document to the id at the end of the batch; None when the batch applied
+    no rename operation."""
+    applied = ctx.applied()
+    if not any(_is_rename(entry.get("op")) for entry, _ in applied):
+        return None
+    # The first operation ran before any rename was recorded, so its resolver
+    # follows every rename of the batch.
+    return applied[0][1]
+
+
+def _is_rename(name: Any) -> bool:
+    spec = registry.get_spec(name) if isinstance(name, str) else None
+    return spec is not None and spec.group == "rename"
 
 
 def suggested_ids(doc: dict[str, Any]) -> dict[str, str]:

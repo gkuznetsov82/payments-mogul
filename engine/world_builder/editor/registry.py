@@ -22,7 +22,7 @@ import math
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
-from engine.world_builder.editor.errors import OperationError
+from engine.world_builder.editor.errors import OperationError, PathTrial
 
 
 # ----------------------------------------------------------------- param schemas
@@ -35,7 +35,8 @@ from engine.world_builder.editor.errors import OperationError
 # object | array, or a list of those), enum, items, properties, required,
 # additionalProperties (`False`: an object with a fixed shape refuses a key it
 # does not declare; a schema: a map whose keys the author names, each value
-# checked against it), anyOf.
+# checked against it), anyOf (the money forms; text given as a string or as
+# an integer).
 #
 # Published and not checked: description, default (a handler applies its own
 # defaults), propertyNames (what the key of a map is) and the `x-` keys below.
@@ -45,10 +46,11 @@ from engine.world_builder.editor.errors import OperationError
 #   x-ref          the argument names an entity of the draft: {kind, ...}
 #   x-new-id       the argument is the id of an entity the operation creates
 #   x-choice       alternatives among the keys of one object
-#   x-shape        a named shape: "money", "role_selector"
+#   x-shape        a named shape: "money", "role_selector", "text"
 #   x-when         the argument applies only while other arguments hold values
 #   x-required     required though `required` does not list it: true, or a
 #                  condition like x-when
+#   x-any-of       groups of keys of one object of which at least one is given
 #   x-money-fact   a money fact a kit requires (spec 97 §Kits)
 #   x-from-document  what a kit reads from the draft when the argument is omitted
 #   x-open-shape   a value whose shape chapter 40 leaves open (raw JSON)
@@ -82,6 +84,14 @@ MONEY = {
     "x-shape": "money",
 }
 
+#: Text the document may hold as a number (an unquoted `mcc: 5411`): a string,
+#: or an integer, so a value read from a draft can be sent back as it is. A
+#: form shows a text field and sends a string. The loader judges the value.
+TEXT = {
+    "anyOf": [{"type": "string"}, {"type": "integer"}],
+    "x-shape": "text",
+}
+
 #: The `on_reference` argument of every delete operation (spec 97 §Delete).
 ON_REFERENCE = {
     "type": "string",
@@ -92,14 +102,6 @@ ON_REFERENCE = {
         "(needs rebind_map), remove_dependents, or cascade."
     ),
 }
-REBIND_MAP = {
-    "type": "object",
-    "description": (
-        "For on_reference=rebind: the replacement target. Either one target for every "
-        "reference ({\"*\": <target>}) or one per reference path ({<reference path>: <target>}). "
-        "A target has the same shape as the id arguments of the deleted entity."
-    ),
-}
 
 
 def described(schema: dict[str, Any], description: str, **extra: Any) -> dict[str, Any]:
@@ -108,6 +110,11 @@ def described(schema: dict[str, Any], description: str, **extra: Any) -> dict[st
     out["description"] = description
     out.update(extra)
     return out
+
+
+def text(description: str) -> dict[str, Any]:
+    """Text that may arrive as an integer (`TEXT`)."""
+    return described(TEXT, description)
 
 
 def enum(values: Any, description: str = "") -> dict[str, Any]:
@@ -137,13 +144,14 @@ REF_KINDS = (
     "fee", "demand", "fee_sequence", "demand_sequence",
     "container", "ledger", "claim", "holder",
     "product_link", "channel_link",
+    "posting_rule", "asset_transfer",
 )
 #: The keys of `x-ref` that scope a reference. Each names an argument of the
 #: operation; the picker keeps the entries whose field of that name equals the
 #: argument's value.
-REF_SCOPES = ("vendor", "product", "profile", "pop", "intent", "holder")
+REF_SCOPES = ("vendor", "product", "profile", "pop", "intent", "holder", "opening_products")
 #: The named shapes of `x-shape`.
-SHAPES = ("money", "role_selector")
+SHAPES = ("money", "role_selector", "text")
 
 
 def ref(kind: str, description: str = "", *, classes: Any = None, context: bool = False,
@@ -251,14 +259,36 @@ def role_selector(description: str = "") -> dict[str, Any]:
     return out
 
 
-def _condition(conditions: dict[str, Any]) -> dict[str, list[Any]]:
-    return {name: (list(values) if isinstance(values, (list, tuple)) else [values])
-            for name, values in conditions.items()}
+class _Presence:
+    """A condition on whether an argument holds a value at all."""
+
+    def __init__(self, given: bool) -> None:
+        self.given = given
+
+
+#: Condition values of `when` / `required_when` / `any_of`: the named argument
+#: holds any non-empty value (published as `true`), or holds none (`false`).
+#: `False` and `0` are values; an empty string, list or mapping is not.
+GIVEN = _Presence(True)
+NOT_GIVEN = _Presence(False)
+
+
+def _condition(conditions: dict[str, Any]) -> dict[str, Any]:
+    """Argument name -> the values it must hold one of (a list), or whether
+    it must hold any value (`true` / `false`)."""
+    out: dict[str, Any] = {}
+    for name, values in conditions.items():
+        if isinstance(values, _Presence):
+            out[name] = values.given
+        else:
+            out[name] = list(values) if isinstance(values, (list, tuple)) else [values]
+    return out
 
 
 def when(schema: dict[str, Any], **conditions: Any) -> dict[str, Any]:
     """A copy of `schema` that applies only while each named argument holds
-    one of the listed values (argument name -> value or values)."""
+    one of the listed values (argument name -> value or values), or holds any
+    value / none (`GIVEN` / `NOT_GIVEN`)."""
     out = copy.deepcopy(schema)
     out["x-when"] = _condition(conditions)
     return out
@@ -267,9 +297,20 @@ def when(schema: dict[str, Any], **conditions: Any) -> dict[str, Any]:
 def required_when(schema: dict[str, Any], **conditions: Any) -> dict[str, Any]:
     """A copy of `schema` marked required though `required` does not list it:
     always (no condition), or while each named argument holds one of the
-    listed values. The operation makes the refusal, with its own reason."""
+    listed values (or `GIVEN` / `NOT_GIVEN`). The operation makes the
+    refusal, with its own reason."""
     out = copy.deepcopy(schema)
     out["x-required"] = _condition(conditions) if conditions else True
+    return out
+
+
+def any_of(*keys: str, text: str, when: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    """One `x-any-of` entry: at least one of `keys` of an object is given.
+    `text` says so in words. `when`: only while that condition holds
+    (argument name -> value, values, `GIVEN` or `NOT_GIVEN`)."""
+    out: dict[str, Any] = {"keys": list(keys), "text": text}
+    if when:
+        out["when"] = _condition(when)
     return out
 
 
@@ -327,6 +368,9 @@ class OperationSpec:
     authors: Optional[str] = None
     #: Alternatives among the arguments (`choice`), published as `x-choice`.
     choices: tuple[dict[str, Any], ...] = ()
+    #: Groups of arguments of which at least one is given (`any_of`),
+    #: published as `x-any-of`.
+    any_of: tuple[dict[str, Any], ...] = ()
 
     def input_schema(self) -> dict[str, Any]:
         schema: dict[str, Any] = {
@@ -337,6 +381,8 @@ class OperationSpec:
         }
         if self.choices:
             schema["x-choice"] = copy.deepcopy(list(self.choices))
+        if self.any_of:
+            schema["x-any-of"] = copy.deepcopy(list(self.any_of))
         return schema
 
     def to_catalog(self) -> dict[str, Any]:
@@ -383,6 +429,7 @@ def operation(
     shape: Optional[str] = None,
     authors: Optional[str] = None,
     choices: tuple[dict[str, Any], ...] | list[dict[str, Any]] = (),
+    any_of: tuple[dict[str, Any], ...] | list[dict[str, Any]] = (),
 ) -> Callable[[Handler], Handler]:
     """Register `handler` as the operation `name`."""
     if group not in GROUPS:
@@ -396,6 +443,10 @@ def operation(
                         if key not in params})
         if stray:
             raise ValueError(f"operation '{name}' has a choice among undeclared argument(s) {stray}")
+    for one in any_of:
+        stray = sorted(key for key in one["keys"] if key not in params)
+        if stray:
+            raise ValueError(f"operation '{name}' asks for one of undeclared argument(s) {stray}")
 
     def register(handler: Handler) -> Handler:
         if name in _REGISTRY:
@@ -404,6 +455,7 @@ def operation(
             name=name, group=group, summary=summary, params=params,
             required=tuple(required), companions=tuple(companions), codes=tuple(codes),
             handler=handler, kit=kit, shape=shape, authors=authors, choices=tuple(choices),
+            any_of=tuple(any_of),
         )
         return handler
 
@@ -792,12 +844,32 @@ class OpContext:
         self._since: Optional[int] = None
         #: Money facts to name again after the batch: (fact, render, position).
         self._rendered: list[tuple[dict[str, Any], Callable[[FinalIds], dict[str, Any]], int]] = []
+        #: What each running `apply` said about the money fact of its operation.
+        self._fact_names: list[Any] = []
 
     # -- kits -----------------------------------------------------------------
 
-    def apply(self, name: str, args: dict[str, Any]) -> None:
-        """Apply one operation from inside a kit (or a composite operation)."""
-        _dispatch(self, name, args)
+    def apply(self, name: str, args: dict[str, Any], *, money_fact: Any = None) -> None:
+        """Apply one operation from inside a kit (or a composite operation).
+
+        `money_fact`: what the caller knows about the amount the operation
+        opens, when the operation names one (`set_container_opening`,
+        `set_deposit_opening`): a mapping of `money_fact` keys, for one
+        `amount` the row of spec 97 §Money facts the opening is, or
+        `render(ids)` returning that mapping with every id asked from `ids`.
+        The operation still names the amount once; these keys replace its
+        own. It holds for this operation only, not for those it applies."""
+        self._fact_names.append(money_fact)
+        try:
+            _dispatch(self, name, args)
+        finally:
+            self._fact_names.pop()
+
+    @property
+    def fact_named_by_caller(self) -> Any:
+        """What the caller of `apply` said about the money fact of the
+        operation that is running, else None."""
+        return self._fact_names[-1] if self._fact_names else None
 
     @property
     def in_kit(self) -> Optional[str]:
@@ -889,6 +961,14 @@ class OpContext:
         self._rendered.append((fact, render, len(self._renames)))
         return fact
 
+    def money_fact_as(self, named: Any, **fact: Any) -> dict[str, Any]:
+        """Name one amount an operation opens, with what the caller of
+        `apply` said about it (`fact_named_by_caller`, read when the
+        operation ran): the caller's keys replace the operation's."""
+        if callable(named):
+            named = named(self.ids)
+        return self.money_fact(**{**fact, **(named or {})})
+
     def _name_facts_by_final_ids(self) -> None:
         for fact, render, mark in self._rendered:
             if mark == len(self._renames):
@@ -945,7 +1025,22 @@ def run_batch(doc: dict[str, Any], operations: Any) -> OpContext:
     if not isinstance(operations, list) or not operations:
         raise OperationError("empty_batch", "a batch is a non-empty list of operations")
     ctx = OpContext(copy.deepcopy(doc), operations)
+    try:
+        _apply_operations(ctx, operations)
+        _run_deferred(ctx)
+    except OperationError as exc:
+        other = _judge_paths_in_batch(doc, operations, exc)
+        if other is not None:
+            raise other from None
+        raise
+    return ctx
+
+
+def _apply_operations(ctx: OpContext, operations: list[Any], left_out: Any = ()) -> None:
+    """Apply each operation in order, but those at the indexes `left_out`."""
     for index, entry in enumerate(operations):
+        if index in left_out:
+            continue
         ctx.index = index
         try:
             if not isinstance(entry, dict):
@@ -963,6 +1058,11 @@ def run_batch(doc: dict[str, Any], operations: Any) -> OpContext:
                 exc.operation = entry.get("op") if isinstance(entry, dict) else None
             raise
     ctx._name_facts_by_final_ids()
+
+
+def _run_deferred(ctx: OpContext, passed_over: Optional[Callable[[OperationError], bool]] = None) -> None:
+    """Run the checks the operations deferred to the end of the batch. A
+    refusal `passed_over` accepts is dropped and the next check runs."""
     for op_name, index, kit, since, check in ctx._deferred:
         ctx._since = since
         try:
@@ -971,7 +1071,116 @@ def run_batch(doc: dict[str, Any], operations: Any) -> OpContext:
             exc.index = index
             exc.operation = exc.operation or op_name
             exc.from_kit = exc.from_kit or kit
-            raise
+            if passed_over is None or not passed_over(exc):
+                raise
         finally:
             ctx._since = None
-    return ctx
+
+
+# ------------------------------------------------- the paths of a refusal
+#
+# A refusal that asks the author to choose a path names the paths that can be
+# used (`details.choices`, `cancel` first) and, for each path that cannot,
+# the reason (`details.unavailable`). The operation judges them on the
+# document as it stands when the operation runs. Other operations of the
+# batch may change the answer (a later one adds the product that lets a
+# vendor stand, or fails once a cascade has removed what it addresses), so
+# with more than one operation each path is tried in the batch.
+
+
+def _asks_for_a_path(exc: OperationError) -> bool:
+    return isinstance(exc.details.get("choices"), list) and isinstance(exc.details.get("unavailable"), dict)
+
+
+def _try_path(doc: dict[str, Any], operations: list[Any], index: int, path: str) -> PathTrial:
+    """The batch on a copy of `doc`, with `on_reference` = `path` on the
+    operation at `index`.
+
+    Another operation that asks a path question of its own is left out of the
+    trial: its question stays open and is asked once this one is settled. So
+    is such a question among the deferred checks. A trial starts no trial.
+    """
+    entry = dict(operations[index])
+    args = dict(entry.get("args") or {})
+    args.pop("rebind_map", None)
+    args["on_reference"] = path
+    entry["args"] = args
+    trial = list(operations)
+    trial[index] = entry
+    left_out: set[int] = set()
+
+    def open_question(exc: OperationError) -> bool:
+        return exc.index != index and _asks_for_a_path(exc)
+
+    while True:
+        ctx = OpContext(copy.deepcopy(doc), trial)
+        try:
+            _apply_operations(ctx, trial, left_out)
+        except OperationError as exc:
+            if open_question(exc) and exc.index not in left_out:
+                left_out.add(exc.index)
+                continue
+            return PathTrial(path, exc, refused_here=exc.index == index)
+        try:
+            _run_deferred(ctx, passed_over=open_question)
+        except OperationError as exc:
+            return PathTrial(path, exc, refused_here=exc.index == index)
+        return PathTrial(path, None)
+
+
+def _judge_paths_in_batch(doc: dict[str, Any], operations: list[Any],
+                          exc: OperationError) -> Optional[OperationError]:
+    """Make the paths of a refused operation true for its batch.
+
+    Applies to a batch of more than one operation, when the refusal of a
+    submitted operation asks for a path. Every path but `rebind` (which
+    cannot be tried without a map and keeps the operation's judgment) is
+    tried in the batch. A path whose trial stands is usable. A path whose
+    trial is refused is not: by the operation itself, it keeps the reason
+    the operation gave (or takes the trial's); by another operation, the
+    reason says where the batch is refused and why. `details.choices` and
+    `details.unavailable` are rewritten, then the operation restates the
+    refusal (`OperationError.in_batch`). Returns a refusal to raise instead,
+    when the operation gives one.
+    """
+    if len(operations) < 2 or not _asks_for_a_path(exc) or exc.from_kit is not None:
+        return None
+    index = exc.index
+    entry = operations[index] if isinstance(index, int) and 0 <= index < len(operations) else None
+    if not isinstance(entry, dict) or entry.get("op") != exc.operation:
+        return None
+    spec = get_spec(exc.operation) if isinstance(exc.operation, str) else None
+    offered = (spec.params.get("on_reference") or {}).get("enum") if spec is not None else None
+    if not isinstance(offered, list):
+        return None
+    choices, unavailable = exc.details["choices"], exc.details["unavailable"]
+    named = [p for p in choices if p != "cancel"] + [p for p in unavailable if p not in choices]
+    order = [p for p in offered if p in named] + [p for p in named if p not in offered]
+    trials = {path: _try_path(doc, operations, index, path)
+              for path in order if path in offered and path not in ("refuse", "rebind")}
+    if not trials:
+        return None
+    usable: list[str] = []
+    reasons: dict[str, str] = {}
+    for path in order:
+        trial = trials.get(path)
+        if trial is None:
+            if path in unavailable:
+                reasons[path] = unavailable[path]
+            else:
+                usable.append(path)
+        elif trial.usable:
+            usable.append(path)
+        elif trial.refused_here and path in unavailable:
+            reasons[path] = unavailable[path]
+        else:
+            reasons[path] = trial.reason
+    exc.details["choices"] = ["cancel"] + usable
+    exc.details["unavailable"] = reasons
+    if exc.in_batch is None:
+        return None
+    other = exc.in_batch(trials)
+    if other is not None:
+        other.index = exc.index
+        other.operation = other.operation or exc.operation
+    return other

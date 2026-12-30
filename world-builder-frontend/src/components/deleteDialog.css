@@ -56,4 +56,4 @@
 
 .wb-delete-choices { margin: 8px 0 0 0; }
 .wb-delete-choices button:hover:not(:disabled) { border-color: var(--wb-accent); color: var(--wb-accent); }
-.wb-delete-choices button[data-blocked="true"] { text-decoration: line-through; }
+.wb-delete-choices button[data-unavailable="true"] { text-decoration: line-through; }

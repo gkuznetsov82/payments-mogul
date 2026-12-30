@@ -1,0 +1,351 @@
+/* The reading of the catalog vocabulary (lib/catalogSchema.ts) against the
+ * same cases as its reference, the Python of tests/test_wb_catalog_shapes.py
+ * (`control_of`, `resolve`, `offered`, `is_empty`, `condition_holds`).
+ */
+
+import { describe, expect, it } from "vitest";
+
+import {
+  candidateText,
+  choiceLabel,
+  conditionHolds,
+  controlOf,
+  isEmptyValue,
+  offered,
+  pickerOptions,
+  resolveSchema,
+  scopesOf,
+  suggestedIdFor,
+  valueOf,
+  type SchemaFrame,
+} from "../lib/catalogSchema";
+import type { ArgumentSchema, RefMark, ReferenceIndex } from "../lib/editorTypes";
+import { capturedReferences, entryOf } from "./formHarness";
+
+const MONEY: ArgumentSchema = {
+  anyOf: [
+    { type: "number" },
+    {
+      type: "object",
+      properties: { amount: { type: "number" }, currency: { type: "string" } },
+      required: ["amount", "currency"],
+      additionalProperties: false,
+    },
+  ],
+  "x-shape": "money",
+};
+const TEXT: ArgumentSchema = { anyOf: [{ type: "string" }, { type: "integer" }], "x-shape": "text" };
+const GROUP: ArgumentSchema = {
+  type: "object",
+  properties: { a: { type: "string" } },
+  additionalProperties: false,
+};
+
+describe("controlOf (catalog contract §1)", () => {
+  it.each<[string, ArgumentSchema, string]>([
+    ["the open shape", { type: "object", "x-open-shape": true }, "json"],
+    ["money", MONEY, "money"],
+    ["money forms without the mark", { anyOf: MONEY.anyOf }, "?"],
+    ["a money mark on other forms", { anyOf: [{ type: "number" }, { type: "string" }], "x-shape": "money" }, "?"],
+    ["text that may arrive as a number", TEXT, "text"],
+    ["a string or an integer without the mark", { anyOf: TEXT.anyOf }, "?"],
+    ["a reference", { type: "string", "x-ref": { kind: "vendor" } }, "picker"],
+    ["an enum", { type: "string", enum: ["a", "b"] }, "select"],
+    ["a reference with an enum is still a picker", { type: "string", enum: ["a"], "x-ref": { kind: "vendor" } }, "picker"],
+    ["text", { type: "string" }, "text"],
+    ["a new id", { type: "string", "x-new-id": "vendor" }, "text"],
+    ["a number", { type: "number" }, "number"],
+    ["a whole number", { type: "integer" }, "integer"],
+    ["a boolean", { type: "boolean" }, "boolean"],
+    ["a list of enum values", { type: "array", items: { type: "string", enum: ["a"] } }, "multi-select"],
+    ["a list of text", { type: "array", items: { type: "string" } }, "rows"],
+    ["a list of groups", { type: "array", items: GROUP }, "rows"],
+    ["a bare array", { type: "array" }, "?"],
+    ["an array of nothing", { type: "array", items: {} }, "?"],
+    ["a group", GROUP, "group"],
+    ["a closed object with no property", { type: "object", additionalProperties: false }, "?"],
+    ["a bare object", { type: "object" }, "?"],
+    ["an object with properties that is not closed", { type: "object", properties: { a: { type: "string" } } }, "?"],
+    [
+      "a map with authored keys",
+      { type: "object", propertyNames: { type: "string" }, additionalProperties: { type: "string" } },
+      "map",
+    ],
+    ["a map without the key schema", { type: "object", additionalProperties: { type: "string" } }, "?"],
+    ["a map of nothing", { type: "object", propertyNames: { type: "string" }, additionalProperties: {} }, "?"],
+    ["a union of types", { type: ["string", "null"] }, "?"],
+    ["no type", { description: "x" }, "?"],
+  ])("%s", (_what, schema, control) => {
+    expect(controlOf(schema)).toBe(control);
+  });
+
+  it("reads the captured catalog as the reference does", () => {
+    const vendor = entryOf("create_vendor").arguments.properties;
+    expect(controlOf(vendor.vendor_id)).toBe("text");
+    expect(controlOf(vendor.region_id)).toBe("picker");
+    expect(controlOf(vendor.product)).toBe("group");
+    const product = vendor.product.properties!;
+    expect(controlOf(product.product_class)).toBe("select");
+    expect(controlOf(product.pipeline_profile_id)).toBe("picker");
+    expect(controlOf(product.entity_roles)).toBe("map");
+    expect(controlOf(product.entity_roles.additionalProperties as ArgumentSchema)).toBe("group");
+    expect(controlOf(product.coding_table)).toBe("map");
+    expect(controlOf(product.coding_table.properties!.default)).toBe("group");
+    expect(controlOf(product.coding_table.properties!.default.properties!.mcc)).toBe("text");
+    expect(controlOf(product.accepted_instrument_classes)).toBe("multi-select");
+    expect(controlOf(product.served_needs)).toBe("rows");
+    const pop = entryOf("create_pop").arguments.properties;
+    expect(controlOf(pop.own_funds)).toBe("group");
+    expect(controlOf(pop.own_funds.properties!.opening_amount)).toBe("money");
+    expect(controlOf(pop.spending_needs)).toBe("rows");
+    expect(controlOf(entryOf("add_fee").arguments.properties.filter)).toBe("json");
+  });
+});
+
+describe("resolveSchema (catalog contract §3.1)", () => {
+  const outer: SchemaFrame = {
+    pipeline_profile_id: { type: "string", description: "outer" },
+    channel: { type: "object", properties: { message_pattern: { type: "string", enum: ["a"] } } },
+  };
+  const product: SchemaFrame = { pipeline_profile_id: { type: "string", description: "inner" } };
+  const row: SchemaFrame = { container_ref: { type: "string" } };
+
+  it("looks a name up in the object that holds the field, then outward", () => {
+    expect(resolveSchema([outer, row], "pipeline_profile_id")?.description).toBe("outer");
+    expect(resolveSchema([outer, product, row], "pipeline_profile_id")?.description).toBe("inner");
+    expect(resolveSchema([outer, row], "container_ref")).toBe(row.container_ref);
+    expect(resolveSchema([outer, row], "no_such")).toBeNull();
+  });
+
+  it("descends a dotted name from the argument it starts with", () => {
+    expect(resolveSchema([outer, row], "channel.message_pattern")?.enum).toEqual(["a"]);
+    expect(resolveSchema([outer, row], "channel.no_such")).toBeNull();
+    expect(resolveSchema([outer], "pipeline_profile_id.deeper")).toBeNull();
+  });
+
+  it("finds the profile of a container row as the reference example says", () => {
+    const product_ = entryOf("create_product").arguments.properties;
+    const item = product_.value_container_balances.items!.properties!;
+    expect(item.container_ref["x-ref"]?.profile).toBe("pipeline_profile_id");
+    expect(resolveSchema([product_, item], "pipeline_profile_id")).toBe(product_.pipeline_profile_id);
+    const vendor = entryOf("create_vendor").arguments.properties;
+    const inProduct = vendor.product.properties!;
+    expect(
+      resolveSchema([vendor, inProduct, inProduct.value_container_balances.items!.properties!], "pipeline_profile_id"),
+    ).toBe(inProduct.pipeline_profile_id);
+  });
+});
+
+describe("offered (catalog contract §3.2)", () => {
+  const index: ReferenceIndex = {
+    product: [
+      { id: "p1", label: "One", vendor: "v1", product_class: "SinkProduct" },
+      { id: "p2", label: "Two", vendor: "v2", product_class: "CustodianProduct" },
+      { id: "p3", label: "Three", vendor: "v2", product_class: "SinkProduct" },
+    ],
+    container: [
+      { id: "c1", label: "c1", profile: "q", product: ["p1", "p3"], context_scoped: false },
+      { id: "c2", label: "c2", profile: "q", product: ["p1", "p3"], context_scoped: true },
+      { id: "c3", label: "c3", profile: "r", product: ["p2"], context_scoped: false },
+      { id: "c1", label: "c1 again", profile: "r", product: ["p2"], context_scoped: false },
+    ],
+    role: [
+      { id: "self", label: "self", product: "p1", profile: "q" },
+      { id: "bank", label: "bank", product: "p2", profile: "r" },
+    ],
+    context_role: [
+      { id: "ctx.instrument", label: "ctx.instrument" },
+      { id: "ctx.pop", label: "ctx.pop" },
+    ],
+  };
+
+  it("starts from the entries of the kind, each id once", () => {
+    expect(offered(index, { kind: "product" })).toEqual(["p1", "p2", "p3"]);
+    expect(offered(index, { kind: "container" })).toEqual(["c1", "c2", "c3"]);
+    expect(offered(index, { kind: "no_such_kind" })).toEqual([]);
+    expect(offered(null, { kind: "product" })).toEqual([]);
+  });
+
+  it("keeps the product classes the argument accepts", () => {
+    expect(offered(index, { kind: "product", classes: ["CustodianProduct"] })).toEqual(["p2"]);
+    expect(offered(index, { kind: "product", classes: ["SinkProduct"] })).toEqual(["p1", "p3"]);
+  });
+
+  it("keeps the entries whose field equals `where`", () => {
+    expect(offered(index, { kind: "container", where: { context_scoped: false } })).toEqual(["c1", "c3"]);
+    expect(offered(index, { kind: "container", where: { context_scoped: true } })).toEqual(["c2"]);
+  });
+
+  it("narrows by the value of each scope; an empty value does not filter", () => {
+    const mark: RefMark = { kind: "product", vendor: "vendor_id" };
+    expect(scopesOf(mark)).toEqual({ vendor: "vendor_id" });
+    expect(offered(index, mark, {})).toEqual(["p1", "p2", "p3"]);
+    expect(offered(index, mark, { vendor: "" })).toEqual(["p1", "p2", "p3"]);
+    expect(offered(index, mark, { vendor: "v2" })).toEqual(["p2", "p3"]);
+    expect(offered(index, mark, { vendor: "nobody" })).toEqual([]);
+  });
+
+  it("matches a scope against a list field by membership; an entry without the field is dropped", () => {
+    const mark: RefMark = { kind: "container", product: "product_id", profile: "pipeline_profile_id" };
+    expect(offered(index, mark, { product: "p3" })).toEqual(["c1", "c2"]);
+    expect(offered(index, mark, { product: "p2" })).toEqual(["c3", "c1"]);
+    expect(offered(index, mark, { product: "p2", profile: "q" })).toEqual([]);
+    expect(offered(index, { kind: "product", profile: "pipeline_profile_id" }, { profile: "q" })).toEqual([]);
+  });
+
+  it("adds the context references, then the literal tokens", () => {
+    const mark: RefMark = { kind: "role", context: true, also: ["load_payer"], profile: "pipeline_profile_id" };
+    expect(offered(index, mark, { profile: "q" })).toEqual(["self", "ctx.instrument", "ctx.pop", "load_payer"]);
+    expect(offered(index, { kind: "role" })).toEqual(["self", "bank"]);
+  });
+
+  it("on a mark with keys_of offers the typed keys, and no entry while a scope has no value", () => {
+    const mark: RefMark = { kind: "role", keys_of: "entity_roles", product: "product_id" };
+    expect(scopesOf(mark)).toEqual({ product: "product_id" });
+    expect(offered(index, mark, {}, ["mine"])).toEqual(["mine"]);
+    expect(offered(index, mark, { product: "new_product" }, ["mine", "other"])).toEqual(["mine", "other"]);
+    expect(offered(index, mark, { product: "p1" }, ["self", "mine"])).toEqual(["self", "mine"]);
+    // Typed keys are for `keys_of` alone.
+    expect(offered(index, { kind: "role" }, {}, ["mine"])).toEqual(["self", "bank"]);
+    // Without a scope key there is nothing to wait for.
+    expect(offered(index, { kind: "role", keys_of: "entity_roles" }, {}, ["mine"])).toEqual(["self", "bank", "mine"]);
+  });
+
+  it("offers on the captured index what each scope of the catalog selects", () => {
+    const references = capturedReferences();
+    const classOf = (id: string) => references.product.find((p) => p.id === id)?.product_class;
+    const custodian = entryOf("bind_pop_custodian").arguments.properties.custodian_product.properties!.product_id["x-ref"]!;
+    const custodians = offered(references, custodian);
+    expect(custodians.length).toBeGreaterThan(0);
+    expect(custodians).toEqual(
+      references.product.filter((p) => p.product_class === "CustodianProduct").map((p) => p.id),
+    );
+    const channel = offered(references, entryOf("create_channel_link").arguments.properties.product_id["x-ref"]!);
+    expect(channel.length).toBeGreaterThan(0);
+    for (const id of channel) expect(classOf(id)).toBe("SinkChannelProduct");
+
+    // The vendor argument narrows a product picker.
+    const anyProduct = entryOf("rename_product").arguments.properties.product_id["x-ref"]!;
+    expect(offered(references, anyProduct)).toEqual(references.product.map((p) => p.id));
+    const owner = references.product[0].vendor as string;
+    expect(offered(references, anyProduct, { vendor: owner })).toEqual(
+      references.product.filter((p) => p.vendor === owner).map((p) => p.id),
+    );
+
+    // A container of a product is one of the profile the product binds, and
+    // an opening is not on a per-holder container.
+    const instrument = references.product.find((p) => p.instrument === true)!;
+    const opening = entryOf("set_container_opening").arguments.properties.container_ref["x-ref"]!;
+    const containers = offered(references, opening, { product: instrument.id });
+    expect(containers.length).toBeGreaterThan(0);
+    for (const id of containers) {
+      const entry = references.container.find((c) => c.id === id && (c.product as string[]).includes(instrument.id))!;
+      expect(entry.context_scoped).toBe(false);
+      expect(entry.profile).toBe(instrument.profile);
+    }
+
+    // A role of a rule is one a product that runs the profile binds, or a
+    // context reference, or the contract token.
+    const party = offered(references, entryOf("set_demand_parties").arguments.properties.debtor_role["x-ref"]!, {
+      profile: instrument.profile,
+    });
+    const bound = references.role.filter((r) => r.product === instrument.id).map((r) => r.id);
+    for (const role of bound) expect(party).toContain(role);
+    expect(party).toEqual(expect.arrayContaining(["ctx.pop", "ctx.instrument", "load_payer"]));
+
+    // A claim is one its holder declares.
+    const claim = entryOf("set_deposit_opening").arguments.properties.claim_ref["x-ref"]!;
+    const pop = references.pop[0].id;
+    expect(offered(references, claim, { holder: pop })).toEqual(
+      references.claim.filter((c) => c.holder === pop).map((c) => c.id),
+    );
+  });
+
+  it("shows each option with what tells it apart", () => {
+    const options = pickerOptions(index, { kind: "product", classes: ["SinkProduct"], context: false }, { vendor: "v2" });
+    expect(options.map((o) => o.id)).toEqual(["p1", "p3"]);
+    expect(options[0]).toMatchObject({ label: "One", detail: "v1 · SinkProduct" });
+    const withTokens = pickerOptions(index, { kind: "role", context: true, also: ["load_payer"], keys_of: "m" }, {}, ["typed"]);
+    expect(withTokens.map((o) => [o.id, o.detail])).toEqual([
+      ["self", "p1 · q"],
+      ["bank", "p2 · r"],
+      ["ctx.instrument", "context reference"],
+      ["ctx.pop", "context reference"],
+      ["load_payer", "contract token"],
+      ["typed", "typed in this form"],
+    ]);
+    expect(withTokens.find((o) => o.id === "typed")?.entry).toBeNull();
+  });
+});
+
+describe("conditions (catalog contract §0.2, §6)", () => {
+  const properties: SchemaFrame = { kind: {}, flag: {}, other: {}, none: {}, group: { properties: { inner: {} } } };
+  const holds = (condition: unknown, values: Record<string, unknown> = {}) =>
+    conditionHolds(condition, [[properties, values]]);
+
+  it("empty is not given, empty text, or a list, group or map with no value in it", () => {
+    for (const empty of [undefined, null, "", [], {}, { a: null }, { a: { b: "" } }, [null, ""]]) {
+      expect(isEmptyValue(empty), JSON.stringify(empty)).toBe(true);
+    }
+    for (const value of [0, false, "x", [0], { a: false }, { a: { b: "x" } }]) {
+      expect(isEmptyValue(value), JSON.stringify(value)).toBe(false);
+    }
+  });
+
+  it("true asks for any value, false for none, a list for one of its values", () => {
+    expect(holds({ other: true }, { other: "x" })).toBe(true);
+    expect(holds({ other: true }, { other: 0 })).toBe(true);
+    expect(holds({ other: true }, { other: false })).toBe(true);
+    for (const empty of [undefined, null, "", [], {}, { a: null }, { a: { b: "" } }, [null, ""]]) {
+      expect(holds({ other: true }, { other: empty })).toBe(false);
+      expect(holds({ other: false }, { other: empty })).toBe(true);
+    }
+    expect(holds({ kind: ["a", "b"] }, { kind: "b" })).toBe(true);
+    expect(holds({ kind: ["a"] }, { kind: "b" })).toBe(false);
+    expect(holds({ kind: ["a"] })).toBe(false);
+    expect(holds({ flag: [true] }, { flag: true })).toBe(true);
+    expect(holds({ flag: [true] })).toBe(false);
+    expect(holds({ kind: ["a"], other: true }, { kind: "a", other: "x" })).toBe(true);
+    expect(holds({ kind: ["a"], other: true }, { kind: "a" })).toBe(false);
+    expect(holds(true)).toBe(true);
+  });
+
+  it("looks the names up like every annotation: innermost object first, dotted names descend", () => {
+    expect(holds({ "group.inner": true }, { group: { inner: 1 } })).toBe(true);
+    expect(holds({ "group.inner": true }, { group: {} })).toBe(false);
+    const inner: [SchemaFrame, Record<string, unknown>] = [{ kind: {} }, { kind: "a" }];
+    expect(conditionHolds({ kind: ["a"], other: true }, [[properties, { kind: "b", other: 1 }], inner])).toBe(true);
+    expect(valueOf([[properties, { kind: "b" }], inner], "kind")).toBe("a");
+    expect(valueOf([[properties, { kind: "b" }], inner], "nowhere")).toBeUndefined();
+  });
+});
+
+describe("what the controls say", () => {
+  it("offers the unused id of a kind, and another one for each id the form already holds", () => {
+    const ids = { vendor_id: "vendor_1", product_id: "prod_1", pop_id: "pop_1", pipeline_profile_id: "profile_1" };
+    expect(suggestedIdFor("vendor", ids)).toBe("vendor_1");
+    expect(suggestedIdFor("profile", ids)).toBe("profile_1");
+    expect(suggestedIdFor("fee", ids)).toBeNull();
+    expect(suggestedIdFor(undefined, ids)).toBeNull();
+    expect(suggestedIdFor("vendor", null)).toBeNull();
+    expect(suggestedIdFor("vendor", ids, new Set(["vendor_1"]))).toBe("vendor_2");
+    expect(suggestedIdFor("vendor", ids, new Set(["vendor_1", "vendor_2", "vendor_3"]))).toBe("vendor_4");
+    expect(suggestedIdFor("vendor", { vendor_id: "acme" }, new Set(["acme"]))).toBe("acme_2");
+  });
+
+  it("names a choice by its alternatives, and a role selector as a selector kind", () => {
+    const choice = { required: true, options: [{ label: "bind", keys: ["a"] }, { label: "remove", keys: ["b"] }] };
+    expect(choiceLabel("", choice)).toBe("bind / remove");
+    expect(choiceLabel("source", choice)).toBe("source: bind / remove");
+    expect(choiceLabel("selector", choice, "role_selector")).toBe("selector selector kind");
+  });
+
+  it("shows a candidate as an id or as a role selector", () => {
+    expect(candidateText("Purchase")).toBe("Purchase");
+    expect(candidateText({ product_id: "p1" })).toBe("product p1");
+    expect(candidateText({ product_id: "p1", agent_id: "v1" })).toBe("product p1, vendor v1");
+    expect(candidateText({ agent_id: "v1" })).toBe("vendor v1");
+    expect(candidateText({ local: true })).toBe("local sink");
+    expect(candidateText(7)).toBe("7");
+  });
+});

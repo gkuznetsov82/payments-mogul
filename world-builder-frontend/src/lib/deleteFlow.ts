@@ -14,13 +14,32 @@
 // applies it. The service may refuse the chosen path too (a rebind target
 // that does not exist); the author then chooses again.
 //
+// In a batch of several operations the paths of a refusal hold for that
+// batch: the service tries each one with the other operations, so a path a
+// later operation rules out arrives in `details.unavailable` with where the
+// batch is refused. When the chosen path stands and another delete of the
+// batch then asks its own question, the flow that follows is that
+// operation's: its references, its paths.
+//
+// A rebind target is the closed group the catalog declares for the delete
+// (`rebind_map`): id field -> id. `rebind_map` maps the path of a reference,
+// or `*` for every reference it does not name, to such a group.
+//
 // Nothing here validates. The reference list, the paths, their reasons and
 // every refusal are the service's. `rebindCandidates` only offers ids the
 // draft already holds as suggestions; the service decides whether a target is
 // valid.
 
 import type { PreviewState } from "../hooks/useEditorSession";
-import type { AlsoDeleted, Catalog, OnReference, OperationCall, Refusal } from "./editorTypes";
+import type {
+  AlsoDeleted,
+  Catalog,
+  OnReference,
+  OperationCall,
+  RebindMap,
+  RebindTarget,
+  Refusal,
+} from "./editorTypes";
 import { formatValue, knownValuesByKey } from "./editorFormat";
 
 /** The refusal reason of a delete that still has references. */
@@ -184,6 +203,14 @@ function offersPaths(refusal: Refusal): boolean {
   return refusal.reason === LAST_PRODUCT && choicesOf(refusal) !== null;
 }
 
+/** The paths a refusal names, usable or not, in the order the dialog shows
+ *  them: what the operation offers when the catalog is not at hand. */
+function namedPaths(refusal: Refusal): OnReference[] {
+  const usable = choicesOf(refusal) ?? [];
+  const reasons = unavailableOf(refusal);
+  return DELETE_PATHS.filter((path) => usable.includes(path) || path in reasons);
+}
+
 /** Index of the refused delete of a refused preview, or null when the
  *  refusal is not one of a delete that offers paths. */
 export function refusedDeleteIndex(
@@ -207,30 +234,55 @@ export function startDeleteFlow(
 ): DeleteFlow | null {
   const index = refusedDeleteIndex(result, catalog);
   if (index === null || !result || result.kind !== "refused" || !result.refusal) return null;
+  return flowOf(result, result.refusal, index, catalog);
+}
+
+/** The flow of the refused delete at `index` of a refused preview. */
+function flowOf(
+  result: PreviewState,
+  refusal: Refusal,
+  index: number,
+  catalog: Catalog | null,
+): DeleteFlow {
   return {
     operations: result.operations,
     index,
-    refusal: result.refusal,
-    references: referencesOf(result.refusal),
-    offered: offeredPaths(catalog, result.operations[index].op) ?? [],
-    unavailable: unavailableOf(result.refusal),
+    refusal,
+    references: referencesOf(refusal),
+    offered: offeredPaths(catalog, result.operations[index].op) ?? namedPaths(refusal),
+    unavailable: unavailableOf(refusal),
     attempt: null,
     shown: result,
   };
 }
 
+/** Index of the other delete of the batch that asks its own question in this
+ *  refusal, or null: the refusal is about the delete of the flow, or it
+ *  offers no paths. */
+function otherQuestionIndex(flow: DeleteFlow, result: PreviewState, refusal: Refusal | null): number | null {
+  if (!refusal || refusal.from_kit || !offersPaths(refusal) || choicesOf(refusal) === null) return null;
+  const index = refusal.index;
+  if (index === null || index === undefined || index === flow.index) return null;
+  return result.operations[index] ? index : null;
+}
+
 /** The flow after the author chose a path and the service answered its
  *  preview. A proposed batch ends the flow (the preview dialog takes over); a
  *  refusal keeps it, with the refusal as the last attempt; no answer (the
- *  request failed) leaves it as it was. */
+ *  request failed) leaves it as it was. When the refusal is the question of
+ *  another delete of the batch, the chosen path stood: the flow that follows
+ *  is that delete's, on the batch as it was sent. */
 export function continueDeleteFlow(
   flow: DeleteFlow,
   choice: { onReference: OnReference; rebindMap?: Record<string, unknown> | null },
   result: PreviewState | null,
+  catalog: Catalog | null = null,
 ): DeleteFlow | null {
   if (!result) return flow;
   if (result.kind !== "refused") return null;
   const refusal = result.refusal;
+  const other = otherQuestionIndex(flow, result, refusal);
+  if (refusal && other !== null) return flowOf(result, refusal, other, catalog);
   return {
     ...flow,
     references: mergeReferences(flow.references, referencesOf(refusal)),
@@ -273,7 +325,7 @@ export function resolveDeleteFlow(
   if (flow) {
     if (flow.shown === preview) return flow;
     if (pending && pending.operations === preview.operations) {
-      return continueDeleteFlow(flow, pending, preview);
+      return continueDeleteFlow(flow, pending, preview, catalog);
     }
   }
   return startDeleteFlow(preview, catalog);
@@ -298,17 +350,18 @@ export function batchWithChoice(
 }
 
 // ------------------------------------------------------------------ rebind
-// Suggestions for a rebind target, read from the open draft. A target has the
-// shape of the key the reference names now (`reference.target`): its last
-// field is the entity's own id. The service checks every target; a suggestion
-// it does not accept comes back as `rebind_target_invalid`.
+// Suggestions for a rebind target, read from the open draft. A target is the
+// group the catalog declares for the delete: the id field of the kind the
+// reference names (the last field of `reference.target`) with the new id, and
+// for a product its `vendor_id` too. The service checks every target; a
+// suggestion it does not accept comes back as `rebind_target_invalid`.
 
 /** A target the author may pick for one reference. */
 export interface RebindCandidate {
   /** What the picker shows. */
   label: string;
   /** What goes into `rebind_map`. */
-  target: Record<string, unknown>;
+  target: RebindTarget;
   /** A heading the picker groups the candidate under, when it has one. */
   group: string | null;
 }
@@ -377,13 +430,15 @@ export function rebindCandidates(
     const currentClass = text(current?.product.product_class);
     const out: RebindCandidate[] = [];
     for (const { vendorId, product } of products) {
-      const candidate = { vendor_id: vendorId, product_id: product.product_id };
+      const productId = text(product.product_id);
+      if (productId === null) continue;
+      const candidate: RebindTarget = { vendor_id: vendorId, product_id: productId };
       if (targetKey(candidate) === currentKey) continue;
       if (deletedVendor !== null && vendorId === deletedVendor) continue;
       const productClass = text(product.product_class);
       const sameClass = currentClass !== null && productClass === currentClass;
       out.push({
-        label: `${vendorId}/${formatValue(product.product_id)}${productClass ? ` (${productClass})` : ""}`,
+        label: `${vendorId}/${productId}${productClass ? ` (${productClass})` : ""}`,
         target: candidate,
         group: currentClass === null ? null : sameClass ? `same class (${currentClass})` : "other classes",
       });
@@ -425,14 +480,25 @@ export function commonCandidates(lists: RebindCandidate[][]): RebindCandidate[] 
 }
 
 /** The JSON text of a rebind map, as the dialog shows and sends it. */
-export function rebindMapText(map: Record<string, unknown>): string {
+export function rebindMapText(map: RebindMap): string {
   return Object.keys(map).length === 0 ? "" : JSON.stringify(map, null, 2);
 }
 
-/** Read the rebind map the author sees. `error` says why the text is not one. */
+/** Whether a value has the shape of a rebind target: id field -> id. */
+export function isRebindTarget(value: unknown): value is RebindTarget {
+  return (
+    isRecord(value) &&
+    Object.keys(value).length > 0 &&
+    Object.values(value).every((id) => typeof id === "string")
+  );
+}
+
+/** Read the rebind map the author sees. `error` says why the text is not one:
+ *  it is not JSON, not an object, or an entry is not a target (a bare id is
+ *  not one). Whether a target is valid is the service's answer. */
 export function parseRebindMap(
   source: string,
-): { map: Record<string, unknown>; error: null } | { map: null; error: string } {
+): { map: RebindMap; error: null } | { map: null; error: string } {
   if (source.trim() === "") return { map: {}, error: null };
   let parsed: unknown;
   try {
@@ -441,5 +507,15 @@ export function parseRebindMap(
     return { map: null, error: `not valid JSON: ${exc instanceof Error ? exc.message : String(exc)}` };
   }
   if (!isRecord(parsed)) return { map: null, error: "the rebind map is a JSON object" };
-  return { map: parsed, error: null };
+  const map: RebindMap = {};
+  for (const [path, target] of Object.entries(parsed)) {
+    if (!isRebindTarget(target)) {
+      return {
+        map: null,
+        error: `the target of ${path} is an object that carries the id of the new target, like {"product_id": "..."}; a bare id is not a target`,
+      };
+    }
+    map[path] = target;
+  }
+  return { map, error: null };
 }

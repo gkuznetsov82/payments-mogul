@@ -22,16 +22,23 @@ Stable reasons of a refused delete (spec 97 §Delete):
   `also_deletes` (the entities `cascade` deletes beyond the target).
 - `would_leave_vendor_without_product`: `delete_product` of a vendor's last
   product on a path other than `cascade`, when the batch leaves the vendor
-  with no product. Same `details`.
+  with no product. Same `details`. A rebind asked there is refused with this
+  reason whatever its map.
 - `rebind_target_invalid`: a rebind target is missing or cannot be named by
   the reference.
 - `rebind_not_offered`: `rebind` asked of a delete that does not offer it
   (`delete_pop`).
+
+`choices` and `unavailable` are true for the batch the refusal was raised in.
+When the batch holds other operations, the batch runner tries each path in
+place of the refused operation (`PathTrial`) and the refusal is restated on
+what the trials show.
 """
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from dataclasses import dataclass
+from typing import Any, Callable, Optional
 
 
 class OperationError(Exception):
@@ -47,6 +54,17 @@ class OperationError(Exception):
         self.index: Optional[int] = None
         # Filled when the failing primitive was expanded from a kit.
         self.from_kit: Optional[str] = None
+        # Set by an operation whose refusal asks the author to choose a path
+        # (`details.choices`, `details.unavailable`). The batch runner calls
+        # it, after it has put the paths it tried into `details`, with those
+        # trials by path. The operation restates the rest of the refusal. It
+        # returns another refusal to raise in place of this one, or None.
+        self.in_batch: Optional[Callable[[dict[str, "PathTrial"]], Optional["OperationError"]]] = None
+
+    def retell(self, message: str) -> None:
+        """Replace the human message."""
+        self.message = message
+        self.args = (message,)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -57,6 +75,33 @@ class OperationError(Exception):
             "from_kit": self.from_kit,
             "details": self.details,
         }
+
+
+@dataclass
+class PathTrial:
+    """How a batch went with one path tried in place of a refused operation."""
+
+    path: str
+    #: The refusal the trial ended with; None when the batch stands.
+    error: Optional[OperationError]
+    #: The operation itself refused the path (its handler, or a check it
+    #: deferred to the end of the batch).
+    refused_here: bool = False
+
+    @property
+    def usable(self) -> bool:
+        return self.error is None
+
+    @property
+    def reason(self) -> str:
+        """Why the path cannot be used, as a sentence."""
+        if self.error is None:
+            return ""
+        if self.refused_here:
+            return self.error.message
+        at = "" if self.error.index is None else f" at operation {self.error.index + 1}"
+        named = f" ({self.error.operation})" if self.error.operation else ""
+        return f"with this path the batch is refused{at}{named}: {self.error.message}"
 
 
 class EditorError(Exception):

@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { ApiRefusal, editorApi, isApiRefusal } from "../lib/editorApi";
 import { captured, installFetch, respond } from "./editorHarness";
+import { findings } from "./previewFindingsHarness";
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -61,6 +62,44 @@ describe("editorApi", () => {
       body: { preview_id: preview.preview_id },
     });
     expect(state.undo_depth).toBe(1);
+  });
+
+  it("returns the route mismatches and companion fixes of a preview as the service sent them", async () => {
+    const made = findings.both();
+    const pending = findings.mcpKiosk();
+    installFetch((c) => {
+      if (c.method === "POST" && c.path.endsWith("/preview")) return made;
+      if (c.method === "GET" && c.path.includes("/preview/")) return pending;
+      return undefined;
+    });
+    // A preview this page asks for.
+    const preview = await editorApi.preview("sess_1", made.body.operations);
+    expect(preview.route_mismatches).toEqual(findings.both().body.route_mismatches);
+    expect(preview.companion_fixes).toEqual(findings.both().body.companion_fixes);
+    expect(preview.route_mismatches).toHaveLength(2);
+    expect(Object.keys(preview.route_mismatches[0]).sort()).toEqual([
+      "arriving_ids",
+      "channel",
+      "consequence",
+      "direction",
+      "instrument",
+      "message",
+      "pipeline_profile_id",
+      "posted_ids",
+      "text",
+    ]);
+    expect(preview.companion_fixes).toHaveLength(1);
+    expect(Object.keys(preview.companion_fixes[0]).sort()).toEqual([
+      "code",
+      "fix_id",
+      "operations",
+      "text",
+    ]);
+    // A preview an MCP host made, read by id.
+    const byHost = await editorApi.getPreview("sess_1", pending.body.preview_id);
+    expect(byHost.origin).toBe("mcp");
+    expect(byHost.route_mismatches).toEqual(findings.mcpKiosk().body.route_mismatches);
+    expect(byHost.companion_fixes).toEqual([]);
   });
 
   it("uses the route of each call", async () => {

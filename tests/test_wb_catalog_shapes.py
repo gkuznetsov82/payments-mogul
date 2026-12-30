@@ -3,7 +3,8 @@
 
 A form is generated from `GET /session/{id}/operations` alone: the argument
 schemas of the catalog and `helpers.references`. These tests walk every
-argument of every operation, at every depth, and hold the catalog to that:
+argument of every operation and of every kit, at every depth, with no
+operation left out, and hold the catalog to that:
 
 - no argument is a bare object, a bare array or an untyped value, except the
   one value whose shape chapter 40 leaves open (`fees[].filter`);
@@ -11,11 +12,14 @@ argument of every operation, at every depth, and hold the catalog to that:
   names arguments and reference kinds that exist;
 - an argument that names an entity of the draft says which kind, and an
   argument that creates one says so;
+- a field an operation refuses a call for lacking is marked required;
 - `reference_index` has the entries each kind of picker offers, for the
   shipped worlds, and never fails on a malformed draft.
 
-`control_of` and `offered` below are the reference reading of the vocabulary:
-which control a schema takes and which entries a picker offers.
+`control_of`, `resolve`, `condition_holds` and `offered` below are the
+reference reading of the vocabulary: which control a schema takes, which
+argument a name in an annotation means, when a condition holds and which
+entries a picker offers.
 """
 
 from __future__ import annotations
@@ -42,6 +46,7 @@ from engine.world_builder.editor.session import store
 from engine.world_builder.service import app
 
 ROOT = Path(__file__).resolve().parents[1]
+SPEC_97 = ROOT / "docs" / "spec" / "97-world-builder-editor.md"
 DEFAULT_WORLD = ROOT / "configs" / "prototype_v3_runtime_example.yaml"
 FIXTURE_WORLD = ROOT / "tests" / "fixtures" / "v3_pipeline_full.yaml"
 FOUNDATIONS_WORLD = ROOT / "configs" / "prototype_v2_foundations_example.yaml"
@@ -49,19 +54,12 @@ SHIPPED_WORLDS = (DEFAULT_WORLD, FIXTURE_WORLD)
 
 PRODUCT_CLASSES = set(INSTRUMENT_PRODUCT_CLASSES) | set(SINK_PRODUCT_CLASSES) | {CUSTODIAN_PRODUCT_CLASS}
 
-#: The operation modules whose arguments are annotated in the second stage of
-#: review fix 3. Their operations are walked like every other; what the walk
-#: finds in them is tolerated while the module is named here. The second stage
-#: annotates them and empties this constant. A module that has nothing left to
-#: annotate may not stay in it.
-ANNOTATED_IN_STAGE_2: tuple[str, ...] = ("kits", "delete_ops")
-
 #: The only values a form edits as raw JSON: chapter 40 leaves their shape open.
 OPEN_SHAPES = {("add_fee", "filter"), ("update_fee", "filter")}
 
 #: Every form annotation of the catalog.
 VOCABULARY = {
-    "x-ref", "x-new-id", "x-choice", "x-shape", "x-when", "x-required",
+    "x-ref", "x-new-id", "x-choice", "x-shape", "x-when", "x-required", "x-any-of",
     "x-money-fact", "x-from-document", "x-open-shape",
 }
 #: The keys of `x-ref` beside `kind` and the scope keys.
@@ -153,13 +151,20 @@ def _is_money(schema: dict[str, Any]) -> bool:
             and objects[0].get("additionalProperties") is False)
 
 
+def _is_text(schema: dict[str, Any]) -> bool:
+    """Text a document may hold as a number: a string, or an integer."""
+    return schema.get("anyOf") == [{"type": "string"}, {"type": "integer"}]
+
+
 def control_of(schema: dict[str, Any]) -> str:
     """The control a generated form gives a schema. `?` is a schema a form
     cannot give a control: a bare object, a bare array or an untyped value."""
     if schema.get("x-open-shape") is True:
         return "json"
     if "anyOf" in schema:
-        return "money" if schema.get("x-shape") == "money" and _is_money(schema) else "?"
+        if schema.get("x-shape") == "money" and _is_money(schema):
+            return "money"
+        return "text" if schema.get("x-shape") == "text" and _is_text(schema) else "?"
     declared = schema.get("type")
     if declared == "string":
         if "x-ref" in schema:
@@ -179,19 +184,6 @@ def control_of(schema: dict[str, Any]) -> str:
         if isinstance(each, dict) and each and isinstance(schema.get("propertyNames"), dict):
             return "map"
     return "?"
-
-
-def split_by_stage(found: list[tuple[str, str]]) -> tuple[list[tuple[str, str]], dict[str, list[tuple[str, str]]]]:
-    """`found` as (what must hold now, what stage 2 completes by module)."""
-    now: list[tuple[str, str]] = []
-    later: dict[str, list[tuple[str, str]]] = {}
-    for operation, path in found:
-        module = module_of(operation)
-        if module in ANNOTATED_IN_STAGE_2:
-            later.setdefault(module, []).append((operation, path))
-        else:
-            now.append((operation, path))
-    return now, later
 
 
 # ------------------------------------------------------------ shapes, at depth
@@ -214,8 +206,7 @@ def test_no_argument_is_a_bare_object_a_bare_array_or_an_untyped_value():
     """At every depth of every operation a form finds a control: a field, a
     group, rows, a map with a declared value shape, a picker. Raw JSON is left
     to the open shape alone."""
-    now, _ = split_by_stage(bare_shapes())
-    assert now == []
+    assert bare_shapes() == []
 
 
 def test_the_open_shape_is_fees_filter_and_nothing_else():
@@ -226,30 +217,34 @@ def test_the_open_shape_is_fees_filter_and_nothing_else():
             assert node.schema["x-open-shape"] is True and node.schema["type"] == "object"
 
 
+def undescribed_fields() -> list[tuple[str, str]]:
+    """Every schema a form gives a control says what it is: an argument, a
+    field of a group, a row of a list, a value and a key of a map. The two
+    that have no control of their own need no text: a form of an `anyOf`, and
+    the enum item of a multi-select (the list is the control)."""
+    found = []
+    for node in catalog_nodes():
+        if node.part == "form":
+            continue
+        if node.part == "item" and node.schema.get("type") == "string" and "enum" in node.schema:
+            continue
+        description = node.schema.get("description")
+        if not (isinstance(description, str) and description.strip()):
+            found.append((node.operation, node.path))
+    return found
+
+
 def test_every_schema_has_one_type_and_every_field_is_described():
     """A union of types has no control. Every field, at every depth, says
     what it is: the form shows that text beside the label."""
-    untyped, undescribed = [], []
+    untyped = []
     for node in catalog_nodes():
         if "anyOf" in node.schema or node.part == "form":
             continue
         if not isinstance(node.schema.get("type"), str):
             untyped.append((node.operation, node.path))
-        if node.part == "argument" and not node.schema.get("description"):
-            undescribed.append((node.operation, node.path))
-    assert split_by_stage(untyped)[0] == []
-    assert split_by_stage(undescribed)[0] == []
-
-
-def test_stage_2_modules_still_have_something_to_annotate():
-    """`ANNOTATED_IN_STAGE_2` names only modules the walk still finds gaps in,
-    so it cannot outlive the work it stands for."""
-    _, bare = split_by_stage(bare_shapes())
-    _, plain = split_by_stage([(n.operation, n.path) for n in unmarked_id_arguments()])
-    for module in ANNOTATED_IN_STAGE_2:
-        assert bare.get(module) or plain.get(module), (
-            f"{module} is fully annotated: remove it from ANNOTATED_IN_STAGE_2")
-    assert set(ANNOTATED_IN_STAGE_2) <= {module_of(e["name"]) for e in registry.catalog()}
+    assert untyped == []
+    assert undescribed_fields() == []
 
 
 # --------------------------------------------------------- the annotation keys
@@ -264,8 +259,12 @@ def test_only_the_documented_annotations_are_used():
     assert used <= VOCABULARY, sorted(used - VOCABULARY)
 
 
-def test_reference_marks_name_documented_kinds_and_arguments_that_exist():
+def reference_problems() -> list[tuple[tuple[str, str], str]]:
+    """What is wrong with the `x-ref` marks of the catalog: `((operation,
+    path), why)`. A mark names a kind the index publishes, arguments that
+    resolve by the lookup rule, and entry fields the kind has."""
     index = catalog_refs.reference_index(world(DEFAULT_WORLD))
+    published = set(catalog_refs.reference_index({}))
     fields = {kind: set().union(*(entry.keys() for entry in entries)) if entries else set()
               for kind, entries in index.items()}
     problems = []
@@ -276,8 +275,8 @@ def test_reference_marks_name_documented_kinds_and_arguments_that_exist():
         where = (node.operation, node.path)
         if node.schema.get("type") != "string":
             problems.append((where, "a reference is a string"))
-        kind = mark.get("kind")
-        if kind not in registry.REF_KINDS:
+        kind = mark.get("kind") if isinstance(mark, dict) else None
+        if kind not in registry.REF_KINDS or kind not in published:
             problems.append((where, f"unknown kind {kind!r}"))
             continue
         unknown = set(mark) - {"kind"} - REF_OPTIONS - set(registry.REF_SCOPES)
@@ -307,7 +306,14 @@ def test_reference_marks_name_documented_kinds_and_arguments_that_exist():
         for field in mark.get("where", {}):
             if field not in fields[kind]:
                 problems.append((where, f"where: entries of kind {kind} have no field '{field}'"))
-    assert problems == []
+    return problems
+
+
+def test_reference_marks_name_documented_kinds_and_arguments_that_exist():
+    """Every `x-ref`, in every operation and kit: its kind is one the index
+    publishes, and each scope, `keys_of` and `of` names an argument of the
+    call by the lookup rule."""
+    assert reference_problems() == []
 
 
 def test_new_id_marks_name_a_kind():
@@ -318,31 +324,66 @@ def test_new_id_marks_name_a_kind():
                 node.operation, node.path)
 
 
+def _condition_problems(frames: tuple[dict[str, Any], ...], condition: Any) -> list[str]:
+    """What is wrong with one condition (of `x-when`, `x-required`, or the
+    `when` of an `x-any-of` entry): each name is an argument a form can read
+    in the same call, with values that argument can take, or `true` / `false`
+    for "holds any value" / "holds none"."""
+    if not isinstance(condition, dict) or not condition:
+        return ["a condition is a non-empty mapping"]
+    problems = []
+    for name, values in condition.items():
+        target = resolve(frames, name)
+        if target is None:
+            problems.append(f"no argument '{name}'")
+        elif isinstance(values, bool):
+            continue
+        elif not isinstance(values, list) or not values:
+            problems.append(f"'{name}' lists no value")
+        elif "enum" in target and not set(values) <= set(target["enum"]):
+            problems.append(f"'{name}' cannot be {values}")
+        elif target.get("type") == "boolean" and not all(isinstance(v, bool) for v in values):
+            problems.append(f"'{name}' is true or false")
+    return problems
+
+
+def _any_of_marks() -> Iterator[tuple[tuple[str, str], dict[str, Any], tuple[dict[str, Any], ...]]]:
+    """Every `x-any-of` entry with the frames of the object it sits on."""
+    for entry in registry.catalog():
+        frames = (entry["arguments"]["properties"],)
+        for one in entry["arguments"].get("x-any-of", ()):
+            yield (entry["name"], ""), one, frames
+    for node in catalog_nodes():
+        for one in node.schema.get("x-any-of", ()):
+            yield (node.operation, node.path), one, node.frames + (node.schema.get("properties") or {},)
+
+
 def test_conditions_name_arguments_and_values_they_can_hold():
-    """`x-when` and a conditional `x-required` name an argument a form can
-    read in the same call, and values that argument can take."""
+    """`x-when`, a conditional `x-required` and the `when` of an `x-any-of`
+    name arguments of the same call, by the lookup rule."""
     problems = []
     for node in catalog_nodes():
         for key in ("x-when", "x-required"):
             condition = node.schema.get(key)
             if condition is None or (key == "x-required" and condition is True):
                 continue
-            where = (node.operation, node.path, key)
-            if not isinstance(condition, dict) or not condition:
-                problems.append((where, "a condition is a non-empty mapping"))
-                continue
-            for name, values in condition.items():
-                target = resolve(node.frames, name)
-                if target is None:
-                    problems.append((where, f"no argument '{name}'"))
-                    continue
-                if not isinstance(values, list) or not values:
-                    problems.append((where, f"'{name}' lists no value"))
-                elif "enum" in target and not set(values) <= set(target["enum"]):
-                    problems.append((where, f"'{name}' cannot be {values}"))
-                elif target.get("type") == "boolean" and not all(isinstance(v, bool) for v in values):
-                    problems.append((where, f"'{name}' is true or false"))
+            problems += [((node.operation, node.path, key), why)
+                         for why in _condition_problems(node.frames, condition)]
+    for where, one, frames in _any_of_marks():
+        if "when" in one:
+            problems += [(where + ("x-any-of",), why) for why in _condition_problems(frames, one["when"])]
     assert problems == []
+
+
+def test_at_least_one_of_marks_name_keys_of_the_object_they_sit_on():
+    seen = 0
+    for where, one, frames in _any_of_marks():
+        seen += 1
+        assert set(one) <= {"keys", "text", "when"}, where
+        assert isinstance(one["text"], str) and one["text"].strip(), where
+        assert len(one["keys"]) >= 2 and len(set(one["keys"])) == len(one["keys"]), where
+        assert set(one["keys"]) <= set(frames[-1]), where
+    assert seen > 0
 
 
 def _choices() -> Iterator[tuple[tuple[str, str], dict[str, Any], dict[str, Any]]]:
@@ -372,6 +413,47 @@ def test_choices_are_among_keys_of_the_object_they_sit_on():
     assert seen > 0
 
 
+def money_fact_rows() -> list[str]:
+    """The row names of the table of spec 97 §Money facts the editor must be
+    able to name (its first column)."""
+    lines = SPEC_97.read_text(encoding="utf-8").splitlines()
+    start = next(i for i, line in enumerate(lines)
+                 if line.startswith("###") and "Money facts the editor must be able to name" in line)
+    rows: list[str] = []
+    for line in lines[start + 1:]:
+        if line.startswith("#"):
+            break
+        if line.startswith("|"):
+            rows.append(line.strip().strip("|").split("|")[0].strip())
+    # The header and the rule under it are not amounts.
+    return [row for row in rows[2:] if row]
+
+
+def test_the_money_fact_rows_are_read_from_the_spec():
+    rows = money_fact_rows()
+    assert len(rows) == len(set(rows)) >= 10
+    assert {"Pop bank claim", "Custodian cash", "Scheme settlement container"} <= set(rows)
+
+
+def money_fact_problems() -> list[tuple[str, str]]:
+    """The `x-money-fact` marks that are not well formed or do not name a row
+    of the spec's table."""
+    rows = set(money_fact_rows())
+    found = []
+    for node in catalog_nodes():
+        fact = node.schema.get("x-money-fact")
+        if fact is None:
+            continue
+        well_formed = (
+            isinstance(fact, dict) and set(fact) <= {"amount", "required", "condition"}
+            and fact.get("required") in ("always", "conditional")
+            and ("condition" in fact) == (fact.get("required") == "conditional")
+            and (fact.get("required") == "always" or (isinstance(fact["condition"], str) and fact["condition"])))
+        if not well_formed or fact.get("amount") not in rows:
+            found.append((node.operation, node.path))
+    return found
+
+
 def test_shapes_and_money_fact_marks_are_well_formed():
     for node in catalog_nodes():
         where = (node.operation, node.path)
@@ -379,18 +461,17 @@ def test_shapes_and_money_fact_marks_are_well_formed():
             assert node.schema["x-shape"] in registry.SHAPES, where
         if node.schema.get("x-shape") == "money":
             assert _is_money(node.schema), where
+        if node.schema.get("x-shape") == "text":
+            assert _is_text(node.schema), where
         if node.schema.get("x-shape") == "role_selector":
             assert set(node.schema["properties"]) == {"agent_id", "product_id", "local"}, where
             assert node.schema["x-choice"][0]["required"] is True, where
         if "anyOf" in node.schema:
-            assert node.schema.get("x-shape") == "money", where
-        fact = node.schema.get("x-money-fact")
-        if fact is not None:
-            assert set(fact) <= {"amount", "required", "condition"} and fact["amount"], where
-            assert fact["required"] in ("always", "conditional"), where
-            assert ("condition" in fact) == (fact["required"] == "conditional"), where
+            assert node.schema.get("x-shape") in ("money", "text"), where
         if "x-from-document" in node.schema:
             assert isinstance(node.schema["x-from-document"], str) and node.schema["x-from-document"], where
+    # Every money fact a kit requires is a row of the table of spec 97.
+    assert money_fact_problems() == []
 
 
 # ------------------------------------------- references and ids, by argument name
@@ -433,9 +514,8 @@ def test_an_argument_that_names_an_entity_is_a_reference_or_a_new_id():
     """A form offers the entries of the draft for an argument that names an
     existing party, and keeps a text field for one that creates an id. Every
     argument named like an id says which of the two it is."""
-    now, _ = split_by_stage([(n.operation, n.path) for n in unmarked_id_arguments()])
-    assert set(now) == set(PLAIN_TEXT), (
-        sorted(set(now) - set(PLAIN_TEXT)), sorted(set(PLAIN_TEXT) - set(now)))
+    found = {(n.operation, n.path) for n in unmarked_id_arguments()}
+    assert found == set(PLAIN_TEXT), (sorted(found - set(PLAIN_TEXT)), sorted(set(PLAIN_TEXT) - found))
 
 
 def test_every_reference_kind_the_spec_lists_is_used():
@@ -472,6 +552,8 @@ def test_the_criterion_27_operations_of_this_stage_need_no_json():
     assert vendor["product.entity_roles"] == "map" and vendor["product.entity_roles.*"] == "group"
     assert vendor["product.entity_roles.*.product_id"] == "picker"
     assert vendor["product.coding_table"] == "map" and vendor["product.coding_table.default"] == "group"
+    # mcc is text, whichever form the document holds it in.
+    assert vendor["product.coding_table.default.mcc"] == "text" == vendor["product.coding_table.*.mcc"]
     assert vendor["product.accepted_instrument_classes"] == "multi-select"
     assert vendor["product.served_needs"] == "rows"
     assert vendor["product.value_container_balances[].container_ref"] == "picker"
@@ -487,26 +569,84 @@ def test_the_criterion_27_operations_of_this_stage_need_no_json():
     assert product["required"] == ["product_id", "product_label", "product_class"]
     assert product["properties"]["message_pattern"]["x-required"] == {"product_class": ["SinkChannelProduct"]}
     assert product["properties"]["coding_table"]["properties"]["default"]["x-required"] is True
+    with_balance = {"product_class": list(INSTRUMENT_PRODUCT_CLASSES), "balance_container_ref": True}
+    for name in ("claims", "settlement_claim_ref", "fee_claim_ref"):
+        assert product["properties"][name]["x-required"] == with_balance, name
+    for role in ("funding_rail_product", "correspondent_product"):
+        fixed = product["properties"]["entity_roles"]["properties"][role]
+        assert fixed["x-required"] == with_balance == fixed["x-when"], role
+        assert fixed["x-shape"] == "role_selector"
+    assert _argument("create_pop", "own_funds.cash_share")["x-required"] == {"custodian_product": True}
 
 
 # --------------------------------------------------------- the reference index
 
 
+def is_empty(value: Any) -> bool:
+    """Whether an argument holds no value: not given, an empty string, or a
+    list, group or map none of whose members holds one. `False` and `0` are
+    values."""
+    if value is None or (isinstance(value, str) and value == ""):
+        return True
+    if isinstance(value, dict):
+        return all(is_empty(sub) for sub in value.values())
+    if isinstance(value, (list, tuple)):
+        return all(is_empty(sub) for sub in value)
+    return False
+
+
+def value_of(scopes: list[tuple[dict[str, Any], dict[str, Any]]], name: str) -> Any:
+    """The value of the argument a name in an annotation means. `scopes` are
+    `(properties, values)` of each enclosing object, outermost first: the name
+    is looked up where `resolve` finds it."""
+    head, *rest = name.split(".")
+    for properties, values in reversed(scopes):
+        if head in properties:
+            value = values.get(head) if isinstance(values, dict) else None
+            for key in rest:
+                value = value.get(key) if isinstance(value, dict) else None
+            return value
+    return None
+
+
+def condition_holds(condition: Any, scopes: list[tuple[dict[str, Any], dict[str, Any]]]) -> bool:
+    """Whether a condition holds for the values a form holds: every named
+    argument has one of the listed values, or (`true` / `false`) holds any
+    value / none. A missing value does not satisfy a list."""
+    if condition is True:
+        return True
+    for name, wanted in condition.items():
+        value = value_of(scopes, name)
+        if isinstance(wanted, bool):
+            if is_empty(value) == wanted:
+                return False
+        elif is_empty(value) or value not in wanted:
+            return False
+    return True
+
+
 def offered(index: dict[str, list[dict[str, Any]]], mark: dict[str, Any],
-            values: dict[str, Any]) -> list[str]:
+            values: dict[str, Any], typed_keys: tuple[str, ...] = ()) -> list[str]:
     """The ids a picker offers for an `x-ref` mark, given the values of the
-    arguments its scope names (scope key -> value; a missing value does not
-    filter)."""
+    arguments its scope names (scope key -> value) and the keys the author
+    has typed in the map `keys_of` names.
+
+    A scope with no value does not filter. On a mark with `keys_of` it drops
+    every entry instead: the argument names a role of a product the call
+    creates, so nothing of the draft is offered before its id is typed."""
     out: list[str] = []
-    for entry in index[mark["kind"]]:
+    scopes = [scope for scope in registry.REF_SCOPES if scope in mark]
+    unscoped = [scope for scope in scopes if values.get(scope) in (None, "")]
+    entries = [] if ("keys_of" in mark and unscoped) else index[mark["kind"]]
+    for entry in entries:
         if "classes" in mark and entry.get("product_class") not in mark["classes"]:
             continue
         if any(entry.get(field) != value for field, value in mark.get("where", {}).items()):
             continue
         kept = True
-        for scope in registry.REF_SCOPES:
+        for scope in scopes:
             value = values.get(scope)
-            if scope not in mark or value in (None, ""):
+            if scope in unscoped:
                 continue
             held = entry.get(scope)
             kept = kept and (value in held if isinstance(held, list) else held == value)
@@ -514,7 +654,10 @@ def offered(index: dict[str, list[dict[str, Any]]], mark: dict[str, Any],
             out.append(entry["id"])
     if mark.get("context"):
         out += [entry["id"] for entry in index[catalog_refs.CONTEXT_ROLE]]
-    return out + list(mark.get("also", []))
+    out += list(mark.get("also", []))
+    if "keys_of" in mark:
+        out += [key for key in typed_keys if key not in out]
+    return out
 
 
 @pytest.mark.parametrize("path", SHIPPED_WORLDS, ids=lambda p: p.name)
@@ -528,6 +671,15 @@ def test_every_reference_kind_has_entries_for_a_shipped_world(path):
     # Neither shipped world authors a calendar or a region.
     empty = {kind for kind, entries in index.items() if not entries}
     assert empty == {"calendar", "region"}
+    # A rule is named by its trigger and found by its position.
+    for kind, list_key in (("posting_rule", "posting_rules"), ("asset_transfer", "asset_transfer_rules")):
+        profiles = {p["pipeline_profile_id"]: p for p in world(path)["pipeline"]["pipeline_profiles"]}
+        for entry in index[kind]:
+            rules = profiles[entry["profile"]][list_key]
+            assert rules[entry["index"]]["trigger_id"] == entry["id"], (kind, entry)
+            same = [i for i, rule in enumerate(rules) if rule["trigger_id"] == entry["id"]]
+            assert same[entry["occurrence"]] == entry["index"] and entry["count"] == len(same), (kind, entry)
+        assert len(index[kind]) == sum(len(p.get(list_key) or []) for p in profiles.values())
 
 
 def test_calendars_and_regions_are_indexed_where_a_world_authors_them():
@@ -536,15 +688,24 @@ def test_calendars_and_regions_are_indexed_where_a_world_authors_them():
     assert {entry["calendar"] for entry in index["region"]} <= {entry["id"] for entry in index["calendar"]}
 
 
-def test_every_reference_of_the_catalog_offers_entries_on_the_default_world():
+def test_every_reference_of_the_catalog_offers_entries_on_a_shipped_world():
     """Each `x-ref` of the catalog, read with no scope value, offers entries
-    of the default world (calendars and regions aside, which it has none of)."""
-    index = catalog_refs.reference_index(world(DEFAULT_WORLD))
+    of a shipped world. A role of a product the call creates offers the keys
+    typed in its `entity_roles`, and nothing of the draft."""
+    indexes = [catalog_refs.reference_index(world(path))
+               for path in SHIPPED_WORLDS + (FOUNDATIONS_WORLD,)]
+    nothing = []
     for node in catalog_nodes():
         mark = node.schema.get("x-ref")
-        if mark is None or mark["kind"] in ("calendar", "region"):
+        if mark is None or not isinstance(mark, dict) or mark.get("kind") not in registry.REF_KINDS:
             continue
-        assert offered(index, mark, {}), (node.operation, node.path)
+        if "keys_of" in mark and set(mark) & set(registry.REF_SCOPES):
+            if any(offered(index, mark, {}) for index in indexes) or offered(
+                    indexes[0], mark, {}, typed_keys=("a_role",)) != ["a_role"]:
+                nothing.append((node.operation, node.path))
+        elif not any(offered(index, mark, {}) for index in indexes):
+            nothing.append((node.operation, node.path))
+    assert nothing == []
 
 
 def test_pickers_offer_the_entries_their_scope_selects():
@@ -826,3 +987,322 @@ def test_a_role_selector_is_checked_as_before():
     with pytest.raises(OperationError) as caught:
         registry.check_arguments(spec, {"selector": {"local": "yes"}})
     assert caught.value.reason == "invalid_argument"
+
+
+# ------------------------------------- stage-2 vocabulary: text, conditions, any-of
+
+
+def test_text_that_may_arrive_as_a_number_is_taken_in_both_forms():
+    """An `mcc` a document holds unquoted is an integer: the argument check
+    takes it as it is, and still refuses a value that is neither."""
+    spec = _spec({"code": registry.text("a code")})
+    assert spec.params["code"] == {
+        "anyOf": [{"type": "string"}, {"type": "integer"}], "x-shape": "text", "description": "a code"}
+    for value in ("5411", 5411, "0000", 0):
+        assert registry.check_arguments(spec, {"code": value}) == {"code": value}
+    for value in (54.11, True, ["5411"], {"mcc": "5411"}):
+        with pytest.raises(OperationError) as caught:
+            registry.check_arguments(spec, {"code": value})
+        assert caught.value.reason == "invalid_argument", value
+    # Every coding table of the catalog takes its mcc that way.
+    tables = [n for n in catalog_nodes() if n.name == "mcc" and n.part == "argument"]
+    assert {n.operation for n in tables} >= {"create_product", "create_vendor", "update_product"}
+    assert [(n.operation, n.path) for n in tables if control_of(n.schema) != "text"] == []
+
+
+def test_a_condition_may_ask_that_an_argument_holds_any_value():
+    schema = registry.required_when(
+        registry.when(registry.STRING, kind="a", flag=True), other=registry.GIVEN, none=registry.NOT_GIVEN)
+    assert schema["x-when"] == {"kind": ["a"], "flag": [True]}
+    assert schema["x-required"] == {"other": True, "none": False}
+    properties = {"kind": {}, "flag": {}, "other": {}, "none": {}, "group": {"properties": {"inner": {}}}}
+
+    def holds(condition, **values):
+        return condition_holds(condition, [(properties, values)])
+
+    assert holds({"other": True}, other="x") and holds({"other": True}, other=0) and holds(
+        {"other": True}, other=False)
+    for empty in (None, "", [], {}, {"a": None}, {"a": {"b": ""}}, [None, ""]):
+        assert not holds({"other": True}, other=empty), empty
+        assert holds({"other": False}, other=empty), empty
+    assert holds({"kind": ["a", "b"]}, kind="b") and not holds({"kind": ["a"]}, kind="b")
+    assert not holds({"kind": ["a"]}) and holds({"flag": [True]}, flag=True) and not holds({"flag": [True]})
+    assert holds({"kind": ["a"], "other": True}, kind="a", other="x")
+    assert not holds({"kind": ["a"], "other": True}, kind="a")
+    # A dotted name descends from the argument it starts with; a name is
+    # looked up in the innermost object that declares it.
+    assert holds({"group.inner": True}, group={"inner": 1}) and not holds({"group.inner": True}, group={})
+    inner = ({"kind": {}}, {"kind": "a"})
+    assert condition_holds({"kind": ["a"], "other": True}, [(properties, {"kind": "b", "other": 1}), inner])
+
+
+def test_at_least_one_of_is_published_on_the_object_it_is_about():
+    one = registry.any_of("a", "b", text="give a or b", when={"kind": "x", "c": registry.GIVEN})
+    assert one == {"keys": ["a", "b"], "text": "give a or b", "when": {"kind": ["x"], "c": True}}
+    spec = _spec({"a": registry.STRING, "b": registry.STRING}, any_of=(registry.any_of("a", "b", text="one"),))
+    assert spec.input_schema()["x-any-of"] == [{"keys": ["a", "b"], "text": "one"}]
+    # A hint: a call that gives neither is not refused by the argument check.
+    assert registry.check_arguments(spec, {}) == {}
+    with pytest.raises(ValueError):
+        registry.operation("probe_any_of", group="document", summary="", params={"a": registry.STRING},
+                           any_of=(registry.any_of("a", "b", text="one"),))
+    assert registry.get_spec("probe_any_of") is None
+    published = {e["name"]: e["arguments"] for e in registry.catalog()}
+    drivers = {"keys": ["count_cost", "amount_percentage", "formula_ref"],
+               "text": "The contract needs at least one amount driver"}
+    assert published["add_fee"]["x-any-of"] == [drivers] == published["add_settlement_demand"]["x-any-of"]
+    penalty = published["add_non_payment_step"]["x-any-of"]
+    assert penalty[0]["keys"] == ["amount_percentage", "fixed_amount"]
+    assert penalty[0]["when"] == {"event_type": ["penalty"]}
+    assert _argument("add_fee", "non_payment_sequence[]")["x-any-of"] == penalty
+
+
+# ------------------------------------------- what an operation refuses is marked
+
+
+def _field(operation: str, path: str, args: dict[str, Any]) -> tuple[
+        dict[str, Any], dict[str, Any], list[tuple[dict[str, Any], dict[str, Any]]]]:
+    """A field of an operation, by a dotted path of property names: its
+    schema, the object schema that holds it, and the `(properties, values)`
+    of each enclosing object for the submitted arguments."""
+    parent = registry.get_spec(operation).input_schema()
+    values: Any = args
+    scopes = [(parent["properties"], values)]
+    names = path.split(".")
+    for name in names[:-1]:
+        parent = parent["properties"][name]
+        values = values.get(name) if isinstance(values, dict) else None
+        scopes.append((parent.get("properties") or {}, values if isinstance(values, dict) else {}))
+    return parent["properties"][names[-1]], parent, scopes
+
+
+def required_mark(operation: str, path: str, args: dict[str, Any]) -> Optional[str]:
+    """How the catalog marks a field as required for these arguments:
+    `required`, `x-required` (its condition holds) or `x-any-of` (the field
+    is one of a group that applies), else None."""
+    schema, parent, scopes = _field(operation, path, args)
+    name = path.split(".")[-1]
+    if name in parent.get("required", ()):
+        return "required"
+    mark = schema.get("x-required")
+    if mark is not None and condition_holds(mark, scopes):
+        return "x-required"
+    for one in parent.get("x-any-of", ()):
+        if name in one["keys"] and ("when" not in one or condition_holds(one["when"], scopes)):
+            return "x-any-of"
+    return None
+
+
+def _refusal_cases() -> list[tuple[str, str, dict[str, Any], dict[str, str]]]:
+    """Calls on the default world that an operation refuses for a field the
+    call lacks: `(label, operation, arguments, refusal field -> argument path
+    and the mark expected there)`. Ids are read from the world."""
+    doc = world(DEFAULT_WORLD)
+    vendors = doc["world"]["vendor_agents"]
+    issuer, instrument = next((v, p) for v in vendors for p in v["products"] if p.get("balance_container_ref"))
+    custodian = next(p for v in vendors for p in v["products"] if p["product_class"] == CUSTODIAN_PRODUCT_CLASS)
+    profiles = {p["pipeline_profile_id"]: p for p in doc["pipeline"]["pipeline_profiles"]}
+    issuer_profile_id = instrument["pipeline_profile_id"]
+    issuer_profile = profiles[issuer_profile_id]
+    ledgers = [row["ledger_ref"] for row in issuer_profile["ledger_construction"]]
+    containers = [row["container_ref"] for row in issuer_profile["value_container_construction"]]
+    intent_id = issuer_profile["transaction_intents"][0]["intent_id"]
+    fee_sequence = issuer_profile["fee_sequences"][0]
+    fee = fee_sequence["fees"][0]
+    demand_sequence = issuer_profile["settlement_demand_sequences"][0]
+    demand = demand_sequence["settlement_demands"][0]
+    plus_x = "next_day_plus_x"
+    in_profile = {"pipeline_profile_id": issuer_profile_id}
+
+    def product(product_class: str, **more: Any) -> dict[str, Any]:
+        return {"product_id": "zz_product", "product_label": "Z", "product_class": product_class, **more}
+
+    with_balance = product(
+        "RetailPayment-Card-Prepaid", pipeline_profile_id=issuer_profile_id,
+        balance_container_ref=instrument["balance_container_ref"])
+    balance_fields = {
+        "pipeline_role_bindings.entity_roles.funding_rail_product": "entity_roles.funding_rail_product",
+        "pipeline_role_bindings.entity_roles.correspondent_product": "entity_roles.correspondent_product",
+        "claims": "claims", "settlement_claim_ref": "settlement_claim_ref", "fee_claim_ref": "fee_claim_ref",
+    }
+    pop = {
+        "pop_id": "zz_pop", "pop_label": "Z", "pop_count": 10, "daily_onboard": 0.1, "daily_active": 0.5,
+        "daily_transact_amount": 1, "refund_to_purchase_ratio": 0,
+        "spending_needs": [{"geography": "domestic", "category": "x", "presence": "in_person",
+                            "share": 1, "avg_ticket": 10}],
+        "own_funds": {"opening_amount": 1, "daily_income": 1,
+                      "custodian_product": {"product_id": custodian["product_id"]}},
+    }
+    new_fee = {**in_profile, "sequence_id": fee_sequence["sequence_id"], "fee_id": "zz_fee",
+               "beneficiary_role": fee["beneficiary_role"], "settlement_value_date_policy": "same_day"}
+    new_demand = {**in_profile, "sequence_id": demand_sequence["sequence_id"],
+                  "settlement_demand_id": "zz_demand", "creditor_role": demand["creditor_role"],
+                  "debtor_role": demand["debtor_role"], "invoice_issue_date_policy": "same_day",
+                  "payment_due_date_policy": "same_day"}
+    drivers = {name: name for name in ("count_cost", "amount_percentage", "formula_ref")}
+    step = {**in_profile, "fee_id": fee["fee_id"], "event_type": "penalty", "date_policy": "same_day",
+            "text": "late"}
+    penalty = {**step, "penalty_fee_id": "zz_penalty"}
+    vendor_id = {"vendor_id": issuer["vendor_id"]}
+    return [
+        ("sink without a profile", "create_product", {**vendor_id, **product("SinkProduct")},
+         {"pipeline_profile_id": "pipeline_profile_id"}),
+        ("generic without a profile", "create_product", {**vendor_id, **product("GenericProduct")},
+         {"pipeline_profile_id": "pipeline_profile_id"}),
+        ("custodian without a profile", "create_product", {**vendor_id, **product(CUSTODIAN_PRODUCT_CLASS)},
+         {"pipeline_profile_id": "pipeline_profile_id"}),
+        ("instrument with a balance container", "create_product", {**vendor_id, **with_balance}, balance_fields),
+        ("first product with a balance container", "create_vendor",
+         {"vendor_id": "zz_vendor", "vendor_label": "Z", "product": with_balance},
+         {field: f"product.{path}" for field, path in balance_fields.items()}),
+        ("channel with nothing", "create_product", {**vendor_id, **product("SinkChannelProduct")},
+         {name: name for name in ("accepted_instrument_classes", "message_pattern", "served_needs",
+                                  "coding_table")}),
+        ("dual-message channel", "create_product",
+         {**vendor_id, **product(
+             "SinkChannelProduct", accepted_instrument_classes=["RetailPayment-Card-Prepaid"],
+             message_pattern="dual_message", served_needs=[],
+             coding_table={"groceries": {"mcc": 5411, "threeds_rate": 0.5}})},
+         {"coding_table.default": "coding_table.default", "capture_delay_days": "capture_delay_days"}),
+        ("banked Pop without a cash share", "create_pop", pop, {"cash_share": "own_funds.cash_share"}),
+        ("posting rule on a plus_x policy", "add_posting_rule",
+         {**in_profile, "trigger_id": intent_id, "source_ledger_ref": ledgers[0],
+          "destination_ledger_ref": ledgers[1], "value_date_policy": plus_x},
+         {"value_date_offset_days": "value_date_offset_days"}),
+        ("asset transfer on a plus_x policy", "add_asset_transfer",
+         {**in_profile, "trigger_id": intent_id, "source_container_ref": containers[0],
+          "destination_container_ref": containers[1], "value_date_policy": plus_x},
+         {"value_date_offset_days": "value_date_offset_days"}),
+        ("destination on a plus_x policy", "add_destination",
+         {**in_profile, "intent_id": intent_id, "destination_role": "ctx.instrument",
+          "outgoing_intent_id": "Zz-Forwarded", "routing_completion_mode": "asynchronous",
+          "value_date_policy": plus_x},
+         {"value_date_offset_days": "value_date_offset_days"}),
+        ("fee without a driver", "add_fee", new_fee, drivers),
+        ("fee due on a plus_x policy", "add_fee",
+         {**new_fee, "amount_percentage": 0.01, "payment_due_date_policy": plus_x},
+         {"payment_due_date_offset_days": "payment_due_date_offset_days"}),
+        ("fee settled on a plus_x policy", "add_fee",
+         {**new_fee, "amount_percentage": 0.01, "settlement_value_date_policy": plus_x},
+         {"settlement_value_date_offset_days": "settlement_value_date_offset_days"}),
+        ("demand without a driver", "add_settlement_demand", new_demand, drivers),
+        ("demand issued on a plus_x policy", "add_settlement_demand",
+         {**new_demand, "amount_percentage": 1.0, "invoice_issue_date_policy": plus_x},
+         {"invoice_issue_date_offset_days": "invoice_issue_date_offset_days"}),
+        ("penalty without an id", "add_non_payment_step", step, {"penalty_fee_id": "penalty_fee_id"}),
+        ("penalty without an amount", "add_non_payment_step", penalty,
+         {"amount_percentage": "amount_percentage", "fixed_amount": "fixed_amount"}),
+        ("recurring penalty without its recurrence", "add_non_payment_step",
+         {**penalty, "amount_percentage": 0.1, "continue_while_unpaid": True},
+         {"recurrence_date_policy": "recurrence_date_policy", "recurrence_anchor": "recurrence_anchor"}),
+        ("step on a plus_x policy", "add_non_payment_step",
+         {**step, "event_type": "warning", "date_policy": plus_x}, {"date_offset_days": "date_offset_days"}),
+    ]
+
+
+@pytest.mark.parametrize("case", _refusal_cases(), ids=lambda case: case[0])
+def test_a_field_an_operation_refuses_a_call_for_lacking_is_marked_in_the_catalog(case):
+    """Spec 97 §Editor UI: required fields are marked before the author
+    submits. Each call is refused for fields it lacks; each such field
+    carries a mark that applies to the arguments as they were submitted."""
+    _, operation, args, fields = case
+    with pytest.raises(OperationError) as caught:
+        registry.run_batch(world(DEFAULT_WORLD), [{"op": operation, "args": args}])
+    refusal = caught.value
+    assert refusal.reason in ("missing_required_field", "missing_companion"), refusal.message
+    assert sorted(refusal.details["missing"]) == sorted(fields), refusal.message
+    for field, path in fields.items():
+        assert required_mark(operation, path, args) in ("x-required", "x-any-of"), (field, path)
+
+
+def test_an_update_marks_no_field_as_required_by_another_field_of_the_call():
+    """What an entity already holds counts on an update (an offset, a driver,
+    its class), so the operation refuses only what the result lacks: its
+    top-level arguments carry no `x-required` and no at-least-one-of."""
+    for entry in registry.catalog():
+        name = entry["name"]
+        if entry["kit"] or not (name.startswith("update_") or name.startswith("set_")):
+            continue
+        marked = [key for key, schema in entry["arguments"]["properties"].items() if "x-required" in schema]
+        assert marked == [] and "x-any-of" not in entry["arguments"], name
+
+
+# ------------------------------------ roles of a new product; rules and rows that exist
+
+
+def test_a_role_of_a_product_the_call_creates_offers_only_the_keys_typed():
+    index = catalog_refs.reference_index(world(DEFAULT_WORLD))
+    assert index["role"]
+    for operation, prefix in (("create_product", ""), ("create_vendor", "product.")):
+        for path in ("default_product_role", "claims[].custodian_role",
+                     "settlement_claim_ref.custodian_role", "fee_claim_ref.custodian_role"):
+            node = next(n for n in catalog_nodes() if (n.operation, n.path) == (operation, prefix + path))
+            mark = node.schema["x-ref"]
+            assert mark == {"kind": "role", "keys_of": "entity_roles", "product": "product_id"}
+            # Both names are arguments of the product being created.
+            assert resolve(node.frames, "entity_roles")["propertyNames"]["x-new-id"] == "role"
+            assert resolve(node.frames, "product_id")["x-new-id"] == "product"
+            # No role of the draft is offered, before or after the new id is typed.
+            assert offered(index, mark, {}) == []
+            assert offered(index, mark, {"product": "zz_new_product"}) == []
+            assert offered(index, mark, {"product": "zz_new_product"},
+                           typed_keys=("custodian", "self")) == ["custodian", "self"]
+
+
+def test_pickers_of_an_existing_rule_or_row_offer_only_those():
+    doc = world(DEFAULT_WORLD)
+    index = catalog_refs.reference_index(doc)
+    profiles = {p["pipeline_profile_id"]: p for p in doc["pipeline"]["pipeline_profiles"]}
+    products = {p["product_id"]: p for v in doc["world"]["vendor_agents"] for p in v["products"]}
+
+    # A rule is one of the addressed profile, of the kind the operation changes.
+    for kind, list_key, operations in (
+            ("posting_rule", "posting_rules", ("update_posting_rule", "delete_posting_rule")),
+            ("asset_transfer", "asset_transfer_rules", ("update_asset_transfer", "delete_asset_transfer"))):
+        for operation in operations:
+            mark = _argument(operation, "trigger_id")["x-ref"]
+            assert mark == {"kind": kind, "profile": "pipeline_profile_id"}
+            for profile_id, profile in profiles.items():
+                triggers = list(dict.fromkeys(rule["trigger_id"] for rule in profile.get(list_key) or []))
+                assert offered(index, mark, {"profile": profile_id}) == triggers, (operation, profile_id)
+    # A new trigger is still any trigger of the document.
+    assert _argument("update_posting_rule", "new_trigger_id")["x-ref"] == {"kind": "trigger"}
+
+    # An opening row to remove is one the product authors.
+    mark = _argument("clear_container_opening", "container_ref")["x-ref"]
+    assert mark == {"kind": "container", "where": {"has_opening": True},
+                    "opening_products": "product_id", "product": "product_id"}
+    opened = {pid: [row["container_ref"] for row in
+                    (p.get("pipeline_role_bindings") or {}).get("value_container_balances") or []]
+              for pid, p in products.items()}
+    assert any(opened.values()) and not all(opened.values())
+    for product_id, refs in opened.items():
+        assert offered(index, mark, {"product": product_id, "opening_products": product_id}) == refs
+    for entry in index["container"]:
+        assert entry["has_opening"] == bool(entry["opening_products"])
+        assert set(entry["opening_products"]) <= set(entry["product"])
+
+    # A claim opening row to remove is one a custodian authors for the holder.
+    mark = _argument("clear_deposit_opening", "claim_ref")["x-ref"]
+    assert mark == {"kind": "claim", "where": {"has_opening": True}, "holder": "holder_id"}
+    rows = [(row["holder_id"], row["claim_ref"]) for p in products.values()
+            for row in p.get("deposit_opening_balances") or []]
+    assert rows
+    for holder in {holder for holder, _ in rows}:
+        assert offered(index, mark, {"holder": holder}) == [c for h, c in rows if h == holder]
+    assert {(e["holder"], e["id"]) for e in index["claim"] if e["has_opening"]} == set(rows)
+
+    # A ledger map is added to a ledger that has none and changed where one is.
+    fixture = world(FIXTURE_WORLD)
+    fixture_index = catalog_refs.reference_index(fixture)
+    for profile in fixture["pipeline"]["pipeline_profiles"]:
+        mapped = [row["ledger_ref"] for row in profile.get("ledger_value_container_map") or []]
+        ledgers = [row["ledger_ref"] for row in profile.get("ledger_construction") or []]
+        scope = {"profile": profile["pipeline_profile_id"]}
+        assert offered(fixture_index, _argument("update_ledger_map", "ledger_ref")["x-ref"], scope) == [
+            ref for ref in ledgers if ref in mapped]
+        assert offered(fixture_index, _argument("delete_ledger_map", "ledger_ref")["x-ref"], scope) == [
+            ref for ref in ledgers if ref in mapped]
+        assert offered(fixture_index, _argument("add_ledger_map", "ledger_ref")["x-ref"], scope) == [
+            ref for ref in ledgers if ref not in mapped]
+    assert any(entry["mapped"] for entry in fixture_index["ledger"])

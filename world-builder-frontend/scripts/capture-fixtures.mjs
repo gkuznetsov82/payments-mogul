@@ -1,7 +1,13 @@
 // Capture the service answers the frontend tests replay:
 //
-//   src/__tests__/fixtures/kitCatalog.json       the kits of GET /session/{id}/operations
+//   src/__tests__/fixtures/kitCatalog.json       the catalog of GET /session/{id}/operations:
+//                                                the kits, the operations, the groups and the
+//                                                helpers (unused ids, `references` for the pickers)
 //   src/__tests__/fixtures/inspectCaptured.json  answers of GET /session/{id}/inspect
+//   src/__tests__/fixtures/kitRefusals.json      refusals of POST /session/{id}/preview that ask
+//                                                the author for an argument of a kit: one that
+//                                                lists candidates, one that names missing money
+//                                                facts
 //
 // Start the World Builder service from the repository root, with its drafts
 // directory somewhere disposable, then run this file with Node 18 or later
@@ -43,6 +49,7 @@ const TEMPLATE_ARG = positional[1] ?? null;
 const FIXTURES = resolve(dirname(fileURLToPath(import.meta.url)), "..", "src", "__tests__", "fixtures");
 const KIT_FILE = resolve(FIXTURES, "kitCatalog.json");
 const INSPECT_FILE = resolve(FIXTURES, "inspectCaptured.json");
+const REFUSAL_FILE = resolve(FIXTURES, "kitRefusals.json");
 
 async function call(method, path, body) {
   const res = await fetch(BASE + path, {
@@ -134,7 +141,15 @@ async function capture(template) {
       200,
       "GET /session/{id}/operations",
     );
-    kits = { status: catalog.status, kits: catalog.body.kits };
+    // The whole catalog: the generated forms are tested against every
+    // operation and kit, with the pickers reading `helpers.references`.
+    kits = {
+      status: catalog.status,
+      kits: catalog.body.kits,
+      operations: catalog.body.operations,
+      groups: catalog.body.groups,
+      helpers: catalog.body.helpers,
+    };
 
     const nodes = analysisNodes(opened.analysis);
     const shaped = (kit) => (payload) => payload.shape?.kit === kit;
@@ -188,7 +203,120 @@ async function capture(template) {
   } finally {
     await close(broken.session_id);
   }
-  return { kits, inspectEntries };
+  return { kits, inspectEntries, refusals: await captureRefusals(template, kits) };
+}
+
+/** A preview as a fixture entry: the batch, and the answer as it came. */
+async function preview(sessionId, operations) {
+  const answer = await call("POST", `/session/${sessionId}/preview`, { operations });
+  return { request: "POST /session/{id}/preview", operations, status: answer.status, body: answer.body };
+}
+
+/** The refusals a kit form takes back (spec 97 §Fitting kits to existing
+ *  routes, §Kits): a prepaid issuer kit on a draft whose instruments bind one
+ *  role routes read to two different products, and the same kit without its
+ *  money facts. The parties are read from `helpers.references`, not named. */
+async function captureRefusals(template, catalog) {
+  const references = catalog.helpers.references ?? {};
+  const instruments = (references.product ?? []).filter((p) => p.instrument === true);
+  // The roles existing routes read from the instrument.
+  const readRoles = new Set(
+    (references.outgoing_intent ?? [])
+      .map((entry) => String(entry.destination_role ?? ""))
+      .filter((role) => role.startsWith("ctx.instrument."))
+      .map((role) => role.slice("ctx.instrument.".length)),
+  );
+  const bound = (product, role) =>
+    (references.role ?? []).find((r) => r.product === product && r.id === role)?.selector ?? null;
+  const [first, second] = instruments;
+  const role = first && second
+    ? [...readRoles].find((name) => bound(first.id, name)?.product_id && bound(second.id, name)?.product_id)
+    : undefined;
+  if (!role) throw new Error("the template has no two instruments that bind a role its routes read; give another template");
+  const current = bound(first.id, role).product_id;
+  const other = (references.product ?? []).find(
+    (p) => p.id !== current && p.product_class === (references.product ?? []).find((q) => q.id === current)?.product_class,
+  );
+  const custodian = (references.product ?? []).find((p) => p.product_class === "CustodianProduct");
+  const rail = bound(first.id, "funding_rail_product");
+  if (!other || !custodian || !rail?.product_id) {
+    throw new Error("the template lacks a second product of the role's class, a custodian or a funding rail");
+  }
+  const ids = catalog.helpers.suggested_ids;
+  const issuer = {
+    vendor_id: ids.vendor_id,
+    product_id: ids.product_id,
+    pipeline_profile_id: ids.pipeline_profile_id,
+    funding_rail_product: { product_id: rail.product_id },
+    correspondent_product: { product_id: custodian.id },
+  };
+  const openings = {
+    customer_funds_cash_opening_amount: 0,
+    settlement_claim_opening_amount: 0,
+    fee_claim_opening_amount: 0,
+  };
+
+  const opened = expectStatus(
+    await call("POST", "/session/open", { template }),
+    200,
+    `POST /session/open (template ${template})`,
+  ).body;
+  const sessionId = opened.session_id;
+  try {
+    // The second instrument binds the role to another product: two answers.
+    const rebind = expectStatus(
+      await call("POST", `/session/${sessionId}/preview`, {
+        operations: [{
+          op: "set_role_binding",
+          args: { product_id: second.id, role, selector: { agent_id: other.vendor, product_id: other.id } },
+        }],
+      }),
+      200,
+      "previewing the second binding of the role",
+    ).body;
+    expectStatus(
+      await call("POST", `/session/${sessionId}/apply`, { preview_id: rebind.preview_id }),
+      200,
+      "applying the second binding of the role",
+    );
+    const candidates = expectEntry(
+      await preview(sessionId, [{ op: "kit_prepaid_issuer", args: { ...issuer, ...openings } }]),
+      422,
+      "a prepaid issuer kit with two candidate selectors for a role",
+    );
+    const listed = candidates.body?.refusal?.details?.candidates?.[`instrument_roles.${role}`];
+    if (candidates.body?.refusal?.reason !== "missing_argument" || !Array.isArray(listed) || listed.length < 2) {
+      throw new Error(`the kit did not ask to choose a selector for '${role}': ${JSON.stringify(candidates.body).slice(0, 400)}`);
+    }
+    const chosen = { ...issuer, ...openings, instrument_roles: { [role]: listed[0] } };
+    // With the author's choice the same kit previews.
+    const accepted = expectStatus(
+      await call("POST", `/session/${sessionId}/preview`, {
+        operations: [{ op: "kit_prepaid_issuer", args: chosen }],
+      }),
+      200,
+      "the kit with the chosen selector",
+    ).body;
+    const moneyFacts = expectEntry(
+      await preview(sessionId, [{
+        op: "kit_prepaid_issuer",
+        args: { ...issuer, instrument_roles: { [role]: listed[0] } },
+      }]),
+      422,
+      "a prepaid issuer kit without its openings",
+    );
+    if (moneyFacts.body?.refusal?.reason !== "missing_money_fact") {
+      throw new Error(`the kit did not name its missing money facts: ${JSON.stringify(moneyFacts.body).slice(0, 400)}`);
+    }
+    return {
+      role,
+      candidates,
+      chosen: { operations: [{ op: "kit_prepaid_issuer", args: chosen }], status: 200, valid: accepted.valid },
+      money_facts: moneyFacts,
+    };
+  } finally {
+    await close(sessionId);
+  }
 }
 
 function expectEntry(entry, status, what) {
@@ -251,18 +379,31 @@ async function readCommitted(file) {
 
 const committedKits = await readCommitted(KIT_FILE);
 const committedInspect = await readCommitted(INSPECT_FILE);
+const committedRefusals = await readCommitted(REFUSAL_FILE);
 const template = await chooseTemplate(committedInspect ?? committedKits);
-const { kits, inspectEntries } = await capture(template);
+const { kits, inspectEntries, refusals } = await capture(template);
 const when = new Date().toISOString();
 const how =
   "Regenerate with `node world-builder-frontend/scripts/capture-fixtures.mjs`; do not edit by hand.";
 const kitFixture = {
   _note:
-    "The kits of GET /session/{id}/operations (the 'kits' list of the catalog), captured from the running " +
+    "The catalog of GET /session/{id}/operations ('kits', 'operations', 'groups', 'helpers' with " +
+    "'references'), captured from the running " +
     `service (engine.world_builder.service) on a session opened from the template '_template'. ${how}`,
   _template: template,
   _captured_at: when,
   ...kits,
+};
+const refusalFixture = {
+  _note:
+    "Refusals of POST /session/{id}/preview that ask the author for an argument of a kit, captured from the " +
+    "running service (engine.world_builder.service) on a session opened from the template '_template' in " +
+    "which a second instrument was given another product for the role 'role': 'candidates' lists the " +
+    "selectors to choose from, 'chosen' is the batch that previews once one is chosen, 'money_facts' names " +
+    `the openings that were not given. ${how}`,
+  _template: template,
+  _captured_at: when,
+  ...refusals,
 };
 const inspectFixture = {
   _note:
@@ -280,6 +421,7 @@ if (CHECK) {
   for (const [name, committed, live] of [
     ["kitCatalog.json", committedKits, kitFixture],
     ["inspectCaptured.json", committedInspect, inspectFixture],
+    ["kitRefusals.json", committedRefusals, refusalFixture],
   ]) {
     const found = committed === null ? ["the committed file is missing or is not JSON"] : differences(comparable(committed), comparable(live));
     if (found.length === 0) {
@@ -295,6 +437,8 @@ if (CHECK) {
 
 await writeFile(KIT_FILE, fixtureText(kitFixture));
 await writeFile(INSPECT_FILE, fixtureText(inspectFixture));
+await writeFile(REFUSAL_FILE, fixtureText(refusalFixture));
 console.log(`captured from ${BASE}, template '${template}', at ${when}`);
-console.log(`  ${KIT_FILE}: ${kits.kits.length} kits`);
+console.log(`  ${KIT_FILE}: ${kits.kits.length} kits, ${kits.operations.length} operations`);
 console.log(`  ${INSPECT_FILE}: ${Object.keys(inspectEntries).join(", ")}`);
+console.log(`  ${REFUSAL_FILE}: ${Object.keys(refusals).join(", ")}`);

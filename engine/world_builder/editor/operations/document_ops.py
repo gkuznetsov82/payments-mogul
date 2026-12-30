@@ -26,8 +26,8 @@ from typing import Any
 from engine.world_builder.editor import document as d
 from engine.world_builder.editor.errors import OperationError
 from engine.world_builder.editor.registry import (
-    BOOLEAN, INTEGER, STRING, OpContext, array_of, choice, described, enum, mapping_of, operation,
-    option,
+    BOOLEAN, INTEGER, STRING, OpContext, any_of, array_of, choice, described, enum, mapping_of,
+    operation, option,
 )
 
 _ROUNDING_MODES = ("half_up", "half_even", "down", "up", "floor", "ceiling")
@@ -179,7 +179,10 @@ def set_control_defaults(ctx: OpContext, args: dict[str, Any]) -> None:
     group="document",
     summary="Set money.default_currency, amount_rounding_mode and enforce_money_object.",
     params={
-        "default_currency": described(STRING, "ISO 4217 alpha-3 code"),
+        "default_currency": described(
+            STRING,
+            "money.default_currency: ISO 4217 alpha-3 code. Required while the document has no "
+            "money section yet"),
         "amount_rounding_mode": enum(_ROUNDING_MODES, "money.amount_rounding_mode"),
         "enforce_money_object": described(BOOLEAN, "money.enforce_money_object"),
         "remove": described(BOOLEAN, "true removes the money section"),
@@ -248,7 +251,10 @@ def _check_money_not_needed(doc: dict[str, Any]) -> None:
     group="document",
     summary="Set the currency catalog source: local file path and format, and the local-overrides flag.",
     params={
-        "path": described(STRING, "currency_catalog.local_file.path"),
+        "path": described(
+            STRING,
+            "currency_catalog.local_file.path. Required while the document has no "
+            "currency_catalog section yet"),
         "format": enum(("yaml", "json"), "currency_catalog.local_file.format"),
         "allow_local_overrides": described(BOOLEAN, "currency_catalog.allow_local_overrides"),
         "remove": described(BOOLEAN, "true removes the currency_catalog section"),
@@ -287,6 +293,7 @@ _FX_LOCAL_FILE = {
 #: One `fx.frankfurter_sources[]` entry (config model `FrankfurterSourceConfig`).
 _FRANKFURTER_SOURCE = {
     "type": "object",
+    "description": "One Frankfurter source",
     "properties": {
         "source_id": described(STRING, "The id fx.source_refs names the source by"),
         "enabled": described(BOOLEAN, "fx.frankfurter_sources[].enabled"),
@@ -301,6 +308,10 @@ _FRANKFURTER_SOURCE = {
     },
     "required": ["source_id", "base_country"],
     "additionalProperties": False,
+    # The loader reports a source with neither (E_FRANKFURTER_PROVIDER_UNRESOLVED).
+    "x-any-of": [any_of(
+        "country_provider_map", "default_provider",
+        text="A Frankfurter source needs a country_provider_map or a default_provider")],
 }
 
 
@@ -310,7 +321,8 @@ _FRANKFURTER_SOURCE = {
     summary="Set fx: source_policy, the local file source, Frankfurter sources and source_refs.",
     params={
         "source_policy": enum(
-            ("local_only", "frankfurter_only", "local_override_then_frankfurter"), "fx.source_policy"),
+            ("local_only", "frankfurter_only", "local_override_then_frankfurter"),
+            "fx.source_policy. Required while the document has no fx section yet"),
         "local_file": described(_FX_LOCAL_FILE, "fx.sources.local_file (replaces the current one)"),
         "clear_local_file": described(BOOLEAN, "true removes fx.sources.local_file"),
         "frankfurter_sources": array_of(

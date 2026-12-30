@@ -12,6 +12,11 @@ the catalog operations that repair it. These tests hold that:
   beside the world without the second product;
 - banking the first Pop with `bind_pop_custodian`, and unbanking the last,
   each offer the debtor fix that makes the document valid;
+- a vendor or a product the batch renames is the same vendor and the same
+  product: the fix is offered under the ids the batch leaves;
+- a side written as `ctx.instrument.<role>` is pointed at a role of the
+  instruments that names the product, and the text names a side that gets
+  no fix;
 - the limits of the table: no fix when the vendor already owned several
   products, none for a side whose product cannot be told on every product
   that binds the profile, none on an unrelated edit, none for another cause
@@ -39,6 +44,7 @@ from engine.simulation.engine import SimulationEngine
 from engine.world_builder.editor import companion_fixes as cf
 from engine.world_builder.editor import document as d
 from engine.world_builder.editor import registry
+from engine.world_builder.editor import session as session_mod
 from engine.world_builder.editor.session import EditorSession, SessionStore, store
 from engine.world_builder.service import app
 from engine.world_builder.validation import validate_yaml_string
@@ -443,6 +449,386 @@ def test_a_side_whose_product_cannot_be_told_on_every_binding_product_gets_no_fi
                     "fee_issuer_cardholder_2pct")["payer_role"] == "cardholder_counterparty"
 
 
+# ------------------------------------- a rename in the same batch (row 1)
+
+SCHEME_PROFILE, SCHEME_FEE = "scheme_access_pipeline", "fee_scheme_access"
+ISSUER_SIDES = [
+    ("set_fee_parties", "fee_id", "fee_issuer_cardholder_2pct", "payer_role"),
+    ("set_demand_parties", "settlement_demand_id", "sd_load_rail_to_issuer", "creditor_role"),
+    ("set_demand_parties", "settlement_demand_id", "sd_withdraw_issuer_to_rail", "debtor_role"),
+]
+
+
+def issuer_sides(role: str = "product_role") -> list[dict[str, Any]]:
+    """The three sides of the issuer profile that name the issuer alone, set
+    to a role."""
+    return [op(name, pipeline_profile_id=CARD_PROFILE, **{id_field: contract_id, side: role})
+            for name, id_field, contract_id, side in ISSUER_SIDES]
+
+
+def rename_vendor(new_id: str, vendor_id: str = ISSUER_V) -> dict[str, Any]:
+    return op("rename_vendor", vendor_id=vendor_id, new_vendor_id=new_id)
+
+
+def rename_product(new_id: str, product_id: str = ISSUER_P) -> dict[str, Any]:
+    return op("rename_product", product_id=product_id, new_product_id=new_id)
+
+
+RENAMED = {
+    "vendor_then_product_added": (
+        [rename_vendor("vendor_a2"), *second_product("vendor_a2")], "vendor_a2", ISSUER_P),
+    "product_added_then_vendor": (
+        [*second_product(ISSUER_V), rename_vendor("vendor_a2")], "vendor_a2", ISSUER_P),
+    "original_product": (
+        [rename_product("prod_pa"), *second_product(ISSUER_V)], ISSUER_V, "prod_pa"),
+    "original_product_twice": (
+        [rename_product("prod_pa"), *second_product(ISSUER_V), rename_product("prod_pb", "prod_pa")],
+        ISSUER_V, "prod_pb"),
+    "product_and_vendor": (
+        [*second_product(ISSUER_V), rename_product("prod_pa"), rename_vendor("vendor_a2")],
+        "vendor_a2", "prod_pa"),
+    "the_added_product": (
+        [*second_product(ISSUER_V), rename_product("prod_second_renamed", SECOND_P)], ISSUER_V, ISSUER_P),
+}
+
+
+@pytest.mark.parametrize("name", sorted(RENAMED))
+def test_a_vendor_or_product_renamed_in_the_same_batch_still_gets_the_party_fix(sessions, name):
+    batch, vendor_now, product_now = RENAMED[name]
+    session = sessions.open(template=DEFAULT)
+    body = session.preview(batch)
+    assert codes(body) == [PARTY_MISSING]
+    fix = offered(body, PARTY_MISSING)
+    # The fix names the vendor and its original product by the ids the batch leaves.
+    assert fix["fix_id"] == f"{PARTY_MISSING}:{vendor_now}"
+    assert f"product '{product_now}' of vendor '{vendor_now}'" in fix["text"]
+    assert fix["operations"] == issuer_sides()
+
+    fixed = accept(session, batch, fix)
+    text = fixed["document"]["yaml_text"]
+    for role in ("product_role",):
+        assert resolved_product(text, product_now, role) == product_now
+        assert resolved_product(text, OTHER_ISSUER_P, role) == OTHER_ISSUER_P
+    assert roles(fixed["document"]["parsed"], product_now)["self_agent"] == {"agent_id": vendor_now}
+
+
+def test_the_rename_record_of_the_batch_is_what_matches_the_vendor_before(sessions):
+    """The finder knows a vendor of the session document by the id it has
+    after the batch only through the record the session hands it."""
+    session = sessions.open(template=DEFAULT)
+    batch = [rename_vendor("vendor_a2"), rename_product("prod_pa"), *second_product("vendor_a2")]
+    ctx = registry.run_batch(session.doc, batch)
+    report = validate_yaml_string(d.dump_yaml(ctx.doc)).to_dict()
+    assert [e["code"] for e in report["errors"]] == [PARTY_MISSING]
+
+    renames = session_mod._batch_renames(ctx)
+    assert renames.product(ISSUER_P, ISSUER_V) == ("vendor_a2", "prod_pa")
+    assert renames.product(OTHER_ISSUER_P, OTHER_ISSUER_V) == (OTHER_ISSUER_V, OTHER_ISSUER_P)
+    assert cf.companion_fixes(session.doc, ctx.doc, report) == []
+    (fix,) = cf.companion_fixes(session.doc, ctx.doc, report, renames)
+    assert fix["fix_id"] == f"{PARTY_MISSING}:vendor_a2" and fix["operations"] == issuer_sides()
+    assert session.preview(batch)["companion_fixes"] == [fix]
+
+    # A batch that renames nothing has no record, and needs none.
+    plain = registry.run_batch(session.doc, second_product(ISSUER_V))
+    assert session_mod._batch_renames(plain) is None
+    assert session_mod._batch_renames(registry.run_batch(session.doc, [op("set_scenario", seed=7)])) is None
+
+
+def test_a_rename_of_another_vendor_in_the_batch_changes_nothing_of_the_fix(sessions):
+    session = sessions.open(template=DEFAULT)
+    plain = offered(session.preview(second_product(ISSUER_V)), PARTY_MISSING)
+    batch = [rename_vendor("vendor_b2", OTHER_ISSUER_V), rename_product("prod_pb", OTHER_ISSUER_P),
+             *second_product(ISSUER_V)]
+    fix = offered(session.preview(batch), PARTY_MISSING)
+    assert fix == plain
+    text = accept(session, batch, fix)["document"]["yaml_text"]
+    assert resolved_product(text, ISSUER_P, "product_role") == ISSUER_P
+    assert resolved_product(text, "prod_pb", "product_role") == "prod_pb"
+
+
+def test_no_fix_for_a_renamed_vendor_that_already_owned_several_products(sessions):
+    session = sessions.open(template=DEFAULT)
+    grown = session.preview(second_product(ISSUER_V))
+    session.apply(grown["preview_id"])       # a draft may be invalid
+    third = session.preview([rename_vendor("vendor_a2"), *second_product("vendor_a2", "prod_alpha_third")])
+    assert codes(third) == [PARTY_MISSING]
+    assert third["companion_fixes"] == []
+    # A rename alone adds no product: nothing is offered.
+    session = sessions.open(template=DEFAULT)
+    body = session.preview([rename_vendor("vendor_a2"), rename_product("prod_pa")])
+    assert body["valid"] is True and body["companion_fixes"] == []
+
+
+async def test_after_the_fix_the_renamed_original_product_pays_and_receives_as_before(sessions):
+    """The world with the rename, the second product and the fix, beside the
+    world with the rename alone, in the unchanged simulation."""
+    session = sessions.open(template=DEFAULT)
+    renames = [rename_vendor("vendor_a2"), rename_product("prod_pa")]
+    base = session.preview(renames)
+    assert base["valid"] is True
+    batch = [*second_product(ISSUER_V), *renames]
+    fixed = accept(session, batch, offered(session.preview(batch), PARTY_MISSING))
+
+    ticks = 20
+    plain = await run_ticks(base["document"]["yaml_text"], ticks)
+    edited = await run_ticks(fixed["document"]["yaml_text"], ticks)
+    for name in ("invoice_transaction_event", "settlement_resolution_event", "value_transfer_event"):
+        assert of(edited, name) == of(plain, name), name
+    invoices = of(edited, "invoice_transaction_event")
+    paid = {r["invoice_id"] for r in of(edited, "settlement_resolution_event")
+            if r["final_status"] == "paid"}
+    received = [i for i in invoices if i.get("settlement_demand_id") == "sd_load_rail_to_issuer"
+                and i["creditor_agent_id"] == "vendor_a2"]
+    assert received and all(i["creditor_product_id"] == "prod_pa" and i["invoice_id"] in paid
+                            for i in received)
+    assert not [i for i in invoices if SECOND_P in (i["creditor_product_id"], i["debtor_product_id"])]
+
+
+def test_a_rename_record_that_cannot_be_read_gives_no_fix_and_does_not_raise(sessions):
+    session = sessions.open(template=DEFAULT)
+    after = registry.run_batch(session.doc, second_product(ISSUER_V)).doc
+    report = {"valid": False, "errors": [{"code": PARTY_MISSING}]}
+
+    class Broken:
+        def product(self, product_id, vendor_id=None):
+            raise RuntimeError("no record")
+
+    class Junk:
+        def product(self, product_id, vendor_id=None):
+            return ["not", "an id"], {"nor": "this"}
+
+    for renames in (Broken(), Junk(), object(), "text", 7):
+        assert cf.companion_fixes(session.doc, after, report, renames) == []
+
+
+# ------------------------------ a side read through the instrument (row 1)
+
+
+def through_instrument(role: str) -> str:
+    return f"ctx.instrument.{role}"
+
+
+def scheme_fee_parties(**sides: Any) -> dict[str, Any]:
+    return op("set_fee_parties", pipeline_profile_id=SCHEME_PROFILE, fee_id=SCHEME_FEE, **sides)
+
+
+def started(sessions, *setup: dict[str, Any]) -> EditorSession:
+    """The default world with a valid setup batch applied."""
+    session = sessions.open(template=DEFAULT)
+    body = session.preview(list(setup))
+    assert body["valid"] is True and body["companion_fixes"] == [], codes(body)
+    session.apply(body["preview_id"])
+    return session
+
+
+def test_a_side_read_through_the_instrument_is_pointed_at_a_role_of_the_instruments(sessions):
+    """The scheme fee is paid by `ctx.instrument.self_agent`, which both
+    issuers bind to their vendor alone. Both already bind `product_role` to
+    their own product, so the side is read through that role instead."""
+    session = started(sessions, scheme_fee_parties(payer_role=through_instrument("self_agent")))
+    before = copy.deepcopy(session.doc)
+    batch = second_product(ISSUER_V)
+
+    body = session.preview(batch)
+    assert codes(body) == [PARTY_MISSING]
+    fix = offered(body, PARTY_MISSING)
+    assert fix["fix_id"] == f"{PARTY_MISSING}:{ISSUER_V}"
+    assert fix["operations"] == [
+        scheme_fee_parties(payer_role=through_instrument("product_role")), *issuer_sides()]
+    assert "'ctx.instrument.product_role'" in fix["text"]
+    assert f"fee '{SCHEME_FEE}' payer_role of profile '{SCHEME_PROFILE}'" in fix["text"]
+    assert "no fix is offered" not in fix["text"]
+
+    fixed = accept(session, batch, fix)
+    doc = fixed["document"]["parsed"]
+    assert contract(doc, SCHEME_PROFILE, SCHEME_FEE)["payer_role"] == "ctx.instrument.product_role"
+    # No binding changed: the role the side read before stays as it was.
+    for issuer_p in (ISSUER_P, OTHER_ISSUER_P):
+        assert roles(doc, issuer_p) == roles(before, issuer_p)
+
+
+async def test_after_the_fix_the_fee_read_through_the_instrument_is_paid_by_the_original_product(sessions):
+    """Twenty ticks of the fixed world beside the world without the second
+    product: the scheme fee is invoiced to and paid by the original product
+    of the issuer that grew, and by the other issuer's own product. The fee
+    is invoiced on the first day of the next month and due five days later,
+    so the world starts late in a month and the run goes past both days."""
+    session = started(sessions, op("set_scenario", start_date="2026-01-20"),
+                      scheme_fee_parties(payer_role=through_instrument("self_agent")))
+    batch = second_product(ISSUER_V)
+    fixed = accept(session, batch, offered(session.preview(batch), PARTY_MISSING))
+
+    ticks = 20
+    plain = await run_ticks(session.yaml_text, ticks)
+    edited = await run_ticks(fixed["document"]["yaml_text"], ticks)
+    for name in ("invoice_transaction_event", "settlement_resolution_event", "value_transfer_event"):
+        assert of(edited, name) == of(plain, name), name
+    assert of(edited, "operator_message_event") == []
+
+    accrued = [f for f in of(edited, "fee_accrual_event") if f["fee_id"] == SCHEME_FEE]
+    assert {f["payer_role"] for f in accrued} == {"ctx.instrument.product_role"}
+    assert {(f["payer_agent_id"], f["payer_product_id"]) for f in accrued} == {
+        (ISSUER_V, ISSUER_P), (OTHER_ISSUER_V, OTHER_ISSUER_P)}
+
+    invoices = [i for i in of(edited, "invoice_transaction_event") if i.get("fee_id") == SCHEME_FEE]
+    paid = {r["invoice_id"] for r in of(edited, "settlement_resolution_event")
+            if r["final_status"] == "paid"}
+    for issuer_v, issuer_p in ((ISSUER_V, ISSUER_P), (OTHER_ISSUER_V, OTHER_ISSUER_P)):
+        owed = [i for i in invoices if i["debtor_agent_id"] == issuer_v]
+        assert owed, issuer_v
+        assert all(i["debtor_product_id"] == issuer_p and i["invoice_id"] in paid for i in owed)
+    assert not [i for i in invoices if i["debtor_product_id"] == SECOND_P]
+
+
+def test_a_role_is_added_on_every_instrument_when_none_names_the_product(sessions):
+    """Both issuers bind `scheme_payer` to the first issuer's vendor: the
+    first issuer pays the scheme fee of either card. No role names its
+    product on both, so a new one is bound on each instrument."""
+    payer = {"agent_id": ISSUER_V}
+    session = started(
+        sessions,
+        op("set_role_binding", vendor_id=ISSUER_V, product_id=ISSUER_P, role="scheme_payer", selector=payer),
+        op("set_role_binding", vendor_id=OTHER_ISSUER_V, product_id=OTHER_ISSUER_P, role="scheme_payer",
+           selector=payer),
+        scheme_fee_parties(payer_role=through_instrument("scheme_payer")))
+    batch = second_product(ISSUER_V)
+    fix = offered(session.preview(batch), PARTY_MISSING)
+    new_role = fix["operations"][0]["args"]["role"]
+    assert new_role not in roles(session.doc, ISSUER_P) and new_role not in roles(session.doc, OTHER_ISSUER_P)
+    assert fix["operations"] == [
+        op("set_role_binding", vendor_id=ISSUER_V, product_id=ISSUER_P, role=new_role,
+           selector={"product_id": ISSUER_P}),
+        op("set_role_binding", vendor_id=OTHER_ISSUER_V, product_id=OTHER_ISSUER_P, role=new_role,
+           selector={"product_id": ISSUER_P}),
+        scheme_fee_parties(payer_role=through_instrument(new_role)),
+        *issuer_sides(),
+    ]
+    assert "every instrument that binds the role" in fix["text"]
+    doc = accept(session, batch, fix)["document"]["parsed"]
+    for issuer_p in (ISSUER_P, OTHER_ISSUER_P):
+        assert roles(doc, issuer_p)["scheme_payer"] == payer       # the original role stays
+        assert roles(doc, issuer_p)[new_role] == {"product_id": ISSUER_P}
+
+
+def test_one_new_role_serves_a_bound_side_and_a_side_read_through_the_instrument(sessions):
+    """The same role read on the same two products, once as a bound role of
+    the card profile and once through the instrument: one new role is bound,
+    and each side is set to it in its own form."""
+    payer = {"agent_id": ISSUER_V}
+    session = started(
+        sessions,
+        op("set_role_binding", vendor_id=ISSUER_V, product_id=ISSUER_P, role="scheme_payer", selector=payer),
+        op("set_role_binding", vendor_id=OTHER_ISSUER_V, product_id=OTHER_ISSUER_P, role="scheme_payer",
+           selector=payer),
+        scheme_fee_parties(payer_role=through_instrument("scheme_payer")),
+        op("set_fee_parties", pipeline_profile_id=CARD_PROFILE, fee_id="fee_issuer_cardholder_2pct",
+           payer_role="scheme_payer"))
+    batch = second_product(ISSUER_V)
+    fix = offered(session.preview(batch), PARTY_MISSING)
+    bound = [o for o in fix["operations"] if o["op"] == "set_role_binding"]
+    assert [(o["args"]["product_id"], o["args"]["selector"]) for o in bound] == [
+        (ISSUER_P, {"product_id": ISSUER_P}), (OTHER_ISSUER_P, {"product_id": ISSUER_P})]
+    (new_role,) = {o["args"]["role"] for o in bound}
+    sides = {(o["args"]["pipeline_profile_id"], o["args"].get("fee_id")): o["args"].get("payer_role")
+             for o in fix["operations"] if o["op"] == "set_fee_parties"}
+    assert sides == {(SCHEME_PROFILE, SCHEME_FEE): through_instrument(new_role),
+                     (CARD_PROFILE, "fee_issuer_cardholder_2pct"): new_role}
+    accept(session, batch, fix)
+
+
+def test_a_side_read_through_the_instrument_that_cannot_be_told_is_named_as_not_fixed(sessions):
+    """On the other issuer the role names the Pop, which owns no product: no
+    role name can name the right product on both instruments."""
+    session = started(
+        sessions,
+        op("set_role_binding", vendor_id=ISSUER_V, product_id=ISSUER_P, role="fee_party",
+           selector={"agent_id": ISSUER_V}),
+        op("set_role_binding", vendor_id=OTHER_ISSUER_V, product_id=OTHER_ISSUER_P, role="fee_party",
+           selector={"agent_id": POP}),
+        scheme_fee_parties(payer_role=through_instrument("fee_party")))
+    batch = second_product(ISSUER_V)
+    fix = offered(session.preview(batch), PARTY_MISSING)
+    # The sides of the issuer profile are repaired; the scheme fee is not touched.
+    assert fix["operations"] == issuer_sides()
+    not_fixed = fix["text"].split("no fix is offered")[1]
+    assert f"fee '{SCHEME_FEE}' payer_role of profile '{SCHEME_PROFILE}'" in not_fixed
+    assert "every instrument that binds the role" in not_fixed
+
+    body = session.preview(batch + fix["operations"])
+    assert codes(body) == [PARTY_MISSING]
+    assert SCHEME_FEE in body["validation"]["errors"][0]["message"]
+    assert body["companion_fixes"] == []
+    assert contract(body["document"]["parsed"], SCHEME_PROFILE, SCHEME_FEE)["payer_role"] == \
+        "ctx.instrument.fee_party"
+
+
+def test_a_beneficiary_and_demand_sides_read_through_the_instrument(sessions):
+    """A fee beneficiary read through the instrument keeps its role and is
+    given `beneficiary_product_role`; a demand side is set itself."""
+    session = started(
+        sessions,
+        scheme_fee_parties(beneficiary_role=through_instrument("self_agent"),
+                           clear=["beneficiary_product_role"], payer_role="self_product"),
+        op("set_demand_parties", pipeline_profile_id=SCHEME_PROFILE,
+           settlement_demand_id="sd_scheme_purchase_clearing", debtor_role=through_instrument("self_agent")),
+        op("set_demand_parties", pipeline_profile_id=SCHEME_PROFILE,
+           settlement_demand_id="sd_scheme_refund_clearing", creditor_role=through_instrument("self_agent")))
+    batch = second_product(ISSUER_V)
+    fix = offered(session.preview(batch), PARTY_MISSING)
+    named = through_instrument("product_role")
+    assert fix["operations"] == [
+        scheme_fee_parties(beneficiary_product_role=named),
+        op("set_demand_parties", pipeline_profile_id=SCHEME_PROFILE,
+           settlement_demand_id="sd_scheme_purchase_clearing", debtor_role=named),
+        op("set_demand_parties", pipeline_profile_id=SCHEME_PROFILE,
+           settlement_demand_id="sd_scheme_refund_clearing", creditor_role=named),
+        *issuer_sides(),
+    ]
+    fee = contract(accept(session, batch, fix)["document"]["parsed"], SCHEME_PROFILE, SCHEME_FEE)
+    assert fee["beneficiary_role"] == "ctx.instrument.self_agent"
+    assert fee["beneficiary_product_role"] == named
+
+
+def test_a_copy_of_the_instrument_is_named_by_itself_through_the_instrument(sessions):
+    """A product the batch adds to the same vendor: read through the
+    instrument, the reused role names the copy on the copy."""
+    session = started(sessions, scheme_fee_parties(payer_role=through_instrument("self_agent")))
+    copy_id = "prod_prepaid_alpha_copy"
+    batch = [op("clone_product", product_id=ISSUER_P, new_product_id=copy_id)]
+    fix = offered(session.preview(batch), PARTY_MISSING)
+    assert fix["operations"] == [
+        scheme_fee_parties(payer_role=through_instrument("product_role")), *issuer_sides()]
+    text = accept(session, batch, fix)["document"]["yaml_text"]
+    for target in (ISSUER_P, copy_id, OTHER_ISSUER_P):
+        assert resolved_product(text, target, "product_role") == target
+
+
+def test_a_beneficiary_read_partly_through_the_instrument_is_named_as_not_fixed(sessions):
+    """The beneficiary role is read on the scheme product and its product
+    role on the instrument: no one role names the product."""
+    scheme_v = "vendor_scheme"
+    session = started(sessions, scheme_fee_parties(
+        beneficiary_role="self_agent", beneficiary_product_role=through_instrument("self_agent")))
+    batch = second_product(scheme_v)
+    fix = offered(session.preview(batch), PARTY_MISSING)
+    assert fix["fix_id"] == f"{PARTY_MISSING}:{scheme_v}"
+    assert [o["op"] for o in fix["operations"]] == ["set_demand_parties", "set_demand_parties"]
+    assert f"fee '{SCHEME_FEE}' beneficiary_role of profile '{SCHEME_PROFILE}'" in \
+        fix["text"].split("no fix is offered")[1]
+    body = session.preview(batch + fix["operations"])
+    assert codes(body) == [PARTY_MISSING] and body["companion_fixes"] == []
+
+
+def test_another_context_reference_is_never_such_a_side(sessions):
+    """`ctx.instrument` names the instrument product itself: the shipped
+    scheme, processor and rail fees need no fix when an issuer grows."""
+    session = sessions.open(template=DEFAULT)
+    fix = offered(session.preview(second_product(ISSUER_V)), PARTY_MISSING)
+    assert {o["args"]["pipeline_profile_id"] for o in fix["operations"]} == {CARD_PROFILE}
+    assert "no fix is offered" not in fix["text"]
+
+
 # ============================================ criterion 29: the load debtor
 
 
@@ -659,7 +1045,11 @@ MALFORMED = {
                                                                  "funding_rail_product": {"product_id": ["x"]}}}},
                                                         ]}],
                                       "pops": ["x", {"pop_id": "p"}, {"own_funds": "none"},
-                                               {"own_funds": {"custodian_product": 3}}]},
+                                               {"own_funds": {"custodian_product": 3}},
+                                               {"product_links": "none"},
+                                               {"product_links": [3, None, {"vendor_id": ["w"]},
+                                                                  {"vendor_id": "w", "product_id": "r"},
+                                                                  {"vendor_id": "w", "product_id": {"p": 1}}]}]},
                             "pipeline": {"pipeline_profiles": [
                                 None, "x", {"pipeline_profile_id": 3}, {"pipeline_profile_id": ["q"]},
                                 {"pipeline_profile_id": "prof",
@@ -668,7 +1058,13 @@ MALFORMED = {
                                                            "payer_role": ["a"]},
                                      {"fee_id": "fee_funding_rail_load", "beneficiary_role": "a",
                                       "beneficiary_product_role": 5, "trigger_ids": "Load"},
-                                     {"fee_id": "g", "beneficiary_role": "c", "payer_role": "d"}]}],
+                                     {"fee_id": "g", "beneficiary_role": "c", "payer_role": "d"},
+                                     {"fee_id": "h", "beneficiary_role": "ctx.instrument.c",
+                                      "beneficiary_product_role": "ctx.instrument.", "payer_role": "ctx.instrument.d"},
+                                     {"fee_id": "i", "beneficiary_role": "a",
+                                      "beneficiary_product_role": "ctx.instrument.3", "payer_role": "ctx.instrument"},
+                                     {"fee_id": "j", "beneficiary_role": "ctx.instrument.a",
+                                      "beneficiary_product_role": "b", "payer_role": "ctx.instrument.a.b"}]}],
                                  "settlement_demand_sequences": {"not": "a list"}},
                                 {"pipeline_profile_id": "rail",
                                  "settlement_demand_sequences": [{"settlement_demands": [

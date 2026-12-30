@@ -99,6 +99,9 @@ interface AssistantEntry {
   proposals: AssistantProposal[];
   /** The preview this answer opened in the preview dialog. */
   openedPreviewId: string | null;
+  /** How many route mismatches and companion fixes that preview carries
+   *  (spec 97 §Companion fixes, Mismatch report); the dialog shows them. */
+  openedFindings: { routeMismatches: number; companionFixes: number } | null;
   /** Batches the model proposed that the editor refused, so no preview exists. */
   refusedBatches: number;
   stopped: string;
@@ -451,6 +454,12 @@ function AssistantSessionPanel({ sessionId, assistant, onProposal, onChanged }: 
           text: typeof result.reply === "string" ? result.reply : "",
           proposals,
           openedPreviewId: preview ? preview.preview_id : null,
+          openedFindings: preview
+            ? {
+                routeMismatches: (preview.route_mismatches ?? []).length,
+                companionFixes: (preview.companion_fixes ?? []).length,
+              }
+            : null,
           refusedBatches: Math.max(0, previewCalls - proposals.length),
           stopped: typeof result.stopped === "string" ? result.stopped : "completed",
         },
@@ -737,6 +746,16 @@ function AssistantSessionPanel({ sessionId, assistant, onProposal, onChanged }: 
                       const note = proposalNotes[proposal.preview_id];
                       const closed = note?.state === "applied" || note?.state === "gone";
                       const codes = [...new Set(proposal.error_codes ?? [])];
+                      const findings =
+                        proposal.preview_id === entry.openedPreviewId ? entry.openedFindings : null;
+                      const findingParts = findings
+                        ? [
+                            findings.routeMismatches > 0 &&
+                              `${findings.routeMismatches} route warning${findings.routeMismatches === 1 ? "" : "s"}`,
+                            findings.companionFixes > 0 &&
+                              `${findings.companionFixes} companion fix${findings.companionFixes === 1 ? "" : "es"}`,
+                          ].filter((part): part is string => Boolean(part))
+                        : [];
                       return (
                         <li
                           key={proposal.preview_id}
@@ -772,6 +791,18 @@ function AssistantSessionPanel({ sessionId, assistant, onProposal, onChanged }: 
                               {codes.map((code) => (
                                 <code key={code}>{code}</code>
                               ))}
+                            </p>
+                          )}
+                          {findings && findingParts.length > 0 && (
+                            <p
+                              className="wb-asst-hint"
+                              data-testid="assistant-proposal-findings"
+                              data-route-mismatches={findings.routeMismatches}
+                              data-companion-fixes={findings.companionFixes}
+                            >
+                              {findingParts.join(", ")}: Review shows{" "}
+                              {findings.routeMismatches + findings.companionFixes === 1 ? "it" : "them"}{" "}
+                              in the preview.
                             </p>
                           )}
                           {note?.message && (

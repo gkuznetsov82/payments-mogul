@@ -9,8 +9,9 @@ its kind. Every entry holds
 - `id`: the value the argument takes,
 - `label`: text to show,
 - the scope fields an `x-ref` may filter on (`vendor`, `product`, `profile`,
-  `pop`, `intent`, `holder`): an id, or the list of ids the entry belongs to
-  (an entity of a profile lists the products that bind the profile),
+  `pop`, `intent`, `holder`, `opening_products`): an id, or the list of ids
+  the entry belongs to (an entity of a profile lists the products that bind
+  the profile),
 
 and what else a picker of that kind shows.
 
@@ -316,19 +317,87 @@ def _sequence_entries(draft: _Draft, keys: tuple[str, str, str]) -> list[dict[st
     return out
 
 
-def _path_entries(draft: _Draft, list_key: str, ref_key: str) -> list[dict[str, Any]]:
-    """Containers or ledgers: a ref and a path, context-scoped when the path
-    has `{ctx.holder}`."""
-    out = []
+def _path_entries(draft: _Draft, list_key: str, ref_key: str) -> Iterator[tuple[dict[str, Any], dict[str, Any]]]:
+    """Containers or ledgers, each with its profile: a ref and a path,
+    context-scoped when the path has `{ctx.holder}`."""
     for profile_id, profile in _profiles(draft.doc):
         for row in _rows(profile, list_key):
             ref_id = _text(row.get(ref_key))
             if ref_id is None:
                 continue
             path = _text(row.get("path_pattern"))
-            out.append({"id": ref_id, "label": ref_id, **draft.in_profile(profile_id),
-                        "path_pattern": path,
-                        "context_scoped": path is not None and is_holder_scoped_pattern(path)})
+            yield profile, {"id": ref_id, "label": ref_id, **draft.in_profile(profile_id),
+                            "path_pattern": path,
+                            "context_scoped": path is not None and is_holder_scoped_pattern(path)}
+
+
+def _container_entries(draft: _Draft) -> list[dict[str, Any]]:
+    """Containers, with the products that author an opening row for each
+    (`value_container_balances`), among the products that bind the profile."""
+    openings: dict[str, list[str]] = {}
+    for _, product_id, product in draft.products:
+        for row in _rows(_dict(product.get("pipeline_role_bindings")), "value_container_balances"):
+            container_ref = _text(row.get("container_ref"))
+            if container_ref is not None:
+                openings.setdefault(container_ref, []).append(product_id)
+    out = []
+    for _, entry in _path_entries(draft, "value_container_construction", "container_ref"):
+        opened_by = [p for p in entry["product"] if p in openings.get(entry["id"], [])]
+        out.append({**entry, "has_opening": bool(opened_by), "opening_products": opened_by})
+    return out
+
+
+def _ledger_entries(draft: _Draft) -> list[dict[str, Any]]:
+    """Ledgers, with whether the profile maps the ledger to a container or a
+    claim (`ledger_value_container_map`)."""
+    out = []
+    for profile, entry in _path_entries(draft, "ledger_construction", "ledger_ref"):
+        mapped = any(row.get("ledger_ref") == entry["id"]
+                     for row in _rows(profile, "ledger_value_container_map"))
+        out.append({**entry, "mapped": mapped})
+    return out
+
+
+def _end_text(rule: dict[str, Any], side: str, ref_key: str) -> str:
+    """One end of a rule, for a label: a ref, or a claim end."""
+    ref_id = _text(rule.get(f"{side}_{ref_key}"))
+    if ref_id is not None:
+        return ref_id
+    claim = _dict(rule.get(f"{side}_claim"))
+    claim_ref = _text(claim.get("claim_ref"))
+    if claim_ref is not None:
+        return f"claim {claim_ref} at {_text(claim.get('custodian_role')) or 'no custodian role'}"
+    return "?"
+
+
+def _rule_entries(draft: _Draft, list_key: str, ref_key: str) -> list[dict[str, Any]]:
+    """The rules of one list of each profile that have no id of their own
+    (posting rules, asset transfers): one entry per rule, named by its
+    trigger. `index` is the rule's position in the list; `occurrence` its
+    position among the rules of the profile with the same trigger, of which
+    there are `count`."""
+    out = []
+    for profile_id, profile in _profiles(draft.doc):
+        value = profile.get(list_key)
+        rules = value if isinstance(value, list) else []
+        seen: dict[str, int] = {}
+        entries = []
+        for index, rule in enumerate(rules):
+            trigger = _text(rule.get("trigger_id")) if isinstance(rule, dict) else None
+            if trigger is None:
+                continue
+            occurrence = seen.get(trigger, 0)
+            seen[trigger] = occurrence + 1
+            entries.append({
+                "id": trigger,
+                "label": f"{trigger}: {_end_text(rule, 'source', ref_key)} -> "
+                         f"{_end_text(rule, 'destination', ref_key)}",
+                **draft.in_profile(profile_id),
+                "index": index, "occurrence": occurrence,
+            })
+        for entry in entries:
+            entry["count"] = seen[entry["id"]]
+        out.extend(entries)
     return out
 
 
@@ -358,9 +427,23 @@ def _pop_claim_ref(pop: dict[str, Any]) -> str:
     return _text(_dict(pop.get("own_funds")).get("claim_ref")) or DEFAULT_POP_CLAIM_REF
 
 
+def _opening_rows(draft: _Draft) -> list[tuple[str, Any, Any]]:
+    """`(custodian product_id, holder_id, claim_ref)` of every opening claim
+    row a product authors (`deposit_opening_balances`)."""
+    return [(product_id, row.get("holder_id"), row.get("claim_ref"))
+            for _, product_id, product in draft.products
+            for row in _rows(product, "deposit_opening_balances")]
+
+
 def _claim_entries(draft: _Draft) -> list[dict[str, Any]]:
     """The claims holders declare: each `claims[]` entry of a product, and the
-    claim of each Pop (at its custodian when it binds one)."""
+    claim of each Pop (at its custodian when it binds one). `has_opening`:
+    the custodian authors an opening row for the claim."""
+    opened = _opening_rows(draft)
+
+    def has_opening(custodian: Optional[dict[str, Any]], holder_id: str, claim_ref: str) -> bool:
+        return custodian is not None and (custodian["product"], holder_id, claim_ref) in opened
+
     out = []
     for vendor_id, product_id, product in draft.products:
         roles = _roles(product)
@@ -379,6 +462,7 @@ def _claim_entries(draft: _Draft) -> list[dict[str, Any]]:
                 "custodian_role": role,
                 "custodian": draft.located({"vendor": None, "product": target}) if target else None,
             })
+            out[-1]["has_opening"] = has_opening(out[-1]["custodian"], product_id, claim_ref)
     for pop_id, pop in _pops(draft.doc):
         claim_ref = _pop_claim_ref(pop)
         out.append({
@@ -387,6 +471,7 @@ def _claim_entries(draft: _Draft) -> list[dict[str, Any]]:
             "holder": pop_id, "holder_kind": "pop", "pop": pop_id,
             "custodian": draft.located(_product_ref(_dict(pop.get("own_funds")).get("custodian_product"))),
         })
+        out[-1]["has_opening"] = has_opening(out[-1]["custodian"], pop_id, claim_ref)
     return out
 
 
@@ -432,12 +517,14 @@ _BUILDERS: dict[str, Callable[[_Draft], list[dict[str, Any]]]] = {
     "demand": lambda draft: _contract_entries(draft, _DEMANDS),
     "fee_sequence": lambda draft: _sequence_entries(draft, _FEES),
     "demand_sequence": lambda draft: _sequence_entries(draft, _DEMANDS),
-    "container": lambda draft: _path_entries(draft, "value_container_construction", "container_ref"),
-    "ledger": lambda draft: _path_entries(draft, "ledger_construction", "ledger_ref"),
+    "container": _container_entries,
+    "ledger": _ledger_entries,
     "claim": _claim_entries,
     "holder": _holder_entries,
     "product_link": lambda draft: _link_entries(draft, "product_links"),
     "channel_link": lambda draft: _link_entries(draft, "channel_links"),
+    "posting_rule": lambda draft: _rule_entries(draft, "posting_rules", "ledger_ref"),
+    "asset_transfer": lambda draft: _rule_entries(draft, "asset_transfer_rules", "container_ref"),
     CONTEXT_ROLE: _context_role_entries,
 }
 assert set(_BUILDERS) == set(REF_KINDS) | {CONTEXT_ROLE}

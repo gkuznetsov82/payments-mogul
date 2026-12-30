@@ -14,6 +14,7 @@ import { ApiRefusal, editorApi, type OpenSource } from "../lib/editorApi";
 import type {
   Catalog,
   CloseResult,
+  CompanionFix,
   DirtyChoice,
   DraftsResponse,
   ExportResult,
@@ -36,6 +37,9 @@ export type PreviewState =
       stale: string | null;
       /** Any other failure of Confirm. */
       error: string | null;
+      /** The companion fixes the author added to this batch, in the order
+       *  they were accepted. Their operations are the tail of `operations`. */
+      acceptedFixes?: CompanionFix[];
     }
   | {
       kind: "refused";
@@ -84,11 +88,17 @@ export interface EditorSessionApi {
   /** Read the session again (after the assistant or an MCP host changed it). */
   refresh: () => Promise<SessionState | null>;
   /** Apply a batch to a copy. The session document is unchanged. */
-  preview: (operations: OperationCall[]) => Promise<PreviewState | null>;
+  preview: (operations: OperationCall[], options?: PreviewOptions) => Promise<PreviewState | null>;
   /** Show a preview the service already made (an assistant or MCP proposal). */
   showPreview: (body: PreviewBody) => void;
   /** Fetch a pending preview by id and show it. */
   openPendingPreview: (previewId: string) => Promise<PreviewState | null>;
+  /** Add a companion fix of the open preview to its batch and preview again
+   *  (spec 97 §Companion fixes): one preview of the open batch followed by the
+   *  fix's operations. The new preview replaces the open one, whoever made
+   *  that one; nothing is applied. Resolves to the new preview, or to null
+   *  when there is none: the open preview then stays and says why. */
+  acceptCompanionFix: (fix: CompanionFix) => Promise<PreviewState | null>;
   /** Confirm the open preview. Resolves to the new session state. */
   apply: () => Promise<SessionState | null>;
   /** This page's confirmation of the open preview, for an MCP host to pass to
@@ -102,6 +112,13 @@ export interface EditorSessionApi {
   exportYaml: () => Promise<ExportOutcome | null>;
   /** Close the session. Without a choice a dirty session answers `needsChoice`. */
   close: (choice?: DirtyChoice) => Promise<CloseOutcome>;
+}
+
+export interface PreviewOptions {
+  /** Asked when the batch is refused. True: the caller shows the refusal
+   *  itself (the form the batch came from takes it back on the fields it
+   *  names), so it is returned and not put in the preview dialog. */
+  holdRefusal?: (refused: Extract<PreviewState, { kind: "refused" }>) => boolean;
 }
 
 export interface UseEditorSessionOptions {
@@ -237,7 +254,7 @@ export function useEditorSession(options: UseEditorSessionOptions = {}): EditorS
   );
 
   const preview = useCallback(
-    (operations: OperationCall[]) =>
+    (operations: OperationCall[], options?: PreviewOptions) =>
       track(async () => {
         const current = sessionRef.current;
         if (!current) return null;
@@ -255,7 +272,7 @@ export function useEditorSession(options: UseEditorSessionOptions = {}): EditorS
           return next;
         } catch (exc) {
           if (exc instanceof ApiRefusal) {
-            const next: PreviewState = {
+            const next: Extract<PreviewState, { kind: "refused" }> = {
               kind: "refused",
               operations,
               status: exc.status,
@@ -263,7 +280,7 @@ export function useEditorSession(options: UseEditorSessionOptions = {}): EditorS
               message: exc.message,
               refusal: exc.refusal,
             };
-            setPreview(next);
+            if (!options?.holdRefusal?.(next)) setPreview(next);
             return next;
           }
           fail(exc);
@@ -308,6 +325,41 @@ export function useEditorSession(options: UseEditorSessionOptions = {}): EditorS
         }
       }),
     [track, setPreview, fail],
+  );
+
+  const acceptCompanionFix = useCallback(
+    (fix: CompanionFix) =>
+      track(async () => {
+        const current = sessionRef.current;
+        const open_ = previewRef.current;
+        if (!current || !open_ || open_.kind !== "proposed") return null;
+        // Only a fix the open preview offers: the service found it for this batch.
+        const offered = (open_.body.companion_fixes ?? []).some((f) => f.fix_id === fix.fix_id);
+        if (!offered) return null;
+        const operations = [...open_.operations, ...fix.operations];
+        try {
+          const body = await editorApi.preview(current.session_id, operations);
+          const next: PreviewState = {
+            kind: "proposed",
+            operations,
+            body,
+            stale: null,
+            error: null,
+            acceptedFixes: [...(open_.acceptedFixes ?? []), fix],
+          };
+          setPreview(next);
+          return next;
+        } catch (exc) {
+          // The open preview is kept: it is still the service's answer to
+          // the batch without the fix.
+          setPreview({
+            ...open_,
+            error: `The fix for ${fix.code} was not added to the batch: ${messageOf(exc)}`,
+          });
+          return null;
+        }
+      }),
+    [track, setPreview],
   );
 
   const apply = useCallback(
@@ -500,6 +552,7 @@ export function useEditorSession(options: UseEditorSessionOptions = {}): EditorS
     preview,
     showPreview,
     openPendingPreview,
+    acceptCompanionFix,
     apply,
     issueConfirmToken,
     cancelPreview,

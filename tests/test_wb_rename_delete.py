@@ -116,6 +116,13 @@ def with_solo_vendor(doc: dict[str, Any], *, linked: bool) -> dict[str, Any]:
     return doc
 
 
+def target_nowhere(name: str) -> dict[str, Any]:
+    """A rebind target of the shape the operation declares that names nothing
+    of the document."""
+    group = registry.get_spec(name).params["rebind_map"]["properties"]["*"]
+    return {field: "nothing" for field in group["properties"]}
+
+
 #: The paths a guided delete can offer, in the order a refusal names them.
 PATHS = ["rebind", "remove_dependents", "cascade"]
 
@@ -1025,6 +1032,332 @@ def test_delete_of_the_last_product_passes_when_the_batch_deletes_the_vendor(def
     assert_valid(ctx)
 
 
+# ------------------------------------------ the paths of a refusal in a batch
+#
+# Spec 97 §Delete: "The refusal lists the paths that can be used. For each
+# path that cannot, it gives the reason." Inside a batch that is true of the
+# batch: another operation may add the product that lets the vendor stand,
+# or fail once a cascade has removed what it addresses.
+
+
+def _op(name: str, **args: Any) -> dict[str, Any]:
+    return {"op": name, "args": args}
+
+
+def _second_product(vendor_id: str, product_id: str) -> dict[str, Any]:
+    return _op("create_product", vendor_id=vendor_id, product_id=product_id, product_label="Second",
+               product_class="SinkProduct", pipeline_profile_id="acquiring_pipeline",
+               entity_roles={"self_agent": {"agent_id": vendor_id}, "self_product": {"product_id": product_id}},
+               default_product_role="self_product")
+
+
+def _asks_for_a_path(error: OperationError) -> bool:
+    return isinstance(error.details.get("choices"), list) and isinstance(error.details.get("unavailable"), dict)
+
+
+def _with_path(batch: list[dict[str, Any]], index: int, path: str, **extra: Any) -> list[dict[str, Any]]:
+    out = copy.deepcopy(batch)
+    out[index]["args"].update(on_reference=path, **extra)
+    return out
+
+
+def _stands(doc: dict[str, Any], batch: list[dict[str, Any]]) -> bool:
+    """Whether the batch can be applied, once every path question another
+    operation of it still asks is answered with a path that refusal offers."""
+    try:
+        registry.run_batch(doc, batch)
+        return True
+    except OperationError as error:
+        if not _asks_for_a_path(error) or "on_reference" in batch[error.index]["args"]:
+            return False
+        return any(_stands(doc, _with_path(batch, error.index, path))
+                   for path in error.details["choices"][1:] if path != "rebind")
+
+
+def question_in_batch(doc: dict[str, Any], batch: list[dict[str, Any]]) -> OperationError:
+    """The path question a batch is refused with, checked against the batch:
+    every path it offers stands when it is asked for, and no path it calls
+    unavailable does (`rebind` apart: it needs a map)."""
+    before = copy.deepcopy(doc)
+    with pytest.raises(OperationError) as info:
+        registry.run_batch(doc, batch)
+    assert doc == before
+    error = info.value
+    assert _asks_for_a_path(error), error.to_dict()
+    details = error.details
+    assert details["choices"][0] == "cancel"
+    assert not set(details["choices"]) & set(details["unavailable"])
+    for path in details["choices"][1:]:
+        if path != "rebind":
+            assert _stands(doc, _with_path(batch, error.index, path)), f"{path} is offered and fails"
+    for path, why in details["unavailable"].items():
+        assert isinstance(why, str) and why
+        if path != "rebind":
+            assert not _stands(doc, _with_path(batch, error.index, path)), f"{path} is called unusable and stands"
+    # The message says the same.
+    by_reason: dict[str, list[str]] = {}
+    for path, why in details["unavailable"].items():
+        by_reason.setdefault(why, []).append(path)
+    for why, paths in by_reason.items():
+        assert f"{' and '.join(paths)} cannot be used: {why}." in error.message
+    usable = details["choices"][1:]
+    if usable:
+        assert "Choose on_reference: " in error.message
+        assert all(path in error.message.split("Choose on_reference: ")[1].split(".")[0] for path in usable)
+    else:
+        assert "No on_reference path can be used as the batch stands." in error.message
+    return error
+
+
+def test_refusal_in_a_batch_whose_later_operation_adds_the_vendors_other_product(default_doc):
+    """A later `create_product` on the same vendor lets it stand:
+    `remove_dependents` can be used, and a cascade cannot, because it deletes
+    the vendor the later operation adds a product to."""
+    delete = _op("delete_product", product_id="prod_prepaid_beta")
+    create = _second_product("vendor_beta", "prod_beta_two")
+    error = question_in_batch(default_doc, [delete, create])
+    assert error.reason == "references_remain" and error.index == 0 and error.operation == "delete_product"
+    details = error.details
+    assert details["choices"] == ["cancel", "remove_dependents"]
+    assert list(details["unavailable"]) == ["rebind", "cascade"]
+    why = details["unavailable"]["cascade"]
+    assert why.startswith("with this path the batch is refused at operation 2 (create_product): ")
+    assert "vendor 'vendor_beta' is not in the document" in why
+    # The last-product reason does not hold in this batch. What stops a
+    # rebind is what the references are: no other holder declares the claims.
+    assert "last product" not in details["unavailable"]["rebind"]
+    assert "the document holds none for" in details["unavailable"]["rebind"]
+    assert "last product" not in error.message
+    assert "world.pops[pop_main].product_links[vendor_beta/prod_prepaid_beta]" in reference_paths(error)
+    # The path it offers is applied, and the vendor keeps the new product.
+    ctx = registry.run_batch(default_doc, _with_path([delete, create], 0, "remove_dependents"))
+    assert [p["product_id"] for p in d.products_of(d.require_vendor(ctx.doc, "vendor_beta"))] == ["prod_beta_two"]
+    # The cascade it calls unusable is refused where it says.
+    with pytest.raises(OperationError) as info:
+        registry.run_batch(default_doc, _with_path([delete, create], 0, "cascade"))
+    assert info.value.reason == "not_found" and info.value.index == 1
+
+
+def test_refusal_in_a_batch_whose_earlier_operation_added_the_vendors_other_product(default_doc):
+    """The same two operations in the other order: the product is no last
+    one when the delete runs, so a cascade deletes it alone and can be used."""
+    delete = _op("delete_product", product_id="prod_prepaid_beta")
+    create = _second_product("vendor_beta", "prod_beta_two")
+    error = question_in_batch(default_doc, [create, delete])
+    assert error.reason == "references_remain" and error.index == 1
+    assert error.details["choices"] == ["cancel", "remove_dependents", "cascade"]
+    assert list(error.details["unavailable"]) == ["rebind"]
+    assert "the document holds none for" in error.details["unavailable"]["rebind"]
+    assert error.details["also_deletes"] == []
+    for path in ("remove_dependents", "cascade"):
+        ctx = registry.run_batch(default_doc, _with_path([create, delete], 1, path))
+        assert ("vendor", "vendor_beta") not in removed(ctx)
+        assert d.find_product(ctx.doc, "prod_prepaid_beta") is None
+
+
+def test_rebind_is_offered_on_a_last_product_when_the_batch_adds_another(default_doc):
+    """`rebind` cannot be tried without a map, so it keeps the judgment of
+    the references: here a link, which another product can take."""
+    doc = with_solo_vendor(default_doc, linked=True)
+    link_path = "world.pops[pop_main].product_links[vendor_solo/prod_solo]"
+    delete = _op("delete_product", product_id="prod_solo")
+    create = _second_product("vendor_solo", "prod_solo_two")
+    error = question_in_batch(doc, [delete, create])
+    assert error.details["choices"] == ["cancel", "rebind", "remove_dependents"]
+    assert list(error.details["unavailable"]) == ["cascade"]
+    assert "Choose on_reference: rebind (with rebind_map) or remove_dependents." in error.message
+    assert "cascade also deletes" not in error.message
+    ctx = registry.run_batch(doc, _with_path(
+        [delete, create], 0, "rebind", rebind_map={link_path: {"product_id": "prod_acquiring"}}))
+    assert rebound_paths(ctx) == {link_path}
+    # Alone, the same delete is a last product's: only the cascade is offered.
+    alone = refused(doc, "delete_product", product_id="prod_solo")
+    _assert_last_product_paths(alone, "vendor_solo", "prod_solo")
+
+
+def test_refusal_in_a_batch_whose_later_operation_asks_a_question_of_its_own(default_doc):
+    """A later guided delete that is refused for its own references leaves
+    the first question as it is alone, and is asked once the first is
+    answered."""
+    first = _op("delete_product", product_id="prod_prepaid_beta")
+    later = _op("delete_profile", pipeline_profile_id="acquiring_pipeline")
+    batch = [first, later]
+    error = question_in_batch(default_doc, batch)
+    assert error.reason == "references_remain" and error.index == 0 and error.operation == "delete_product"
+    _assert_last_product_paths(error, "vendor_beta", "prod_prepaid_beta")
+    assert error.details == refused(default_doc, "delete_product", product_id="prod_prepaid_beta").details
+    # `remove_dependents` on the first is not what the batch stops at next,
+    # and it still cannot be used: once the later question is answered the
+    # vendor is left with no product.
+    with pytest.raises(OperationError) as info:
+        registry.run_batch(default_doc, _with_path(batch, 0, "remove_dependents"))
+    assert info.value.index == 1 and info.value.reason == "references_remain"
+    with pytest.raises(OperationError) as info:
+        registry.run_batch(default_doc, _with_path(_with_path(batch, 0, "remove_dependents"), 1, "cascade"))
+    assert info.value.index == 0 and info.value.reason == "would_leave_vendor_without_product"
+    # With the first answered, the later delete asks, and its paths are its own.
+    answered = _with_path(batch, 0, "cascade")
+    second = question_in_batch(default_doc, answered)
+    assert second.reason == "references_remain" and second.index == 1 and second.operation == "delete_profile"
+    assert second.details["target"] == {"kind": "profile", "pipeline_profile_id": "acquiring_pipeline"}
+    alone = refused(default_doc, "delete_profile", pipeline_profile_id="acquiring_pipeline")
+    assert second.details["choices"] == alone.details["choices"]
+    assert reference_paths(second) == reference_paths(alone)
+    # The other order asks the profile's question first, with the same paths.
+    swapped = question_in_batch(default_doc, [later, first])
+    assert swapped.index == 0 and swapped.operation == "delete_profile"
+    assert swapped.details["choices"] == alone.details["choices"]
+
+
+def test_a_refusal_raised_at_the_end_of_a_batch_is_judged_in_the_batch_too(default_doc):
+    """The last-product refusal comes from a check deferred to the end of the
+    batch. A later operation on the vendor makes the cascade unusable too,
+    and the refusal then says no path is left."""
+    doc = with_solo_vendor(default_doc, linked=False)
+    delete = _op("delete_product", product_id="prod_solo", on_reference="remove_dependents")
+    rename = _op("rename_vendor", vendor_id="vendor_solo", new_vendor_id="vendor_single")
+    before = copy.deepcopy(doc)
+    with pytest.raises(OperationError) as info:
+        registry.run_batch(doc, [delete, rename])
+    assert doc == before
+    error = info.value
+    assert error.reason == "would_leave_vendor_without_product" and error.index == 0
+    assert error.details["choices"] == ["cancel"]
+    assert list(error.details["unavailable"]) == ["rebind", "remove_dependents", "cascade"]
+    last = "'prod_solo' is the last product of vendor 'vendor_solo'"
+    assert last in error.details["unavailable"]["rebind"] and last in error.details["unavailable"]["remove_dependents"]
+    assert error.details["unavailable"]["cascade"].startswith(
+        "with this path the batch is refused at operation 2 (rename_vendor): ")
+    assert "No on_reference path can be used as the batch stands." in error.message
+    with pytest.raises(OperationError) as info:
+        registry.run_batch(doc, _with_path([delete, rename], 0, "cascade"))
+    assert info.value.reason == "not_found" and info.value.index == 1
+    # An unrelated later operation changes nothing of the answer.
+    unrelated = _op("rename_pop", pop_id="pop_main", new_pop_id="pop_first")
+    with pytest.raises(OperationError) as info:
+        registry.run_batch(doc, [delete, unrelated])
+    assert info.value.index == 0
+    _assert_last_product_paths(info.value, "vendor_solo", "prod_solo")
+    assert registry.run_batch(doc, _with_path([delete, unrelated], 0, "cascade")).doc != doc
+
+
+def test_a_single_operation_is_judged_once(default_doc, monkeypatch):
+    """A batch of one operation keeps the delete's own answer: nothing is tried."""
+    tried = []
+    monkeypatch.setattr(registry, "_try_path", lambda *args: tried.append(args))
+    refused(default_doc, "delete_product", product_id="prod_prepaid_beta")
+    refused(default_doc, "delete_product", product_id="prod_prepaid_beta", on_reference="remove_dependents")
+    assert tried == []
+
+
+def test_a_trial_starts_no_trial(default_doc, monkeypatch):
+    """Each path is tried once in the batch, whatever the other operations ask."""
+    tried = []
+    real = registry._try_path
+
+    def counting(doc, operations, index, path):
+        tried.append((index, path))
+        return real(doc, operations, index, path)
+
+    monkeypatch.setattr(registry, "_try_path", counting)
+    with pytest.raises(OperationError):
+        registry.run_batch(default_doc, [
+            _op("delete_product", product_id="prod_prepaid_beta"),
+            _op("delete_profile", pipeline_profile_id="acquiring_pipeline"),
+            _op("delete_pop", pop_id="pop_main")])
+    assert tried == [(0, "remove_dependents"), (0, "cascade")]
+
+
+# ------------------------------------------- rebind asked on a last product
+
+
+def test_rebind_asked_on_a_last_product_is_refused_as_a_last_product_whatever_the_map(default_doc):
+    """Spec 97 §Delete: on a last product `rebind` is refused, and the
+    refusal offers `cascade` and gives the reason. No map changes that, so a
+    caller is not sent to look for a better one."""
+    maps = {
+        "no map": {},
+        "a target that is not there": {"rebind_map": {"*": {"product_id": "prod_nowhere"}}},
+        "a target the references cannot name": {"rebind_map": {"*": {"product_id": "prod_prepaid_alpha"}}},
+        "a path that is no reference": {"rebind_map": {"world.pops[nobody]": {"product_id": "prod_prepaid_alpha"}}},
+    }
+    alone = refused(default_doc, "delete_product", product_id="prod_prepaid_beta")
+    for what, extra in maps.items():
+        error = refused(default_doc, "delete_product", product_id="prod_prepaid_beta",
+                        on_reference="rebind", **extra)
+        assert error.reason == "would_leave_vendor_without_product", what
+        assert error.operation == "delete_product" and error.index == 0
+        _assert_last_product_paths(error, "vendor_beta", "prod_prepaid_beta")
+        assert error.details["references"] == alone.details["references"]
+        assert "on_reference=rebind would leave vendor 'vendor_beta' with no product" in error.message
+        assert "Choose on_reference: cascade." in error.message
+        assert "rebind and remove_dependents cannot be used" in error.message
+        assert "cascade also deletes vendor 'vendor_beta'" in error.message
+
+
+def test_rebind_asked_on_a_last_product_is_judged_on_its_map_when_the_batch_lets_the_vendor_stand(default_doc):
+    """With another product added in the same batch the last-product reason
+    does not hold, and a rebind is refused for what its map lacks."""
+    doc = with_solo_vendor(default_doc, linked=True)
+    link_path = "world.pops[pop_main].product_links[vendor_solo/prod_solo]"
+    create = _second_product("vendor_solo", "prod_solo_two")
+
+    def rebind(**extra: Any) -> dict[str, Any]:
+        return _op("delete_product", product_id="prod_solo", on_reference="rebind", **extra)
+
+    for batch in ([rebind(), create], [create, rebind()]):
+        with pytest.raises(OperationError) as info:
+            registry.run_batch(doc, batch)
+        assert info.value.reason == "missing_argument" and info.value.details["missing"] == ["rebind_map"]
+        assert info.value.operation == "delete_product" and info.value.index == batch.index(rebind())
+    nowhere = rebind(rebind_map={"*": {"product_id": "prod_nowhere"}})
+    for batch in ([nowhere, create], [create, nowhere]):
+        with pytest.raises(OperationError) as info:
+            registry.run_batch(doc, batch)
+        assert info.value.reason == "rebind_target_invalid" and info.value.details["path"] == link_path
+        assert info.value.index == batch.index(nowhere)
+    # A later operation that does not let the vendor stand leaves the last-product refusal.
+    with pytest.raises(OperationError) as info:
+        registry.run_batch(doc, [nowhere, _op("rename_pop", pop_id="pop_main", new_pop_id="pop_first")])
+    assert info.value.reason == "would_leave_vendor_without_product" and info.value.index == 0
+    _assert_last_product_paths(info.value, "vendor_solo", "prod_solo")
+    # A map that is valid in itself is applied when the vendor stands.
+    valid = rebind(rebind_map={link_path: {"product_id": "prod_acquiring"}})
+    for batch in ([valid, create], [create, valid]):
+        ctx = registry.run_batch(doc, batch)
+        assert rebound_paths(ctx) == {link_path}
+        assert [p["product_id"] for p in d.products_of(d.require_vendor(ctx.doc, "vendor_solo"))] == ["prod_solo_two"]
+
+
+# ------------------------------------------------ a malformed products list
+
+
+@pytest.mark.parametrize("junk", ["junk", None, 7, ["prod_x"]])
+def test_an_entry_of_products_that_is_no_mapping_is_no_product(default_doc, junk):
+    """A draft may hold anything. An entry of `products` that is not a
+    mapping is no product: the refusal, the cascade and the check at the end
+    of the batch all read the vendor's one product as its last."""
+    doc = copy.deepcopy(default_doc)
+    d.products_of(d.require_vendor(doc, "vendor_beta")).append(junk)
+    error = refused(doc, "delete_product", product_id="prod_prepaid_beta")
+    assert error.reason == "references_remain"
+    _assert_last_product_paths(error, "vendor_beta", "prod_prepaid_beta")
+    for mode in ("remove_dependents", "rebind"):
+        asked = refused(doc, "delete_product", product_id="prod_prepaid_beta", on_reference=mode)
+        assert asked.reason == "would_leave_vendor_without_product", mode
+        _assert_last_product_paths(asked, "vendor_beta", "prod_prepaid_beta")
+    ctx = apply(doc, "delete_product", product_id="prod_prepaid_beta", on_reference="cascade")
+    assert [(r["kind"], r["id"]) for r in ctx.removed[:2]] == [
+        ("product", "vendor_beta/prod_prepaid_beta"), ("vendor", "vendor_beta")]
+    assert d.find_vendor(ctx.doc, "vendor_beta") is None
+    # The same document a delete of the vendor leaves.
+    assert ctx.doc == apply(doc, "delete_vendor", vendor_id="vendor_beta", on_reference="cascade").doc
+    # A vendor that holds only such entries is not swept up by another cascade.
+    d.vendors(doc).append({"vendor_id": "vendor_hollow", "vendor_label": "Hollow", "products": [junk]})
+    ctx = apply(doc, "delete_product", product_id="prod_prepaid_beta", on_reference="cascade")
+    assert d.find_vendor(ctx.doc, "vendor_hollow") is not None
+
+
 def test_delete_product_unknown_is_not_found(default_doc):
     assert refused(default_doc, "delete_product", product_id="prod_nowhere").reason == "not_found"
     assert refused(default_doc, "delete_product", product_id="prod_prepaid_alpha",
@@ -1053,24 +1386,54 @@ def test_delete_with_rebind_refuses_other_invalid_targets(default_doc):
     delete = {"product_id": "prod_prepaid_alpha", "on_reference": "rebind"}
     # The entity being deleted.
     assert refused(doc, "delete_product", **delete,
-                   rebind_map={"*": "prod_prepaid_alpha"}).reason == "rebind_target_invalid"
+                   rebind_map={"*": {"product_id": "prod_prepaid_alpha"}}).reason == "rebind_target_invalid"
     # A link the Pop already has.
-    error = refused(doc, "delete_product", **delete, rebind_map={"*": "prod_prepaid_beta"})
+    error = refused(doc, "delete_product", **delete, rebind_map={"*": {"product_id": "prod_prepaid_beta"}})
     assert error.reason == "rebind_target_invalid" and "already links" in error.message
     # No map at all, and a map that covers only some references.
     error = refused(doc, "delete_product", **delete)
     assert error.reason == "missing_argument" and error.details["missing"] == ["rebind_map"]
     link_path = "world.pops[pop_main].product_links[vendor_alpha/prod_prepaid_alpha]"
-    error = refused(doc, "delete_product", **delete, rebind_map={link_path: "prod_spare"})
+    spare = {"product_id": "prod_spare"}
+    error = refused(doc, "delete_product", **delete, rebind_map={link_path: spare})
     assert error.reason == "rebind_target_invalid" and "no target" in error.message
     # A path that is not a remaining reference.
     error = refused(doc, "delete_product", **delete,
-                    rebind_map={"*": "prod_spare", "world.pops[pop_main].nothing": "prod_spare"})
+                    rebind_map={"*": spare, "world.pops[pop_main].nothing": spare})
     assert error.reason == "rebind_target_invalid"
     assert error.details["unknown_paths"] == ["world.pops[pop_main].nothing"]
-    # A target that is not an id.
-    assert refused(doc, "delete_product", **delete,
-                   rebind_map={"*": {"vendor_id": "vendor_alpha"}}).reason == "rebind_target_invalid"
+
+
+def test_a_rebind_target_has_one_closed_shape_per_operation(default_doc):
+    """A target is the group of pickers the catalog declares for the
+    operation. Anything else is refused on the arguments, before the delete
+    looks at the document."""
+    doc = with_spare_product(default_doc, "vendor_alpha")
+    delete = {"product_id": "prod_prepaid_alpha", "on_reference": "rebind"}
+    # A bare id is not a target.
+    error = refused(doc, "delete_product", **delete, rebind_map={"*": "prod_spare"})
+    assert error.reason == "invalid_argument" and error.details["argument"] == "rebind_map"
+    link_path = "world.pops[pop_main].product_links[vendor_alpha/prod_prepaid_alpha]"
+    error = refused(doc, "delete_product", **delete, rebind_map={link_path: "prod_spare"})
+    assert error.reason == "invalid_argument" and error.details["argument"] == "rebind_map"
+    # A product target carries its product_id.
+    error = refused(doc, "delete_product", **delete, rebind_map={"*": {"vendor_id": "vendor_alpha"}})
+    assert error.reason == "invalid_argument" and error.details["missing"] == ["product_id"]
+    # A key the group does not have.
+    error = refused(doc, "delete_product", **delete,
+                    rebind_map={"*": {"product_id": "prod_spare", "pop_id": "pop_main"}})
+    assert error.reason == "unknown_argument" and error.details["unknown"] == ["pop_id"]
+    for path in ("*", link_path):
+        error = refused(doc, "delete_ledger", pipeline_profile_id="prepaid_card_pipeline",
+                        ledger_ref="customer_funds", on_reference="rebind",
+                        rebind_map={path: {"ledger_ref": "settlement_funds",
+                                           "container_ref": "customer_funds_container"}})
+        assert error.reason == "unknown_argument" and error.details["accepted"] == ["ledger_ref"]
+    # delete_vendor and delete_profile name targets of several kinds; a
+    # reference whose kind the target does not carry has no target.
+    error = refused(default_doc, "delete_vendor", vendor_id="vendor_merchants_row", on_reference="rebind",
+                    rebind_map={"*": {"vendor_id": "vendor_acquirer"}})
+    assert error.reason == "rebind_target_invalid" and "carries its product_id" in error.message
 
 
 def test_delete_with_rebind_refuses_a_target_of_the_wrong_class(default_doc):
@@ -1131,7 +1494,7 @@ def test_rebind_accepts_invalid_target_two_rows_handed_to_one_holder(default_doc
         bank["deposit_opening_balances"].append(
             {"holder_id": product_id, "claim_ref": "fees", "opening_amount": 0.0, "currency": "USD"})
     batch = [{"op": "delete_product", "args": {
-        "product_id": product_id, "on_reference": "rebind", "rebind_map": {"*": "prod_gamma_three"}}}
+        "product_id": product_id, "on_reference": "rebind", "rebind_map": {"*": {"product_id": "prod_gamma_three"}}}}
         for product_id in ("prod_gamma_one", "prod_gamma_two")]
     ctx = registry.run_batch(doc, batch[:1])
     assert [r["to"] for r in ctx.rebound] == ["vendor_gamma/prod_gamma_three"]
@@ -1145,7 +1508,7 @@ def test_rebind_accepts_invalid_target_a_context_scoped_container(default_doc):
     policy source are not pointed at a context-scoped container."""
     error = refused(default_doc, "delete_container", pipeline_profile_id="prepaid_card_pipeline",
                     container_ref="customer_funds_cash_container", on_reference="rebind",
-                    rebind_map={"*": "customer_funds_container"})
+                    rebind_map={"*": {"container_ref": "customer_funds_container"}})
     assert error.reason == "rebind_target_invalid"
     assert error.details["codes"] == ["E_CONTEXT_CONTAINER_MISUSE"]
     assert error.details["path"].endswith("value_container_balances[customer_funds_cash_container]")
@@ -1158,14 +1521,14 @@ def test_rebind_accepts_invalid_target_a_context_scoped_container(default_doc):
     policy_paths = {p for p in paths if "settlement_payment_policies" in p}
     assert policy_paths and policy_paths != paths
     error = refused(doc, "delete_container", **key, on_reference="rebind",
-                    rebind_map={"*": "second_cash_container",
-                                **{p: "deposit_container" for p in policy_paths}})
+                    rebind_map={"*": {"container_ref": "second_cash_container"},
+                                **{p: {"container_ref": "deposit_container"} for p in policy_paths}})
     assert error.reason == "rebind_target_invalid"
     assert error.details["path"] in policy_paths
     assert "E_CONTEXT_CONTAINER_MISUSE" in error.details["codes"]
     # A container that is not context-scoped is a target for both.
     ctx = apply(doc, "delete_container", **key, on_reference="rebind",
-                rebind_map={"*": "second_cash_container"})
+                rebind_map={"*": {"container_ref": "second_cash_container"}})
     assert rebound_paths(ctx) == paths
     assert_valid(ctx)
 
@@ -1567,7 +1930,7 @@ def test_delete_profile_with_rebind(default_doc):
     assert product["pipeline_profile_id"] == "acquiring_pipeline_two"
     assert_valid(ctx)
     assert refused(doc, "delete_profile", pipeline_profile_id="acquiring_pipeline", on_reference="rebind",
-                   rebind_map={"*": "pipeline_nowhere"}).reason == "rebind_target_invalid"
+                   rebind_map={"*": {"pipeline_profile_id": "pipeline_nowhere"}}).reason == "rebind_target_invalid"
     assert refused(default_doc, "delete_profile", pipeline_profile_id="pipeline_nowhere").reason == "not_found"
 
 
@@ -1595,11 +1958,12 @@ def test_delete_intent_refused_then_remove_dependents(any_doc):
     assert "E_FEE_TRIGGER_UNKNOWN" not in error_codes(ctx)
 
     # Rebind: the triggers move to an intent the loader still knows.
-    ctx = apply(doc, "delete_intent", **key, on_reference="rebind", rebind_map={"*": "Onboard"})
+    ctx = apply(doc, "delete_intent", **key, on_reference="rebind",
+                rebind_map={"*": {"intent_id": "Onboard"}})
     issuer = d.require_profile(ctx.doc, "prepaid_card_pipeline")
     assert d.require_demand(issuer, "sd_withdraw_issuer_to_rail")["trigger_ids"] == ["Onboard"]
     assert refused(doc, "delete_intent", **key, on_reference="rebind",
-                   rebind_map={"*": "Withdraw-Payout"}).reason == "rebind_target_invalid"
+                   rebind_map={"*": {"intent_id": "Withdraw-Payout"}}).reason == "rebind_target_invalid"
     assert refused(doc, "delete_intent", pipeline_profile_id="prepaid_card_pipeline",
                    intent_id="Nowhere").reason == "not_found"
 
@@ -1620,10 +1984,11 @@ def test_delete_ledger_refused_then_remove_dependents(any_doc):
     assert {kind for kind, _id in removed(ctx)} == {"ledger", "posting_rule"}
     assert_valid(ctx)
 
-    ctx = apply(doc, "delete_ledger", **key, on_reference="rebind", rebind_map={"*": "settlement_funds"})
+    ctx = apply(doc, "delete_ledger", **key, on_reference="rebind",
+                rebind_map={"*": {"ledger_ref": "settlement_funds"}})
     assert "withdrawn_funds" not in d.dump_yaml(ctx.doc)
     assert refused(doc, "delete_ledger", **key, on_reference="rebind",
-                   rebind_map={"*": "ledger_nowhere"}).reason == "rebind_target_invalid"
+                   rebind_map={"*": {"ledger_ref": "ledger_nowhere"}}).reason == "rebind_target_invalid"
     assert refused(doc, "delete_ledger", pipeline_profile_id="prepaid_card_pipeline",
                    ledger_ref="ledger_nowhere").reason == "not_found"
 
@@ -1679,7 +2044,7 @@ def test_delete_container_settles_opening_rows_and_payment_policies(default_doc)
         ("Container opening balance", 21630000.0, "container 'second_cash_container' of that product")]
     assert_valid(ctx)
     assert refused(default_doc, "delete_container", **key, on_reference="rebind",
-                   rebind_map={"*": "rail_settlement_container"}).reason == "rebind_target_invalid"
+                   rebind_map={"*": {"container_ref": "rail_settlement_container"}}).reason == "rebind_target_invalid"
 
 
 def test_delete_fee_refused_then_remove_dependents(any_doc):
@@ -1711,7 +2076,7 @@ def test_delete_fee_with_rebind_stays_in_the_profile(default_doc):
     assert_valid(ctx)
     # A fee of another profile is not a target.
     assert refused(default_doc, "delete_fee", **key, on_reference="rebind",
-                   rebind_map={"*": "fee_processor_services"}).reason == "rebind_target_invalid"
+                   rebind_map={"*": {"fee_id": "fee_processor_services"}}).reason == "rebind_target_invalid"
 
 
 def test_delete_settlement_demand_refused_then_remove_dependents(any_doc):
@@ -1737,11 +2102,11 @@ def test_delete_settlement_demand_refused_then_remove_dependents(any_doc):
     assert error_codes(ctx) == ["E_POP_SETTLEMENT_INVALID"]
 
     ctx = apply(doc, "delete_settlement_demand", **key, on_reference="rebind",
-                rebind_map={"*": "sd_withdraw_rail_to_pop"})
+                rebind_map={"*": {"settlement_demand_id": "sd_withdraw_rail_to_pop"}})
     issuer = d.require_profile(ctx.doc, "prepaid_card_pipeline")
     assert d.require_demand(issuer, "sd_load_rail_to_issuer")["trigger_ids"] == ["sd_withdraw_rail_to_pop"]
     assert refused(doc, "delete_settlement_demand", **key, on_reference="rebind",
-                   rebind_map={"*": "sd_nowhere"}).reason == "rebind_target_invalid"
+                   rebind_map={"*": {"settlement_demand_id": "sd_nowhere"}}).reason == "rebind_target_invalid"
     assert refused(doc, "delete_settlement_demand", pipeline_profile_id="funding_rail_pipeline",
                    settlement_demand_id="sd_nowhere").reason == "not_found"
 
@@ -1860,9 +2225,9 @@ def test_delete_calendar_follows_the_guided_delete(default_doc):
     assert [c["calendar_id"] for c in ctx.doc["calendars"]] == ["cal_b"]
     assert_valid(ctx)
     assert refused(doc, "delete_calendar", calendar_id="cal_a", on_reference="rebind",
-                   rebind_map={"*": "cal_nowhere"}).reason == "rebind_target_invalid"
+                   rebind_map={"*": {"calendar_id": "cal_nowhere"}}).reason == "rebind_target_invalid"
     assert refused(doc, "delete_calendar", calendar_id="cal_a", on_reference="rebind",
-                   rebind_map={"*": "cal_a"}).reason == "rebind_target_invalid"
+                   rebind_map={"*": {"calendar_id": "cal_a"}}).reason == "rebind_target_invalid"
 
     # Cascade deletes the region, and the region_id of the vendor and the Pop in it.
     ctx = apply(doc, "delete_calendar", calendar_id="cal_a", on_reference="cascade")
@@ -1902,13 +2267,14 @@ def test_delete_region_follows_the_guided_delete(default_doc):
     assert "region_id" not in d.vendors(ctx.doc)[0]
     assert_valid(ctx)
 
-    ctx = apply(doc, "delete_region", region_id="reg_a", on_reference="rebind", rebind_map={"*": "reg_b"})
+    ctx = apply(doc, "delete_region", region_id="reg_a", on_reference="rebind",
+                rebind_map={"*": {"region_id": "reg_b"}})
     assert d.vendors(ctx.doc)[0]["region_id"] == "reg_b" and d.pops(ctx.doc)[0]["region_id"] == "reg_b"
     assert rebound_paths(ctx) == {
         "world.vendor_agents[vendor_alpha].region_id", "world.pops[pop_main].region_id"}
     assert_valid(ctx)
     assert refused(doc, "delete_region", region_id="reg_a", on_reference="rebind",
-                   rebind_map={"*": "reg_nowhere"}).reason == "rebind_target_invalid"
+                   rebind_map={"*": {"region_id": "reg_nowhere"}}).reason == "rebind_target_invalid"
 
     # The last region and the last calendar leave no empty section behind.
     ctx = registry.run_batch(doc, [
@@ -2031,7 +2397,7 @@ def test_every_delete_that_is_refused_can_be_settled_on_the_default_config(defau
             assert not (also & removed(ctx))
     # A path the refusal says cannot be used is refused when asked for.
     for mode in details["unavailable"]:
-        extra = {"rebind_map": {"*": "nothing"}} if mode == "rebind" else {}
+        extra = {"rebind_map": {"*": target_nowhere(name)}} if mode == "rebind" else {}
         assert refused(default_doc, name, **args, on_reference=mode, **extra).reason in (
             "references_remain", "rebind_target_invalid", "would_leave_vendor_without_product")
 

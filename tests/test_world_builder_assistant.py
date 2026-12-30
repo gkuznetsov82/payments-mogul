@@ -1812,3 +1812,104 @@ def test_key_scrubbed_of_the_adapter_and_the_connection() -> None:
         connection.disconnect()
         assert adapter.key_scrubbed is False
         assert connection.status()["key_scrubbed"] is False
+
+
+# ----------------------- the editor's own findings in the preview tool (no stand-in)
+
+# A second product of the first issuer of the default world: a sink on a
+# profile of its own.
+SECOND_PRODUCT = [
+    {"op": "create_profile", "args": {"pipeline_profile_id": "alpha_second_pipeline"}},
+    {"op": "create_product", "args": {
+        "vendor_id": "vendor_alpha", "product_id": "prod_alpha_second", "product_label": "Second",
+        "product_class": "SinkProduct", "pipeline_profile_id": "alpha_second_pipeline"}},
+]
+# A new issuer that posts purchases and refunds on ids of the author's own,
+# which the shipped routes do not deliver.
+ODD_ISSUER = [{"op": "kit_prepaid_issuer", "args": {
+    "vendor_id": "v_lark", "product_id": "p_lark_card", "pipeline_profile_id": "lark_card_profile",
+    "funding_rail_product": {"product_id": "prod_bank_transfer"},
+    "correspondent_product": {"product_id": "prod_proto_bank_deposits"},
+    "customer_funds_cash_opening_amount": 0, "settlement_claim_opening_amount": 50000,
+    "fee_claim_opening_amount": 1000, "top_up_backing_cash": True,
+    "spend_intent_id": "Lark-Buy", "refund_intent_id": "Lark-Back"}}]
+
+
+def test_the_preview_tool_gives_the_model_the_companion_fix_the_editor_finds(
+        client: TestClient, endpoint: Callable[..., FakeEndpoint]) -> None:
+    """Spec 97 criterion 29 through the assistant's preview tool, with the
+    editor's own finder: the model reads the fix of a second product on a
+    shipped issuer, proposes the batch again with the fix's operations, and
+    that proposal is valid. Nothing is applied by either."""
+    session_id = open_session(client)
+
+    def accept_the_fix(request: httpx.Request) -> httpx.Response:
+        (told,) = [json.loads(m["content"]) for m in json.loads(request.content)["messages"]
+                   if m["role"] == "tool"]
+        (fix,) = told["companion_fixes"]
+        return calls(("preview_operations", {"operations": SECOND_PRODUCT + fix["operations"]}))
+
+    fake = endpoint(calls(("preview_operations", {"operations": SECOND_PRODUCT})), accept_the_fix,
+                    says("The second product needs three contract sides pointed at the card product."))
+    connect(client, session_id)
+    answer = send(client, session_id, "Add a second product to the first issuer.").json()
+
+    (told,) = tool_results(fake.requests[1])
+    assert told["valid"] is False and told["applied"] is False
+    assert [e["code"] for e in told["errors"]["listed"]] == ["E_INVOICE_PARTY_PRODUCT_MISSING"]
+    (fix,) = told["companion_fixes"]
+    assert set(fix) == {"fix_id", "code", "text", "operations"}
+    assert fix["fix_id"] == "E_INVOICE_PARTY_PRODUCT_MISSING:vendor_alpha"
+    assert "'prod_prepaid_alpha' of vendor 'vendor_alpha'" in fix["text"]
+    assert {call["op"] for call in fix["operations"]} == {"set_fee_parties", "set_demand_parties"}
+    assert told["route_mismatches"] == []
+    assert "companion_fixes is not empty (1)" in told["next"]
+
+    # The second proposal, with the fix's operations, is valid and offers none.
+    _, fixed = tool_results(fake.requests[2])
+    assert fixed["valid"] is True and fixed["errors"]["count"] == 0
+    assert fixed["companion_fixes"] == []
+    assert fixed["next"] == "The preview waits for the user to confirm it in World Builder."
+    # The user reads the same in the preview the page shows, and nothing was applied.
+    assert answer["preview"]["valid"] is True and answer["preview"]["companion_fixes"] == []
+    assert answer["preview"]["operations"] == SECOND_PRODUCT + fix["operations"]
+    state = client.get(f"/session/{session_id}").json()
+    assert state["revision"] == 0
+    assert len(d.find_vendor(state["document"]["parsed"], "vendor_alpha")["products"]) == 1
+
+
+def test_the_preview_tool_gives_the_model_the_route_mismatches_the_editor_finds(
+        client: TestClient, endpoint: Callable[..., FakeEndpoint]) -> None:
+    """Spec 97 criterion 24 through the assistant's preview tool, with the
+    editor's own finder: an issuer kit given ids the shipped routes do not
+    deliver previews as valid, and the model reads one mismatch per
+    money-moving message."""
+    session_id = open_session(client)
+    fake = endpoint(calls(("preview_operations", {"operations": ODD_ISSUER})),
+                    says("On the shipped channel a purchase would not lower the new card's balance."))
+    connect(client, session_id)
+    answer = send(client, session_id, "Add an issuer that posts on Lark-Buy and Lark-Back.").json()
+
+    (told,) = tool_results(fake.requests[1])
+    assert told["valid"] is True and told["errors"]["count"] == 0 and told["applied"] is False
+    assert told["companion_fixes"] == []
+    found = told["route_mismatches"]
+    assert [(e["message"], e["direction"], e["arriving_ids"], e["posted_ids"]) for e in found] == [
+        ("Return-Clearing", "refund", ["Refund-Clearing-Issuer"], ["Lark-Back"]),
+        ("Spend-Clearing", "purchase", ["Purchase-Clearing-Issuer"], ["Lark-Buy"]),
+    ]
+    for entry in found:
+        assert entry["instrument"] == {"vendor_id": "v_lark", "product_id": "p_lark_card"}
+        assert entry["pipeline_profile_id"] == "lark_card_profile"
+        assert entry["consequence"] in entry["text"]
+    assert "route_mismatches is not empty (2)" in told["next"]
+    assert answer["preview"]["route_mismatches"] == found
+    assert client.get(f"/session/{session_id}").json()["revision"] == 0
+
+    # With the ids the routes deliver (none given: the kit reads them) there is none.
+    plain = [{"op": "kit_prepaid_issuer", "args": {
+        k: v for k, v in ODD_ISSUER[0]["args"].items() if k not in ("spend_intent_id", "refund_intent_id")}}]
+    fitted = assistant_mod.run_tool(store.get(session_id), "preview_operations",
+                                    json.dumps({"operations": plain}), [])
+    assert fitted["valid"] is True and fitted["route_mismatches"] == []
+    assert fitted["next"] == "The preview waits for the user to confirm it in World Builder."

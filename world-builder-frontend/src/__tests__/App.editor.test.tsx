@@ -10,6 +10,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import App from "../App";
 import type { SessionState } from "../lib/editorTypes";
 import { captured, fakeService, type FakeServiceOptions } from "./editorHarness";
+import { capturedCatalogOfEmptyDraft } from "./formHarness";
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -51,8 +52,22 @@ function yamlText(): string {
   return (screen.getByTestId("yaml-input") as HTMLTextAreaElement).value;
 }
 
+/** The page generates its forms from the catalog of the session: the one the
+ *  running service publishes (fixtures/kitCatalog.json), here with no entry
+ *  to pick, so every argument that names a party is typed. */
+function withCatalog(options: FakeServiceOptions): FakeServiceOptions {
+  return {
+    ...options,
+    extra: (call) =>
+      options.extra?.(call) ??
+      (call.method === "GET" && /^\/session\/[^/]+\/operations$/.test(call.path)
+        ? { status: 200, body: capturedCatalogOfEmptyDraft() }
+        : undefined),
+  };
+}
+
 async function start(options: FakeServiceOptions = {}) {
-  const service = fakeService(options);
+  const service = fakeService(withCatalog(options));
   const user = userEvent.setup();
   render(<App />);
   // The page asks for the templates when it mounts.
@@ -100,19 +115,35 @@ async function openOperationForm(user: User, op: string) {
   return screen.findByTestId("operation-form");
 }
 
-const PRODUCT_JSON = JSON.stringify({
+const PRODUCT = {
   product_id: "prod_1",
   product_label: "First Product",
   product_class: "GenericProduct",
   pipeline_profile_id: "profile_1",
-});
+};
+
+/** Fill the vendor's first product through the fields of its group. */
+async function fillProduct(user: User, product: Partial<typeof PRODUCT>) {
+  if (product.product_id) await user.type(screen.getByLabelText("product.product_id"), product.product_id);
+  if (product.product_label) {
+    await user.type(screen.getByLabelText("product.product_label"), product.product_label);
+  }
+  if (product.product_class) {
+    await user.selectOptions(screen.getByLabelText("product.product_class"), product.product_class);
+  }
+  if (product.pipeline_profile_id) {
+    await user.type(screen.getByLabelText("product.pipeline_profile_id"), product.pipeline_profile_id);
+  }
+}
 
 /** Preview create_vendor from the form (the fake answers with the captured preview). */
 async function previewVendor(user: User) {
   await openOperationForm(user, "create_vendor");
   await user.type(screen.getByTestId("arg-vendor_id"), "vendor_1");
   await user.type(screen.getByTestId("arg-vendor_label"), "First Vendor");
-  fireEvent.change(screen.getByTestId("arg-product"), { target: { value: PRODUCT_JSON } });
+  await fillProduct(user, PRODUCT);
+  // No JSON is typed: the nested product is a group of fields.
+  expect(screen.getByTestId("operation-form").querySelector("textarea")).toBeNull();
   await user.click(screen.getByTestId("operation-form-submit"));
   return screen.findByTestId("preview-dialog");
 }
@@ -227,7 +258,7 @@ describe("preview, confirm, undo, redo (criterion 5)", () => {
           args: {
             vendor_id: "vendor_1",
             vendor_label: "First Vendor",
-            product: JSON.parse(PRODUCT_JSON),
+            product: PRODUCT,
           },
         },
       ],
@@ -305,8 +336,10 @@ describe("preview, confirm, undo, redo (criterion 5)", () => {
     await openOperationForm(user, "create_vendor");
     await user.type(screen.getByTestId("arg-vendor_id"), "vendor_1");
     await user.type(screen.getByTestId("arg-vendor_label"), "First Vendor");
-    fireEvent.change(screen.getByTestId("arg-product"), {
-      target: { value: '{"product_id": "prod_1", "product_class": "GenericProduct"}' },
+    await fillProduct(user, {
+      product_id: "prod_1",
+      product_label: "First Product",
+      product_class: "GenericProduct",
     });
     await user.click(screen.getByTestId("operation-form-submit"));
     const refusal = await screen.findByTestId("preview-refusal");
@@ -319,10 +352,11 @@ describe("preview, confirm, undo, redo (criterion 5)", () => {
     await user.click(screen.getByTestId("preview-edit"));
     expect(screen.queryByTestId("preview-dialog")).toBeNull();
     expect(await screen.findByTestId("arg-vendor_id")).toHaveValue("vendor_1");
-    expect(JSON.parse((screen.getByTestId("arg-product") as HTMLTextAreaElement).value)).toEqual({
-      product_id: "prod_1",
-      product_class: "GenericProduct",
-    });
+    // The nested arguments are back in their fields.
+    expect(screen.getByLabelText("product.product_id")).toHaveValue("prod_1");
+    expect(screen.getByLabelText("product.product_label")).toHaveValue("First Product");
+    expect(screen.getByLabelText("product.product_class")).toHaveValue("GenericProduct");
+    expect(screen.getByLabelText("product.pipeline_profile_id")).toHaveValue("");
   });
 
   it("a stale preview on Confirm is shown, and Preview again previews the same batch", async () => {

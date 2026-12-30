@@ -55,6 +55,21 @@ export const deleteCaptured = {
   channelCascade: () => cap<PreviewBody>("channel_cascade"),
   channelApplied: () => cap<SessionState>("channel_applied"),
   channelUndone: () => cap<SessionState>("channel_undone"),
+  /** One batch of two deletes, `BATCH_OF_TWO`, both with the default
+   *  `on_reference`: the first asks, and its paths hold for the batch. */
+  batchRefused: () => cap<RefusalBody>("batch_refused"),
+  /** The same batch with `remove_dependents` on the first delete: the second
+   *  delete asks its own question. */
+  batchCalendarQuestion: () => cap<RefusalBody>("batch_calendar_question"),
+  /** Both answered: `remove_dependents` and `cascade`. */
+  batchSettled: () => cap<PreviewBody>("batch_settled"),
+  /** `LAST_PRODUCT_THEN_ANOTHER`: the delete of the merchants vendor's last
+   *  product, then a `create_product` on that vendor. The vendor stands in
+   *  this batch, and a cascade would remove it before the later operation. */
+  channelBatchRefused: () => cap<RefusalBody>("channel_batch_refused"),
+  channelBatchRemoveDependents: () => cap<PreviewBody>("channel_batch_remove_dependents"),
+  /** The cascade the refusal called unusable, asked for all the same. */
+  channelBatchCascadeRefused: () => cap<RefusalBody>("channel_batch_cascade_refused"),
   /** The same world with a Pop link to a product that does not exist. */
   openBroken: () => cap<SessionState>("open_broken"),
 };
@@ -62,6 +77,26 @@ export const deleteCaptured = {
 export const GIFT_LINK_PATH = "world.pops[pop_main].product_links[vendor_alpha/prod_gift_alpha]";
 export const CHANNEL_LINK_PATH =
   "world.pops[pop_main].channel_links[vendor_merchants_row/prod_card_acceptance]";
+
+/** The two deletes of the `batch*` captures. */
+export const BATCH_OF_TWO = [
+  { op: "delete_product", args: { product_id: "prod_gift_alpha", vendor_id: "vendor_alpha" } },
+  { op: "delete_calendar", args: { calendar_id: "cal_main" } },
+];
+
+/** The two operations of the `channelBatch*` captures. */
+export const LAST_PRODUCT_THEN_ANOTHER = [
+  { op: "delete_product", args: { product_id: "prod_card_acceptance", vendor_id: "vendor_merchants_row" } },
+  {
+    op: "create_product",
+    args: {
+      vendor_id: "vendor_merchants_row",
+      product_id: "prod_second_row",
+      product_label: "Second product",
+      product_class: "GenericProduct",
+    },
+  },
+];
 
 type Call = { op: string; args: Record<string, unknown> };
 

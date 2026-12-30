@@ -1337,17 +1337,23 @@ def test_c28_cascade_on_a_last_product_also_deletes_the_vendor(client: TestClien
     assert_unchanged(client, opened)
 
     # A path that cannot be used is refused when asked for, and offers cascade.
-    for mode in ("remove_dependents", "rebind"):
-        extra = {"rebind_map": {"*": {"product_id": D_ALPHA}}} if mode == "rebind" else {}
-        again = refusal(client, session_id, op("delete_product", product_id=D_BETA, on_reference=mode, **extra))
+    # A rebind is refused the same way whatever its map: none can stand.
+    asked_for = (
+        {"on_reference": "remove_dependents"},
+        {"on_reference": "rebind"},
+        {"on_reference": "rebind", "rebind_map": {"*": {"product_id": D_ALPHA}}},
+        {"on_reference": "rebind", "rebind_map": {"*": {"product_id": "no_such_product"}}},
+    )
+    for extra in asked_for:
+        again = refusal(client, session_id, op("delete_product", product_id=D_BETA, **extra))
         assert again["operation"] == "delete_product"
-        assert again["reason"] in ("would_leave_vendor_without_product", "rebind_target_invalid"), again
-        if again["reason"] == "would_leave_vendor_without_product":
-            assert again["details"]["choices"] == ["cancel", "cascade"]
-            assert set(again["details"]["unavailable"]) == {"rebind", "remove_dependents"}
-            assert again["details"]["also_deletes"] == [{"kind": "vendor", "vendor_id": D_BETA_V}]
-    asked = refusal(client, session_id, op("delete_product", product_id=D_BETA, on_reference="remove_dependents"))
-    assert asked["reason"] == "would_leave_vendor_without_product"
+        assert again["reason"] == "would_leave_vendor_without_product", (extra, again)
+        assert again["details"]["choices"] == ["cancel", "cascade"]
+        assert set(again["details"]["unavailable"]) == {"rebind", "remove_dependents"}
+        for why in again["details"]["unavailable"].values():
+            assert f"'{D_BETA}' is the last product of vendor '{D_BETA_V}'" in why
+        assert again["details"]["also_deletes"] == [{"kind": "vendor", "vendor_id": D_BETA_V}]
+        assert again["details"]["references"] == details["references"]
     assert_unchanged(client, opened)
 
     # The cascade preview lists the vendor, and removes nothing yet.
@@ -2332,34 +2338,53 @@ def test_c19_rebind_to_a_missing_target_fails_preview_and_changes_nothing(client
     opened = open_session(client, template=DEFAULT)
     session_id = opened["session_id"]
 
+    # Each case is a batch whose last operation is the delete. A product of
+    # the default world is its vendor's last one, and a rebind on a last
+    # product is refused for that whatever its map; so the product deletes
+    # come after an operation that gives the vendor a second product.
     cases = (
         # One target for every reference, and it does not exist.
-        op("delete_profile", pipeline_profile_id=P_ACQUIRER, on_reference="rebind",
-           rebind_map={"*": "no_such_profile"}),
-        op("delete_profile", pipeline_profile_id=P_ACQUIRER, on_reference="rebind",
-           rebind_map={_PROFILE_BINDING: {"pipeline_profile_id": "no_such_profile"}}),
-        op("delete_product", product_id=D_BETA, on_reference="rebind",
-           rebind_map={"*": {"product_id": "no_such_product"}}),
+        (op("delete_profile", pipeline_profile_id=P_ACQUIRER, on_reference="rebind",
+            rebind_map={"*": {"pipeline_profile_id": "no_such_profile"}}),),
+        (op("delete_profile", pipeline_profile_id=P_ACQUIRER, on_reference="rebind",
+            rebind_map={_PROFILE_BINDING: {"pipeline_profile_id": "no_such_profile"}}),),
+        (_BETA_SECOND_PRODUCT,
+         op("delete_product", product_id=D_BETA, on_reference="rebind",
+            rebind_map={"*": {"product_id": "no_such_product"}})),
         # A target that exists and is the thing being deleted.
-        op("delete_profile", pipeline_profile_id=P_ACQUIRER, on_reference="rebind",
-           rebind_map={"*": P_ACQUIRER}),
+        (op("delete_profile", pipeline_profile_id=P_ACQUIRER, on_reference="rebind",
+            rebind_map={"*": {"pipeline_profile_id": P_ACQUIRER}}),),
         # A map that leaves a remaining reference without a target.
-        op("delete_product", product_id=D_BETA, on_reference="rebind",
-           rebind_map={_LINK_PATH: {"product_id": D_ALPHA}}),
+        (_BETA_SECOND_PRODUCT,
+         op("delete_product", product_id=D_BETA, on_reference="rebind",
+            rebind_map={_LINK_PATH: {"product_id": D_ALPHA}})),
         # A map that names something that is not a remaining reference.
-        op("delete_profile", pipeline_profile_id=P_ACQUIRER, on_reference="rebind",
-           rebind_map={"world.pops[nobody]": P_PROCESSOR}),
+        (op("delete_profile", pipeline_profile_id=P_ACQUIRER, on_reference="rebind",
+            rebind_map={"world.pops[nobody]": {"pipeline_profile_id": P_PROCESSOR}}),),
     )
     for case in cases:
-        response = post_preview(client, session_id, case)
+        response = post_preview(client, session_id, *case)
         assert response.status_code == 422, (case, response.text)
         body = response.json()
         assert "preview_id" not in body
         refused = body["refusal"]
         assert refused["reason"] == "rebind_target_invalid", (case, refused)
-        assert refused["operation"] == case["op"] and refused["index"] == 0
+        assert refused["operation"] == case[-1]["op"] and refused["index"] == len(case) - 1
         assert refused["details"]["references"], "the refusal still lists the references"
         assert_unchanged(client, opened)
+
+    # On a vendor's last product the same map is refused for the product, not for the map.
+    refused = refusal(client, session_id, op("delete_product", product_id=D_BETA, on_reference="rebind",
+                                             rebind_map={"*": {"product_id": "no_such_product"}}))
+    assert refused["reason"] == "would_leave_vendor_without_product"
+    assert refused["details"]["references"]
+    assert_unchanged(client, opened)
+
+    # A target is the group the catalog declares: a bare id is not one.
+    refused = refusal(client, session_id, op("delete_profile", pipeline_profile_id=P_ACQUIRER,
+                                             on_reference="rebind", rebind_map={"*": "no_such_profile"}))
+    assert refused["reason"] == "invalid_argument" and refused["details"]["argument"] == "rebind_map"
+    assert_unchanged(client, opened)
 
     # rebind without any map names the missing argument.
     refused = refusal(client, session_id, op("delete_profile", pipeline_profile_id=P_ACQUIRER,
@@ -2379,17 +2404,20 @@ def test_c19_rebind_to_a_valid_target_is_previewed_and_lists_what_it_rewrites(cl
     opened = open_session(client, template=DEFAULT)
     session_id = opened["session_id"]
     body = preview(client, session_id, op("delete_profile", pipeline_profile_id=P_ACQUIRER,
-                                          on_reference="rebind", rebind_map={"*": P_PROCESSOR}))
+                                          on_reference="rebind",
+                                          rebind_map={"*": {"pipeline_profile_id": P_PROCESSOR}}))
     assert body["rebound"] == [{"path": _PROFILE_BINDING, "from": P_ACQUIRER, "to": P_PROCESSOR,
                                 "operation": "delete_profile"}]
     parsed = body["document"]["parsed"]
     assert profile_of(parsed, P_ACQUIRER) is None
     assert product_of(parsed, D_ACQUIRING)["pipeline_profile_id"] == P_PROCESSOR
     assert_unchanged_but_for_previews(client, opened)
-    # A target of the wrong kind of product is not a valid target of a Pop link.
-    refused = refusal(client, session_id, op("delete_product", product_id=D_BETA, on_reference="rebind",
-                                             rebind_map={"*": {"product_id": D_CHANNEL}}))
-    assert refused["reason"] == "rebind_target_invalid"
+    # A product the references cannot name is not a valid target (the vendor
+    # gets a second product first, so the delete is not of its last one).
+    refused = refusal(client, session_id, _BETA_SECOND_PRODUCT,
+                      op("delete_product", product_id=D_BETA, on_reference="rebind",
+                         rebind_map={"*": {"product_id": D_CHANNEL}}))
+    assert refused["reason"] == "rebind_target_invalid" and refused["index"] == 1
 
 
 # ===================================================================== 20

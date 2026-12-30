@@ -874,7 +874,9 @@ body {
 .wb-change-added { color: var(--wb-ok); }
 .wb-change-removed { color: var(--wb-error); }
 .wb-change-changed { color: var(--wb-warn); }
-.wb-op-list { margin: 0 0 6px 0; padding-left: 22px; }
+/* Room for a three-digit marker: a marker left of the content box would show
+   beside the sticky footer of a dialog. */
+.wb-op-list { margin: 0 0 6px 0; padding-left: 34px; }
 .wb-op-list li { margin-bottom: 2px; }
 .wb-ref-list { margin: 0; padding-left: 18px; }
 .wb-ref-list li { margin-bottom: 3px; }

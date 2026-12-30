@@ -14,7 +14,7 @@ import { describe, expect, it, vi } from "vitest";
 import { DeleteDialog, type DeleteDialogProps } from "../components/DeleteDialog";
 import { offeredPaths, referencesOf, type DeleteAttempt } from "../lib/deleteFlow";
 import type { Refusal } from "../lib/editorTypes";
-import { deleteCaptured, GIFT_LINK_PATH } from "./deleteHarness";
+import { BATCH_OF_TWO, deleteCaptured, GIFT_LINK_PATH, LAST_PRODUCT_THEN_ANOTHER } from "./deleteHarness";
 import { DELETE_BETA, DELETE_POP, lastProductCaptured } from "./lastProductHarness";
 
 const refusal = deleteCaptured.productRefused().body.refusal!;
@@ -181,6 +181,20 @@ describe("DeleteDialog", () => {
     });
   });
 
+  it("does not send a map whose target is a bare id: a target is the group of ids", async () => {
+    const { onChoose, user } = setup();
+    const map = screen.getByTestId("delete-rebind-map");
+    await user.click(map);
+    await user.paste(JSON.stringify({ "*": "prod_travel_alpha" }));
+    await user.click(screen.getByTestId("delete-rebind"));
+    expect(onChoose).not.toHaveBeenCalled();
+    expect(screen.getByTestId("delete-rebind-error")).toHaveTextContent("a bare id is not a target");
+    await user.clear(map);
+    await user.paste(JSON.stringify({ "*": { product_id: "prod_travel_alpha" } }));
+    await user.click(screen.getByTestId("delete-rebind"));
+    expect(onChoose).toHaveBeenCalledWith("rebind", { "*": { product_id: "prod_travel_alpha" } });
+  });
+
   it("does not send text that is not a JSON object", async () => {
     const { onChoose, user } = setup();
     const map = screen.getByTestId("delete-rebind-map");
@@ -342,6 +356,85 @@ describe("DeleteDialog", () => {
   });
 });
 
+/* Spec 97 §Delete: the paths a refusal names hold for the batch the delete is
+ * in. The refusals are those the service gave for batches of two operations. */
+describe("DeleteDialog: a delete inside a batch", () => {
+  const catalog = deleteCaptured.catalog().body;
+
+  it("disables the cascade a later operation rules out, with where the batch is refused, and offers remove dependents", async () => {
+    const inBatch = deleteCaptured.channelBatchRefused().body.refusal!;
+    const { onChoose, user } = setup({
+      refusal: inBatch,
+      operation: LAST_PRODUCT_THEN_ANOTHER[0],
+      choices: offeredPaths(catalog, "delete_product")!,
+    });
+    const cascade = screen.getByTestId("delete-cascade");
+    expect(cascade).toBeDisabled();
+    expect(cascade).toHaveAttribute("data-unavailable", "true");
+    expect(cascade).toHaveAttribute("aria-describedby", "wb-delete-why-cascade");
+    const reasons = shownReasons();
+    expect(Object.keys(reasons).sort()).toEqual(["cascade", "rebind"]);
+    expect(reasons.cascade).toContain("Cascade cannot be used.");
+    expect(reasons.cascade).toContain("the batch is refused at operation 2 (create_product)");
+    expect(reasons.cascade).toContain("vendor 'vendor_merchants_row' is not in the document");
+    // An unusable cascade promises nothing more.
+    expect(screen.queryByTestId("delete-cascade-also")).toBeNull();
+    // The vendor stands in this batch: the product goes with its dependents.
+    const remove = screen.getByTestId("delete-remove-dependents");
+    expect(remove).toBeEnabled();
+    expect(remove).toHaveAttribute("data-unavailable", "false");
+    expect(screen.getByTestId("delete-rebind")).toBeDisabled();
+    await user.click(cascade);
+    expect(onChoose).not.toHaveBeenCalled();
+    await user.click(remove);
+    expect(onChoose).toHaveBeenCalledWith("remove_dependents");
+  });
+
+  it("starts again for the question of another delete: its references, its paths, no rebind text carried over", async () => {
+    const first = deleteCaptured.batchRefused().body.refusal!;
+    const second = deleteCaptured.batchCalendarQuestion().body.refusal!;
+    const { user, rerender, onChoose, onCancel } = setup({ refusal: first, operation: BATCH_OF_TWO[0] });
+    await user.selectOptions(
+      screen.getByTestId("delete-rebind-target"),
+      "vendor_alpha/prod_travel_alpha (RetailPayment-Card-Prepaid)",
+    );
+    expect((screen.getByTestId("delete-rebind-map") as HTMLTextAreaElement).value).toContain("prod_travel_alpha");
+    rerender(
+      <DeleteDialog
+        refusal={second}
+        operation={BATCH_OF_TWO[1]}
+        choices={offeredPaths(catalog, "delete_calendar")!}
+        document={draft}
+        onChoose={onChoose}
+        onCancel={onCancel}
+      />,
+    );
+    const dialog = screen.getByTestId("delete-dialog");
+    expect(dialog).toHaveAttribute("data-op", "delete_calendar");
+    expect(screen.getAllByTestId("delete-reference").map((r) => r.getAttribute("data-path"))).toEqual([
+      "regions[region_home].calendar_id",
+    ]);
+    // Rebind cannot be used for the calendar, so its map is not shown at all.
+    expect(screen.queryByTestId("delete-rebind-map")).toBeNull();
+    expect(screen.getByTestId("delete-rebind")).toBeDisabled();
+    expect(screen.getByTestId("delete-remove-dependents")).toBeDisabled();
+    await user.click(screen.getByTestId("delete-cascade"));
+    expect(onChoose).toHaveBeenLastCalledWith("cascade");
+  });
+
+  it("keeps what the author typed while the same question is shown again", async () => {
+    const { user, rerender, onChoose, onCancel } = setup();
+    await user.selectOptions(
+      screen.getByTestId("delete-rebind-target"),
+      "vendor_alpha/prod_travel_alpha (RetailPayment-Card-Prepaid)",
+    );
+    rerender(
+      <DeleteDialog refusal={refusal} operation={operation} document={draft} busy onChoose={onChoose} onCancel={onCancel} />,
+    );
+    expect((screen.getByTestId("delete-rebind-map") as HTMLTextAreaElement).value).toContain("prod_travel_alpha");
+  });
+});
+
 /* Spec 97 acceptance criterion 28, in the dialog: on the default world
  * unchanged, deleting a linked product offers cascade and shows rebind and
  * remove dependents as unavailable with the reason; the cascade says that it
@@ -418,6 +511,19 @@ describe("DeleteDialog: a vendor's last product (criterion 28)", () => {
     expect(screen.queryByTestId("delete-rebind-section")).toBeNull();
     expect(screen.queryByTestId("delete-rebind-target")).toBeNull();
     expect(screen.getByTestId("delete-cancel")).toBeEnabled();
+  });
+
+  it("says the same when a rebind was asked for with a map: the refusal is the product's, not the map's", () => {
+    const asked = lastProductCaptured.productRebindRefused().body.refusal!;
+    expect(asked.reason).toBe("would_leave_vendor_without_product");
+    setupLast({ refusal: asked });
+    expect(screen.getByTestId("delete-cascade")).toBeEnabled();
+    expect(screen.getByTestId("delete-cascade")).toHaveTextContent("Cascade: also delete vendor 'vendor_beta'");
+    expect(screen.getByTestId("delete-rebind")).toBeDisabled();
+    expect(screen.queryByTestId("delete-rebind-map")).toBeNull();
+    const reasons = shownReasons();
+    expect(reasons.rebind).toContain(LAST);
+    expect(reasons.remove_dependents).toContain(LAST);
   });
 
   it("says the same when the author asked for a path that cannot be used", () => {

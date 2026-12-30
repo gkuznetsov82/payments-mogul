@@ -7,7 +7,8 @@
 // channel or a rail is recognisable on the graph (the details pane names the
 // same shape on the selected entity). In Inspect that is all it is: a
 // catalogue, with no apply control. In Edit each kit is also an action: Apply
-// opens the form for that kit; the preview shows the expanded batch.
+// opens the form for that kit (components/OperationForm.tsx, generated from
+// the kit's argument schema); the preview shows the expanded batch.
 //
 // The catalogue is read from the catalog alone. No kit is named here: a kit
 // the service adds appears without a UI change.
@@ -20,6 +21,7 @@
 //   onOpenOperation  (op, args?) => void. Opens the operation form for `op`;
 //                    submitting that form previews it.
 
+import { moneyFactsOf } from "../lib/catalogSchema";
 import type { ArgumentSchema, Catalog, CatalogEntry, EditorMode } from "../lib/editorTypes";
 import "./kitMenu.css";
 
@@ -48,13 +50,15 @@ function kitArguments(kit: CatalogEntry): KitArgument[] {
 }
 
 /** The longer text of a kit, folded away so the catalogue stays a list: what
- *  the kit does, the arguments it asks for, what must exist beside it and the
- *  validation codes it is written to satisfy. */
+ *  the kit does, the arguments it asks for, the money facts it always
+ *  requires (at any depth of its arguments), what must exist beside it and
+ *  the validation codes it is written to satisfy. */
 function KitNeeds({ kit }: { kit: CatalogEntry }) {
   const args = kitArguments(kit);
   const companions = kit.required_companions ?? [];
   const codes = kit.validation_codes ?? [];
   const summary = kit.summary && kit.summary !== kit.authors ? kit.summary : "";
+  const facts = moneyFactsOf(kit.arguments?.properties ?? {}).filter((f) => f.required === "always");
   if (!summary && args.length === 0 && companions.length === 0 && codes.length === 0) return null;
   const requiredCount = args.filter((a) => a.required).length;
   return (
@@ -87,6 +91,18 @@ function KitNeeds({ kit }: { kit: CatalogEntry }) {
             </li>
           ))}
         </ul>
+      )}
+      {facts.length > 0 && (
+        <div className="wb-kit-line" data-testid="kit-money-facts">
+          <span className="wb-muted">Money facts it always requires:</span>
+          <ul className="wb-kit-args">
+            {facts.map((fact) => (
+              <li key={fact.path} data-testid="kit-money-fact" data-path={fact.path}>
+                <code>{fact.path}</code> <span className="wb-muted">{fact.amount}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
       )}
       {companions.length > 0 && (
         <div className="wb-kit-line" data-testid="kit-companions">

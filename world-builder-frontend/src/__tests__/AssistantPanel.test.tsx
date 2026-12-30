@@ -19,6 +19,7 @@ import type {
 } from "../lib/editorTypes";
 import payloads from "./fixtures/assistantPayloads.json";
 import { captured, fakeService, respond, type Captured, type RecordedCall } from "./editorHarness";
+import { findings } from "./previewFindingsHarness";
 
 /** A key no fixture, source file or other test contains. */
 const FAKE_KEY = "sk-test-KEY-9f3a7c1e5b2d-must-not-be-kept";
@@ -705,6 +706,63 @@ describe("proposals (criterion 11, UI side)", () => {
     expect(service.calls.filter((c) => c.method === "POST").map((c) => c.path)).toEqual([
       `/session/${SESSION}/assistant/message`,
     ]);
+  });
+
+  it("hands on the route mismatches and companion fixes of the preview, and says the preview holds them", async () => {
+    // An answer captured with both findings in its preview (capture_preview_findings.py).
+    const answer = findings.assistantKiosk();
+    const preview = answer.body.preview!;
+    expect(preview.route_mismatches).toHaveLength(1);
+    expect(preview.companion_fixes).toHaveLength(1);
+    const service = assistantService({ connected: [SESSION], message: () => answer });
+    const { user, onProposal } = renderPanel({ assistant: { connected: true } });
+    await screen.findByTestId("assistant-status");
+    await sendMessage(user, answer.request!.text);
+    await waitFor(() => expect(onProposal).toHaveBeenCalledTimes(1));
+    // The dialog gets the body as the service made it, both lists included.
+    const body = onProposal.mock.calls[0][0];
+    expect(body).toEqual(findings.assistantKiosk().body.preview);
+    expect(body.route_mismatches).toEqual(preview.route_mismatches);
+    expect(body.companion_fixes).toEqual(preview.companion_fixes);
+
+    const row = screen.getByTestId("assistant-proposal");
+    const hint = within(row).getByTestId("assistant-proposal-findings");
+    expect(hint).toHaveAttribute("data-route-mismatches", "1");
+    expect(hint).toHaveAttribute("data-companion-fixes", "1");
+    expect(hint.textContent).toBe("1 route warning, 1 companion fix: Review shows them in the preview.");
+    // The panel accepts no fix and makes no preview of its own.
+    expect(service.calls.filter((c) => c.method === "POST").map((c) => c.path)).toEqual([
+      `/session/${SESSION}/assistant/message`,
+    ]);
+  });
+
+  it("says nothing of findings for a preview that has none, or for a proposal whose preview it does not hold", async () => {
+    // A preview with a fix and no mismatch names only the fix.
+    const withFix = findings.assistantUnbank();
+    // A second proposal of the same answer: the panel holds no preview body of it.
+    const other = { ...withFix.body.proposals[0], preview_id: "prev_other" };
+    withFix.body.proposals = [other, withFix.body.proposals[0]];
+    // An answer whose preview has neither list filled.
+    const plain = findings.assistantUnbank();
+    plain.body.preview!.companion_fixes = [];
+    assistantService({
+      connected: [SESSION],
+      message: (_text, nth) => (nth === 1 ? withFix : plain),
+    });
+    const { user } = renderPanel({ assistant: { connected: true } });
+    await screen.findByTestId("assistant-status");
+    await sendMessage(user, "first");
+    await waitFor(() => expect(screen.getAllByTestId("assistant-proposal")).toHaveLength(2));
+    const [unopened, opened] = screen.getAllByTestId("assistant-proposal");
+    expect(within(unopened).queryByTestId("assistant-proposal-findings")).toBeNull();
+    expect(within(opened).getByTestId("assistant-proposal-findings").textContent).toBe(
+      "1 companion fix: Review shows it in the preview.",
+    );
+
+    await sendMessage(user, "second");
+    await waitFor(() => expect(screen.getAllByTestId("assistant-proposal")).toHaveLength(3));
+    const last = screen.getAllByTestId("assistant-proposal")[2];
+    expect(within(last).queryByTestId("assistant-proposal-findings")).toBeNull();
   });
 
   it("marks a valid proposal as valid and lists every proposal of the answer", async () => {

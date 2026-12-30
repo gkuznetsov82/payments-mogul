@@ -1137,6 +1137,32 @@ def test_clear_product_claim_refuses_while_references_remain(example):
         ("deposit_opening",
          f"world.vendor_agents[{BANK}].products[{BANK_DEPOSITS}].deposit_opening_balances[{ALPHA_CARD},settlement]"),
     ]
+    # The refusal has the shape of every guided delete (spec 97 §Delete): the
+    # target, the paths that can be used and, for the others, the reason.
+    assert err.details["target"] == {
+        "kind": "claim", "vendor_id": ALPHA, "product_id": ALPHA_CARD,
+        "custodian_role": "correspondent_product", "claim_ref": "settlement"}
+    assert err.details["choices"] == ["cancel", "remove_dependents"]
+    assert sorted(err.details["unavailable"]) == ["cascade", "rebind"]
+    assert all(isinstance(why, str) and why for why in err.details["unavailable"].values())
+    assert err.details["also_deletes"] == []
+    for reference in err.details["references"]:
+        assert reference["target_kind"] == "claim" and reference["target"] == {
+            k: v for k, v in err.details["target"].items() if k != "kind"}
+        assert reference["description"] and reference["owner"]["kind"] == "product"
+    own, opening = err.details["references"]
+    assert own["owner"] == {"kind": "product", "vendor_id": ALPHA, "product_id": ALPHA_CARD}
+    assert own["current"] == {"custodian_role": "correspondent_product", "claim_ref": "settlement"}
+    assert opening["owner"] == {"kind": "product", "vendor_id": BANK, "product_id": BANK_DEPOSITS}
+    assert opening["current"]["holder_id"] == ALPHA_CARD and opening["current"]["claim_ref"] == "settlement"
+    # What the refusal carried before is still there.
+    assert (err.details["kind"], err.details["id"], err.details["product_id"]) == ("claim", "settlement", ALPHA_CARD)
+    assert err.details["codes"] == ["E_CLAIM_REF_INVALID"]
+    assert opening["holder_id"] == ALPHA_CARD and opening["opening_amount"] == opening["current"]["opening_amount"]
+    # Each path the refusal does not offer is not an on_reference of the operation.
+    for path in err.details["unavailable"]:
+        assert refused(example, ("clear_product_claim", {**args, "on_reference": path})).reason == "invalid_argument"
+
     ctx = run(example, ("clear_product_claim", {**args, "on_reference": "remove_dependents"}))
     card = product(ctx, ALPHA_CARD)
     assert card["claims"] == [{"claim_ref": "fees", "custodian_role": "correspondent_product"}]
@@ -1737,3 +1763,140 @@ def test_clone_vendor_refuses_a_source_product_whose_id_is_not_text(example, pro
     error = refused(example, ("clone_vendor", {
         "vendor_id": vendor["vendor_id"], "new_vendor_id": "vendor_copy_x", "product_id_map": id_map}))
     assert error.reason == "not_allowed" and "product_id is not text" in str(error)
+
+
+# ------------------------------------------------- mcc as the document holds it
+
+
+def test_a_coding_table_read_from_the_document_is_sent_back_unchanged():
+    """A document may hold `mcc` unquoted, and the loader reads it as text. The
+    table read from such a draft is an argument as it stands: the entity pane
+    edits `coding_table` as the whole table."""
+    text = (ROOT / "configs/prototype_v3_runtime_example.yaml").read_text(encoding="utf-8")
+    unquoted = re.sub(r'mcc: "(\d{4})"', r"mcc: \1", text)
+    assert unquoted != text and validate_yaml_string(unquoted).valid
+    doc = d.parse_yaml(unquoted)
+    table = copy.deepcopy(product(doc, CARD_CHANNEL)["coding_table"])
+    assert {type(entry["mcc"]) for entry in table.values()} == {int}
+
+    same = run(doc, ("update_product", {"product_id": CARD_CHANNEL, "coding_table": copy.deepcopy(table)}))
+    assert product(same, CARD_CHANNEL)["coding_table"] == table
+    assert_valid(same)
+
+    table["default"]["threeds_rate"] = 0.35
+    ctx = run(doc, ("update_product", {"product_id": CARD_CHANNEL, "coding_table": copy.deepcopy(table)}))
+    assert product(ctx, CARD_CHANNEL)["coding_table"] == table
+    assert_valid(ctx)
+
+
+def test_mcc_is_taken_as_text_or_as_an_integer_wherever_a_coding_table_is_an_argument(example):
+    numbered = {"default": {"mcc": 5999, "threeds_rate": 0.1}, "grocery": {"mcc": "5411", "threeds_rate": 0.0}}
+    channel = {**CHANNEL_PRODUCT, "coding_table": numbered}
+    ctx = run(example, ("create_product", channel))
+    assert product(ctx, CHANNEL_PRODUCT["product_id"])["coding_table"] == numbered
+    assert_valid(ctx)
+    first = {k: v for k, v in channel.items() if k != "vendor_id"}
+    ctx = run(example, ("create_vendor", {"vendor_id": "vendor_shops", "vendor_label": "Shops", "product": first}))
+    assert product(ctx, CHANNEL_PRODUCT["product_id"])["coding_table"] == numbered
+    assert_valid(ctx)
+    # The value is still the loader's to judge: one it rejects is written and reported.
+    ctx = run(example, ("update_product", {
+        "product_id": CARD_CHANNEL, "coding_table": {"default": {"mcc": 54, "threeds_rate": 0.1}}}))
+    assert error_codes(ctx) == ["E_CHANNEL_NEEDS_INVALID"]
+    # A value that is neither text nor a whole number is not an mcc.
+    for wrong in (54.11, True, ["5411"], {"code": "5411"}):
+        err = refused(example, ("update_product", {
+            "product_id": CARD_CHANNEL, "coding_table": {"default": {"mcc": wrong, "threeds_rate": 0.1}}}))
+        assert (err.reason, err.details["argument"]) == ("invalid_argument", "coding_table"), wrong
+
+
+# ---------------------------------- an opening a kit applies, named by the kit
+
+
+@pytest.fixture()
+def probe_kit():
+    """Register a kit for one test: its handler is the function the test gives."""
+    name = "kit_probe_of_a_test"
+    steps: list[Any] = []
+
+    def handler(ctx: registry.OpContext, args: dict[str, Any]) -> None:
+        for step in steps:
+            step(ctx)
+
+    registry.all_specs()
+    registry._REGISTRY[name] = registry.OperationSpec(
+        name=name, group="kits", summary="", params={}, required=(), companions=(), codes=(),
+        handler=handler, kit=True)
+    try:
+        yield name, steps
+    finally:
+        del registry._REGISTRY[name]
+
+
+def test_a_kit_says_which_row_of_the_money_table_an_opening_is(example, probe_kit):
+    """A kit that knows what a container is for names the opening it applies;
+    the primitive still names the amount once, with the kit's words."""
+    name, steps = probe_kit
+    opening = {"product_id": SCHEME_ACCESS, "vendor_id": SCHEME,
+               "container_ref": "scheme_settlement_container", "opening_amount": 250.0}
+    steps.append(lambda ctx: ctx.apply("set_container_opening", opening, money_fact={
+        "amount": "Scheme settlement container", "given_as": "scheme.settlement_opening_amount",
+        "runtime_resolution": "receives purchase settlement and pays net refunds"}))
+    ctx = run(example, (name, {}))
+    [fact] = ctx.money_facts
+    assert fact["amount"] == "Scheme settlement container"
+    assert fact["given_as"] == "scheme.settlement_opening_amount"
+    assert fact["runtime_resolution"] == "receives purchase settlement and pays net refunds"
+    # What the kit did not say is the primitive's.
+    assert fact["operation"] == "set_container_opening" and fact["from_kit"] == name
+    assert fact["opening_amount"] == {"amount": 250.0, "currency": "USD"}
+    assert fact["holder"] == f"product '{SCHEME_ACCESS}' of vendor '{SCHEME}'"
+    assert "fee and settlement_demand payments" in fact["payment_source"]
+    # Without the kit's word the same opening is the row the primitive finds.
+    assert [f["amount"] for f in run(example, ("set_container_opening", opening)).money_facts] == [
+        "Path-sink or rail vault"]
+
+
+def test_a_kit_names_an_opening_by_the_ids_of_the_end_of_the_batch(example, probe_kit):
+    name, steps = probe_kit
+    opening = {"product_id": SCHEME_ACCESS, "container_ref": "scheme_settlement_container",
+               "opening_amount": 0}
+    steps.append(lambda ctx: ctx.apply(
+        "set_container_opening", opening,
+        money_fact=lambda ids: {"amount": "Scheme settlement container",
+                                "payment_source": f"the container of {ids.of('product', SCHEME_ACCESS)}"}))
+    ctx = run(example, (name, {}),
+              ("rename_product", {"product_id": SCHEME_ACCESS, "new_product_id": "prod_scheme_renamed"}))
+    [fact] = ctx.money_facts
+    assert fact["amount"] == "Scheme settlement container"
+    assert fact["payment_source"] == "the container of prod_scheme_renamed"
+    assert fact["product_id"] == "prod_scheme_renamed" and "prod_scheme_renamed" in fact["holder"]
+    assert fact["opening_amount"] == {"amount": 0, "currency": "USD"}
+
+
+def test_what_a_kit_says_holds_for_the_operation_it_applies_only(example, probe_kit):
+    """The word of a caller is for the operation it applies: an operation
+    applied further down, or after it, names its own row."""
+    name, steps = probe_kit
+    scheme = {"product_id": SCHEME_ACCESS, "container_ref": "scheme_settlement_container", "opening_amount": 1}
+    claim = {**BANK_ADDR, "holder_id": ALPHA_CARD, "claim_ref": "settlement", "opening_amount": 7}
+    seen: list[Any] = []
+
+    def inner(ctx: registry.OpContext) -> None:
+        seen.append(ctx.fact_named_by_caller)
+        ctx.apply("set_container_opening", scheme)
+        ctx.apply("set_deposit_opening", claim, money_fact={"amount": "Issuer settlement claim", "note": "kit"})
+
+    steps.append(inner)
+    registry._REGISTRY["kit_outer_probe_of_a_test"] = registry.OperationSpec(
+        name="kit_outer_probe_of_a_test", group="kits", summary="", params={}, required=(),
+        companions=(), codes=(), kit=True,
+        handler=lambda ctx, args: ctx.apply(name, {}, money_fact={"amount": "Custodian cash"}))
+    try:
+        ctx = run(example, ("kit_outer_probe_of_a_test", {}))
+    finally:
+        del registry._REGISTRY["kit_outer_probe_of_a_test"]
+    assert seen == [{"amount": "Custodian cash"}]
+    assert sorted((f["amount"], f.get("note")) for f in ctx.money_facts) == [
+        ("Issuer settlement claim", "kit"), ("Path-sink or rail vault", None)]
+    assert ctx.fact_named_by_caller is None

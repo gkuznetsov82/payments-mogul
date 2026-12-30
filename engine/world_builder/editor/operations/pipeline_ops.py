@@ -72,7 +72,7 @@ from engine.world_builder.editor import document as d
 from engine.world_builder.editor.errors import OperationError
 from engine.world_builder.editor.registry import (
     BOOLEAN, INTEGER, NUMBER, ON_REFERENCE, STRING, OpContext,
-    array_of, choice, described, enum, new_id, open_shape, operation, option, ref,
+    any_of, array_of, choice, described, enum, new_id, open_shape, operation, option, ref,
     required_when, when,
 )
 
@@ -302,6 +302,34 @@ def _policy(description: str) -> dict[str, Any]:
     return enum(VALUE_DATE_POLICIES, description)
 
 
+# Chapter 40 §Value-date offset rules: the policies that need their offset
+# (`_require_offset` makes the refusal).
+_PLUS_X_POLICIES = tuple(p for p in VALUE_DATE_POLICIES if _PLUS_X in p)
+
+
+def _offset(description: str, policy_field: str) -> dict[str, Any]:
+    """The offset of a date policy: required while the policy named in the
+    same call is a `plus_x` policy."""
+    return required_when(described(INTEGER, description), **{policy_field: _PLUS_X_POLICIES})
+
+
+def _as_update(fields: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """The fields of a rule as an update takes them. What the rule already
+    holds counts (an offset it has, a driver it keeps), so no field is marked
+    as required by another field of the call. A row inside a field (a step of
+    a sequence) is new and keeps its marks."""
+    out = copy.deepcopy(fields)
+    for schema in out.values():
+        schema.pop("x-required", None)
+    return out
+
+
+# A contract with no amount driver is refused (`_require_driver`).
+_ONE_DRIVER = any_of(
+    "count_cost", "amount_percentage", "formula_ref",
+    text="The contract needs at least one amount driver")
+
+
 # A nested object whose keys chapter 40 fixes declares `additionalProperties:
 # False`: the registry then refuses a misnamed key instead of writing a key the
 # loader would ignore.
@@ -434,8 +462,9 @@ _DESTINATION_FIELDS = {
     "value_date_policy": _policy(
         "destinations[].value_date_policy. Default same_day; a synchronous destination must "
         "use same_day"),
-    "value_date_offset_days": described(
-        INTEGER, "destinations[].value_date_offset_days (>= 0); required when the policy contains plus_x"),
+    "value_date_offset_days": _offset(
+        "destinations[].value_date_offset_days (>= 0); required when the policy contains plus_x",
+        "value_date_policy"),
     "amount_basis": described(
         STRING, "destinations[].amount_basis reference token, for example transaction_intent_amount"),
     "currency_mode": enum(CURRENCY_MODES, "destinations[].currency_mode"),
@@ -457,6 +486,7 @@ _DESTINATION_KEY = {
 
 _DESTINATION_ITEM = {
     "type": "object",
+    "description": "One destination: the role the intent is forwarded to and the id it arrives under",
     "properties": {**_DESTINATION_KEY, **_DESTINATION_FIELDS},
     "required": ["destination_role", "outgoing_intent_id"],
     "additionalProperties": False,
@@ -691,7 +721,7 @@ _DESTINATION_CLEARABLE = (
             "outgoing_intent",
             "New destinations[].outgoing_intent_id; never a reserved id, and not a fee_id, "
             "settlement_demand_id or penalty_fee_id of any profile"),
-        **_DESTINATION_FIELDS,
+        **_as_update(_DESTINATION_FIELDS),
         "clear": _clear_param(_DESTINATION_CLEARABLE),
     },
     required=("pipeline_profile_id", "intent_id"),
@@ -821,8 +851,9 @@ _POSTING_FIELDS = {
         "posting_rules[].amount_basis reference token, for example transaction_intent_amount "
         "or fee_amount"),
     "value_date_policy": _policy("posting_rules[].value_date_policy"),
-    "value_date_offset_days": described(
-        INTEGER, "posting_rules[].value_date_offset_days (>= 0); required when the policy contains plus_x"),
+    "value_date_offset_days": _offset(
+        "posting_rules[].value_date_offset_days (>= 0); required when the policy contains plus_x",
+        "value_date_policy"),
 }
 
 _POSTING_CODES = (
@@ -835,12 +866,18 @@ _POSTING_CODES = (
 _RULE_CHOICE = choice(
     option("by trigger", "trigger_id", also=("occurrence",)), option("by position", "index"),
     required=True)
-_RULE_ADDRESS = {
-    "trigger_id": _trigger(
-        "trigger_id of the rule (with occurrence when several rules share it). Give this or index"),
-    "occurrence": _OCCURRENCE,
-    "index": described(INTEGER, "Instead of trigger_id: zero-based position of the rule in the list"),
-}
+
+
+def _rule_address(kind: str) -> dict[str, dict[str, Any]]:
+    """The arguments that address one existing rule of the profile: the
+    trigger of one of its rules of that kind, or a position."""
+    return {
+        "trigger_id": _of_profile(
+            kind,
+            "trigger_id of the rule (with occurrence when several rules share it). Give this or index"),
+        "occurrence": _OCCURRENCE,
+        "index": described(INTEGER, "Instead of trigger_id: zero-based position of the rule in the list"),
+    }
 
 
 @operation(
@@ -876,9 +913,9 @@ def add_posting_rule(ctx: OpContext, args: dict[str, Any]) -> None:
     summary="Change fields of one posting rule of a profile. Only the fields given change.",
     params={
         "pipeline_profile_id": _PROFILE_ID,
-        **_RULE_ADDRESS,
+        **_rule_address("posting_rule"),
         "new_trigger_id": _trigger("New posting_rules[].trigger_id"),
-        **_POSTING_FIELDS,
+        **_as_update(_POSTING_FIELDS),
         "clear": _clear_param(("amount_basis", "value_date_offset_days")),
     },
     required=("pipeline_profile_id",),
@@ -902,7 +939,7 @@ def update_posting_rule(ctx: OpContext, args: dict[str, Any]) -> None:
     summary="Remove one posting rule from a profile.",
     params={
         "pipeline_profile_id": _PROFILE_ID,
-        **_RULE_ADDRESS,
+        **_rule_address("posting_rule"),
         "on_reference": _ON_REFERENCE,
     },
     required=("pipeline_profile_id",),
@@ -1022,9 +1059,9 @@ _TRANSFER_FIELDS = {
         "asset_transfer_rules[].amount_basis reference token, for example "
         "transaction_intent_amount or fee_amount"),
     "value_date_policy": _policy("asset_transfer_rules[].value_date_policy"),
-    "value_date_offset_days": described(
-        INTEGER,
-        "asset_transfer_rules[].value_date_offset_days (>= 0); required when the policy contains plus_x"),
+    "value_date_offset_days": _offset(
+        "asset_transfer_rules[].value_date_offset_days (>= 0); required when the policy contains plus_x",
+        "value_date_policy"),
 }
 
 _TRANSFER_CODES = (
@@ -1119,10 +1156,10 @@ def add_asset_transfer(ctx: OpContext, args: dict[str, Any]) -> None:
     ),
     params={
         "pipeline_profile_id": _PROFILE_ID,
-        **_RULE_ADDRESS,
+        **_rule_address("asset_transfer"),
         "new_trigger_id": _trigger("New asset_transfer_rules[].trigger_id"),
         **_TRANSFER_ENDS,
-        **_TRANSFER_FIELDS,
+        **_as_update(_TRANSFER_FIELDS),
         "clear": _clear_param(("amount_basis", "value_date_offset_days")),
     },
     required=("pipeline_profile_id",),
@@ -1150,7 +1187,7 @@ def update_asset_transfer(ctx: OpContext, args: dict[str, Any]) -> None:
     summary="Remove one asset-transfer rule from a profile.",
     params={
         "pipeline_profile_id": _PROFILE_ID,
-        **_RULE_ADDRESS,
+        **_rule_address("asset_transfer"),
         "on_reference": _ON_REFERENCE,
     },
     required=("pipeline_profile_id",),
@@ -1184,8 +1221,8 @@ _STEP_FIELDS = {
         "penalty_fee_id), or disable_tx (the creditor product stops serving the debtor)"),
     "date_policy": _policy(
         "When the step falls due, counted from the payment_due_date of the oldest overdue invoice"),
-    "date_offset_days": described(
-        INTEGER, "Offset of date_policy (>= 0); required when date_policy contains plus_x"),
+    "date_offset_days": _offset(
+        "Offset of date_policy (>= 0); required when date_policy contains plus_x", "date_policy"),
     "text": described(STRING, "Text of the step, shown to the operator; not empty"),
     "overdue_amount": described(
         _AMOUNT,
@@ -1210,10 +1247,9 @@ _STEP_FIELDS = {
     "recurrence_date_policy": when(required_when(_policy(
         "penalty with continue_while_unpaid true: when the penalty recurs"),
         **_RECURRING_ONLY), **_RECURRING_ONLY),
-    "recurrence_date_offset_days": when(described(
-        INTEGER,
-        "Offset of recurrence_date_policy (>= 0); required when that policy contains plus_x"),
-        **_RECURRING_ONLY),
+    "recurrence_date_offset_days": when(_offset(
+        "Offset of recurrence_date_policy (>= 0); required when that policy contains plus_x",
+        "recurrence_date_policy"), **_RECURRING_ONLY),
     "recurrence_anchor": when(required_when(enum(
         NON_PAYMENT_RECURRENCE_ANCHORS,
         "penalty with continue_while_unpaid true: what the recurrence date is counted from"),
@@ -1221,22 +1257,30 @@ _STEP_FIELDS = {
 }
 
 
+# A penalty with no amount is refused (`_check_step`).
+_PENALTY_AMOUNT = any_of(
+    "amount_percentage", "fixed_amount",
+    text="A penalty needs amount_percentage, fixed_amount, or both", when=_PENALTY_ONLY)
+
+
 def _step_fields_of_an_update() -> dict[str, dict[str, Any]]:
-    """The step fields as an update takes them: the step's type may be left as
-    it is, so no field depends on the event_type of the call."""
-    fields = copy.deepcopy(_STEP_FIELDS)
+    """The step fields as an update takes them: the step's type and what it
+    already holds may be left as they are, so no field depends on another
+    field of the call."""
+    fields = _as_update(_STEP_FIELDS)
     for schema in fields.values():
         schema.pop("x-when", None)
-        schema.pop("x-required", None)
     return fields
 
 
 
 _STEP_ITEM = {
     "type": "object",
+    "description": "One step of the sequence: a warning, a penalty or disable_tx",
     "properties": _STEP_FIELDS,
     "required": ["event_type", "date_policy", "text"],
     "additionalProperties": False,
+    "x-any-of": [_PENALTY_AMOUNT],
 }
 
 _STEP_CODES = (
@@ -1378,14 +1422,15 @@ _FEE_FIELDS = {
     "non_payable_statement": described(
         BOOLEAN, "true makes the fee an informational statement that is never paid"),
     "invoice_issue_date_policy": _policy("fees[].invoice_issue_date_policy"),
-    "invoice_issue_date_offset_days": described(
-        INTEGER, "Offset of invoice_issue_date_policy (>= 0); required for a plus_x policy"),
+    "invoice_issue_date_offset_days": _offset(
+        "Offset of invoice_issue_date_policy (>= 0); required for a plus_x policy", "invoice_issue_date_policy"),
     "payment_due_date_policy": _policy("fees[].payment_due_date_policy"),
-    "payment_due_date_offset_days": described(
-        INTEGER, "Offset of payment_due_date_policy (>= 0); required for a plus_x policy"),
+    "payment_due_date_offset_days": _offset(
+        "Offset of payment_due_date_policy (>= 0); required for a plus_x policy", "payment_due_date_policy"),
     "settlement_value_date_policy": _policy("fees[].settlement_value_date_policy"),
-    "settlement_value_date_offset_days": described(
-        INTEGER, "Offset of settlement_value_date_policy (>= 0); required for a plus_x policy"),
+    "settlement_value_date_offset_days": _offset(
+        "Offset of settlement_value_date_policy (>= 0); required for a plus_x policy",
+        "settlement_value_date_policy"),
     "settlement_trigger_event": described(
         STRING,
         "fees[].settlement_trigger_event: invoice_transaction_event for deferred fee collection"),
@@ -1472,6 +1517,7 @@ def add_fee_sequence(ctx: OpContext, args: dict[str, Any]) -> None:
         "pipeline_profile_id", "sequence_id", "fee_id", "beneficiary_role",
         "settlement_value_date_policy",
     ),
+    any_of=(_ONE_DRIVER,),
     companions=(
         "add_fee_sequence when the sequence does not exist yet",
         "at least one of count_cost, amount_percentage, formula_ref",
@@ -1503,7 +1549,7 @@ def add_fee(ctx: OpContext, args: dict[str, Any]) -> None:
     params={
         "pipeline_profile_id": _PROFILE_ID,
         "fee_id": _of_profile("fee", "fee_id of the fee to change"),
-        **_FEE_FIELDS,
+        **_as_update(_FEE_FIELDS),
         "clear": _clear_param(_FEE_CLEARABLE),
     },
     required=("pipeline_profile_id", "fee_id"),
@@ -1548,11 +1594,11 @@ _DEMAND_FIELDS = {
         "settlement_demands[].debtor_role: a bound role, a ctx.* reference, ctx.pop, or "
         "load_payer on the load demand of a funding rail", also=(LOAD_PAYER_ROLE,)),
     "invoice_issue_date_policy": _policy("settlement_demands[].invoice_issue_date_policy"),
-    "invoice_issue_date_offset_days": described(
-        INTEGER, "Offset of invoice_issue_date_policy (>= 0); required for a plus_x policy"),
+    "invoice_issue_date_offset_days": _offset(
+        "Offset of invoice_issue_date_policy (>= 0); required for a plus_x policy", "invoice_issue_date_policy"),
     "payment_due_date_policy": _policy("settlement_demands[].payment_due_date_policy"),
-    "payment_due_date_offset_days": described(
-        INTEGER, "Offset of payment_due_date_policy (>= 0); required for a plus_x policy"),
+    "payment_due_date_offset_days": _offset(
+        "Offset of payment_due_date_policy (>= 0); required for a plus_x policy", "payment_due_date_policy"),
     "netting": described(
         BOOLEAN,
         "settlement_demands[].netting: true (the loader default) joins the signed aggregation "
@@ -1617,6 +1663,7 @@ def add_settlement_demand_sequence(ctx: OpContext, args: dict[str, Any]) -> None
         "pipeline_profile_id", "sequence_id", "settlement_demand_id", "creditor_role", "debtor_role",
         "invoice_issue_date_policy", "payment_due_date_policy",
     ),
+    any_of=(_ONE_DRIVER,),
     companions=(
         "add_settlement_demand_sequence when the sequence does not exist yet",
         "at least one of amount_percentage, count_cost, formula_ref",
@@ -1653,7 +1700,7 @@ def add_settlement_demand(ctx: OpContext, args: dict[str, Any]) -> None:
     params={
         "pipeline_profile_id": _PROFILE_ID,
         "settlement_demand_id": _of_profile("demand", "settlement_demand_id of the demand to change"),
-        **_DEMAND_FIELDS,
+        **_as_update(_DEMAND_FIELDS),
         "clear": _clear_param(_DEMAND_CLEARABLE),
     },
     required=("pipeline_profile_id", "settlement_demand_id"),
@@ -1875,7 +1922,8 @@ def _require_map(profile: dict[str, Any], ledger_ref: str) -> dict[str, Any]:
     params={
         "pipeline_profile_id": _PROFILE_ID,
         "ledger_ref": _of_profile(
-            "ledger", "ledger_value_container_map[].ledger_ref: a ledger of the profile; one map per ledger"),
+            "ledger", "ledger_value_container_map[].ledger_ref: a ledger of the profile; one map per ledger",
+            where={"mapped": False}),
         **_MAP_TARGET,
         "mapping_mode": _MAP_MODE,
     },
@@ -1904,7 +1952,8 @@ def add_ledger_map(ctx: OpContext, args: dict[str, Any]) -> None:
     ),
     params={
         "pipeline_profile_id": _PROFILE_ID,
-        "ledger_ref": _of_profile("ledger", "ledger_ref of the map to change"),
+        "ledger_ref": _of_profile(
+            "ledger", "ledger_ref of the map to change: a mapped ledger", where={"mapped": True}),
         **_MAP_TARGET,
         "mapping_mode": _MAP_MODE,
         "clear": _clear_param(("mapping_mode",)),
@@ -1945,7 +1994,8 @@ def update_ledger_map(ctx: OpContext, args: dict[str, Any]) -> None:
     summary="Remove the map of one ledger from a profile.",
     params={
         "pipeline_profile_id": _PROFILE_ID,
-        "ledger_ref": _of_profile("ledger", "ledger_ref of the map to remove"),
+        "ledger_ref": _of_profile(
+            "ledger", "ledger_ref of the map to remove: a mapped ledger", where={"mapped": True}),
         "on_reference": _ON_REFERENCE,
     },
     required=("pipeline_profile_id", "ledger_ref"),
@@ -2032,6 +2082,7 @@ def _require_step(steps: list[Any], index: int, contract_id: str, profile: dict[
     },
     required=("pipeline_profile_id", "event_type", "date_policy", "text"),
     choices=(_STEP_CONTRACT,),
+    any_of=(_PENALTY_AMOUNT,),
     companions=(
         "a penalty needs penalty_fee_id and at least one of amount_percentage, fixed_amount",
         "continue_while_unpaid true needs recurrence_date_policy and recurrence_anchor",

@@ -4,7 +4,7 @@
   "status": 200,
   "body": {
    "ok": true,
-   "session_id": "sess_8a422b592b3e",
+   "session_id": "sess_0c30e637dc03",
    "operations": [
     {
      "name": "delete_product",
@@ -16,10 +16,18 @@
       "properties": {
        "product_id": {
         "type": "string",
+        "x-ref": {
+         "kind": "product",
+         "vendor": "vendor_id"
+        },
         "description": "product_id of the product to delete"
        },
        "vendor_id": {
         "type": "string",
+        "x-ref": {
+         "kind": "vendor",
+         "of": "product_id"
+        },
         "description": "vendor_id that owns it; narrows the lookup"
        },
        "on_reference": {
@@ -35,7 +43,70 @@
        },
        "rebind_map": {
         "type": "object",
-        "description": "For on_reference=rebind: the replacement target. Either one target for every reference ({\"*\": <target>}) or one per reference path ({<reference path>: <target>}). A target has the same shape as the id arguments of the deleted entity. Here a target is a product_id, or {product_id, vendor_id}."
+        "propertyNames": {
+         "type": "string",
+         "description": "The path of a remaining reference, as the refusal lists it"
+        },
+        "additionalProperties": {
+         "type": "object",
+         "description": "The new target of that reference: another product",
+         "properties": {
+          "product_id": {
+           "type": "string",
+           "x-ref": {
+            "kind": "product",
+            "vendor": "vendor_id"
+           },
+           "description": "product_id of the product the reference names instead"
+          },
+          "vendor_id": {
+           "type": "string",
+           "x-ref": {
+            "kind": "vendor",
+            "of": "product_id"
+           },
+           "description": "vendor_id that owns that product; narrows the lookup"
+          }
+         },
+         "additionalProperties": false,
+         "required": [
+          "product_id"
+         ]
+        },
+        "properties": {
+         "*": {
+          "type": "object",
+          "description": "The new target of every reference the map does not name by its path: another product",
+          "properties": {
+           "product_id": {
+            "type": "string",
+            "x-ref": {
+             "kind": "product",
+             "vendor": "vendor_id"
+            },
+            "description": "product_id of the product the reference names instead"
+           },
+           "vendor_id": {
+            "type": "string",
+            "x-ref": {
+             "kind": "vendor",
+             "of": "product_id"
+            },
+            "description": "vendor_id that owns that product; narrows the lookup"
+           }
+          },
+          "additionalProperties": false,
+          "required": [
+           "product_id"
+          ]
+         }
+        },
+        "description": "For on_reference=rebind: the new target of each remaining reference, by the path the refusal lists it under (details.references[].path). The key * gives one target to every reference the map does not name. A target is another product.",
+        "x-when": {
+         "on_reference": [
+          "rebind"
+         ]
+        }
        }
       },
       "required": [
@@ -70,6 +141,9 @@
       "properties": {
        "vendor_id": {
         "type": "string",
+        "x-ref": {
+         "kind": "vendor"
+        },
         "description": "vendor_id of the vendor to delete"
        },
        "on_reference": {
@@ -85,7 +159,80 @@
        },
        "rebind_map": {
         "type": "object",
-        "description": "For on_reference=rebind: the replacement target. Either one target for every reference ({\"*\": <target>}) or one per reference path ({<reference path>: <target>}). A target has the same shape as the id arguments of the deleted entity. Here a target is {product_id, optional vendor_id} for a reference to one of its products and {vendor_id} for a role that names the vendor by agent_id; one object may carry both."
+        "propertyNames": {
+         "type": "string",
+         "description": "The path of a remaining reference, as the refusal lists it"
+        },
+        "additionalProperties": {
+         "type": "object",
+         "description": "The new target of that reference: another product for a reference to one of the vendor's products (product_id; vendor_id narrows the lookup), another vendor for a role that names the vendor by agent_id (vendor_id); one target may carry both",
+         "properties": {
+          "product_id": {
+           "type": "string",
+           "x-ref": {
+            "kind": "product",
+            "vendor": "vendor_id"
+           },
+           "description": "product_id of the product a reference to a product names instead"
+          },
+          "vendor_id": {
+           "type": "string",
+           "x-ref": {
+            "kind": "vendor"
+           },
+           "description": "vendor_id of the vendor a role that named the deleted vendor names instead; with product_id, the vendor that owns that product"
+          }
+         },
+         "additionalProperties": false,
+         "x-any-of": [
+          {
+           "keys": [
+            "product_id",
+            "vendor_id"
+           ],
+           "text": "A target names a product, a vendor, or both"
+          }
+         ]
+        },
+        "properties": {
+         "*": {
+          "type": "object",
+          "description": "The new target of every reference the map does not name by its path: another product for a reference to one of the vendor's products (product_id; vendor_id narrows the lookup), another vendor for a role that names the vendor by agent_id (vendor_id); one target may carry both",
+          "properties": {
+           "product_id": {
+            "type": "string",
+            "x-ref": {
+             "kind": "product",
+             "vendor": "vendor_id"
+            },
+            "description": "product_id of the product a reference to a product names instead"
+           },
+           "vendor_id": {
+            "type": "string",
+            "x-ref": {
+             "kind": "vendor"
+            },
+            "description": "vendor_id of the vendor a role that named the deleted vendor names instead; with product_id, the vendor that owns that product"
+           }
+          },
+          "additionalProperties": false,
+          "x-any-of": [
+           {
+            "keys": [
+             "product_id",
+             "vendor_id"
+            ],
+            "text": "A target names a product, a vendor, or both"
+           }
+          ]
+         }
+        },
+        "description": "For on_reference=rebind: the new target of each remaining reference, by the path the refusal lists it under (details.references[].path). The key * gives one target to every reference the map does not name. A target is another product for a reference to one of the vendor's products (product_id; vendor_id narrows the lookup), another vendor for a role that names the vendor by agent_id (vendor_id); one target may carry both.",
+        "x-when": {
+         "on_reference": [
+          "rebind"
+         ]
+        }
        }
       },
       "required": [
@@ -119,6 +266,9 @@
       "properties": {
        "pop_id": {
         "type": "string",
+        "x-ref": {
+         "kind": "pop"
+        },
         "description": "pop_id of the Pop to delete"
        },
        "on_reference": {
@@ -185,7 +335,7 @@
    "ok": false,
    "reason": "operation_refused",
    "message": "delete_product: product 'vendor_beta/prod_prepaid_beta' is still referenced in 3 place(s): world.pops[pop_main].product_links[vendor_beta/prod_prepaid_beta]; world.vendor_agents[vendor_proto_bank].products[prod_proto_bank_deposits].deposit_opening_balances[prod_prepaid_beta/settlement]; world.vendor_agents[vendor_proto_bank].products[prod_proto_bank_deposits].deposit_opening_balances[prod_prepaid_beta/fees]. Choose on_reference: cascade. rebind and remove_dependents cannot be used: 'prod_prepaid_beta' is the last product of vendor 'vendor_beta' and a vendor keeps at least one product, so this path is refused unless the same batch adds another product to the vendor or deletes the vendor. cascade also deletes vendor 'vendor_beta'.",
-   "session_id": "sess_8a422b592b3e",
+   "session_id": "sess_0c30e637dc03",
    "refusal": {
     "reason": "references_remain",
     "message": "delete_product: product 'vendor_beta/prod_prepaid_beta' is still referenced in 3 place(s): world.pops[pop_main].product_links[vendor_beta/prod_prepaid_beta]; world.vendor_agents[vendor_proto_bank].products[prod_proto_bank_deposits].deposit_opening_balances[prod_prepaid_beta/settlement]; world.vendor_agents[vendor_proto_bank].products[prod_proto_bank_deposits].deposit_opening_balances[prod_prepaid_beta/fees]. Choose on_reference: cascade. rebind and remove_dependents cannot be used: 'prod_prepaid_beta' is the last product of vendor 'vendor_beta' and a vendor keeps at least one product, so this path is refused unless the same batch adds another product to the vendor or deletes the vendor. cascade also deletes vendor 'vendor_beta'.",
@@ -268,11 +418,11 @@
   "body": {
    "ok": false,
    "reason": "operation_refused",
-   "message": "delete_product: 'prod_prepaid_beta' is the last product of vendor 'vendor_beta', and a vendor keeps at least one product. Choose on_reference: cascade, which also deletes the vendor, or add another product to the vendor or delete the vendor in the same batch.",
-   "session_id": "sess_8a422b592b3e",
+   "message": "delete_product: on_reference=remove_dependents would leave vendor 'vendor_beta' with no product. Choose on_reference: cascade. rebind and remove_dependents cannot be used: 'prod_prepaid_beta' is the last product of vendor 'vendor_beta' and a vendor keeps at least one product, so this path is refused unless the same batch adds another product to the vendor or deletes the vendor. cascade also deletes vendor 'vendor_beta'.",
+   "session_id": "sess_0c30e637dc03",
    "refusal": {
     "reason": "would_leave_vendor_without_product",
-    "message": "delete_product: 'prod_prepaid_beta' is the last product of vendor 'vendor_beta', and a vendor keeps at least one product. Choose on_reference: cascade, which also deletes the vendor, or add another product to the vendor or delete the vendor in the same batch.",
+    "message": "delete_product: on_reference=remove_dependents would leave vendor 'vendor_beta' with no product. Choose on_reference: cascade. rebind and remove_dependents cannot be used: 'prod_prepaid_beta' is the last product of vendor 'vendor_beta' and a vendor keeps at least one product, so this path is refused unless the same batch adds another product to the vendor or deletes the vendor. cascade also deletes vendor 'vendor_beta'.",
     "operation": "delete_product",
     "index": 0,
     "from_kit": null,
@@ -353,6 +503,180 @@
    }
   }
  },
+ "product_rebind_refused": {
+  "status": 422,
+  "body": {
+   "ok": false,
+   "reason": "operation_refused",
+   "message": "delete_product: on_reference=rebind would leave vendor 'vendor_beta' with no product. Choose on_reference: cascade. rebind and remove_dependents cannot be used: 'prod_prepaid_beta' is the last product of vendor 'vendor_beta' and a vendor keeps at least one product, so this path is refused unless the same batch adds another product to the vendor or deletes the vendor. cascade also deletes vendor 'vendor_beta'.",
+   "session_id": "sess_0c30e637dc03",
+   "refusal": {
+    "reason": "would_leave_vendor_without_product",
+    "message": "delete_product: on_reference=rebind would leave vendor 'vendor_beta' with no product. Choose on_reference: cascade. rebind and remove_dependents cannot be used: 'prod_prepaid_beta' is the last product of vendor 'vendor_beta' and a vendor keeps at least one product, so this path is refused unless the same batch adds another product to the vendor or deletes the vendor. cascade also deletes vendor 'vendor_beta'.",
+    "operation": "delete_product",
+    "index": 0,
+    "from_kit": null,
+    "details": {
+     "target": {
+      "kind": "product",
+      "vendor_id": "vendor_beta",
+      "product_id": "prod_prepaid_beta"
+     },
+     "references": [
+      {
+       "path": "world.pops[pop_main].product_links[vendor_beta/prod_prepaid_beta]",
+       "kind": "product_link",
+       "description": "Pop 'pop_main' links to instrument vendor_beta/prod_prepaid_beta",
+       "owner": {
+        "kind": "pop",
+        "id": "pop_main"
+       },
+       "target_kind": "product",
+       "target": {
+        "vendor_id": "vendor_beta",
+        "product_id": "prod_prepaid_beta"
+       },
+       "current": "vendor_beta/prod_prepaid_beta"
+      },
+      {
+       "path": "world.vendor_agents[vendor_proto_bank].products[prod_proto_bank_deposits].deposit_opening_balances[prod_prepaid_beta/settlement]",
+       "kind": "deposit_opening_holder",
+       "description": "custodian vendor_proto_bank/prod_proto_bank_deposits opens claim 'settlement' of holder 'prod_prepaid_beta' at 10000000.0",
+       "owner": {
+        "kind": "product",
+        "id": "vendor_proto_bank/prod_proto_bank_deposits"
+       },
+       "target_kind": "product",
+       "target": {
+        "vendor_id": "vendor_beta",
+        "product_id": "prod_prepaid_beta"
+       },
+       "current": "prod_prepaid_beta"
+      },
+      {
+       "path": "world.vendor_agents[vendor_proto_bank].products[prod_proto_bank_deposits].deposit_opening_balances[prod_prepaid_beta/fees]",
+       "kind": "deposit_opening_holder",
+       "description": "custodian vendor_proto_bank/prod_proto_bank_deposits opens claim 'fees' of holder 'prod_prepaid_beta' at 15000.0",
+       "owner": {
+        "kind": "product",
+        "id": "vendor_proto_bank/prod_proto_bank_deposits"
+       },
+       "target_kind": "product",
+       "target": {
+        "vendor_id": "vendor_beta",
+        "product_id": "prod_prepaid_beta"
+       },
+       "current": "prod_prepaid_beta"
+      }
+     ],
+     "choices": [
+      "cancel",
+      "cascade"
+     ],
+     "unavailable": {
+      "rebind": "'prod_prepaid_beta' is the last product of vendor 'vendor_beta' and a vendor keeps at least one product, so this path is refused unless the same batch adds another product to the vendor or deletes the vendor",
+      "remove_dependents": "'prod_prepaid_beta' is the last product of vendor 'vendor_beta' and a vendor keeps at least one product, so this path is refused unless the same batch adds another product to the vendor or deletes the vendor"
+     },
+     "also_deletes": [
+      {
+       "kind": "vendor",
+       "vendor_id": "vendor_beta"
+      }
+     ],
+     "vendor_id": "vendor_beta",
+     "product_id": "prod_prepaid_beta",
+     "companion": "create_product | delete_vendor",
+     "codes": [
+      "E_WORLD_MISSING_VENDOR"
+     ]
+    }
+   }
+  }
+ },
+ "product_batch_refused": {
+  "status": 422,
+  "body": {
+   "ok": false,
+   "reason": "operation_refused",
+   "message": "delete_product: product 'vendor_beta/prod_prepaid_beta' is still referenced in 3 place(s): world.pops[pop_main].product_links[vendor_beta/prod_prepaid_beta]; world.vendor_agents[vendor_proto_bank].products[prod_proto_bank_deposits].deposit_opening_balances[prod_prepaid_beta/settlement]; world.vendor_agents[vendor_proto_bank].products[prod_proto_bank_deposits].deposit_opening_balances[prod_prepaid_beta/fees]. Choose on_reference: remove_dependents. rebind cannot be used: a rebind points every reference at another valid target, and the document holds none for world.vendor_agents[vendor_proto_bank].products[prod_proto_bank_deposits].deposit_opening_balances[prod_prepaid_beta/settlement]; world.vendor_agents[vendor_proto_bank].products[prod_proto_bank_deposits].deposit_opening_balances[prod_prepaid_beta/fees]. cascade cannot be used: with this path the batch is refused at operation 2 (create_product): vendor 'vendor_beta' is not in the document.",
+   "session_id": "sess_0c30e637dc03",
+   "refusal": {
+    "reason": "references_remain",
+    "message": "delete_product: product 'vendor_beta/prod_prepaid_beta' is still referenced in 3 place(s): world.pops[pop_main].product_links[vendor_beta/prod_prepaid_beta]; world.vendor_agents[vendor_proto_bank].products[prod_proto_bank_deposits].deposit_opening_balances[prod_prepaid_beta/settlement]; world.vendor_agents[vendor_proto_bank].products[prod_proto_bank_deposits].deposit_opening_balances[prod_prepaid_beta/fees]. Choose on_reference: remove_dependents. rebind cannot be used: a rebind points every reference at another valid target, and the document holds none for world.vendor_agents[vendor_proto_bank].products[prod_proto_bank_deposits].deposit_opening_balances[prod_prepaid_beta/settlement]; world.vendor_agents[vendor_proto_bank].products[prod_proto_bank_deposits].deposit_opening_balances[prod_prepaid_beta/fees]. cascade cannot be used: with this path the batch is refused at operation 2 (create_product): vendor 'vendor_beta' is not in the document.",
+    "operation": "delete_product",
+    "index": 0,
+    "from_kit": null,
+    "details": {
+     "target": {
+      "kind": "product",
+      "vendor_id": "vendor_beta",
+      "product_id": "prod_prepaid_beta"
+     },
+     "references": [
+      {
+       "path": "world.pops[pop_main].product_links[vendor_beta/prod_prepaid_beta]",
+       "kind": "product_link",
+       "description": "Pop 'pop_main' links to instrument vendor_beta/prod_prepaid_beta",
+       "owner": {
+        "kind": "pop",
+        "id": "pop_main"
+       },
+       "target_kind": "product",
+       "target": {
+        "vendor_id": "vendor_beta",
+        "product_id": "prod_prepaid_beta"
+       },
+       "current": "vendor_beta/prod_prepaid_beta"
+      },
+      {
+       "path": "world.vendor_agents[vendor_proto_bank].products[prod_proto_bank_deposits].deposit_opening_balances[prod_prepaid_beta/settlement]",
+       "kind": "deposit_opening_holder",
+       "description": "custodian vendor_proto_bank/prod_proto_bank_deposits opens claim 'settlement' of holder 'prod_prepaid_beta' at 10000000.0",
+       "owner": {
+        "kind": "product",
+        "id": "vendor_proto_bank/prod_proto_bank_deposits"
+       },
+       "target_kind": "product",
+       "target": {
+        "vendor_id": "vendor_beta",
+        "product_id": "prod_prepaid_beta"
+       },
+       "current": "prod_prepaid_beta"
+      },
+      {
+       "path": "world.vendor_agents[vendor_proto_bank].products[prod_proto_bank_deposits].deposit_opening_balances[prod_prepaid_beta/fees]",
+       "kind": "deposit_opening_holder",
+       "description": "custodian vendor_proto_bank/prod_proto_bank_deposits opens claim 'fees' of holder 'prod_prepaid_beta' at 15000.0",
+       "owner": {
+        "kind": "product",
+        "id": "vendor_proto_bank/prod_proto_bank_deposits"
+       },
+       "target_kind": "product",
+       "target": {
+        "vendor_id": "vendor_beta",
+        "product_id": "prod_prepaid_beta"
+       },
+       "current": "prod_prepaid_beta"
+      }
+     ],
+     "choices": [
+      "cancel",
+      "remove_dependents"
+     ],
+     "unavailable": {
+      "rebind": "a rebind points every reference at another valid target, and the document holds none for world.vendor_agents[vendor_proto_bank].products[prod_proto_bank_deposits].deposit_opening_balances[prod_prepaid_beta/settlement]; world.vendor_agents[vendor_proto_bank].products[prod_proto_bank_deposits].deposit_opening_balances[prod_prepaid_beta/fees]",
+      "cascade": "with this path the batch is refused at operation 2 (create_product): vendor 'vendor_beta' is not in the document"
+     },
+     "also_deletes": [
+      {
+       "kind": "vendor",
+       "vendor_id": "vendor_beta"
+      }
+     ]
+    }
+   }
+  }
+ },
  "product_cascade_removed": {
   "status": 200,
   "body": {
@@ -401,7 +725,7 @@
    "ok": false,
    "reason": "operation_refused",
    "message": "delete_pop: Pop 'pop_main' is still referenced in 1 place(s): world.vendor_agents[vendor_proto_bank].products[prod_proto_bank_deposits].deposit_opening_balances[pop_main/own_funds]. Choose on_reference: remove_dependents or cascade.",
-   "session_id": "sess_8a422b592b3e",
+   "session_id": "sess_0c30e637dc03",
    "refusal": {
     "reason": "references_remain",
     "message": "delete_pop: Pop 'pop_main' is still referenced in 1 place(s): world.vendor_agents[vendor_proto_bank].products[prod_proto_bank_deposits].deposit_opening_balances[pop_main/own_funds]. Choose on_reference: remove_dependents or cascade.",
@@ -446,7 +770,7 @@
    "ok": false,
    "reason": "operation_refused",
    "message": "delete_pop: on_reference=rebind is not offered. The opening row of a Pop's claim follows from that Pop's own funds, so no other holder can take it. on_reference=remove_dependents removes the Pop's opening row.",
-   "session_id": "sess_8a422b592b3e",
+   "session_id": "sess_0c30e637dc03",
    "refusal": {
     "reason": "rebind_not_offered",
     "message": "delete_pop: on_reference=rebind is not offered. The opening row of a Pop's claim follows from that Pop's own funds, so no other holder can take it. on_reference=remove_dependents removes the Pop's opening row.",
@@ -469,11 +793,11 @@
   "body": {
    "ok": false,
    "reason": "operation_refused",
-   "message": "delete_product: 'prod_solo' is the last product of vendor 'vendor_solo', and a vendor keeps at least one product. Choose on_reference: cascade, which also deletes the vendor, or add another product to the vendor or delete the vendor in the same batch.",
-   "session_id": "sess_8a422b592b3e",
+   "message": "delete_product: on_reference=refuse would leave vendor 'vendor_solo' with no product. Choose on_reference: cascade. rebind and remove_dependents cannot be used: 'prod_solo' is the last product of vendor 'vendor_solo' and a vendor keeps at least one product, so this path is refused unless the same batch adds another product to the vendor or deletes the vendor. cascade also deletes vendor 'vendor_solo'.",
+   "session_id": "sess_0c30e637dc03",
    "refusal": {
     "reason": "would_leave_vendor_without_product",
-    "message": "delete_product: 'prod_solo' is the last product of vendor 'vendor_solo', and a vendor keeps at least one product. Choose on_reference: cascade, which also deletes the vendor, or add another product to the vendor or delete the vendor in the same batch.",
+    "message": "delete_product: on_reference=refuse would leave vendor 'vendor_solo' with no product. Choose on_reference: cascade. rebind and remove_dependents cannot be used: 'prod_solo' is the last product of vendor 'vendor_solo' and a vendor keeps at least one product, so this path is refused unless the same batch adds another product to the vendor or deletes the vendor. cascade also deletes vendor 'vendor_solo'.",
     "operation": "delete_product",
     "index": 1,
     "from_kit": null,

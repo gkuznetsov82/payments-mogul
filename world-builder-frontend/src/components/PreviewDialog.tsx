@@ -11,6 +11,24 @@
 // preview that still has hard errors is allowed, because a draft may be
 // invalid; the dialog says so, and that such a draft cannot be exported.
 //
+// Above the operations and the diff it shows the two editor findings of the
+// preview (spec 97 §Fitting kits to existing routes, §Companion fixes):
+//
+//   route mismatches  a warning per route on which a purchase would not lower
+//                     the balance or a refund would not raise it: the channel,
+//                     the instrument, the message, the id that arrives, the
+//                     ids the issuer profile posts on, and the consequence.
+//                     A warning only: it changes neither the verdict nor
+//                     Confirm.
+//   companion fixes   per fix the loader code it repairs, the sentence that
+//                     says what changes, the operations it would add, and one
+//                     action that adds them to the batch and previews again.
+//                     Nothing is added unless the author chooses it; the new
+//                     preview then replaces this one.
+//
+// Both lists are the service's and are shown for every preview, whoever made
+// it (this page, the assistant, an MCP host).
+//
 // A refusal (HTTP 422) is shown in the same dialog: the reason, the message,
 // the operation, and for `references_remain` the references that remain.
 // A stale preview (HTTP 409 on Confirm) is shown with "Preview again".
@@ -32,11 +50,15 @@
 //                      (`refusal.details.companion`) offers "Add <companion>
 //                      to this batch" for each name in `companionOperations`;
 //                      called with that name
+//   onAcceptFix        optional: add one companion fix of the proposed preview
+//                      to its batch and preview again; without it a fix is
+//                      listed with no action
 
 import { useState, type ReactNode } from "react";
 
 import type { PreviewState } from "../hooks/useEditorSession";
 import type {
+  CompanionFix,
   DiffEntry,
   ExpandedOperation,
   GraphDiff,
@@ -44,10 +66,13 @@ import type {
   OperationCall,
   PreviewBody,
   Refusal,
+  RouteMismatch,
+  RouteParty,
 } from "../lib/editorTypes";
 import { formatBlock, formatValue, isStructured } from "../lib/editorFormat";
 import type { Diagnostic, ValidationReport } from "../lib/types";
 import { Modal } from "./Modal";
+import "./previewDialog.css";
 
 export interface PreviewDialogProps {
   preview: PreviewState;
@@ -61,6 +86,7 @@ export interface PreviewDialogProps {
   refusalActions?: ReactNode;
   companionOperations?: ReadonlySet<string>;
   onAddCompanion?: (operation: string) => void;
+  onAcceptFix?: (fix: CompanionFix) => void;
 }
 
 export function PreviewDialog(props: PreviewDialogProps) {
@@ -289,11 +315,15 @@ function ProposedView({
   onPreviewAgain,
   onEditArguments,
   onIssueConfirmToken,
+  onAcceptFix,
 }: PreviewDialogProps & { preview: Extract<PreviewState, { kind: "proposed" }> }) {
   const body: PreviewBody = preview.body;
   const validation = body.validation;
   const errors = validation?.errors ?? [];
   const warnings = validation?.warnings ?? [];
+  const mismatches = body.route_mismatches ?? [];
+  const fixes = body.companion_fixes ?? [];
+  const acceptedFixes = preview.acceptedFixes ?? [];
   // The verdict on the proposed document is the service's, never computed here.
   const proposedValid = Boolean(validation?.valid);
   const currentCodes = new Set(
@@ -337,7 +367,19 @@ function ProposedView({
         </section>
       )}
 
-      <OperationsBlock operations={body.operations} expanded={body.expanded_operations} />
+      <AcceptedFixes fixes={acceptedFixes} />
+      <RouteMismatches mismatches={mismatches} />
+      <CompanionFixes
+        fixes={fixes}
+        disabled={busy || Boolean(preview.stale)}
+        onAccept={onAcceptFix}
+      />
+
+      <OperationsBlock
+        operations={body.operations}
+        expanded={body.expanded_operations}
+        fromFix={operationsFromFixes(body.operations, acceptedFixes)}
+      />
 
       <section className="wb-preview-section">
         <h3>Changes ({body.diff.length})</h3>
@@ -526,12 +568,231 @@ function DiagLine({ diag, isNew }: { diag: Diagnostic; isNew: boolean }) {
   );
 }
 
+/** Which operations of a batch a companion fix added: the fixes were appended
+ *  in the order they were accepted, so they are the tail of the batch. Maps
+ *  the index of each such operation to the code its fix repairs. */
+export function operationsFromFixes(
+  operations: OperationCall[],
+  accepted: CompanionFix[],
+): Map<number, string> {
+  const marks = new Map<number, string>();
+  let end = operations.length;
+  for (let i = accepted.length - 1; i >= 0; i -= 1) {
+    const fix = accepted[i];
+    const start = end - fix.operations.length;
+    if (start < 0) break;
+    for (let at = start; at < end; at += 1) marks.set(at, fix.code);
+    end = start;
+  }
+  return marks;
+}
+
+/** One line per companion fix the author added to this batch. */
+function AcceptedFixes({ fixes }: { fixes: CompanionFix[] }) {
+  if (fixes.length === 0) return null;
+  return (
+    <section className="wb-notice wb-fix-accepted" data-testid="companion-fixes-accepted">
+      {fixes.map((fix, idx) => (
+        <p key={`${idx}-${fix.fix_id}`} data-testid="companion-fix-accepted" data-code={fix.code}>
+          The fix for <code className="wb-code">{fix.code}</code> is part of this batch now (
+          {countOf(fix.operations.length, "operation")}). Nothing is applied until you confirm.
+        </p>
+      ))}
+    </section>
+  );
+}
+
+const countOf = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : "s"}`;
+
+function PartyCell({ party, testId }: { party: RouteParty | undefined; testId: string }) {
+  return (
+    <td data-testid={testId}>
+      <strong>{party?.product_id ?? "?"}</strong>
+      {party?.vendor_id && <div className="wb-muted">of {party.vendor_id}</div>}
+    </td>
+  );
+}
+
+function IdList({ ids }: { ids: string[] }) {
+  return (
+    <span className="wb-code-list">
+      {ids.map((id) => (
+        <code key={id} className="wb-mismatch-id">
+          {id}
+        </code>
+      ))}
+    </span>
+  );
+}
+
+/** The consequence as a sentence of its own. The words are the service's. */
+function sentence(text: string): string {
+  const trimmed = text.trim();
+  if (!trimmed) return trimmed;
+  const capital = trimmed.charAt(0).toUpperCase() + trimmed.slice(1);
+  return /[.!?]$/.test(capital) ? capital : `${capital}.`;
+}
+
+/**
+ * The routes on which money would not move, as warnings. A mismatch is an
+ * editor finding, not a diagnostic of the loader: nothing here speaks of the
+ * validity of the document, and Confirm is not touched by it.
+ */
+function RouteMismatches({ mismatches }: { mismatches: RouteMismatch[] }) {
+  if (mismatches.length === 0) return null;
+  return (
+    <section
+      className="wb-notice wb-notice-warn wb-route-mismatches"
+      aria-label="Route warnings"
+      data-testid="preview-route-mismatches"
+      data-count={mismatches.length}
+    >
+      <h3>
+        <span className="wb-tag-warning">warning</span>
+        {mismatches.length === 1
+          ? "On 1 route the balance would not move"
+          : `On ${mismatches.length} routes the balance would not move`}
+      </h3>
+      <p>
+        A purchase or a refund reaches the instrument under an id its issuer profile does not
+        post on. The loader does not check this, so the batch can be confirmed as it is. To
+        make the money move, give the route and the profile the same id.
+      </p>
+      <table className="wb-table">
+        <thead>
+          <tr>
+            <th>channel</th>
+            <th>instrument</th>
+            <th>message</th>
+            <th>arrives as</th>
+            <th>the profile posts on</th>
+            <th>consequence</th>
+          </tr>
+        </thead>
+        <tbody>
+          {mismatches.map((m, idx) => {
+            const arriving = m.arriving_ids ?? [];
+            const posted = m.posted_ids ?? [];
+            return (
+              <tr
+                key={idx}
+                data-testid="route-mismatch"
+                data-message={m.message}
+                data-direction={m.direction}
+                title={m.text}
+              >
+                <PartyCell party={m.channel} testId="mismatch-channel" />
+                <PartyCell party={m.instrument} testId="mismatch-instrument" />
+                <td data-testid="mismatch-message">
+                  {m.message}
+                  {m.direction && <div className="wb-muted">{m.direction}</div>}
+                </td>
+                <td data-testid="mismatch-arriving">
+                  <IdList ids={arriving} />
+                </td>
+                <td data-testid="mismatch-posted">
+                  {posted.length > 0 ? (
+                    <IdList ids={posted} />
+                  ) : (
+                    <span>no id{m.direction ? ` for a ${m.direction}` : ""}</span>
+                  )}
+                  <div className="wb-muted" data-testid="mismatch-profile">
+                    profile {m.pipeline_profile_id}
+                  </div>
+                </td>
+                <td className="wb-mismatch-consequence" data-testid="mismatch-consequence">
+                  {sentence(m.consequence ?? "")}
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </section>
+  );
+}
+
+/**
+ * The companion fixes the preview offers. A fix is never applied here: its
+ * action hands it to `onAccept`, which previews the batch with the fix's
+ * operations added. While that request runs, or once the preview is stale,
+ * the action is disabled.
+ */
+function CompanionFixes({
+  fixes,
+  disabled,
+  onAccept,
+}: {
+  fixes: CompanionFix[];
+  disabled: boolean;
+  onAccept?: (fix: CompanionFix) => void;
+}) {
+  if (fixes.length === 0) return null;
+  return (
+    <section
+      className="wb-preview-section wb-companion-fixes"
+      data-testid="preview-companion-fixes"
+      data-count={fixes.length}
+    >
+      <h3>Companion {fixes.length === 1 ? "fix" : "fixes"} ({fixes.length})</h3>
+      <p className="wb-muted">
+        Operations that repair an error this batch leaves. Nothing is added unless you choose
+        it; adding a fix previews the whole batch again.
+      </p>
+      <ul className="wb-fix-list">
+        {fixes.map((fix) => {
+          const operations = fix.operations ?? [];
+          return (
+            <li
+              key={fix.fix_id}
+              className="wb-fix"
+              data-testid="companion-fix"
+              data-fix-id={fix.fix_id}
+              data-code={fix.code}
+            >
+              <div className="wb-fix-head">
+                <span className="wb-muted">repairs</span>{" "}
+                <code className="wb-code" data-testid="companion-fix-code">
+                  {fix.code}
+                </code>
+              </div>
+              <p data-testid="companion-fix-text">{fix.text}</p>
+              <ol className="wb-op-list" data-testid="companion-fix-operations">
+                {operations.map((op, idx) => (
+                  <li key={idx} data-testid="companion-fix-operation" data-op={op.op}>
+                    <strong>{op.op}</strong>{" "}
+                    <code className="wb-args">{formatValue(op.args ?? {})}</code>
+                  </li>
+                ))}
+              </ol>
+              {onAccept && (
+                <button
+                  type="button"
+                  data-testid="companion-fix-accept"
+                  disabled={disabled || operations.length === 0}
+                  title="Preview this batch again with these operations added at its end. Nothing is applied until you confirm."
+                  onClick={() => onAccept(fix)}
+                >
+                  Add {countOf(operations.length, "operation")} to this batch and preview again
+                </button>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+    </section>
+  );
+}
+
 function OperationsBlock({
   operations,
   expanded,
+  fromFix,
 }: {
   operations: OperationCall[];
   expanded: ExpandedOperation[] | null;
+  /** Index of an operation a companion fix added -> the code it repairs. */
+  fromFix?: ReadonlyMap<number, string>;
 }) {
   // The expanded batch is worth its own list only when it differs: a kit.
   const showExpanded =
@@ -542,8 +803,17 @@ function OperationsBlock({
       <h3>Operations ({operations.length})</h3>
       <ol className="wb-op-list" data-testid="preview-operations">
         {operations.map((op, idx) => (
-          <li key={idx} data-testid="preview-operation" data-op={op.op}>
-            <strong>{op.op}</strong> <code className="wb-args">{formatValue(op.args ?? {})}</code>
+          <li
+            key={idx}
+            data-testid="preview-operation"
+            data-op={op.op}
+            data-from-fix={fromFix?.get(idx) ?? undefined}
+          >
+            <strong>{op.op}</strong>
+            {fromFix?.has(idx) && (
+              <span className="wb-muted"> companion fix for {fromFix.get(idx)}</span>
+            )}{" "}
+            <code className="wb-args">{formatValue(op.args ?? {})}</code>
           </li>
         ))}
       </ol>

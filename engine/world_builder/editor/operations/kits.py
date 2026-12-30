@@ -5,7 +5,7 @@ A kit is a named batch of primitive operations. Its handler never writes the
 document: it builds the batch (`kit_profiles`) and applies each primitive with
 `ctx.apply`, so the preview's expanded batch is exactly what will be written.
 
-Five rules hold for every kit here.
+Six rules hold for every kit here.
 
 **Ids and names.** `vendor_id`, `product_id` and `pipeline_profile_id` are
 required arguments. Every other name a kit writes (a container ref, a claim
@@ -20,7 +20,10 @@ editor must be able to name). The primitives `set_container_opening`,
 `set_deposit_opening`, `bind_pop_custodian` / `set_own_funds` and
 `create_product_link` name the rows they write; a kit adds what they do not:
 the settlement demands of a rail and of an issuer (the Load and Withdraw rows
-of the table), each fee contract, and a raise of backing cash. A money fact
+of the table), each fee contract, and a raise of backing cash. Where the row
+of an opening depends on what the kit builds (the scheme's settlement
+container), the kit tells the primitive which row it is, so the amount is
+named once. A money fact
 the author must give and did not is refused with `missing_money_fact` before
 anything is applied, with every missing fact named at once. Money arguments
 are therefore not in the registry's required tuple.
@@ -51,6 +54,14 @@ with the argument and the candidates; none leaves the kit's own suggestion.
 `kit_prepaid_issuer` binds, the same way, the roles routes read through
 `ctx.instrument.<role>`. A mismatch a batch still leaves is not a kit's to
 refuse: the preview reports it (`routes.route_mismatches`).
+
+**Forms.** Every argument, at every depth, is declared with the catalog
+vocabulary of the registry (spec 97 §Editor UI), so a form needs no raw JSON:
+a new id (`new_id`), an existing party (`ref`), a role selector, a map with
+authored keys, one field per channel message under the pattern that has it,
+each money fact the kit requires (`money_fact`: always, or with the case it
+is required in) and each value read from the draft when omitted
+(`from_document`). The marks are hints. The handlers make every refusal.
 """
 
 from __future__ import annotations
@@ -59,6 +70,7 @@ import copy
 from typing import Any, Optional
 
 from engine.config.models import (
+    _VALUE_DATE_POLICIES as VALUE_DATE_POLICIES,
     CHANNEL_MESSAGE_PATTERNS,
     CONTEXT_REF_PREFIX,
     CORRESPONDENT_ROLE,
@@ -89,31 +101,40 @@ from engine.world_builder.editor.errors import OperationError
 from engine.world_builder.editor.operations import kit_profiles as kp
 from engine.world_builder.editor.registry import (
     BOOLEAN,
+    GIVEN,
     INTEGER,
     MONEY,
     NUMBER,
     STRING,
     FinalIds,
     OpContext,
+    any_of,
     array_of,
     described,
     enum,
+    from_document,
+    mapping_of,
+    money_fact,
+    new_id,
     operation,
+    ref,
+    required_when,
+    role_selector,
+    text,
+    when,
 )
 
 _GROUP = "kits"
-
-# The registry's money schema with its object form closed, so a kit refuses a
-# key a money object does not have instead of handing it on to be dropped.
-_MONEY = {**MONEY, "anyOf": [
-    {**form, "additionalProperties": False} if form.get("type") == "object" else form
-    for form in MONEY["anyOf"]]}
 
 # Product class names (spec 31 §Product classes): contract tokens.
 _PREPAID_CLASS = "RetailPayment-Card-Prepaid"
 _SINK_CLASS, _CHANNEL_CLASS = SINK_PRODUCT_CLASSES
 assert _PREPAID_CLASS in INSTRUMENT_PRODUCT_CLASSES
 assert (_SINK_CLASS, _CHANNEL_CLASS) == ("SinkProduct", "SinkChannelProduct")
+# Every class a product may have (spec 50 `E_INVALID_PRODUCT_CLASS`).
+_PRODUCT_CLASSES = INSTRUMENT_PRODUCT_CLASSES + SINK_PRODUCT_CLASSES + (CUSTODIAN_PRODUCT_CLASS,)
+# The date policies that need an offset (spec 40 §Value-date offset rules).
+_PLUS_X_POLICIES = tuple(policy for policy in VALUE_DATE_POLICIES if "plus_x" in policy)
 
 # Suggested names. They are defaults of optional arguments, shown in the
 # preview when used; an author who wants other names gives them.
@@ -216,15 +237,16 @@ class _Names:
         return value
 
 
-def _names_param(entries: dict[str, str]) -> dict[str, Any]:
-    """The schema of a `names` argument: one optional string per name."""
+def _names_param(entries: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """The schema of a `names` argument: one optional name per key, each
+    declared as the kind of id it is."""
     return {
         "type": "object",
         "description": (
             "Optional names the kit writes inside the profile and the product. Each has a "
             "suggested default; a suggestion that is used is shown in the preview as a "
             "default_applied note."),
-        "properties": {key: described(STRING, text) for key, text in entries.items()},
+        "properties": copy.deepcopy(entries),
         "additionalProperties": False,
     }
 
@@ -480,28 +502,57 @@ _FEE_TERMS = (
 _FEE_KEYS = ("count_cost", "amount_percentage", "payer_role", "trigger_ids") + tuple(
     key for pair in _FEE_TERMS for key in pair)
 
+_NO_DEFAULT_CURRENCY = "when the document has no money.default_currency"
+_READS_DEFAULT_CURRENCY = "money.default_currency of the document"
+
+
+def _policy_fields(pairs: Any, where: str) -> dict[str, dict[str, Any]]:
+    """The date policies of a contract, each with its offset: a policy is one
+    of the chapter 40 tokens, and its offset is required for a plus_x one."""
+    fields: dict[str, dict[str, Any]] = {}
+    for policy_key, offset_key in pairs:
+        fields[policy_key] = enum(VALUE_DATE_POLICIES, f"{where}.{policy_key}; suggested same_day")
+        fields[offset_key] = required_when(
+            described(INTEGER, f"{where}.{offset_key} (>= 0); required for a plus_x policy"),
+            **{policy_key: _PLUS_X_POLICIES})
+    return fields
+
+
+_FEE_PRICE = "a fee needs a price: count_cost, amount_percentage, or both"
 _FEE_PARAM = {
     "type": "object",
     "description": (
         "An optional fee the product charges. Given: the fee is authored with its receipt. "
         "Omitted: no fee. It needs a price (count_cost and/or amount_percentage) and payer_role."),
     "properties": {
-        "count_cost": {
+        "count_cost": money_fact({
             "type": "object",
-            "properties": {"amount": NUMBER,
-                           "currency": described(STRING, "Defaults to money.default_currency")},
+            "properties": {
+                "amount": described(NUMBER, "The amount charged per counted transaction"),
+                "currency": money_fact(
+                    from_document(described(STRING, "ISO 4217 alpha-3; money.default_currency when omitted"),
+                                  _READS_DEFAULT_CURRENCY),
+                    "Fee", condition=_NO_DEFAULT_CURRENCY),
+            },
             "required": ["amount"],
             "additionalProperties": False,
             "description": "Price: an amount charged per counted transaction",
-        },
-        "amount_percentage": described(NUMBER, "Price: share of the transaction amount (0.02 is 2%)"),
-        "payer_role": described(
-            STRING, "The role that pays: a ctx.* reference such as ctx.instrument, or a bound role"),
-        "trigger_ids": array_of(STRING, "The intent ids the fee accrues on"),
-        **{key: described(STRING, f"fees[].{key}; suggested same_day") for key, _ in _FEE_TERMS},
-        **{key: described(INTEGER, f"fees[].{key}; required for a plus_x policy") for _, key in _FEE_TERMS},
+        }, "Fee", condition="when amount_percentage is not given"),
+        "amount_percentage": money_fact(
+            described(NUMBER, "Price: share of the transaction amount (0.02 is 2%)"),
+            "Fee", condition="when count_cost is not given"),
+        # The product is the one the kit creates, so no role of the draft is
+        # its own: the picker offers the context references.
+        "payer_role": money_fact(ref(
+            "role", "Money fact, required with a fee: the role that pays. A ctx.* reference such "
+                    "as ctx.instrument, or a role the new product binds",
+            context=True, product="product_id"), "Fee"),
+        "trigger_ids": array_of(
+            ref("trigger", "An intent id the product receives"), "The intent ids the fee accrues on"),
+        **_policy_fields(_FEE_TERMS, "fees[]"),
     },
     "additionalProperties": False,
+    "x-any-of": [any_of("count_cost", "amount_percentage", text=_FEE_PRICE)],
 }
 # A fee whose triggers the kit decides (the fees of a rail).
 _FIXED_TRIGGER_FEE_PARAM = {
@@ -626,45 +677,87 @@ _LABELS = {
     "product_label": described(STRING, "product_label; suggested: the product_id"),
 }
 _PARTY_IDS = {
-    "vendor_id": described(STRING, "vendor_id of the vendor the kit creates; unused in the document"),
-    "product_id": described(STRING, "product_id of the product the kit creates; unused in the document"),
-    "pipeline_profile_id": described(
-        STRING, "pipeline_profile_id of the profile the kit creates; unused in the document"),
+    "vendor_id": new_id("vendor", "vendor_id of the vendor the kit creates; unused in the document"),
+    "product_id": new_id("product", "product_id of the product the kit creates; unused in the document"),
+    "pipeline_profile_id": new_id(
+        "profile", "pipeline_profile_id of the profile the kit creates; unused in the document"),
 }
 _PARTY_REQUIRED = ("vendor_id", "product_id", "pipeline_profile_id")
 _OPERATIONAL = described(BOOLEAN, "world.vendor_agents[].operational; true when omitted")
-_CURRENCY = described(
-    STRING, "Currency of the container opening(s); money.default_currency when omitted. A "
-            "missing money fact when the document names neither")
-_TOP_UP = described(
-    BOOLEAN,
-    "true: raise the cash that must back the amounts this kit opens by the same amount, and "
-    "say so in the preview. Omitted or false: the cash already there must cover them, else "
-    "the kit is refused with missing_money_fact")
-_PRODUCT_REF = {
-    "type": "object",
-    "properties": {
-        "vendor_id": described(STRING, "Optional: the vendor that owns it, to narrow the lookup"),
-        "product_id": described(STRING, "product_id of a product of the document"),
-    },
-    "required": ["product_id"],
-    "additionalProperties": False,
-}
-_SELECTOR = {
-    "type": "object",
-    "description": "A role selector: {product_id} (agent_id may accompany it), {agent_id} or {local: true}",
-    "properties": {"agent_id": STRING, "product_id": STRING, "local": BOOLEAN},
-    "additionalProperties": False,
-}
+
+
+def _currency_param(row: str, condition: str = _NO_DEFAULT_CURRENCY) -> dict[str, Any]:
+    """The currency of a container opening: read from the document when
+    omitted, and a money fact of `row` when the document names none."""
+    return money_fact(
+        from_document(
+            described(STRING, "Currency of the container opening (ISO 4217 alpha-3); "
+                              "money.default_currency when omitted. A missing money fact when "
+                              "the document names neither"),
+            _READS_DEFAULT_CURRENCY),
+        row, condition=condition)
+
+
+def _top_up_param(row: str, condition: str) -> dict[str, Any]:
+    """`top_up_backing_cash`: a money fact of `row` when the cash is short."""
+    return money_fact(
+        described(
+            BOOLEAN,
+            "true: raise the cash that must back the amounts this kit opens by the same amount, "
+            "and say so in the preview. Omitted or false: the cash already there must cover "
+            "them, else the kit is refused with missing_money_fact"),
+        row, condition=condition)
+
+
+def _product_ref(description: str, what: str, *, classes: Any = None) -> dict[str, Any]:
+    """A product that is already in the document, with its optional vendor."""
+    return {
+        "type": "object",
+        "description": description,
+        "properties": {
+            "vendor_id": ref(
+                "vendor", "Optional: the vendor that owns it, to narrow the lookup", of="product_id"),
+            "product_id": ref("product", f"product_id of {what}", classes=classes, vendor="vendor_id"),
+        },
+        "required": ["product_id"],
+        "additionalProperties": False,
+    }
+
+
+def _linked_product(what: str, classes: Any) -> dict[str, dict[str, Any]]:
+    """The `product_id` / `vendor_id` pair of an attach kit."""
+    return {
+        "vendor_id": ref(
+            "vendor", f"Optional: the vendor that owns {what}, to narrow the lookup", of="product_id"),
+        "product_id": ref("product", f"product_id of {what}", classes=classes, vendor="vendor_id"),
+    }
+
+
+_POP_ID = ref("pop", "The existing Pop")
+
+
+def _destination_role(description: str) -> dict[str, Any]:
+    """Where a new channel or path sink forwards. The product is the one the
+    kit creates, so no role of the draft is its own: the context references
+    are on offer, and a role name it will bind is typed."""
+    return ref("role", description, context=True, product="product_id")
+
+
+_DESTINATION_SELECTOR = role_selector(
+    "Required when destination_role is a bound role: what the new product binds the role to")
 _SELF_NAMES = {
-    "self_agent_role": f"Role bound to the vendor; suggested '{_SELF_AGENT_ROLE}'",
-    "self_product_role": (f"Role bound to the product, also its default_product_role; suggested "
-                          f"'{_SELF_PRODUCT_ROLE}'"),
+    "self_agent_role": new_id("role", f"Role bound to the vendor; suggested '{_SELF_AGENT_ROLE}'"),
+    "self_product_role": new_id(
+        "role", f"Role bound to the product, also its default_product_role; suggested "
+                f"'{_SELF_PRODUCT_ROLE}'"),
 }
 _SELF_SUGGESTIONS = {"self_agent_role": _SELF_AGENT_ROLE, "self_product_role": _SELF_PRODUCT_ROLE}
 _FRICTION = {
     "type": "object",
-    "properties": {"min": NUMBER, "max": NUMBER},
+    "properties": {
+        "min": described(NUMBER, "Lower bound, in [0, 1]"),
+        "max": described(NUMBER, "Upper bound, in [0, 1], not below min"),
+    },
     "required": ["min", "max"],
     "additionalProperties": False,
 }
@@ -897,15 +990,17 @@ def _clean_selector(selector: dict[str, Any]) -> dict[str, Any]:
         **_PARTY_IDS,
         **_LABELS,
         "operational": _OPERATIONAL,
-        "cash_opening_amount": described(
+        "cash_opening_amount": money_fact(described(
             NUMBER,
             "Money fact, required: the custodian's opening cash. It must cover the sum of the "
-            "opening claim rows it will hold; 0 is a legal explicit value"),
-        "currency": _CURRENCY,
+            "opening claim rows it will hold; 0 is a legal explicit value"), "Custodian cash"),
+        "currency": _currency_param("Custodian cash"),
         "names": _names_param({
             **_SELF_NAMES,
-            "cash_container_ref": "Cash container of the profile; suggested 'cash_container'",
-            "deposits_container_ref": (
+            "cash_container_ref": new_id(
+                "container", "Cash container of the profile; suggested 'cash_container'"),
+            "deposits_container_ref": new_id(
+                "container",
                 "The {ctx.holder} deposit container of the profile; suggested 'deposits_container'"),
         }),
     },
@@ -970,12 +1065,12 @@ def kit_custodian_bank(ctx: OpContext, args: dict[str, Any]) -> None:
         **_PARTY_IDS,
         **_LABELS,
         "operational": _OPERATIONAL,
-        "settlement_opening_amount": described(
+        "settlement_opening_amount": money_fact(described(
             NUMBER,
             "Money fact, required: the opening amount of the rail's settlement container, which "
             "it pays from and receives in. A sink class may open below zero; 0 is a legal "
-            "explicit value"),
-        "currency": _CURRENCY,
+            "explicit value"), "Path-sink or rail vault"),
+        "currency": _currency_param("Path-sink or rail vault"),
         "load_fee": described(
             _FIXED_TRIGGER_FEE_PARAM,
             f"Optional fee on a load ('{FEE_FUNDING_RAIL_LOAD}', triggered by Load and "
@@ -986,13 +1081,17 @@ def kit_custodian_bank(ctx: OpContext, args: dict[str, Any]) -> None:
             "price and payer_role"),
         "names": _names_param({
             **_SELF_NAMES,
-            "settlement_container_ref": "The rail's container; suggested 'settlement_container'",
-            "demand_sequence_id": "Settlement-demand sequence; suggested 'funding_settlement_demands'",
-            "withdraw_payout_intent_id": (
-                "The intent the issuer forwards a Withdraw under; suggested "
-                f"'{_SUGGESTED_PAYOUT_INTENT}'. The issuer kit must use the same id"),
-            "fee_sequence_id": "Fee sequence, written only with a fee; suggested 'rail_fees'",
-            "withdraw_fee_id": "Id of the withdraw fee; suggested 'fee_<product_id>_withdraw'",
+            "settlement_container_ref": new_id(
+                "container", "The rail's container; suggested 'settlement_container'"),
+            "demand_sequence_id": new_id(
+                "demand_sequence", "Settlement-demand sequence; suggested 'funding_settlement_demands'"),
+            "withdraw_payout_intent_id": new_id(
+                "intent", "The intent the issuer forwards a Withdraw under; suggested "
+                          f"'{_SUGGESTED_PAYOUT_INTENT}'. The issuer kit must use the same id"),
+            "fee_sequence_id": new_id(
+                "fee_sequence", "Fee sequence, written only with a fee; suggested 'rail_fees'"),
+            "withdraw_fee_id": new_id(
+                "fee", "Id of the withdraw fee; suggested 'fee_<product_id>_withdraw'"),
         }),
     },
     required=_PARTY_REQUIRED,
@@ -1262,16 +1361,20 @@ def _fit_issuer(ctx: OpContext, kit: str, args: dict[str, Any], *, vendor_id: st
     return found[routes.PURCHASE], found[routes.REFUND], extra
 
 
-_INSTRUMENT_ROLES = {
-    "type": "object",
-    "description": (
-        "Optional: role name -> selector, the roles the new instrument binds beyond the kit's "
-        "own. Existing routes may forward through ctx.instrument.<role> (a scheme, a "
-        "processor). A role a route reads and this map omits is read from the instruments "
-        "already in the document when they bind it to one selector; when they give several, "
-        "or none, the preview fails and names the role with the candidates"),
-    "additionalProperties": copy.deepcopy(_SELECTOR),
-}
+_READS_ROUTES = (
+    "the id the routes of the document deliver to the new instrument, else the id the issuer "
+    "profiles of the other instruments post on")
+_INSTRUMENT_ROLES = from_document(mapping_of(
+    role_selector("What the new instrument binds the role to"),
+    "Optional: role name -> selector, the roles the new instrument binds beyond the kit's "
+    "own. Existing routes may forward through ctx.instrument.<role> (a scheme, a "
+    "processor). A role a route reads and this map omits is read from the instruments "
+    "already in the document when they bind it to one selector; when they give several, "
+    "or none, the preview fails and names the role with the candidates",
+    key=new_id("role", "A role name routes read through ctx.instrument.<role>; not one the kit "
+                       "binds itself, and not beginning with 'ctx.'")),
+    "the selector the instruments already in the document bind for each role a route reads "
+    "through ctx.instrument.<role>")
 
 
 @operation(
@@ -1297,46 +1400,65 @@ _INSTRUMENT_ROLES = {
         "operational": _OPERATIONAL,
         "onboarding_friction": described(_FRICTION, "onboarding_friction {min, max}; none when omitted"),
         "transaction_friction": described(_FRICTION, "transaction_friction {min, max}; none when omitted"),
-        "funding_rail_product": described(
-            _PRODUCT_REF, f"The existing rail product bound as {FUNDING_RAIL_ROLE} (kit_funding_rail)"),
-        "correspondent_product": described(
-            _PRODUCT_REF,
+        "funding_rail_product": _product_ref(
+            f"The existing rail product bound as {FUNDING_RAIL_ROLE} (kit_funding_rail)",
+            "the funding rail"),
+        "correspondent_product": money_fact(_product_ref(
             f"Money fact, required: the existing CustodianProduct bound as {CORRESPONDENT_ROLE}, "
-            "which holds the issuer's settlement and fee claims (kit_custodian_bank)"),
-        "customer_funds_cash_opening_amount": described(
+            "which holds the issuer's settlement and fee claims and whose cash backs them "
+            "(kit_custodian_bank)",
+            "a CustodianProduct", classes=(CUSTODIAN_PRODUCT_CLASS,)),
+            "Issuer settlement claim"),
+        "customer_funds_cash_opening_amount": money_fact(described(
             NUMBER,
             f"Money fact, required: the opening of '{CUSTOMER_FUNDS_CASH_CONTAINER_REF}', at least "
             "the sum of product_links[].opening_balance on links to the instrument; 0 is a legal "
-            "explicit value"),
-        "settlement_claim_opening_amount": described(
-            NUMBER, "Money fact, required: the opening of the settlement claim at the correspondent"),
-        "fee_claim_opening_amount": described(
-            NUMBER, "Money fact, required: the opening of the fee claim at the correspondent"),
-        "currency": _CURRENCY,
-        "top_up_backing_cash": _TOP_UP,
-        "spend_intent_id": described(
-            STRING,
+            "explicit value"), "Issuer customer-funds cash"),
+        "settlement_claim_opening_amount": money_fact(described(
+            NUMBER,
+            "Money fact, required: the opening of the settlement claim at the correspondent. It "
+            "is the float the issuer pays settlement from and credits refunds from before the "
+            "day's receipts arrive: behind a card scheme that settles net, it must cover what "
+            "the refunds of a day exceed its purchases by; 0 is a legal explicit value"),
+            "Issuer settlement claim"),
+        "fee_claim_opening_amount": money_fact(described(
+            NUMBER, "Money fact, required: the opening of the fee claim at the correspondent, "
+                    "which pays the issuer's fees; 0 is a legal explicit value"),
+            "Issuer fee claim"),
+        "currency": _currency_param("Issuer customer-funds cash"),
+        "top_up_backing_cash": _top_up_param(
+            "Custodian cash",
+            "when the correspondent's cash does not cover the two claim openings"),
+        # The ids existing parties forward to the instrument under are on offer.
+        "spend_intent_id": from_document(ref(
+            "outgoing_intent",
             "The intent id the profile posts a purchase on: the id a money-moving purchase "
             "reaches the instrument under. Omitted: the id the routes of the document deliver "
             "to the new instrument, else the id the issuer profiles of the other instruments "
             "post on; several candidates fail the preview and are listed; none: suggested "
-            f"'{_SUGGESTED_SPEND_INTENT}'"),
-        "refund_intent_id": described(
-            STRING,
+            f"'{_SUGGESTED_SPEND_INTENT}'",
+            where={"destination_role": CTX_INSTRUMENT}), _READS_ROUTES),
+        "refund_intent_id": from_document(ref(
+            "outgoing_intent",
             "The intent id the profile posts a refund on. Omitted: read like spend_intent_id; "
-            f"none: suggested '{_SUGGESTED_REFUND_INTENT}'"),
+            f"none: suggested '{_SUGGESTED_REFUND_INTENT}'",
+            where={"destination_role": CTX_INSTRUMENT}), _READS_ROUTES),
         "instrument_roles": _INSTRUMENT_ROLES,
         "names": _names_param({
             **_SELF_NAMES,
-            "balance_container_ref": (
-                "The {ctx.holder} container that is the instrument balance "
-                "(balance_container_ref); suggested 'balance_container'"),
-            "settlement_claim_ref": "claim_ref of the settlement claim; suggested 'settlement_claim'",
-            "fee_claim_ref": "claim_ref of the fee claim; suggested 'fee_claim'",
-            "demand_sequence_id": "Settlement-demand sequence; suggested 'funding_settlement_demands'",
-            "withdraw_payout_intent_id": (
+            "balance_container_ref": new_id(
+                "container", "The {ctx.holder} container that is the instrument balance "
+                             "(balance_container_ref); suggested 'balance_container'"),
+            "settlement_claim_ref": new_id(
+                "claim", "claim_ref of the settlement claim; suggested 'settlement_claim'"),
+            "fee_claim_ref": new_id("claim", "claim_ref of the fee claim; suggested 'fee_claim'"),
+            "demand_sequence_id": new_id(
+                "demand_sequence", "Settlement-demand sequence; suggested 'funding_settlement_demands'"),
+            "withdraw_payout_intent_id": from_document(new_id(
+                "outgoing_intent",
                 "The id a Withdraw is forwarded to the rail under. Read from the rail's profile "
                 f"when it declares exactly one such intent; else suggested '{_SUGGESTED_PAYOUT_INTENT}'"),
+                "the one intent the rail's profile declares beside Load and Load-Funding"),
         }),
     },
     required=_PARTY_REQUIRED + ("funding_rail_product",),
@@ -1349,6 +1471,8 @@ _INSTRUMENT_ROLES = {
         "kit_channel / kit_four_party_card_path: the last hop delivers a purchase and a "
         "refund under spend_intent_id and refund_intent_id; a route that delivers another id "
         "is reported in the preview (route_mismatches)",
+        "behind a scheme that settles net (kit_four_party_card_path): "
+        "settlement_claim_opening_amount covers what the refunds of a day exceed its purchases by",
         "instrument_roles: one selector per role a route reads through ctx.instrument.<role>, "
         "when the instruments already in the document do not give exactly one",
         "kit_attach_instrument: the links whose opening balances the customer-funds cash covers",
@@ -1577,14 +1701,19 @@ def kit_prepaid_issuer(ctx: OpContext, args: dict[str, Any]) -> None:
 
 _FORWARD = {
     "type": "object",
+    "description": "One incoming intent and the id it is forwarded under",
     "properties": {
-        "intent_id": described(STRING, "The incoming intent id, matched exactly"),
-        "outgoing_intent_id": described(
-            STRING, "The id the destination receives; never a channel message id or a root id"),
+        "intent_id": new_id("intent", "The incoming intent id, matched exactly"),
+        "outgoing_intent_id": new_id(
+            "outgoing_intent", "The id the destination receives; never a channel message id or a root id"),
     },
     "required": ["intent_id", "outgoing_intent_id"],
     "additionalProperties": False,
 }
+_DESTINATION_ROLE_HELP = (
+    "a context reference (ctx.instrument, ctx.instrument.<role>), or a role name the new "
+    "product binds with destination_selector")
+_WITH_A_FEE = "with a fee"
 _PATH_SINK_PARAMS = {
     **_PARTY_IDS,
     **_LABELS,
@@ -1593,18 +1722,22 @@ _PATH_SINK_PARAMS = {
         _FEE_PARAM,
         "Optional fee the sink charges, with its receipt (a container and a fee payment policy). "
         "It needs a price and payer_role. trigger_ids: suggested every incoming intent id of forwards"),
-    "receipt_opening_amount": described(
+    # A path sink has a container only for the fee it receives.
+    "receipt_opening_amount": when(required_when(money_fact(described(
         NUMBER,
         "Money fact, required with a fee: the opening amount of the container the sink receives "
         "its fees in; 0 is a legal explicit value"),
-    "currency": _CURRENCY,
+        "Path-sink or rail vault", condition=_WITH_A_FEE), fee=GIVEN), fee=GIVEN),
+    "currency": when(_currency_param(
+        "Path-sink or rail vault", f"{_WITH_A_FEE}, {_NO_DEFAULT_CURRENCY}"), fee=GIVEN),
     "names": _names_param({
         **_SELF_NAMES,
-        "receipt_container_ref": (
-            "The container the fee is received in, written only with a fee; suggested "
-            "'settlement_container'"),
-        "fee_sequence_id": "Fee sequence, written only with a fee; suggested 'sink_fees'",
-        "fee_id": "Id of the fee; suggested 'fee_<product_id>'",
+        "receipt_container_ref": new_id(
+            "container", "The container the fee is received in, written only with a fee; suggested "
+                         "'settlement_container'"),
+        "fee_sequence_id": new_id(
+            "fee_sequence", "Fee sequence, written only with a fee; suggested 'sink_fees'"),
+        "fee_id": new_id("fee", "Id of the fee; suggested 'fee_<product_id>'"),
     }),
 }
 _PATH_SINK_NESTED = tuple(k for k in _PATH_SINK_PARAMS)
@@ -1647,12 +1780,9 @@ def _path_sink_missing(kit: str, doc: dict[str, Any], args: dict[str, Any], miss
         **_PATH_SINK_PARAMS,
         "forwards": array_of(
             _FORWARD, "The incoming intents and the id each is forwarded under (at least one)"),
-        "destination_role": described(
-            STRING,
-            "Where every intent is forwarded: a context reference (ctx.instrument, "
-            "ctx.instrument.<role>), or a role name the new product binds with destination_selector"),
-        "destination_selector": described(
-            _SELECTOR, "Required when destination_role is a bound role: what the role is bound to"),
+        "destination_role": _destination_role(
+            f"Where every intent is forwarded: {_DESTINATION_ROLE_HELP}"),
+        "destination_selector": _DESTINATION_SELECTOR,
     },
     required=_PARTY_REQUIRED + ("forwards", "destination_role"),
     companions=(
@@ -1729,25 +1859,49 @@ def kit_path_sink(ctx: OpContext, args: dict[str, Any]) -> None:
 
 _SERVED_NEED = {
     "type": "object",
-    "properties": {"geography": enum(NEED_GEOGRAPHIES), "category": STRING,
-                   "presence": enum(NEED_PRESENCES)},
+    "description": "One need the channel serves: geography, category and presence",
+    "properties": {
+        "geography": enum(NEED_GEOGRAPHIES, "Where the need is spent"),
+        "category": described(STRING, "The need category (free text)"),
+        "presence": enum(NEED_PRESENCES, "How the need is spent"),
+    },
     "required": ["geography", "category", "presence"],
     "additionalProperties": False,
 }
+# One `coding_table` entry (spec 40 §Stage 5), in the shape `create_product`
+# takes it: the kit hands the table on as given.
+_CODING_ENTRY = {
+    "type": "object",
+    "description": "What the channel writes on a spend of that category",
+    "properties": {
+        "mcc": text("Merchant category code: four digits"),
+        "threeds_rate": described(NUMBER, "3DS rate in [0, 1]"),
+    },
+    "required": ["mcc", "threeds_rate"],
+    "additionalProperties": False,
+}
+_CODING_TABLE = mapping_of(
+    _CODING_ENTRY,
+    "coding_table: category -> {mcc (four digits), threeds_rate in [0, 1]}; needs a 'default' entry",
+    key=described(STRING, "A need category the channel codes on its own"),
+    fixed={"default": required_when(described(
+        _CODING_ENTRY, "The entry of every category the table does not name"))},
+)
+_DUAL_ONLY = {"message_pattern": kp.DUAL_MESSAGE}
 _CHANNEL_FIELDS = {
     "accepted_instrument_classes": array_of(
-        STRING, "Instrument classes the channel accepts (at least one)"),
+        enum(_PRODUCT_CLASSES, "A product class"), "Instrument classes the channel accepts (at least one)"),
     "message_pattern": enum(
         CHANNEL_MESSAGE_PATTERNS,
         "single_message: Spend / Return decide and move money in one message. dual_message: "
         "an authorization, then a clearing after capture_delay_days"),
-    "capture_delay_days": described(INTEGER, "Integer >= 1; required for dual_message, not taken otherwise"),
-    "capture_rate": described(NUMBER, "In [0, 1]; dual_message only; loader default 1"),
+    "capture_delay_days": when(required_when(
+        described(INTEGER, "Integer >= 1; required for dual_message, not taken otherwise"),
+        **_DUAL_ONLY), **_DUAL_ONLY),
+    "capture_rate": when(
+        described(NUMBER, "In [0, 1]; dual_message only; loader default 1"), **_DUAL_ONLY),
     "served_needs": array_of(_SERVED_NEED, "The needs the channel serves (may be empty)"),
-    "coding_table": {
-        "type": "object",
-        "description": "category -> {mcc (four digits), threeds_rate in [0, 1]}; needs a 'default' entry",
-    },
+    "coding_table": _CODING_TABLE,
 }
 _CHANNEL_REQUIRED = ("accepted_instrument_classes", "message_pattern", "served_needs", "coding_table")
 _CHANNEL_PARAMS = {
@@ -1757,6 +1911,23 @@ _CHANNEL_PARAMS = {
     **_CHANNEL_FIELDS,
     "names": _names_param(_SELF_NAMES),
 }
+
+
+def _per_message(description: str, pattern_argument: str, field: Any) -> dict[str, Any]:
+    """A group with one field per channel message id. `field(message)` is the
+    schema of one; it is shown while `pattern_argument` holds the pattern
+    that has the message."""
+    properties: dict[str, Any] = {}
+    for pattern in CHANNEL_MESSAGE_PATTERNS:
+        for message in routes.messages_of(pattern):
+            properties[message.message_id] = when(field(message), **{pattern_argument: pattern})
+    return {"type": "object", "description": description, "properties": properties,
+            "additionalProperties": False}
+
+
+def _message_words(message: routes.Message) -> str:
+    return f"the {'money-moving ' if message.money_moving else ''}{message.direction}" + (
+        "" if message.money_moving else " authorization")
 
 
 def _suggested_final_intents(spend: str, refund: str) -> dict[str, str]:
@@ -1879,26 +2050,28 @@ def _channel_forwards(ctx: OpContext, kit: str, args: dict[str, Any], bound: dic
         "next party of the document already handle. It authors no settlement."),
     params={
         **_CHANNEL_PARAMS,
-        "destination_role": described(
-            STRING,
+        "destination_role": _destination_role(
             "Where every message is forwarded: ctx.instrument (straight to the instrument), "
             "another context reference, or a role name bound with destination_selector (an acquirer)"),
-        "destination_selector": described(
-            _SELECTOR, "Required when destination_role is a bound role: what the role is bound to"),
-        "outgoing_intent_ids": {
-            "type": "object",
-            "description": (
-                "The id each message is forwarded under: message id -> outgoing id. The messages "
-                "are Spend and Return for single_message; Spend-Authorization, Spend-Clearing, "
-                "Return-Authorization and Return-Clearing for dual_message. An omitted id is "
-                "read from the document. Forwarding to ctx.instrument: the ids the issuer "
-                "profiles of the accepted instruments post on. Forwarding to an existing "
-                "product (a bound role, or ctx.instrument.<role>): the ids existing channels "
-                "send the same kind of message to that product under. Several candidates for a "
-                "money-moving message fail the preview and are listed. None: suggested "
-                f"'{_SUGGESTED_SPEND_INTENT}' / '{_SUGGESTED_REFUND_INTENT}' for the money-moving "
-                "messages and those ids with '-Authorization' for the authorizations"),
-        },
+        "destination_selector": _DESTINATION_SELECTOR,
+        "outgoing_intent_ids": _per_message(
+            "The id each message is forwarded under: message id -> outgoing id. The messages "
+            "are Spend and Return for single_message; Spend-Authorization, Spend-Clearing, "
+            "Return-Authorization and Return-Clearing for dual_message. An omitted id is "
+            "read from the document. Forwarding to ctx.instrument: the ids the issuer "
+            "profiles of the accepted instruments post on. Forwarding to an existing "
+            "product (a bound role, or ctx.instrument.<role>): the ids existing channels "
+            "send the same kind of message to that product under. Several candidates for a "
+            "money-moving message fail the preview and are listed. None: suggested "
+            f"'{_SUGGESTED_SPEND_INTENT}' / '{_SUGGESTED_REFUND_INTENT}' for the money-moving "
+            "messages and those ids with '-Authorization' for the authorizations",
+            "message_pattern",
+            lambda message: from_document(
+                new_id("outgoing_intent",
+                       f"The id {message.message_id} ({_message_words(message)}) is forwarded under"),
+                "the id the destination already handles: the id the issuer profiles of the "
+                "accepted instruments post on, or the id existing channels send the same kind of "
+                "message to that product under")),
     },
     required=_PARTY_REQUIRED + _CHANNEL_REQUIRED + ("destination_role",),
     companions=(
@@ -1945,6 +2118,11 @@ def _nested(properties: dict[str, Any], required: tuple[str, ...], description: 
             "required": list(required), "additionalProperties": False}
 
 
+_CHANNEL_PATTERN = "channel.message_pattern"
+_READS_ISSUER_IDS = (
+    "the id the named instrument_profile_id posts on, else the id the issuer profiles of the "
+    "instruments the channel accepts post on")
+_READS_DELIVERED_IDS = "the id existing routes deliver to the instrument"
 _INSTRUMENT_INTENTS = {
     "type": "object",
     "description": (
@@ -1954,18 +2132,23 @@ _INSTRUMENT_INTENTS = {
         "instrument_profile_id when that is given, else from the issuer profiles of the "
         "instruments the channel accepts; several candidates fail the preview and are listed"),
     "properties": {
-        "spend": described(
-            STRING, "Money-moving purchase at the instrument; with no candidate, suggested "
-                    f"'{_SUGGESTED_SPEND_INTENT}'"),
-        "refund": described(
-            STRING, "Money-moving refund at the instrument; with no candidate, suggested "
-                    f"'{_SUGGESTED_REFUND_INTENT}'"),
-        "spend_authorization": described(
-            STRING, "Purchase authorization. Omitted: the id existing routes deliver to the "
-                    "instrument, else suggested '<spend>-Authorization'"),
-        "refund_authorization": described(
-            STRING, "Refund authorization. Omitted: the id existing routes deliver to the "
-                    "instrument, else suggested '<refund>-Authorization'"),
+        # The ids an issuer profile posts on are the triggers of its posting rules.
+        "spend": from_document(ref(
+            "posting_rule", "Money-moving purchase at the instrument; with no candidate, suggested "
+                            f"'{_SUGGESTED_SPEND_INTENT}'",
+            profile="instrument_profile_id"), _READS_ISSUER_IDS),
+        "refund": from_document(ref(
+            "posting_rule", "Money-moving refund at the instrument; with no candidate, suggested "
+                            f"'{_SUGGESTED_REFUND_INTENT}'",
+            profile="instrument_profile_id"), _READS_ISSUER_IDS),
+        "spend_authorization": when(from_document(new_id(
+            "outgoing_intent", "Purchase authorization. Omitted: the id existing routes deliver to "
+                               "the instrument, else suggested '<spend>-Authorization'"),
+            _READS_DELIVERED_IDS), **{_CHANNEL_PATTERN: kp.DUAL_MESSAGE}),
+        "refund_authorization": when(from_document(new_id(
+            "outgoing_intent", "Refund authorization. Omitted: the id existing routes deliver to "
+                               "the instrument, else suggested '<refund>-Authorization'"),
+            _READS_DELIVERED_IDS), **{_CHANNEL_PATTERN: kp.DUAL_MESSAGE}),
     },
     "additionalProperties": False,
 }
@@ -1974,7 +2157,15 @@ _HOP_INTENTS = {
     "description": (
         "Intermediate intent ids: hop (acquirer | scheme | processor) -> {message id -> the id "
         "that hop receives}. Suggested '<Hop>-<the id at the instrument>'"),
-    "properties": {hop: {"type": "object"} for hop in _HOPS},
+    "properties": {
+        hop: _per_message(
+            f"The id the {hop} receives each message of the channel under",
+            _CHANNEL_PATTERN,
+            lambda message, hop=hop: new_id(
+                "intent", f"The id the {hop} receives {message.message_id} "
+                          f"({_message_words(message)}) under; suggested "
+                          f"'{hop.capitalize()}-<the id at the instrument>'"))
+        for hop in _HOPS},
     "additionalProperties": False,
 }
 
@@ -1989,24 +2180,23 @@ _SETTLEMENT = {
         "Optional dates of the purchase and refund settlement demands the kit authors on the "
         "scheme's profile. Both demands share them, so that they net. Each policy is "
         "suggested same_day"),
-    "properties": {
-        **{key: described(STRING, f"settlement_demands[].{key} of both demands; suggested same_day")
-           for key, _ in _SETTLEMENT_TERMS},
-        **{key: described(INTEGER, f"settlement_demands[].{key}; required for a plus_x policy")
-           for _, key in _SETTLEMENT_TERMS},
-    },
+    "properties": _policy_fields(_SETTLEMENT_TERMS, "settlement_demands[] of both demands"),
     "additionalProperties": False,
 }
 _SCHEME_NAMES = {
     **_SELF_NAMES,
-    "settlement_container_ref": (
-        "The scheme's one container: it receives purchase settlement and fees and pays net "
-        "refunds; suggested 'settlement_container'"),
-    "demand_sequence_id": "Settlement-demand sequence; suggested 'card_settlement_demands'",
-    "purchase_demand_id": "Id of the purchase settlement demand; suggested 'sd_<product_id>_purchase'",
-    "refund_demand_id": "Id of the refund settlement demand; suggested 'sd_<product_id>_refund'",
-    "fee_sequence_id": "Fee sequence, written only with a fee; suggested 'sink_fees'",
-    "fee_id": "Id of the fee; suggested 'fee_<product_id>'",
+    "settlement_container_ref": new_id(
+        "container", "The scheme's one container: it receives purchase settlement and fees and "
+                     "pays net refunds; suggested 'settlement_container'"),
+    "demand_sequence_id": new_id(
+        "demand_sequence", "Settlement-demand sequence; suggested 'card_settlement_demands'"),
+    "purchase_demand_id": new_id(
+        "demand", "Id of the purchase settlement demand; suggested 'sd_<product_id>_purchase'"),
+    "refund_demand_id": new_id(
+        "demand", "Id of the refund settlement demand; suggested 'sd_<product_id>_refund'"),
+    "fee_sequence_id": new_id(
+        "fee_sequence", "Fee sequence, written only with a fee; suggested 'sink_fees'"),
+    "fee_id": new_id("fee", "Id of the fee; suggested 'fee_<product_id>'"),
 }
 # The scheme of the four-party kit: a path sink whose container settles
 # purchases and refunds, so it always has one and its opening is always given.
@@ -2019,11 +2209,14 @@ _SCHEME_PARAMS = {
         "Optional fee the scheme charges, received in its settlement container. It needs a "
         "price and payer_role. trigger_ids: suggested the id the scheme receives the "
         "money-moving purchase under"),
-    "settlement_opening_amount": described(
+    "settlement_opening_amount": money_fact(described(
         NUMBER,
         "Money fact, required: the opening amount of the scheme's settlement container, which "
-        "receives purchase settlement and pays net refunds; 0 is a legal explicit value"),
-    "currency": _CURRENCY,
+        "receives purchase settlement and pays net refunds. It is a sink's container: it may "
+        "open below zero, and paying a net refund may take it below zero; 0 is a legal "
+        "explicit value"),
+        "Scheme settlement container"),
+    "currency": _currency_param("Scheme settlement container"),
     "names": _names_param(_SCHEME_NAMES),
 }
 
@@ -2172,9 +2365,6 @@ def _scheme_settlement(ctx: OpContext, kit: str, args: dict[str, Any], *, purcha
                     trigger_ids=trigger_ids, vendor_id=vendor_id, product_id=product_id,
                     self_agent_role=self_agent_role, self_product_role=self_product_role,
                     receipt_container_ref=container)
-    ctx.apply("set_container_opening", {
-        "product_id": product_id, "vendor_id": vendor_id, "container_ref": container,
-        "opening_amount": opening, "currency": currency})
 
     def scheme_text(ids: FinalIds) -> str:
         final_vendor_id, final_product_id = ids.product(product_id, vendor_id)
@@ -2199,10 +2389,15 @@ def _scheme_settlement(ctx: OpContext, kit: str, args: dict[str, Any], *, purcha
                 "receives purchase settlement and pays net refunds; the fee payment policy "
                 "sourced from the same container receives a scheme fee and any penalty fee; "
                 "E_CREDITOR_RECEIPT_MISSING is met by the policies"),
-            kit=kit, pipeline_profile_id=final_profile_id, product_id=final_product_id,
-            vendor_id=final_vendor_id, container_ref=final_container)
+            operation=kit, kit=kit, pipeline_profile_id=final_profile_id,
+            product_id=final_product_id, vendor_id=final_vendor_id, container_ref=final_container)
 
-    ctx.money_fact_by(container_fact)
+    # The primitive names the opening it writes, once. On its own it would
+    # name a sink's container as a vault; this one is the scheme's settlement
+    # container, so the kit says which row of spec 97 §Money facts it is.
+    ctx.apply("set_container_opening", {
+        "product_id": product_id, "vendor_id": vendor_id, "container_ref": container,
+        "opening_amount": opening, "currency": currency}, money_fact=container_fact)
     whole = "amount_percentage 1.0, netting true"
     _demand_fact(
         ctx, kit, amount="Purchase settlement", profile_id=profile_id, demand_id=purchase_id,
@@ -2227,9 +2422,13 @@ def _scheme_settlement(ctx: OpContext, kit: str, args: dict[str, Any], *, purcha
                             f"'{_final_container(ids, container, profile_id)}'"),
             runtime_resolution=(
                 "nothing opens at authoring: the amount is each refund, accrued when the scheme "
-                f"receives '{refund_trigger_id}'; netted against purchases; a net refund is paid "
-                "into the issuer's settlement claim, from which the issuer's refund transfer "
-                "credits the balance")))
+                f"receives '{refund_trigger_id}'; netted against purchases. The issuer's refund "
+                "transfer credits the balance from the issuer's settlement claim in the tick of "
+                "the refund; the scheme's net refund payment reaches that claim later, in the "
+                "settlement pass of the tick. So the issuer's settlement claim needs an opening "
+                "float for a day on which refunds exceed purchases, of the amount by which they "
+                "do: without it the refund transfer fails for lack of funds and the balance is "
+                "not credited")))
 
 
 @operation(
@@ -2260,8 +2459,8 @@ def _scheme_settlement(ctx: OpContext, kit: str, args: dict[str, Any], *, purcha
              f"The {hop}: the arguments of kit_path_sink without forwards and its destination. "
              "fee.trigger_ids: suggested the id this hop receives the money-moving purchase under"))
            for hop in _HOPS},
-        "instrument_profile_id": described(
-            STRING,
+        "instrument_profile_id": ref(
+            "profile",
             "Optional: an issuer profile of the document. The purchase and refund ids it posts "
             "on are read from it, so the processor relabels into them; a profile that posts "
             "none fails the preview. Omitted: the ids are read from the issuer profiles of the "
@@ -2270,15 +2469,18 @@ def _scheme_settlement(ctx: OpContext, kit: str, args: dict[str, Any], *, purcha
         "hop_intent_ids": _HOP_INTENTS,
         "settlement": _SETTLEMENT,
         "names": _names_param({
-            "acquirer_role": "Role the channel binds to the acquirer; suggested 'acquirer'",
-            "scheme_role": "Role the acquirer binds to the scheme; suggested 'scheme'",
-            "processor_role": "Role the scheme binds to the processor; suggested 'processor'",
+            "acquirer_role": new_id("role", "Role the channel binds to the acquirer; suggested 'acquirer'"),
+            "scheme_role": new_id("role", "Role the acquirer binds to the scheme; suggested 'scheme'"),
+            "processor_role": new_id("role", "Role the scheme binds to the processor; suggested 'processor'"),
         }),
     },
     required=("channel",) + _HOPS,
     companions=(
         "kit_prepaid_issuer: the issuer whose profile posts on the ids the processor relabels "
         "into; its settlement claim pays purchase settlement and receives a net refund",
+        "the issuer's settlement_claim_opening_amount: a float that covers what the refunds of "
+        "a day exceed its purchases by; the issuer credits a refund from the claim in the tick, "
+        "and the scheme's net refund payment arrives in the settlement pass",
         "money fact, always: scheme.settlement_opening_amount (0 is allowed)",
         "money facts, per hop with a fee: its price and fee.payer_role; for the acquirer and "
         "the processor also receipt_opening_amount",
@@ -2416,22 +2618,29 @@ def _profiles_with_demand(doc: dict[str, Any], demand_id: str) -> list[tuple[dic
         "Bank a Pop: bind its own funds to a custodian with a cash_share, write its opening "
         "claim row on that custodian, and switch the load demand's debtor to load_payer."),
     params={
-        "pop_id": described(STRING, "The existing Pop to bank"),
-        "custodian_product": described(
-            _PRODUCT_REF,
+        "pop_id": ref("pop", "The existing Pop to bank"),
+        "custodian_product": money_fact(_product_ref(
             "Money fact, required: the existing CustodianProduct that holds the Pop's claim "
-            "(kit_custodian_bank)"),
-        "cash_share": described(
+            "(kit_custodian_bank)",
+            "a CustodianProduct", classes=(CUSTODIAN_PRODUCT_CLASS,)), "Pop bank claim"),
+        "cash_share": money_fact(described(
             NUMBER,
             "Money fact, required: own_funds.cash_share in [0, 1], the share of the opening "
-            "amount and of income held as cash; the rest is the claim"),
-        "claim_ref": described(
-            STRING, f"own_funds.claim_ref; the Pop's current one, else the loader default "
-                    f"'{DEFAULT_POP_CLAIM_REF}'"),
-        "opening_amount": described(
-            _MONEY, "own_funds.opening_amount per unit of pop_count; kept when omitted"),
-        "daily_income": described(_MONEY, "own_funds.daily_income per unit per tick; kept when omitted"),
-        "top_up_backing_cash": _TOP_UP,
+            "amount and of income held as cash; the rest is the claim"), "Pop cash"),
+        "claim_ref": from_document(new_id(
+            "claim", f"own_funds.claim_ref; the Pop's current one, else the loader default "
+                     f"'{DEFAULT_POP_CLAIM_REF}'"),
+            "the Pop's own_funds.claim_ref"),
+        "opening_amount": money_fact(from_document(described(
+            MONEY, "own_funds.opening_amount per unit of pop_count; kept when omitted"),
+            "the Pop's own_funds.opening_amount"),
+            "Pop cash", condition="when the Pop has no own_funds.opening_amount"),
+        "daily_income": money_fact(from_document(described(
+            MONEY, "own_funds.daily_income per unit per tick; kept when omitted"),
+            "the Pop's own_funds.daily_income"),
+            "Pop cash", condition="when the Pop has no own_funds.daily_income"),
+        "top_up_backing_cash": _top_up_param(
+            "Custodian cash", "when the custodian's cash does not cover the Pop's claim"),
     },
     required=("pop_id",),
     companions=(
@@ -2623,25 +2832,30 @@ def _links_opening_total(doc: dict[str, Any], vendor_id: Any, product_id: Any) -
         "Link a Pop to an instrument: the product link with its load target, load and withdraw "
         "cadence, opening balance and attrition, covered by the issuer's customer-funds cash."),
     params={
-        "pop_id": described(STRING, "The existing Pop"),
-        "vendor_id": described(STRING, "Optional: the vendor that owns the instrument, to narrow the lookup"),
-        "product_id": described(STRING, "product_id of the existing instrument"),
-        "load_target_amount": described(
-            _MONEY, "Money fact, required: target balance per onboarded unit; it drives each "
-                   "Load. 0 is a legal explicit value (the Pop never loads)"),
-        "opening_balance": described(
-            _MONEY, "Money fact, required: the Pop's already settled balance at the instrument "
+        "pop_id": _POP_ID,
+        **_linked_product("the existing instrument", INSTRUMENT_PRODUCT_CLASSES),
+        "load_target_amount": money_fact(described(
+            MONEY, "Money fact, required: target balance per onboarded unit; it drives each "
+                   "Load. 0 is a legal explicit value (the Pop never loads)"), "Load"),
+        "opening_balance": money_fact(described(
+            MONEY, "Money fact, required: the Pop's already settled balance at the instrument "
                    "at world start, covered by the issuer's customer-funds cash; 0 is a legal "
-                   "explicit value"),
+                   "explicit value"), "Instrument opening balance"),
         "loads_per_month": described(NUMBER, "Times per 30 ticks the active mass loads; suggested 1"),
         "withdraws_per_month": described(NUMBER, "Times per 30 ticks the active mass withdraws; suggested 0"),
         "daily_attrition": described(NUMBER, "Share of active mass that becomes dormant each tick; suggested 0"),
         "known": described(BOOLEAN, "product_links[].known; true when omitted"),
         "onboarded_count": described(INTEGER, "Whole persons already onboarded; 0 when omitted"),
-        "currency": described(
+        "currency": money_fact(from_document(described(
             STRING, "Currency of a new customer-funds cash row when top_up_backing_cash writes "
-                    "one; money.default_currency when omitted"),
-        "top_up_backing_cash": _TOP_UP,
+                    "one; the row's own currency, else money.default_currency when omitted"),
+            "the currency of the issuer's customer-funds cash row, else money.default_currency"),
+            "Issuer customer-funds cash",
+            condition="when top_up_backing_cash writes a new cash row and the document has no "
+                      "money.default_currency"),
+        "top_up_backing_cash": _top_up_param(
+            "Issuer customer-funds cash",
+            "when the issuer's customer-funds cash does not cover the opening balance"),
     },
     required=("pop_id", "product_id"),
     companions=(
@@ -2743,9 +2957,8 @@ def kit_attach_instrument(ctx: OpContext, args: dict[str, Any]) -> None:
     authors="Channel link from a Pop to a channel, with spend_share",
     summary="Link a Pop to a channel: the channel link with its spend_share.",
     params={
-        "pop_id": described(STRING, "The existing Pop"),
-        "vendor_id": described(STRING, "Optional: the vendor that owns the channel, to narrow the lookup"),
-        "product_id": described(STRING, "product_id of the existing SinkChannelProduct"),
+        "pop_id": _POP_ID,
+        **_linked_product("the existing SinkChannelProduct", (_CHANNEL_CLASS,)),
         "spend_share": described(
             NUMBER, "channel_links[].spend_share in [0, 1]; one Pop's shares sum to at most 1"),
         "known": described(BOOLEAN, "channel_links[].known; true when omitted"),

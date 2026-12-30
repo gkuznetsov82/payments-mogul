@@ -58,8 +58,8 @@ from engine.config.models import (
 from engine.world_builder.editor import document as d
 from engine.world_builder.editor.errors import OperationError
 from engine.world_builder.editor.registry import (
-    BOOLEAN, INTEGER, MONEY, NUMBER, STRING, FinalIds, OpContext, array_of, described, enum,
-    new_id, operation, ref,
+    BOOLEAN, GIVEN, INTEGER, MONEY, NUMBER, STRING, FinalIds, OpContext, array_of, described, enum,
+    new_id, operation, ref, required_when,
 )
 
 #: The class a channel link must point at (spec 50 `E_CHANNEL_LINK_CLASS_INVALID`).
@@ -111,7 +111,8 @@ _OWN_FUNDS = {
         "opening_amount": described(MONEY, "own_funds.opening_amount: own money per unit of pop_count at world start"),
         "daily_income": described(MONEY, "own_funds.daily_income: income per unit of pop_count per tick"),
         "custodian_product": _CUSTODIAN_REF,
-        "cash_share": _CASH_SHARE,
+        # With a custodian the share is required (`_write_own_funds` refuses).
+        "cash_share": required_when(_CASH_SHARE, custodian_product=GIVEN),
         "claim_ref": _CLAIM_REF,
     },
     "required": ["opening_amount", "daily_income"],
@@ -128,6 +129,7 @@ _NEED_SHARE = described(NUMBER, "spending_needs[].share in [0, 1]; one Pop's sha
 _AVG_TICKET = described(MONEY, "spending_needs[].avg_ticket (> 0)")
 _NEED = {
     "type": "object",
+    "description": "One spending need: where, what and how it is spent, its share and average ticket",
     "properties": {
         "geography": _GEOGRAPHY, "category": _CATEGORY, "presence": _PRESENCE,
         "share": _NEED_SHARE, "avg_ticket": _AVG_TICKET,
@@ -171,6 +173,7 @@ _PRODUCT_LINK_PARAMS = {
 }
 _PRODUCT_LINK = {
     "type": "object",
+    "description": "One instrument the Pop holds",
     "properties": {
         "vendor_id": _LINK_VENDOR,
         "product_id": _instrument("product_id of the instrument"),
@@ -187,6 +190,7 @@ _CHANNEL_LINK_PARAMS = {
 }
 _CHANNEL_LINK = {
     "type": "object",
+    "description": "One channel the Pop spends at",
     "properties": {
         "vendor_id": _LINK_VENDOR,
         "product_id": _channel("product_id of the SinkChannelProduct"),

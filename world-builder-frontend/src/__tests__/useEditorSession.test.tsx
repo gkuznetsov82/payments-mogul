@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { useEditorSession } from "../hooks/useEditorSession";
 import { captured, fakeService } from "./editorHarness";
+import { findings, onlyFix, smallService } from "./previewFindingsHarness";
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -284,5 +285,160 @@ describe("useEditorSession", () => {
     });
     expect(hook.result.current.session).toBeNull();
     expect(hook.result.current.error).toContain("not a template");
+  });
+});
+
+// Spec 97 §Companion fixes: "The author accepts a fix by adding its operations
+// to the same batch and previewing again. The editor never applies a fix
+// unasked." The service here answers with the flows captured on the small
+// world (fixtures/capture_preview_findings.py).
+describe("useEditorSession: companion fixes", () => {
+  /** The page attached to the draft an MCP host opened and proposed on. */
+  async function attached() {
+    const service = smallService();
+    const hook = renderHook(() => useEditorSession());
+    await waitFor(() => expect(hook.result.current.session?.session_id).toBe(service.sessionId));
+    await waitFor(() => expect(hook.result.current.catalog).not.toBeNull());
+    return { service, hook };
+  }
+
+  const UNBANK = findings.unbank().body.operations;
+  const FIX = onlyFix(findings.unbank().body);
+
+  it("passes both lists of a preview through, whoever made it", async () => {
+    const { hook } = await attached();
+    const own = await run(() => hook.result.current.preview(UNBANK));
+    expect(own?.kind).toBe("proposed");
+    if (own?.kind !== "proposed") return;
+    expect(own.body.companion_fixes).toEqual(findings.unbank().body.companion_fixes);
+    expect(own.body.route_mismatches).toEqual([]);
+
+    const byHost = await run(() =>
+      hook.result.current.openPendingPreview(findings.mcpKiosk().body.preview_id),
+    );
+    expect(byHost?.kind).toBe("proposed");
+    if (byHost?.kind !== "proposed") return;
+    expect(byHost.body.origin).toBe("mcp");
+    expect(byHost.body.route_mismatches).toEqual(findings.mcpKiosk().body.route_mismatches);
+    expect(byHost.body.route_mismatches).toHaveLength(1);
+  });
+
+  it("sends nothing for a fix the author did not accept", async () => {
+    const { service, hook } = await attached();
+    await run(() => hook.result.current.preview(UNBANK));
+    expect(service.previewed()).toEqual([UNBANK]);
+    // The fix is offered and nothing else happened: no second preview, no apply.
+    act(() => hook.result.current.cancelPreview());
+    expect(service.previewed()).toEqual([UNBANK]);
+    expect(service.callsTo("POST", "/apply")).toHaveLength(0);
+    expect(hook.result.current.session?.revision).toBe(findings.current().body.revision);
+    expect(service.unanswered).toEqual([]);
+  });
+
+  it("accepting a fix sends one preview of the batch followed by the fix's operations, and that preview replaces the open one", async () => {
+    const { service, hook } = await attached();
+    await run(() => hook.result.current.preview(UNBANK));
+    const next = await run(() => hook.result.current.acceptCompanionFix(FIX));
+
+    expect(service.previewed()).toEqual([UNBANK, [...UNBANK, ...FIX.operations]]);
+    expect(next?.kind).toBe("proposed");
+    const open = hook.result.current.currentPreview;
+    expect(open).toBe(next);
+    if (open?.kind !== "proposed") throw new Error("no proposed preview");
+    expect(open.body.preview_id).toBe(findings.unbankFixed().body.preview_id);
+    expect(open.operations).toEqual([...UNBANK, ...FIX.operations]);
+    expect(open.acceptedFixes).toEqual([FIX]);
+    // The condition is gone, so the fix is, and the diagnostics are the new ones.
+    expect(open.body.companion_fixes).toEqual([]);
+    expect(open.body.validation.valid).toBe(true);
+    // Nothing was applied: the draft is the one that was open.
+    expect(service.callsTo("POST", "/apply")).toHaveLength(0);
+    expect(hook.result.current.session?.revision).toBe(findings.current().body.revision);
+    expect(service.unanswered).toEqual([]);
+  });
+
+  it("Confirm then applies the batch with the fix as one batch, and one undo takes it back", async () => {
+    const { service, hook } = await attached();
+    await run(() => hook.result.current.preview(UNBANK));
+    await run(() => hook.result.current.acceptCompanionFix(FIX));
+    const state = await run(() => hook.result.current.apply());
+
+    const applied = service.callsTo("POST", "/apply");
+    expect(applied).toHaveLength(1);
+    expect(applied[0].body).toEqual({ preview_id: findings.unbankFixed().body.preview_id });
+    expect(state?.applied_operations).toEqual([...UNBANK, ...FIX.operations]);
+    expect(state?.undo_depth).toBe(1);
+    expect(state?.validation.valid).toBe(true);
+    expect(hook.result.current.currentPreview).toBeNull();
+
+    const undone = await run(() => hook.result.current.undo());
+    expect(service.callsTo("POST", "/undo")).toHaveLength(1);
+    expect(undone?.undo_depth).toBe(0);
+    expect(undone?.document.yaml_text).toBe(findings.current().body.document.yaml_text);
+    expect(service.unanswered).toEqual([]);
+  });
+
+  it("a proposal of an MCP host or of the assistant takes a fix the same way: its batch, then the fix", async () => {
+    const { service, hook } = await attached();
+    const byHost = findings.mcpUnbank().body;
+    await run(() => hook.result.current.openPendingPreview(byHost.preview_id));
+    await run(() => hook.result.current.acceptCompanionFix(onlyFix(byHost)));
+    expect(service.previewed()).toEqual([[...byHost.operations, ...onlyFix(byHost).operations]]);
+    // The batch is the page's now; Confirm applies this preview, not the host's.
+    let open = hook.result.current.currentPreview;
+    if (open?.kind !== "proposed") throw new Error("no proposed preview");
+    expect(open.body.origin).toBe("ui");
+    expect(open.body.preview_id).not.toBe(byHost.preview_id);
+    act(() => hook.result.current.cancelPreview());
+
+    const byAssistant = findings.assistantKiosk().body.preview!;
+    act(() => hook.result.current.showPreview(byAssistant));
+    await run(() => hook.result.current.acceptCompanionFix(onlyFix(byAssistant)));
+    expect(service.previewed()[1]).toEqual([
+      ...byAssistant.operations,
+      ...onlyFix(byAssistant).operations,
+    ]);
+    open = hook.result.current.currentPreview;
+    if (open?.kind !== "proposed") throw new Error("no proposed preview");
+    // The fix is gone; the route mismatch of the batch is still reported.
+    expect(open.body.companion_fixes).toEqual([]);
+    expect(open.body.route_mismatches).toEqual(byAssistant.route_mismatches);
+    expect(open.body.validation.valid).toBe(true);
+    expect(service.unanswered).toEqual([]);
+  });
+
+  it("takes only a fix the open preview offers", async () => {
+    const { service, hook } = await attached();
+    // No preview is open.
+    expect(await run(() => hook.result.current.acceptCompanionFix(FIX))).toBeNull();
+    // A preview is open, and the fix is another preview's.
+    await run(() => hook.result.current.preview(UNBANK));
+    const foreign = onlyFix(findings.secondProduct().body);
+    expect(await run(() => hook.result.current.acceptCompanionFix(foreign))).toBeNull();
+    expect(service.previewed()).toEqual([UNBANK]);
+    const open = hook.result.current.currentPreview;
+    expect(open?.kind === "proposed" && open.body.preview_id).toBe(findings.unbank().body.preview_id);
+  });
+
+  it("keeps the open preview, with the reason, when the batch with the fix is refused", async () => {
+    const refusal = captured.previewRefusedMissingField();
+    let refuse = false;
+    const service = smallService({
+      extra: (c) => (refuse && c.method === "POST" && c.path.endsWith("/preview") ? refusal : undefined),
+    });
+    const hook = renderHook(() => useEditorSession());
+    await waitFor(() => expect(hook.result.current.session?.session_id).toBe(service.sessionId));
+    await run(() => hook.result.current.preview(UNBANK));
+    refuse = true;
+    const next = await run(() => hook.result.current.acceptCompanionFix(FIX));
+
+    expect(next).toBeNull();
+    const open = hook.result.current.currentPreview;
+    if (open?.kind !== "proposed") throw new Error("the open preview was replaced");
+    expect(open.body.preview_id).toBe(findings.unbank().body.preview_id);
+    expect(open.operations).toEqual(UNBANK);
+    expect(open.acceptedFixes).toBeUndefined();
+    expect(open.error).toContain(FIX.code);
+    expect(open.error).toContain(refusal.body.message);
   });
 });

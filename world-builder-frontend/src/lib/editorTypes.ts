@@ -145,6 +145,49 @@ export interface ReboundEntry {
   operation?: string | null;
 }
 
+/** A vendor's product, as a route mismatch names its two ends. */
+export interface RouteParty {
+  vendor_id: string;
+  product_id: string;
+}
+
+/** One route on which a money-moving message reaches an instrument under an
+ *  id its issuer profile does not post on (spec 97 §Fitting kits to existing
+ *  routes, Mismatch report). An editor finding: it is no validation code, does
+ *  not change `valid`, and blocks neither confirm nor export. */
+export interface RouteMismatch {
+  channel: RouteParty;
+  instrument: RouteParty;
+  /** `Spend` / `Return` on a single-message channel, `Spend-Clearing` /
+   *  `Return-Clearing` on a dual-message one. */
+  message: string;
+  direction: "purchase" | "refund" | string;
+  /** The ids the message arrives under at the instrument. */
+  arriving_ids: string[];
+  /** The issuer profile the instrument binds. */
+  pipeline_profile_id: string;
+  /** That profile's ids for the direction; may be empty. */
+  posted_ids: string[];
+  /** In words: the purchase does not lower the balance, or the refund does not raise it. */
+  consequence: string;
+  /** One sentence naming all of the above. */
+  text: string;
+}
+
+/** Operations that repair one loader code when they are added to the same
+ *  batch (spec 97 §Companion fixes). The editor never applies one unasked:
+ *  the author accepts it by previewing the batch plus `operations` again. */
+export interface CompanionFix {
+  /** Stable for the same document. */
+  fix_id: string;
+  /** The loader code the fix repairs. */
+  code: string;
+  /** One sentence: what changes. */
+  text: string;
+  /** Catalog operations, valid as they stand. */
+  operations: OperationCall[];
+}
+
 /** `POST /session/{id}/preview` (200) and `GET /session/{id}/preview/{preview_id}`. */
 export interface PreviewBody {
   ok?: boolean;
@@ -158,6 +201,10 @@ export interface PreviewBody {
   notes: PreviewNote[];
   removed: RemovedEntry[];
   rebound: ReboundEntry[];
+  /** Editor findings on the document the whole batch leaves. Both lists are
+   *  in every preview the service makes, whoever asked for it, possibly empty. */
+  route_mismatches: RouteMismatch[];
+  companion_fixes: CompanionFix[];
   document: SessionDocument;
   valid: boolean;
   validation: ValidationReport;
@@ -192,7 +239,64 @@ export interface RefusalBody {
   [extra: string]: unknown;
 }
 
-/** A JSON Schema property object, in the subset the registry declares. */
+/** `x-ref`: the argument names an existing entity of the draft. Besides the
+ *  keys below it may carry scope keys (`vendor`, `product`, `profile`, `pop`,
+ *  `intent`, `holder`), each naming the argument whose value narrows the
+ *  entries. */
+export interface RefMark {
+  /** A key of `CatalogHelpers.references`. */
+  kind: string;
+  /** Product only: keep entries of these classes. */
+  classes?: string[];
+  /** Keep entries whose field equals the value. */
+  where?: Record<string, unknown>;
+  /** Role only: also offer the context references. */
+  context?: boolean;
+  /** Literal tokens offered beside the entries. */
+  also?: string[];
+  /** Also offer the keys typed in that map argument of the call. */
+  keys_of?: string;
+  /** On a vendor: it is the vendor part of that product reference. */
+  of?: string;
+  [scope: string]: unknown;
+}
+
+/** One alternative of an `x-choice`: the keys given together, and the keys
+ *  that may accompany them. */
+export interface ChoiceOption {
+  label: string;
+  keys: string[];
+  with?: string[];
+}
+
+/** `x-choice`: one choice among keys of an object. */
+export interface ChoiceMark {
+  options: ChoiceOption[];
+  /** True: exactly one option. False: at most one. */
+  required: boolean;
+}
+
+/** `x-any-of`: at least one of `keys` of an object is given. With `when`
+ *  the entry applies only while that condition holds. */
+export interface AnyOfMark {
+  keys: string[];
+  text: string;
+  when?: ConditionMark;
+}
+
+/** `x-when` / `x-required`: argument name -> the values it holds, or `true`
+ *  for any value, `false` for none. */
+export type ConditionMark = Record<string, unknown[] | boolean>;
+
+/** `x-money-fact`: the argument carries a money fact of spec 97. */
+export interface MoneyFactMark {
+  amount: string;
+  required: "always" | "conditional" | string;
+  condition?: string;
+}
+
+/** A JSON Schema property object, in the subset the registry declares, with
+ *  the form annotations of the catalog (`x-...`). */
 export interface ArgumentSchema {
   type?: string | string[];
   enum?: unknown[];
@@ -200,8 +304,23 @@ export interface ArgumentSchema {
   properties?: Record<string, ArgumentSchema>;
   required?: string[];
   anyOf?: ArgumentSchema[];
+  /** `false` for a closed group; a schema for a map with authored keys. */
+  additionalProperties?: boolean | ArgumentSchema;
+  /** The key of a map with authored keys. */
+  propertyNames?: ArgumentSchema;
+  format?: string;
   description?: string;
   default?: unknown;
+  "x-ref"?: RefMark;
+  "x-new-id"?: string;
+  "x-choice"?: ChoiceMark[];
+  "x-any-of"?: AnyOfMark[];
+  "x-shape"?: string;
+  "x-when"?: ConditionMark;
+  "x-required"?: ConditionMark | boolean;
+  "x-money-fact"?: MoneyFactMark;
+  "x-from-document"?: string;
+  "x-open-shape"?: boolean;
 }
 
 export interface CatalogEntry {
@@ -214,6 +333,8 @@ export interface CatalogEntry {
     properties: Record<string, ArgumentSchema>;
     required: string[];
     additionalProperties?: boolean;
+    "x-choice"?: ChoiceMark[];
+    "x-any-of"?: AnyOfMark[];
   };
   required_companions: string[];
   validation_codes: string[];
@@ -225,6 +346,16 @@ export interface CatalogEntry {
 
 export type OnReference = "refuse" | "rebind" | "remove_dependents" | "cascade";
 
+/** One target of a rebind: the closed group the catalog entry of the delete
+ *  declares under `rebind_map`, id field -> id (`{product_id, vendor_id}` for
+ *  a product, `{ledger_ref}` for a ledger, ...). A bare id is not a target. */
+export type RebindTarget = Record<string, string>;
+
+/** `rebind_map` of a delete: the path of a remaining reference, as the
+ *  refusal lists it, to its new target. The key `*` gives the target of every
+ *  reference the map does not name. */
+export type RebindMap = Record<string, RebindTarget>;
+
 /** One entity a cascade deletes beyond the target: its kind and its key
  *  fields (`vendor_id`, `product_id`, `pipeline_profile_id`, ...). */
 export interface AlsoDeleted {
@@ -234,23 +365,42 @@ export interface AlsoDeleted {
 
 /** `Refusal.details` of a refused delete that offers paths (spec 97 §Delete):
  *  reason `references_remain`, or `would_leave_vendor_without_product` for a
- *  vendor's last product. */
+ *  vendor's last product. `choices` and `unavailable` hold for the batch the
+ *  refusal was raised in: the service tries each path with the other
+ *  operations of the batch. */
 export interface DeleteRefusalDetails {
   /** The entity the delete removes: `kind` and its key fields. */
   target?: Record<string, unknown>;
   references?: unknown[];
   /** `cancel` and the `on_reference` paths that can be used. */
   choices?: string[];
-  /** The paths that cannot be used, each with the reason. A path the delete
-   *  does not offer at all (`rebind` of `delete_pop`) is in neither list. */
+  /** The paths that cannot be used, each with the reason: what the references
+   *  are, a vendor's last product, or where the batch is refused with that
+   *  path. A path the delete does not offer at all (`rebind` of `delete_pop`)
+   *  is in neither list. */
   unavailable?: Record<string, string>;
   /** What `cascade` deletes beyond the target (the vendor of a last product). */
   also_deletes?: AlsoDeleted[];
 }
 
+/** One entity of the draft a picker offers: its id, a label, and the fields
+ *  a scope or a `where` of an `x-ref` reads (`vendor`, `product`, `profile`,
+ *  `product_class`, ...). */
+export interface ReferenceEntry {
+  id: string;
+  label: string;
+  [field: string]: unknown;
+}
+
+/** `helpers.references`: the entries of the draft by reference kind, and the
+ *  context references under `context_role`. */
+export type ReferenceIndex = Record<string, ReferenceEntry[]>;
+
 export interface CatalogHelpers {
   /** One unused id per entity kind. A suggestion is applied only when a preview names it. */
   suggested_ids: Record<string, string>;
+  /** What the pickers of the generated forms offer. */
+  references?: ReferenceIndex;
   templates: string[];
   on_reference: OnReference[];
 }

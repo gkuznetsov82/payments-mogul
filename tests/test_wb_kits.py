@@ -16,7 +16,14 @@ A kit is a named batch of primitive operations. These tests hold that:
 - no kit module contains an id of a shipped world;
 - acceptance criterion 2: every kit runs on
   `configs/prototype_v3_runtime_example.yaml`, applied and still valid or
-  refused with a named reason.
+  refused with a named reason;
+- the catalog marks of a kit are true (spec 97 §Kits, §Editor UI, criterion
+  27): every money fact a kit always requires is marked and refused by name
+  when omitted, a fact required only sometimes carries its case, every id a
+  kit reads from the draft is marked, and every argument has a control at
+  every depth;
+- the scheme's container opening is named once, and the `Refund settlement`
+  fact says what the engine does on a net-refund day.
 
 The ids of the kit-built worlds below are this file's own. The ids used with
 the default config are the ids of that config.
@@ -267,6 +274,277 @@ def test_kit_ids_are_required_arguments_and_money_facts_are_not():
             assert argument not in spec.required, (name, argument)
 
 
+# ------------------------------------------------ the catalog marks of a kit
+#
+# Spec 97 §Kits and §Editor UI: a kit form is generated from the catalog, so
+# the catalog says which arguments are money facts, which are read from the
+# draft when omitted, and what control each argument takes.
+
+
+def marks(kit: str, key: str) -> dict[str, Any]:
+    """Argument path -> the annotation `key`, for every schema of a kit that
+    carries it. `*` is a value of a map with authored keys, `[]` a list item."""
+    found: dict[str, Any] = {}
+
+    def walk(path: str, schema: Any) -> None:
+        if not isinstance(schema, dict):
+            return
+        if key in schema:
+            found[path] = schema[key]
+        for name, sub in (schema.get("properties") or {}).items():
+            walk(f"{path}.{name}", sub)
+        if isinstance(schema.get("additionalProperties"), dict):
+            walk(f"{path}.*", schema["additionalProperties"])
+        walk(f"{path}[]", schema.get("items"))
+
+    for name, schema in registry.get_spec(kit).params.items():
+        walk(name, schema)
+    return found
+
+
+def schema_at(kit: str, path: str) -> dict[str, Any]:
+    """The schema of an argument of a kit by its dotted path. A key of a map
+    with authored keys leads to the map itself: its mark is about every key."""
+    names = path.split(".")
+    schema = registry.get_spec(kit).params[names[0]]
+    for name in names[1:]:
+        if name in (schema.get("properties") or {}):
+            schema = schema["properties"][name]
+        else:
+            assert isinstance(schema.get("additionalProperties"), dict), (kit, path)
+            return schema
+    return schema
+
+
+# The money facts a kit refuses to go without, whatever else is given. A fact
+# inside a fee is required once the fee is given.
+ALWAYS_FACTS: dict[str, dict[str, str]] = {
+    "kit_custodian_bank": {"cash_opening_amount": "Custodian cash"},
+    "kit_funding_rail": {"settlement_opening_amount": "Path-sink or rail vault",
+                         "load_fee.payer_role": "Fee", "withdraw_fee.payer_role": "Fee"},
+    "kit_prepaid_issuer": {"correspondent_product": "Issuer settlement claim",
+                           "customer_funds_cash_opening_amount": "Issuer customer-funds cash",
+                           "settlement_claim_opening_amount": "Issuer settlement claim",
+                           "fee_claim_opening_amount": "Issuer fee claim"},
+    "kit_path_sink": {"fee.payer_role": "Fee"},
+    "kit_channel": {},
+    "kit_four_party_card_path": {"scheme.settlement_opening_amount": "Scheme settlement container",
+                                 "acquirer.fee.payer_role": "Fee", "scheme.fee.payer_role": "Fee",
+                                 "processor.fee.payer_role": "Fee"},
+    "kit_bank_pop": {"custodian_product": "Pop bank claim", "cash_share": "Pop cash"},
+    "kit_attach_instrument": {"load_target_amount": "Load", "opening_balance": "Instrument opening balance"},
+    "kit_attach_channel": {},
+}
+# The money facts required only in some cases, with a word of the case.
+CONDITIONAL_FACTS: dict[str, dict[str, str]] = {
+    "kit_custodian_bank": {"currency": "no money.default_currency"},
+    "kit_funding_rail": {"currency": "no money.default_currency"},
+    "kit_prepaid_issuer": {"currency": "no money.default_currency", "top_up_backing_cash": "does not cover"},
+    "kit_path_sink": {"receipt_opening_amount": "with a fee", "currency": "with a fee"},
+    "kit_channel": {},
+    "kit_four_party_card_path": {
+        "acquirer.receipt_opening_amount": "with a fee", "acquirer.currency": "with a fee",
+        "processor.receipt_opening_amount": "with a fee", "processor.currency": "with a fee",
+        "scheme.currency": "no money.default_currency"},
+    "kit_bank_pop": {"opening_amount": "has no own_funds.opening_amount",
+                     "daily_income": "has no own_funds.daily_income", "top_up_backing_cash": "does not cover"},
+    "kit_attach_instrument": {"currency": "no money.default_currency", "top_up_backing_cash": "does not cover"},
+    "kit_attach_channel": {},
+}
+# The price of a fee: one of the two is enough, so each is conditional.
+_FEE_PRICE_FACTS = ("count_cost", "amount_percentage", "count_cost.currency")
+
+
+def _without_path(args: dict[str, Any], path: str) -> dict[str, Any]:
+    """The arguments without the one at `path`. A fee on the way that the
+    arguments do not give is given, with a price and nothing else."""
+    out = copy.deepcopy(args)
+    holder = out
+    names = path.split(".")
+    for name in names[:-1]:
+        if name not in holder:
+            assert name.endswith("fee"), path
+            holder[name] = {"amount_percentage": 0.001}
+        holder = holder[name]
+    holder.pop(names[-1], None)
+    return out
+
+
+@pytest.mark.parametrize("kit", KITS)
+def test_the_catalog_marks_each_money_fact_a_kit_always_requires(kit):
+    found = marks(kit, "x-money-fact")
+    always = {path: mark["amount"] for path, mark in found.items() if mark["required"] == "always"}
+    assert always == ALWAYS_FACTS[kit]
+    # The mark is true: without the argument the kit is refused, and names it.
+    doc, kit_op = staged(kit)
+    for path in always:
+        error = refused(doc, {"op": kit, "args": _without_path(kit_op["args"], path)})
+        assert error.reason == "missing_money_fact", (path, error.message)
+        assert path in error.details["missing"], (path, error.details["missing"])
+    # A money fact is never in `required`: the kit names it, not the argument check.
+    assert not set(always) & set(registry.get_spec(kit).required)
+
+
+@pytest.mark.parametrize("kit", KITS)
+def test_the_catalog_gives_the_case_of_a_money_fact_required_only_sometimes(kit):
+    found = marks(kit, "x-money-fact")
+    conditional = {path: mark["condition"] for path, mark in found.items()
+                   if mark["required"] == "conditional"
+                   and not path.endswith(tuple(f"fee.{name}" for name in _FEE_PRICE_FACTS))}
+    assert set(conditional) == set(CONDITIONAL_FACTS[kit])
+    for path, word in CONDITIONAL_FACTS[kit].items():
+        assert word in conditional[path], (path, conditional[path])
+    # Every fee says that it needs a price, and marks both ways to give one.
+    for path, schema in ((path, schema_at(kit, path)) for path in registry.get_spec(kit).params
+                         if path.endswith("fee")):
+        assert schema["x-any-of"] == [{"keys": ["count_cost", "amount_percentage"],
+                                       "text": "a fee needs a price: count_cost, amount_percentage, or both"}]
+        assert found[f"{path}.count_cost"]["condition"] == "when amount_percentage is not given"
+        assert found[f"{path}.amount_percentage"]["condition"] == "when count_cost is not given"
+
+
+def test_the_receipt_opening_of_a_path_sink_is_shown_and_required_with_a_fee_only():
+    for kit, path in (("kit_path_sink", "receipt_opening_amount"),
+                      ("kit_four_party_card_path", "acquirer.receipt_opening_amount"),
+                      ("kit_four_party_card_path", "processor.receipt_opening_amount")):
+        schema = schema_at(kit, path)
+        assert schema["x-when"] == {"fee": True} and schema["x-required"] == {"fee": True}
+    # The scheme of the four-party kit has no such argument: its container is always there.
+    assert "receipt_opening_amount" not in schema_at("kit_four_party_card_path", "scheme")["properties"]
+    doc, kit_op = staged("kit_path_sink")
+    error = refused(doc, without(kit_op, "fee"))
+    assert error.reason == "invalid_argument" and error.details["argument"] == "receipt_opening_amount"
+
+
+# The ids a kit reads from the draft when they are omitted.
+FROM_DOCUMENT_IDS: dict[str, set[str]] = {
+    "kit_prepaid_issuer": {"spend_intent_id", "refund_intent_id", "instrument_roles",
+                           "names.withdraw_payout_intent_id"},
+    "kit_channel": {f"outgoing_intent_ids.{message}" for message in (
+        "Spend", "Return", "Spend-Authorization", "Spend-Clearing", "Return-Authorization",
+        "Return-Clearing")},
+    "kit_four_party_card_path": {f"instrument_intents.{key}" for key in (
+        "spend", "refund", "spend_authorization", "refund_authorization")},
+    "kit_bank_pop": {"claim_ref"},
+}
+
+
+@pytest.mark.parametrize("kit", KITS)
+def test_the_catalog_marks_each_id_a_kit_reads_from_the_draft(kit):
+    found = marks(kit, "x-from-document")
+    assert all(isinstance(text, str) and text for text in found.values())
+    ids = {path for path in found
+           if not path.endswith("currency") and path not in ("opening_amount", "daily_income")}
+    assert ids == FROM_DOCUMENT_IDS.get(kit, set())
+    # A currency is read from money.default_currency wherever a kit takes one.
+    currencies = {path for path in marks(kit, "type") if path.split(".")[-1] == "currency"}
+    assert currencies == {path for path in found if path.endswith("currency")}
+
+
+def test_every_value_a_kit_says_it_read_from_the_document_is_marked_in_the_catalog(default_doc):
+    """The other direction: each `read_from_document` note names an argument
+    the catalog marks, on the worlds where the kits do read."""
+    runs = [run(default_doc, D_ISSUER_OP), run(default_doc, D_FOUR_PARTY_OP),
+            *(run(default_doc, kit_op) for kit_op in D22_KITS.values()),
+            run(blank(), *PATH_WORLD), run(blank(), *DIRECT_WORLD[:3], without(CHANNEL_OP))]
+    seen: set[tuple[str, str]] = set()
+    for ctx in runs:
+        for note in notes_of(ctx, "read_from_document"):
+            seen.add((note["kit"], note["field"]))
+            assert "x-from-document" in schema_at(note["kit"], note["field"]), (note["kit"], note["field"])
+    assert {kit for kit, _ in seen} == {"kit_prepaid_issuer", "kit_channel", "kit_four_party_card_path"}
+    assert ("kit_prepaid_issuer", "names.withdraw_payout_intent_id") in seen
+    assert any(field.startswith("instrument_roles.") for _, field in seen)
+
+
+def test_criterion_27_the_kit_forms_need_no_json_and_pick_existing_parties():
+    """Every argument of every kit, at every depth, has a control. Existing
+    parties are pickers, new ids are text, and a map or a group is never raw
+    JSON."""
+    from tests.test_wb_catalog_shapes import catalog_nodes, control_of
+
+    nodes = [node for node in catalog_nodes() if node.operation in KITS]
+    controls = {(node.operation, node.path): control_of(node.schema) for node in nodes
+                if node.part not in ("key", "form")}
+    assert not [where for where, control in controls.items() if control in ("?", "json")]
+    assert all(node.schema.get("description") for node in nodes if node.part != "form"), [
+        (node.operation, node.path) for node in nodes if node.part != "form" and not node.schema.get("description")]
+
+    issuer = {path: control for (kit, path), control in controls.items() if kit == "kit_prepaid_issuer"}
+    for created in ("vendor_id", "product_id", "pipeline_profile_id"):
+        assert issuer[created] == "text" and "x-new-id" in schema_at("kit_prepaid_issuer", created)
+    assert issuer["funding_rail_product"] == "group" and issuer["funding_rail_product.product_id"] == "picker"
+    assert issuer["correspondent_product.product_id"] == "picker"
+    assert schema_at("kit_prepaid_issuer", "correspondent_product.product_id")["x-ref"] == {
+        "kind": "product", "classes": ["CustodianProduct"], "vendor": "vendor_id"}
+    assert issuer["instrument_roles"] == "map" and issuer["instrument_roles.*"] == "group"
+    assert schema_at("kit_prepaid_issuer", "instrument_roles")["additionalProperties"]["x-shape"] == "role_selector"
+    assert issuer["instrument_roles.*.product_id"] == "picker"
+    assert issuer["spend_intent_id"] == "picker" and issuer["refund_intent_id"] == "picker"
+    assert issuer["onboarding_friction"] == "group" and issuer["names"] == "group"
+
+    channel = {path: control for (kit, path), control in controls.items() if kit == "kit_channel"}
+    assert channel["accepted_instrument_classes"] == "multi-select"
+    assert channel["message_pattern"] == "select" and channel["served_needs"] == "rows"
+    assert channel["served_needs[].geography"] == "select"
+    assert channel["coding_table"] == "map" and channel["coding_table.default"] == "group"
+    assert channel["coding_table.default.mcc"] == "text" and channel["coding_table.*.mcc"] == "text"
+    assert schema_at("kit_channel", "coding_table.default")["x-required"] is True
+    assert channel["destination_role"] == "picker" and channel["destination_selector"] == "group"
+    assert schema_at("kit_channel", "destination_selector")["x-shape"] == "role_selector"
+    assert schema_at("kit_channel", "destination_role")["x-ref"] == {
+        "kind": "role", "context": True, "product": "product_id"}
+    # One field per message id, each under the pattern that has the message.
+    assert channel["outgoing_intent_ids"] == "group"
+    shown = {message: schema["x-when"] for message, schema in schema_at(
+        "kit_channel", "outgoing_intent_ids")["properties"].items()}
+    assert shown == {
+        "Spend": {"message_pattern": ["single_message"]}, "Return": {"message_pattern": ["single_message"]},
+        **{message: {"message_pattern": ["dual_message"]} for message in (
+            "Spend-Authorization", "Spend-Clearing", "Return-Authorization", "Return-Clearing")}}
+    assert schema_at("kit_channel", "capture_delay_days")["x-required"] == {"message_pattern": ["dual_message"]}
+
+    path = {p: control for (kit, p), control in controls.items() if kit == "kit_four_party_card_path"}
+    assert path["channel"] == "group" and path["channel.coding_table"] == "map"
+    assert path["instrument_profile_id"] == "picker" and path["instrument_intents.spend"] == "picker"
+    assert path["hop_intent_ids"] == "group" and path["hop_intent_ids.scheme"] == "group"
+    assert path["hop_intent_ids.scheme.Spend-Clearing"] == "text"
+    assert schema_at("kit_four_party_card_path", "hop_intent_ids.scheme.Spend-Clearing")["x-when"] == {
+        "channel.message_pattern": ["dual_message"]}
+    assert schema_at("kit_four_party_card_path", "instrument_intents.spend_authorization")["x-when"] == {
+        "channel.message_pattern": ["dual_message"]}
+    assert path["settlement.payment_due_date_policy"] == "select"
+    assert schema_at("kit_four_party_card_path", "settlement.payment_due_date_offset_days")["x-required"] == {
+        "payment_due_date_policy": ["next_day_plus_x", "next_working_day_plus_x", "next_month_day_plus_x"]}
+    assert path["scheme.fee"] == "group" and path["scheme.fee.payer_role"] == "picker"
+    assert path["scheme.fee.trigger_ids"] == "rows" and path["scheme.fee.trigger_ids[]"] == "picker"
+    assert path["scheme.fee.count_cost"] == "group"
+
+    attach = {p: control for (kit, p), control in controls.items() if kit == "kit_attach_instrument"}
+    assert attach["pop_id"] == "picker" and attach["product_id"] == "picker"
+    assert attach["load_target_amount"] == "money" and attach["opening_balance"] == "money"
+    assert schema_at("kit_attach_instrument", "product_id")["x-ref"]["classes"] == [
+        "GenericProduct", "RetailPayment-Card-Prepaid"]
+    assert schema_at("kit_attach_channel", "product_id")["x-ref"]["classes"] == ["SinkChannelProduct"]
+
+
+def test_a_coding_table_read_from_a_document_is_taken_as_it_is():
+    """An unquoted `mcc` is an integer in the parsed document. The kit takes
+    the table in both forms and hands it on unchanged."""
+    doc, kit_op = staged("kit_channel")
+    table = {"default": {"mcc": 5942, "threeds_rate": 0.0}, "books": {"mcc": "5942", "threeds_rate": 0.5}}
+    ctx = run(doc, without(kit_op, coding_table=table))
+    assert product(ctx.doc, SHOPS)["coding_table"] == table
+    # The loader is the judge of the value, and takes both.
+    whole = [without(o, coding_table=table) if o is CHANNEL_OP else o for o in DIRECT_WORLD]
+    assert assert_accepted(run(blank(), *whole).doc) == []
+    # The shape is still closed and typed.
+    for wrong, reason in (({"default": {"mcc": 59.42, "threeds_rate": 0.0}}, "invalid_argument"),
+                          ({"default": {"mcc": "5942"}}, "invalid_argument"),
+                          ({"default": "5942"}, "invalid_argument")):
+        assert refused(doc, without(kit_op, coding_table=wrong)).reason == reason, wrong
+
+
 # ================================================== acceptance criterion 3
 
 
@@ -462,8 +740,8 @@ EXPECTED_FACTS = {
                            "Custodian cash"},
     "kit_channel": set(),
     "kit_path_sink": {"Fee", "Path-sink or rail vault"},
-    "kit_four_party_card_path": {"Fee", "Path-sink or rail vault", "Scheme settlement container",
-                                 "Purchase settlement", "Refund settlement"},
+    "kit_four_party_card_path": {"Fee", "Scheme settlement container", "Purchase settlement",
+                                 "Refund settlement"},
     "kit_bank_pop": {"Pop cash", "Pop bank claim", "Backing cash top-up", "Custodian cash"},
     "kit_attach_instrument": {"Instrument opening balance", "Load", "Backing cash top-up",
                               "Issuer customer-funds cash"},
@@ -485,6 +763,10 @@ def test_a_kit_names_every_amount_with_the_five_money_facts(kit):
     # No row is named twice by the kit itself.
     own = [(f["amount"], f["profile_and_field"]) for f in ctx.money_facts if f["operation"] == kit]
     assert len(own) == len(set(own))
+    # No container opening is named twice, under one row name or under two.
+    openings = [(f["product_id"], f["container_ref"]) for f in ctx.money_facts
+                if f.get("container_ref") and f["amount"] != "Backing cash top-up"]
+    assert len(openings) == len(set(openings)), openings
 
 
 def test_the_rail_and_the_issuer_name_the_load_and_withdraw_demands_they_author():
@@ -1163,9 +1445,10 @@ def test_nested_unknown_keys_written_are_refused(kit, changed, stray):
 
 
 def test_nested_unknown_keys_written_every_fixed_shape_of_a_kit_is_closed():
-    """Every nested object of a kit that declares its keys refuses the rest.
-    The open objects are maps whose keys the author or the message pattern names."""
-    open_maps: set[tuple[str, str]] = set()
+    """Every nested object of a kit is a closed group, or a map whose keys the
+    author names and whose values have one declared shape. None is a bare
+    object, and a group whose keys the message pattern decides is closed too."""
+    maps: set[tuple[str, str]] = set()
 
     def walk(name: str, path: str, schema: Any) -> None:
         if not isinstance(schema, dict):
@@ -1173,23 +1456,36 @@ def test_nested_unknown_keys_written_every_fixed_shape_of_a_kit_is_closed():
         for option in schema.get("anyOf", ()):
             walk(name, path, option)
         if schema.get("type") == "object":
-            if "properties" in schema:
-                assert schema.get("additionalProperties") is False, (name, path)
+            each = schema.get("additionalProperties")
+            if each is False:
+                assert schema.get("properties"), (name, path)
             else:
-                open_maps.add((name, path))
+                # A map with authored keys: the key and the value are declared.
+                assert isinstance(each, dict) and each, (name, path)
+                assert schema.get("propertyNames", {}).get("type") == "string", (name, path)
+                maps.add((name, path))
+                walk(name, f"{path}.*", each)
             for key, sub in (schema.get("properties") or {}).items():
                 walk(name, f"{path}.{key}", sub)
+        if schema.get("type") == "array":
+            assert isinstance(schema.get("items"), dict) and schema["items"], (name, path)
         walk(name, path, schema.get("items"))
 
     for name in KITS:
         for key, schema in registry.get_spec(name).params.items():
             walk(name, key, schema)
-    assert open_maps == {
+    assert maps == {
         ("kit_prepaid_issuer", "instrument_roles"),
-        ("kit_channel", "coding_table"), ("kit_channel", "outgoing_intent_ids"),
+        ("kit_channel", "coding_table"),
         ("kit_four_party_card_path", "channel.coding_table"),
-        *(("kit_four_party_card_path", f"hop_intent_ids.{hop}") for hop in ("acquirer", "scheme", "processor")),
     }
+    # The ids of a channel and of each hop are one field per message id.
+    messages = {"Spend", "Return", "Spend-Authorization", "Spend-Clearing", "Return-Authorization",
+                "Return-Clearing"}
+    assert set(registry.get_spec("kit_channel").params["outgoing_intent_ids"]["properties"]) == messages
+    hops = registry.get_spec("kit_four_party_card_path").params["hop_intent_ids"]["properties"]
+    assert set(hops) == {"acquirer", "scheme", "processor"}
+    assert all(set(hop["properties"]) == messages for hop in hops.values())
 
 
 # Finding empty-string-ids-accepted: (kit, changed arguments).
@@ -1947,6 +2243,39 @@ async def test_criterion_25_a_net_refund_is_paid_back_from_the_scheme_container_
     assert events_of(events, "operator_message_event") == []
 
 
+@pytest.mark.parametrize("claim_opening, fails", [(0, True), (50000, False)], ids=["no_float", "float"])
+async def test_the_issuers_settlement_claim_needs_a_float_on_a_net_refund_day(claim_opening, fails):
+    """What the `Refund settlement` fact says, on the engine as it is. The
+    issuer's refund transfer draws its settlement claim in the tick of the
+    refund; the scheme's net refund payment reaches the claim in the
+    settlement pass. With no opening float a refund transfer fails for lack
+    of funds, is not tried again, and the balance stays short of the ledger."""
+    operations = list(settlement_world(capture_rate=0.25, refund_ratio=1.0, scheme_opening=20000.0))
+    operations[2] = without(operations[2], settlement_claim_opening_amount=claim_opening)
+    engine, events = await _run_ticks(world(tuple(operations)), 8)
+    # Every day is a net-refund day, and the scheme pays each net refund into the claim.
+    found = _settlement_run(events)
+    assert found["invoices"] and all(
+        (i["creditor_product_id"], i["debtor_product_id"]) == (CARD, SCHEME) for i in found["invoices"].values())
+    assert all(r["final_status"] == "paid" for r in found["resolutions"].values())
+    credits = [x for x in found["transfers"].values()
+               if x["trigger_id"] == "Card-Refund" and x["source_holder_id"] == CARD
+               and x["source_claim_ref"] == "settlement_claim"]
+    failed = [x for x in credits if x["status"] != "executed"]
+    assert bool(failed) is fails
+    assert {x["reason_code"] for x in failed} <= {"INSUFFICIENT_FUNDS"}
+    # A failed transfer is one event: nothing tries it again.
+    refund_events = events_of(events, "value_transfer_event", trigger_id="Card-Refund", source_holder_id=CARD)
+    assert len(refund_events) == len(credits)
+    store = engine._pipeline_executor.balance_store
+    ledger = engine.model.vendors[ISSUER_V].products[CARD].customer_funds_ledger(POP)
+    balance = store.balance(CARD, "balance_container", holder_id=POP)
+    # The ledger is credited either way; the balance misses what failed.
+    assert ledger - balance == pytest.approx(money(failed), abs=0.05)
+    claim = store.balance(BANK, "deposits_container", holder_id=CARD, claim_ref="settlement_claim")
+    assert claim == pytest.approx(claim_opening + money(failed), abs=0.05)
+
+
 def test_criterion_25_omitting_the_scheme_opening_is_refused_as_a_missing_money_fact():
     doc, kit_op = staged("kit_four_party_card_path")
     args = copy.deepcopy(kit_op["args"])
@@ -1986,6 +2315,12 @@ def test_criterion_25_the_preview_names_the_three_new_money_rows():
             assert isinstance(facts[name][field], str) and facts[name][field].strip(), (name, field)
         assert "opening_amount" in facts[name]
 
+    # The scheme's container opening is named once, as that row and no other.
+    of_the_container = [fact["amount"] for fact in body["money_facts"]
+                        if fact.get("product_id") == "p_net" and fact.get("container_ref") == "settlement_container"]
+    assert of_the_container == ["Scheme settlement container"]
+    assert "Path-sink or rail vault" not in {fact["amount"] for fact in body["money_facts"]}
+
     container = facts["Scheme settlement container"]
     assert "profile 'net_profile' container 'settlement_container'" in container["profile_and_field"]
     assert "value_container_balances[container_ref=settlement_container].opening_amount" in container[
@@ -2011,7 +2346,25 @@ def test_criterion_25_the_preview_names_the_three_new_money_rows():
     assert "creditor 'ctx.instrument'" in refund["holder"] and "debtor: scheme product 'p_net'" in refund["holder"]
     assert refund["opening_amount"] is None
     assert "'settlement_container'" in refund["payment_source"]
-    assert "issuer's settlement claim" in refund["runtime_resolution"]
+    # The fact says why the issuer's settlement claim needs a float: the
+    # refund transfer draws it in the tick, the net refund arrives in the pass.
+    resolution = refund["runtime_resolution"]
+    assert "issuer's settlement claim" in resolution
+    assert "in the tick of the refund" in resolution and "settlement pass" in resolution
+    assert "opening float" in resolution and "refunds exceed purchases" in resolution
+
+
+def test_a_hop_with_a_fee_names_its_receipt_as_a_vault_beside_the_scheme_container():
+    """The acquirer and the processor keep the path-sink row for the container
+    a fee is received in; the scheme's container is the scheme row only."""
+    doc, kit_op = staged("kit_four_party_card_path")
+    args = copy.deepcopy(kit_op["args"])
+    args["acquirer"].update(fee={"amount_percentage": 0.001, "payer_role": "ctx.instrument"},
+                            receipt_opening_amount=40)
+    ctx = run(doc, {"op": "kit_four_party_card_path", "args": args})
+    rows = sorted((fact["amount"], fact["product_id"], fact["opening_amount"]["amount"])
+                  for fact in ctx.money_facts if fact.get("container_ref"))
+    assert rows == [("Path-sink or rail vault", "p_acq", 40), ("Scheme settlement container", "p_net", 0)]
 
 
 def test_the_scheme_names_and_the_settlement_dates_may_be_given():

@@ -1,10 +1,10 @@
 """Companion fixes a preview offers (spec 97 §Companion fixes, ADR-0012
 decision 28).
 
-`companion_fixes(before, after, validation)` is computed on the document the
-whole batch leaves. A fix is a list of catalog operations the author may add
-to the same batch; the editor never applies one unasked. A fix changes who is
-named on a contract and opens no money.
+`companion_fixes(before, after, validation, renames)` is computed on the
+document the whole batch leaves. A fix is a list of catalog operations the
+author may add to the same batch; the editor never applies one unasked. A fix
+changes who is named on a contract and opens no money.
 
 There is one entry per loader code, and only for a code the validation of the
 previewed document reports:
@@ -12,28 +12,38 @@ previewed document reports:
 `E_INVOICE_PARTY_PRODUCT_MISSING` (ADR-0008 decision 86)
     A vendor owned one product before the batch and owns more after it, and
     a fee or settlement-demand side names that vendor through a role bound
-    with `agent_id` alone. Each such side is pointed at a role that names a
-    product. On a product that binds the profile, the product such a side
-    stands for is:
+    with `agent_id` alone. A vendor or a product the batch renamed is the
+    same vendor and the same product: `renames` says which id each has now.
+    Each such side is pointed at a role that names a product.
 
-    - the side already names a product there (a `product_id` selector,
-      `local`, or the fee's `beneficiary_product_role`): that product;
+    A side written as a bound role is read on every product that binds its
+    profile. A side written as `ctx.instrument.<role>` is read on every
+    instrument that binds `<role>`: the products of an instrument class and
+    the products a Pop links. On each of those products the product such a
+    side stands for is:
+
+    - the side already names a product there (a `product_id` selector, the
+      fee's `beneficiary_product_role`, or `local` in a bound role): that
+      product;
     - the side names a vendor alone that owns one product: that product,
       which is where the payment lands at run time;
     - the side names alone a vendor the batch gave more products: the
       product the vendor owned before the batch. On a product the batch
       added to that same vendor it is that product itself, the one that
-      accrues the item: nothing paid or was received for it before;
+      accrues the item or the instrument of the intent: nothing paid or was
+      received for it before;
     - anything else (an unbound role, a vendor that already owned several
-      products, an agent that is no vendor): not known, and the side gets
-      no fix.
+      products, an agent that is no vendor, `local` read through the
+      instrument): not known, and the side gets no fix.
 
-    The role is one every binding product already binds to its product, or a
+    The role is one every such product already binds to its product, or a
     new name bound on each of them with `set_role_binding`. The original
-    role is left as it was. The beneficiary of a fee keeps its role and is
-    given `beneficiary_product_role`. A side that is a context reference
-    names its party for an intent, not through a role of the product that
-    binds the profile, and gets no fix.
+    role is left as it was. A bound side is set to the role, a
+    `ctx.instrument.<role>` side to `ctx.instrument.<that role>`. The
+    beneficiary of a fee keeps its role and is given
+    `beneficiary_product_role`. Any other context reference names its party
+    for an intent and is never such a side. A side that is such a side and
+    gets no fix is named in the text.
 
 `E_POP_SETTLEMENT_INVALID`
     The debtor of a rail's `sd_load_pop_to_rail` is out of step with whether
@@ -74,25 +84,30 @@ POP_SETTLEMENT_INVALID = "E_POP_SETTLEMENT_INVALID"
 _IMPLIED_PAYER_ROLE = "payer_role"
 
 _ROLE_NAME_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
+# Spec 40 §Context role references: `ctx.instrument.<role>` is `<role>` as
+# the instrument product of the intent binds it.
+_INSTRUMENT_ROLE_PREFIX = CONTEXT_REF_PREFIX + "instrument."
 _NOT_A_ROLE_CHAR_RE = re.compile(r"[^a-zA-Z0-9_]")
 
 
 def companion_fixes(before: Optional[dict[str, Any]], after: dict[str, Any],
-                    validation: dict[str, Any]) -> list[dict[str, Any]]:
+                    validation: dict[str, Any], renames: Any = None) -> list[dict[str, Any]]:
     """The fixes offered for the document a batch leaves: `before` is the
     session document, `after` the document of the preview, `validation` the
-    loader's answer on `after`. Empty when no rule of spec 97 §Companion
-    fixes applies. Never raises on a malformed draft."""
+    loader's answer on `after`. `renames` is the batch's record of the ids
+    it renamed (`registry.FinalIds`, asked for the id a product of `before`
+    has in `after`); None when the batch renamed nothing. Empty when no rule
+    of spec 97 §Companion fixes applies. Never raises on a malformed draft."""
     if not isinstance(after, dict):
         return []
     codes = _reported_codes(validation)
     fixes: list[dict[str, Any]] = []
-    for code, rule in ((PARTY_PRODUCT_MISSING, _party_product_fix),
-                       (POP_SETTLEMENT_INVALID, _load_debtor_fix)):
+    for code, rule in ((PARTY_PRODUCT_MISSING, lambda: _party_product_fix(before, after, renames)),
+                       (POP_SETTLEMENT_INVALID, lambda: _load_debtor_fix(before, after))):
         if code not in codes:
             continue
         try:
-            fix = rule(before, after)
+            fix = rule()
         except Exception as exc:  # noqa: BLE001 - a draft may hold anything; no fix is offered
             logger.warning("no companion fix for %s: the draft could not be read (%s: %s)",
                            code, type(exc).__name__, exc)
@@ -223,53 +238,100 @@ def _sides(profile: dict[str, Any], profile_id: str) -> Iterator[_Side]:
                 yield _Side(profile_id, "settlement_demand", demand_id, field, demand[field])
 
 
+# How a side's reference is written (spec 40 §Context role references).
+_BOUND = "bound"                # a role of the product that binds the profile
+_INSTRUMENT_ROLE = "instrument"   # `ctx.instrument.<role>`: a role of the instrument of the intent
+_CONTEXT = "context"            # any other context reference: its party is told by the intent
+
+
+def _reference(ref: str) -> tuple[str, str]:
+    """`(how it is written, the role name read)` of a role reference."""
+    if not ref.startswith(CONTEXT_REF_PREFIX):
+        return _BOUND, ref
+    if ref.startswith(_INSTRUMENT_ROLE_PREFIX) and _ROLE_NAME_RE.match(ref[len(_INSTRUMENT_ROLE_PREFIX):]):
+        return _INSTRUMENT_ROLE, ref[len(_INSTRUMENT_ROLE_PREFIX):]
+    return _CONTEXT, ref
+
+
+class _Plan:
+    """What the fix does with one side that names a grown vendor alone."""
+
+    def __init__(self, vendors: set[str], written: str, where: list[tuple[str, dict[str, Any]]],
+                 targets: tuple[str, ...]) -> None:
+        self.vendors = vendors
+        # How the side is written: `_BOUND` or `_INSTRUMENT_ROLE`.
+        self.written = written
+        # The products the side's role is read on, and the product the side
+        # stands for on each. No target: a product is not known, and the side
+        # gets no fix.
+        self.where = where
+        self.targets = targets
+
+    @property
+    def key(self) -> tuple[Any, ...]:
+        """Sides with the same key take the same role."""
+        return (self.written, tuple((vendor_id, product["product_id"]) for vendor_id, product in self.where),
+                self.targets)
+
+    def reference(self, role: str) -> str:
+        """The reference the side is set to for a role of `where`."""
+        return _INSTRUMENT_ROLE_PREFIX + role if self.written == _INSTRUMENT_ROLE else role
+
+
 class _PartyProducts:
     """The sides a grown vendor leaves without a product, and the role that
     names the product on each."""
 
-    def __init__(self, before: Any, after: dict[str, Any]) -> None:
+    def __init__(self, before: Any, after: dict[str, Any], renames: Any = None) -> None:
         self.after = _World(after)
-        owned_before = _World(before).owned
         # Vendors that owned one product before the batch and own more after
-        # it, with that product.
+        # it, with that product, both by the id they have after the batch.
         self.grown: dict[str, str] = {}
-        for vendor_id, owned in self.after.owned.items():
-            was = owned_before.get(vendor_id) or []
-            if len(was) == 1 and len(owned) > 1 and owned.count(was[0]) == 1:
-                self.grown[vendor_id] = was[0]
+        for vendor_id, was in _World(before).owned.items():
+            if len(was) != 1:
+                continue
+            now_vendor, now_product = (
+                (vendor_id, was[0]) if renames is None else renames.product(was[0], vendor_id))
+            owned = self.after.owned.get(now_vendor) if _text_id(now_vendor) else None
+            if owned is not None and len(owned) > 1 and owned.count(now_product) == 1:
+                self.grown[now_vendor] = now_product
+        # The products an intent can carry as its instrument: those of an
+        # instrument class, and those a Pop links.
+        linked = [(link.get("vendor_id"), link.get("product_id"))
+                  for pop in d.pops(after) for link in d.rows(pop, "product_links")]
+        self.instruments = [
+            (vendor_id, product) for vendor_id, product in self.after.products
+            if product.get("product_class") in INSTRUMENT_PRODUCT_CLASSES
+            or (vendor_id, product["product_id"]) in linked]
 
-    # What a side names on one product that binds the profile: ("product",
-    # product_id), ("vendor", vendor_id) for a vendor named alone, or None
-    # when it cannot be told.
+    def _read_on(self, written: str, role: str, profile_id: str) -> list[tuple[str, dict[str, Any]]]:
+        """The products a role is read on: every product that binds the
+        profile for a bound role, every instrument that binds the role for
+        `ctx.instrument.<role>`."""
+        if written == _BOUND:
+            return self.after.binding(profile_id)
+        return [(vendor_id, product) for vendor_id, product in self.instruments
+                if role in d.entity_roles(product)]
 
-    def _named(self, product: dict[str, Any], role: Any) -> Optional[tuple[str, str]]:
-        if not isinstance(role, str) or role.startswith(CONTEXT_REF_PREFIX):
-            return None
+    # What a role names on one product: ("product", product_id), ("vendor",
+    # vendor_id) for a vendor named alone, or None when it cannot be told.
+
+    def _named(self, product: dict[str, Any], role: str, written: str) -> Optional[tuple[str, str]]:
         parts = _selector_parts(_selector(product, role))
         if parts is None:
             return None
         agent_id, product_id, local = parts
         if local:
-            return "product", product["product_id"]
+            # `local` is the product that accrues the item. Read through the
+            # instrument, no role of the instrument can name that product.
+            return ("product", product["product_id"]) if written == _BOUND else None
         if product_id:
             return ("product", product_id) if len(self.after.owners_of(product_id, agent_id)) == 1 else None
         return ("vendor", agent_id) if agent_id in self.after.owned else None
 
-    def _side_named(self, side: _Side, product: dict[str, Any]) -> Optional[tuple[str, str]]:
-        named = self._named(product, side.role)
-        if side.is_beneficiary and side.product_field_role is not None:
-            # The product role names the beneficiary's product when it names
-            # one; a product role that names a vendor alone names none.
-            through = self._named(product, side.product_field_role)
-            if through is None or named is None:
-                return None
-            if through[0] == "product":
-                return through
-        return named
-
     def _stands_for(self, named: Optional[tuple[str, str]], vendor_id: str,
                     product: dict[str, Any]) -> Optional[str]:
-        """The product a side stands for on one binding product."""
+        """The product a side stands for on one product its role is read on."""
         if named is None:
             return None
         what, party = named
@@ -289,39 +351,77 @@ class _PartyProducts:
         # A role names it by `product_id`, so the id is one product's.
         return target if len(self.after.owners_of(target)) == 1 else None
 
-    def plan(self, side: _Side) -> Optional[tuple[set[str], tuple[str, ...]]]:
-        """For a side that names a grown vendor alone on some product that
-        binds its profile: those vendors, and the product the side stands
-        for on every binding product, in binding order. None when the side
-        is not such a side, or a product it stands for is not known."""
-        vendors: set[str] = set()
+    def _names_grown(self, named: Optional[tuple[str, str]]) -> bool:
+        return named is not None and named[0] == "vendor" and named[1] in self.grown
+
+    def plan(self, side: _Side) -> Optional[_Plan]:
+        """For a side that names a grown vendor alone on some product its
+        role is read on: those vendors, and the product the side stands for
+        on every such product. None when the side is not such a side."""
+        written, role = _reference(side.role)
+        through_written, through_role = written, None
+        if side.is_beneficiary and side.product_field_role is not None:
+            through_written, through_role = _reference(side.product_field_role)
+        if _CONTEXT in (written, through_written):
+            return None
+        where = self._read_on(written, role, side.profile_id)
+        if through_written != written:
+            # A beneficiary whose role is read on the binding product and
+            # whose product role on the instrument, or the reverse: no one
+            # role names its product, so it is such a side and gets no fix
+            # when the loader can meet it with a vendor alone.
+            alone = [self._named(product, role, written) for _, product in where]
+            through_names = [self._named(product, through_role, through_written) for _, product
+                             in self._read_on(through_written, through_role, side.profile_id)]
+            vendors = {named[1] for named in alone if self._names_grown(named)}
+            unnamed = any(named is None or named[0] != "product" for named in through_names)
+            return _Plan(vendors, written, [], ()) if vendors and unnamed else None
+        vendors = set()
         targets: list[str] = []
-        known = True
-        for vendor_id, product in self.after.binding(side.profile_id):
-            named = self._side_named(side, product)
-            if named is not None and named[0] == "vendor" and named[1] in self.grown:
+        for vendor_id, product in where:
+            named = self._named(product, role, written)
+            if through_role is not None:
+                # The product role names the beneficiary's product when it
+                # names one; a product role that names a vendor alone names
+                # none.
+                through = self._named(product, through_role, written)
+                if through is None or named is None:
+                    named = None
+                elif through[0] == "product":
+                    named = through
+            if self._names_grown(named):
                 vendors.add(named[1])
             target = self._stands_for(named, vendor_id, product)
-            if target is None:
-                known = False
-            else:
+            if target is not None:
                 targets.append(target)
         if not vendors:
             return None
-        return vendors, tuple(targets) if known else ()
+        return _Plan(vendors, written, where, tuple(targets) if len(targets) == len(where) else ())
 
-    def names_product(self, product: dict[str, Any], role: str, target: str) -> bool:
+    def names_product(self, product: dict[str, Any], role: str, target: str, written: str) -> bool:
         parts = _selector_parts(_selector(product, role))
         if parts is None:
             return False
         agent_id, product_id, local = parts
         if local:
-            return product["product_id"] == target
+            return written == _BOUND and product["product_id"] == target
         return product_id == target and len(self.after.owners_of(product_id, agent_id)) == 1
+
+    def role_that_names(self, plan: _Plan) -> Optional[str]:
+        """A role every product of the plan already binds to its product,
+        under a name the side can be set to."""
+        usable = ((lambda name: _ROLE_NAME_RE.match(name)) if plan.written == _INSTRUMENT_ROLE
+                  else (lambda name: not name.startswith(CONTEXT_REF_PREFIX)))
+        return next(
+            (name for name in d.entity_roles(plan.where[0][1])
+             if isinstance(name, str) and usable(name)
+             and all(self.names_product(product, name, target, plan.written)
+                     for (_, product), target in zip(plan.where, plan.targets))),
+            None)
 
 
 def _new_role_name(role: str, taken: set[str]) -> str:
-    """A role name no binding product binds, after the role it stands in for."""
+    """A role name that is not taken, after the role it stands in for."""
     base = _NOT_A_ROLE_CHAR_RE.sub("_", role)
     if not _ROLE_NAME_RE.match(base):
         base = "role_" + base
@@ -333,8 +433,8 @@ def _new_role_name(role: str, taken: set[str]) -> str:
     return name
 
 
-def _party_product_fix(before: Any, after: dict[str, Any]) -> Optional[dict[str, Any]]:
-    parties = _PartyProducts(before, after)
+def _party_product_fix(before: Any, after: dict[str, Any], renames: Any = None) -> Optional[dict[str, Any]]:
+    parties = _PartyProducts(before, after, renames)
     if not parties.grown:
         return None
 
@@ -343,71 +443,77 @@ def _party_product_fix(before: Any, after: dict[str, Any]) -> Optional[dict[str,
     repaired: list[str] = []
     left: list[str] = []
     vendors: set[str] = set()
-    roles_used: list[str] = []
+    references_used: list[str] = []
+    # One role per distinct set of products the sides stand for.
+    chosen: dict[tuple[Any, ...], str] = {}
+    # The new role names this fix binds, per product, and the role bound for
+    # each set of products and what the sides stand for on them.
+    new_names: dict[tuple[str, str], set[str]] = {}
+    created: dict[tuple[Any, ...], str] = {}
+    new_on_instruments = False
     for profile in d.profiles(after):
         profile_id = _text_id(profile.get("pipeline_profile_id")) if isinstance(profile, dict) else None
         if profile_id is None:
             continue
-        binding = parties.after.binding(profile_id)
-        bound_names = {name for _, product in binding for name in d.entity_roles(product)
-                       if isinstance(name, str)}
-        # One role per distinct set of products the sides stand for.
-        chosen: dict[tuple[str, ...], str] = {}
         for side in _sides(profile, profile_id):
             plan = parties.plan(side)
             if plan is None:
                 continue
-            side_vendors, targets = plan
             where = f"{side.label()} of profile '{profile_id}'"
-            if not targets:
+            if not plan.targets:
                 left.append(where)
                 continue
-            role = chosen.get(targets)
+            role = chosen.get(plan.key)
             if role is None:
-                # A role every binding product already binds to its product.
-                role = next(
-                    (name for name in d.entity_roles(binding[0][1])
-                     if isinstance(name, str) and not name.startswith(CONTEXT_REF_PREFIX)
-                     and all(parties.names_product(product, name, target)
-                             for (_, product), target in zip(binding, targets))),
-                    None)
+                role = parties.role_that_names(plan) or created.get(plan.key[1:])
                 if role is None:
-                    role = _new_role_name(side.role, bound_names)
-                    bound_names.add(role)
-                    for (vendor_id, product), target in zip(binding, targets):
+                    taken = {name for _, product in plan.where for name in d.entity_roles(product)
+                             if isinstance(name, str)}
+                    for vendor_id, product in plan.where:
+                        taken |= new_names.get((vendor_id, product["product_id"]), set())
+                    role = created[plan.key[1:]] = _new_role_name(_reference(side.role)[1], taken)
+                    new_on_instruments |= plan.written == _INSTRUMENT_ROLE
+                    for (vendor_id, product), target in zip(plan.where, plan.targets):
+                        new_names.setdefault((vendor_id, product["product_id"]), set()).add(role)
                         bindings.append(_op(
                             "set_role_binding", vendor_id=vendor_id,
                             product_id=product["product_id"], role=role,
                             selector={"product_id": target}))
-                chosen[targets] = role
+                chosen[plan.key] = role
+            reference = plan.reference(role)
             id_field = "fee_id" if side.kind == "fee" else "settlement_demand_id"
             op_name = "set_fee_parties" if side.kind == "fee" else "set_demand_parties"
             call = party_ops.setdefault(
                 (profile_id, side.kind, side.contract_id),
                 _op(op_name, pipeline_profile_id=profile_id, **{id_field: side.contract_id}))
-            call["args"][side.written_field] = role
+            call["args"][side.written_field] = reference
             repaired.append(where)
-            vendors |= side_vendors
-            if role not in roles_used:
-                roles_used.append(role)
+            vendors |= plan.vendors
+            if reference not in references_used:
+                references_used.append(reference)
     if not party_ops:
         return None
 
     named = sorted(vendors)
     originals = ", ".join(f"'{parties.grown[v]}' of vendor '{v}'" for v in named)
-    roles = ", ".join(f"'{r}'" for r in roles_used)
+    roles = ", ".join(f"'{r}'" for r in references_used)
     sides = ("1 contract side that names" if len(repaired) == 1
              else f"{len(repaired)} contract sides that name")
+    at = (f"role {roles}, which names" if len(references_used) == 1
+          else f"roles {roles}, which name")
     text = (
-        f"Point {sides} a vendor alone ({'; '.join(repaired)}) at role {roles}, which names "
+        f"Point {sides} a vendor alone ({'; '.join(repaired)}) at {at} "
         f"the product, so product {originals} pays and receives as before the batch"
     )
     if bindings:
         text += ("; a role that is new is bound with set_role_binding on every product that "
                  "binds the profile")
+        if new_on_instruments:
+            text += ", or on every instrument that binds the role a ctx.instrument side reads"
     if left:
         text += ("; no fix is offered where the product cannot be told on every product that "
-                 f"binds the profile ({'; '.join(left)})")
+                 "binds the profile, or on every instrument that binds the role a ctx.instrument "
+                 f"side reads ({'; '.join(left)})")
     text += "."
     return {
         "fix_id": f"{PARTY_PRODUCT_MISSING}:{','.join(named)}",

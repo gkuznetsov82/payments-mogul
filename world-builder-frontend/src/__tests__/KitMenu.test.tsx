@@ -204,6 +204,26 @@ describe("KitMenu on the catalogue of the service", () => {
     expect(screen.queryByTestId("kit-apply")).toBeNull();
   });
 
+  it("names the money facts a kit always requires, at any depth of its arguments", () => {
+    render(<KitMenu catalog={catalogWith(SERVICE_KITS)} mode="inspect" onOpenOperation={() => {}} />);
+    const factsOf = (name: string) => {
+      const item = screen.getAllByTestId("kit-item").find((el) => el.getAttribute("data-kit") === name)!;
+      return within(item)
+        .queryAllByTestId("kit-money-fact")
+        .map((el) => el.getAttribute("data-path"));
+    };
+    expect(factsOf("kit_four_party_card_path")).toContain("scheme.settlement_opening_amount");
+    expect(factsOf("kit_prepaid_issuer")).toEqual(
+      expect.arrayContaining([
+        "customer_funds_cash_opening_amount",
+        "settlement_claim_opening_amount",
+        "fee_claim_opening_amount",
+      ]),
+    );
+    // A fact required only in some cases is not listed as always required.
+    expect(factsOf("kit_path_sink")).not.toContain("receipt_opening_amount");
+  });
+
   it("Edit opens the form of the kit that was applied, by the name the catalog gives", async () => {
     const user = userEvent.setup();
     const onOpen = vi.fn();

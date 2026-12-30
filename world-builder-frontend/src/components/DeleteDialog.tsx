@@ -14,10 +14,12 @@
 // refusal is shown here with its message and the author chooses again.
 // Cancel leaves the draft unchanged.
 //
-// Which paths. The service says it, before the author chooses:
+// Which paths. The service says it, before the author chooses, and for the
+// batch the delete is in:
 //   - a path among the refusal's `details.choices` can be used;
 //   - a path in `details.unavailable` cannot: its button is shown disabled,
-//     with the reason beside it;
+//     with the reason beside it (what the references are, a vendor's last
+//     product, or where a later operation of the batch refuses);
 //   - a path in neither, or one the operation does not offer (`choices`), is
 //     not shown: `delete_pop` has no Rebind.
 // When the cascade deletes more than the target (`details.also_deletes`: the
@@ -25,10 +27,14 @@
 //
 // Rebind: each reference has a picker of other targets of the same kind that
 // the open draft holds (`document`), and, when every reference can take the
-// same target, one picker for all. The picks write the `rebind_map` shown
-// under them; that text is what is sent, and it can be edited for a target
-// the pickers do not list. The dialog checks nothing: the service decides
-// whether a target is valid.
+// same target, one picker for all. A target is the closed group the catalog
+// declares for the delete (id field -> id). The picks write the `rebind_map`
+// shown under them; that text is what is sent, and it can be edited for a
+// target the pickers do not list. The dialog checks the shape of the map and
+// nothing else: the service decides whether a target is valid.
+//
+// The dialog belongs to one question. When another delete of the batch asks
+// its own, the dialog starts again for it, with no rebind text carried over.
 //
 // PROPS
 //   refusal     the refusal of the delete
@@ -63,7 +69,7 @@ import {
   type RebindCandidate,
 } from "../lib/deleteFlow";
 import { formatValue } from "../lib/editorFormat";
-import type { OnReference, OperationCall, Refusal } from "../lib/editorTypes";
+import type { OnReference, OperationCall, RebindMap, RebindTarget, Refusal } from "../lib/editorTypes";
 
 import "./deleteDialog.css";
 
@@ -76,7 +82,7 @@ export interface DeleteDialogProps {
   attempt?: DeleteAttempt | null;
   unavailable?: Record<string, string>;
   busy?: boolean;
-  onChoose: (onReference: OnReference, rebindMap?: Record<string, unknown>) => void;
+  onChoose: (onReference: OnReference, rebindMap?: RebindMap) => void;
   onCancel: () => void;
 }
 
@@ -108,7 +114,18 @@ const PATH_TEST_ID: Record<string, string> = {
   cascade: "delete-cascade",
 };
 
-export function DeleteDialog({
+/** The dialog of one question: a refused delete and the entity it removes. */
+export function DeleteDialog(props: DeleteDialogProps) {
+  const { refusal, operation } = props;
+  const question = JSON.stringify([
+    refusal.index ?? 0,
+    operation?.op ?? refusal.operation ?? "",
+    refusal.details?.target ?? null,
+  ]);
+  return <DeleteQuestion key={question} {...props} />;
+}
+
+function DeleteQuestion({
   refusal,
   operation,
   choices = DEFAULT_CHOICES,
@@ -163,11 +180,11 @@ export function DeleteDialog({
   );
 
   const parsed = parseRebindMap(rebindText);
-  const map = parsed.map ?? {};
+  const map: RebindMap = parsed.map ?? {};
 
   /** Set or clear one entry of the map the author sees. */
-  function writeEntry(key: string, target: Record<string, unknown> | null) {
-    const next: Record<string, unknown> = { ...map };
+  function writeEntry(key: string, target: RebindTarget | null) {
+    const next: RebindMap = { ...map };
     if (target === null) delete next[key];
     else next[key] = target;
     setRebindText(rebindMapText(next));
@@ -268,14 +285,14 @@ export function DeleteDialog({
           <div className="wb-field">
             <label className="wb-field-label" htmlFor="wb-delete-rebind-map">
               <span className="wb-field-name">rebind_map</span>
-              <span className="wb-field-type">object (JSON), as it is sent</span>
+              <span className="wb-field-type">path -&gt; target (JSON), as it is sent</span>
             </label>
             <textarea
               id="wb-delete-rebind-map"
               data-testid="delete-rebind-map"
               rows={Math.min(10, Math.max(3, rebindText.split("\n").length))}
               spellCheck={false}
-              placeholder={'{"*": {...the other target...}}'}
+              placeholder={'{"*": {"<id field>": "<id of the other target>"}}'}
               value={rebindText}
               onChange={(e) => {
                 setRebindText(e.target.value);
@@ -283,8 +300,9 @@ export function DeleteDialog({
               }}
             />
             <p className="wb-field-help">
-              One target for all (<code>{'{"*": target}'}</code>) or one per reference path. Edit
-              the text for a target the pickers do not list.
+              One target for all (<code>{'{"*": target}'}</code>) or one per reference path. A
+              target carries the id of the other {targetNoun}, as the pickers write it. Edit the
+              text for a target the pickers do not list.
             </p>
             {rebindError && (
               <p className="wb-field-error" role="alert" data-testid="delete-rebind-error">
@@ -328,7 +346,6 @@ export function DeleteDialog({
                 data-testid={PATH_TEST_ID[value]}
                 data-unavailable={why !== null ? "true" : "false"}
                 aria-describedby={why !== null ? `wb-delete-why-${value}` : undefined}
-                style={why !== null ? { textDecoration: "line-through" } : undefined}
                 disabled={busy || why !== null || waitsForTarget}
                 title={why !== null ? `Cannot be used: ${why}` : CHOICE_TITLE[value]}
                 onClick={value === "rebind" ? chooseRebind : () => onChoose(value)}
@@ -370,7 +387,7 @@ function ReferenceRow({
   refused: boolean;
   pick: boolean;
   busy: boolean;
-  onPick: (target: Record<string, unknown> | null) => void;
+  onPick: (target: RebindTarget | null) => void;
 }) {
   return (
     <li
@@ -445,7 +462,7 @@ function TargetSelect({
   entry: unknown;
   placeholder: string;
   disabled: boolean;
-  onPick: (target: Record<string, unknown> | null) => void;
+  onPick: (target: RebindTarget | null) => void;
 }) {
   const index =
     entry === undefined

@@ -16,6 +16,7 @@ import {
   continueDeleteFlow,
   describeDeleted,
   offeredPaths,
+  isRebindTarget,
   parseRebindMap,
   rebindCandidates,
   rebindMapText,
@@ -28,9 +29,20 @@ import {
   type DeleteReference,
 } from "../lib/deleteFlow";
 import type { OperationCall, PreviewBody, RefusalBody } from "../lib/editorTypes";
-import { CHANNEL_LINK_PATH, deleteCaptured, GIFT_LINK_PATH } from "./deleteHarness";
+import {
+  BATCH_OF_TWO,
+  CHANNEL_LINK_PATH,
+  deleteCaptured,
+  GIFT_LINK_PATH,
+  LAST_PRODUCT_THEN_ANOTHER,
+} from "./deleteHarness";
 import type { Captured } from "./editorHarness";
-import { DELETE_BETA, DELETE_POP, lastProductCaptured } from "./lastProductHarness";
+import {
+  BETA_SECOND_PRODUCT,
+  DELETE_BETA,
+  DELETE_POP,
+  lastProductCaptured,
+} from "./lastProductHarness";
 
 const DELETE_PRODUCT: OperationCall = {
   op: "delete_product",
@@ -136,7 +148,10 @@ describe("the chosen path", () => {
   });
 
   it("ends the flow when it previews, and keeps it when the service refuses it", () => {
-    const choice = { onReference: "rebind" as const, rebindMap: { "*": "prod_missing" } };
+    const choice = {
+      onReference: "rebind" as const,
+      rebindMap: { "*": { vendor_id: "vendor_alpha", product_id: "prod_missing" } },
+    };
     expect(continueDeleteFlow(flow, choice, proposed(deleteCaptured.productRebindOk()))).toBeNull();
     // No answer (the request failed): the flow is as it was.
     expect(continueDeleteFlow(flow, choice, null)).toBe(flow);
@@ -189,8 +204,8 @@ describe("the chosen path", () => {
     answer.body.refusal!.details.unavailable = { rebind: "no target is left", cascade: 7 };
     const next = continueDeleteFlow(
       flow0,
-      { onReference: "rebind", rebindMap: { "*": "x" } },
-      refused(answer, batchWithChoice(flow0, "rebind", { "*": "x" })),
+      { onReference: "rebind", rebindMap: { "*": { product_id: "x" } } },
+      refused(answer, batchWithChoice(flow0, "rebind", { "*": { product_id: "x" } })),
     )!;
     // A reason that is not text is no reason.
     expect(next.unavailable).toEqual({ rebind: "no target is left" });
@@ -201,8 +216,9 @@ describe("the chosen path", () => {
     expect(resolveDeleteFlow(null, null, first, catalog)).toMatchObject({ index: 0, attempt: null });
     expect(resolveDeleteFlow(flow, null, first, catalog)).toBe(flow);
 
-    const operations = batchWithChoice(flow, "rebind", { "*": "prod_missing" });
-    const pending = { operations, onReference: "rebind" as const, rebindMap: { "*": "prod_missing" } };
+    const missing = { "*": { vendor_id: "vendor_alpha", product_id: "prod_missing" } };
+    const operations = batchWithChoice(flow, "rebind", missing);
+    const pending = { operations, onReference: "rebind" as const, rebindMap: missing };
     const answer = refused(deleteCaptured.productRebindMissing(), operations);
     // The answer to the pending path continues the flow, before and after it is stored.
     const during = resolveDeleteFlow(flow, pending, answer, catalog)!;
@@ -216,8 +232,119 @@ describe("the chosen path", () => {
   });
 });
 
+/* The paths of a refusal hold for the batch it was raised in: the service
+ * tries each one with the other operations. */
+describe("a delete inside a batch of several operations", () => {
+  it("a later operation that lets the vendor stand makes remove dependents usable and rules the cascade out", () => {
+    const answer = deleteCaptured.channelBatchRefused();
+    const refusal = answer.body.refusal!;
+    expect(refusal.index).toBe(0);
+    expect(choicesOf(refusal)).toEqual(["cancel", "remove_dependents"]);
+    const reasons = unavailableOf(refusal);
+    expect(Object.keys(reasons)).toEqual(["rebind", "cascade"]);
+    expect(reasons.cascade).toContain("the batch is refused at operation 2 (create_product)");
+    expect(reasons.cascade).toContain("vendor 'vendor_merchants_row' is not in the document");
+    // No last-product reason: the vendor stands in this batch.
+    expect(Object.values(reasons).join(" ")).not.toContain("last product");
+
+    const flow = startDeleteFlow(refused(answer, LAST_PRODUCT_THEN_ANOTHER), catalog)!;
+    expect(flow.index).toBe(0);
+    expect(flow.unavailable).toEqual(reasons);
+    const chosen = batchWithChoice(flow, "remove_dependents");
+    expect(chosen[0].args.on_reference).toBe("remove_dependents");
+    expect(chosen[1]).toBe(LAST_PRODUCT_THEN_ANOTHER[1]);
+    // The service previews what it offered, and refuses what it called unusable where it said.
+    expect(deleteCaptured.channelBatchRemoveDependents().status).toBe(200);
+    const cascade = deleteCaptured.channelBatchCascadeRefused().body.refusal!;
+    expect([cascade.index, cascade.operation, cascade.reason]).toEqual([1, "create_product", "not_found"]);
+  });
+
+  it("the same holds on the default world, with the reasons of its references", () => {
+    const refusal = lastProductCaptured.productBatchRefused().body.refusal!;
+    expect(choicesOf(refusal)).toEqual(["cancel", "remove_dependents"]);
+    const reasons = unavailableOf(refusal);
+    expect(Object.keys(reasons)).toEqual(["rebind", "cascade"]);
+    expect(reasons.rebind).toContain("the document holds none for");
+    expect(reasons.cascade).toContain("operation 2 (create_product)");
+    const flow = startDeleteFlow(
+      refused(lastProductCaptured.productBatchRefused(), [DELETE_BETA, BETA_SECOND_PRODUCT]),
+      lastProductCaptured.catalog().body,
+    )!;
+    expect(flow.offered).toEqual(["refuse", "rebind", "remove_dependents", "cascade"]);
+    expect(flow.unavailable).toEqual(reasons);
+  });
+
+  it("when the chosen path stands and another delete asks its own question, the flow is that delete's", () => {
+    const first = startDeleteFlow(refused(deleteCaptured.batchRefused(), BATCH_OF_TWO), catalog)!;
+    expect(first.index).toBe(0);
+    expect(first.references.map((r) => r.path)).toEqual([GIFT_LINK_PATH]);
+    expect(choicesOf(first.refusal)).toEqual(["cancel", "rebind", "remove_dependents", "cascade"]);
+
+    const operations = batchWithChoice(first, "remove_dependents");
+    const pending = { operations, onReference: "remove_dependents" as const };
+    const question = deleteCaptured.batchCalendarQuestion();
+    const answer = refused(question, operations);
+    for (const next of [
+      continueDeleteFlow(first, pending, answer, catalog)!,
+      // The page continues without the catalog at hand: the paths are those the refusal names.
+      continueDeleteFlow(first, pending, answer)!,
+      resolveDeleteFlow(first, pending, answer, catalog)!,
+    ]) {
+      expect(next.index).toBe(1);
+      expect(next.operations).toBe(operations);
+      expect(next.refusal).toBe(question.body.refusal);
+      expect(next.refusal.operation).toBe("delete_calendar");
+      // Its own references and paths, and no refused attempt: the first path stood.
+      expect(next.references.map((r) => r.path)).toEqual(["regions[region_home].calendar_id"]);
+      expect(next.attempt).toBeNull();
+      expect(Object.keys(next.unavailable).sort()).toEqual(["rebind", "remove_dependents"]);
+      expect(next.offered.filter((p) => p !== "refuse")).toEqual(["rebind", "remove_dependents", "cascade"]);
+      expect(next.shown).toBe(answer);
+      // Its choice changes the second delete and keeps the first as chosen.
+      const settled = batchWithChoice(next, "cascade");
+      expect(settled.map((c) => c.args.on_reference)).toEqual(["remove_dependents", "cascade"]);
+    }
+    expect(deleteCaptured.batchSettled().body.operations.map((c) => c.args?.on_reference)).toEqual([
+      "remove_dependents",
+      "cascade",
+    ]);
+  });
+
+  it("a refusal of the same delete, or one that offers no paths, stays an attempt of the flow", () => {
+    const first = startDeleteFlow(refused(deleteCaptured.batchRefused(), BATCH_OF_TWO), catalog)!;
+    const operations = batchWithChoice(first, "cascade");
+    // Another operation refused for a reason that is no question.
+    const elsewhere = deleteCaptured.channelBatchCascadeRefused();
+    const next = continueDeleteFlow(first, { onReference: "cascade" }, refused(elsewhere, operations), catalog)!;
+    expect(next.index).toBe(0);
+    expect(next.attempt).toMatchObject({ onReference: "cascade", reason: "not_found" });
+    expect(next.references.map((r) => r.path)).toEqual([GIFT_LINK_PATH]);
+    // A question from inside a kit is not a delete of the batch.
+    const kit = deleteCaptured.batchCalendarQuestion();
+    kit.body.refusal!.from_kit = "kit_channel";
+    expect(continueDeleteFlow(first, { onReference: "cascade" }, refused(kit, operations), catalog)!.index).toBe(0);
+  });
+});
+
 describe("a vendor's last product (criterion 28)", () => {
   const defaultCatalog = lastProductCaptured.catalog().body;
+
+  it("a rebind asked on a last product is refused for the product, and starts the same flow", () => {
+    const answer = lastProductCaptured.productRebindRefused();
+    const refusal = answer.body.refusal!;
+    expect(refusal.reason).toBe("would_leave_vendor_without_product");
+    expect(choicesOf(refusal)).toEqual(["cancel", "cascade"]);
+    expect(unavailableOf(refusal).rebind).toContain("'prod_prepaid_beta' is the last product of vendor 'vendor_beta'");
+    expect(alsoDeletesOf(refusal)).toEqual([{ kind: "vendor", vendor_id: "vendor_beta" }]);
+    const call = {
+      op: "delete_product",
+      args: { ...DELETE_BETA.args, on_reference: "rebind", rebind_map: { "*": { product_id: "prod_prepaid_alpha" } } },
+    };
+    const flow = startDeleteFlow(refused(answer, [call]), defaultCatalog)!;
+    expect(flow.references.length).toBe(3);
+    // The cascade it offers drops the map.
+    expect(batchWithChoice(flow, "cascade")[0].args).toEqual({ ...DELETE_BETA.args, on_reference: "cascade" });
+  });
 
   it("offers the cascade, which also deletes the vendor, and says why not the other paths", () => {
     const refusal = lastProductCaptured.productRefused().body.refusal!;
@@ -446,5 +573,40 @@ describe("rebind targets offered from the open draft", () => {
     expect(parseRebindMap("  ")).toEqual({ map: {}, error: null });
     expect(parseRebindMap("[1]").error).toContain("JSON object");
     expect(parseRebindMap("{oops").error).toContain("not valid JSON");
+  });
+
+  it("a target is the group the catalog declares: an object of ids, never a bare id", () => {
+    expect(isRebindTarget({ product_id: "p", vendor_id: "v" })).toBe(true);
+    expect(isRebindTarget({ ledger_ref: "l" })).toBe(true);
+    for (const not of ["prod_other", null, 7, [], {}, { product_id: 7 }, { product_id: { id: "p" } }]) {
+      expect(isRebindTarget(not)).toBe(false);
+    }
+    const bare = parseRebindMap('{"*": "prod_other"}');
+    expect(bare.map).toBeNull();
+    expect(bare.error).toContain("the target of *");
+    expect(bare.error).toContain("a bare id is not a target");
+    const mixed = parseRebindMap(JSON.stringify({ "*": { product_id: "p" }, [GIFT_LINK_PATH]: "p" }));
+    expect(mixed.error).toContain(GIFT_LINK_PATH);
+    // Every candidate the draft offers has that shape, and so matches the
+    // `rebind_map` schema of the catalog entry: a closed group of the same keys.
+    const entry = catalog.operations.find((e) => e.name === "delete_product")!;
+    const schema = entry.arguments.properties.rebind_map as unknown as {
+      properties: Record<string, { properties: Record<string, unknown>; additionalProperties: boolean }>;
+      additionalProperties: { properties: Record<string, unknown>; additionalProperties: boolean };
+      "x-when": Record<string, unknown>;
+    };
+    expect(schema["x-when"]).toEqual({ on_reference: ["rebind"] });
+    expect(Object.keys(schema.properties)).toEqual(["*"]);
+    for (const group of [schema.properties["*"], schema.additionalProperties]) {
+      expect(group.additionalProperties).toBe(false);
+      expect(Object.keys(group.properties).sort()).toEqual(["product_id", "vendor_id"]);
+    }
+    const reference = referencesOf(deleteCaptured.productRefused().body.refusal)[0];
+    const candidates = rebindCandidates(doc, reference);
+    expect(candidates.length).toBeGreaterThan(0);
+    for (const candidate of candidates) {
+      expect(isRebindTarget(candidate.target)).toBe(true);
+      expect(Object.keys(candidate.target).sort()).toEqual(["product_id", "vendor_id"]);
+    }
   });
 });

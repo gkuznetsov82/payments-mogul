@@ -31,6 +31,12 @@ export const lastProductCaptured = {
   productRefused: () => cap<RefusalBody>("product_refused"),
   /** The same delete asked with `remove_dependents`, a path that cannot be used. */
   productRemoveDependentsRefused: () => cap<RefusalBody>("product_remove_dependents_refused"),
+  /** The same delete asked with `rebind` and a map: refused for the product,
+   *  whatever the map. */
+  productRebindRefused: () => cap<RefusalBody>("product_rebind_refused"),
+  /** The delete followed, in one batch, by `BETA_SECOND_PRODUCT`: the paths
+   *  hold for that batch. */
+  productBatchRefused: () => cap<RefusalBody>("product_batch_refused"),
   /** What the cascade preview of that delete lists as removed. */
   productCascadeRemoved: () => cap<{ removed: RemovedEntry[] }>("product_cascade_removed"),
   /** `delete_pop` of the banked Pop, default `on_reference`. */
@@ -46,3 +52,19 @@ export const DELETE_BETA = {
   args: { product_id: "prod_prepaid_beta", vendor_id: "vendor_beta" },
 };
 export const DELETE_POP = { op: "delete_pop", args: { pop_id: "pop_main" } };
+/** The later operation of the `productBatchRefused` capture. */
+export const BETA_SECOND_PRODUCT = {
+  op: "create_product",
+  args: {
+    vendor_id: "vendor_beta",
+    product_id: "prod_beta_second",
+    product_label: "Beta second",
+    product_class: "SinkProduct",
+    pipeline_profile_id: "acquiring_pipeline",
+    entity_roles: {
+      self_agent: { agent_id: "vendor_beta" },
+      self_product: { product_id: "prod_beta_second" },
+    },
+    default_product_role: "self_product",
+  },
+};

@@ -2753,3 +2753,113 @@ def test_mcp_says_exportable_as_the_session_does(tool_host: ToolHost) -> None:
         body, is_error = tool_host.call(name, arguments)
         assert not is_error, (name, body)
         assert result_text(body)  # the answer can be written as strict JSON
+
+
+# ------------------------------ the editor's own findings over MCP (no stand-in)
+
+# A second product of the first issuer of the default world: a sink on a
+# profile of its own.
+SECOND_PRODUCT = [
+    {"op": "create_profile", "args": {"pipeline_profile_id": "alpha_second_pipeline"}},
+    {"op": "create_product", "args": {
+        "vendor_id": "vendor_alpha", "product_id": "prod_alpha_second", "product_label": "Second",
+        "product_class": "SinkProduct", "pipeline_profile_id": "alpha_second_pipeline"}},
+]
+# A new issuer that posts purchases and refunds on ids of the author's own,
+# which the shipped routes do not deliver.
+ODD_ISSUER = [{"op": "kit_prepaid_issuer", "args": {
+    "vendor_id": "v_lark", "product_id": "p_lark_card", "pipeline_profile_id": "lark_card_profile",
+    "funding_rail_product": {"product_id": "prod_bank_transfer"},
+    "correspondent_product": {"product_id": "prod_proto_bank_deposits"},
+    "customer_funds_cash_opening_amount": 0, "settlement_claim_opening_amount": 50000,
+    "fee_claim_opening_amount": 1000, "top_up_backing_cash": True,
+    "spend_intent_id": "Lark-Buy", "refund_intent_id": "Lark-Back"}}]
+
+
+def test_preview_operations_returns_the_companion_fix_the_editor_finds(tool_host: ToolHost) -> None:
+    """Spec 97 criterion 29 through `preview_operations`, with the editor's
+    own finder: a second product on a shipped issuer returns the fix, and
+    the batch previewed again with the fix's operations is valid and exports."""
+    opened, _ = tool_host.call("open_session", {"template": TEMPLATE})
+    session_id = opened["session_id"]
+    preview, is_error = tool_host.call("preview_operations", {
+        "session_id": session_id, "operations": SECOND_PRODUCT})
+    assert not is_error, preview
+    assert preview["valid"] is False
+    assert [e["code"] for e in preview["validation"]["errors"]] == ["E_INVOICE_PARTY_PRODUCT_MISSING"]
+    (fix,) = preview["companion_fixes"]
+    assert set(fix) == {"fix_id", "code", "text", "operations"}
+    assert fix["code"] == "E_INVOICE_PARTY_PRODUCT_MISSING"
+    assert fix["fix_id"] == "E_INVOICE_PARTY_PRODUCT_MISSING:vendor_alpha"
+    assert "'prod_prepaid_alpha' of vendor 'vendor_alpha'" in fix["text"]
+    assert {call["op"] for call in fix["operations"]} == {"set_fee_parties", "set_demand_parties"}
+    assert all(call["args"]["pipeline_profile_id"] == "prepaid_card_pipeline" for call in fix["operations"])
+    assert preview["route_mismatches"] == []
+    assert "companion_fixes is not empty (1)" in preview["next"]
+    assert result_text(preview)  # strict JSON
+
+    # The tool applied nothing: the draft is as it was opened.
+    session = tool_host.store.get(session_id)
+    assert session.revision == 0 and session.valid is True
+
+    # Over the protocol the same fix is in the text and in the structured content.
+    server = McpServer(tool_host)
+    result = _rpc(server, "tools/call", {"name": "preview_operations", "arguments": {
+        "session_id": session_id, "operations": SECOND_PRODUCT}})["result"]
+    assert result["isError"] is False
+    assert json.loads(result["content"][0]["text"])["companion_fixes"] == [fix]
+    assert result["structuredContent"]["companion_fixes"] == [fix]
+
+    # Accepting it: the same batch with the fix's operations added.
+    fixed, is_error = tool_host.call("preview_operations", {
+        "session_id": session_id, "operations": SECOND_PRODUCT + fix["operations"]})
+    assert not is_error, fixed
+    assert fixed["valid"] is True and fixed["validation"]["errors"] == []
+    assert fixed["companion_fixes"] == [] and "companion_fixes" not in fixed["next"]
+    applied, is_error = tool_host.call("apply_preview", {
+        "session_id": session_id, "preview_id": fixed["preview_id"], "confirm": True})
+    assert not is_error and applied["applied"] is True
+    exported, is_error = tool_host.call("export_world", {"session_id": session_id})
+    assert not is_error, exported
+    cfg, _ = load_config_from_string(exported["yaml_text"])
+    alpha = next(v for v in cfg.world.vendor_agents if v.vendor_id == "vendor_alpha")
+    assert sorted(p.product_id for p in alpha.products) == ["prod_alpha_second", "prod_prepaid_alpha"]
+
+
+def test_preview_operations_returns_the_route_mismatches_the_editor_finds(tool_host: ToolHost) -> None:
+    """Spec 97 criterion 24 through `preview_operations`, with the editor's
+    own finder: an issuer kit given ids the shipped routes do not deliver
+    previews as valid and returns one mismatch per money-moving message."""
+    opened, _ = tool_host.call("open_session", {"template": TEMPLATE})
+    session_id = opened["session_id"]
+    preview, is_error = tool_host.call("preview_operations", {
+        "session_id": session_id, "operations": ODD_ISSUER})
+    assert not is_error, preview
+    assert preview["valid"] is True and preview["validation"]["errors"] == []
+    assert preview["companion_fixes"] == []
+    found = preview["route_mismatches"]
+    assert [(e["message"], e["direction"], e["arriving_ids"], e["posted_ids"]) for e in found] == [
+        ("Return-Clearing", "refund", ["Refund-Clearing-Issuer"], ["Lark-Back"]),
+        ("Spend-Clearing", "purchase", ["Purchase-Clearing-Issuer"], ["Lark-Buy"]),
+    ]
+    for entry in found:
+        assert entry["channel"] == {"vendor_id": "vendor_merchants_row", "product_id": "prod_card_acceptance"}
+        assert entry["instrument"] == {"vendor_id": "v_lark", "product_id": "p_lark_card"}
+        assert entry["pipeline_profile_id"] == "lark_card_profile"
+        assert entry["consequence"] in entry["text"]
+    assert "route_mismatches is not empty (2)" in preview["next"]
+    assert result_text(preview)  # strict JSON
+
+    server = McpServer(tool_host)
+    result = _rpc(server, "tools/call", {"name": "preview_operations", "arguments": {
+        "session_id": session_id, "operations": ODD_ISSUER}})["result"]
+    assert result["isError"] is False
+    assert result["structuredContent"]["route_mismatches"] == found
+
+    # With the ids the routes deliver (none given: the kit reads them) there is none.
+    plain = [{"op": "kit_prepaid_issuer", "args": {
+        k: v for k, v in ODD_ISSUER[0]["args"].items() if k not in ("spend_intent_id", "refund_intent_id")}}]
+    fitted, is_error = tool_host.call("preview_operations", {"session_id": session_id, "operations": plain})
+    assert not is_error, fitted
+    assert fitted["valid"] is True and fitted["route_mismatches"] == []
+    assert "route_mismatches" not in fitted["next"]

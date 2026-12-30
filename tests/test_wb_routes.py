@@ -15,7 +15,11 @@ These tests hold that:
   successfully and reports it in `route_mismatches[]`; a batch that creates a
   mismatched pair and repairs it later reports none; an unrelated edit on
   either shipped world reports none; a world built only from kits with
-  default ids reports none.
+  default ids reports none;
+- a mismatch that was already in the draft is reported again when the batch
+  created or changed the channel, the instrument, a product the message
+  visits, or a profile one of them binds, and is not reported for a change
+  off its route.
 
 The ids used with the shipped worlds are the ids of those worlds. The other
 ids are this file's own.
@@ -378,6 +382,71 @@ def test_only_what_the_batch_introduced_or_touched_is_reported():
     assert routes.route_mismatches(before, after) == []
 
 
+def _products_of(doc: dict[str, Any]) -> dict[routes.Key, dict[str, Any]]:
+    return {(vendor["vendor_id"], product["product_id"]): product
+            for vendor in doc["world"]["vendor_agents"] for product in vendor["products"]}
+
+
+@pytest.mark.parametrize("changed", [SHOP, HUB, GATE, CARD], ids=lambda key: key[1])
+def test_a_mismatch_of_the_draft_is_said_again_when_the_batch_changes_a_product_of_its_route(changed):
+    """The channel, the instrument and every product the message visits are
+    the route. A change to one of them that leaves the entry and the path as
+    they were still reports the mismatch again."""
+    before = small_world()
+    d.require_profile(before, "card_profile")["posting_rules"][0]["trigger_id"] = "Purchase"
+    was = routes.route_mismatches(None, before)
+    assert [e["message"] for e in was] == ["Spend"]
+    # A field of the product that no route reads.
+    after = copy.deepcopy(before)
+    _products_of(after)[changed]["product_label"] = "Renamed"
+    assert routes.route_mismatches(before, after) == was
+    # A role binding no leg of the route resolves through.
+    after = copy.deepcopy(before)
+    _products_of(after)[changed]["pipeline_role_bindings"]["entity_roles"]["spare"] = {"local": True}
+    assert routes.route_mismatches(before, after) == was
+    # The profile the product binds, in a part the route does not follow.
+    after = copy.deepcopy(before)
+    profile_id = _products_of(after)[changed]["pipeline_profile_id"]
+    d.require_profile(after, profile_id)["ledger_construction"] = [
+        {"ledger_ref": "notes", "path_pattern": "[Notes]"}]
+    assert routes.route_mismatches(before, after) == was
+
+
+def test_a_mismatch_of_the_draft_is_not_said_again_for_a_change_off_its_route():
+    before = small_world()
+    d.require_profile(before, "card_profile")["posting_rules"][0]["trigger_id"] = "Purchase"
+    # A second instrument on a profile of its own, with a mismatch of its own.
+    twin = copy.deepcopy(before["world"]["vendor_agents"][3])
+    twin["vendor_id"], twin["products"][0]["product_id"] = "v_twin", "p_twin"
+    twin["products"][0]["pipeline_profile_id"] = "twin_profile"
+    before["world"]["vendor_agents"].append(twin)
+    before["pipeline"]["pipeline_profiles"].append({"pipeline_profile_id": "twin_profile"})
+    # A product and a profile no route passes.
+    before["world"]["vendor_agents"].append({"vendor_id": "v_far", "products": [{
+        "product_id": "p_far", "product_class": "SinkProduct", "pipeline_profile_id": "far_profile"}]})
+    before["pipeline"]["pipeline_profiles"].append({"pipeline_profile_id": "far_profile"})
+    assert [e["instrument"]["product_id"] for e in routes.route_mismatches(None, before)] == ["p_card", "p_twin"]
+
+    # The product off every route, its profile, a vendor label, a section of the document.
+    after = copy.deepcopy(before)
+    _products_of(after)[("v_far", "p_far")]["product_label"] = "Far"
+    d.require_profile(after, "far_profile")["transaction_intents"] = [{"intent_id": "Go", "destinations": []}]
+    after["world"]["vendor_agents"][0]["vendor_label"] = "The shop"
+    after["scenario"] = {"seed": 7}
+    assert routes.route_mismatches(before, after) == []
+    # One instrument changed: its route is said again, the other instrument's is not.
+    after = copy.deepcopy(before)
+    _products_of(after)[("v_twin", "p_twin")]["product_label"] = "Twin"
+    assert [e["instrument"]["product_id"] for e in routes.route_mismatches(before, after)] == ["p_twin"]
+    after = copy.deepcopy(before)
+    d.require_profile(after, "card_profile")["ledger_construction"] = []
+    assert [e["instrument"]["product_id"] for e in routes.route_mismatches(before, after)] == ["p_card"]
+    # The channel is on both routes.
+    after = copy.deepcopy(before)
+    _products_of(after)[SHOP]["capture_rate"] = 0.5
+    assert [e["instrument"]["product_id"] for e in routes.route_mismatches(before, after)] == ["p_card", "p_twin"]
+
+
 # ========================================================== malformed drafts
 
 JUNK: tuple[Any, ...] = (None, 5, True, "x", [], [5, "x", None, {}, []], {}, {"a": 1}, {5: 6}, 1.5)
@@ -582,6 +651,66 @@ def test_criterion_24_a_mismatch_already_in_the_draft_is_not_reported_again_by_a
         ["Purchase-Clearing-Issuer", "Purchase-Presentment"]] * 2
     # And the batch that repairs it reports none.
     assert session.preview([REPAIR])["route_mismatches"] == []
+
+
+# Batches that leave the kiosk's mismatch as it is and change a product of
+# its routes, with the instruments whose route is then said again.
+TOUCHING = {
+    "instrument_label": (
+        [op("update_product", product_id="prod_prepaid_alpha", product_label="Alpha card")],
+        ["prod_prepaid_alpha"]),
+    "instrument_friction": (
+        [op("update_product", product_id="prod_prepaid_beta", transaction_friction={"min": 0.0, "max": 0.1})],
+        ["prod_prepaid_beta"]),
+    "instrument_role": (
+        [op("set_role_binding", product_id="prod_prepaid_alpha", role="spare_sink", selector={"local": True})],
+        ["prod_prepaid_alpha"]),
+    "channel_label": (
+        [op("update_product", product_id="p_kiosk", product_label="Kiosk")],
+        ["prod_prepaid_alpha", "prod_prepaid_beta"]),
+    "channel_needs": (
+        [op("update_product", product_id="p_kiosk", served_needs=[])],
+        ["prod_prepaid_alpha", "prod_prepaid_beta"]),
+    "channel_role": (
+        [op("set_role_binding", product_id="p_kiosk", role="spare_sink", selector={"local": True})],
+        ["prod_prepaid_alpha", "prod_prepaid_beta"]),
+    "channel_profile": (
+        [op("add_ledger", pipeline_profile_id="kiosk_profile", ledger_ref="notes", path_pattern="[Notes]")],
+        ["prod_prepaid_alpha", "prod_prepaid_beta"]),
+    "instrument_profile": (
+        [op("add_ledger", pipeline_profile_id=ISSUER_PROFILE, ledger_ref="notes", path_pattern="[Notes]")],
+        ["prod_prepaid_alpha", "prod_prepaid_beta"]),
+}
+
+
+@pytest.mark.parametrize("case", sorted(TOUCHING))
+def test_criterion_24_a_batch_that_changes_the_channel_or_the_instrument_says_the_mismatch_again(case):
+    batch, instruments = TOUCHING[case]
+    session = SessionStore().open(yaml_text=DEFAULT_PATH.read_text(encoding="utf-8"))
+    first = session.preview([ODD_CHANNEL])
+    session.apply(first["preview_id"])
+    body = session.preview(batch)
+    assert body["ok"] is True
+    found = body["route_mismatches"]
+    assert [(e["channel"]["product_id"], e["instrument"]["product_id"], e["message"]) for e in found] == [
+        ("p_kiosk", instrument, "Spend") for instrument in instruments]
+    # The entries are those the first preview gave: only the report is repeated.
+    assert all(entry in first["route_mismatches"] for entry in found)
+
+
+def test_criterion_24_a_change_off_the_mismatched_route_does_not_say_it_again():
+    """The kiosk forwards straight to the instrument: the acquirer, the scheme
+    and the processor of the shipped card channel are not on its routes."""
+    session = SessionStore().open(yaml_text=DEFAULT_PATH.read_text(encoding="utf-8"))
+    session.apply(session.preview([ODD_CHANNEL])["preview_id"])
+    for batch in (
+            [op("update_product", product_id="prod_acquiring", product_label="Acquiring")],
+            [op("update_product", product_id="prod_card_acceptance", capture_rate=0.9)],
+            [op("set_role_binding", product_id="prod_scheme_access", role="spare_sink", selector={"local": True})],
+            [op("add_ledger", pipeline_profile_id="scheme_access_pipeline", ledger_ref="notes", path_pattern="[Notes]")],
+            [op("update_vendor", vendor_id="v_kiosk", vendor_label="Kiosks")]):
+        body = session.preview(batch)
+        assert body["ok"] is True and body["route_mismatches"] == [], batch
 
 
 @pytest.mark.parametrize("operations", [DIRECT_WORLD, PATH_WORLD], ids=["direct", "four_party"])
