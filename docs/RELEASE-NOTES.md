@@ -6,6 +6,397 @@ a stage is not delivered while any audit check fails.
 
 ---
 
+## World Builder editor and assistant, ADR-0012 (handoff 98)
+
+**Handoff:** `docs/spec/98-world-builder-editor-handoff.md`; spec `97-world-builder-editor.md`
+(binding level `v0.5_editor`, criteria 1–20); spec `101-world-builder-mcp.md` (criteria 1–8);
+spec `102-world-builder-learning-path.md` (the brief); ADR-0012 decisions 20–23.
+**Delivered:** 2026-12-30 on branch `world-builder`. Not merged to `main`. No pull request.
+Files: `engine/world_builder/` (editor, MCP server, assistant, rebuilt UI bundle),
+`world-builder-frontend/`, `tests/`, `tools/wb_mcp_node_host_check.mjs`, `.gitignore`,
+`CLAUDE.md`, this file. `engine/config`, `engine/simulation`, `engine/agents`,
+`engine/pipeline`, `engine/api`, `configs/`, `client/`, `frontend/`, `tests/fixtures/` and
+`docs/spec/` are unchanged against the branch base.
+
+This delivery adds no money movement and changes no simulation rule, shipped config,
+validation code, play UI, TUI or YAML contract. The editor writes config the current loader
+already accepts. Validity is always the loader's answer (`validate_yaml_string`); the editor
+has no second validator.
+
+### What changed
+
+- **Session** (`engine/world_builder/editor/session.py`, `api.py`). A session holds one
+  draft document, its undo and redo stacks and its pending previews. It opens from YAML
+  text, a template (`blank_v3`, the default world, the test fixture), a saved draft, or
+  empty. `POST /session/{id}/preview` runs a batch of named operations on a copy and answers
+  the YAML diff, the graph diff, the diagnostics of the result and the money facts.
+  `apply` confirms one preview. A preview built on an older revision is refused
+  (`409 stale_preview`). A batch is atomic: one refused operation refuses the batch and the
+  draft is unchanged. Undo and redo restore text and graph.
+- **Drafts and the export gate** (ADR-0012 decision 20). A draft may be invalid. Save
+  writes `<draft_id>.draft.json` under `~/.payments-mogul/world-builder/drafts/`
+  (`PAYMENTS_MOGUL_WB_DRAFTS_DIR` names another directory); reopen restores the text, the
+  history and the same hard errors. Export is refused (`409 export_refused`, with the
+  errors) while the loader does not accept the document. Closing a dirty session answers
+  `409 unsaved_changes` with the choices save, discard, cancel.
+- **Named operations** (`editor/registry.py`, `editor/operations/`). 116 catalog entries:
+  107 primitives and 9 kits. Each has a JSON Schema for its arguments, its required
+  companions and the validation codes it can leave. Groups: document 7, calendars and
+  regions 8, vendors and products 20, Pops 16, pipeline 41, pricing 7, rename 8, kits 9.
+  A refusal carries a stable reason (`not_found`, `id_in_use`, `nothing_to_change`,
+  `invalid_argument`, `unknown_argument`, `missing_argument`, `missing_required_field`,
+  `missing_companion`, `missing_money_fact`, `not_allowed`, `reserved_id`,
+  `references_remain`, `rebind_target_invalid`, `would_leave_vendor_without_product`).
+- **Rename rewrite** (`rename_ops.py`, `references.py`). Renaming a vendor, product, Pop,
+  profile, fee, settlement demand, region or calendar rewrites every reference: Pop links,
+  role bindings, claims, custodian opening `holder_id` rows, triggers.
+- **Guided delete** (ADR-0012 decision 22; `delete_ops.py`). `on_reference` defaults to
+  `refuse` and the refusal lists every remaining reference. `rebind` points them at another
+  valid target, `remove_dependents` removes the rows that name the target, `cascade` also
+  removes entities that cannot stand without it. Each path is one previewed batch that
+  lists what it removes and rewrites. Nothing is deleted silently.
+- **Kits** (`kits.py`, `kit_profiles.py`): `kit_custodian_bank`, `kit_funding_rail`,
+  `kit_prepaid_issuer`, `kit_path_sink`, `kit_channel`, `kit_four_party_card_path`,
+  `kit_bank_pop`, `kit_attach_instrument`, `kit_attach_channel`. A kit expands to
+  primitives through the same batch context, so its preview shows the primitives, and it
+  names no id of its own: every id is an argument or a suggested name the preview lists.
+- **Money facts.** For every amount an operation or kit writes, the preview names the
+  profile and field, the holder, the opening amount, the payment source and the runtime
+  resolution, in the terms of spec 97 §Money facts (`ctx.money_fact`). A kit that needs
+  backing cash another party must hold is refused with `missing_money_fact` unless the cash
+  is there or the author asks the kit to raise it (`top_up_backing_cash`).
+- **Structured inspect and edit** (ADR-0012 decision 21; `editor/inspect.py`, the page).
+  Selecting a vendor, product, Pop, profile, fee, demand, ledger, container or an edge
+  shows labeled fields in sections. Raw `attrs` JSON is collapsed under the fields. In Edit
+  mode a field is an input bound to the operation that writes it. The kit catalogue is
+  visible in both modes; applying a kit exists only in Edit. A diagnostic selects its node
+  and focuses its field when the location is known (`editor/diagnostic_targets.py`).
+- **The page** (`world-builder-frontend/`, bundle in `engine/world_builder/ui/`). Toolbar:
+  new world, templates, open text as draft, save draft, reopen draft, export, close, undo,
+  redo, Inspect / Edit. Preview dialog with diff, diagnostics and money facts. A batch tray
+  collects several operations into one preview. Guided delete dialog. Assistant panel. The
+  `v0_viewer` flow (paste, validate, visualize, export text) works as before with no
+  session open.
+- **MCP stdio server** (ADR-0012 decision 23; `engine/world_builder/mcp/`, no new
+  dependency). `python -m engine.world_builder.mcp [--with-ui [--port N]]`. Tools:
+  `open_session`, `get_world_summary`, `get_entity`, `list_diagnostics`, `list_operations`,
+  `explain_diagnostic`, `preview_operations`, `apply_preview`, `save_draft`, `list_drafts`.
+  Resources: `payments-mogul://brief` (the text of spec 102), `payments-mogul://operations`,
+  `payments-mogul://session/{session_id}/summary`. Prompts: `design_world`, `add_party`,
+  `fee_from_document`. `apply_preview` is refused unless `confirm` is exactly `true` or the
+  call carries the confirmation token the page issued for that preview. Stdout carries only
+  MCP messages; logs go to stderr. A host learns the product from the resources and prompts
+  and does not need the repository.
+- **In-app assistant** (`assistant.py`, `assistant_adapter.py`). An OpenAI-compatible
+  chat-completions adapter over `httpx`, with a base URL, a model name and a key the user
+  types. The key is held in process memory only. It is not written to the world file, an
+  export, a draft, a log, the transcript, `localStorage` or the URL. Disconnect, closing
+  the session and closing the process drop it. The model gets three tools (`get_entity`,
+  `describe_operations`, `preview_operations`) and no apply tool: a proposal arrives as a
+  pending preview that the author confirms in the page. The YAML text is never sent; the
+  model sees the summary, the catalog and the diagnostics.
+
+### Agency Boundary Audit (ADR-0003)
+
+| # | Check | Result | Evidence |
+|---|---|---|---|
+| 1 | **Static boundary**: no pipeline module contains intent-generation behavior rules. | Pass | `git diff --stat <branch base> -- engine/config engine/simulation engine/agents engine/pipeline engine/api configs client frontend tests/fixtures` is empty. |
+| 2 | **Contract**: Pop contract sections remain the sole authority for intent generation. | Pass | The editor writes YAML. It emits no intent and runs no tick. |
+| 3 | **Config**: behavior-generation knobs sit under Pop config; pipeline config carries no behavior coefficients. | Pass | No shipped config changed. Operations write the fields of chapter `40` where that chapter puts them; a kit authors Pop behavior only under the Pop. |
+| 4 | **Test**: tests demonstrate Pop-originated intent generation and pipeline non-generation. | Pass | Engine suites as on the branch base (920 passed, 1 skipped outside the World Builder tests). `tests/test_wb_kits.py::test_the_kit_built_world_runs_for_40_ticks_and_money_moves` runs a kit-built world in the unchanged engine. |
+| 5 | **Regression**: no new event implies pipeline-authored economic intent creation. | Pass | No event, snapshot field or simulation API response added or changed. |
+
+### Results at delivery
+
+Recorded on 2026-12-30, Python 3.13.18, Node 22.24, in the cloud container.
+
+| Check | Command | Result |
+|---|---|---|
+| Python suite, `tests/test_tui.py` left out | `python -m pytest tests -q -p no:cacheprovider --ignore=tests/test_tui.py` | **2572 passed, 2 skipped** (321 s) |
+| of which the simulation side | the same with `--ignore-glob='tests/test_wb_*' --ignore-glob='tests/test_world_builder*'` | 920 passed, 1 skipped |
+| of which the World Builder | `tests/test_wb_*.py tests/test_world_builder*.py` | 1652 passed, 1 skipped |
+| MCP tests with both SDK hosts | `WB_MCP_NODE_SDK_DIR=<dir> python -m pytest tests/test_world_builder_mcp.py -q` | 60 passed, 0 skipped |
+| Page type check | `npx tsc --noEmit -p .` in `world-builder-frontend/` | clean |
+| Page tests | `npm test` in `world-builder-frontend/` | **26 files, 434 tests passed** |
+| Page build | `npm run build` in `world-builder-frontend/` | built; the bundle in `engine/world_builder/ui/` is the one committed |
+| Simulation paths unchanged | `git diff --stat d0af24d -- engine/config engine/simulation engine/agents engine/pipeline engine/api configs client frontend tests/fixtures docs/spec` | empty |
+
+- **The two skips.** `tests/test_web_client_serving.py` skips one test because
+  `frontend/dist` is not built here (the play UI is not part of this delivery).
+  `test_official_typescript_sdk_client_drives_the_server` skips unless
+  `WB_MCP_NODE_SDK_DIR` names a directory with `@modelcontextprotocol/sdk`; it passed in
+  the run of the fourth row (SDK 1.32.3 in a scratch directory).
+- **`tests/test_tui.py`** is left out of the regression run. Run alone on this tree it gave
+  7 failed, 106 passed: the four `test_selectable_log_*` tests,
+  `test_h90_world_summary_and_controls_sub_tabs` and the two parameters of
+  `test_h84_older_and_live_are_keyboard_reachable_and_the_run_strip_is_unchanged`. These
+  fail in this container on a clean `main` too (no server is listening and the client's
+  reconnect notice lands in the log). This delivery changes nothing under `client/`.
+- **Browser pass** (Chromium, the built page served by the service at `GET /`). Viewer
+  with no session: the default world validates as VALID, Analyze draws 24 nodes with no
+  node on another and none outside the pane, Normalize shows the text, the Pipeline view
+  draws 7 profile nodes. Editor: the default template opens as a session, Export answers,
+  Edit mode shows the operations, kits and assistant panels, Save draft writes a draft,
+  Close returns to the viewer. No console error, no failed request.
+- **One engine test caught this delivery.**
+  `tests/test_money_storage.py::test_default_world_runs_with_the_bank_renamed_and_no_engine_code_names_it`
+  forbids five container names of the shipped world as substrings of any source under
+  `engine/`. A kit argument was named `deposit_container_ref`. It is now
+  `deposits_container_ref`; the test is unchanged and passes.
+
+### Criteria and the tests that show them
+
+`E` = `tests/test_world_builder_editor.py`, `M` = `tests/test_world_builder_mcp.py`,
+`AS` = `tests/test_world_builder_assistant.py`, `FE/` = `world-builder-frontend/src/__tests__/`.
+
+Spec 97, criteria 1–20:
+
+| # | Criterion | Tests | Note |
+|---|---|---|---|
+| 1 | Blank skeleton opens; `create_vendor` and `create_pop` preview | `E::test_c01_*` (5 functions); `tests/test_wb_pop_ops.py::test_create_pop_on_blank_skeleton` | A `GenericProduct` vendor on the blank template is the batch `create_profile` + `create_vendor` (reading 6). |
+| 2 | Every catalog operation previews on the default world or is refused by name | `E::test_c02_*` (116 cases each for preview and for missing arguments); the per-family default-world tests in `tests/test_wb_*.py` | The table asserts the exact outcome of each entry and that the session is unchanged after the whole table. |
+| 3 | The five named kits build a document the loader accepts | `E::test_c03_*`; `tests/test_wb_kits.py::test_criterion_3_*`, `::test_the_kit_built_world_runs_for_40_ticks_and_money_moves` | |
+| 4 | A batch without the Pop claim opening row gives `E_POP_CLAIM_OPENING_INVALID` or the kit's refusal; session unchanged | `E::test_c04_*`; `tests/test_wb_kits.py::test_criterion_4_*`; `tests/test_wb_pop_ops.py::test_session_preview_that_omits_the_claim_row_leaves_the_session_unchanged` | All three answers occur: `missing_companion`, `missing_money_fact`, and a preview that carries the loader code. |
+| 5 | Confirm updates the graph; undo restores graph and YAML | `E::test_c05_*`; `FE/App.editor.test.tsx` "preview, confirm, undo, redo (criterion 5)" | |
+| 6 | `rename_product` on an instrument rewrites links, bindings and `holder_id` rows | `E::test_c06_*`; `tests/test_wb_rename_delete.py::test_rename_product_on_an_instrument_rewrites_links_bindings_and_holder_rows` | |
+| 7 | `delete_product` refused with the link listed; `remove_dependents` lists it, confirm applies, undo restores | `E::test_c07_*`; `tests/test_wb_rename_delete.py::test_delete_product_is_refused_while_a_pop_link_names_it`, `::test_delete_product_with_remove_dependents_lists_the_link_it_removes`; `FE/App.delete.test.tsx`, `FE/DeleteDialog.test.tsx` | The test first gives the vendor a second product (open point 1). |
+| 8 | Export refused while a hard error remains, succeeds after, and the export loads | `E::test_c08_*`, `E::test_c14_the_export_of_an_edited_valid_world_loads`; `FE/App.editor.test.tsx` "draft banner and export gate (criteria 8, 9)" | |
+| 9 | The UI never reports a world valid when `POST /validate` does not | `E::test_c09_*` (every session answer compared with `POST /validate`); `FE/App.editor.test.tsx` "never shows VALID when the session's validation is not valid, whatever else says so"; `FE/App.reviewFixes.test.tsx` | The page tests use a mocked service. The built page was checked against a live service in the browser pass below. |
+| 10 | MCP tools read, preview, and apply only after confirmation | `E::test_c10_*`; `M::test_stdio_host_reads_previews_and_applies_only_after_confirm`, `M::test_confirm_token_of_the_editor_ui_is_accepted_in_place_of_confirm` | |
+| 11 | The assistant proposes `set_fee_price` as a preview; the key is not in the export or the log | `E::test_c11_*`; `AS::test_criterion_11_assistant_proposes_set_fee_price_as_a_preview`, `AS::test_key_is_in_no_response_export_draft_repr_or_log`, `AS::test_key_is_not_logged_on_the_real_http_path`; `FE/AssistantPanel.test.tsx` | The model endpoint is a local stand-in. No real provider was called. |
+| 12 | Disconnect drops the key from the process | `E::test_c12_*`; `AS::test_criterion_12_disconnect_drops_the_key`, `AS::test_closing_the_session_drops_the_key`, `AS::test_key_survives_disconnect_in_httpx_objects_no_live_object_holds_the_key` | The tests show that no live object holds the key. Python cannot wipe freed memory. |
+| 13 | `v0_viewer` load, validate, visualize, export still work | `E::test_c13_*`; `tests/test_world_builder.py` (unchanged, 111 tests); `FE/App.integration.test.tsx` | |
+| 14 | No simulation outcome changes; the editor writes config the loader accepts | `E::test_c14_*`; the unchanged engine suites | `E::test_c14_nothing_the_simulation_runs_on_is_changed` is a `git diff` of the simulation paths. The engine suites were run and are recorded above. |
+| 15 | An invalid draft is saved and reopened with the same errors; export still refused | `E::test_c15_*`; `M::test_save_and_reopen_an_invalid_draft_through_the_tools`; `FE/App.editor.test.tsx` "save and reopen a draft (criterion 15)" | |
+| 16 | Closing a dirty session asks to save, discard or cancel | `E::test_c16_*`; `FE/App.editor.test.tsx` "closing a dirty session (criterion 16)" | A process that stops cannot ask. It writes an autosave draft (reading 2). |
+| 17 | Inspect shows labeled fields; raw `attrs` is not the main content | `E::test_c17_*`; `tests/test_wb_inspect.py::test_criterion_17_selection_shows_labeled_fields_and_raw_only_under_raw`, `::test_every_analysis_node_answers_with_labeled_fields`; `FE/EntityPanel.test.tsx`, `FE/App.entity.test.tsx`, `FE/DetailsPane.test.tsx` | |
+| 18 | Inspect shows the kit catalogue; applying a kit is an Edit action | `E::test_c18_*`; `FE/KitMenu.test.tsx`, `FE/App.entity.test.tsx` | |
+| 19 | `rebind` to a missing target fails preview; session unchanged | `E::test_c19_*`; `tests/test_wb_rename_delete.py::test_delete_with_rebind_to_a_missing_target_fails_and_changes_nothing`; `FE/App.delete.test.tsx` | |
+| 20 | `resources/list` includes `payments-mogul://brief`, the text of `102` | `E::test_c20_*`; `M::test_resources_serve_the_brief_the_catalog_and_the_summary` | |
+
+Spec 101, criteria 1–8:
+
+| # | Criterion | Tests | Note |
+|---|---|---|---|
+| 1 | `initialize`, `tools/list`, `tools/call` over stdio | `M::test_stdio_host_reads_previews_and_applies_only_after_confirm`, `M::test_initialize_negotiates_the_protocol_version`, `M::test_dispatcher_follows_json_rpc` | The first test starts the server as a subprocess and speaks raw JSON-RPC. |
+| 2 | `tools/list` returns every included tool with a JSON Schema | same stdio test; `M::test_tool_schemas_carry_no_host_specific_field` | The ten editor tools. The fee-document tools belong to handoff `100`. |
+| 3 | Preview leaves the session unchanged; apply without confirm is refused | same stdio test; `M::test_preview_is_compact_and_leaves_the_session_unchanged`; `E::test_c10_*` | |
+| 4 | The same config works in two hosts, no host-specific tool names | `M::test_official_python_sdk_client_drives_the_server`, `M::test_official_typescript_sdk_client_drives_the_server` (`tools/wb_mcp_node_host_check.mjs`) | Both hosts are official SDK clients. The Python SDK (`mcp` 2.3.0) is installed in this container, so that test ran in the full suite. The TypeScript test ran once with SDK 1.32.3 (see **Results**). Neither SDK is a project dependency; each test skips where its SDK is absent. |
+| 5 | Stdout holds only MCP messages | same stdio test (strict parse of every line); `M::test_stdout_stays_json_rpc_after_errors`, `M::test_a_stray_print_cannot_reach_the_protocol_stream`, `M::test_mcp_stdout_nan_infinity_not_json`, `M::test_mcp_lone_surrogate_silent_exit` | |
+| 6 | Starts and serves tools with no other MCP server present | same stdio test; `M::test_stdio_server_binds_no_port` | Every stdio test starts the server alone. |
+| 7 | `resources/list` returns the brief; reading it returns the brief | same stdio test; `M::test_resources_serve_the_brief_the_catalog_and_the_summary` | |
+| 8 | `prompts/list` returns the three prompts | same stdio test; `M::test_prompts_follow_the_assistant_rules_and_carry_no_rate_or_world_id` | |
+
+### Review of this delivery
+
+The delivery was reviewed adversarially before this entry was written: seven reviewers,
+each finding checked by a second agent that tried to refute it. Of 40 findings 24 were
+confirmed, 11 confirmed in part and 5 refuted. The confirmed ones were fixed in three
+rounds; after each round a read-only agent replayed every reproduction against the working
+tree. The third re-check found one regression (a node returning from a collapsed profile
+could land under a dragged node); it was fixed and replayed in the browser. What the
+re-checks still showed and was not fixed is under **Limits that remain**.
+
+### Readings where the specs leave room
+
+1. **Routes beyond the Session API table.** Spec 97 lists ten routes. The service adds
+   `GET /session/current`, `GET /session/{id}/preview/{preview_id}`,
+   `POST /session/{id}/confirm-token`, `POST /session/{id}/close`, `GET /operations`,
+   `GET /templates`, `GET /session/{id}/summary`, `GET /session/{id}/entity`,
+   `GET /session/{id}/inspect`, `GET /session/{id}/diagnostic/{code}`, and four assistant
+   routes under `/session/{id}/assistant`.
+2. **Closing the process.** Spec 97 §Document model says closing the process with unsaved
+   changes asks. A process that stops cannot ask, so it writes every dirty session as an
+   autosave draft, which is the reading of ADR-0012 decision 20 ("does not discard an
+   unsaved draft without asking"). The page also registers the browser's leave prompt while
+   the session is dirty.
+3. **Export does not mark the session clean.** Only a save clears `dirty`.
+4. **Draft directory.** The default is the example path of spec 97; the environment
+   variable `PAYMENTS_MOGUL_WB_DRAFTS_DIR` overrides it. `.gitignore` gained
+   `.payments-mogul/`, `**/world-builder/drafts/` and `*.draft.json`.
+5. **The blank template** is a skeleton with authored defaults (seed, start date, tick
+   timing, `USD`, an empty pipeline, an empty world). An empty session is the document `{}`.
+6. **`create_vendor` on the blank template.** "When the world has a pipeline" is read as
+   "the document has a `pipeline` section". A `GenericProduct` there needs a profile, so the
+   batch carries `create_profile` too, or it is refused with `missing_required_field`.
+7. **One added operation, `clear_product_claim`.** Spec 97 lists `set_product_claim` and no
+   way to remove a `claims[]` entry.
+8. **Removing an optional field.** A null argument means "not given", also inside a
+   nested argument object. Removal is explicit:
+   `clear` on the `update_*` and several `set_*` operations, `remove` on `set_money`,
+   `set_fx`, `set_currency_catalog` and `set_non_payment_sequence`, `unbind` on
+   `bind_pipeline_profile`.
+9. **Fields that must stay are not arguments**: `scenario.id`, `agent_method_order`,
+   `agent_iteration_policy`, a demand's `invoice_category`, a product's `product_class`.
+10. **The editor refuses a few things the loader accepts**, because the row would not be
+    addressable or the id would have two readings: a duplicate destination, payment policy,
+    ledger map or product link; a fee or demand id equal to an intent id (and the reverse);
+    an empty id; an unknown key inside a nested argument object.
+11. **Need shares and channel shares** that do not sum as chapter `40` requires at the end
+    of a batch are refusals (`invalid_argument`, with the loader code in the details), not
+    previews with a loader error.
+12. **Money form.** "The form the document already uses" is decided per field: the value
+    being replaced, then the same field elsewhere, then `money.enforce_money_object`, then
+    what the caller gave.
+13. **Rename and delete.** A fee id is rewritten in its own profile; a demand id also in
+    other profiles while no other profile declares a demand of that id. `rebind_map` is
+    `{"*": target}` or `{reference path: target}`. The last product of a vendor cannot be
+    deleted on any path unless the batch adds another or deletes the vendor. Inside one
+    batch, a deferred check and a money fact follow a rename made later in the batch.
+14. **Kits.** Each kit takes an optional `names` object for its internal ledgers,
+    containers, claims and intents; every default is listed in the preview. Kits author
+    what the table of spec 97 lists and no more: a kit-built world has no `Onboard` intent,
+    no cardholder fee and no settlement demand for purchases. It loads and runs.
+15. **Diagnostics carry a target.** `node_id`, `graph_view` and `field_path` are added to a
+    diagnostic when its row can be found without guessing. The loader's `path` is unchanged.
+16. **Values JSON cannot carry** (`.nan`, `.inf`, binary, very large integers) are shown as
+    text in answers; the YAML text stays true. An operation argument that holds one is
+    refused.
+17. **`/health`** gained `"editor": "v0.5_editor"`. `binding_level` stays `v0_viewer`.
+18. **MCP, "same process".** A host starts the MCP server as its own process. With
+    `--with-ui` that process also serves the page on `127.0.0.1`, and `open_session` with
+    no source attaches to the draft the page has open. Without the flag the process has
+    its own sessions.
+19. **MCP details.** Protocol revisions `2024-11-05`, `2025-03-26`, `2025-06-18`,
+    `2025-11-25`. `list_operations` returns an index by default and the schemas on request
+    (`group`, `names`, `detail: "full"`), because the full catalog is large; the resource
+    `payments-mogul://operations` is always the full catalog. A bad tool argument is a tool
+    result with `isError`, so a model can correct itself. No undo and no export over MCP.
+20. **No fee-document tools.** Handoff `100` owns them. The prompt `fee_from_document`
+    exists, as spec 101 criterion 8 requires, and says its tools may be absent.
+21. **Assistant.** No apply tool. `base_url` must be plain `http(s)://host[:port][/path]`.
+    Limits: 6 model rounds per message, 8 tool calls per round, 60 s per request. A key
+    shorter than 8 characters is treated as a placeholder for an endpoint that needs none
+    and is not masked in replies (`key_scrubbed: false`); a longer key that an endpoint
+    reflects is replaced by `[redacted]`.
+22. **The page.** The YAML pane is read-only while a session is open. A batch tray
+    collects operations into one preview; a refusal that names a companion offers to add
+    it. The page adopts the current session on reload.
+
+23. **Valid and not exportable.** A draft the loader accepts and the normalizer cannot
+    write (an integer too long to be written as digits) is `valid: true` and
+    `exportable: false`. `export_blockers` names the value with `EXPORT_VALUE_UNWRITABLE`.
+    That is an editor reason, not a validation code; no validation code was added.
+24. **The page is served at `GET /`**, with its assets under `/ui/`, as the viewer was.
+
+### Open points for the spec agent
+
+1. **Criterion 7 on the shipped worlds.** Every vendor there owns one product, so
+   `delete_product` with `remove_dependents` is refused by the last-product rule. The tests
+   first add a second product.
+2. **A second product on a shipped issuer** makes the world invalid
+   (`E_INVOICE_PARTY_PRODUCT_MISSING`), because a role names the vendor alone. The editor
+   previews it with the loader code and does not refuse.
+3. **`delete_pop` with `rebind`** is refused on every valid document, because no other
+   holder can take the Pop's opening row. Rule whether that delete should offer `rebind`.
+4. **Built-in container names.** `add_container` accepts `pop_cash` and
+   `mal_sink_container` as profile container names, as the loader does.
+5. **Banking the first Pop.** `bind_pop_custodian` leaves `E_POP_SETTLEMENT_INVALID` until
+   the rail's load debtor is switched. Only `kit_bank_pop` switches it.
+6. **Process close** (reading 2) and **"same process"** (reading 18): the spec sentences
+   could say what was built, or rule otherwise.
+7. **Spec 50 and the loader's codes.** The loader and the config models raise 123 codes;
+   43 are not in chapter `50`, and eleven are in no table: `E_GRACE_TICKS_INVALID`,
+   `E_INVOICE_CATEGORY_INVALID`, `E_OPENING_BALANCE_CURRENCY_INVALID`,
+   `E_ROUTING_COMPLETION_MODE_INVALID`, `E_SETTLEMENT_DEMAND_DRIVER_MISSING`,
+   `E_SETTLEMENT_DEMAND_TRIGGER_UNKNOWN`, `E_SYNC_LEG_VALUE_DATE_INVALID`, `E_YAML_PARSE`,
+   `W_ALL_LINKS_UNKNOWN`, `W_INTAKE_WINDOW_LOW`, `W_NO_PACING`. `explain_diagnostic` words
+   those from the loader's own message.
+8. **Kit-built worlds have no purchase settlement and no `Onboard` intent** (reading 14).
+   Rule whether a kit should author them.
+9. **Two SDK hosts.** Criterion 4 of spec 101 is shown with the official Python and
+   TypeScript SDK clients. Neither is a project dependency, so both tests skip where the
+   SDK is absent. No test starts a desktop host application.
+10. **Delivery order step 8** of spec 97 (local fee-document tools of chapter `99`) is not
+    part of this delivery, by the owner's instruction that fee-document parsers are
+    handoff `100`.
+
+### Limits that remain
+
+What the re-checks of the last fix round still showed, and what was never exercised.
+None of these changes a simulation outcome.
+
+Editor service:
+
+1. **Very large integers.** The viewer routes `/validate`, `/normalize` and `/analyze`
+   answer `500 internal_error` (a JSON body) on a YAML text with an integer of several
+   thousand digits. A JSON request body with such an integer is answered `400` by the
+   framework's parser. Inside a session such a value is shown as text and the draft is
+   valid and not exportable (reading 23).
+2. **Malformed drafts.** Analysis fails on some drafts whose ids are not text (a mapping
+   as a `product_id`). The failure is caught and logged; the draft stays open without a
+   graph. `/analyze` on `world: x` answers `500 internal_error`, as the viewer did before.
+3. **Maps left open in argument schemas:** `entity_roles`, `product_id_map`,
+   `coding_table`, a fee `filter`, the intent-id maps of kits. An unknown key there is
+   written and the loader judges it.
+4. **Whole-value writes replace a wrong-typed value** already in the draft
+   (`update_intent` destinations, `set_fee_claim_ref`, `bind_pop_custodian`). Writes that
+   add into a wrong-typed section are refused.
+5. **`money: 5` with opening rows** cannot be repaired by `set_money`; the author edits
+   the text and reopens it.
+6. **Id rules that are one-directional.** A new `penalty_fee_id` is checked against the
+   fee and demand ids of its profile, not against intent ids. `kit_prepaid_issuer` does
+   not check its spend and refund intent ids against contract ids of other profiles.
+7. **`rebind`** checks that the target exists and has the right kind. What the loader
+   then says about the rebound rows is in the preview's diagnostics.
+8. **`set_role_binding`** with a misnamed selector key is refused as `unknown_argument`;
+   the details no longer carry `E_PIPELINE_ROLE_SELECTOR_INVALID`.
+9. **A money fact of a Pop deleted later in the same batch** is listed under the Pop's
+   id. Only the `Load` fact says the entity was removed later.
+10. **Answers for display.** Two YAML keys that read the same (`1` and `"1"`) are shown as
+    `1` and `1 (2)`. Two very large integers that differ only in the middle read the same.
+11. **A refused export of an invalid draft** lists the loader's errors without `node_id`
+    and `field_path`; the session's own diagnostics carry them.
+12. **Cost.** Open, apply, undo and redo of a valid draft now run the normalizer once
+    each (about 50 ms more on the default world), so that `exportable` says what export
+    would do.
+13. **`diagnostic_targets.py`** reads private names of `inspect.py` and of the analyzer.
+
+MCP server:
+
+14. **Signals and a blocked exit.** After shutdown a `SIGTERM` or `SIGINT` ends the
+    process at once, and one that arrives while the autosave is written takes effect when
+    it is done. A signal that itself starts the shutdown does not end a process whose exit
+    waits for a thread (an assistant request in a slow name lookup, 25 s in the test
+    replay); a second signal does. With no signal such a process waits for the thread.
+15. **A signal held during the autosave ends the process with `os._exit(0)`**, also when
+    `main()` was called by embedding code, whose own handlers and exit hooks then do not
+    run.
+16. **`--with-ui` shutdown.** A request still running in the page's thread gets one
+    second. One that takes longer could be acknowledged and not be in the autosave draft.
+    The page's app runs with its lifespan off in this mode; the MCP process does the
+    autosave.
+17. **No desktop host application was started.** Criterion 4 of spec 101 is shown with
+    the two official SDK clients.
+
+Assistant:
+
+18. **No real model provider was called.** Every assistant test uses a local stand-in
+    endpoint.
+19. **A placeholder key of 8 or more characters that is also a word of the model's
+    text** (`operations`) is masked wherever it occurs, which breaks tool calls. A real
+    key does not collide.
+20. **A browser's password manager** may offer to save the key field. The page does not
+    store it.
+
+Page:
+
+21. **Selection after undo or redo of a rename** follows the new id only for a batch the
+    page confirmed itself. For another batch (one applied over MCP) the selection is
+    cleared.
+22. **Closing a session while neighbourhood focus is on** and opening a template again
+    leaves most nodes outside the pane until Fit view.
+23. **The viewer re-fits the view on every Analyze, Validate or Normalize**, also after a
+    hand zoom.
+24. **Clicking a profile supernode** selects it and expands the profile.
+25. **`export_blockers` is not shown before the Export click**; the refusal is.
+26. **A node hidden by Collapse** that the author had overlapped by hand with a dragged
+    node is moved to a free place when it comes back.
+27. **The page tests run against a mocked service.** The built page was checked against
+    a live service only in the browser pass above.
+
+---
+
 ## Web client review follow-ups and handoff 92 absorbed (handoff 93)
 
 **Handoff:** `docs/spec/93-web-client-handoff.md` §Review follow-ups (2026-12-28); spec 12
