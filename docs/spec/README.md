@@ -78,4 +78,4 @@ Specs in this folder define *what* to build; implementation should match these d
 | `93-web-client-handoff.md` | Web client TUI-parity handoff (ADR-0009; delivered and merged) |
 | `94-web-client-filters-handoff.md` | Web client filters, World layout and in-app links handoff (ADR-0009; delivered on `web-client`, not merged) |
 | `95-neighborhood-flows-handoff.md` | Neighborhood flow diagram handoff (ADR-0011; delivered on `web-client`, not merged) |
-| `96-web-gates-and-container-kinds-handoff.md` | Web gate labels and container kinds handoff (ADR-0009; ready) |
+| `96-web-gates-and-container-kinds-handoff.md` | Web gate labels and container kinds handoff (ADR-0009; delivered on `web-client`, not merged) |
