@@ -107,6 +107,10 @@ const FIXTURE_IDS = [
   'inv_c1',
   'p_other',
   'v_host',
+  // handoff 95 store tests
+  'p_ghost',
+  'MAL_OTHER',
+  'inv_late',
 ]
 
 const escape = (id: string) => id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
@@ -167,13 +171,26 @@ describe('criterion 16: no world id in client code', () => {
     expect(paths).toContain('src/components/IdLink.tsx')
     expect(paths).toContain('src/components/DetailPane.tsx')
     expect(paths).toContain('src/components/LogSection.tsx')
+    // Handoff 95: the neighborhood diagram builds every node, edge and stock
+    // from the snapshot and from event payloads (ADR-0011 decision 10).
+    expect(paths).toContain('src/flows.ts')
+    expect(paths).toContain('src/sections/Flows.tsx')
+    expect(paths).toContain('src/types.ts')
     expect(paths).toContain('src/index.css')
     expect(paths).toContain('index.html')
     expect(paths.some((p) => p.startsWith('src/components/'))).toBe(true)
     expect(paths.some((p) => p.startsWith('src/sections/'))).toBe(true)
     expect(paths.some(isTestFile)).toBe(false)
     // The text of each file is what is on disk, the stylesheet included.
-    for (const path of ['src/session/session.ts', 'src/App.tsx', 'src/index.css', 'index.html', 'src/filters.ts']) {
+    for (const path of [
+      'src/session/session.ts',
+      'src/App.tsx',
+      'src/index.css',
+      'index.html',
+      'src/filters.ts',
+      'src/flows.ts',
+      'src/sections/Flows.tsx',
+    ]) {
       expect(sources[path].trim().length).toBeGreaterThan(0)
     }
     expect(sources['src/session/session.ts']).toContain('export class Session')

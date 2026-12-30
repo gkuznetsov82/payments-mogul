@@ -36,8 +36,11 @@ export function defaultLayers(): Record<FlowLayer, boolean> {
   return { money: true, settlement: true, population: false, messages: false }
 }
 
+/** An integer from `HOPS_MIN` through `HOPS_MAX`: a fraction is cut off, a
+ *  value outside the range takes the nearer bound, and a value that is not a
+ *  number takes the default. */
 export function clampHops(value: number): number {
-  if (!Number.isFinite(value)) return HOPS_DEFAULT
+  if (typeof value !== 'number' || Number.isNaN(value)) return HOPS_DEFAULT
   return Math.min(HOPS_MAX, Math.max(HOPS_MIN, Math.trunc(value)))
 }
 
@@ -47,7 +50,7 @@ export interface FlowNode extends FlowNodeRef {
   /** Unique across kinds: a vendor and a product may carry the same id. */
   key: string
   label: string
-  /** A product's owning vendor. */
+  /** A product's owning vendor: the first in snapshot order that lists it. */
   vendorId?: string
 }
 
@@ -56,6 +59,8 @@ export interface FlowGraph {
   nodes: Map<string, FlowNode>
   /** Undirected structural edges. A pair joined by several rules has one edge. */
   adjacency: Map<string, Set<string>>
+  /** Per vendor key, the keys of the products that vendor owns: its hop-0 set. */
+  owned: Map<string, Set<string>>
 }
 
 export function nodeKey(kind: FlowNodeKind, id: string): string {
@@ -114,7 +119,8 @@ export function agentNodeKey(graph: FlowGraph, id: unknown): string | null {
 export function buildGraph(snapshot: Snapshot | null): FlowGraph {
   const nodes = new Map<string, FlowNode>()
   const adjacency = new Map<string, Set<string>>()
-  const graph: FlowGraph = { nodes, adjacency }
+  const owned = new Map<string, Set<string>>()
+  const graph: FlowGraph = { nodes, adjacency, owned }
   if (!snapshot) return graph
 
   const add = (kind: FlowNodeKind, id: string, label: unknown, vendorId?: string): string => {
@@ -136,9 +142,13 @@ export function buildGraph(snapshot: Snapshot | null): FlowGraph {
   for (const vendorId of Object.keys(vendors)) {
     const vendor = vendors[vendorId]
     const vendorKey = add('vendor', vendorId, vendor?.vendor_label)
+    const ownedHere = new Set<string>()
+    owned.set(vendorKey, ownedHere)
     const products = vendor?.products ?? {}
     for (const productId of Object.keys(products)) {
-      join(vendorKey, add('product', productId, products[productId]?.product_label, vendorId))
+      const productKey = add('product', productId, products[productId]?.product_label, vendorId)
+      ownedHere.add(productKey)
+      join(vendorKey, productKey)
     }
   }
   const pops = snapshot.pops ?? {}
@@ -225,12 +235,8 @@ export function neighborhood(graph: FlowGraph, focusRef: FlowNodeRef, hops: numb
   const focus = graph.nodes.get(nodeKey(focusRef.kind, focusRef.id))
   if (!focus) return null
   const distance = new Map<string, number>([[focus.key, 0]])
-  if (focus.kind === 'vendor') {
-    for (const key of graph.adjacency.get(focus.key) ?? []) {
-      const node = graph.nodes.get(key)
-      if (node?.kind === 'product' && node.vendorId === focus.id) distance.set(key, 0)
-    }
-  }
+  // A vendor's hop-0 set holds every product it owns, and no other product.
+  if (focus.kind === 'vendor') for (const key of graph.owned.get(focus.key) ?? []) distance.set(key, 0)
   let ring = [...distance.keys()]
   let reach = 0
   while (ring.length) {
@@ -247,17 +253,23 @@ export function neighborhood(graph: FlowGraph, focusRef: FlowNodeRef, hops: numb
     ring = next
   }
   const limit = clampHops(hops)
-  const order = [...graph.nodes.keys()]
-  const nodes: ShownNode[] = order
-    .filter((key) => (distance.get(key) ?? Infinity) <= limit)
-    .map((key) => ({ ...(graph.nodes.get(key) as FlowNode), distance: distance.get(key) as number }))
-    .sort((a, b) => a.distance - b.distance || order.indexOf(a.key) - order.indexOf(b.key))
+  // Position of each node in snapshot order, looked up, not searched for: the
+  // sort and the edge list stay linear in what is shown.
+  const position = new Map<string, number>()
+  const nodes: ShownNode[] = []
+  for (const node of graph.nodes.values()) {
+    position.set(node.key, position.size)
+    const at = distance.get(node.key)
+    if (at !== undefined && at <= limit) nodes.push({ ...node, distance: at })
+  }
+  const place = (key: string): number => position.get(key) as number
+  nodes.sort((a, b) => a.distance - b.distance || place(a.key) - place(b.key))
   const shown = new Set(nodes.map((node) => node.key))
   const edges: { a: string; b: string }[] = []
   for (const node of nodes) {
     for (const neighbor of graph.adjacency.get(node.key) ?? []) {
       // Each undirected edge once: from the end that comes first.
-      if (shown.has(neighbor) && order.indexOf(node.key) < order.indexOf(neighbor)) edges.push({ a: node.key, b: neighbor })
+      if (shown.has(neighbor) && place(node.key) < place(neighbor)) edges.push({ a: node.key, b: neighbor })
     }
   }
   return { focus, nodes, shown, edges, reach, complete: limit >= reach }
@@ -322,7 +334,11 @@ export function stocksOf(node: FlowNodeRef, snapshot: Snapshot | null): Stock[] 
   }
   if (node.kind === 'product') {
     const target: StockTarget = { kind: 'product', productId: node.id }
-    list<ContainerRow>(snapshot.containers).forEach((row, index) => {
+    // A product id that equals a Pop id is that Pop, and one that equals
+    // `mal_id` is `MAL` (spec 60 §Layers): a container row of such an id is
+    // not a stock of the product that shares it.
+    const namesParty = own(snapshot.pops, node.id) !== undefined || text(snapshot.mal?.mal_id) === node.id
+    list<ContainerRow>(namesParty ? [] : snapshot.containers).forEach((row, index) => {
       if (row?.product_id !== node.id || !present(row.current_balance)) return
       const tags = [text(row.container_ref) ?? '(container)', text(row.holder_id) ?? text(row.pop_id), text(row.claim_ref)]
       out.push({
@@ -333,11 +349,21 @@ export function stocksOf(node: FlowNodeRef, snapshot: Snapshot | null): Stock[] 
         target,
       })
     })
-    for (const vendor of Object.values(snapshot.vendors ?? {})) {
-      const product: ProductSnap | undefined = own(vendor?.products, node.id)
-      if (product && present(product.held_amount)) {
-        out.push({ key: 'held_amount', label: 'held', value: product.held_amount as Money | number, currency: null, target })
-      }
+    // One entry per snapshot product entry of that id. Two vendors listing the
+    // same product id share one node, so a second entry names its vendor.
+    let entries = 0
+    const vendors = snapshot.vendors ?? {}
+    for (const vendorId of Object.keys(vendors)) {
+      const product: ProductSnap | undefined = own(vendors[vendorId]?.products, node.id)
+      if (!product || !present(product.held_amount)) continue
+      entries += 1
+      out.push({
+        key: entries === 1 ? 'held_amount' : `held_amount:${vendorId}`,
+        label: entries === 1 ? 'held' : `held · ${vendorId}`,
+        value: product.held_amount as Money | number,
+        currency: null,
+        target,
+      })
     }
   }
   return out
@@ -378,15 +404,68 @@ function currencyOf(value: unknown): string | null {
   return value && typeof value === 'object' ? text((value as Money).currency) : null
 }
 
-function sumInto(edges: Map<string, FlowEdge>, edge: Omit<FlowEdge, 'count'>): void {
-  const key = [edge.from, edge.to, edge.currency ?? '', edge.intentId ?? ''].join('\u0000')
-  const held = edges.get(key)
-  if (held) {
-    held.amount += edge.amount
-    held.count += 1
-  } else {
-    edges.set(key, { ...edge, count: 1 })
+const PLAIN_DECIMAL = /^([+-]?)(\d+)(?:\.(\d+))?$/
+
+/**
+ * A sum of event amounts that is the decimal sum, not a running float: one
+ * tick may carry hundreds of amounts such as `"0.10"`, and adding those as
+ * floats leaves a figure that is not the sum of what the events say. Plain
+ * decimals are added as integers at the finest scale seen; a value written
+ * any other way (an exponent) is added as a float.
+ */
+class AmountSum {
+  private units = 0n
+  private scale = 0
+  private rest = 0
+
+  /** Adds the numeric part of a money object or a bare number. False, and
+   *  nothing added, when it has none. */
+  add(value: unknown): boolean {
+    const n = amountNumber(value)
+    if (n === null) return false
+    const raw = value !== null && typeof value === 'object' ? (value as Money).amount : value
+    const match = PLAIN_DECIMAL.exec(typeof raw === 'string' ? raw.trim() : String(raw))
+    if (!match) {
+      this.rest += n
+      return true
+    }
+    const fraction = match[3] ?? ''
+    if (fraction.length > this.scale) {
+      this.units *= 10n ** BigInt(fraction.length - this.scale)
+      this.scale = fraction.length
+    }
+    const units = BigInt(match[2] + fraction) * 10n ** BigInt(this.scale - fraction.length)
+    this.units += match[1] === '-' ? -units : units
+    return true
   }
+
+  value(): number {
+    if (this.units === 0n) return this.rest
+    const digits = (this.units < 0n ? -this.units : this.units).toString().padStart(this.scale + 1, '0')
+    const whole = digits.slice(0, digits.length - this.scale)
+    const decimal = Number(`${this.units < 0n ? '-' : ''}${whole}.${digits.slice(digits.length - this.scale) || '0'}`)
+    return decimal + this.rest
+  }
+}
+
+type EdgeSums = Map<string, { edge: FlowEdge; sum: AmountSum }>
+
+/** Adds one event to the edge of its two ends, currency and intent id. An
+ *  amount with no numeric part adds nothing to the figure; the event still
+ *  counts. */
+function sumInto(edges: EdgeSums, edge: Omit<FlowEdge, 'count' | 'amount'>, amount: unknown): void {
+  const key = [edge.from, edge.to, edge.currency ?? '', edge.intentId ?? ''].join('\u0000')
+  let held = edges.get(key)
+  if (!held) {
+    held = { edge: { ...edge, amount: 0, count: 0 }, sum: new AmountSum() }
+    edges.set(key, held)
+  }
+  held.sum.add(amount)
+  held.edge.count += 1
+}
+
+function summed(edges: EdgeSums): FlowEdge[] {
+  return [...edges.values()].map(({ edge, sum }) => ({ ...edge, amount: sum.value() }))
 }
 
 /**
@@ -415,30 +494,28 @@ export function tickFlows(graph: FlowGraph, shown: ReadonlySet<string>, tick: nu
   }
   const shownKey = (key: string | null): string | null => (key !== null && shown.has(key) ? key : null)
 
-  const money = new Map<string, FlowEdge>()
+  const money: EdgeSums = new Map()
   for (const data of ofTick(events.accounts, 'value_transfer_event')) {
     if (data.status === 'failed') continue
-    const amount = amountNumber(data.amount)
-    if (amount === null) continue
+    if (amountNumber(data.amount) === null) continue
     const from = shownKey(holderNodeKey(graph, data.source_holder_id)) ?? shownKey(productNodeKey(graph, data.source_product_id))
     const to =
       shownKey(holderNodeKey(graph, data.destination_holder_id)) ?? shownKey(productNodeKey(graph, data.destination_product_id))
     if (from === null || to === null || from === to) continue
-    sumInto(money, { layer: 'money', from, to, amount, currency: currencyOf(data.amount) })
+    sumInto(money, { layer: 'money', from, to, currency: currencyOf(data.amount) }, data.amount)
   }
 
-  const settlement = new Map<string, FlowEdge>()
+  const settlement: EdgeSums = new Map()
   for (const data of ofTick(events.books, 'settlement_resolution_event')) {
     if (data.final_status !== 'paid') continue
-    const amount = amountNumber(data.settled_amount)
-    if (amount === null) continue
+    if (amountNumber(data.settled_amount) === null) continue
     const from = shownKey(productNodeKey(graph, data.payer_product_id)) ?? shownKey(agentNodeKey(graph, data.debtor_agent_id))
     const to = shownKey(productNodeKey(graph, data.beneficiary_product_id)) ?? shownKey(agentNodeKey(graph, data.creditor_agent_id))
     if (from === null || to === null || from === to) continue
-    sumInto(settlement, { layer: 'settlement', from, to, amount, currency: currencyOf(data.settled_amount) })
+    sumInto(settlement, { layer: 'settlement', from, to, currency: currencyOf(data.settled_amount) }, data.settled_amount)
   }
 
-  const messages = new Map<string, FlowEdge>()
+  const messages: EdgeSums = new Map()
   for (const data of ofTick(events.pipeline, 'transaction_intent_event')) {
     // The engine's accepted states are `executed` and `pending`; a rejected
     // intent stays in Pipeline.
@@ -447,22 +524,26 @@ export function tickFlows(graph: FlowGraph, shown: ReadonlySet<string>, tick: nu
     const to = shownKey(productNodeKey(graph, data.destination_product_id))
     const intentId = text(data.intent_id)
     if (from === null || to === null || from === to || intentId === null) continue
-    sumInto(messages, { layer: 'messages', from, to, amount: amountNumber(data.amount) ?? 0, currency: currencyOf(data.amount), intentId })
+    sumInto(messages, { layer: 'messages', from, to, currency: currencyOf(data.amount), intentId }, data.amount)
   }
 
-  const absorbed = new Map<string, { amount: number; currency: string | null }>()
+  const absorbedSums = new Map<string, { sum: AmountSum; currency: string | null }>()
   for (const data of ofTick(events.logs, 'action_outcome')) {
     if (data.intent_kind !== 'Absorb') continue
     const pop = text(data.pop_id)
-    const amount = amountNumber(data.successful_total_amount)
-    if (pop === null || amount === null) continue
+    if (pop === null || amountNumber(data.successful_total_amount) === null) continue
     const key = nodeKey('pop', pop)
     if (!shown.has(key)) continue
-    const held = absorbed.get(key)
-    if (held) held.amount += amount
-    else absorbed.set(key, { amount, currency: currencyOf(data.successful_total_amount) })
+    let held = absorbedSums.get(key)
+    if (!held) {
+      held = { sum: new AmountSum(), currency: currencyOf(data.successful_total_amount) }
+      absorbedSums.set(key, held)
+    }
+    held.sum.add(data.successful_total_amount)
   }
-  return { money: [...money.values()], settlement: [...settlement.values()], messages: [...messages.values()], absorbed }
+  const absorbed = new Map<string, { amount: number; currency: string | null }>()
+  for (const [key, held] of absorbedSums) absorbed.set(key, { amount: held.sum.value(), currency: held.currency })
+  return { money: summed(money), settlement: summed(settlement), messages: summed(messages), absorbed }
 }
 
 /**

@@ -11,6 +11,10 @@
 //   - closed obligations, read from retained history (handoff 94);
 //   - view state: section, sub-tabs, scopes, filters, selections, and the
 //     in-app links that set them (spec 60 §In-app links);
+//   - the Flows view state (focus, hop count, layers) and the mark of the
+//     lowest tick whose events are held in full (handoff 95; spec 60
+//     §Neighborhood flows). Flow figures are not held here: the section sums
+//     the held lines of the snapshot's tick when it draws;
 //   - the commands, which only call the existing HTTP endpoints.
 //
 // It holds no vendor, product or Pop id: every id comes from the snapshot or
@@ -433,6 +437,16 @@ export class Session {
 
   private refreshInFlight: Promise<void> | null = null
   private refreshAgain = false
+
+  /**
+   * Flows section (handoff 95): the snapshot shown is of a tick whose events
+   * the lists may not hold yet. That is so between the snapshot read of a
+   * connect and its fill, and after a read made while the stream is live
+   * overtook the stream. While it is so, `flowsHeldFrom` is given out as
+   * null: the mark itself (`s.flowsHeldFrom`) is kept, because it is still
+   * true of the events applied so far.
+   */
+  private frameAhead = false
   /** Rises with each Live, so an Older answer that arrives after it is not placed. */
   private liveCount: Record<LogId, number> = { pipeline: 0, books: 0, accounts: 0, logs: 0 }
 
@@ -457,6 +471,7 @@ export class Session {
       for (const id of this.dirtyLogs) logs[id] = this.s.logs[id].slice()
       this.view = {
         ...this.s,
+        flowsHeldFrom: this.frameAhead ? null : this.s.flowsHeldFrom,
         logs,
         messages: this.dirtyMessages ? this.s.messages.slice() : this.view.messages,
       }
@@ -621,6 +636,7 @@ export class Session {
     // The layer toggles return to their defaults like every other selector.
     this.s.flows = { ...this.s.flows, layers: defaultLayers() }
     this.s.flowsHeldFrom = null
+    this.frameAhead = false
     this.s.snapshot = null
     this.s.lastTickSummary = null
     this.s.retainedFromTick = null
@@ -668,6 +684,13 @@ export class Session {
       )
     }
     const s = this.s
+    // Handoff 95: a snapshot from the stream follows every event of its tick.
+    // A read made while the stream is live can overtake the stream: it is of
+    // a later tick whose commit the stream has not delivered yet, so that
+    // tick's events are still arriving. Its flows are not held until the
+    // commit has been applied (`applyEnvelope`).
+    if (authoritative) this.frameAhead = false
+    else if (tick > s.tickId && (s.lastCommittedTick === null || tick > s.lastCommittedTick)) this.frameAhead = true
     s.snapshot = snap
     // A focus the snapshot no longer carries returns to the first vendor
     // (spec 60 §Neighborhood flows); the hop count stays.
@@ -855,6 +878,36 @@ export class Session {
     return applied
   }
 
+  /**
+   * Flows section (handoff 95). The fill or the join has just applied every
+   * record of the ticks from `fromTick` on that this client had not applied:
+   * those with a `seq` above `before`, the highest `seq` applied until then.
+   *
+   * - `before` is 0: nothing of this world had been applied, so every event
+   *   of those ticks is now held.
+   * - Otherwise the events up to `before` are the ones this client applied
+   *   itself, and they are whole only from the mark it held: a record with a
+   *   `seq` at or below `before` is skipped by the join, also when this
+   *   client never saw it (an earlier fill and join failed). The mark stays
+   *   where it was, or moves up to `fromTick`. With no mark, the first tick
+   *   that opens on the stream sets one.
+   */
+  private eventsHeld(fromTick: number, before: number): void {
+    const held = this.s.flowsHeldFrom
+    if (before === 0) this.s.flowsHeldFrom = fromTick
+    else if (held !== null) this.s.flowsHeldFrom = Math.max(held, fromTick)
+    this.frameAhead = false
+    this.changed()
+  }
+
+  /** Events may be missing from here on: no tick is held in full until one
+   *  has been seen from its start. */
+  private eventsNotHeld(): void {
+    this.s.flowsHeldFrom = null
+    this.frameAhead = false
+    this.changed()
+  }
+
   // ---- events
 
   /**
@@ -956,6 +1009,9 @@ export class Session {
           }
           s.intakeOpen = false
           if (typeof data.simulation_date === 'string' && data.simulation_date) s.simulationDate = data.simulation_date
+          // Every event of a tick precedes its commit on the stream: the
+          // events of the tick of a snapshot that overtook the stream are in.
+          if (payloadTick !== null && payloadTick >= s.tickId) this.frameAhead = false
         }
         if (payloadTick !== null) {
           if (s.lastCommittedTick === null || payloadTick >= s.lastCommittedTick) {
@@ -1222,6 +1278,9 @@ export class Session {
           }
         }
         this.applySnapshot(snap, true)
+        // The lists do not hold this snapshot's tick until the fill, or the
+        // join after a failed fill, has been applied.
+        this.frameAhead = true
         generation = this.s.worldGeneration
         const tick = this.s.tickId
         fromTick = Math.max(0, tick - this.s.historyTicks + 1)
@@ -1235,9 +1294,9 @@ export class Session {
           })
           if (page === null || epoch !== this.epoch) return
           this.noteRetention(page)
+          const before = this.maxAppliedSeq
           const applied = this.applyRecords(page.records)
-          // Every event of the ticks from `fromTick` on is now held.
-          this.s.flowsHeldFrom = fromTick
+          this.eventsHeld(fromTick, before)
           // Lines held from before a reconnect that are now outside the
           // window leave at once, not at the next commit.
           this.trimWindow(this.s.lastCommittedTick ?? tick)
@@ -1259,9 +1318,9 @@ export class Session {
             continue
           }
           this.notice(`history fill failed: ${errText(err)}; showing live events only`, 'alert')
-          // The events of the snapshot's tick are not held: the Flows section
-          // says so until one tick has been seen from its start.
-          this.s.flowsHeldFrom = null
+          // The events of the snapshot's tick are not held (`frameAhead`
+          // stays): the Flows section says so until the join has read them,
+          // or one tick has been seen from its start.
           break
         }
       }
@@ -1344,9 +1403,10 @@ export class Session {
     const gone = () => epoch !== this.epoch || this.es !== es
     for (let attempt = 0; ; attempt++) {
       try {
+        const before = this.maxAppliedSeq
         const page = await this.fetchHistory({
           fromTick,
-          afterSeq: this.maxAppliedSeq,
+          afterSeq: before,
           generation: this.s.worldGeneration,
           timeoutMs: timeout,
           // Exit or a stream lost during the join: no further page is asked for.
@@ -1355,6 +1415,7 @@ export class Session {
         if (page === null || gone()) return
         this.noteRetention(page)
         const applied = this.applyRecords(page.records)
+        this.eventsHeld(fromTick, before)
         // Spec 52 §Client use of history: a recorded event with a `seq` above
         // `last_event_seq` is not yet in that snapshot. When the fill or the
         // gap held such events, the snapshot read before them is stale, and
@@ -1371,7 +1432,7 @@ export class Session {
         if (!(err instanceof GenerationMismatch) || attempt >= 2) {
           this.notice(`history join failed: ${errText(err)}; continuing with the live stream`, 'alert')
           // Events between the fill and the stream may be missing.
-          this.s.flowsHeldFrom = null
+          this.eventsNotHeld()
           break
         }
         // Spec 52 §Client use of history: discard and read the snapshot
@@ -1386,10 +1447,14 @@ export class Session {
           const snap = await this.readSnapshot(timeout)
           if (gone()) return
           this.applySnapshot(snap, true)
+          // As in `runConnect`: not held until the next pass has read it.
+          this.frameAhead = true
           fromTick = Math.max(0, this.s.tickId - this.s.historyTicks + 1)
         } catch (inner) {
           if (gone()) return
           this.notice(`snapshot read failed: ${errText(inner)}`, 'alert')
+          // The join did not complete.
+          this.eventsNotHeld()
           break
         }
       }
@@ -2117,6 +2182,9 @@ export class Session {
   setFlowFocus(focus: FlowNodeRef): void {
     const held = this.s.flows.focus
     if (held !== null && held.kind === focus.kind && held.id === focus.id) return
+    // Only a node of the snapshot can be the focus: a stored focus is always
+    // in the snapshot it was last checked against (`applySnapshot`).
+    if (!focusInSnapshot(this.s.snapshot, focus)) return
     this.s.flows = { ...this.s.flows, focus: { kind: focus.kind, id: focus.id } }
     this.changed()
     this.flush()
@@ -2124,6 +2192,8 @@ export class Session {
 
   /** Set the hop count, kept within `0` through `8`. The focus stays. */
   setFlowHops(hops: number): void {
+    // A value that is no number changes nothing.
+    if (typeof hops !== 'number' || Number.isNaN(hops)) return
     const next = clampHops(hops)
     if (next === this.s.flows.hops) return
     this.s.flows = { ...this.s.flows, hops: next }
@@ -2148,6 +2218,8 @@ export class Session {
    * set to its `intent_id`.
    */
   openFlow(layer: 'money' | 'settlement' | 'messages', tick: number, opts: { product?: string; intentId?: string } = {}): void {
+    // A tick bound is a whole tick id; anything else is no flow of a tick.
+    if (!Number.isInteger(tick) || tick < 0) return
     const bound = String(tick)
     if (layer === 'money') {
       this.navigate({

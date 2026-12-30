@@ -2,7 +2,9 @@
 
 The browser UI of the simulation server (ADR-0009, handoff `93`). It is the
 primary operator surface: run controls, World, Pipeline, Books, Accounts,
-Obligations, Messages and Logs.
+Obligations, Messages and Logs, and Flows (ADR-0011, handoff `95`): a
+neighborhood diagram of the parties around one focus, within a hop count the
+operator changes while the view is open.
 
 ## Play
 
@@ -49,10 +51,12 @@ src/
   format.ts            counts, amounts, event lines, detail-pane text
   scope.ts             selector options built from the snapshot
   filters.ts           filter rules of every view; which detail-pane fields are links
-  nav.ts               sections (keys 1–7) and sub-tabs
+  flows.ts             the neighborhood graph, stocks and flows of the committed tick
+  nav.ts               sections (keys 1–8; 8 is Flows) and sub-tabs
   components/          run strip, lifecycle banner, selectable list, detail pane, windowed list,
                        filter bar, in-app link
-  sections/            World, Pipeline, Books, Accounts, Obligations, Messages, Logs
+  sections/            World, Pipeline, Books, Accounts, Obligations, Messages, Logs, Flows
+                       (sections/Flows.tsx: focus, hop control, layers, the diagram)
   test/harness.ts      mocked server and stream for tests
 ```
 
@@ -69,5 +73,8 @@ Rules the client keeps:
 - A filter hides rows. It sends no request and changes no total. Closed obligations are
   read from retained history; open ones come from the snapshot.
 - A link is in-app navigation resolved from the snapshot, never a new page.
+- The Flows diagram's stocks are the latest snapshot and its flows are the held events of
+  that snapshot's committed tick. Nothing is summed across ticks and no state between
+  ticks is drawn. Focus, hop count and layers are client state, never a command.
 - The client generates no economic intent. It sends only the control, gate and
   operator-action commands of spec `51`.

@@ -118,12 +118,17 @@ body {
   .flow-node[data-focus] {
     border: 2px solid var(--color-accent);
   }
+  /* An end of the line whose label box is under the pointer or has focus. */
+  .flow-node[data-end] {
+    outline: 1px solid var(--color-text);
+    outline-offset: 1px;
+  }
   .flow-node-head {
     border: 0;
-    border-bottom: 1px solid var(--color-border);
     background: none;
     color: var(--color-text);
-    padding: 4px 8px;
+    /* Two lines of 18px and the rule under them fill the 44px exactly. */
+    padding: 3px 8px 4px;
     height: 44px;
     flex: none;
     text-align: left;
@@ -132,6 +137,10 @@ body {
     overflow: hidden;
     text-overflow: ellipsis;
     cursor: pointer;
+  }
+  /* The rule under the head parts it from the stocks, when there are any. */
+  .flow-node-head:not(:last-child) {
+    border-bottom: 1px solid var(--color-border);
   }
   .flow-node-head[aria-pressed="true"] {
     color: var(--color-accent);
@@ -151,10 +160,15 @@ body {
   .flow-stock:hover {
     color: var(--color-accent);
   }
+  /* A long label gives way; the figure beside it is never cut. */
   .flow-stock-label {
+    min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     color: var(--color-muted);
+  }
+  .flow-stock-amount {
+    flex: none;
   }
   .flow-edge {
     fill: none;
@@ -174,6 +188,11 @@ body {
     stroke: var(--color-accent);
     stroke-dasharray: 2 4;
   }
+  /* The line of the label box under the pointer or with focus: wider, in its
+     own colour. */
+  .flow-edge[data-marked] {
+    stroke-width: 4;
+  }
   .flow-label {
     position: absolute;
     display: flex;
@@ -182,13 +201,24 @@ body {
     background: var(--color-bg);
     padding: 1px 4px;
   }
+  .flow-label:hover,
+  .flow-label:focus-within {
+    border-color: var(--color-text);
+  }
+  /* One flow of a label box, or one Population figure: one or two lines. */
   .flow-item {
+    display: flex;
+    flex-direction: column;
+    flex: none;
+    text-decoration: none;
+  }
+  .flow-line {
     height: 18px;
+    flex: none;
     line-height: 18px;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
-    text-decoration: none;
   }
   .flow-item-money {
     color: var(--color-text);
@@ -198,9 +228,6 @@ body {
   }
   .flow-item-messages {
     color: var(--color-accent);
-  }
-  .btn[aria-disabled="true"] {
-    cursor: not-allowed;
   }
   .select {
     border: 1px solid var(--color-border);
@@ -224,6 +251,15 @@ body {
   .row[aria-selected="true"] {
     background: var(--color-border);
   }
+}
+
+/* web.focus.ring inside the diagram: a node box clips what lies outside it,
+   and a label row touches the next one, so the ring is drawn inside the
+   control. Unlayered, like the ring itself, so that it applies. */
+.flow-node-head:focus-visible,
+.flow-stock:focus-visible,
+.flow-item:focus-visible {
+  outline-offset: -2px;
 }
 
 .tone-ok { color: var(--color-ok); }

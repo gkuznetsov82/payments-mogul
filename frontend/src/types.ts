@@ -216,7 +216,6 @@ export type FocusTarget =
   | 'accounts-balances'
   | 'world-agents'
   | 'world-pops'
-  | 'flows'
 
 /** A node of the neighborhood diagram (spec 60 §Neighborhood flows). */
 export type FlowNodeKind = 'vendor' | 'product' | 'pop' | 'mal'
@@ -342,9 +341,12 @@ export interface SessionState {
   flows: FlowsUi
   /**
    * The lowest tick whose events this client holds in full, as far as the
-   * fill and the stream go; null when it cannot say (a failed fill or join,
-   * until one tick has been seen from its start). The line cap is judged
-   * apart, per list.
+   * fill, the join and the stream go. Null when it cannot say: after a fill
+   * and a join that both failed, until one tick has been seen from its
+   * start; and while the snapshot is of a tick whose events are not in yet
+   * (between the snapshot read of a connect and its fill, and after a read
+   * that overtook the stream, until that tick's commit arrives). A held-tick
+   * mark, not an accumulator. The line cap is judged apart, per list.
    */
   flowsHeldFrom: number | null
   ui: UiState
