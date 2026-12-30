@@ -1,15 +1,15 @@
 import { memo, useEffect, useMemo, useRef } from 'react'
 import type { MouseEvent } from 'react'
 import { IdLink } from '../components/IdLink'
+import type { IdLinkKind } from '../components/IdLink'
 import { LogSection } from '../components/LogSection'
 import { ScopeSelect } from '../components/ScopeSelect'
 import { SubTabs } from '../components/SubTabs'
 import { fmtAmount, fmtCount } from '../format'
 import { backingCashTarget, containerStatement, describeContainer, rowKey } from '../containers'
 import type { ContainerDescription } from '../containers'
-import type { LinkKind } from '../filters'
 import { SUBTABS } from '../nav'
-import { SCOPE_ALL, productIds, productVendor, resolveScope } from '../scope'
+import { SCOPE_ALL, productIds, resolveScope } from '../scope'
 import { useScope } from '../useScope'
 import type { Option } from '../scope'
 import { useSession, useSessionState } from '../session/context'
@@ -113,21 +113,21 @@ function Figure({
 /** One piece of a kind statement: plain text, the kind word, or an id that is a link. */
 interface StatementPart {
   text: string
-  role?: 'word' | LinkKind
+  role?: 'word' | IdLinkKind
 }
 
 /**
  * The statement of a row (`containerStatement`), cut where its kind word and
  * its ids sit, so the text shown is that statement and nothing else (spec 60
  * §Container kinds). The holder of a claim or of an instrument balance may be
- * a Pop or a product, so the caller says which (`holderRole`); the Pop of
- * cash in hand is a party; every other id is the product the row is kept on.
+ * a Pop or a product, so it is a `holder` link, as is the Pop of cash in
+ * hand; every other id is the product the row is kept on.
  * An id that is not where the statement is expected to carry it stays plain
  * text.
  */
-function statementParts(d: ContainerDescription, holderRole: LinkKind): StatementPart[] {
+function statementParts(d: ContainerDescription): StatementPart[] {
   const statement = containerStatement(d)
-  const marks: { start: number; end: number; role: 'word' | LinkKind }[] = []
+  const marks: { start: number; end: number; role: 'word' | IdLinkKind }[] = []
   if (!statement.startsWith(d.word)) return [{ text: statement }]
   marks.push({ start: 0, end: d.word.length, role: 'word' })
 
@@ -135,7 +135,9 @@ function statementParts(d: ContainerDescription, holderRole: LinkKind): Statemen
   const lead = held || d.kind === 'cash_in_hand' ? d.holderId : d.productId
   const head = `${d.word} of `
   if (lead !== null && statement.startsWith(head + lead)) {
-    const role: LinkKind = held ? holderRole : d.kind === 'cash_in_hand' ? 'party' : 'product'
+    // The holder of a claim or instrument balance, and the Pop of cash in
+    // hand, resolve as a holder: a Pop first, then a product (`openHolder`).
+    const role: IdLinkKind = held || d.kind === 'cash_in_hand' ? 'holder' : 'product'
     marks.push({ start: head.length, end: head.length + lead.length, role })
   }
   if (held && d.productId !== null && statement.endsWith(`, held at ${d.productId}`)) {
@@ -154,24 +156,8 @@ function statementParts(d: ContainerDescription, holderRole: LinkKind): Statemen
   return parts
 }
 
-/**
- * Where the holder of a claim or of an instrument balance leads (spec 60
- * §Container kinds): a Pop of the snapshot opens that Pop's World view; a
- * product of a vendor opens Agents with that product selected, also when a
- * vendor carries the same id as the product. An id the snapshot carries as
- * neither is left to the session, which resolves it or says it is not there.
- */
-function holderRoleOf(snapshot: Snapshot | null, holderId: string | null): LinkKind {
-  if (holderId === null) return 'any'
-  const pops = snapshot?.pops
-  if (pops != null && Object.prototype.hasOwnProperty.call(pops, holderId)) return 'party'
-  return productVendor(snapshot, holderId) !== null ? 'product' : 'any'
-}
-
 interface KindLineProps {
   d: ContainerDescription
-  /** How the holder id resolves: see `holderRoleOf`. */
-  holderRole: LinkKind
   marked: boolean
   /** Opens the cash row that backs the claim; absent when the row offers none. */
   onBackingCash?: () => void
@@ -186,7 +172,7 @@ interface KindLineProps {
  * A click on a link stops at the link (`IdLink` does the same), so it does
  * not also reach the row and open Movements.
  */
-function KindLine({ d, holderRole, marked, onBackingCash }: KindLineProps) {
+function KindLine({ d, marked, onBackingCash }: KindLineProps) {
   return (
     <div className="tone-muted px-1 pt-1" data-testid="container-kind" data-kind={d.kind}>
       {marked && (
@@ -195,7 +181,7 @@ function KindLine({ d, holderRole, marked, onBackingCash }: KindLineProps) {
         </span>
       )}
       <span data-testid="container-statement">
-        {statementParts(d, holderRole).map((part, index) =>
+        {statementParts(d).map((part, index) =>
           part.role === 'word' ? (
             <span key={index} className="tone-text font-bold" data-testid="container-kind-word">
               {part.text}
@@ -270,7 +256,6 @@ interface ItemProps {
 function ContainerItem({ row, snapshot, dp, scopedPop, popScope, marked }: ItemProps) {
   const session = useSession()
   const kind = useMemo(() => describeContainer(row, snapshot), [row, snapshot])
-  const holderRole = useMemo(() => holderRoleOf(snapshot, kind.holderId), [snapshot, kind])
   const currency = text(row.currency)
   const amount = (value: unknown) => fmtAmount(value, dp, currency)
   const movement = [
@@ -344,7 +329,7 @@ function ContainerItem({ row, snapshot, dp, scopedPop, popScope, marked }: ItemP
       aria-current={marked ? 'true' : undefined}
       onClick={linked ? openMovements : undefined}
     >
-      <KindLine d={kind} holderRole={holderRole} marked={marked} onBackingCash={openBackingCash} />
+      <KindLine d={kind} marked={marked} onBackingCash={openBackingCash} />
       {linked ? (
         <button
           type="button"

@@ -55,14 +55,15 @@ export function Block({ title, label, selected, className, children }: BlockProp
       aria-label={name}
       className={`panel flex flex-col gap-1 p-2${selected ? ' border-accent' : ''}${className ? ` ${className}` : ''}`}
     >
-      <h3 className="m-0 font-bold">{title}</h3>
+      {/* An id of any length wraps inside its panel instead of running past it. */}
+      <h3 className="m-0 font-bold [overflow-wrap:anywhere]">{title}</h3>
       {children}
     </section>
   )
 }
 
 export function Fields({ children }: { children: ReactNode }) {
-  return <dl className="m-0 flex flex-wrap gap-x-4 gap-y-1">{children}</dl>
+  return <dl className="m-0 flex flex-wrap gap-x-4 gap-y-1 [overflow-wrap:anywhere]">{children}</dl>
 }
 
 interface FieldProps {

@@ -2164,7 +2164,15 @@ export class Session {
    * says so.
    */
   openHolder(id: string): boolean {
-    return partyKind(this.s.snapshot, id) === 'pop' ? this.openParty(id) : this.openProduct(id)
+    // The Pop map is read directly: `openParty` resolves a vendor before a
+    // Pop, and a holder that is a Pop opens that Pop also when a vendor
+    // carries the same id.
+    const pops = this.s.snapshot?.pops
+    if (pops != null && Object.prototype.hasOwnProperty.call(pops, id)) {
+      this.navigate({ section: 'world', subtab: { world: 'pops' }, scope: { worldPop: id }, focus: 'world-pops' })
+      return true
+    }
+    return this.openProduct(id)
   }
 
   /** Books / Movements with the given filters; every other filter is `All`. */

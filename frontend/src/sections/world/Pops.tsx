@@ -108,7 +108,7 @@ function PopView({ popId, pop, snapshot }: { popId: string; pop: PopSnap; snapsh
           const instrument = idOf(link.product_id)
           return (
             <section key={`${linkName(link)}#${index}`} aria-label={`Link ${linkName(link)}`}>
-              <div className="font-bold">
+              <div className="font-bold [overflow-wrap:anywhere]">
                 → <VendorProductLinks vendorId={idOf(link.vendor_id)} productId={instrument} />
               </div>
               <Fields>
@@ -140,7 +140,7 @@ function PopView({ popId, pop, snapshot }: { popId: string; pop: PopSnap; snapsh
           {channelLinks.length === 0 && <Note>(no channel links)</Note>}
           {channelLinks.map((link, index) => (
             <section key={`${linkName(link)}#${index}`} aria-label={`Channel ${linkName(link)}`}>
-              <div className="font-bold">
+              <div className="font-bold [overflow-wrap:anywhere]">
                 → <VendorProductLinks vendorId={idOf(link.vendor_id)} productId={idOf(link.product_id)} />
               </div>
               <Fields>

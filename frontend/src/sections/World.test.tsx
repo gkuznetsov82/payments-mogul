@@ -1132,6 +1132,147 @@ describe('World / Agents gate panel', () => {
     session.stop()
   })
 
+  // Spec 60 §Gate actions: the group names the selected counterparty, the
+  // disabled-counterparty list stays, and the product label and id are in the
+  // panel title. Ids are the world's own, of any length, with no space to
+  // break at: they wrap inside the panel instead of running past its border.
+  describe('ids of any length', () => {
+    // No space, no hyphen: nothing a browser would break at by itself.
+    const LONG_POP = 'pop_households_of_the_northern_metropolitan_region_segment_a'
+    const LONG_PRODUCT = 'prod_prepaid_card_for_the_northern_metropolitan_region_'
+    const LONG_HEADING = `Long Card (${LONG_PRODUCT})`
+    const WRAP = '[overflow-wrap:anywhere]'
+    /** Classes that would cut the text or keep it on one line. */
+    const CUTS = /(^|\s)(truncate|text-ellipsis|line-clamp-\S+|whitespace-nowrap|overflow-hidden|overflow-x-hidden)(\s|$)/
+
+    /** `disabled`: the product's `disabled_counterparties`; null when the snapshot carries no such list. */
+    function longWorld(disabled: string[] | null = [LONG_POP, 'pop_a']): Snapshot {
+      const snapshot = makeSnapshot()
+      snapshot.vendors!.v_issuer.products![LONG_PRODUCT] = {
+        product_id: LONG_PRODUCT,
+        product_label: 'Long Card',
+        product_class: 'RetailPayment-Card-Prepaid',
+        accepting_onboard: true,
+        accepting_transact: true,
+        ...(disabled === null ? {} : { disabled_counterparties: disabled }),
+      }
+      snapshot.pops![LONG_POP] = { pop_id: LONG_POP, pop_label: 'Long Pop', pop_count: 10 }
+      return snapshot
+    }
+
+    async function openLong(snapshot: Snapshot = longWorld()) {
+      const mounted = await mount(snapshot)
+      await openTab(mounted.user, 'Agents')
+      await pick(mounted.user, LONG_HEADING)
+      await mounted.user.selectOptions(select('Counterparty'), LONG_POP)
+      await settle()
+      return mounted
+    }
+
+    /** Nothing from the element up to the gate panel cuts or pins its text. */
+    function expectNotCut(el: HTMLElement, within_: HTMLElement) {
+      for (let at: HTMLElement | null = el; at !== null && at !== within_.parentElement; at = at.parentElement) {
+        expect(at.className, at.tagName).not.toMatch(CUTS)
+        expect(at.style.whiteSpace).toBe('')
+        expect(at.style.overflow).toBe('')
+      }
+      expect(within_.contains(el)).toBe(true)
+    }
+
+    it('is what the fixture says: about 60 and 55 characters with no break opportunity', () => {
+      expect(LONG_POP).toHaveLength(60)
+      expect(LONG_PRODUCT).toHaveLength(55)
+      for (const id of [LONG_POP, LONG_PRODUCT]) expect(id).toMatch(/^[a-z0-9_]+$/)
+    })
+
+    it('wraps the panel title, the counterparty statement and the disabled-counterparty list inside the gate panel', async () => {
+      const { session } = await openLong()
+      const gatePanel = block(`Gate panel ${LONG_PRODUCT}`)
+
+      // The panel title: the product label and the whole id, in a heading that wraps.
+      const title = within(gatePanel).getByRole('heading', { level: 3 })
+      expect(title.textContent).toBe(`Gates · Long Card (${LONG_PRODUCT})`)
+      expect(title).toHaveClass(WRAP)
+      expectNotCut(title, gatePanel)
+
+      // The statement: `transactions with <id>` and the state, the id a party link.
+      const oneParty = gateGroup(ONE_PARTY)
+      expect(partyGate(LONG_POP)).toBe('disabled')
+      const links = partyLinks(oneParty, LONG_POP)
+      expect(links).toHaveLength(2)
+      const [named, listed] = links
+      expect(named.closest('dt')?.textContent).toBe(`transactions with ${LONG_POP}`)
+      expect(named.textContent).toBe(LONG_POP)
+      expect(named.closest('dl')).toHaveClass(WRAP)
+      expect(named.closest('dl')).toHaveClass('flex-wrap')
+      expectNotCut(named, gatePanel)
+
+      // The list: every id in full, each a party link, in a list that wraps.
+      expect(field(oneParty, 'tx disabled for')).toBe(`${LONG_POP}, pop_a`)
+      expect(listed.closest('dd')?.textContent).toBe(`${LONG_POP}, pop_a`)
+      expect(listed.textContent).toBe(LONG_POP)
+      expect(listed.closest('dl')).toHaveClass(WRAP)
+      expect(listed.closest('dl')).not.toBe(named.closest('dl'))
+      expectNotCut(listed, gatePanel)
+      // The link is the `.link` button: it takes its wrapping from the list.
+      for (const el of links) {
+        expect(el).toHaveClass('link')
+        expect(el.getAttribute('title')).toBeNull()
+      }
+
+      // Every list of fields and every heading of the panel wraps, and so do
+      // the two buttons that name the counterparty.
+      const lists = [...gatePanel.querySelectorAll('dl')]
+      expect(lists.length).toBeGreaterThanOrEqual(4)
+      for (const dl of lists) expect(dl).toHaveClass(WRAP)
+      for (const name of [disableFor(LONG_POP), enableFor(LONG_POP)]) {
+        expect(gate(name)).toHaveClass(WRAP, 'whitespace-normal', 'max-w-full')
+        expect(gate(name).textContent).toBe(name)
+      }
+      session.stop()
+    })
+
+    it('wraps the same ids in the product row beside the panel', async () => {
+      const { session } = await openLong()
+      const product = block(`Product ${LONG_PRODUCT}`)
+      // The heading button of the product names it in full and wraps.
+      expect(within(product).getByRole('heading', { level: 3 })).toHaveClass(WRAP)
+      expect(gate(LONG_HEADING).textContent).toBe(LONG_HEADING)
+      // Its disabled-counterparty list is the same field in the same list.
+      const [listed] = partyLinks(product, LONG_POP)
+      expect(listed.textContent).toBe(LONG_POP)
+      expect(listed.closest('dl')).toHaveClass(WRAP)
+      expect(field(product, 'tx disabled for')).toBe(`${LONG_POP}, pop_a`)
+      expectNotCut(listed, product)
+      session.stop()
+    })
+
+    it('wraps the statement of an allowed counterparty', async () => {
+      // Allowed: the list does not name the selected counterparty.
+      const { session } = await openLong(longWorld(['pop_a']))
+      const oneParty = gateGroup(ONE_PARTY)
+      expect(partyGate(LONG_POP)).toBe('allowed')
+      const links = partyLinks(oneParty, LONG_POP)
+      expect(links).toHaveLength(1)
+      expect(links[0].textContent).toBe(LONG_POP)
+      expect(links[0].closest('dl')).toHaveClass(WRAP)
+      expectNotCut(links[0], block(`Gate panel ${LONG_PRODUCT}`))
+      session.stop()
+    })
+
+    it('wraps the counterparty named with no state, when the snapshot carries no disabled-counterparty list', async () => {
+      const { session } = await openLong(longWorld(null))
+      const oneParty = gateGroup(ONE_PARTY)
+      expect(partyGate(LONG_POP)).toBeNull()
+      expect(field(oneParty, 'counterparty')).toBe(LONG_POP)
+      const links = partyLinks(oneParty, LONG_POP)
+      expect(links).toHaveLength(1)
+      expect(links[0].closest('dl')).toHaveClass(WRAP)
+      expectNotCut(links[0], block(`Gate panel ${LONG_PRODUCT}`))
+      session.stop()
+    })
+  })
+
   it('has two groups, each named by its heading, and every button names its scope', async () => {
     // Handoff 96 criteria 1 and 2. Spec 60 §Gate actions: a product-wide close
     // and a counterparty disable are never shown as the same kind of control.
@@ -2562,17 +2703,20 @@ describe('World / Pops links to Accounts / Balances', () => {
       accountsRow: rowKey(rowB),
     })
 
-    // The other instrument of the same Pop has no row of this Pop: Balances
-    // opens on that instrument and that Pop, and no row is named.
+    // The other instrument of the same Pop has no row of this Pop (its row
+    // there is the first Pop's): there is no row to open, so the figure is
+    // plain text and nothing of that instrument is a Balances link.
     await backToPops(session, user)
-    await user.click(
-      within(block('Link v_issuer/p_card')).getByRole('button', {
-        name: `balance 0.00 USD: open this Pop's balance on p_card ${IN_BALANCES}`,
-      }),
-    )
+    const other = block('Link v_issuer/p_card')
+    expect(field(other, 'balance')).toBe('0.00 USD')
+    expect(within(other).queryByRole('button', { name: /^balance/ })).toBeNull()
+    expect(other.querySelector('[data-link-kind="balances"]')).toBeNull()
+    // The same instrument is a link for the Pop that has a row on it.
+    await user.selectOptions(select('Pop'), 'pop_a')
     await settle()
-    expect(session.getState().ui.scope.accountsProduct).toBe('p_card')
-    expect(session.getState().ui.scope.accountsRow).toBeUndefined()
+    expect(within(block('Link v_issuer/p_card')).getByRole('button', { name: BALANCE_LINK })).toBeInTheDocument()
+    await user.selectOptions(select('Pop'), 'pop_b')
+    await settle()
 
     // Cash in hand of the second Pop is that Pop's own row.
     await backToPops(session, user)
@@ -2610,6 +2754,160 @@ describe('World / Pops links to Accounts / Balances', () => {
     const dd = within(head).getByText('cash in hand', { selector: 'dt' }).parentElement?.querySelector('dd')
     expect(dd?.querySelector('button')).toBeNull()
     expect(within(head).getByRole('button', { name: CLAIM_LINK })).toBeInTheDocument()
+    session.stop()
+  })
+
+  // An instrument with no balance container keeps no row for the Pop (the
+  // shape of the shipped config with no pipeline: the link carries
+  // `instrument_balance` 0 and `containers[]` has no row of that product).
+  // There is no row to open, so the figure is text, like cash in hand with no
+  // row and bank claim with no custodian.
+
+  /** The `dd` of the balance figure of the instrument link of `p_card`. */
+  const balanceCell = () =>
+    within(block('Link v_issuer/p_card')).getByText('balance', { selector: 'dt' }).parentElement!.querySelector('dd') as HTMLElement
+
+  function expectBalanceText(figure: string) {
+    const row = block('Link v_issuer/p_card')
+    expect(field(row, 'balance')).toBe(figure)
+    const dd = balanceCell()
+    // Plain text: the figure and nothing else, no button and no link.
+    expect(dd.textContent).toBe(figure)
+    expect(dd.childElementCount).toBe(0)
+    expect(within(row).queryByRole('button', { name: /^balance/ })).toBeNull()
+    expect(row.querySelector('[data-link-kind="balances"]')).toBeNull()
+    expect(row.querySelector('a')).toBeNull()
+  }
+
+  function expectBalanceLink(figure: string): HTMLElement {
+    const row = block('Link v_issuer/p_card')
+    expect(field(row, 'balance')).toBe(figure)
+    const el = within(row).getByRole('button', { name: `balance ${figure}: open this Pop's balance on p_card ${IN_BALANCES}` })
+    expect(el).toHaveClass('link')
+    expect(el).toHaveAttribute('data-link-kind', 'balances')
+    expect(el.textContent).toBe(figure)
+    expect(balanceCell().textContent).toBe(figure)
+    return el
+  }
+
+  /** The harness world as a world with no balance container: the Pop holds
+   *  cash in hand, the link carries a zero balance as a bare number, and
+   *  `containers[]` has the `MAL` sink and the Pop's cash only. */
+  function noBalanceContainerWorld(): Snapshot {
+    const snapshot = makeSnapshot()
+    const pop = snapshot.pops!.pop_a
+    snapshot.pops!.pop_a = {
+      ...pop,
+      cash_in_hand: money('760000.00'),
+      product_links: [{ ...pop.product_links![0], instrument_balance: 0, available_balance: 0, held_amount: 0 }],
+    }
+    snapshot.containers = [
+      { agent_id: 'MAL_X', product_id: 'MAL_X', container_ref: 'mal_sink_container', pop_id: null, holder_id: null, claim_ref: null, path: '[Sink][MAL_X]', currency: 'USD', is_sink: true, current_balance: 0 },
+      { ...POP_CASH, holder_id: null, claim_ref: null, is_sink: false },
+    ]
+    return snapshot
+  }
+
+  it('shows an instrument balance as plain text when the instrument keeps no row for the Pop', async () => {
+    const { session } = await openPops(noBalanceContainerWorld())
+    expectBalanceText('0.00 USD')
+    // The other figures of the link read as they did.
+    const row = block('Link v_issuer/p_card')
+    expect(field(row, 'available')).toBe('0.00 USD')
+    expect(field(row, 'held')).toBe('0.00 USD')
+    // The vendor and the product of the link are still links, and cash in
+    // hand still opens its row: it has one.
+    expect(link(row, 'v_issuer')).toBeInTheDocument()
+    expect(link(row, 'p_card')).toBeInTheDocument()
+    expect(within(block('Pop pop_a')).getByRole('button', { name: CASH_LINK })).toBeInTheDocument()
+    // The only Balances link on the page is that one.
+    expect(main().querySelectorAll('[data-link-kind="balances"]')).toHaveLength(1)
+    session.stop()
+  })
+
+  it('reads the same as text and as a link, and becomes a link when the row is in the snapshot', async () => {
+    const { session, es, user } = await openPops(noBalanceContainerWorld())
+    expectBalanceText('0.00 USD')
+
+    // The same world with a balance container: the Pop's row is there, at zero.
+    const balanceRow: ContainerRow = {
+      agent_id: 'v_issuer',
+      product_id: 'p_card',
+      container_ref: 'customer_funds',
+      pop_id: 'pop_a',
+      holder_id: 'pop_a',
+      claim_ref: null,
+      path: '[Container][p_card][Customer][pop_a]',
+      currency: 'USD',
+      is_sink: false,
+      current_balance: 0,
+    }
+    const withRow = noBalanceContainerWorld()
+    withRow.tick_id = 6
+    withRow.last_event_seq = 1
+    withRow.containers = [...withRow.containers!, balanceRow]
+    es.emit({ event: 'state_snapshot', data: withRow, seq: 2 })
+    await settle()
+    const el = expectBalanceLink('0.00 USD')
+    await user.click(el)
+    await settle()
+    expect(session.getState().ui.section).toBe('accounts')
+    expect(session.getState().ui.subtab.accounts).toBe('balances')
+    expect(session.getState().ui.scope).toMatchObject({ accountsProduct: 'p_card', accountsPop: 'pop_a', accountsRow: rowKey(balanceRow) })
+
+    // The row leaves the snapshot again: the figure is text again.
+    await backToPops(session, user)
+    const without = noBalanceContainerWorld()
+    without.tick_id = 7
+    without.last_event_seq = 2
+    es.emit({ event: 'state_snapshot', data: without, seq: 3 })
+    await settle()
+    expectBalanceText('0.00 USD')
+    session.stop()
+  })
+
+  it('counts only a balance row of that Pop on that instrument as the row to open', async () => {
+    // Rows that are not the Pop's balance there: the issuer's own cash, the
+    // balance of another holder, this Pop's claim on the product, and this
+    // Pop's balance on another product.
+    const snapshot = noBalanceContainerWorld()
+    const rowOn = (product: string, ref: string, extra: Partial<ContainerRow>): ContainerRow => ({
+      agent_id: 'v_issuer',
+      product_id: product,
+      container_ref: ref,
+      pop_id: null,
+      holder_id: null,
+      claim_ref: null,
+      path: `[Container][${product}][${ref}]`,
+      currency: 'USD',
+      is_sink: false,
+      current_balance: 5,
+      ...extra,
+    })
+    snapshot.containers = [
+      ...snapshot.containers!,
+      rowOn('p_card', 'customer_funds_cash_container', {}),
+      rowOn('p_card', 'customer_funds', { pop_id: 'pop_z', holder_id: 'pop_z' }),
+      rowOn('p_card', 'deposits', { pop_id: 'pop_a', holder_id: 'pop_a', claim_ref: 'savings' }),
+      rowOn('p_scheme', 'customer_funds', { pop_id: 'pop_a', holder_id: 'pop_a' }),
+    ]
+    const { session } = await openPops(snapshot)
+    expectBalanceText('0.00 USD')
+    session.stop()
+  })
+
+  it('shows a figure the link carries as text also when it is not zero and no row answers it', async () => {
+    // The harness link carries 9,000.00; the world below has no row for it.
+    const snapshot = makeSnapshot()
+    snapshot.containers = snapshot.containers!.filter((row) => !(row.product_id === 'p_card' && row.pop_id === 'pop_a'))
+    const { session } = await openPops(snapshot)
+    expectBalanceText('9,000.00 USD')
+    session.stop()
+  })
+
+  it('keeps the balance a link in the harness world, where the row is present', async () => {
+    const { session } = await openPops(makeSnapshot())
+    expectBalanceLink('9,000.00 USD')
     session.stop()
   })
 

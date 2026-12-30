@@ -787,23 +787,55 @@ describe('instrumentBalanceTarget (spec 60: Balances on that instrument with the
     expect(kindOf(ROWS.balanceA)).toBe('instrument_balance')
   })
 
-  it('an instrument with no balance row of that Pop is still the target, with no row named', () => {
-    const target = instrumentBalanceTarget(world({ containers: [ROWS.balanceB, ROWS.issuerCash] }), 'pop_a', 'p_card')
-    expect(target).toEqual({ productId: 'p_card', popId: 'pop_a' })
-    expect(target.row).toBeUndefined()
-    expect(instrumentBalanceTarget(null, 'pop_a', 'p_card')).toEqual({ productId: 'p_card', popId: 'pop_a' })
-    expect(instrumentBalanceTarget(world(), 'pop_a', 'p_unlisted')).toEqual({ productId: 'p_unlisted', popId: 'pop_a' })
+  it('is null when the Pop has no balance row on the instrument: there is no row to open', () => {
+    // Another Pop's balance row and the issuer's cash are no row of that Pop.
+    expect(instrumentBalanceTarget(world({ containers: [ROWS.balanceB, ROWS.issuerCash] }), 'pop_a', 'p_card')).toBeNull()
+    // The same world still answers for the Pop that has a row there.
+    expect(instrumentBalanceTarget(world({ containers: [ROWS.balanceB, ROWS.issuerCash] }), 'pop_b', 'p_card')).toEqual({
+      productId: 'p_card',
+      popId: 'pop_b',
+      row: rowKey(ROWS.balanceB),
+    })
+    // No snapshot, a snapshot with no containers, a product no row names.
+    expect(instrumentBalanceTarget(null, 'pop_a', 'p_card')).toBeNull()
+    expect(instrumentBalanceTarget(world({ containers: [] }), 'pop_a', 'p_card')).toBeNull()
+    expect(instrumentBalanceTarget(world({ containers: undefined }), 'pop_a', 'p_card')).toBeNull()
+    expect(instrumentBalanceTarget(world(), 'pop_a', 'p_unlisted')).toBeNull()
+    // A Pop no row names, and an id every object has.
+    expect(instrumentBalanceTarget(world(), 'pop_gone', 'p_card')).toBeNull()
+    for (const key of ['constructor', 'toString', '__proto__']) {
+      expect(instrumentBalanceTarget(world(), key, 'p_card')).toBeNull()
+      expect(instrumentBalanceTarget(world(), 'pop_a', key)).toBeNull()
+    }
+  })
+
+  it('a row with no holder, or of that Pop on another product, is not its balance row there', () => {
+    // The prototype_v0 shape: the instrument has no balance container, so the
+    // snapshot carries no holder row of it; the Pop's own cash is another product.
+    const noBalanceContainer = world({ containers: [ROWS.popCash, ROWS.issuerCash, row('p_card', 'customer_funds')] })
+    expect(instrumentBalanceTarget(noBalanceContainer, 'pop_a', 'p_card')).toBeNull()
+    // The Pop's balance on another instrument does not answer for this one.
+    const elsewhere = world({ containers: [row('p_other', 'customer_funds', { holder_id: 'pop_a', pop_id: 'pop_a' })] })
+    expect(instrumentBalanceTarget(elsewhere, 'pop_a', 'p_card')).toBeNull()
+    expect(instrumentBalanceTarget(elsewhere, 'pop_a', 'p_other')?.productId).toBe('p_other')
   })
 
   it('with two balance rows of that Pop on the instrument no row is named', () => {
     const second = row('p_card', 'second_balance', { holder_id: 'pop_a', pop_id: 'pop_a' })
-    expect(instrumentBalanceTarget(world({ containers: [ROWS.balanceA, second] }), 'pop_a', 'p_card').row).toBeUndefined()
+    const target = instrumentBalanceTarget(world({ containers: [ROWS.balanceA, second] }), 'pop_a', 'p_card')
+    expect(target).toEqual({ productId: 'p_card', popId: 'pop_a' })
+    expect(target?.row).toBeUndefined()
   })
 
   it('a claim row of that Pop on the same product is not its balance row', () => {
     const claim = row('p_card', 'deposit_container', { holder_id: 'pop_a', pop_id: 'pop_a', claim_ref: 'own_funds' })
-    expect(instrumentBalanceTarget(world({ containers: [claim, ROWS.balanceA] }), 'pop_a', 'p_card').row).toBe(rowKey(ROWS.balanceA))
-    expect(instrumentBalanceTarget(world({ containers: [claim] }), 'pop_a', 'p_card').row).toBeUndefined()
+    expect(instrumentBalanceTarget(world({ containers: [claim, ROWS.balanceA] }), 'pop_a', 'p_card')).toEqual({
+      productId: 'p_card',
+      popId: 'pop_a',
+      row: rowKey(ROWS.balanceA),
+    })
+    // Only a claim there: the Pop has no balance row, so there is no target.
+    expect(instrumentBalanceTarget(world({ containers: [claim] }), 'pop_a', 'p_card')).toBeNull()
   })
 
   it('reads the Pop of an older row from pop_id', () => {
@@ -823,7 +855,7 @@ describe('the targets and the kinds agree on a world shaped like the default one
     const cases: [string | undefined, ContainerKind][] = [
       [popCashTarget(snapshot, 'pop_a')?.row, 'cash_in_hand'],
       [popClaimTarget(snapshot, 'pop_a')?.row, 'claim'],
-      [instrumentBalanceTarget(snapshot, 'pop_a', 'p_card').row, 'instrument_balance'],
+      [instrumentBalanceTarget(snapshot, 'pop_a', 'p_card')?.row, 'instrument_balance'],
       [backingCashTarget(snapshot, 'p_bank').row, 'custodian_cash'],
     ]
     for (const [key, kind] of cases) {

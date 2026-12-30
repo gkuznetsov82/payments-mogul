@@ -356,8 +356,20 @@ describe('the links of spec 60 §Container kinds, target and navigation together
 
   it('an instrument balance: Balances on that instrument with the Pop scope set to that Pop', async () => {
     const { session } = await scene()
-    session.openBalancesRow(instrumentBalanceTarget(session.getState().snapshot, 'pop_a', 'p_card'))
+    const target = instrumentBalanceTarget(session.getState().snapshot, 'pop_a', 'p_card')
+    expect(target).not.toBeNull()
+    if (target) session.openBalancesRow(target)
     expect(scopeOf(session)).toEqual({ accountsProduct: 'p_card', accountsPop: 'pop_a', accountsRow: rowKey(ROWS.balance) })
+    session.stop()
+  })
+
+  it('an instrument with no balance row of that Pop has no target: there is nothing to open', async () => {
+    // The instrument keeps no row for that Pop (no balance container).
+    const { session } = await scene(bankWorld({ containers: Object.values(ROWS).filter((r) => r !== ROWS.balance) }))
+    expect(instrumentBalanceTarget(session.getState().snapshot, 'pop_a', 'p_card')).toBeNull()
+    // The Pop's other two stocks keep their targets in that world.
+    expect(popCashTarget(session.getState().snapshot, 'pop_a')).not.toBeNull()
+    expect(popClaimTarget(session.getState().snapshot, 'pop_a')).not.toBeNull()
     session.stop()
   })
 
@@ -447,6 +459,94 @@ describe('openHolder: the holder a Balances row names (spec 60 §Container kinds
     expect(session.openHolder('p_card')).toBe(true)
     expect(session.getState().ui.subtab.world).toBe('pops')
     expect(session.getState().ui.scope).toEqual({ worldPop: 'p_card' })
+    session.stop()
+  })
+
+  /** The link landed on World / Pops with that Pop, and on nothing of Agents. */
+  function expectPop(session: Session, popId: string): void {
+    const ui = session.getState().ui
+    expect(ui.section).toBe('world')
+    expect(ui.subtab.world).toBe('pops')
+    expect(ui.scope).toEqual({ worldPop: popId })
+    expect(session.getState().linkNotice).toBeNull()
+    expect(takeFocus(session)).toBe('world-pops')
+  }
+
+  it('a Pop whose id a vendor also carries opens the Pop, not that vendor', async () => {
+    // `twin` is a vendor (and a product of another vendor) in `twinWorld`.
+    const base = twinWorld()
+    const { session } = await scene(twinWorld({ pops: { ...base.pops, twin: { pop_id: 'twin', pop_label: 'Twin Pop' } } }))
+    session.setSection('accounts')
+    expect(session.openHolder('twin')).toBe(true)
+    expectPop(session, 'twin')
+    // The other links of that id are as they were: a party link and the
+    // detail-pane holder link open the vendor, a product link the product.
+    expect(session.openParty('twin')).toBe(true)
+    expect(session.getState().ui.scope).toEqual({ worldPop: 'twin', worldAgent: 'twin' })
+    expect(session.getState().ui.subtab.world).toBe('agents')
+    expect(session.openHolder('twin')).toBe(true)
+    expect(session.getState().ui.subtab.world).toBe('pops')
+    expect(session.openId('twin')).toBe(true)
+    expect(session.getState().ui.subtab.world).toBe('agents')
+    expect(session.getState().ui.scope).toEqual({ worldPop: 'twin', worldAgent: 'twin' })
+    expect(session.openProduct('twin')).toBe(true)
+    expect(session.getState().ui.scope).toEqual({ worldPop: 'twin', worldAgent: 'v_host', worldProduct: 'twin' })
+    session.stop()
+  })
+
+  it('a Pop whose id only a vendor carries (no product of that id) opens the Pop', async () => {
+    const base = bankWorld()
+    const { session } = await scene(bankWorld({ pops: { ...base.pops, v_bank: { pop_id: 'v_bank' } } }))
+    session.setSection('accounts')
+    expect(session.openHolder('v_bank')).toBe(true)
+    expectPop(session, 'v_bank')
+    session.stop()
+  })
+
+  it('a Pop whose id is also the mal_id opens the Pop, not MAL', async () => {
+    const base = bankWorld()
+    const { session } = await scene(
+      bankWorld({ mal: { mal_id: 'shared', mal_label: 'Market' }, pops: { ...base.pops, shared: { pop_id: 'shared' } } }),
+    )
+    session.setSection('accounts')
+    expect(session.openHolder('shared')).toBe(true)
+    expectPop(session, 'shared')
+    // A party link of that id still opens `MAL`.
+    expect(session.openParty('shared')).toBe(true)
+    expect(session.getState().ui.subtab.world).toBe('agents')
+    expect(session.getState().ui.scope).toEqual({ worldPop: 'shared', worldAgent: 'shared' })
+    session.stop()
+  })
+
+  it('a Pop whose id a vendor, a product and MAL all carry opens the Pop', async () => {
+    const base = twinWorld()
+    const { session } = await scene(
+      twinWorld({ mal: { mal_id: 'twin', mal_label: 'Market' }, pops: { ...base.pops, twin: { pop_id: 'twin' } } }),
+    )
+    // A product and a counterparty chosen on Agents are left as they are.
+    session.setScope('worldAgent', 'v_host')
+    session.setScope('worldProduct', 'twin')
+    session.setScope('worldCounterparty', 'pop_a')
+    expect(session.openHolder('twin')).toBe(true)
+    const ui = session.getState().ui
+    expect(ui.subtab.world).toBe('pops')
+    expect(ui.scope).toEqual({ worldAgent: 'v_host', worldProduct: 'twin', worldCounterparty: 'pop_a', worldPop: 'twin' })
+    expect(takeFocus(session)).toBe('world-pops')
+    session.stop()
+  })
+
+  it('a Pop id every object has is read as an own key of the Pop map only', async () => {
+    const base = bankWorld()
+    const pops: NonNullable<Snapshot['pops']> = { ...base.pops }
+    Object.defineProperty(pops, 'constructor', { value: { pop_id: 'constructor' }, enumerable: true, configurable: true, writable: true })
+    const { session } = await scene(bankWorld({ pops }))
+    expect(session.openHolder('constructor')).toBe(true)
+    expectPop(session, 'constructor')
+    // Not a Pop of the snapshot: the usual notice, and the view stays.
+    const ui = session.getState().ui
+    expect(session.openHolder('toString')).toBe(false)
+    expect(session.getState().linkNotice).toBe('toString is not in the snapshot: no party or product has that id.')
+    expect(session.getState().ui).toEqual(ui)
     session.stop()
   })
 

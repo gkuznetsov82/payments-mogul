@@ -2170,9 +2170,22 @@ describe('Accounts / Balances container kinds (handoff 96 criterion 5)', () => {
     expect(kindLine(claim)).toHaveTextContent(
       /^Claim of pop_main · own_funds, held at prod_proto_bank_deposits \(vendor vendor_proto_bank\) · Backing cash$/,
     )
-    expect(kindLinks(claim)).toEqual(['party:pop_main', 'product:prod_proto_bank_deposits', 'party:vendor_proto_bank', 'action:Backing cash'])
-    // An issuer's claim is held by the instrument, a product.
-    expect(kindLinks('[Container][prod_proto_bank_deposits][Deposit][prod_prepaid_beta][fees]')[0]).toBe('product:prod_prepaid_beta')
+    expect(kindLinks(claim)).toEqual(['holder:pop_main', 'product:prod_proto_bank_deposits', 'party:vendor_proto_bank', 'action:Backing cash'])
+    // An issuer's claim is held by the instrument, a product: a holder link too.
+    expect(kindLinks('[Container][prod_proto_bank_deposits][Deposit][prod_prepaid_beta][fees]')).toEqual([
+      'holder:prod_prepaid_beta',
+      'product:prod_proto_bank_deposits',
+      'party:vendor_proto_bank',
+      'action:Backing cash',
+    ])
+    // Cash in hand names the Pop as its holder; an instrument balance too.
+    expect(kindLinks('[Cash][pop_main]')).toEqual(['holder:pop_main'])
+    expect(kindLinks('[Container][prod_prepaid_alpha][Customer][pop_main]')).toEqual([
+      'holder:pop_main',
+      'product:prod_prepaid_alpha',
+      'party:vendor_alpha',
+      'action:Backing cash',
+    ])
     session.stop()
   })
 
@@ -2205,13 +2218,13 @@ describe('Accounts / Balances container kinds (handoff 96 criterion 5)', () => {
     await choose(popSelect()!, 'All Pops', session)
     expect(statementOf(K_BANK_POP)).toBe('Claim of pop_a · pop_a_deposit, held at p_bank')
     expect(kindLine(K_BANK_POP)).toHaveTextContent(/^Claim of pop_a · pop_a_deposit, held at p_bank \(vendor v_bank\) · Backing cash$/)
-    expect(kindLinks(K_BANK_POP)).toEqual(['party:pop_a', 'product:p_bank', 'party:v_bank', 'action:Backing cash'])
+    expect(kindLinks(K_BANK_POP)).toEqual(['holder:pop_a', 'product:p_bank', 'party:v_bank', 'action:Backing cash'])
     // Two claims of one holder differ in the claim ref they name.
     expect(statementOf(K_BANK_SETTLEMENT)).toBe('Claim of p_card · settlement, held at p_bank')
     expect(statementOf(K_BANK_FEES)).toBe('Claim of p_card · fees, held at p_bank')
-    // A holder that is a Pop is a party link; a holder that is a product is a
-    // product link.
-    expect(kindLinks(K_BANK_FEES)).toEqual(['product:p_card', 'product:p_bank', 'party:v_bank', 'action:Backing cash'])
+    // The holder is a holder link, a Pop or a product: the session resolves
+    // it, a Pop first (`openHolder`). The custodian stays a product link.
+    expect(kindLinks(K_BANK_FEES)).toEqual(['holder:p_card', 'product:p_bank', 'party:v_bank', 'action:Backing cash'])
     // The claim ref is text, not a link.
     expect(within(kindLine(K_BANK_FEES)).queryByRole('button', { name: 'fees' })).toBeNull()
     session.stop()
@@ -2220,8 +2233,8 @@ describe('Accounts / Balances container kinds (handoff 96 criterion 5)', () => {
   it('links the ids of every other kind, and offers Backing cash only where a holder is named', async () => {
     const { session } = await mount(kindWorld())
     await choose(productSelect(), 'All', session)
-    // Cash in hand: the Pop. There is no custodian and no vendor.
-    expect(kindLinks(K_POP_CASH)).toEqual(['party:pop_a'])
+    // Cash in hand: the Pop, its holder. There is no custodian and no vendor.
+    expect(kindLinks(K_POP_CASH)).toEqual(['holder:pop_a'])
     expect(kindLine(K_POP_CASH)).toHaveTextContent(/^Cash in hand of pop_a$/)
     // The cash kinds and the sink: the product, and the vendor that owns it.
     expect(kindLinks(K_CARD_CASH)).toEqual(['product:p_card', 'party:v_issuer'])
@@ -2233,7 +2246,7 @@ describe('Accounts / Balances container kinds (handoff 96 criterion 5)', () => {
     expect(kindLinks(K_MAL)).toEqual(['party:MAL_X'])
     expect(kindLine(K_MAL)).toHaveTextContent(/^MAL sink \(party MAL_X\)$/)
     // An instrument balance: holder, instrument, vendor, backing cash.
-    expect(kindLinks(K_CARD_BALANCE)).toEqual(['party:pop_a', 'product:p_card', 'party:v_issuer', 'action:Backing cash'])
+    expect(kindLinks(K_CARD_BALANCE)).toEqual(['holder:pop_a', 'product:p_card', 'party:v_issuer', 'action:Backing cash'])
     expect(kindLine(K_CARD_BALANCE)).toHaveTextContent(
       /^Instrument balance of pop_a, held at p_card \(vendor v_issuer\) · Backing cash$/,
     )
@@ -2333,10 +2346,11 @@ describe('Accounts / Balances container kinds (handoff 96 criterion 5)', () => {
     // No vendor carries the product: the vendor is left out, not invented.
     await emit(es, { event: 'state_snapshot', seq: 2, data: kindWorld(kindContainers(), { vendors: {} }) })
     expect(kindLine(K_BANK_CASH)).toHaveTextContent(/^Cash of p_bank$/)
-    expect(kindLinks(K_BANK_POP)).toEqual(['party:pop_a', 'product:p_bank', 'action:Backing cash'])
+    expect(kindLinks(K_BANK_POP)).toEqual(['holder:pop_a', 'product:p_bank', 'action:Backing cash'])
     // The instrument left the snapshot with its vendor: its id is no longer a
-    // product the client knows, so the session resolves it, or says so.
-    expect(kindLinks(K_BANK_FEES)).toEqual(['any:p_card', 'product:p_bank', 'action:Backing cash'])
+    // product the client knows. It is still the holder the row names, so the
+    // link stays a holder link and the session resolves it, or says so.
+    expect(kindLinks(K_BANK_FEES)).toEqual(['holder:p_card', 'product:p_bank', 'action:Backing cash'])
     expect(within(rowOf(K_BANK_POP)).queryByTestId('container-vendor')).toBeNull()
     session.stop()
   })
@@ -2356,9 +2370,9 @@ describe('Accounts / Balances container kinds (handoff 96 criterion 5)', () => {
     expect(within(rowOf('[O][nothing]')).queryByRole('button')).toBeNull()
     expect(statementOf('[O][holder only]')).toBe('Claim of pop_a · c, held at (no product)')
     // The holder is known; there is no product to open or to back.
-    expect(kindLinks('[O][holder only]')).toEqual(['party:pop_a'])
+    expect(kindLinks('[O][holder only]')).toEqual(['holder:pop_a'])
     expect(statementOf('[O][markup]')).toBe(`Claim of <i>h</i> · <u>c</u>, held at ${odd}`)
-    expect(kindLinks('[O][markup]')).toEqual(['any:<i>h</i>', `product:${odd}`, 'action:Backing cash'])
+    expect(kindLinks('[O][markup]')).toEqual(['holder:<i>h</i>', `product:${odd}`, 'action:Backing cash'])
     expect(view.container.querySelector('b, i, u')).toBeNull()
     session.stop()
   })
@@ -2464,14 +2478,98 @@ describe('Accounts / Balances kind-line links (handoff 96 criteria 6 and 8)', ()
       const { session, user } = await mountApp(kindWorld(kindContainers(), { vendors }))
       await choose(productSelect(), 'p_bank', session)
       await choose(popSelect()!, 'All Pops', session)
-      expect(kindLinks(K_BANK_SETTLEMENT)).toEqual(['product:p_card', 'product:p_bank', 'party:v_bank', 'action:Backing cash'])
+      expect(kindLinks(K_BANK_SETTLEMENT)).toEqual(['holder:p_card', 'product:p_bank', 'party:v_bank', 'action:Backing cash'])
+      const opened = vi.spyOn(session, 'openAccountsMovements')
       await activate(user, kindLink(K_BANK_SETTLEMENT, 'p_card'), how)
       onWorld(session, 'agents')
       expect(session.getState().ui.scope.worldAgent).toBe('v_issuer')
       expect(session.getState().ui.scope.worldProduct).toBe('p_card')
+      // The gate panel of that product is the one on the page.
+      expect(screen.getByRole('tabpanel', { name: 'World Agents' })).toBeInTheDocument()
+      expect(screen.getByRole('region', { name: 'Gate panel p_card' })).toBeInTheDocument()
+      expect(opened).not.toHaveBeenCalled()
       session.stop()
     },
   )
+
+  // Spec 60 §Container kinds, Links: the holder id opens that Pop's World
+  // view. A vendor may carry the id of a Pop; a party link of that id opens
+  // the vendor, and the holder of a Balances row is the Pop all the same.
+  describe('a Pop that shares its id with a vendor', () => {
+    /** `pop_a` is the Pop of the claim, of the instrument balance and of the
+     *  cash in hand, and also the id of a vendor with a product of its own. */
+    async function onTwin() {
+      const vendors = kindVendors()
+      vendors.pop_a = { ...kindVendor('pop_a', 'p_twin', 'GenericProduct'), vendor_label: 'Twin Vendor' }
+      const ctx = await mountApp(kindWorld(kindContainers(), { vendors }))
+      await choose(productSelect(), 'All', ctx.session)
+      return ctx
+    }
+
+    /** World / Pops shows that Pop; nothing of Agents was selected or shown. */
+    const onThatPop = (session: Session) => {
+      onWorld(session, 'pops')
+      const scope = session.getState().ui.scope
+      expect(scope.worldPop).toBe('pop_a')
+      expect(scope.worldAgent).toBeUndefined()
+      expect(scope.worldProduct).toBeUndefined()
+      expect(screen.getByRole('tab', { name: 'Pops' })).toHaveAttribute('aria-selected', 'true')
+      const panel = screen.getByRole('tabpanel', { name: 'World Pops' })
+      expect(within(panel).getByRole('region', { name: 'Pop pop_a' })).toBeInTheDocument()
+      expect(screen.queryByRole('tabpanel', { name: 'World Agents' })).toBeNull()
+      expect(screen.queryByRole('region', { name: 'Vendor pop_a' })).toBeNull()
+      expect(panel).toHaveFocus()
+    }
+
+    const HOLDER_ROWS: [what: string, path: string][] = [
+      ['the holder of the claim', K_BANK_POP],
+      ['the Pop of the cash in hand', K_POP_CASH],
+      ['the holder of the instrument balance', K_CARD_BALANCE],
+    ]
+    const cases = HOLDER_ROWS.flatMap(([what, path]) => (['click', 'keyboard'] as const).map((how) => [what, how, path] as const))
+
+    it.each(cases)('%s opens World / Pops with that Pop, not the vendor (%s)', async (_what, how, path) => {
+      const { session, user } = await onTwin()
+      const opened = vi.spyOn(session, 'openAccountsMovements')
+      // The row is still what it was: the vendor of that id changes no kind.
+      expect(kindLinks(path)[0]).toBe('holder:pop_a')
+      await activate(user, kindLink(path, 'pop_a'), how)
+      onThatPop(session)
+      expect(opened).not.toHaveBeenCalled()
+      session.stop()
+    })
+
+    it('the statements and the other links of those rows are as in a world with no such vendor', async () => {
+      const { session, user } = await onTwin()
+      expect(statementOf(K_BANK_POP)).toBe('Claim of pop_a · pop_a_deposit, held at p_bank')
+      expect(statementOf(K_POP_CASH)).toBe('Cash in hand of pop_a')
+      expect(kindLine(K_POP_CASH)).toHaveTextContent(/^Cash in hand of pop_a$/)
+      expect(kindLinks(K_BANK_POP)).toEqual(['holder:pop_a', 'product:p_bank', 'party:v_bank', 'action:Backing cash'])
+      expect(kindLinks(K_POP_CASH)).toEqual(['holder:pop_a'])
+      expect(kindLinks(K_CARD_BALANCE)).toEqual(['holder:pop_a', 'product:p_card', 'party:v_issuer', 'action:Backing cash'])
+      // The vendor that owns the custodian still opens Agents on that vendor.
+      await user.click(kindLink(K_BANK_POP, 'v_bank'))
+      onWorld(session, 'agents')
+      expect(session.getState().ui.scope.worldAgent).toBe('v_bank')
+      expect(session.getState().ui.scope.worldProduct).toBeUndefined()
+      session.stop()
+    })
+
+    it('a party link of that id still opens the vendor: only the holder of a Balances row reads the Pop first', async () => {
+      const { session, user } = await onTwin()
+      await user.click(kindLink(K_BANK_POP, 'pop_a'))
+      onThatPop(session)
+      // On World / Pops the Pop id in the title is a party link (spec 60
+      // §In-app links, World): it resolves a vendor before a Pop, as before.
+      const title = within(screen.getByRole('region', { name: 'Pop pop_a' })).getByRole('button', { name: 'pop_a' })
+      expect(title).toHaveAttribute('data-link-kind', 'party')
+      await user.click(title)
+      onWorld(session, 'agents')
+      expect(session.getState().ui.scope.worldAgent).toBe('pop_a')
+      expect(screen.getByRole('region', { name: 'Vendor pop_a' })).toBeInTheDocument()
+      session.stop()
+    })
+  })
 
   it('the links of the other kinds open the Pop, the product, the vendor and MAL', async () => {
     const { session, user } = await mountApp(kindWorld())
@@ -2567,6 +2665,7 @@ describe('Accounts / Balances kind-line links (handoff 96 criteria 6 and 8)', ()
   it('no link of the kind line opens Movements, and the Movements button fires no link', async () => {
     const { session, user } = await onBank()
     const movements = vi.spyOn(session, 'openAccountsMovements')
+    const holder = vi.spyOn(session, 'openHolder')
     const party = vi.spyOn(session, 'openParty')
     const product = vi.spyOn(session, 'openProduct')
     const any = vi.spyOn(session, 'openId')
@@ -2579,16 +2678,38 @@ describe('Accounts / Balances kind-line links (handoff 96 criteria 6 and 8)', ()
       expect(session.getState().ui.subtab.accounts).toBe('balances')
       await backToAccounts(user)
     }
-    expect(party.mock.calls).toEqual([['pop_a'], ['v_bank']])
+    // The holder goes to `openHolder`, which opens a Pop itself; the custodian
+    // is a product link and its vendor a party link.
+    expect(holder.mock.calls).toEqual([['pop_a']])
+    expect(party.mock.calls).toEqual([['v_bank']])
     expect(product.mock.calls).toEqual([['p_bank']])
     expect(any).not.toHaveBeenCalled()
     expect(row).toHaveBeenCalledTimes(1)
 
-    for (const spy of [party, product, any, row]) spy.mockClear()
+    // The holder links of the other kinds go the same way: the product holder
+    // of an issuer claim, the Pop of an instrument balance, the Pop of cash in hand.
+    await choose(productSelect(), 'All', session)
+    const others: [path: string, name: string][] = [
+      [K_BANK_SETTLEMENT, 'p_card'],
+      [K_CARD_BALANCE, 'pop_a'],
+      [K_POP_CASH, 'pop_a'],
+    ]
+    for (const [path, name] of others) {
+      for (const spy of [holder, party, any, row]) spy.mockClear()
+      await user.click(kindLink(path, name))
+      expect(holder.mock.calls).toEqual([[name]])
+      // No party link and no detail-pane link fired, and Movements stayed shut.
+      for (const spy of [movements, party, any, row]) expect(spy).not.toHaveBeenCalled()
+      expect(accountsFilterKeys(session)).toEqual([])
+      expect(session.getState().ui.subtab.accounts).toBe('balances')
+      await backToAccounts(user)
+    }
+
+    for (const spy of [holder, party, product, any, row]) spy.mockClear()
     await user.click(rowLink(K_BANK_POP))
     onMovements()
     expect(movements).toHaveBeenCalledTimes(1)
-    for (const spy of [party, product, any, row]) expect(spy).not.toHaveBeenCalled()
+    for (const spy of [holder, party, product, any, row]) expect(spy).not.toHaveBeenCalled()
     session.stop()
   })
 })

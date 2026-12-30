@@ -201,8 +201,11 @@ export function popClaimTarget(snapshot: Snapshot | null, popId: string): Balanc
 
 /** A Pop's balance on one instrument: Balances on that instrument with the
  *  Pop selector set to that Pop, showing its balance row (a row of that Pop
- *  with no `claim_ref`) when it has exactly one there. */
-export function instrumentBalanceTarget(snapshot: Snapshot | null, popId: string, productId: string): BalancesTarget {
+ *  with no `claim_ref`) when it has exactly one there. Null when the Pop has
+ *  no balance row on that instrument. */
+export function instrumentBalanceTarget(snapshot: Snapshot | null, popId: string, productId: string): BalancesTarget | null {
   const held = rows(snapshot).filter((row) => row.product_id === productId && holderOf(row) === popId && text(row.claim_ref) === null)
-  return { productId, popId, row: single(held) }
+  // No balance row of that Pop on the instrument (an instrument with no
+  // balance container): there is no row to open, as for cash in hand.
+  return held.length ? { productId, popId, row: single(held) } : null
 }

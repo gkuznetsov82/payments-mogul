@@ -6,6 +6,192 @@ a stage is not delivered while any audit check fails.
 
 ---
 
+## Web gate actions and container kinds (handoff 96)
+
+**Handoff:** `docs/spec/96-web-gates-and-container-kinds-handoff.md` (spec 60 §Gate actions
+and container kinds, §World / Agents on the web client, §In-app links; spec 52 §Money
+storage).
+**Delivered:** 2026-12-30 on branch `web-client`, not merged to `main`. `origin/main` at
+`9283a86` (the handoff 96 specs and the money-storage fixes for decisions 83–94) was merged
+into `web-client` first (`778be50`); handoffs 94 and 95 are kept. Files: `frontend/` only.
+`client/` (the TUI), `engine/`, `configs/` and `docs/spec/` carry what `main` carries. No
+command name, request shape or snapshot field changed.
+
+### What changed
+
+- **Two gate groups** on the gate panel of World / Agents
+  (`frontend/src/sections/world/Agents.tsx`).
+  - **This product, every counterparty.** Onboarding and transacting each show `open` or
+    `closed` from the snapshot flag, with `Open onboarding for everyone`, `Close
+    onboarding for everyone`, `Open transacting for everyone` and `Close transacting for
+    everyone`.
+  - **This product, one counterparty.** The counterparty selector comes first and starts
+    unselected; `MAL` is not offered. Once a counterparty is chosen the group names it,
+    says `allowed` or `disabled` from `disabled_counterparties`, and the buttons read
+    `Disable transactions with <id>` and `Enable transactions with <id>`.
+  - The button that matches the current state is disabled and keeps its label, so the
+    disabled action is the current state. The old labels are gone from the web client.
+  - The commands are the same six: `OpenOnboarding`, `CloseOnboarding`,
+    `OpenTransacting`, `CloseTransacting`, `DisableTx`, `EnableTx`.
+- **Container kinds** (`frontend/src/containers.ts`). Each Accounts / Balances row states
+  its kind in words, from the snapshot: `Cash in hand of <Pop>`; `Claim of <holder> ·
+  <claim_ref>, held at <custodian product>`; `Customer-funds cash of <product>`;
+  `Custodian cash of <product>`; `MAL sink`; `Sink of <product>`; `Cash of <product>`.
+- **Links on a Balances row.** The holder opens that Pop's World view, or Agents with
+  that product selected. The custodian product opens Agents with it selected, and its
+  vendor opens Agents on that vendor. `Backing cash` on a claim row stays in Balances on
+  the same product and marks the cash row behind the claim. A link inside a row does not
+  open Movements; the rest of the row still does.
+- **World / Pops.** `cash in hand` opens Balances on that Pop's cash-in-hand row. `bank
+  claim` opens Balances on the custodian product with the Pop selector on that Pop. An
+  instrument `balance` opens Balances on that instrument with the Pop selector on that
+  Pop. The row the figure comes from is marked and takes keyboard focus.
+- **Flows.** Stock labels use the same kind words. A Pop's `Cash in hand` stock opens
+  the same Balances row as the World link, and its `Bank claim` stock the custodian
+  Balances row for that Pop. Nothing else on the diagram changed.
+- **Books.** A ledger row shows `holder=<id>` when `ledgers[]` carries `holder_id` (spec 52
+  now keeps some ledgers per holder).
+
+### Money
+
+This handoff moves no money. It labels stocks the snapshot already carries.
+
+| What the row shows | Where it comes from |
+|---|---|
+| Cash in hand | The container row whose `product_id` is a Pop, `current_balance` |
+| Claim | The container row with a holder and a `claim_ref`, `current_balance` |
+| Backing cash | The same product's row with no holder and `is_sink` not true |
+
+### Decisions where the specs are silent
+
+Recorded so the spec agent can confirm or change each. The first one matters most.
+
+- **A row with a holder and no `claim_ref` is in no line of the kind table.** `Claim`
+  needs both fields and `Cash` is "any other row with no holder". In the default world
+  this is each card's `customer_funds_container` row of the Pop, the row behind an
+  instrument balance. It is shown as an eighth kind: `Instrument balance of <holder>,
+  held at <product>`. It offers `Backing cash` like a claim row, which marks the
+  customer-funds cash row.
+- **A disabled gate button uses `aria-disabled`,** not the native attribute, and does
+  nothing when pressed. A keyboard operator then keeps focus on the button when a tick
+  makes its action the current state. With no live stream all six are disabled that way.
+- **Before a counterparty is selected** the two buttons read `Disable transactions with
+  one counterparty` and `Enable transactions with one counterparty`.
+- **A flag the snapshot does not carry** states neither `open` nor `closed` and disables
+  neither button of its pair.
+- **Wording spec 60 does not give:** `Sink of <product>`, `Cash of <product>`, `MAL sink`;
+  the owning vendor follows a statement as `(vendor <id>)`; the counterparty statement
+  reads `transactions with <id>` then `allowed` or `disabled`, the id being a party link.
+- **The row a link shows** is marked and focused. The mark stays until the operator
+  changes a Balances selector, and a world reset clears it. When several rows answer a
+  link, Balances opens on the product and marks none.
+- **A Pop figure with no row to open** stays plain text: `cash in hand` when the snapshot
+  has no container row of that Pop, `bank claim` when the Pop names no custodian, an
+  instrument `balance` when the Pop has no balance row on that instrument.
+- **Backing cash keeps the Pop selector** the operator had.
+- **On Flows only the two Pop stocks changed their click.** A Pop's per-instrument
+  `balance` stock still opens World / Pops, as handoff 95 states, although the same
+  figure on World / Pops now opens Balances. Two stocks of one node that would read the
+  same get their container ref appended.
+- **Id collisions.** A holder id resolves as a Pop first, then as a vendor's product.
+  When two vendors list one product id, the first in id order gives the vendor and the
+  product class.
+- **`ledgers[].holder_id`.** Spec 52 says each ledger row carries it. The server on this
+  branch does not send it yet, so Books shows no holder tag against it today.
+- **Criterion 11 and the kind `Cash`.** The default world has no row of that kind: every
+  row without a holder there is customer-funds cash, custodian cash, a sink or the `MAL`
+  sink. `Cash` is tested on an invented row.
+
+Further points the review raised that the specs do not decide:
+
+- **Between a press and the tick boundary** the state word and the disabled button do not
+  change. The pressed button stays available, and only the acknowledgement line says a
+  command is queued.
+- **A counterparty the engine never treats as that product's counterparty** is still
+  offered. For example a scheme vendor can be disabled at an issuer product: the
+  snapshot lists it and the panel says `disabled`, while spend at the product goes on.
+- **Selecting another product of the same vendor clears the counterparty.** Spec 60 names
+  the vendor change only.
+- **A Pop's per-instrument stock on Flows** keeps its handoff 95 label `<product>
+  balance`, while the same amount on the instrument's node reads `Instrument balance of
+  <Pop>`.
+- **An instrument `balance` with no row to open** is plain text, like cash in hand and bank
+  claim. The shipped `configs/prototype_v0.yaml` is such a world: its card has no balance
+  container.
+- **A holder that is a Pop opens that Pop** also when a vendor carries the same id. Other
+  party links keep the vendor-first order of handoff 94.
+- **Contract tokens.** The kind table needs `customer_funds_cash_container` and the product
+  class `CustodianProduct`. The client names both in `frontend/src/containers.ts` only.
+  `pop_cash` and `custodian_cash_container` are not needed and not used.
+- **Long claim labels on Flows** can be cut by the node width before the claim ref. The
+  tooltip and the accessible name carry the label in full.
+
+### Agency Boundary Audit (ADR-0003)
+
+| # | Check | Result | Evidence |
+|---|---|---|---|
+| 1 | **Static boundary**: no pipeline module contains intent-generation behavior rules. | Pass | Only `frontend/` changed. |
+| 2 | **Contract**: Pop contract sections remain the sole authority for intent generation. | Pass | No engine file changed. The client still emits no root intent. |
+| 3 | **Config**: behavior-generation knobs sit under Pop config; pipeline config carries no behavior coefficients. | Pass | No config changed. Kind words and link targets are derived from the snapshot. |
+| 4 | **Test**: tests demonstrate Pop-originated intent generation and pipeline non-generation. | Pass | Engine suites as on `main`. Frontend tests assert that the six gate buttons send the same six command bodies as before, that a disabled button sends nothing, and that every new link sends no request. |
+| 5 | **Regression**: no new event implies pipeline-authored economic intent creation. | Pass | No event, snapshot field, route or command added or changed. |
+
+### Review of the delivery
+
+Three read-only reviewers drove the built page in a browser against the real engine, each
+followed by a verifier. They found no blocker and no major defect. Three minor points were
+fixed and pinned by tests, then checked again in a browser:
+
+- A long id ran past the gate panel border. Ids now wrap in the panel title, the
+  counterparty line, the `tx disabled for` list and the Pop link headings.
+- The holder link of a Balances row opened the vendor when a Pop and a vendor carried the
+  same id. It now opens the Pop.
+- An instrument `balance` with no balance row opened an empty Balances list. It is now
+  plain text.
+
+One point is left open: when a vendor and a Pop carry the same id, the counterparty
+selector offers two options with the same value and cannot tell them apart. The loader
+accepts such a world. No shipped config has one.
+
+### Test commands and results
+
+Run on 2026-12-30 on the delivered tree.
+
+| Command | Where | Result |
+|---|---|---|
+| `npx vitest run` | `frontend/` | 30 files, 1741 tests passed |
+| `npx tsc -b` | `frontend/` | no error |
+| `npx eslint .` | `frontend/` | no finding |
+| `npm run build` | `frontend/` | built |
+| `python -m pytest -q --ignore=tests/test_tui.py -p no:cacheprovider` | repository root | 1045 passed |
+| `python -m pytest tests/test_tui.py -q -p no:cacheprovider` | repository root | 107 passed, 6 failed |
+
+The six `tests/test_tui.py` failures are the ones this container had before the web
+client existed: four `test_selectable_log_*` and two
+`test_h84_older_and_live_are_keyboard_reachable_and_the_run_strip_is_unchanged`. The TUI
+is unchanged by this handoff.
+
+Frontend tests by acceptance criterion:
+
+| Criterion | Tests |
+|---|---|
+| 1–4, the two gate groups and the disabled current action | `src/sections/World.test.tsx` |
+| 5, 6, 8, container kinds and Balances links | `src/containers.test.ts`, `src/sections/Accounts.test.tsx`, `src/components/IdLink.test.tsx` |
+| 7, Pop links | `src/sections/World.test.tsx`, `src/session/session.balances.test.ts` |
+| 9, Flows stock labels and the two Pop stocks | `src/flows.test.ts`, `src/sections/Flows.test.tsx` |
+| 10, no world id in the client | `src/session/session.noids.test.ts` |
+
+In the browser, on the default world: the six button labels match spec 60 and none of the
+old labels is on the page. Each of the six commands was sent and its effect read back from
+`GET /snapshot` after the next tick. A press on a disabled button sent no request. All 15
+Balances rows state a kind that matches a reading of the spec table made apart from the
+client code: 5 claims, 3 sinks, 2 customer-funds cash, 2 instrument balances, 1 custodian
+cash, 1 cash in hand, 1 `MAL` sink. Every link landed where spec 60 says and none opened
+Movements. The same checks ran on `tests/fixtures/v3_pipeline_full.yaml`,
+`configs/prototype_v0.yaml` and `configs/prototype_v2_foundations_example.yaml`.
+
+---
+
 ## Neighborhood flows: the web section Flows (handoff 95, ADR-0011)
 
 **Handoff:** `docs/spec/95-neighborhood-flows-handoff.md` (ADR-0011; spec 60 §Neighborhood
