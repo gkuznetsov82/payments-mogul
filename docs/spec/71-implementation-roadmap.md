@@ -151,3 +151,13 @@ This track is separate from the main pipeline. Specs land on `main`. Implementat
 | Slim TUI | TUI reduced to world-level controls, status, a short live log and a world summary | later handoff | Unblocked. Handoff not written. |
 
 Done when every acceptance criterion of the handoff is met and covered by tests. Time-series charts stay after this track. The neighborhood diagram is handoff `95`. Filters, the merged World pane and the in-app links are handoff `94`.
+
+---
+
+## World Builder editor (ADR-0012)
+
+This track is separate from the main pipeline. Specs and later implementation land on branch `world-builder`.
+
+| Step | Delivers | Handoff | Starts when |
+|---|---|---|---|
+| Editor, kits, MCP, and in-app assistant | Create and modify a world through named operations; preview and undo; assistant limited to those operations | `98-world-builder-editor-handoff.md` | Not ready. Waits for owner acceptance of ADR-0012. |

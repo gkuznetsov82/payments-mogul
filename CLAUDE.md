@@ -46,6 +46,7 @@ Set by the project owner on 2026-12-22. Applies to every agent and session.
 - Reason: the project has no users and no stable releases yet, so branch reconciliation costs more than it protects.
 - Only the project owner lifts this rule, by explicit instruction.
 - **Exception, owner 2026-12-27 (ADR-0009):** web-client implementation is committed on branch `web-client` and pushed to `origin/web-client`. Specs for that work still land on `main`. Do not merge `web-client` to `main` until the owner says so. Every other workstream stays on `main`.
+- **Exception, owner 2026-12-29 (ADR-0012, proposed):** World Builder editor specs and later implementation are committed on branch `world-builder` and pushed to `origin/world-builder`. Do not merge `world-builder` to `main` until the owner says so.
 
 ---
 

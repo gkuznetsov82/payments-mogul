@@ -1,7 +1,7 @@
 # World Builder / Config Designer
 
 **Status:** Draft  
-**Binding level:** `v0_viewer` runtime-binding for World Builder service/UI contracts; editing workflows are partial and phased.
+**Binding level:** `v0_viewer` runtime-binding for World Builder service/UI contracts. Editing is specified in `97-world-builder-editor.md` and ADR-0012, on branch `world-builder`.
 
 ## Purpose
 
@@ -210,9 +210,12 @@ Failure behavior:
 - Validation and normalization are server-authoritative.
 - Topology and pipeline relationships are inspectable.
 
-### `v0.5_editor` (next scope, non-binding here)
+### `v0.5_editor` (specified in `97`, not yet delivered)
 
-- Partial editing for high-impact sections (`world`, `product_links`, pipeline profile bindings).
+- Named create, modify, rename, clone, and delete operations for the authorable config.
+- Kits for a custodian, an issuer, a funding rail, a channel, a four-party card path, and Pop links.
+- Preview, confirm, undo, and an export gate.
+- MCP tools and an optional in-app assistant, both limited to those operations.
 - Round-trip safe save with deterministic normalization.
 
 ### `v1.0_integrated` (future target)
