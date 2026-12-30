@@ -181,7 +181,7 @@ Warnings:
 
 Runtime reason codes introduced:
 
-- `INSUFFICIENT_BALANCE` - the Pop's available balance at the instrument is zero for a spend or a withdrawal.
+- `INSUFFICIENT_BALANCE` - the Pop's available balance at the instrument is zero for a spend, or a `Withdraw` whose available balance cannot cover the amount that would be accepted plus every fee that acceptance will take from the same `customer_funds` row.
 - `INSTRUMENT_NOT_ON_ROUTE` - an `authorization` or `financial` message whose synchronous route does not include the instrument.
 - `NO_BALANCE_CONTAINER` - a `Load` to an instrument that has no balance container. From Stage 5 the `Load` is addressed to the rail; the rejection still applies when the named instrument has no balance container.
 
@@ -260,13 +260,17 @@ Hard errors, binding when handoff `92` is delivered:
 | `E_POP_SETTLEMENT_INVALID` | Extended: `sd_load_pop_to_rail.debtor_role` is not `load_payer` when any Pop binds a custodian, and not `ctx.pop` when no Pop binds a custodian. |
 | `E_LOAD_FUNDING_UNFORWARDED` | A `CustodianProduct` profile does not forward `Load` as `Load-Funding` to the instrument's funding rail. |
 | `E_CUSTOMER_FUNDS_CASH_MISSING` | An issuer instrument has a balance container and its profile does not declare `customer_funds_cash_container`. |
+| `E_CUSTOMER_FUNDS_LEDGER_INVALID` | An instrument has a balance container and its profile has no `customer_funds` ledger, that ledger path does not contain `{ctx.holder}`, or the profile has no posting triggered by `sd_load_rail_to_issuer` from `settlement_funds` to `customer_funds`. |
+| `E_INVOICE_PARTY_PRODUCT_INVALID` | A fee or a settlement demand names a product that the named vendor does not own. |
+| `E_FEE_PAYER_MISSING` | A payable fee has no `payer_role` and no binding of that name. |
+| `E_FEE_TRIGGER_UNKNOWN` | Extended: a posting or asset-transfer `trigger_id` matches no transaction intent, outgoing intent, fee, or settlement demand. |
 | `E_CUSTODIAN_DEPOSIT_CONTAINER_INVALID` | A `CustodianProduct` profile does not declare exactly one context-scoped deposit container. |
 | `E_CUSTODIAN_CASH_MISSING` | A `CustodianProduct` profile does not declare a cash container, or that container is context-scoped. |
 | `E_POP_CLAIM_OPENING_INVALID` | A Pop binds a custodian and `cash_share` is below `1`, and the custodian has no product-level `deposit_opening_balances[]` row for `(pop_id, claim_ref)`, or that row's `opening_amount` is not `(1 - cash_share) × own_funds.opening_amount × pop_count`. Also when `cash_share` is `1` and the custodian authors a row for that Pop's `(pop_id, claim_ref)`. |
 | `E_LOAD_FUNDING_UNTRIGGERED` | A rail that can receive `Load-Funding` does not list `Load-Funding` in the `trigger_ids` of `sd_load_pop_to_rail`, or of `fee_funding_rail_load` when that fee is present. |
 | `E_PIPELINE_CONTEXT_REF_INVALID` | Extended: `load_payer` outside `sd_load_pop_to_rail.debtor_role`, `ctx.holder` outside a `path_pattern`, or a context reference in `custodian_role`. |
 
-Validation order: one code is reported. `E_CUSTODIAN_INVALID` is reported when `correspondent_product` is another class. `E_CORRESPONDENT_UNBOUND` is reported even when `E_CLAIM_REF_INVALID` also holds. A row wrong in both currency and amount reports `E_CLAIM_OPENING_CURRENCY_INVALID`. `claim_ref` uniqueness is per custodian and holder.
+Validation order: one code is reported. `deposit_opening_balances: null` on a non-custodian is `E_CONFIG_INVALID`, before the checks below. A `deposit_opening_balances` key nested under `pipeline_role_bindings` is `E_DEPOSIT_OPENING_INVALID`, also before the checks below. Profile checks that already run before money storage keep that place, including `E_FEE_TRIGGER_UNKNOWN` for a fee trigger, a settlement-demand trigger, a posting `trigger_id`, or an asset-transfer `trigger_id`. The money-storage checks then run in this order, and the first code that holds is the one reported: `E_HOLDER_CONTAINER_INVALID`; `E_CUSTODIAN_INVALID`; `E_CORRESPONDENT_UNBOUND`; `E_PIPELINE_CONTEXT_REF_INVALID` for a context reference in `custodian_role`; `E_CLAIM_REF_INVALID` for a product's own claim refs, and `E_DEPOSIT_OPENING_INVALID` when a non-custodian authors the key; `E_CLAIM_CUSTODIAN_INVALID`; `E_CLAIM_REF_INVALID` when two holders declare the same `claim_ref` at one custodian; `E_CUSTODIAN_DEPOSIT_CONTAINER_INVALID`; `E_CUSTODIAN_CASH_MISSING`; `E_LOAD_FUNDING_UNFORWARDED`; `E_CLAIM_REF_INVALID` when an opening row names a claim no holder declares; `E_CLAIM_OPENING_CURRENCY_INVALID`; a negative opening claim amount, which stays `E_OPENING_BALANCE_NEGATIVE_FOR_NON_SINK`; `E_POP_CLAIM_OPENING_INVALID`; `E_CUSTODIAN_CASH_SHORT`; `E_LOAD_FUNDING_UNTRIGGERED`; `E_CLAIM_SOURCE_INVALID`; `E_CUSTOMER_FUNDS_CASH_MISSING`; `E_CUSTOMER_FUNDS_LEDGER_INVALID`; `E_OPENING_CASH_SHORT`; `E_INVOICE_PARTY_PRODUCT_MISSING`; `E_INVOICE_PARTY_PRODUCT_INVALID`; `E_FEE_PAYER_MISSING`; `E_CREDITOR_RECEIPT_MISSING`. `E_CORRESPONDENT_UNBOUND` is reported even when `E_CLAIM_REF_INVALID` also holds. An opening claim row reports `E_CLAIM_OPENING_CURRENCY_INVALID` before the negative-amount code. `claim_ref` uniqueness is per custodian and holder.
 
 Static route walk, replaced for `Load`:
 

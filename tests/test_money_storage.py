@@ -145,6 +145,35 @@ def _error_code(tmp_path, data: dict) -> str:
     return exc.value.code
 
 
+def _name_own_product(data: dict, vendor_id: str, product_id: str) -> None:
+    """Bind the product's `self_agent` role to the product itself. A vendor
+    that owns more than one product is named with its product on every side
+    of a fee or a settlement demand (ADR-0008 decision 86,
+    `E_INVOICE_PARTY_PRODUCT_MISSING`)."""
+    roles = _product(data, vendor_id, product_id)["pipeline_role_bindings"]["entity_roles"]
+    roles["self_agent"] = {"product_id": product_id}
+
+
+def _cardholder_fee_paid_by_the_instrument(data: dict, profile_id: str = "prepaid_card_pipeline") -> None:
+    """The issuer's cardholder statement names its payer by the instrument
+    of the chain, not by the issuer's vendor alone (decision 86)."""
+    for seq in _profile(data, profile_id)["fee_sequences"]:
+        for fee in seq["fees"]:
+            if fee.get("payer_role") == "cardholder_counterparty":
+                fee["payer_role"] = "ctx.instrument"
+
+
+def _without_holder_container(data: dict, profile_id: str, container_ref: str) -> None:
+    """Take a `{ctx.holder}` container, and the asset-transfer rules that
+    move it, out of a profile."""
+    prof = _profile(data, profile_id)
+    prof["value_container_construction"] = [
+        c for c in prof["value_container_construction"] if c["container_ref"] != container_ref]
+    prof["asset_transfer_rules"] = [
+        r for r in prof["asset_transfer_rules"]
+        if container_ref not in (r.get("source_container_ref"), r.get("destination_container_ref"))]
+
+
 async def _run_ticks(eng: SimulationEngine, n: int = 1) -> list[dict]:
     q = eng.subscribe()
     for _ in range(n):
@@ -1562,9 +1591,16 @@ def test_a_rail_no_load_funding_can_reach_needs_no_load_funding_trigger(tmp_path
     """Spec 50 `E_LOAD_FUNDING_UNTRIGGERED` names a rail that can receive
     `Load-Funding`. A card without a balance container rejects every Load
     (`NO_BALANCE_CONTAINER`) before it reaches a rail, so the rail it binds
-    is not such a rail, also when a banked Pop links to the card."""
+    is not such a rail, also when a banked Pop links to the card.
+
+    The issuer and the rail vendor each own two products here, so every
+    contract side names its product (ADR-0008 decision 86). The card without
+    a balance container is on a profile that declares no `{ctx.holder}`
+    container (decision 84)."""
     data = _one_pop()
     _bank_pop(data, 10.0, 0.0, 0.2)
+    balance_ref = _product(data, *ISSUER)["balance_container_ref"]
+    _cardholder_fee_paid_by_the_instrument(data)
     # A second rail whose load demand and load fee trigger on `Load` only.
     second_rail, second_profile, plain_card = "prod_second_rail", "second_rail_pipeline", ISSUER[1] + "_plain"
     profile = copy.deepcopy(_profile(data, "funding_rail_pipeline"))
@@ -1577,17 +1613,27 @@ def test_a_rail_no_load_funding_can_reach_needs_no_load_funding_trigger(tmp_path
     rail = yamlio.load(yamlio.dump(_product(data, *RAIL)).replace(RAIL[1], second_rail))
     rail["pipeline_profile_id"] = second_profile
     _vendor(data, RAIL[0])["products"].append(rail)
-    # A second card of the issuer, on that rail, without a balance container.
+    # A second card of the issuer, on that rail, without a balance container,
+    # on a copy of the card profile that declares no holder container.
+    card_profile, plain_profile = _product(data, *ISSUER)["pipeline_profile_id"], "plain_card_pipeline"
+    profile = copy.deepcopy(_profile(data, card_profile))
+    profile["pipeline_profile_id"] = plain_profile
+    data["pipeline"]["pipeline_profiles"].append(profile)
+    _without_holder_container(data, plain_profile, balance_ref)
     card = yamlio.load(yamlio.dump(_product(data, *ISSUER)).replace(ISSUER[1], plain_card))
     del card["balance_container_ref"]
+    card["pipeline_profile_id"] = plain_profile
     card["pipeline_role_bindings"]["entity_roles"]["funding_rail_product"] = {"product_id": second_rail}
     card["pipeline_role_bindings"]["value_container_balances"] = []
     _vendor(data, ISSUER[0])["products"].append(card)
+    for vendor_id, product_id in (ISSUER, (ISSUER[0], plain_card), RAIL, (RAIL[0], second_rail)):
+        _name_own_product(data, vendor_id, product_id)
     _pop(data)["product_links"].append(dict(_link(data), product_id=plain_card, opening_balance=0.0))
     cfg, warnings = load_config(_write(tmp_path, data, "plain_card.yaml"))
     assert any(w.code == "W_INSTRUMENT_NO_BALANCE_CONTAINER" and plain_card in w.message for w in warnings)
     # The same rail behind a card that holds balances can receive it.
-    card["balance_container_ref"] = _product(data, *ISSUER)["balance_container_ref"]
+    card["pipeline_profile_id"] = card_profile
+    card["balance_container_ref"] = balance_ref
     assert _error_code(tmp_path, data) == "E_LOAD_FUNDING_UNTRIGGERED"
 
 
@@ -1936,10 +1982,17 @@ def _second_instrument(data: dict, opening_balance: float = 0.0) -> str:
 
 @pytest.mark.asyncio
 async def test_two_cards_of_one_vendor_are_each_paid_on_and_pay_from_their_own_claim(tmp_path):
-    """A demand that names the issuer by agent only settles through the
-    instrument that issued it, not through the vendor's first product."""
+    """Each card of a vendor with two cards is a party of its own demands:
+    it is paid on, and pays from, its own claim, not the claim of the
+    vendor's first product. The vendor owns two products, so each side
+    names its product (ADR-0008 decision 86: a side naming that vendor by
+    agent only is `E_INVOICE_PARTY_PRODUCT_MISSING`)."""
     data = _one_pop(opening_balance=20000.0)
     second = _second_instrument(data, opening_balance=20000.0)
+    assert _error_code(tmp_path, data) == "E_INVOICE_PARTY_PRODUCT_MISSING"
+    for card in (ISSUER[1], second):
+        _name_own_product(data, ISSUER[0], card)
+    _cardholder_fee_paid_by_the_instrument(data)
     _pop(data)["product_links"][0]["load_target_amount"] = 100.0
     _pop(data)["product_links"][1]["load_target_amount"] = 70.0
     _pop(data)["product_links"][0]["withdraws_per_month"] = 15
@@ -2007,6 +2060,9 @@ async def test_an_unpaid_banked_load_reserves_own_funds_when_bank_and_rail_share
     rail_vendor["products"].append(bank_vendor["products"][0])
     data["world"]["vendor_agents"].remove(bank_vendor)
     data = yamlio.load(yamlio.dump(data).replace(BANK[0], RAIL[0]))
+    # The vendor now owns the rail and the bank, so the rail's demands name
+    # the rail product (ADR-0008 decision 86).
+    _name_own_product(data, *RAIL)
     eng = _engine_for(_write(tmp_path, data))
     events = await _run_ticks(eng)
     assert [_amount(o["successful_total_amount"]) for o in _outcomes(events, "Load", tick=1)] == [50000.0]
@@ -2956,15 +3012,21 @@ def test_a_holder_container_error_names_the_product_and_the_container(tmp_path):
     assert RAIL[1] in exc.value.message and "per_payer" in exc.value.message
 
 
-def test_an_instrument_that_names_no_balance_container_is_still_the_warning(tmp_path):
-    """Spec 50 §Stage 3 `W_INSTRUMENT_NO_BALANCE_CONTAINER` is unchanged: such
-    an instrument holds no balances at all, so its profile's `{ctx.holder}`
-    container holds no row and is not reported."""
+def test_an_instrument_that_names_no_balance_container_declares_no_holder_container(tmp_path):
+    """ADR-0008 decision 84: an instrument with no `balance_container_ref`
+    on a profile that declares a `{ctx.holder}` container is
+    `E_HOLDER_CONTAINER_INVALID`. `W_INSTRUMENT_NO_BALANCE_CONTAINER` is for
+    an instrument whose profile declares no holder container."""
     data = _fixture_data()
-    del _product(data, *ISSUER)["balance_container_ref"]
+    balance_ref = _product(data, *ISSUER).pop("balance_container_ref")
     _product(data, *ISSUER)["pipeline_role_bindings"]["value_container_balances"] = []
     for pop in data["world"]["pops"]:
         pop["product_links"][0]["opening_balance"] = 0.0
+    with pytest.raises(ConfigValidationError) as exc:
+        load_config(_write(tmp_path, data, "holder_container.yaml"))
+    assert exc.value.code == "E_HOLDER_CONTAINER_INVALID"
+    assert ISSUER[1] in exc.value.message and balance_ref in exc.value.message
+    _without_holder_container(data, "prepaid_card_pipeline", balance_ref)
     _, warnings = load_config(_write(tmp_path, data))
     assert "W_INSTRUMENT_NO_BALANCE_CONTAINER" in {w.code for w in warnings}
 
@@ -3057,12 +3119,21 @@ def _same_day_fee(data: dict, profile_id: str, fee_id: str) -> dict:
     return fee
 
 
-def _drop_policy(data: dict, profile_id: str, category: str) -> None:
-    prof = _profile(data, profile_id)
-    before = len(prof["settlement_payment_policies"])
-    prof["settlement_payment_policies"] = [
-        p for p in prof["settlement_payment_policies"] if p["applies_to_category"] != category]
-    assert len(prof["settlement_payment_policies"]) == before - 1
+def _engine_without_receipt(tmp_path, data: dict, profile_id: str, category: str) -> SimulationEngine:
+    """An engine whose creditor profile has lost its payment policy for
+    `category`. A world authored that way does not load (ADR-0008 decision
+    85, `E_CREDITOR_RECEIPT_MISSING`), so the policy is taken out of the
+    loaded config: the run-time rule (decisions 81 and 92, spec 33 §Money
+    storage) is the engine's own and is still exercised here."""
+    path = _write(tmp_path, data)
+    cfg, _ = load_config(path)
+    profile = next(p for p in cfg.pipeline.pipeline_profiles if p.pipeline_profile_id == profile_id)
+    kept = [p for p in profile.settlement_payment_policies if p.applies_to_category != category]
+    assert len(kept) == len(profile.settlement_payment_policies) - 1
+    profile.settlement_payment_policies = kept
+    eng = SimulationEngine(cfg, config_path=path)
+    eng.state_from_idle()
+    return eng
 
 
 def _condition_messages(events: list[dict], tick: int | None = None, **where) -> list[tuple]:
@@ -3074,7 +3145,8 @@ def _condition_messages(events: list[dict], tick: int | None = None, **where) ->
 @pytest.mark.parametrize("banked", [False, True], ids=["unbanked", "banked"])
 async def test_a_creditor_product_with_no_receipt_leaves_the_payment_unpaid_and_draws_nothing(tmp_path, banked):
     """Criterion 22: the rail has no claim and no `settlement_demand` policy,
-    so nothing receives the Pop's load payment. The payment stays unpaid, no
+    so nothing receives the Pop's load payment (a state no authored world
+    reaches after decision 85; see `_engine_without_receipt`). The payment stays unpaid, no
     stock is drawn, and the operator is told `missing_container_mapping`
     once; every attempt still emits its failed resolution. The rail's
     container is named `rail_settlement_container`: no name is looked for."""
@@ -3083,10 +3155,9 @@ async def test_a_creditor_product_with_no_receipt_leaves_the_payment_unpaid_and_
         _bank_pop(data, opening=10.0, income=0.0, cash_share=0.2)     # claim 80,000, cash 20,000
     else:
         _own_funds(data, 10.0, 0.0)                                   # cash 100,000
-    _drop_policy(data, "funding_rail_pipeline", "settlement_demand")
     assert RAIL_VAULT in {c["container_ref"] for c in
                           _profile(data, "funding_rail_pipeline")["value_container_construction"]}
-    eng = _engine_for(_write(tmp_path, data))
+    eng = _engine_without_receipt(tmp_path, data, "funding_rail_pipeline", "settlement_demand")
     pop, store = _pop_agent(eng), _store(eng)
     before = (pop.bank_claim, pop.cash_in_hand, store.balance(BANK[1], VAULT))
     assert before[:2] == ((80000.0, 20000.0) if banked else (0.0, 100000.0))
@@ -3137,8 +3208,7 @@ async def test_a_receipt_is_per_invoice_category(tmp_path):
     data = _one_pop()
     _own_funds(data, 10.0, 0.0)
     _same_day_fee(data, "funding_rail_pipeline", "fee_funding_rail_load")
-    _drop_policy(data, "funding_rail_pipeline", "fee")
-    eng = _engine_for(_write(tmp_path, data))
+    eng = _engine_without_receipt(tmp_path, data, "funding_rail_pipeline", "fee")
     vault_before = _store(eng).balance(BANK[1], VAULT)
     customer_cash_before = _store(eng).balance(ISSUER[1], CUSTOMER_CASH)
     events = await _run_ticks(eng)
@@ -3172,8 +3242,7 @@ async def test_a_receipt_missing_and_a_closed_payer_custodian_report_the_missing
     data = _one_pop()
     _own_funds(data, 10.0, 0.0)
     _same_day_fee(data, "funding_rail_pipeline", "fee_funding_rail_load")
-    _drop_policy(data, "funding_rail_pipeline", "fee")
-    eng = _engine_for(_write(tmp_path, data))
+    eng = _engine_without_receipt(tmp_path, data, "funding_rail_pipeline", "fee")
     executor = eng._pipeline_executor
     bank = eng.model.vendors[BANK[0]].products[BANK[1]]
     original = executor.run_post_adjudication
@@ -3207,14 +3276,16 @@ def test_no_container_name_gives_a_product_a_receipt(tmp_path):
     assert executor._resolve_creditor_destination(*processor, "settlement_demand", "USD") is None
     assert executor._resolve_creditor_destination(processor[0], None, "settlement_demand", "USD") is None
 
-    prof["settlement_payment_policies"] = []
-    executor = _engine_for(_write(tmp_path, data, "no_policy.yaml"))._pipeline_executor
-    assert executor._resolve_creditor_destination(*processor, "fee", "USD") is None
     # The built-in receipts of a Pop and of MAL are not authored and stay.
     pop_end = executor._resolve_creditor_destination("pop_main", None, "settlement_demand", "USD")
     assert pop_end.parts[0].container_ref == POP_CASH
     mal_id = executor.model.mal.mal_id
     assert executor._resolve_creditor_destination(mal_id, None, "settlement_demand", "USD") is not None
+    # Without its `fee` policy the processor has no receipt for the fees it
+    # issues, whatever its container is called: the world does not load
+    # (ADR-0008 decision 85).
+    prof["settlement_payment_policies"] = []
+    assert _error_code(tmp_path, data) == "E_CREDITOR_RECEIPT_MISSING"
 
 
 def test_no_engine_code_looks_for_a_container_by_the_word_settlement():

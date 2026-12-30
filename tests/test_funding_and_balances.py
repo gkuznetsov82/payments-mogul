@@ -97,6 +97,22 @@ def _own_funds(data: dict, opening: float, income: float, pop_id: str = "pop_mai
     _pop(data, pop_id)["own_funds"] = {"opening_amount": opening, "daily_income": income}
 
 
+def _no_balance_container(data: dict) -> None:
+    """Make the issuer an instrument that holds no balances: it names no
+    `balance_container_ref`, and its profile declares no `{ctx.holder}`
+    container (ADR-0008 decision 84: with one, the world is
+    `E_HOLDER_CONTAINER_INVALID`). The asset-transfer rules that moved that
+    container go with it."""
+    issuer = _product(data, *ISSUER)
+    ref = issuer.pop("balance_container_ref")
+    prof = _profile(data, issuer["pipeline_profile_id"])
+    prof["value_container_construction"] = [
+        c for c in prof["value_container_construction"] if c["container_ref"] != ref]
+    prof["asset_transfer_rules"] = [
+        r for r in prof["asset_transfer_rules"]
+        if ref not in (r.get("source_container_ref"), r.get("destination_container_ref"))]
+
+
 def _dual_world(**link_overrides) -> dict:
     """The fixture with only the dual-message Pop and channel."""
     data = _fixture_data()
@@ -378,7 +394,7 @@ def _case_own_funds_as_container(d):
 
 
 def _case_opening_balance_without_container(d):
-    del _product(d, *ISSUER)["balance_container_ref"]
+    _no_balance_container(d)
     _link(d)["opening_balance"] = 100.0
 
 
@@ -429,7 +445,7 @@ def test_every_stage3_hard_code_is_covered():
 def test_stage3_warnings_do_not_block(tmp_path):
     """Criterion 3."""
     data = _dual_world(opening_balance=0.0)
-    del _product(data, *ISSUER)["balance_container_ref"]
+    _no_balance_container(data)
     _, warns = load_config(_write(tmp_path, data, "a.yaml"))
     assert "W_INSTRUMENT_NO_BALANCE_CONTAINER" in {w.code for w in warns}
 
@@ -580,7 +596,7 @@ async def test_instrument_without_balance_container_rejects_the_load_and_gets_no
     the whole wallet is MAL's."""
     data = _dual_world(opening_balance=0.0)
     _own_funds(data, 10.0, 0.0)
-    del _product(data, *ISSUER)["balance_container_ref"]
+    _no_balance_container(data)
     path = _write(tmp_path, data)
     _, warns = load_config(path)
     assert "W_INSTRUMENT_NO_BALANCE_CONTAINER" in {w.code for w in warns}

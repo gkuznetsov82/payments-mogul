@@ -308,6 +308,14 @@ def _case_context_ref_unresolved_instrument_role(d):
 
 def _case_context_ref_unresolved_upstream_at_origin(d):
     # ctx.upstream is absent on the root at the origin product.
+    # The channel receives the fee it issues in a container of its own, so
+    # that the config violates only the rule under test (ADR-0008 decision
+    # 85: a creditor with no receipt is `E_CREDITOR_RECEIPT_MISSING`).
+    _profile(d, "card_acceptance_pipeline")["value_container_construction"] = [
+        {"container_ref": "channel_fee_container",
+         "path_pattern": "[Container][{self_product}][Fees]"}]
+    _profile(d, "card_acceptance_pipeline")["settlement_payment_policies"] = [
+        {"applies_to_category": "fee", "source_container_ref": "channel_fee_container"}]
     _profile(d, "card_acceptance_pipeline")["fee_sequences"] = [{
         "sequence_id": "channel_fees",
         "fees": [{

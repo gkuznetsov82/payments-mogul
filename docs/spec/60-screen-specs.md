@@ -186,7 +186,7 @@ This prototype UI remains text-first and does not require graphical chart render
 
 ## Web client (ADR-0009)
 
-**Binding:** required. Handoff **`93`** is delivered and merged. The web client is the primary operator surface. It reaches parity with today’s TUI: the same sections, the same snapshot and history sources, the same commands. Charts stay out of handoff `93`. Filters, the merged World pane and the in-app links are handoff `94`, delivered on `web-client` and not merged. The neighborhood diagram is handoff `95`.
+**Binding:** required. Handoff **`93`** is delivered and merged. The web client is the primary operator surface. It reaches parity with today’s TUI: the same sections, the same snapshot and history sources, the same commands. Charts stay out of handoff `93`. Filters, the merged World pane and the in-app links are handoff `94`, delivered on `web-client` and not merged. The neighborhood diagram is handoff `95`, delivered on `web-client` and not merged. Gate labels and container kinds are handoff `96`.
 
 ### Shell
 
@@ -202,7 +202,7 @@ This prototype UI remains text-first and does not require graphical chart render
 
 - Connect order: `GET /snapshot`, fill from `GET /history/events`, then SSE `/events`. One unfiltered paged query may feed every windowed section. Join by `seq` and `last_event_seq` as **`52`** §Client use of history.
 - Window depth is `config.debug_history_default_ticks`, clamped to `config.debug_history_max_ticks`. Line cap is 2000 per windowed list.
-- Current state, `obligations[]`, `ledgers[]` and container `current_balance` / `movement_*` come from the snapshot.
+- Current state, `obligations[]`, `ledgers[]` and container `current_balance` / `movement_*` come from the snapshot. Books shows one ledger row per `ledgers[]` entry, including `holder_id` when the ledger is kept per holder.
 - Older / Live apply to Logs, Pipeline, Books / Movements and Accounts / Movements, with the same rules as **§TUI history window** Stage 3.
 - Windowed event names:
   - Pipeline: `transaction_intent_event`, `fee_accrual_event`, `invoice_transaction_event`, `settlement_demand_event`
@@ -330,7 +330,7 @@ The web World sub-tabs are Summary, Agents, Pops. There is no separate Controls 
 
 - Agents keeps the vendor or `MAL` selector and the View A product rows.
 - A product row is selectable. Selecting a product selects that product as the gate target. The target is explicit: no product is selected at the start of a session, and gate buttons stay disabled until a product of the selected vendor is selected. The selection is kept when the operator leaves World and returns. Changing the vendor clears the product selection and the counterparty. A world reset clears it. Selecting the already selected product does not clear it.
-- The selected product opens a gate panel that names that product. The panel shows the onboarding and transacting flags, Open/Close Onboarding, Open/Close Transacting, the disabled-counterparty list, a counterparty selector, and Disable Tx / Enable Tx. The counterparty starts unselected. `MAL` is not a counterparty. `MAL` itself has no product rows and no gate panel.
+- The selected product opens a gate panel that names that product. Until handoff `96`, the panel shows the onboarding and transacting flags, Open/Close Onboarding, Open/Close Transacting, the disabled-counterparty list, a counterparty selector, and Disable Tx / Enable Tx. The counterparty starts unselected. `MAL` is not a counterparty. `MAL` itself has no product rows and no gate panel. Handoff `96` replaces those button labels with the two named groups in **§Gate actions and container kinds**.
 - On a wide page the gate panel sits beside the product list. On a narrow page it sits under the selected product.
 - Gate commands stay disabled while no stream is live.
 - `Shift+Left` / `Shift+Right` move among the three web sub-tabs.
@@ -583,7 +583,10 @@ The operator focuses one node and sees the neighborhood within the current hop c
 - A transfer end resolves to `source_holder_id` or `destination_holder_id` when that holder is a shown Pop or product. Otherwise it resolves to the end's product id. A product id that equals a Pop id is that Pop. A product id that equals `mal_id` is `MAL`.
 - **Settlement** is on by default. A settlement edge is drawn for each committed-tick `settlement_resolution_event` with `final_status` `paid` whose two ends are shown. The payer end is `payer_product_id` when that product is shown, otherwise `debtor_agent_id`. The creditor end is `beneficiary_product_id` when that product is shown, otherwise `creditor_agent_id`. The amount is `settled_amount`. Edges with the same two ends are summed.
 - **Population** is off by default. When it is on, a Pop–instrument structural edge shows that link's `onboarded_count` and `active_count`, and a Pop–`MAL` edge shows that Pop's absorbed amount of the committed tick.
-- **Messages** is off by default. When it is on, each committed-tick `transaction_intent_event` with `status` accepted draws an edge from `product_id` to `destination_product_id` when both products are shown. The label is `intent_id` and `amount`. Rejected intents stay in Pipeline.
+- **Messages** is off by default. When it is on, each committed-tick `transaction_intent_event` whose `status` is not `rejected` draws an edge from `product_id` to `destination_product_id` when both products are shown. The engine emits `executed` and `pending` for an intent that was not rejected. Intents that share an `intent_id` and the same two products are one figure: the summed amount and the count. The label is `intent_id` and that amount. Rejected intents stay in Pipeline.
+- Money and settlement figures are directed. A to B and B to A are two figures. A transfer whose two ends resolve to the same node is not drawn. A backing-cash transfer is drawn when both of its ends resolve to shown nodes.
+- A product id that equals a Pop id is that Pop, and a product id that equals `mal_id` is `MAL`, for structure, stocks and flow ends.
+- A vendor and a product may carry the same id. They are two nodes.
 - A layer toggle redraws at once and keeps the focus and the hop count.
 
 ### Tick and missing history
@@ -595,8 +598,8 @@ The operator focuses one node and sees the neighborhood within the current hop c
 
 ### Clicks
 
-- A stock on a product or container opens Accounts / Balances for that product. A stock on a Pop opens World / Pops for that Pop. A stock on `MAL` opens World / Agents with `MAL` selected.
-- A money edge opens Accounts / Movements with the tick range set to that tick. Product is the focus when the focus is a product end of that edge. Otherwise product stays `All`.
+- A stock on a product or container opens Accounts / Balances for that product. A stock on a Pop opens World / Pops for that Pop. A stock on `MAL` opens World / Agents with `MAL` selected. After handoff `96`, a Pop `cash in hand` stock and a Pop `bank claim` stock open the Balances rows named in **§Gate actions and container kinds**.
+- A money edge opens Accounts / Movements with the tick range set to that tick. Product is the focus only when the focus is a product and every transfer the figure sums names that product as its own source or destination product id. Otherwise product stays `All`, so a transfer that reached the node through a holder id is not hidden.
 - A settlement edge opens Books / Movements with the tick range set to that tick.
 - A message edge opens Pipeline with the tick range set to that tick and text set to that `intent_id`.
 
@@ -604,6 +607,68 @@ The operator focuses one node and sees the neighborhood within the current hop c
 
 - With no snapshot, the section says that no world is loaded.
 - While no stream is live, the last frame stays visible and the hop control stays usable. Flow figures are the last held tick.
+- A world reload keeps the focus and the hop count as **§Focus and hops** states. The layers return to their defaults.
+
+### Review rulings (handoff `95`)
+
+- The Messages layer draws every intent that is not `rejected`. The word `accepted` in the earlier text meant that.
+- Key `8` is ignored while a selector or a filter box has focus, as keys `1`–`7` are.
+- The hop buttons may use `aria-disabled` at the bounds so keyboard focus stays on the button.
+- Label boxes may stack when several layers are on. Hover or focus on a label marks its line and its two ends. A wider layout is not required by this handoff.
+
+---
+
+## Gate actions and container kinds (handoff `96`)
+
+**Binding:** required when handoff **`96`** is delivered. Web client only. The TUI keeps its current Controls labels and its current Accounts lines.
+
+### Gate actions
+
+The owner found Open / Close Transacting and Disable / Enable Tx unclear: both talk about transactions, and neither says whether the action hits the whole product or one counterparty.
+
+The gate panel of the selected product has two groups. Each group names its scope in the heading and on every button.
+
+**Everyone.** Heading: `This product, every counterparty`. The product label and id are in the panel title.
+- Onboarding shows `open` or `closed` from `accepting_onboard`. The buttons are `Open onboarding for everyone` and `Close onboarding for everyone`.
+- Transacting shows `open` or `closed` from `accepting_transact`. The buttons are `Open transacting for everyone` and `Close transacting for everyone`.
+- The button that matches the current flag is disabled. Its label stays visible, so the current state is the disabled action.
+
+**One counterparty.** Heading: `This product, one counterparty`.
+- The counterparty selector comes first. It starts unselected. `MAL` is not offered.
+- Until a counterparty is selected, the group says `Select a counterparty` and both buttons stay disabled.
+- When a counterparty is selected, the group names that counterparty and says `allowed` or `disabled` from `disabled_counterparties`.
+- The buttons are `Disable transactions with <counterparty id>` and `Enable transactions with <counterparty id>`. The button that matches the current state is disabled.
+- The disabled-counterparty list stays. Each id is a party link.
+
+The commands stay `OpenOnboarding`, `CloseOnboarding`, `OpenTransacting`, `CloseTransacting`, `DisableTx` and `EnableTx`. Only the words and the grouping change. A product-wide close and a counterparty disable are never shown as the same kind of control.
+
+### Container kinds
+
+The owner found no plain statement of which container is cash in hand, which is a claim, and who holds that claim.
+
+Each Accounts / Balances row states its kind in words. The kind comes from the snapshot. No vendor, product or Pop id is written into the client. These container refs are contract tokens: `pop_cash`, `customer_funds_cash_container`, `custodian_cash_container`.
+
+| Kind shown | When |
+|---|---|
+| Cash in hand | `product_id` equals a Pop id. The holder is that Pop. There is no custodian. |
+| Claim | the row carries `holder_id` and `claim_ref`. The custodian is the row's `product_id`, and the vendor that owns that product when the snapshot names one. |
+| Customer-funds cash | `container_ref` is `customer_funds_cash_container` and the row has no holder. |
+| Custodian cash | the product's `product_class` is `CustodianProduct`, the row has no holder, and the row is not a sink. |
+| `MAL` sink | `product_id` equals `mal_id`. |
+| Sink | `is_sink` is true and the row is not the `MAL` sink. |
+| Cash | any other row with no holder. |
+
+A claim row shows `Claim of <holder> · <claim_ref>, held at <custodian product>`. A cash-in-hand row shows `Cash in hand of <Pop>`. A customer-funds cash row shows `Customer-funds cash of <product>`. A custodian cash row shows `Custodian cash of <product>`.
+
+Links, in addition to the existing row link that opens Movements:
+- The holder id opens that Pop's World view, or Agents with that product selected when the holder is a product.
+- The custodian product opens Agents with that product selected.
+- The vendor that owns the custodian opens Agents with that vendor selected.
+- A claim row offers `Backing cash`, which opens Balances on the same product and shows the cash row that backs the claim: the row of that product with no holder and `is_sink` not true. When several such rows exist, Balances stays on the product and the cash rows are the ones with no holder.
+- On World / Pops, `cash in hand` opens Balances on that Pop's cash-in-hand row. `bank claim` opens Balances on the custodian product with the Pop selector set to that Pop. An instrument `balance` opens Balances on that instrument with the Pop selector set to that Pop.
+- A Flows stock uses the same kind words. A Pop `cash in hand` stock opens the same Balances row as the World link. A Pop `bank claim` stock opens the custodian Balances row for that Pop.
+
+The whole-row Movements link stays. A link inside the row does not also fire the Movements link.
 
 ---
 

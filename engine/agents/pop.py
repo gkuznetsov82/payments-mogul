@@ -271,7 +271,8 @@ class GenericPop(mesa.Agent):
         return float(reader(self.pop_id)) if reader is not None else 0.0
 
     def available_balance(self, vendor_id: str, product_id: str) -> float:
-        """Spec 33 §Available balance, read from the issuer (balance − holds)."""
+        """Spec 33 §Available balance, read from the issuer (the Pop's
+        `customer_funds` ledger row − open authorization holds)."""
         product = self._instrument_product(vendor_id, product_id)
         reader = getattr(product, "available_balance", None)
         return float(reader(self.pop_id)) if reader is not None else 0.0

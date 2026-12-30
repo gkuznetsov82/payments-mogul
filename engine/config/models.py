@@ -380,9 +380,11 @@ class ProductConfig(BaseModel):
     # `E_CLAIM_REF_INVALID` condition on these fields (a claim declared
     # twice, a settlement or fee claim ref that is not such an object or
     # matches no entry of `claims[]`, opening rows authored twice) and
-    # `E_DEPOSIT_OPENING_INVALID` (opening rows on another class) is checked
-    # by the loader, after `E_CORRESPONDENT_UNBOUND` (spec 50 §Money storage,
-    # validation order). A loaded config carries `None` or the object.
+    # `E_DEPOSIT_OPENING_INVALID` (the `deposit_opening_balances` key authored
+    # on another class, an empty list included: decision 91, read from
+    # `model_fields_set`, so the default below is not an authored key) is
+    # checked by the loader, after `E_CORRESPONDENT_UNBOUND` (spec 50 §Money
+    # storage, validation order). A loaded config carries `None` or the object.
     claims: list[ProductClaimConfig] = []
     settlement_claim_ref: Any = None
     fee_claim_ref: Any = None

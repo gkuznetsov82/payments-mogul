@@ -141,6 +141,20 @@ def _canonicalize(data: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+def _drop_unauthored_deposit_openings(cfg: PrototypeConfig, dumped: dict[str, Any]) -> None:
+    """Spec 40 §Money storage (ADR-0008 decision 91): `deposit_opening_balances`
+    is a key of a `CustodianProduct` only, and an authored key on any other
+    product is `E_DEPOSIT_OPENING_INVALID`, an empty list included. The model
+    carries an empty list on every product, so the dump would author the key
+    where the document did not. A loaded config has the key on custodians
+    only; it is removed from every other product. `dumped` holds the
+    products in the order of `cfg`."""
+    for vendor, dumped_vendor in zip(cfg.world.vendor_agents, dumped["world"]["vendor_agents"]):
+        for product, dumped_product in zip(vendor.products, dumped_vendor["products"]):
+            if not product.is_custodian:
+                dumped_product.pop("deposit_opening_balances", None)
+
+
 def normalize_yaml_string(yaml_text: str) -> NormalizationReport:
     """Validate then emit deterministic canonical YAML.
 
@@ -187,6 +201,7 @@ def normalize_yaml_string(yaml_text: str) -> NormalizationReport:
     # original document didn't author. Pydantic-captured contract defaults
     # are preserved.
     dumped = cfg.model_dump(mode="json", exclude_none=True)
+    _drop_unauthored_deposit_openings(cfg, dumped)
     canonical = _canonicalize(dumped)
 
     normalized_yaml = yaml.safe_dump(

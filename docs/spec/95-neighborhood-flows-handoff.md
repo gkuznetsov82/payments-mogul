@@ -1,6 +1,6 @@
 # Neighborhood Flows Handoff
 
-**Status:** Ready for implementation.
+**Status:** Delivered on `web-client` 2026-12-30 (`65819ce`, `4a1f1a9`, `b5b6473`). Not merged to `main`. Architect review the same day accepted the delivery. The silent points are ruled in `60-screen-specs.md` §Neighborhood flows.
 **Binding level:** Process-binding handoff; behavior is governed by ADR-0011 and chapters `12`, `52`, `60`, `61`, `62` and `70`.
 
 ## Problem

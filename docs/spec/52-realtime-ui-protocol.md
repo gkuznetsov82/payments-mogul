@@ -283,8 +283,8 @@ Stages 2 and 3 were delivered on 2026-12-25 and their fields are required. Stage
   - the fields of its `invoice_transaction_event`,
   - `on_hold` (`boolean`),
   - `last_resolution`: the payload of its latest `settlement_resolution_event`, or null when there has been none.
-- `ledgers` (`array`): one entry per `(product_id, ledger_ref)` that has been posted to. Each entry carries `product_id`, `ledger_ref`, `path`, `currency`, `net_amount` and `posting_count`.
-  - `net_amount` is the sum of postings into the ledger minus the sum of postings out of it, over every `posting_entry_event` of the world generation.
+- `ledgers` (`array`): one entry per ledger row. A product-wide ledger is one row, keyed `(product_id, ledger_ref)`, with `holder_id` null. A ledger whose path contains `{ctx.holder}` is one row per holder, keyed `(product_id, ledger_ref, holder_id)`. Each entry carries `product_id`, `ledger_ref`, `holder_id`, `path`, `currency`, `net_amount` and `posting_count`.
+  - `net_amount` is the opening amount of that row, plus the sum of postings into it, minus the sum of postings out of it, over the world generation. A `customer_funds` row opens at the link `opening_balance`. A product-wide ledger opens at `0` unless the world authors another opening amount. `net_amount` may be negative.
 - `containers[]` entries additionally carry `movement_net` and `movement_count`, over every `value_transfer_event` of the world generation whose status is not `failed`.
 - The numeric typing contract applies to every new count and amount.
 
@@ -398,7 +398,7 @@ The "server offline" state must not be terminal for the client session. The oper
 - A money flow uses `value_transfer_event` of the committed `tick_id`: `amount`, `status`, `source_product_id`, `destination_product_id`, `source_holder_id`, `destination_holder_id`.
 - A settlement flow uses `settlement_resolution_event` of that tick: `final_status`, `settled_amount`, `payer_product_id`, `beneficiary_product_id`, `debtor_agent_id`, `creditor_agent_id`.
 - A population absorption uses `action_outcome` of that tick with `intent_kind` `Absorb`: `pop_id` and `successful_total_amount`.
-- A message edge uses `transaction_intent_event` of that tick: `status`, `product_id`, `destination_product_id`, `intent_id`, `amount`.
+- A message edge uses `transaction_intent_event` of that tick: `status`, `product_id`, `destination_product_id`, `intent_id`, `amount`. An intent is drawn when `status` is not `rejected`.
 
 ## Web client (ADR-0009)
 

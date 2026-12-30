@@ -1334,7 +1334,17 @@ async def test_load_is_rejected_when_the_instrument_cannot_take_it(tmp_path):
     # 5: no balance container.
     data = _no_spend(_dual_world(opening_balance=0.0))
     _own_funds(data, 10.0, 0.0)
-    del _product(data, *ISSUER)["balance_container_ref"]
+    # The instrument names no balance container, and its profile declares no
+    # `{ctx.holder}` container (ADR-0008 decision 84: with one, the world is
+    # `E_HOLDER_CONTAINER_INVALID`).
+    issuer = _product(data, *ISSUER)
+    balance_ref = issuer.pop("balance_container_ref")
+    prof = _profile(data, issuer["pipeline_profile_id"])
+    prof["value_container_construction"] = [
+        c for c in prof["value_container_construction"] if c["container_ref"] != balance_ref]
+    prof["asset_transfer_rules"] = [
+        r for r in prof["asset_transfer_rules"]
+        if balance_ref not in (r.get("source_container_ref"), r.get("destination_container_ref"))]
     eng = _engine_for(_write(tmp_path, data, "nocontainer.yaml"))
     events = await _run_ticks(eng, 1)
     load = _outcomes(events, "Load", tick=1)[0]
