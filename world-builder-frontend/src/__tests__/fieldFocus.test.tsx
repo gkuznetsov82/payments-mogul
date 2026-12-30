@@ -11,6 +11,7 @@ import { describe, expect, it } from "vitest";
 
 import { FieldFocusScope } from "../components/FieldFocusScope";
 import {
+  diagnosticFieldPath,
   bestFieldPath,
   fieldPathMatches,
   FieldFocusProvider,
@@ -167,5 +168,20 @@ describe("markFocusedField", () => {
     expect(container.querySelectorAll('[data-field-focused="true"]')).toHaveLength(1);
     expect(markFocusedField(container, focusOn("regions[region_home].calendar_id"))).toBeNull();
     expect(container.querySelectorAll("[data-field-focused]")).toHaveLength(0);
+  });
+});
+
+// Review finding diagnostic-field-not-opened-for-schema-errors: the field a
+// diagnostic names is its `field_path`, written as a pane writes `data-path`.
+describe("diagnosticFieldPath", () => {
+  it("is the field_path when the diagnostic carries one, else the path", () => {
+    expect(
+      diagnosticFieldPath({ path: "world.pops.0.pop_count", field_path: `${POP}.pop_count` }),
+    ).toBe(`${POP}.pop_count`);
+    expect(diagnosticFieldPath({ path: `${POP}.pop_label` })).toBe(`${POP}.pop_label`);
+    expect(diagnosticFieldPath({ path: `${POP}.pop_label`, field_path: null })).toBe(
+      `${POP}.pop_label`,
+    );
+    expect(diagnosticFieldPath({ path: null })).toBeNull();
   });
 });

@@ -8,12 +8,13 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 
 import { EntityPanel, readForm, type EntityPanelProps } from "../components/EntityPanel";
-import { fieldText, initialDraft, jsonText, readDraft } from "../components/EntityFields";
-import type { InspectField, InspectPayload, SessionState } from "../lib/editorTypes";
+import { fieldText, initialDraft, isMoneyObject, jsonText, readDraft, refText } from "../components/EntityFields";
+import type { CatalogEntry, InspectField, InspectPayload, RefusalBody, SessionState } from "../lib/editorTypes";
 import { FieldFocusProvider, type FieldFocus } from "../lib/fieldFocus";
 import { inspectPath } from "../lib/inspectApi";
 import { captured, installFetch, respond, type Captured, type RecordedCall } from "./editorHarness";
 import inspectCaptured from "./fixtures/inspectCaptured.json";
+import kitCatalog from "./fixtures/kitCatalog.json";
 import {
   contract,
   feePayload,
@@ -25,12 +26,26 @@ import {
 
 const PRODUCT_NODE = "product:vendor_alpha/prod_prepaid_alpha";
 
-/** An answer of the running service (fixtures/inspectCaptured.json), copied. */
+/** An answer of the running service (fixtures/inspectCaptured.json, written
+ *  by scripts/capture-fixtures.mjs), copied. The tests on these answers read
+ *  ids, labels and titles from the answer itself: a capture from a service
+ *  that words a label differently, or from a world with other ids, must not
+ *  need a change here. */
 function service(name: string): Captured<InspectPayload> {
   const entry = (inspectCaptured as unknown as Record<string, Captured<InspectPayload>>)[name];
   if (!entry || typeof entry !== "object") throw new Error(`no captured inspect answer '${name}'`);
   return JSON.parse(JSON.stringify({ status: entry.status, body: entry.body })) as Captured<InspectPayload>;
 }
+
+/** A refusal of the running service's inspect route, copied. */
+function serviceRefusal(name: string): Captured<RefusalBody> {
+  return service(name) as unknown as Captured<RefusalBody>;
+}
+
+/** The names of the captured answers that are labeled fields (status 200). */
+const CAPTURED_PAYLOADS = Object.entries(inspectCaptured as unknown as Record<string, unknown>)
+  .filter(([, entry]) => typeof entry === "object" && entry !== null && (entry as Captured).status === 200)
+  .map(([name]) => name);
 
 /** Every field of a payload: those of its sections and those of its rows. */
 function allFields(payload: InspectPayload): InspectField[] {
@@ -95,6 +110,27 @@ function sectionEl(title: string): HTMLElement {
     .find((el) => el.getAttribute("data-title") === title);
   if (!found) throw new Error(`no section '${title}'`);
   return found;
+}
+
+/** The shown rows of the section of a captured payload whose rows carry the
+ *  field `key`, with the rows of the payload. The section is found by what
+ *  its rows hold, not by its title. */
+function rowsWithField(payload: InspectPayload, key: string) {
+  const index = payload.sections.findIndex((section) =>
+    (section.rows ?? []).some((row) => row.fields.some((field) => field.key === key)),
+  );
+  if (index < 0) throw new Error(`no section of the payload has rows with a field '${key}'`);
+  return {
+    rows: payload.sections[index].rows ?? [],
+    shown: within(screen.getAllByTestId("entity-section")[index]).getAllByTestId("entity-row"),
+  };
+}
+
+/** The arguments of an edit hint that address the entity: all but `drop`. */
+function idArgs(field: InspectField, ...drop: string[]): Record<string, unknown> {
+  const args = { ...(field.edit?.args ?? {}) };
+  for (const key of drop) delete args[key];
+  return args;
 }
 
 const inputs = () =>
@@ -563,6 +599,79 @@ describe("EntityPanel in Edit", () => {
   });
 });
 
+// Finding entity-pane-first-click-lost: the help line of a field was shown only
+// while the field had the focus (`:focus-within` switching `display`). The
+// press of a click on "Preview changes" took the focus from the field, the
+// line went, the button moved up before the release, and the click was lost.
+// The real-browser check of the fix is a pointer press and release on the
+// button after typing; here the two causes are pinned: the help is in the
+// flow whatever has the focus, and no rule of the pane's stylesheet changes
+// the layout with the focus.
+describe("entity-pane-first-click-lost: the pane does not move with the focus", () => {
+  it("the help of an editable field is shown under it whether or not the field has the focus", async () => {
+    const user = userEvent.setup();
+    inspectAnswers({ status: 200, body: contract(popPayload) });
+    const { onPreview } = renderPanel({ mode: "edit", nodeId: popPayload.node_id });
+    await screen.findByTestId("entity-header");
+    const withHelp = allFields(popPayload).filter((f) => f.edit !== null && f.help);
+    expect(withHelp.length).toBeGreaterThan(0);
+    const helps = () => screen.getAllByTestId("entity-field-help").map((el) => el.textContent);
+    const before = helps();
+    expect(before).toEqual(withHelp.map((f) => f.help));
+    // A help line is a part of its field, beside the label and the value.
+    for (const el of screen.getAllByTestId("entity-field-help")) {
+      expect(el.parentElement).toHaveAttribute("data-testid", "entity-field");
+      expect(el).toBeVisible();
+    }
+    // Typing in a field, and then pressing the button, changes none of them.
+    const input = screen.getByTestId("entity-input-daily_onboard");
+    await user.clear(input);
+    await user.type(input, "0.5");
+    expect(input).toHaveFocus();
+    expect(helps()).toEqual(before);
+    await user.click(screen.getByTestId("entity-preview"));
+    expect(input).not.toHaveFocus();
+    expect(helps()).toEqual(before);
+    expect(onPreview).toHaveBeenCalledTimes(1);
+  });
+
+  it("a read-only field has its help on the label only, in Inspect and in Edit", async () => {
+    inspectAnswers({ status: 200, body: contract(productPayload) });
+    const { rerenderWith } = renderPanel();
+    await screen.findByTestId("entity-header");
+    expect(screen.queryByTestId("entity-field-help")).toBeNull();
+    rerenderWith({ mode: "edit" });
+    const readOnly = fieldEl("product_id", sectionEl("Product"));
+    expect(within(readOnly).queryByTestId("entity-field-help")).toBeNull();
+    expect(within(readOnly).getByTestId("entity-field-label")).toHaveAttribute(
+      "title",
+      productPayload.sections[0].fields[0].help,
+    );
+  });
+
+  it("no rule of entityPanel.css changes the size or the place of anything with the focus", async () => {
+    // Vitest runs with `css: false`, so the stylesheet is read as text.
+    const fs = await import("node:fs/promises");
+    const css = (await fs.readFile("src/components/entityPanel.css", "utf-8")).replace(/\/\*[\s\S]*?\*\//g, "");
+    // What a focused element may change: how it is painted, never its box.
+    const PAINT_ONLY = new Set(["outline", "outline-offset", "outline-color", "border-color", "color", "background", "background-color", "box-shadow"]);
+    const focusRules = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+      .map(([, selector, body]) => ({ selector: selector.trim(), body }))
+      .filter((rule) => /:focus/.test(rule.selector));
+    // The pane does mark the focused input.
+    expect(focusRules.length).toBeGreaterThan(0);
+    for (const rule of focusRules) {
+      const properties = rule.body
+        .split(";")
+        .map((declaration) => declaration.split(":")[0].trim())
+        .filter(Boolean);
+      for (const property of properties) {
+        expect(PAINT_ONLY.has(property), `${rule.selector} sets ${property}`).toBe(true);
+      }
+    }
+  });
+});
+
 describe("EntityPanel and the session", () => {
   it("renders nothing without a session, and an empty slot without a selection", () => {
     const { calls } = inspectAnswers({ status: 200, body: contract(productPayload) });
@@ -577,15 +686,23 @@ describe("EntityPanel and the session", () => {
   });
 
   it.each([
-    [501, { ok: false, reason: "not_implemented", message: "inspect_node is not implemented yet" }, "does not answer labeled fields yet"],
-    [404, { ok: false, reason: "node_not_found", message: "no node" }, "no labeled fields for this selection"],
-    [409, { ok: false, reason: "document_unparseable", message: "the draft is not a YAML mapping" }, "the draft is not a YAML mapping"],
-  ])("a %i answer falls back to the fields of the analysis node", async (status, body, text) => {
-    inspectAnswers({ status, body });
+    ["node_not_found", 404],
+    ["document_unparsed", 409],
+  ])("the service's %s (%i) falls back to the fields of the analysis node", async (reason, status) => {
+    // The refusal as the service answers it (fixtures/inspectCaptured.json).
+    const answer = serviceRefusal(reason);
+    expect(answer.status).toBe(status);
+    expect(answer.body.reason).toBe(reason);
+    expect(typeof answer.body.message).toBe("string");
+    inspectAnswers(answer as Captured);
     renderPanel({ mode: "edit" });
     const note = await screen.findByTestId("entity-fallback");
     expect(note).toHaveAttribute("data-status", String(status));
-    expect(note).toHaveTextContent(text);
+    // A node the draft lacks is said in the pane's own words; any other
+    // refusal is reported with the message of the service.
+    expect(note).toHaveTextContent(
+      status === 404 ? "no labeled fields for this selection" : (answer.body.message as string),
+    );
     // The viewer's own fields of the node, labeled and read-only.
     const node = session().analysis.graph.nodes.find((n) => n.id === PRODUCT_NODE)!;
     expect(screen.getByTestId("entity-title")).toHaveTextContent(node.label);
@@ -602,6 +719,23 @@ describe("EntityPanel and the session", () => {
     expect(screen.getByTestId("entity-raw")).not.toHaveAttribute("open");
     expect(screen.getByTestId("entity-panel")).toHaveAttribute("data-state", "fallback");
   });
+
+  // Finding dead-scaffolding-left: the pane had wording for "a service without
+  // inspect (501)", which no service answers. The inspect route is part of
+  // the service; a status the pane has no case for is reported like any
+  // other failure, with what the service said.
+  it.each([500, 501, 503])(
+    "dead-scaffolding-left: a %i has no wording of its own, the pane reports the service's message",
+    async (status) => {
+      inspectAnswers({ status, body: { ok: false, reason: "internal_error", message: "the service failed" } });
+      renderPanel({ mode: "edit" });
+      const note = await screen.findByTestId("entity-fallback");
+      expect(note).toHaveAttribute("data-status", String(status));
+      expect(note).toHaveTextContent("Labeled fields could not be read: the service failed");
+      expect(note).not.toHaveTextContent(/does not answer|yet/);
+      expect(screen.getByTestId("entity-panel")).toHaveAttribute("data-state", "fallback");
+    },
+  );
 
   it("does not crash on a network failure, an answer that is not JSON, or a node the graph lacks", async () => {
     globalThis.fetch = vi.fn(() => Promise.reject(new Error("connection refused"))) as typeof fetch;
@@ -954,19 +1088,16 @@ describe("EntityPanel on the answers of the service", () => {
     await screen.findByTestId("entity-header");
 
     // One half changed: the other goes with it at its current value.
+    const ids = idArgs(role, "claim_ref");
+    expect(ids).toEqual(idArgs(ref, "custodian_role"));
     const refInput = screen.getByTestId("entity-input-settlement_claim_ref.claim_ref");
     await user.clear(refInput);
-    await user.type(refInput, "fees");
+    await user.type(refInput, "another_claim");
     await user.click(screen.getByTestId("entity-preview"));
     expect(onPreview).toHaveBeenLastCalledWith([
       {
         op: "set_settlement_claim_ref",
-        args: {
-          vendor_id: "vendor_alpha",
-          product_id: "prod_prepaid_alpha",
-          custodian_role: "correspondent_product",
-          claim_ref: "fees",
-        },
+        args: { ...ids, custodian_role: role.value, claim_ref: "another_claim" },
       },
     ]);
 
@@ -974,17 +1105,12 @@ describe("EntityPanel on the answers of the service", () => {
     // the old one the other half carries.
     const roleInput = screen.getByTestId("entity-input-settlement_claim_ref.custodian_role");
     await user.clear(roleInput);
-    await user.type(roleInput, "funding_rail_product");
+    await user.type(roleInput, "another_role");
     await user.click(screen.getByTestId("entity-preview"));
     expect(onPreview).toHaveBeenLastCalledWith([
       {
         op: "set_settlement_claim_ref",
-        args: {
-          vendor_id: "vendor_alpha",
-          product_id: "prod_prepaid_alpha",
-          custodian_role: "funding_rail_product",
-          claim_ref: "fees",
-        },
+        args: { ...ids, custodian_role: "another_role", claim_ref: "another_claim" },
       },
     ]);
     // The fee claim, the same pair under another operation, is not touched.
@@ -995,29 +1121,32 @@ describe("EntityPanel on the answers of the service", () => {
     const user = userEvent.setup();
     const answer = service("pop");
     inspectAnswers(answer);
-    const { onPreview } = renderPanel({ mode: "edit", nodeId: "pop:pop_main" });
+    const { onPreview } = renderPanel({ mode: "edit", nodeId: answer.body.node_id });
     await screen.findByTestId("entity-header");
-    const needs = within(sectionEl("Spending needs")).getAllByTestId("entity-row");
-    const first = answer.body.sections.find((s) => s.title === "Spending needs")!.rows![0];
+    // The needs: the rows that carry a share and a category.
+    const { rows, shown: needs } = rowsWithField(answer.body, "share");
+    const first = rows[0];
     const share = first.fields.find((f) => f.key === "share")!;
     const category = first.fields.find((f) => f.key === "category")!;
+    expect(share.edit!.op).toBe(category.edit!.op);
     const categoryInput = within(needs[0]).getByTestId("entity-input-category");
     await user.clear(categoryInput);
-    await user.type(categoryInput, "pharmacy");
+    await user.type(categoryInput, "another_category");
     const shareInput = within(needs[0]).getByTestId("entity-input-share");
     await user.clear(shareInput);
     await user.type(shareInput, "0.35");
     await user.click(screen.getByTestId("entity-preview"));
     expect(onPreview).toHaveBeenCalledWith([
       {
-        op: "update_spending_need",
-        args: { ...share.edit!.args, [category.edit!.arg]: "pharmacy", share: 0.35 },
+        op: share.edit!.op,
+        args: { ...share.edit!.args, [category.edit!.arg]: "another_category", share: 0.35 },
       },
     ]);
     // The address of the need is still in the batch, beside its new name.
     const sent = onPreview.mock.calls[0][0][0].args;
+    expect(category.edit!.arg).not.toBe("category");
     expect(sent.category).toBe(category.value);
-    expect(sent.pop_id).toBe("pop_main");
+    expect(sent.pop_id).toBe(answer.body.id);
   });
 
   it("a list of declared values is a set of checkboxes (the classes a channel accepts)", async () => {
@@ -1053,16 +1182,20 @@ describe("EntityPanel on the answers of the service", () => {
   it("a composite reference reads as its ids, in Inspect and as an option", async () => {
     const answer = service("pop");
     const custodian = allFields(answer.body).find((f) => f.key === "custodian_product")!;
-    expect(custodian.value).toEqual({ vendor_id: "vendor_proto_bank", product_id: "prod_proto_bank_deposits" });
+    // The custodian of a banked Pop is addressed by two ids.
+    const parts = Object.values(custodian.value as Record<string, unknown>);
+    expect(parts.length).toBeGreaterThan(1);
+    expect(parts.every((part) => typeof part === "string")).toBe(true);
+    const text = parts.join(" / ");
+    expect(refText(custodian.value)).toBe(text);
     inspectAnswers(answer);
-    const { rerenderWith } = renderPanel({ nodeId: "pop:pop_main" });
+    const { rerenderWith } = renderPanel({ nodeId: answer.body.node_id });
     await screen.findByTestId("entity-header");
-    expect(within(fieldEl("custodian_product")).getByTestId("entity-field-value")).toHaveTextContent(
-      "vendor_proto_bank / prod_proto_bank_deposits",
-    );
-    rerenderWith({ nodeId: "pop:pop_main", mode: "edit" });
+    expect(within(fieldEl("custodian_product")).getByTestId("entity-field-value")).toHaveTextContent(text);
+    expect(within(fieldEl("custodian_product")).getByTestId("entity-field-value").textContent).not.toContain("{");
+    rerenderWith({ nodeId: answer.body.node_id, mode: "edit" });
     const select = screen.getByTestId("entity-input-custodian_product") as HTMLSelectElement;
-    expect(select.selectedOptions[0].textContent).toBe("vendor_proto_bank / prod_proto_bank_deposits");
+    expect(select.selectedOptions[0].textContent).toBe(text);
   });
 
   it("the captured link of a Pop to an instrument is a form of its own (a selected edge)", async () => {
@@ -1078,6 +1211,10 @@ describe("EntityPanel on the answers of the service", () => {
     await screen.findByTestId("entity-header");
     expect(calls[0].path).toContain(`edge_kind=${edge.kind}`);
     expect(screen.getByTestId("entity-kind")).toHaveTextContent("Product link");
+    const fields = allFields(answer.body);
+    const count = fields.find((f) => f.key === "onboarded_count")!;
+    const amount = fields.find((f) => f.key === "load_target_amount")!;
+    expect(amount.type).toBe("money");
     const onboarded = screen.getByTestId("entity-input-onboarded_count");
     await user.clear(onboarded);
     await user.type(onboarded, "120");
@@ -1085,41 +1222,54 @@ describe("EntityPanel on the answers of the service", () => {
     await user.clear(target);
     await user.type(target, "150");
     await user.click(screen.getByTestId("entity-preview"));
+    // One operation on the link, addressed by the ids the service gave; the
+    // amount keeps the form it is authored in.
     expect(onPreview).toHaveBeenCalledWith([
       {
-        op: "update_product_link",
+        op: count.edit!.op,
         args: {
-          pop_id: "pop_main",
-          vendor_id: "vendor_alpha",
-          product_id: "prod_prepaid_alpha",
+          ...count.edit!.args,
           onboarded_count: 120,
-          load_target_amount: { amount: 150, currency: "USD" },
+          load_target_amount: isMoneyObject(amount.value)
+            ? { amount: 150, currency: amount.value.currency }
+            : 150,
         },
       },
     ]);
+    expect(amount.edit!.op).toBe(count.edit!.op);
+    expect(amount.edit!.args).toEqual(count.edit!.args);
+    const captured = answer.body.actions.find((a) => a.kind === "delete")!;
     const del = screen.getAllByTestId("entity-action").find((b) => b.getAttribute("data-kind") === "delete")!;
     expect(del).toHaveClass("wb-btn-danger");
     await user.click(del);
-    expect(onOpenOperation).toHaveBeenLastCalledWith(del.getAttribute("data-op"), {
-      pop_id: "pop_main",
-      vendor_id: "vendor_alpha",
-      product_id: "prod_prepaid_alpha",
-    });
+    expect(onOpenOperation).toHaveBeenLastCalledWith(captured.op, captured.args);
   });
 
   it("a long text is a multi-line box, and a small object is one line of JSON", async () => {
     const answer = service("fee");
-    const steps = answer.body.sections.find((s) => (s.rows ?? []).some((r) => r.fields.some((f) => f.key === "text")))!;
-    const text = steps.rows![0].fields.find((f) => f.key === "text")!;
-    expect(String(text.value).length).toBeGreaterThan(44);
+    const fields = allFields(answer.body);
+    const editableStrings = fields.filter(
+      (f) => f.edit !== null && f.type === "string" && typeof f.value === "string" && f.value !== "",
+    );
+    // The n-th input of a key is the n-th editable field of that key.
+    const inputOf = (field: InspectField) =>
+      screen.getAllByTestId(`entity-input-${field.key}`)[
+        fields.filter((f) => f.key === field.key && f.edit !== null).indexOf(field)
+      ];
+    // The text of a non-payment step is long; an id or a role is short.
+    const long = editableStrings.find((f) => (f.value as string).length > 44)!;
+    const short = editableStrings.find((f) => (f.value as string).length <= 44)!;
+    expect(long).toBeDefined();
+    expect(short).toBeDefined();
     inspectAnswers(answer);
     renderPanel({ mode: "edit", nodeId: answer.body.node_id });
     await screen.findByTestId("entity-header");
-    const box = screen.getAllByTestId("entity-input-text")[0] as HTMLTextAreaElement;
+    const box = inputOf(long) as HTMLTextAreaElement;
     expect(box.tagName).toBe("TEXTAREA");
-    expect(box.value).toBe(text.value);
+    expect(box.value).toBe(long.value);
     // A short string stays a one-line input.
-    expect(screen.getByTestId("entity-input-beneficiary_role").tagName).toBe("INPUT");
+    expect(inputOf(short).tagName).toBe("INPUT");
+    expect((inputOf(short) as HTMLInputElement).value).toBe(short.value);
     expect(jsonText({ product_id: "prod_scheme_access" })).toBe('{"product_id":"prod_scheme_access"}');
     expect(jsonText([{ geography: "domestic", category: "grocery", presence: "in_person" }])).toContain("\n");
   });
@@ -1145,7 +1295,8 @@ describe("EntityPanel on the answers of the service", () => {
     // Every section is open until the author folds it.
     expect(folds().length).toBe(answer.body.sections.length);
     expect(folds().every((fold) => fold.open)).toBe(true);
-    const frictions = sectionEl("Frictions").querySelector<HTMLDetailsElement>("details.wb-entity-fold")!;
+    // The section that holds the onboarding friction, whatever its title.
+    const frictions = fieldEl("onboarding_friction").closest<HTMLDetailsElement>("details.wb-entity-fold")!;
     frictions.open = false;
     expect(screen.getByTestId("entity-input-onboarding_friction")).not.toBeVisible();
     // The field keeps its document path, which is how a diagnostic finds it.
@@ -1159,12 +1310,73 @@ describe("EntityPanel on the answers of the service", () => {
     expect(screen.getByTestId("entity-input-onboarding_friction")).toBeVisible();
   });
 
-  it("the 404 of the service for a node the draft lacks falls back", async () => {
-    const answer = service("node_not_found") as unknown as Captured;
-    expect(answer.status).toBe(404);
-    inspectAnswers(answer);
-    renderPanel({ nodeId: PRODUCT_NODE });
-    expect(await screen.findByTestId("entity-fallback")).toHaveAttribute("data-status", "404");
-    expect(screen.getByTestId("entity-title")).toHaveTextContent("Alpha Prepaid Card");
+  // Finding frontend-fixtures-stale: the captured answers were older than the
+  // service (no kit action anywhere; kit entries of an earlier catalogue).
+  // These checks are on the structure of the two captures, never on wording.
+  describe("frontend-fixtures-stale: the captures are of one service and one template", () => {
+    const kits = (kitCatalog as unknown as { kits: CatalogEntry[] }).kits;
+    const meta = (fixture: unknown) => fixture as { _template?: unknown; _captured_at?: unknown };
+
+    it("both fixtures record the template and the time of their capture, and they are the same capture", () => {
+      expect(typeof meta(inspectCaptured)._template).toBe("string");
+      expect(meta(kitCatalog)._template).toBe(meta(inspectCaptured)._template);
+      expect(Number.isNaN(Date.parse(String(meta(inspectCaptured)._captured_at)))).toBe(false);
+      expect(meta(kitCatalog)._captured_at).toBe(meta(inspectCaptured)._captured_at);
+    });
+
+    it("an entity offers the kits that apply to it, and each is a kit of the captured catalogue", async () => {
+      const kitNames = new Set(kits.map((kit) => kit.name));
+      const offered = CAPTURED_PAYLOADS.flatMap((name) => {
+        const payload = service(name).body;
+        return [...payload.actions, ...payload.sections.flatMap((s) => (s.rows ?? []).flatMap((r) => r.actions))]
+          .filter((action) => action.kind === "kit")
+          .map((action) => ({ name, op: action.op }));
+      });
+      // A capture from before the kits were registered has none.
+      expect(offered.length).toBeGreaterThan(0);
+      for (const action of offered) expect(kitNames.has(action.op), `${action.name}: ${action.op}`).toBe(true);
+      // The shape the service names on an entity is a kit of the catalogue too.
+      for (const name of CAPTURED_PAYLOADS) {
+        const shape = service(name).body.shape;
+        if (shape) expect(kitNames.has(shape.kit), `${name}: ${shape.kit}`).toBe(true);
+      }
+
+      // In Edit the pane shows them as actions that open the kit's form.
+      const user = userEvent.setup();
+      const withKit = service(offered[0].name);
+      inspectAnswers(withKit);
+      const { onOpenOperation } = renderPanel({ mode: "edit", nodeId: withKit.body.node_id });
+      await screen.findByTestId("entity-header");
+      const buttons = screen.getAllByTestId("entity-action").filter((b) => b.getAttribute("data-kind") === "kit");
+      const captured = withKit.body.actions.filter((action) => action.kind === "kit");
+      expect(buttons.map((b) => b.getAttribute("data-op"))).toEqual(captured.map((action) => action.op));
+      await user.click(buttons[0]);
+      expect(onOpenOperation).toHaveBeenLastCalledWith(captured[0].op, captured[0].args);
+    });
+
+    it("every captured answer has the fields of the contract the pane reads", () => {
+      expect(CAPTURED_PAYLOADS.length).toBeGreaterThan(4);
+      for (const name of CAPTURED_PAYLOADS) {
+        const payload = service(name).body;
+        expect(typeof payload.node_id, name).toBe("string");
+        expect(typeof payload.kind, name).toBe("string");
+        expect(typeof payload.title, name).toBe("string");
+        expect(Array.isArray(payload.actions), name).toBe(true);
+        for (const action of payload.actions) {
+          expect(typeof action.op, name).toBe("string");
+          expect(typeof action.kind, name).toBe("string");
+          expect(typeof action.label, name).toBe("string");
+        }
+        for (const field of allFields(payload)) {
+          expect(typeof field.key, name).toBe("string");
+          expect(typeof field.label, name).toBe("string");
+          expect(typeof field.type, name).toBe("string");
+          if (field.edit) {
+            expect(typeof field.edit.op, `${name}.${field.key}`).toBe("string");
+            expect(typeof field.edit.arg, `${name}.${field.key}`).toBe("string");
+          }
+        }
+      }
+    });
   });
 });

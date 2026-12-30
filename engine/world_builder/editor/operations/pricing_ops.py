@@ -47,7 +47,15 @@ _COUNT_COST = {
             "else money.default_currency"),
     },
     "required": ["amount"],
+    # A misnamed key is refused by the registry, not dropped.
+    "additionalProperties": False,
 }
+
+# The registry's money schema with its object form closed: `overdue_amount`
+# is written as given, so a key it does not have would reach the document.
+_MONEY = {**MONEY, "anyOf": [
+    {**form, "additionalProperties": False} if form.get("type") == "object" else form
+    for form in MONEY["anyOf"]]}
 
 _PROFILE_ID = described(STRING, "pipeline_profile_id of the profile that authors the contract")
 _FEE_ID = described(STRING, "fee_id of one fee of that profile")
@@ -439,7 +447,7 @@ _STEP_PROPERTIES: dict[str, dict[str, Any]] = {
     "date_offset_days": described(INTEGER, "Offset (>= 0); required when date_policy contains plus_x"),
     "text": described(STRING, "The message of the step (non-empty)"),
     "overdue_amount": described(
-        MONEY,
+        _MONEY,
         "Optional: the step also needs the unpaid aggregate to be above this amount (> 0): "
         "a number, or {amount, currency}. Written as given"),
     "penalty_fee_id": described(
@@ -449,7 +457,8 @@ _STEP_PROPERTIES: dict[str, dict[str, Any]] = {
     "fixed_amount": described(
         {"type": "object",
          "properties": {"amount": NUMBER, "currency": STRING},
-         "required": ["amount", "currency"]},
+         "required": ["amount", "currency"],
+         "additionalProperties": False},
         "Penalty step: a fixed charge {amount, currency}"),
     "continue_while_unpaid": described(
         BOOLEAN, "Penalty step: true repeats the penalty while the aggregate stays unpaid"),
@@ -464,6 +473,7 @@ _STEP = {
     "type": "object",
     "properties": _STEP_PROPERTIES,
     "required": ["event_type", "date_policy", "text"],
+    "additionalProperties": False,
 }
 
 
@@ -524,15 +534,9 @@ def set_non_payment_sequence(ctx: OpContext, args: dict[str, Any]) -> None:
               {"non_payment_sequence": before}, {"non_payment_sequence": None})
         return
     taken = _taken_contract_ids(profile)
+    # A misnamed step field never reaches here: the step schema is closed
+    # (`additionalProperties: False`), so the registry refuses it.
     for index, step in enumerate(steps):
-        unknown = sorted(k for k in step if k not in _STEP_PROPERTIES)
-        if unknown:
-            raise OperationError(
-                "invalid_argument",
-                f"{op}: steps[{index}] has unknown field(s) {unknown}; a step takes "
-                f"{sorted(_STEP_PROPERTIES)}",
-                details={"argument": "steps", "index": index, "unknown": unknown,
-                         "accepted": sorted(_STEP_PROPERTIES)})
         penalty_fee_id = step.get("penalty_fee_id")
         if penalty_fee_id is not None and penalty_fee_id in taken:
             raise OperationError(

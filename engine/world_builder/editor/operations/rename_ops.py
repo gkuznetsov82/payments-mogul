@@ -10,7 +10,9 @@ delete shares. The preview lists every rewritten field (`rebound`).
 
 Refused here: an entity that does not exist, a new id equal to the current
 one, and a new id that is already taken (`id_in_use`). `rename_vendor` to the
-id of MAL is refused the same way. Nothing else is judged: renaming a demand
+id of MAL is refused the same way, and so is `rename_fee` or `rename_demand`
+to an id an intent carries: a trigger names fee, demand and intent ids alike.
+Nothing else is judged: renaming a demand
 whose id the contract fixes (a funding demand, for one) is written, and the
 loader reports what the world then lacks.
 """
@@ -154,14 +156,42 @@ def rename_profile(ctx: OpContext, args: dict[str, Any]) -> None:
     _rewrite(ctx, entity, {"pipeline_profile_id": new_id}, new_id)
 
 
-def _require_unused_contract_id(profile: dict[str, Any], kind: str, new_id: str) -> None:
+def _require_unused_contract_id(doc: dict[str, Any], profile: dict[str, Any], kind: str, new_id: str) -> None:
     """A fee id, a settlement demand id and a penalty fee id of one profile
-    share the ids a trigger may name; the loader keeps them distinct."""
+    share the ids a trigger may name; the loader keeps them distinct. A
+    trigger names an intent id the same way, in any profile, so an id an
+    intent entry declares or forwards is taken too: a fee or a demand of that
+    id would make every trigger on it read two ways."""
     if new_id in refs.contract_ids(profile):
         error = d.in_use(kind, new_id)
         error.details["pipeline_profile_id"] = profile.get("pipeline_profile_id")
         error.details["codes"] = ["E_NON_PAYMENT_PENALTY_ID_INVALID"]
         raise error
+    if refs.intent_id_known(doc, new_id):
+        raise OperationError(
+            "id_in_use",
+            f"{kind} id '{new_id}' is an intent id of the document (an intent_id or an "
+            "outgoing_intent_id of a profile); a trigger on it names the intent",
+            details={"kind": kind, "id": new_id, "taken_by": "intent",
+                     "pipeline_profile_id": profile.get("pipeline_profile_id")})
+
+
+def _note_triggers_left_alone(ctx: OpContext, op: str, entity: refs.Entity, noun: str) -> None:
+    """Say which triggers on the old id the rename does not rewrite, and why."""
+    left_alone = refs.triggers_left_alone(ctx.doc, entity)
+    if not left_alone:
+        return
+    if refs.intent_id_known(ctx.doc, entity.own_id):
+        why = f"an intent also carries the id '{entity.own_id}'"
+    elif entity.kind == "demand" and refs.demand_declared_elsewhere(ctx.doc, entity.profile, entity.own_id):
+        why = f"another profile also declares settlement demand '{entity.own_id}'"
+    else:
+        why = f"their profile declares a fee '{entity.own_id}' of its own"
+    ctx.note(
+        "rename",
+        f"{op}: {why}, so {len(left_alone)} trigger(s) on that id are not read as this {noun}'s "
+        "and are left as they are: " + "; ".join(r.path for r in left_alone),
+        paths=[r.path for r in left_alone])
 
 
 @operation(
@@ -169,13 +199,16 @@ def _require_unused_contract_id(profile: dict[str, Any], kind: str, new_id: str)
     group="rename",
     summary=(
         "Change a fee_id and rewrite every trigger of the same profile that named it: later "
-        "fees, settlement demands, posting rules and asset transfers."
+        "fees, settlement demands, posting rules and asset transfers. While an intent carries "
+        "the same id, a trigger on it is the intent's and is left as it is."
     ),
     params={
         "pipeline_profile_id": _PROFILE_ID,
         "fee_id": described(STRING, "Current fee_id"),
         "new_fee_id": described(
-            STRING, "New fee_id; not a fee_id, settlement_demand_id or penalty_fee_id of the profile"),
+            STRING,
+            "New fee_id; not a fee_id, settlement_demand_id or penalty_fee_id of the profile, and "
+            "not an intent_id or outgoing_intent_id of any profile"),
     },
     required=("pipeline_profile_id", "fee_id", "new_fee_id"),
     codes=("E_FEE_TRIGGER_UNKNOWN", "E_NON_PAYMENT_PENALTY_ID_INVALID"),
@@ -185,7 +218,8 @@ def rename_fee(ctx: OpContext, args: dict[str, Any]) -> None:
         ctx.doc, "fee", {"pipeline_profile_id": args["pipeline_profile_id"], "fee_id": args["fee_id"]})
     new_id = args["new_fee_id"]
     _require_change("rename_fee", entity.own_id, new_id, "new_fee_id")
-    _require_unused_contract_id(entity.profile, "fee", new_id)
+    _require_unused_contract_id(ctx.doc, entity.profile, "fee", new_id)
+    _note_triggers_left_alone(ctx, "rename_fee", entity, "fee")
     _rewrite(ctx, entity, {**entity.key, "fee_id": new_id}, new_id)
 
 
@@ -195,7 +229,9 @@ def rename_fee(ctx: OpContext, args: dict[str, Any]) -> None:
     summary=(
         "Change a settlement_demand_id and rewrite every trigger that named it: a later demand, "
         "a posting rule or an asset transfer, in the same profile and, while no other profile "
-        "declares a demand of that id, in every other profile."
+        "declares a demand of that id, in every other profile that declares no fee of that id. "
+        "While an intent carries the same id, a trigger on it is the intent's and is left as "
+        "it is."
     ),
     params={
         "pipeline_profile_id": _PROFILE_ID,
@@ -203,7 +239,7 @@ def rename_fee(ctx: OpContext, args: dict[str, Any]) -> None:
         "new_settlement_demand_id": described(
             STRING,
             "New settlement_demand_id; not a fee_id, settlement_demand_id or penalty_fee_id of "
-            "the profile"),
+            "the profile, and not an intent_id or outgoing_intent_id of any profile"),
     },
     required=("pipeline_profile_id", "settlement_demand_id", "new_settlement_demand_id"),
     codes=("E_FEE_TRIGGER_UNKNOWN", "E_NON_PAYMENT_PENALTY_ID_INVALID", "E_POP_SETTLEMENT_INVALID"),
@@ -214,15 +250,8 @@ def rename_demand(ctx: OpContext, args: dict[str, Any]) -> None:
         "settlement_demand_id": args["settlement_demand_id"]})
     new_id = args["new_settlement_demand_id"]
     _require_change("rename_demand", entity.own_id, new_id, "new_settlement_demand_id")
-    _require_unused_contract_id(entity.profile, "settlement demand", new_id)
-    left_alone = refs.demand_triggers_left_alone(ctx.doc, entity)
-    if left_alone:
-        ctx.note(
-            "rename",
-            f"rename_demand: another profile also declares settlement demand '{entity.own_id}', so "
-            f"{len(left_alone)} trigger(s) on that id in other profiles are left as they are: "
-            + "; ".join(r.path for r in left_alone),
-            paths=[r.path for r in left_alone])
+    _require_unused_contract_id(ctx.doc, entity.profile, "settlement demand", new_id)
+    _note_triggers_left_alone(ctx, "rename_demand", entity, "settlement demand")
     _rewrite(ctx, entity, {**entity.key, "settlement_demand_id": new_id}, new_id)
 
 

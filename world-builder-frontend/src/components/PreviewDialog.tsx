@@ -27,6 +27,11 @@
 //                      for an MCP host (spec 101); resolves to the token
 //   refusalActions     optional slot rendered under a refusal (the delete
 //                      dialog offers rebind / remove dependents / cascade there)
+//   companionOperations optional: the operation names a form can be opened for
+//   onAddCompanion     optional: a refusal that names a companion operation
+//                      (`refusal.details.companion`) offers "Add <companion>
+//                      to this batch" for each name in `companionOperations`;
+//                      called with that name
 
 import { useState, type ReactNode } from "react";
 
@@ -54,6 +59,8 @@ export interface PreviewDialogProps {
   onEditArguments?: () => void;
   onIssueConfirmToken?: () => Promise<string | null>;
   refusalActions?: ReactNode;
+  companionOperations?: ReadonlySet<string>;
+  onAddCompanion?: (operation: string) => void;
 }
 
 export function PreviewDialog(props: PreviewDialogProps) {
@@ -82,6 +89,8 @@ function RefusedView({
   onCancel,
   onEditArguments,
   refusalActions,
+  companionOperations,
+  onAddCompanion,
 }: PreviewDialogProps & { preview: Extract<PreviewState, { kind: "refused" }> }) {
   const refusal = preview.refusal;
   return (
@@ -119,7 +128,14 @@ function RefusedView({
             </>
           )}
         </dl>
-        {refusal && <RefusalDetails refusal={refusal} />}
+        {refusal && (
+          <RefusalDetails
+            refusal={refusal}
+            busy={busy}
+            companionOperations={companionOperations}
+            onAddCompanion={onAddCompanion}
+          />
+        )}
       </section>
 
       {refusalActions}
@@ -140,8 +156,34 @@ function RefusedView({
   );
 }
 
+/** The operations a refusal names as its missing companion. The service
+ *  gives one name, or alternatives separated by `|`; a name that is not an
+ *  operation of the catalog (an argument, say) is not offered. */
+export function companionOperationNames(
+  companion: unknown,
+  known: ReadonlySet<string> | undefined,
+): string[] {
+  if (!known) return [];
+  const parts = Array.isArray(companion) ? companion : [companion];
+  const names = parts
+    .filter((part): part is string => typeof part === "string")
+    .flatMap((part) => part.split("|"))
+    .map((name) => name.trim());
+  return [...new Set(names)].filter((name) => known.has(name));
+}
+
 /** Reference lists and named gaps of a refusal, without knowing every detail key. */
-function RefusalDetails({ refusal }: { refusal: Refusal }) {
+function RefusalDetails({
+  refusal,
+  busy,
+  companionOperations,
+  onAddCompanion,
+}: {
+  refusal: Refusal;
+  busy?: boolean;
+  companionOperations?: ReadonlySet<string>;
+  onAddCompanion?: (operation: string) => void;
+}) {
   const details = refusal.details ?? {};
   const references = Array.isArray(details.references) ? details.references : null;
   const codes = Array.isArray(details.codes) ? details.codes : null;
@@ -177,6 +219,20 @@ function RefusalDetails({ refusal }: { refusal: Refusal }) {
         <div className="wb-refusal-block" data-testid="refusal-companion">
           <h4>Missing companion</h4>
           <p>{formatValue(companion)}</p>
+          {onAddCompanion &&
+            companionOperationNames(companion, companionOperations).map((name) => (
+              <button
+                key={name}
+                type="button"
+                data-testid="refusal-add-companion"
+                data-op={name}
+                disabled={busy}
+                title="Keep the refused operation in the batch tray and open the form of the companion, to preview both as one batch"
+                onClick={() => onAddCompanion(name)}
+              >
+                Add {name} to this batch
+              </button>
+            ))}
         </div>
       )}
       {codes && codes.length > 0 && (
@@ -533,6 +589,47 @@ function DiffRow({ entry }: { entry: DiffEntry }) {
   );
 }
 
+const isNumber = (value: unknown): value is number =>
+  typeof value === "number" && Number.isFinite(value);
+
+/**
+ * The opening amount of a money fact, in words. The service gives a number,
+ * or an object: `{amount, currency}` with the bound the amount is held to
+ * (`at_least`: what it must cover; `expected`: what the world requires it to
+ * equal), or `{from, raised_by, to}` for an amount a kit raises. Any other
+ * shape is shown as the JSON the service sent.
+ */
+export function formatOpeningAmount(value: unknown): string {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    return formatValue(value);
+  }
+  const fact = value as Record<string, unknown>;
+  const keys = Object.keys(fact);
+  const only = (...allowed: string[]) => keys.every((k) => allowed.includes(k));
+  if (
+    isNumber(fact.amount) &&
+    only("amount", "currency", "at_least", "expected") &&
+    (fact.currency === undefined || fact.currency === null || typeof fact.currency === "string") &&
+    (fact.at_least === undefined || isNumber(fact.at_least)) &&
+    (fact.expected === undefined || isNumber(fact.expected))
+  ) {
+    const unit = fact.currency ? ` ${fact.currency}` : "";
+    const bounds: string[] = [];
+    if (isNumber(fact.at_least)) bounds.push(`at least ${fact.at_least}${unit}`);
+    if (isNumber(fact.expected)) bounds.push(`expected ${fact.expected}${unit}`);
+    return `${fact.amount}${unit}${bounds.length > 0 ? ` (${bounds.join(", ")})` : ""}`;
+  }
+  if (
+    isNumber(fact.from) &&
+    isNumber(fact.raised_by) &&
+    isNumber(fact.to) &&
+    only("from", "raised_by", "to")
+  ) {
+    return `${fact.from} raised by ${fact.raised_by} to ${fact.to}`;
+  }
+  return formatValue(value);
+}
+
 function MoneyFactRow({ fact }: { fact: MoneyFact }) {
   return (
     <tr data-testid="money-fact-row">
@@ -542,7 +639,7 @@ function MoneyFactRow({ fact }: { fact: MoneyFact }) {
       </td>
       <td data-testid="money-fact-field">{fact.profile_and_field}</td>
       <td data-testid="money-fact-holder">{fact.holder}</td>
-      <td data-testid="money-fact-opening">{formatValue(fact.opening_amount)}</td>
+      <td data-testid="money-fact-opening">{formatOpeningAmount(fact.opening_amount)}</td>
       <td data-testid="money-fact-source">{fact.payment_source}</td>
       <td data-testid="money-fact-resolution">{fact.runtime_resolution}</td>
     </tr>

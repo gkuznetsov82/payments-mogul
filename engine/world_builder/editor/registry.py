@@ -18,6 +18,7 @@ A kit is an operation whose handler applies primitives through
 from __future__ import annotations
 
 import copy
+import math
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
@@ -29,8 +30,10 @@ from engine.world_builder.editor.errors import OperationError
 # Parameters are JSON Schema property objects, so the same declaration feeds
 # the REST catalog, the MCP tool schema and the UI form. Only the subset below
 # is used: type (string | number | integer | boolean | object | array, or a
-# list of those), enum, items, properties, required, anyOf, description,
-# default (documentation only; a handler applies its own defaults).
+# list of those), enum, items, properties, required, additionalProperties
+# (only `False`: an object with a fixed shape refuses a key it does not
+# declare), anyOf, description, default (documentation only; a handler applies
+# its own defaults).
 
 STRING = {"type": "string"}
 NUMBER = {"type": "number"}
@@ -235,13 +238,40 @@ _JSON_TYPES: dict[str, tuple[type, ...]] = {
 }
 
 
+class _Mismatch(str):
+    """Why a value does not fit its schema. It reads as the reason text;
+    `reason` is the refusal reason `check_arguments` raises with and `details`
+    goes into the refusal's details."""
+
+    reason: str
+    details: dict[str, Any]
+
+    def __new__(cls, text: str, *, reason: str = "invalid_argument",
+                details: Optional[dict[str, Any]] = None) -> "_Mismatch":
+        out = super().__new__(cls, text)
+        out.reason = reason
+        out.details = dict(details or {})
+        return out
+
+    def under(self, prefix: str) -> "_Mismatch":
+        """The same mismatch, located under a key or an index."""
+        return _Mismatch(f"{prefix}: {self}", reason=self.reason, details=self.details)
+
+
+def _under(prefix: str, reason: str) -> str:
+    return reason.under(prefix) if isinstance(reason, _Mismatch) else f"{prefix}: {reason}"
+
+
 def _matches(schema: dict[str, Any], value: Any) -> Optional[str]:
     """Return None when `value` fits `schema`, else a short reason."""
     if "anyOf" in schema:
         reasons = [_matches(option, value) for option in schema["anyOf"]]
         if any(r is None for r in reasons):
             return None
-        return "matches none of the accepted forms (" + "; ".join(r for r in reasons if r) + ")"
+        text = "matches none of the accepted forms (" + "; ".join(r for r in reasons if r) + ")"
+        # A form refused only for a key it does not declare keeps that reason.
+        stray = next((r for r in reasons if getattr(r, "reason", None) == "unknown_argument"), None)
+        return _Mismatch(text, reason=stray.reason, details=stray.details) if stray is not None else text
     declared = schema.get("type")
     if declared is not None:
         names = declared if isinstance(declared, list) else [declared]
@@ -261,16 +291,57 @@ def _matches(schema: dict[str, Any], value: Any) -> Optional[str]:
         for key in schema.get("required", ()):
             if key not in value:
                 return f"is missing '{key}'"
-        for key, sub in (schema.get("properties") or {}).items():
+        properties = schema.get("properties") or {}
+        if schema.get("additionalProperties") is False:
+            # An object with a fixed shape: a key it does not declare would be
+            # written into the document and ignored by the loader, so the
+            # caller is told, as for a misnamed top-level argument.
+            unknown = sorted(str(k) for k in value if k not in properties)
+            if unknown:
+                accepted = sorted(properties)
+                return _Mismatch(
+                    f"has unknown key(s) {unknown}; it takes {accepted}",
+                    reason="unknown_argument", details={"unknown": unknown, "accepted": accepted})
+        for key, sub in properties.items():
             if key in value and value[key] is not None:
                 reason = _matches(sub, value[key])
                 if reason:
-                    return f"{key}: {reason}"
+                    return _under(key, reason)
     if isinstance(value, list) and isinstance(schema.get("items"), dict):
         for i, item in enumerate(value):
             reason = _matches(schema["items"], item)
             if reason:
-                return f"[{i}]: {reason}"
+                return _under(f"[{i}]", reason)
+    return None
+
+
+def _unwritable(value: Any, where: str = "") -> Optional[str]:
+    """Why an argument value cannot be written into a draft, else None.
+
+    A number that is not finite (NaN, Infinity, -Infinity) and a string that
+    is not valid Unicode text (a lone surrogate) have no place in a world: the
+    first cannot be carried by JSON, the second cannot be written as YAML.
+    They are refused wherever they sit in the value, whatever its schema.
+    """
+    if isinstance(value, float) and not math.isfinite(value):
+        return f"{where or 'the value'} is not a finite number ({value!r})"
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            return f"{where or 'the value'} is not valid Unicode text ({value!a})"
+        return None
+    if isinstance(value, dict):
+        for key, sub in value.items():
+            reason = _unwritable(key, f"a key of {where}" if where else "a key") or _unwritable(
+                sub, f"{where}.{key}" if where else str(key))
+            if reason:
+                return reason
+    elif isinstance(value, (list, tuple)):
+        for i, sub in enumerate(value):
+            reason = _unwritable(sub, f"{where}[{i}]")
+            if reason:
+                return reason
     return None
 
 
@@ -278,8 +349,11 @@ def check_arguments(spec: OperationSpec, args: Any) -> dict[str, Any]:
     """Check a submitted argument mapping against the operation's declaration.
 
     Unknown arguments are refused, so a caller that misnames a field is told
-    instead of having the value silently dropped. A `null` value means "not
-    given" for an optional argument.
+    instead of having the value silently dropped; the same holds inside a
+    nested object whose schema says `"additionalProperties": False`. A value
+    that holds a non-finite number or a string that is not Unicode text is
+    refused wherever it sits. A `null` value means "not given" for an optional
+    argument.
     """
     if args is None:
         args = {}
@@ -303,11 +377,18 @@ def check_arguments(spec: OperationSpec, args: Any) -> dict[str, Any]:
     for key, value in args.items():
         if value is None:
             continue
+        unwritable = _unwritable(value)
+        if unwritable:
+            raise OperationError(
+                "invalid_argument", f"{spec.name}: argument '{key}': {unwritable}",
+                details={"argument": key},
+            )
         reason = _matches(spec.params[key], value)
         if reason:
             raise OperationError(
-                "invalid_argument", f"{spec.name}: argument '{key}' {reason}",
-                details={"argument": key},
+                getattr(reason, "reason", "invalid_argument"),
+                f"{spec.name}: argument '{key}' {reason}",
+                details={"argument": key, **getattr(reason, "details", {})},
             )
     return dict(args)
 

@@ -8,7 +8,12 @@ import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 
-import { PreviewDialog, type PreviewDialogProps } from "../components/PreviewDialog";
+import {
+  PreviewDialog,
+  companionOperationNames,
+  formatOpeningAmount,
+  type PreviewDialogProps,
+} from "../components/PreviewDialog";
 import type { PreviewState } from "../hooks/useEditorSession";
 import type { PreviewBody, RefusalBody } from "../lib/editorTypes";
 import { captured } from "./editorHarness";
@@ -226,5 +231,116 @@ describe("PreviewDialog", () => {
   it("does not offer a token for the page's own preview", () => {
     setup(proposed(captured.previewVendor().body), { onIssueConfirmToken: vi.fn() });
     expect(screen.queryByTestId("preview-issue-token")).toBeNull();
+  });
+});
+
+// Review finding money-facts-opening-amount-raw-json: the opening amount of a
+// money fact is an amount and a currency with its bound in words.
+describe("money-facts-opening-amount-raw-json", () => {
+  it("words the shapes the service sends and keeps JSON for any other", () => {
+    expect(formatOpeningAmount({ amount: 1000000.0, currency: "USD", at_least: 0 })).toBe(
+      "1000000 USD (at least 0 USD)",
+    );
+    expect(formatOpeningAmount({ amount: 300000, currency: "USD", expected: 300000 })).toBe(
+      "300000 USD (expected 300000 USD)",
+    );
+    expect(formatOpeningAmount({ amount: 20000, currency: "USD" })).toBe("20000 USD");
+    expect(formatOpeningAmount({ amount: 5, currency: null })).toBe("5");
+    expect(formatOpeningAmount({ from: 100, raised_by: 50, to: 150 })).toBe(
+      "100 raised by 50 to 150",
+    );
+    expect(formatOpeningAmount(1600000)).toBe("1600000");
+    expect(formatOpeningAmount(null)).toBe("—");
+    // Not a shape the dialog knows: shown as sent.
+    expect(formatOpeningAmount({ amount: 1, currency: "USD", floor: 2 })).toBe(
+      '{"amount":1,"currency":"USD","floor":2}',
+    );
+    expect(formatOpeningAmount({ amount: null, currency: "USD" })).toBe(
+      '{"amount":null,"currency":"USD"}',
+    );
+  });
+
+  it("the opening amount cell of the money-facts table is text, not JSON", () => {
+    const body = captured.previewSetOwnFunds().body;
+    body.money_facts = [
+      {
+        amount: "Custodian cash",
+        profile_and_field: "profile 'bank_profile' container 'cash_container'",
+        holder: "product 'bank_p' of vendor 'bank_v'",
+        opening_amount: { amount: 1000000.0, currency: "USD", at_least: 0 },
+        payment_source: "that cash container",
+        runtime_resolution: "backs every claim row the custodian holds",
+      },
+      {
+        amount: "Pop bank claim",
+        profile_and_field: "custodian product 'bank_p' deposit_opening_balances[...]",
+        holder: "Pop 'pop_a'",
+        opening_amount: { amount: 300000.0, currency: "USD", expected: 300000.0 },
+        payment_source: "the custodian cash behind that row",
+        runtime_resolution: "claim first, then cash",
+      },
+    ];
+    setup(proposed(body));
+    const cells = screen.getAllByTestId("money-fact-opening").map((c) => c.textContent);
+    expect(cells).toEqual(["1000000 USD (at least 0 USD)", "300000 USD (expected 300000 USD)"]);
+    for (const cell of cells) expect(cell).not.toContain("{");
+  });
+});
+
+// The batch tray (orchestrator decision): a refusal that names a companion
+// operation offers to add it to the batch.
+describe("a refusal that names a companion", () => {
+  const known = new Set(["create_product", "delete_vendor", "set_deposit_opening"]);
+
+  function companionRefusal(companion: unknown) {
+    return refused({
+      status: 422,
+      body: {
+        ok: false,
+        reason: "operation_refused",
+        message: "refused",
+        refusal: {
+          reason: "missing_companion",
+          message: "refused",
+          operation: "clone_pop",
+          index: 0,
+          from_kit: null,
+          details: { companion },
+        },
+      },
+    });
+  }
+
+  it("reads one name or alternatives, and only operations of the catalog", () => {
+    expect(companionOperationNames("set_deposit_opening", known)).toEqual(["set_deposit_opening"]);
+    expect(companionOperationNames("create_product | delete_vendor", known)).toEqual([
+      "create_product",
+      "delete_vendor",
+    ]);
+    // An argument name, not an operation.
+    expect(companionOperationNames("cash_share", known)).toEqual([]);
+    expect(companionOperationNames(null, known)).toEqual([]);
+    expect(companionOperationNames("create_product", undefined)).toEqual([]);
+  });
+
+  it("offers 'Add <companion> to this batch' and reports the one chosen", async () => {
+    const onAddCompanion = vi.fn();
+    const { user } = setup(companionRefusal("create_product | delete_vendor"), {
+      companionOperations: known,
+      onAddCompanion,
+    });
+    const offers = screen.getAllByTestId("refusal-add-companion");
+    expect(offers.map((b) => b.textContent)).toEqual([
+      "Add create_product to this batch",
+      "Add delete_vendor to this batch",
+    ]);
+    await user.click(offers[1]);
+    expect(onAddCompanion).toHaveBeenCalledWith("delete_vendor");
+  });
+
+  it("offers nothing without the handler, or for a companion that is not an operation", () => {
+    setup(companionRefusal("set_deposit_opening"), { companionOperations: known });
+    expect(screen.getByTestId("refusal-companion")).toHaveTextContent("set_deposit_opening");
+    expect(screen.queryByTestId("refusal-add-companion")).toBeNull();
   });
 });

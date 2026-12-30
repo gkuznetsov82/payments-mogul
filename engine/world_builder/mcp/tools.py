@@ -16,7 +16,6 @@ The fee-document tools of spec 101 belong to handoff 100 and are not here.
 from __future__ import annotations
 
 import hmac
-import json
 import logging
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
@@ -27,6 +26,7 @@ from engine.world_builder.editor import summary as summary_mod
 from engine.world_builder.editor.errors import EditorError
 from engine.world_builder.editor.session import EditorSession, SessionStore, store as process_store
 from engine.world_builder.editor.templates import TEMPLATE_NAMES
+from engine.world_builder.mcp.protocol import dumps
 
 log = logging.getLogger("payments_mogul.world_builder.mcp")
 
@@ -700,5 +700,7 @@ def _build_specs() -> tuple[ToolSpec, ...]:
 
 
 def result_text(body: dict[str, Any]) -> str:
-    """A tool result as JSON text. The parsed YAML can hold dates."""
-    return json.dumps(body, default=str, ensure_ascii=False)
+    """A tool result as strict JSON text (spec 101 §Session: a tool result is
+    JSON). The parsed YAML can hold dates, and `.nan` / `.inf`, which JSON has
+    no number for: `protocol.dumps` writes those as strings."""
+    return dumps(body)

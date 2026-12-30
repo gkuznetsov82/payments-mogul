@@ -3,9 +3,10 @@
 // field the diagnostic names when the location is known").
 //
 // A diagnostic of the service may carry `node_id` (the analysis node it is
-// about) and `path` (the document path of the field). In Edit, selecting such
-// a diagnostic selects that node, so the entity pane shows its form, and
-// publishes the path here as the field to open.
+// about), `field_path` (the path of the form field, as the pane writes it)
+// and `path` (the loader's location). In Edit, selecting such a diagnostic
+// selects that node, so the entity pane shows its form, and publishes the
+// field path here as the field to open (`diagnosticFieldPath`).
 //
 // HOW A PANE READS IT. Two ways, both fed by App.tsx:
 //
@@ -83,6 +84,19 @@ export function bestFieldPath(fieldPaths: string[], focusPath: string | null): s
     if (holder === null || p.length > holder.length) holder = p;
   }
   return holder;
+}
+
+/**
+ * The path of the form field a diagnostic names. The service gives it as
+ * `field_path`, written the way a pane writes the `data-path` of that field
+ * (entities by id), so the two compare equal. A diagnostic without one names
+ * its field by `path`, the loader's own location.
+ */
+export function diagnosticFieldPath(diag: {
+  path?: string | null;
+  field_path?: string | null;
+}): string | null {
+  return diag.field_path || diag.path || null;
 }
 
 /** The attribute a pane puts on a field's element: its document path. */

@@ -1073,3 +1073,111 @@ def test_on_the_default_world_the_kits_read_what_the_document_already_says(defau
     top_up = next(f for f in ctx.money_facts if f["amount"] == "Backing cash top-up")
     assert top_up["container_ref"] == "custodian_cash_container"
     assert top_up["opening_amount"]["raised_by"] == 75000.0
+
+
+# ============================================================== review findings
+
+_MONEY_OBJECT = {"amount": 100, "currency": "USD", "per": "unit"}
+
+# Finding nested-unknown-keys-written: (kit, changed arguments, the stray key).
+NESTED_UNKNOWN_KEYS: list[tuple[str, dict[str, Any], str]] = [
+    ("kit_prepaid_issuer", {"onboarding_friction": {"min": 0.1, "max": 0.2, "mean": 0.15}}, "mean"),
+    ("kit_prepaid_issuer", {"transaction_friction": {"min": 0.1, "max": 0.2, "mean": 0.15}}, "mean"),
+    ("kit_prepaid_issuer", {"funding_rail_product": {"product_id": RAIL, "role": "rail"}}, "role"),
+    ("kit_prepaid_issuer", {"correspondent_product": {"product_id": BANK, "claim_ref": "x"}}, "claim_ref"),
+    ("kit_prepaid_issuer", {"names": {"settlement_claim": "s"}}, "settlement_claim"),
+    ("kit_funding_rail", {"load_fee": {"count_cost": {"amount": 0.05, "per": "txn"},
+                                       "payer_role": "ctx.instrument"}}, "per"),
+    ("kit_funding_rail", {"withdraw_fee": {"amount_percentage": 0.001, "payer_role": "ctx.instrument",
+                                           "payee_role": "self_agent"}}, "payee_role"),
+    ("kit_channel", {"served_needs": [{**NEED, "share": 0.5}]}, "share"),
+    ("kit_channel", {"coding_table": {"default": {"mcc": "5942", "threeds_rate": 0.0, "interchange": 0.02}}},
+     "interchange"),
+    ("kit_channel", {"destination_role": "acquirer", "destination_selector": {"product_id": CARD, "vendor": "v"}},
+     "vendor"),
+    ("kit_path_sink", {"forwards": [{"intent_id": "Switch-Purchase", "outgoing_intent_id": "Purchase",
+                                     "value_date_policy": "same_day"}]}, "value_date_policy"),
+    ("kit_four_party_card_path", {"channel": {**FOUR_PARTY_OP["args"]["channel"], "destination_role": "x"}},
+     "destination_role"),
+    ("kit_four_party_card_path", {"acquirer": {**FOUR_PARTY_OP["args"]["acquirer"], "forwards": []}}, "forwards"),
+    ("kit_four_party_card_path", {"instrument_intents": {"purchase": "Purchase"}}, "purchase"),
+    ("kit_four_party_card_path", {"hop_intent_ids": {"issuer": {}}}, "issuer"),
+    ("kit_bank_pop", {"custodian_product": {"product_id": BANK, "cash_share": 0.5}}, "cash_share"),
+    ("kit_bank_pop", {"opening_amount": _MONEY_OBJECT}, "per"),
+    ("kit_attach_instrument", {"opening_balance": _MONEY_OBJECT}, "per"),
+    ("kit_attach_instrument", {"load_target_amount": _MONEY_OBJECT}, "per"),
+]
+
+
+@pytest.mark.parametrize("kit,changed,stray", NESTED_UNKNOWN_KEYS,
+                         ids=[f"{k}:{s}" for k, _, s in NESTED_UNKNOWN_KEYS])
+def test_nested_unknown_keys_written_are_refused(kit, changed, stray):
+    """A key a nested object of a kit does not have is refused; none is handed
+    on to a primitive that would write it or drop it."""
+    doc, kit_op = staged(kit)
+    error = refused(doc, without(kit_op, **changed))
+    assert error.reason == "unknown_argument", error.message
+    assert error.details["unknown"] == [stray]
+
+
+def test_nested_unknown_keys_written_every_fixed_shape_of_a_kit_is_closed():
+    """Every nested object of a kit that declares its keys refuses the rest.
+    The open objects are maps whose keys the author or the message pattern names."""
+    open_maps: set[tuple[str, str]] = set()
+
+    def walk(name: str, path: str, schema: Any) -> None:
+        if not isinstance(schema, dict):
+            return
+        for option in schema.get("anyOf", ()):
+            walk(name, path, option)
+        if schema.get("type") == "object":
+            if "properties" in schema:
+                assert schema.get("additionalProperties") is False, (name, path)
+            else:
+                open_maps.add((name, path))
+            for key, sub in (schema.get("properties") or {}).items():
+                walk(name, f"{path}.{key}", sub)
+        walk(name, path, schema.get("items"))
+
+    for name in KITS:
+        for key, schema in registry.get_spec(name).params.items():
+            walk(name, key, schema)
+    assert open_maps == {
+        ("kit_channel", "coding_table"), ("kit_channel", "outgoing_intent_ids"),
+        ("kit_four_party_card_path", "channel.coding_table"),
+        *(("kit_four_party_card_path", f"hop_intent_ids.{hop}") for hop in ("acquirer", "scheme", "processor")),
+    }
+
+
+# Finding empty-string-ids-accepted: (kit, changed arguments).
+EMPTY_IDS: list[tuple[str, dict[str, Any]]] = [
+    *((kit, {key: ""}) for kit in ("kit_custodian_bank", "kit_funding_rail", "kit_prepaid_issuer",
+                                   "kit_channel", "kit_path_sink")
+      for key in ("vendor_id", "product_id", "pipeline_profile_id")),
+    ("kit_custodian_bank", {"names": {"cash_container_ref": ""}}),
+    ("kit_custodian_bank", {"names": {"self_product_role": "  "}}),
+    ("kit_funding_rail", {"names": {"demand_sequence_id": ""}}),
+    ("kit_funding_rail", {"names": {"withdraw_fee_id": " "}}),
+    ("kit_prepaid_issuer", {"names": {"settlement_claim_ref": ""}}),
+    ("kit_prepaid_issuer", {"spend_intent_id": ""}),
+    ("kit_prepaid_issuer", {"refund_intent_id": "  "}),
+    ("kit_channel", {"outgoing_intent_ids": {"Spend": ""}}),
+    ("kit_path_sink", {"forwards": [{"intent_id": "", "outgoing_intent_id": "Purchase"}]}),
+    ("kit_path_sink", {"forwards": [{"intent_id": "Switch-Purchase", "outgoing_intent_id": ""}],
+                       "fee": None, "receipt_opening_amount": None}),
+    ("kit_four_party_card_path", {"acquirer": {**FOUR_PARTY_OP["args"]["acquirer"], "vendor_id": ""}}),
+    ("kit_four_party_card_path", {"channel": {**FOUR_PARTY_OP["args"]["channel"], "product_id": ""}}),
+    ("kit_four_party_card_path", {"instrument_intents": {"spend": ""}}),
+    ("kit_bank_pop", {"claim_ref": ""}),
+    ("kit_bank_pop", {"claim_ref": "   "}),
+]
+
+
+@pytest.mark.parametrize("kit,changed", EMPTY_IDS, ids=[f"{k}:{sorted(c)[0]}:{i}" for i, (k, c) in enumerate(EMPTY_IDS)])
+def test_empty_string_ids_accepted_are_refused(kit, changed):
+    """A kit creates nothing under an empty or whitespace-only id, and does not
+    read an empty id as "not given" and write a suggestion in its place."""
+    doc, kit_op = staged(kit)
+    error = refused(doc, without(kit_op, **changed))
+    assert error.reason == "invalid_argument", (error.reason, error.message)
+

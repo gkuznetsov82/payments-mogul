@@ -24,9 +24,13 @@ in World Builder, through the ordinary `POST /session/{id}/apply`.
 The key: held by the adapter in process memory only. It is not in a response
 body, a log record, an exception message, `repr()`, the world document, an
 export or a saved draft. Disconnect, closing the session, or ending the
-process drops it. The request bodies of this module are read by hand, not
-through a Pydantic model, so a malformed request is never echoed back with
-the key in it.
+process drops it, and stops a model call that is still in flight. What the
+endpoint sends back (reply text, tool-call names and arguments, error text)
+is scrubbed of the key by the adapter before this module reads it, so an
+endpoint that repeats the key cannot put it into a reply, a preview or the
+document. The request bodies of this module are read by hand, not through a
+Pydantic model, so a malformed request is never echoed back with the key in
+it.
 
 No telemetry: the only outbound request is the chat-completions call to the
 base URL the user configured.
@@ -304,7 +308,7 @@ def run_tool(session: EditorSession, name: str, raw_arguments: str,
         return _refused("unknown_tool", f"there is no tool '{name}'", tools=list(TOOL_NAMES))
     try:
         args = json.loads(raw_arguments) if raw_arguments.strip() else {}
-    except ValueError:
+    except (ValueError, RecursionError):
         return _refused("invalid_arguments", f"the arguments of {name} are not valid JSON")
     if not isinstance(args, dict):
         return _refused("invalid_arguments", f"the arguments of {name} must be a JSON object")
@@ -405,16 +409,23 @@ class AssistantConnection:
             rounds = 0
             while True:
                 rounds += 1
-                answer = await adapter.chat([system, *self._messages, *turn], tools)
-                if self._adapter is not adapter:
-                    # Disconnected, or the session was closed, while the model answered.
+                answer: Optional[dict[str, Any]] = None
+                try:
+                    answer = await adapter.chat([system, *self._messages, *turn], tools)
+                except EditorError:
+                    if self._adapter is adapter:
+                        raise
+                if self._adapter is not adapter or answer is None:
+                    # Disconnected, or the session was closed, while the model
+                    # answered. Whatever the call ended with, an answer or an
+                    # upstream error with its detail, is not passed on.
                     raise EditorError(
                         409, "assistant_not_connected",
                         "the assistant was disconnected before the model answered",
                         session_id=session.session_id)
                 calls = answer["tool_calls"]
                 if not calls or rounds >= MAX_ROUNDS:
-                    reply = adapter.scrub(answer["content"])
+                    reply = answer["content"]  # scrubbed of the key by the adapter
                     if calls:
                         # Out of rounds with calls still open: they are not executed.
                         stopped = "round_limit"
@@ -478,7 +489,7 @@ async def _request_object(request: Request, accepted: tuple[str, ...]) -> dict[s
     never repeats a submitted value, because one of them may be the key."""
     try:
         data = json.loads(await request.body() or b"{}")
-    except ValueError:
+    except (ValueError, RecursionError):  # not JSON, or nested past what the parser reads
         data = None
     if not isinstance(data, dict):
         raise EditorError(400, "invalid_request", "the request body must be a JSON object")
@@ -530,13 +541,9 @@ async def assistant_connect(session_id: str, request: Request) -> Any:
             session_id=session_id, supported_provider_kinds=list(SUPPORTED_PROVIDER_KINDS))
     fields = _required_text(data, ("base_url", "api_key", "model"),
                             {"base_url": 2000, "api_key": 8192, "model": 200})
-    api_key = fields["api_key"]
-    if not api_key.isascii() or not api_key.isprintable() or " " in api_key:
-        # It becomes an HTTP header value; refuse here rather than let the
-        # HTTP client refuse it later with the value in its error.
-        raise EditorError(400, "invalid_request",
-                          "api_key must be printable ASCII without spaces", field="api_key")
-    adapter = OpenAICompatibleAdapter(base_url=fields["base_url"], api_key=api_key,
+    # The adapter refuses a key that is not a header value and a base URL
+    # the HTTP client would not send to, naming the field and not its value.
+    adapter = OpenAICompatibleAdapter(base_url=fields["base_url"], api_key=fields["api_key"],
                                       model=fields["model"])
     if session.assistant is not None:
         session.assistant.disconnect()

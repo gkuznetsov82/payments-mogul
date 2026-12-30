@@ -1378,3 +1378,160 @@ def test_a_null_inside_a_nested_destination_is_refused_not_written(world):
         "destinations": [{"destination_role": None, "outgoing_intent_id": "Probe-Out"}]}))
     assert err.reason == "invalid_argument"
     assert err.details["missing"] == ["destination_role"]
+
+
+# ------------------------------------------------------------- review findings
+
+_TRANSFER = {"pipeline_profile_id": ISSUER, "trigger_id": "Withdraw",
+             "destination_container_ref": "customer_funds_cash_container"}
+_STEP_ON_FEE = {**_ON_FEE, "event_type": "penalty", "date_policy": "same_day", "text": "Late charge.",
+                "penalty_fee_id": "fee_probe_penalty"}
+
+# Finding nested-unknown-keys-written: (operation, arguments, the stray key).
+NESTED_UNKNOWN_KEYS: list[tuple[str, dict[str, Any], str]] = [
+    ("add_asset_transfer", {**_TRANSFER, "source_claim": {**claim("fees"), "container_ref": "zz"}},
+     "container_ref"),
+    ("add_asset_transfer", {"pipeline_profile_id": ISSUER, "trigger_id": "Withdraw",
+                            "source_container_ref": "customer_funds_cash_container",
+                            "destination_claim": {**claim("fees"), "holder_id": "zz"}}, "holder_id"),
+    ("update_asset_transfer", {"pipeline_profile_id": ISSUER, "index": 0,
+                               "source_claim": {**claim("fees"), "container_ref": "zz"}}, "container_ref"),
+    ("add_payment_policy", {"pipeline_profile_id": SCHEME, "applies_to_category": "settlement_demand",
+                            "source_claim": {**claim("fees"), "x": 1}}, "x"),
+    ("update_payment_policy", {"pipeline_profile_id": ISSUER, "applies_to_category": "fee",
+                               "source_claim": {**claim("fees"), "x": 1}}, "x"),
+    ("add_fee", {**_FEE, "count_cost": {"amount": 1, "currency": "USD", "per": "txn"}}, "per"),
+    ("update_fee", {**_ON_FEE, "count_cost": {"amount": 1, "currency": "USD", "per": "txn"}}, "per"),
+    ("add_settlement_demand", {**_DEMAND, "count_cost": {"amount": 1, "currency": "USD", "per": "txn"}}, "per"),
+    ("add_non_payment_step", {**_STEP_ON_FEE, "fixed_amount": {"amount": 1, "currency": "USD", "per": "day"}},
+     "per"),
+    ("add_non_payment_step", {**_STEP_ON_FEE, "amount_percentage": 0.1,
+                              "overdue_amount": {"amount": 1, "currency": "USD", "above": True}}, "above"),
+    ("add_fee", {**_FEE, "amount_percentage": 0.01, "non_payment_sequence": [
+        {**_WARNING, "overdue_amount": {"amount": 1, "floor": 0}}]}, "floor"),
+    ("add_intent", {"pipeline_profile_id": SCHEME, "intent_id": "Probe", "destinations": [
+        {"destination_role": "self_product", "outgoing_intent_id": "Probe-Out", "leg_kind": "sync"}]},
+     "leg_kind"),
+]
+
+
+@pytest.mark.parametrize("name,args,stray", NESTED_UNKNOWN_KEYS,
+                         ids=[f"{n}:{k}" for n, _, k in NESTED_UNKNOWN_KEYS])
+def test_nested_unknown_keys_written_are_refused(world, name, args, stray):
+    """A key a claim end, a count_cost, a fixed amount, a threshold, a step or
+    a destination does not have is refused, not written for the loader to ignore."""
+    err = refusal(world, (name, args))
+    assert err.reason == "unknown_argument", err.message
+    assert err.details["unknown"] == [stray]
+    assert stray in err.message
+
+
+def test_nested_unknown_keys_written_every_fixed_shape_is_closed():
+    """Every nested object of the family that declares its keys refuses the
+    rest. `filter` is the one open object: chapter 40 leaves its keys to the author."""
+    open_objects: set[tuple[str, str]] = set()
+
+    def walk(name: str, path: str, schema: Any) -> None:
+        if not isinstance(schema, dict):
+            return
+        for option in schema.get("anyOf", ()):
+            walk(name, path, option)
+        if schema.get("type") == "object":
+            if "properties" in schema:
+                assert schema.get("additionalProperties") is False, (name, path)
+            else:
+                open_objects.add((name, path))
+            for key, sub in (schema.get("properties") or {}).items():
+                walk(name, f"{path}.{key}", sub)
+        walk(name, path, schema.get("items"))
+
+    for name in OPERATIONS:
+        for key, schema in registry.get_spec(name).params.items():
+            walk(name, key, schema)
+    assert open_objects == {("add_fee", "filter"), ("update_fee", "filter")}
+
+
+# Finding rename-fee-intent-id-collision, creation side.
+@pytest.mark.parametrize("taken,used_by,used_in", [
+    ("Refund-Clearing-Scheme", "intent_id", SCHEME),          # an intent of the same profile
+    ("Purchase-Presentment", "intent_id", ACQUIRER),          # an intent of another profile
+    ("Refund-Clearing-Processor", "intent_id", "processor_services_pipeline"),  # declared wins over relabelled
+    ("Card-Issue", "outgoing_intent_id", ISSUER),             # an id only a destination relabels into
+    ("Withdraw-Payout", "outgoing_intent_id", ISSUER),
+])
+def test_rename_fee_intent_id_collision_a_new_contract_id_is_not_an_intent_id(world, taken, used_by, used_in):
+    """A trigger names a fee, a settlement demand or an intent by id alone, so
+    a new fee or demand does not take an id that any profile knows as an
+    intent: a later rename of it would rewrite the triggers that named the intent."""
+    for name, args in (("add_fee", {**_FEE, "fee_id": taken, "amount_percentage": 0.1}),
+                       ("add_settlement_demand", {**_DEMAND, "settlement_demand_id": taken,
+                                                  "amount_percentage": 1.0})):
+        err = refusal(world, (name, args))
+        assert err.reason == "id_in_use", (name, err.message)
+        assert (err.details["id"], err.details["used_by"], err.details["used_in_profile"]) == (
+            taken, used_by, used_in)
+
+
+def test_rename_fee_intent_id_collision_the_reproduction_is_refused_at_add_fee(world):
+    # The first step of the finding's reproduction: a fee named after an intent it triggers on.
+    err = refusal(world, ("add_fee", {
+        "pipeline_profile_id": SCHEME, "sequence_id": "scheme_fee_sequence",
+        "fee_id": "Refund-Clearing-Scheme", "beneficiary_role": "self_agent",
+        "beneficiary_product_role": "self_product", "payer_role": "ctx.instrument",
+        "settlement_value_date_policy": "same_day", "amount_percentage": 0.1,
+        "trigger_ids": ["Refund-Clearing-Scheme"]}))
+    assert err.reason == "id_in_use"
+    # An intent added in the same batch counts: the check reads the document as it stands.
+    err = refusal(world, ("add_intent", {"pipeline_profile_id": ACQUIRER, "intent_id": "Probe-Intent"}),
+                  ("add_fee", {**_FEE, "fee_id": "Probe-Intent", "amount_percentage": 0.1}))
+    assert (err.reason, err.index, err.details["used_in_profile"]) == ("id_in_use", 1, ACQUIRER)
+    # An id no profile knows as an intent is taken as before.
+    assert_loads(apply(world, ("add_fee", {**_FEE, "amount_percentage": 0.1}),
+                       ("add_settlement_demand", {**_DEMAND, "amount_percentage": 1.0})))
+
+
+def test_rename_fee_intent_id_collision_no_shipped_world_relies_on_one():
+    """The refusal takes nothing a shipped world authors: no fee id or
+    settlement demand id of either world is an intent id or an outgoing intent id."""
+    for path in (DEFAULT_PATH, FIXTURE_PATH):
+        doc = d.parse_yaml(path.read_text(encoding="utf-8"))
+        intents: set[Any] = set()
+        contracts: set[Any] = set()
+        for profile in d.profiles(doc):
+            for intent in d.profile_list(profile, "transaction_intents"):
+                intents.add(intent.get("intent_id"))
+                intents.update(leg.get("outgoing_intent_id") for leg in intent.get("destinations") or [])
+            contracts.update(fee.get("fee_id") for _, fee in d.iter_fees(profile))
+            contracts.update(x.get("settlement_demand_id") for _, x in d.iter_demands(profile))
+        assert contracts and not (intents & contracts), path.name
+
+
+# Finding empty-string-ids-accepted: every operation of the family that names a new id.
+def _empty_id_cases(empty: str) -> list[tuple[str, dict[str, Any]]]:
+    return [
+        ("create_profile", {"pipeline_profile_id": empty}),
+        ("clone_profile", {"pipeline_profile_id": SCHEME, "new_pipeline_profile_id": empty}),
+        ("add_intent", {"pipeline_profile_id": SCHEME, "intent_id": empty}),
+        ("add_intent", {"pipeline_profile_id": SCHEME, "intent_id": "Probe", "destinations": [
+            {"destination_role": "self_product", "outgoing_intent_id": empty}]}),
+        ("add_destination", {"pipeline_profile_id": SCHEME, "intent_id": "Purchase-Clearing-Scheme",
+                             "destination_role": "self_product", "outgoing_intent_id": empty}),
+        ("update_destination", {"pipeline_profile_id": SCHEME, "intent_id": "Purchase-Clearing-Scheme",
+                                "index": 0, "new_outgoing_intent_id": empty}),
+        ("add_ledger", {"pipeline_profile_id": SCHEME, "ledger_ref": empty, "path_pattern": "[L]"}),
+        ("add_container", {"pipeline_profile_id": SCHEME, "container_ref": empty, "path_pattern": "[C]"}),
+        ("add_fee_sequence", {"pipeline_profile_id": SCHEME, "sequence_id": empty}),
+        ("add_settlement_demand_sequence", {"pipeline_profile_id": SCHEME, "sequence_id": empty}),
+        ("add_fee", {**_FEE, "fee_id": empty, "amount_percentage": 0.1}),
+        ("add_settlement_demand", {**_DEMAND, "settlement_demand_id": empty, "amount_percentage": 1.0}),
+    ]
+
+
+@pytest.mark.parametrize("empty", ["", "   "], ids=["empty", "whitespace"])
+@pytest.mark.parametrize("case", range(len(_empty_id_cases(""))))
+def test_empty_string_ids_accepted_are_refused(world, empty, case):
+    name, args = _empty_id_cases(empty)[case]
+    err = refusal(world, (name, args))
+    assert err.reason == "invalid_argument", (name, err.reason, err.message)
+    assert "must not be empty" in err.message
+

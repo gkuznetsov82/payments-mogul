@@ -45,6 +45,19 @@ ids and settlement demand ids. This module reads a trigger as a reference to:
   contract demand id, so a trigger elsewhere is this demand's only while this
   profile is the one that declares it.
 
+One trigger has one reading. A trigger is the fee's or the demand's only
+when nothing else it could name carries the id:
+
+- while an intent entry of any profile declares or forwards the id
+  (`intent_id_known`), a trigger on it is the intent's and never a fee's or a
+  demand's. The loader accepts a fee or a demand whose id is also an intent
+  id; rename refuses to make one (`id_in_use`).
+- a trigger in a profile that declares a fee of the id is that fee's, and not
+  a demand's of another profile.
+
+A rename leaves the triggers it does not read as its own where they are and
+says so (`triggers_left_alone`).
+
 A delete counts such a trigger as a remaining reference only when the id
 would be unknown to the loader once the delete is done
 (`trigger_stays_known`): a trigger on an intent that still arrives from
@@ -342,29 +355,42 @@ def _pop_custodian_is(pop: dict[str, Any], vendor: dict[str, Any], product: dict
             and ref.get("product_id") == product.get("product_id"))
 
 
+def claim_declared(doc: dict[str, Any], custodian_vendor: dict[str, Any], custodian: dict[str, Any],
+                   holder_kind: str, holder: dict[str, Any], claim_ref: Any) -> bool:
+    """Whether `holder` (a `product` or a `pop`) declares claim `claim_ref` at
+    `custodian`, as the loader reads it: a product through an entry of its
+    `claims[]` whose `custodian_role` it binds to that custodian, a Pop
+    through its `own_funds` (`custodian_product` and `claim_ref`)."""
+    if holder_kind == "pop":
+        return _pop_custodian_is(holder, custodian_vendor, custodian) and _pop_claim_ref(holder) == claim_ref
+    for claim in _rows(holder, "claims"):
+        if not isinstance(claim, dict) or claim.get("claim_ref") != claim_ref:
+            continue
+        target = d.resolve_role_product(doc, holder, claim.get("custodian_role"))
+        if target is not None and target[1] is custodian:
+            return True
+    return False
+
+
 def deposit_row_holder(
     doc: dict[str, Any], custodian_vendor: dict[str, Any], custodian: dict[str, Any], row: dict[str, Any],
 ) -> Optional[tuple[str, dict[str, Any]]]:
     """Who a `deposit_opening_balances[]` row of `custodian` names:
     `("product", product)` or `("pop", pop)`. `holder_id` is a bare id, so the
-    holder is the one that declares that claim at this custodian (a product's
-    `claims[]` through the role it binds, a Pop's `own_funds`); a row no
-    holder declares goes by the id alone, a product before a Pop."""
+    holder is the one that declares that claim at this custodian
+    (`claim_declared`); a row no holder declares goes by the id alone, a
+    product before a Pop."""
     holder_id, claim_ref = row.get("holder_id"), row.get("claim_ref")
-    products = [(v, p) for v, p in d.iter_products(doc) if p.get("product_id") == holder_id]
-    for _vendor, product in products:
-        for claim in _rows(product, "claims"):
-            if not isinstance(claim, dict) or claim.get("claim_ref") != claim_ref:
-                continue
-            target = d.resolve_role_product(doc, product, claim.get("custodian_role"))
-            if target is not None and target[1] is custodian:
-                return "product", product
+    products = [p for _v, p in d.iter_products(doc) if p.get("product_id") == holder_id]
+    for product in products:
+        if claim_declared(doc, custodian_vendor, custodian, "product", product, claim_ref):
+            return "product", product
     pops = [p for p in d.pops(doc) if isinstance(p, dict) and p.get("pop_id") == holder_id]
     for pop in pops:
-        if _pop_custodian_is(pop, custodian_vendor, custodian) and _pop_claim_ref(pop) == claim_ref:
+        if claim_declared(doc, custodian_vendor, custodian, "pop", pop, claim_ref):
             return "pop", pop
     if products:
-        return "product", products[0][1]
+        return "product", products[0]
     if pops:
         return "pop", pops[0]
     return None
@@ -771,17 +797,37 @@ def demand_declared_elsewhere(doc: dict[str, Any], profile: dict[str, Any], dema
     return False
 
 
-def demand_triggers_left_alone(doc: dict[str, Any], entity: Entity) -> list[Reference]:
-    """Triggers in other profiles that name the demand id and are not read as
-    this demand's, because another profile declares a demand of that id."""
+def intent_id_known(doc: dict[str, Any], trigger_id: Any, removed: Optional[set[int]] = None) -> bool:
+    """Whether an intent entry of any profile declares `trigger_id` as its
+    `intent_id` or forwards it as an `outgoing_intent_id` (objects in
+    `removed`, a set of `id()`, do not count)."""
+    removed = removed or set()
+    for profile in d.profiles(doc):
+        if not isinstance(profile, dict) or id(profile) in removed:
+            continue
+        for intent in d.profile_list(profile, "transaction_intents"):
+            if not isinstance(intent, dict) or id(intent) in removed:
+                continue
+            if trigger_id in intent_trigger_ids(intent):
+                return True
+    return False
+
+
+def triggers_left_alone(doc: dict[str, Any], entity: Entity) -> list[Reference]:
+    """Triggers that name the id of a fee or a settlement demand, where one of
+    that kind could stand (the fee's own profile; any profile for a demand),
+    and are not read as its own: an intent carries the id, another profile
+    declares a demand of that id, or the trigger's profile declares a fee of
+    that id (see the module text)."""
     assert entity.profile is not None
-    demand_id = entity.key["settlement_demand_id"]
-    if not demand_declared_elsewhere(doc, entity.profile, demand_id):
-        return []
+    own = {ref.slot for ref in references_to(doc, entity)}
+    profiles = ([entity.profile] if entity.kind == "fee"
+                else [p for p in d.profiles(doc) if isinstance(p, dict)])
     out: list[Reference] = []
-    for other in d.profiles(doc):
-        if isinstance(other, dict) and other is not entity.profile:
-            out.extend(_trigger_references("demand", other, demand_id))
+    for profile in profiles:
+        for ref in _trigger_references(entity.kind, profile, entity.own_id, skip=entity.obj):
+            if ref.slot not in own:
+                out.append(ref)
     return out
 
 
@@ -808,16 +854,22 @@ def _intent_references(doc: dict[str, Any], entity: Entity) -> list[Reference]:
 
 def _fee_references(doc: dict[str, Any], entity: Entity) -> list[Reference]:
     assert entity.profile is not None
-    return _trigger_references("fee", entity.profile, entity.key["fee_id"], skip=entity.obj)
+    fee_id = entity.key["fee_id"]
+    if intent_id_known(doc, fee_id):
+        return []  # a trigger on that id is the intent's
+    return _trigger_references("fee", entity.profile, fee_id, skip=entity.obj)
 
 
 def _demand_references(doc: dict[str, Any], entity: Entity) -> list[Reference]:
     assert entity.profile is not None
     demand_id = entity.key["settlement_demand_id"]
+    if intent_id_known(doc, demand_id):
+        return []  # a trigger on that id is the intent's
     refs = _trigger_references("demand", entity.profile, demand_id, skip=entity.obj)
     if not demand_declared_elsewhere(doc, entity.profile, demand_id):
         for other in d.profiles(doc):
-            if isinstance(other, dict) and other is not entity.profile:
+            if (isinstance(other, dict) and other is not entity.profile
+                    and d.find_fee(other, demand_id) is None):
                 refs.extend(_trigger_references("demand", other, demand_id))
     return refs
 
@@ -1055,17 +1107,11 @@ def trigger_stays_known(doc: dict[str, Any], profile: dict[str, Any], trigger_id
     once the objects in `removed` (a set of `id()`) are gone: an intent id or
     an outgoing intent id of any profile, a settlement demand id of any
     profile, or a fee id of that profile."""
+    if intent_id_known(doc, trigger_id, removed):
+        return True
     for other in d.profiles(doc):
         if not isinstance(other, dict) or id(other) in removed:
             continue
-        for intent in d.profile_list(other, "transaction_intents"):
-            if not isinstance(intent, dict) or id(intent) in removed:
-                continue
-            if intent.get("intent_id") == trigger_id:
-                return True
-            for destination in _rows(intent, "destinations"):
-                if isinstance(destination, dict) and destination.get("outgoing_intent_id") == trigger_id:
-                    return True
         for seq, demand in d.iter_demands(other):
             if id(seq) in removed or id(demand) in removed:
                 continue

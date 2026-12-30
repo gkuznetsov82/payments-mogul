@@ -7,6 +7,12 @@ everything else goes to stderr. `claim_stdout` keeps the real stdout for the
 protocol and points `sys.stdout` (and file descriptor 1) at stderr, so a stray
 `print` anywhere in the process cannot corrupt the stream.
 
+Every line written is strict JSON, whatever a draft or an argument holds
+(`protocol.dumps`, `protocol.encode_line`): a non-finite number is written as
+a string and an unpaired surrogate as its escape. Every line read is answered
+with a JSON-RPC message or, for a notification, with nothing: no line ends the
+process (`McpServer.handle_text`, `_answer`).
+
 `McpServer.handle_message` is the whole protocol and has no I/O, so it is
 tested in-process; `serve` is the read loop around it.
 
@@ -15,7 +21,9 @@ this process (`EditorUiThread`), on 127.0.0.1 only. Both use the same session
 store, so the user can watch and confirm in the browser while a host drives.
 Every MCP request then runs on the UI's event-loop thread, so a tool call and
 a browser request never touch a session at the same moment. Without the
-option the process binds no port.
+option the process binds no port. The app's own shutdown hook is not run in
+this process: the MCP entry point writes the autosave drafts itself, once, on
+every way out (`__main__._shutdown`).
 """
 
 from __future__ import annotations
@@ -26,6 +34,7 @@ import copy
 import io
 import json
 import logging
+import math
 import os
 import socket
 import sys
@@ -36,7 +45,8 @@ from typing import Any, BinaryIO, Callable, Optional
 from engine.world_builder.mcp import SERVER_NAME, SERVER_TITLE, SERVER_VERSION, content
 from engine.world_builder.mcp.protocol import (
     INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, JSONRPC_VERSION, METHOD_NOT_FOUND,
-    PARSE_ERROR, RpcError, negotiate_version,
+    PARSE_ERROR, RpcError, all_well_formed, dumps, encode_line, negotiate_version,
+    refuse_constant, well_formed,
 )
 from engine.world_builder.mcp.tools import ToolHost, result_text
 
@@ -76,13 +86,26 @@ class McpServer:
     # ------------------------------------------------------------- transport
 
     def handle_text(self, text: str) -> Optional[str]:
-        """One line in, one line out (or None when nothing is owed)."""
+        """One line in, one line out (or None when nothing is owed). Whatever
+        the line holds, what comes back is a JSON-RPC message: nothing raised
+        by parsing, dispatch or serialization leaves this method."""
         try:
-            message = json.loads(text)
-        except ValueError:
+            # NaN and Infinity are not JSON; `json` would take them.
+            message = json.loads(text, parse_constant=refuse_constant)
+        except RecursionError:
+            return _dump(_error(None, RpcError(PARSE_ERROR, "Parse error: the JSON is nested too deeply")))
+        except Exception:  # noqa: BLE001 - ValueError, and whatever else a hostile line raises
             return _dump(_error(None, RpcError(PARSE_ERROR, "Parse error: the line is not JSON")))
-        response = self.handle_message(message)
-        return None if response is None else _dump(response)
+        try:
+            response = self.handle_message(message)
+            return None if response is None else _dump(response)
+        except Exception as exc:  # noqa: BLE001 - the stream must stay a JSON-RPC stream
+            log.exception("a message could not be answered")
+            if isinstance(message, dict) and "id" not in message:
+                return None  # a notification is never answered
+            request_id = message.get("id") if isinstance(message, dict) else None
+            return _dump(_error(request_id if _id_ok(request_id) else None, RpcError(
+                INTERNAL_ERROR, f"Internal error ({type(exc).__name__}); the server log has the details")))
 
     def handle_message(self, message: Any) -> Any:
         """A request gives a response, a notification gives None, a batch
@@ -99,7 +122,7 @@ class McpServer:
             return _error(None, RpcError(INVALID_REQUEST, "Invalid Request: a message is a JSON object"))
         has_id = "id" in message
         request_id = message.get("id")
-        id_ok = isinstance(request_id, (str, int, float)) and not isinstance(request_id, bool)
+        id_ok = _id_ok(request_id)
         method = message.get("method")
         if method is None and ("result" in message or "error" in message):
             # A response. This server sends no request, so none is expected.
@@ -108,16 +131,27 @@ class McpServer:
             return _error(request_id if id_ok else None,
                           RpcError(INVALID_REQUEST, "Invalid Request: expected jsonrpc '2.0' and a method"))
         if has_id and not id_ok:
-            return _error(None, RpcError(INVALID_REQUEST, "Invalid Request: id is a string or a number"))
+            return _error(None, RpcError(
+                INVALID_REQUEST, "Invalid Request: id is a string of well-formed text or a finite number"))
         if not has_id:
             self._notification(method, message.get("params"))
             return None
         try:
+            # Valid JSON can carry half a character (the escape of one UTF-16
+            # surrogate without its pair). It cannot be written as UTF-8, to
+            # this stream or to a draft file, so it is refused at the door.
+            if not well_formed(method):
+                raise RpcError(INVALID_REQUEST, "Invalid Request: the method holds an unpaired UTF-16 surrogate")
             params = message.get("params")
             if params is None:
                 params = {}
             if not isinstance(params, dict):
                 raise RpcError(INVALID_PARAMS, f"Invalid params: {method} takes an object")
+            if not all_well_formed(params):
+                raise RpcError(
+                    INVALID_PARAMS,
+                    f"Invalid params: a string in the params of {method} holds an unpaired UTF-16 "
+                    "surrogate (a character cut in half); send well-formed Unicode text")
             handler = self._methods.get(method)
             if handler is None:
                 raise RpcError(METHOD_NOT_FOUND, f"Method not found: {method}")
@@ -228,9 +262,31 @@ def _error(request_id: Any, exc: RpcError) -> dict[str, Any]:
     return {"jsonrpc": JSONRPC_VERSION, "id": request_id, "error": exc.to_error()}
 
 
+def _id_ok(request_id: Any) -> bool:
+    """A JSON-RPC id this server can echo: a string of well-formed text or a
+    finite number (a JSON number such as 1e999 parses to infinity)."""
+    if isinstance(request_id, bool):
+        return False
+    if isinstance(request_id, str):
+        return well_formed(request_id)
+    if isinstance(request_id, float):
+        return math.isfinite(request_id)
+    return isinstance(request_id, int)
+
+
 def _dump(message: Any) -> str:
-    # json.dumps escapes every line break inside a string, so the message is one line.
-    return json.dumps(message, default=str, ensure_ascii=False, separators=(",", ":"))
+    # One line of strict JSON: every line break inside a string is escaped and
+    # a non-finite number is written as a string.
+    return dumps(message, compact=True)
+
+
+#: Written when a line could not be answered in any other way. Plain ASCII,
+#: built from nothing the line held.
+_LAST_RESORT = encode_line(json.dumps({
+    "jsonrpc": JSONRPC_VERSION, "id": None,
+    "error": {"code": INTERNAL_ERROR,
+              "message": "Internal error: this line could not be answered; the server log has the details"},
+}, separators=(",", ":")))
 
 
 # ------------------------------------------------------------------- stdio
@@ -256,6 +312,23 @@ def claim_stdout() -> BinaryIO:
     return protocol_out
 
 
+def _answer(server: McpServer, line: bytes) -> Optional[bytes]:
+    """The stdout line that answers one stdin line, or None when nothing is
+    owed. It never raises: a line that cannot be answered in any other way
+    gets `_LAST_RESORT`, so no line ends the process or goes unanswered."""
+    try:
+        try:
+            text = line.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            out: Optional[str] = _dump(_error(None, RpcError(PARSE_ERROR, "Parse error: the line is not UTF-8")))
+        else:
+            out = server.handle_text(text)
+        return None if out is None else encode_line(out)
+    except Exception:  # noqa: BLE001 - the stream must stay a JSON-RPC stream
+        log.exception("a line could not be answered")
+        return _LAST_RESORT
+
+
 def serve(server: McpServer, reader: BinaryIO, writer: BinaryIO) -> None:
     """Read messages until stdin closes. One response line per request."""
     while True:
@@ -265,19 +338,16 @@ def serve(server: McpServer, reader: BinaryIO, writer: BinaryIO) -> None:
         line = raw.strip()
         if not line:
             continue
-        try:
-            text = line.decode("utf-8-sig")
-        except UnicodeDecodeError:
-            out: Optional[str] = _dump(_error(None, RpcError(PARSE_ERROR, "Parse error: the line is not UTF-8")))
-        else:
-            out = server.handle_text(text)
+        out = _answer(server, line)
         if out is None:
             continue
         try:
-            writer.write(out.encode("utf-8") + b"\n")
+            writer.write(out)
             writer.flush()
-        except (BrokenPipeError, ValueError):
-            # The host went away.
+        except (OSError, ValueError):
+            # The host went away: a broken pipe, or the stream is closed
+            # (`write` on a closed file raises ValueError). The line is
+            # already encoded, so nothing else raises here.
             return
 
 
@@ -321,9 +391,14 @@ class EditorUiThread:
         for handler in log_config.get("handlers", {}).values():
             if "stream" in handler:
                 handler["stream"] = "ext://sys.stderr"
-        # World Builder serves no websocket route.
+        # World Builder serves no websocket route. `lifespan="off"`: the app's
+        # shutdown hook writes the autosave drafts, and it only runs once
+        # uvicorn has no request in flight, which the process does not wait
+        # for. The MCP entry point writes them instead, once, whether or not
+        # this thread has stopped (`__main__._shutdown`); with the hook also
+        # running every dirty draft would be written twice.
         config = uvicorn.Config(app, host=UI_HOST, port=self.port, log_config=log_config,
-                                log_level="warning", access_log=False, ws="none")
+                                log_level="warning", access_log=False, ws="none", lifespan="off")
         self._server = uvicorn.Server(config)
         self._thread = threading.Thread(target=self._run, name="world-builder-ui", daemon=True)
         self._thread.start()
@@ -351,11 +426,16 @@ class EditorUiThread:
         finally:
             loop.close()
 
-    def run(self, fn: Callable[[], Any]) -> Any:
+    def run(self, fn: Callable[[], Any], patience: Optional[float] = None) -> Any:
         """Run `fn` on the UI's event-loop thread and return its result. The
         REST routes run there too, one at a time, so an MCP request and a
         browser request never change a session concurrently. When the UI is
-        not serving, `fn` runs on the calling thread."""
+        not serving, `fn` runs on the calling thread.
+
+        `patience` bounds the wait for the UI thread to take the job, in
+        seconds: when it has not started `fn` by then, the job is withdrawn
+        and `fn` runs on the calling thread. Either way `fn` runs exactly
+        once. Shutdown uses it, so a busy UI thread cannot hold the autosave."""
         loop, thread = self._loop, self._thread
         if not self.started or loop is None or thread is None or not thread.is_alive():
             return fn()
@@ -373,18 +453,29 @@ class EditorUiThread:
             loop.call_soon_threadsafe(job)
         except RuntimeError:  # the loop closed between the check and the call
             return fn()
+        deadline = None if patience is None else time.monotonic() + max(0.0, patience)
         while True:
+            wait = 1.0 if deadline is None else min(1.0, max(0.0, deadline - time.monotonic()))
             try:
-                return future.result(timeout=1.0)
+                return future.result(timeout=wait)
             except concurrent.futures.TimeoutError:
-                # The UI stopped before the job ran: run it here.
-                if not thread.is_alive() and future.cancel():
-                    return fn()
+                # The UI stopped before the job ran, or the patience ran out:
+                # run it here. `cancel` fails once the job has started, and
+                # then its result is waited for, however long it takes.
+                gave_up = deadline is not None and time.monotonic() >= deadline
+                if gave_up or not thread.is_alive():
+                    if future.cancel():
+                        return fn()
+                    deadline = None
 
-    def stop(self, timeout: float = 5.0) -> None:
-        """Ask the app to shut down. Its shutdown writes every dirty draft as
-        an autosave draft (service lifespan)."""
+    def stop(self, timeout: float = 5.0) -> bool:
+        """Ask the app to shut down and wait up to `timeout` seconds for it.
+        True when the UI thread ended. uvicorn waits for a request in flight,
+        so the thread can outlive the wait; it is a daemon thread and ends
+        with the process. Stopping writes no draft: see `__main__._shutdown`."""
         if self._server is not None:
             self._server.should_exit = True
-        if self._thread is not None:
-            self._thread.join(timeout)
+        if self._thread is None:
+            return True
+        self._thread.join(timeout)
+        return not self._thread.is_alive()

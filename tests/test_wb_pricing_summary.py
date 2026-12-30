@@ -511,7 +511,7 @@ def test_set_non_payment_sequence_refusals(default_doc):
     # A misnamed step field is told, not dropped.
     err = refused(default_doc, "set_non_payment_sequence", **base,
                   steps=[dict(SEQUENCE[0], colour="red")])
-    assert err.reason == "invalid_argument" and err.details["unknown"] == ["colour"]
+    assert err.reason == "unknown_argument" and err.details["unknown"] == ["colour"]
     # A step without its required fields, or with an unknown event type.
     assert refused(default_doc, "set_non_payment_sequence", **base,
                    steps=[{"event_type": "warning", "date_policy": "same_day"}]
@@ -522,6 +522,52 @@ def test_set_non_payment_sequence_refusals(default_doc):
                    steps=SEQUENCE).reason == "missing_argument"
     assert refused(default_doc, "set_non_payment_sequence", pipeline_profile_id=RAIL,
                    fee_id="fee_nope", steps=SEQUENCE).reason == "not_found"
+
+
+# Finding nested-unknown-keys-written: (operation, arguments, the stray key).
+_COST = {"amount": 1, "currency": "USD", "per": "txn"}
+NESTED_UNKNOWN_KEYS: list[tuple[str, dict[str, Any], str]] = [
+    ("set_fee_price", {"pipeline_profile_id": SCHEME, "fee_id": "fee_scheme_access", "count_cost": _COST}, "per"),
+    ("set_demand_price", {"pipeline_profile_id": SCHEME, "settlement_demand_id": "sd_scheme_purchase_clearing",
+                          "count_cost": _COST}, "per"),
+    ("set_non_payment_sequence", {"pipeline_profile_id": RAIL, "fee_id": "fee_funding_rail_load", "steps": [
+        dict(SEQUENCE[1], fixed_amount={"amount": 25.0, "currency": "USD", "per": "day"})]}, "per"),
+    ("set_non_payment_sequence", {"pipeline_profile_id": RAIL, "fee_id": "fee_funding_rail_load", "steps": [
+        dict(SEQUENCE[2], overdue_amount={"amount": 100.0, "currency": "USD", "floor": 0})]}, "floor"),
+    ("set_non_payment_sequence", {"pipeline_profile_id": RAIL, "fee_id": "fee_funding_rail_load", "steps": [
+        dict(SEQUENCE[0], severity="high")]}, "severity"),
+]
+
+
+@pytest.mark.parametrize("name,args,stray", NESTED_UNKNOWN_KEYS,
+                         ids=[f"{n}:{k}" for n, _, k in NESTED_UNKNOWN_KEYS])
+def test_nested_unknown_keys_written_are_refused(default_doc, name, args, stray):
+    """A key a count_cost, a fixed amount, a threshold or a step does not have
+    is refused: it is neither dropped without a word nor written for the loader
+    to ignore."""
+    before = copy.deepcopy(default_doc)
+    err = refused(default_doc, name, **args)
+    assert err.reason == "unknown_argument", err.message
+    assert err.details["unknown"] == [stray]
+    assert default_doc == before
+
+
+def test_nested_unknown_keys_written_every_fixed_shape_is_closed():
+    def walk(name: str, path: str, schema: Any) -> None:
+        if not isinstance(schema, dict):
+            return
+        for option in schema.get("anyOf", ()):
+            walk(name, path, option)
+        if schema.get("type") == "object":
+            assert schema.get("additionalProperties") is False, (name, path)
+            for key, sub in schema["properties"].items():
+                walk(name, f"{path}.{key}", sub)
+        walk(name, path, schema.get("items"))
+
+    for name in PRICING_OPERATIONS:
+        for key, schema in registry.get_spec(name).params.items():
+            walk(name, key, schema)
+
 
 
 def test_set_non_payment_sequence_leaves_step_rules_to_the_loader(default_doc):

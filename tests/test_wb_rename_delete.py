@@ -401,6 +401,118 @@ def test_rename_fee_collisions_are_refused(default_doc):
                    fee_id="fee_scheme_access", new_fee_id="fee_x").reason == "not_found"
 
 
+def _with_fee_named_like_an_intent(doc: dict[str, Any]) -> dict[str, Any]:
+    """A copy of `doc` whose scheme profile has a fee whose id is the id of
+    the intent that triggers it. The loader accepts it; the editor does not
+    author it."""
+    doc = copy.deepcopy(doc)
+    seq, fee = d.find_fee(d.require_profile(doc, "scheme_access_pipeline"), "fee_scheme_access_refund")
+    extra = copy.deepcopy(fee)
+    extra.update({"fee_id": "Refund-Clearing-Scheme", "trigger_ids": ["Refund-Clearing-Scheme"]})
+    extra.pop("non_payment_sequence", None)
+    seq["fees"].append(extra)
+    return doc
+
+
+def test_rename_fee_intent_id_collision_is_refused(any_doc):
+    """Finding rename-fee-intent-id-collision: a trigger names fee, demand and
+    intent ids alike, so a fee or a demand is not renamed to an id an intent
+    entry of any profile declares or forwards."""
+    _name, doc = any_doc
+    scheme = {"pipeline_profile_id": "scheme_access_pipeline"}
+    for taken in ("Purchase-Clearing-Scheme",      # an intent_id of the same profile
+                  "Purchase-Clearing-Issuer",      # an outgoing_intent_id of another profile
+                  "Onboard"):                      # an intent_id of another profile
+        error = refused(doc, "rename_fee", **scheme, fee_id="fee_scheme_access", new_fee_id=taken)
+        assert error.reason == "id_in_use" and error.details["taken_by"] == "intent", taken
+        error = refused(doc, "rename_demand", **scheme, settlement_demand_id="sd_scheme_purchase_clearing",
+                        new_settlement_demand_id=taken)
+        assert error.reason == "id_in_use" and error.details["taken_by"] == "intent", taken
+    # An id only a destination forwards is known to a trigger the same way.
+    doc = copy.deepcopy(doc)
+    intent = d.require_profile(doc, "scheme_access_pipeline")["transaction_intents"][0]
+    intent["destinations"][0]["outgoing_intent_id"] = "Only-Forwarded"
+    assert refused(doc, "rename_fee", **scheme, fee_id="fee_scheme_access",
+                   new_fee_id="Only-Forwarded").reason == "id_in_use"
+
+
+def test_rename_fee_intent_id_collision_leaves_the_intents_triggers(default_doc):
+    """Finding rename-fee-intent-id-collision: where a fee already has the id
+    of an intent, a trigger on that id is the intent's. The rename changes the
+    fee's id, rewrites no trigger, says so, and the world stays loadable."""
+    doc = _with_fee_named_like_an_intent(default_doc)
+    assert_valid(doc)
+    scheme = {"pipeline_profile_id": "scheme_access_pipeline"}
+    profile = d.require_profile(doc, "scheme_access_pipeline")
+    entity = refs.locate(doc, "fee", {**scheme, "fee_id": "Refund-Clearing-Scheme"})
+    assert refs.references_to(doc, entity) == []
+    left_alone = {r.path for r in refs.triggers_left_alone(doc, entity)}
+    base = "pipeline.pipeline_profiles[scheme_access_pipeline]"
+    assert {f"{base}.fee_sequences[scheme_fee_sequence].fees[fee_scheme_access_refund]"
+            ".trigger_ids[Refund-Clearing-Scheme]",
+            f"{base}.settlement_demand_sequences[scheme_settlement_demand_sequence]"
+            ".settlement_demands[sd_scheme_refund_clearing].trigger_ids[Refund-Clearing-Scheme]"} <= left_alone
+
+    ctx = apply(doc, "rename_fee", **scheme, fee_id="Refund-Clearing-Scheme", new_fee_id="fee_refund_extra")
+    profile = d.require_profile(ctx.doc, "scheme_access_pipeline")
+    # Only the fee's own id is rewritten.
+    assert [(r["from"], r["to"]) for r in ctx.rebound] == [("Refund-Clearing-Scheme", "fee_refund_extra")]
+    assert ctx.rebound[0]["path"].endswith("fees[Refund-Clearing-Scheme].fee_id")
+    assert d.require_fee(profile, "fee_refund_extra")["trigger_ids"] == ["Refund-Clearing-Scheme"]
+    assert d.require_fee(profile, "fee_scheme_access_refund")["trigger_ids"] == ["Refund-Clearing-Scheme"]
+    assert d.require_demand(profile, "sd_scheme_refund_clearing")["trigger_ids"] == ["Refund-Clearing-Scheme"]
+    notes = [n for n in ctx.notes if n["kind"] == "rename"]
+    assert len(notes) == 1 and set(notes[0]["paths"]) == left_alone
+    assert "an intent also carries the id" in notes[0]["message"]
+    assert_valid(ctx)
+    # The same reading for a delete: the id stays known, nothing refers to the fee.
+    ctx = apply(doc, "delete_fee", **scheme, fee_id="Refund-Clearing-Scheme")
+    assert removed(ctx) == {("fee", "scheme_access_pipeline/Refund-Clearing-Scheme")}
+    assert_valid(ctx)
+
+
+def test_rename_demand_intent_id_collision_leaves_the_intents_triggers(default_doc):
+    """Finding rename-fee-intent-id-collision, the demand side."""
+    doc = copy.deepcopy(default_doc)
+    scheme = {"pipeline_profile_id": "scheme_access_pipeline"}
+    profile = d.require_profile(doc, "scheme_access_pipeline")
+    # Hand-authored: the demand carries the id of the intent that triggers it.
+    d.require_demand(profile, "sd_scheme_refund_clearing")["settlement_demand_id"] = "Refund-Clearing-Scheme"
+    assert_valid(doc)
+    ctx = apply(doc, "rename_demand", **scheme, settlement_demand_id="Refund-Clearing-Scheme",
+                new_settlement_demand_id="sd_scheme_refunds")
+    profile = d.require_profile(ctx.doc, "scheme_access_pipeline")
+    assert [(r["from"], r["to"]) for r in ctx.rebound] == [("Refund-Clearing-Scheme", "sd_scheme_refunds")]
+    assert d.require_demand(profile, "sd_scheme_refunds")["trigger_ids"] == ["Refund-Clearing-Scheme"]
+    assert d.require_fee(profile, "fee_scheme_access_refund")["trigger_ids"] == ["Refund-Clearing-Scheme"]
+    assert [n["kind"] for n in ctx.notes] == ["rename"]
+    assert_valid(ctx)
+
+
+def test_rename_demand_leaves_triggers_of_a_profile_that_declares_a_fee_of_that_id(default_doc):
+    """Finding rename-fee-intent-id-collision: a trigger is the demand's only
+    when that is the one reading. In a profile that declares a fee of the id,
+    the trigger is that fee's."""
+    doc = copy.deepcopy(default_doc)
+    issuer = d.require_profile(doc, "prepaid_card_pipeline")
+    seq, fee = next(d.iter_fees(issuer))
+    same_id = copy.deepcopy(fee)
+    same_id["fee_id"] = "sd_load_pop_to_rail"
+    same_id.pop("non_payment_sequence", None)
+    seq["fees"].insert(0, same_id)
+    ctx = apply(doc, "rename_demand", pipeline_profile_id="funding_rail_pipeline",
+                settlement_demand_id="sd_load_pop_to_rail", new_settlement_demand_id="sd_load_first_rail")
+    issuer = d.require_profile(ctx.doc, "prepaid_card_pipeline")
+    assert d.require_demand(issuer, "sd_load_rail_to_issuer")["trigger_ids"] == ["sd_load_pop_to_rail"]
+    notes = [n for n in ctx.notes if n["kind"] == "rename"]
+    assert len(notes) == 1 and any("sd_load_rail_to_issuer" in p for p in notes[0]["paths"])
+    # The fee of that profile owns them: its rename rewrites them.
+    ctx = apply(doc, "rename_fee", pipeline_profile_id="prepaid_card_pipeline",
+                fee_id="sd_load_pop_to_rail", new_fee_id="fee_first")
+    issuer = d.require_profile(ctx.doc, "prepaid_card_pipeline")
+    assert d.require_demand(issuer, "sd_load_rail_to_issuer")["trigger_ids"] == ["fee_first"]
+
+
 def test_rename_demand_rewrites_triggers_in_every_profile(any_doc):
     _name, doc = any_doc
     ctx = apply(doc, "rename_demand", pipeline_profile_id="prepaid_card_pipeline",
@@ -709,8 +821,121 @@ def test_delete_with_rebind_refuses_a_target_of_the_wrong_class(default_doc):
     assert error.details["codes"] == ["E_CHANNEL_LINK_CLASS_INVALID"]
 
 
+def _with_second_banked_pop(doc: dict[str, Any]) -> dict[str, Any]:
+    """A copy of the default world with a second Pop banked like the first,
+    its opening claim row and the custodian cash behind it."""
+    doc = copy.deepcopy(doc)
+    second = copy.deepcopy(d.require_pop(doc, "pop_main"))
+    second.update({"pop_id": "pop_b", "pop_label": "Second"})
+    d.pops(doc).append(second)
+    _v, bank = d.require_product(doc, "prod_proto_bank_deposits")
+    row = copy.deepcopy(next(r for r in bank["deposit_opening_balances"] if r["holder_id"] == "pop_main"))
+    row["holder_id"] = "pop_b"
+    bank["deposit_opening_balances"].append(row)
+    d.container_openings(bank)[0]["opening_amount"] += row["opening_amount"]
+    return doc
+
+
+def test_rebind_accepts_invalid_target_a_holder_that_already_has_the_row(default_doc):
+    """Finding rebind-accepts-invalid-target (a): an opening claim row is not
+    handed to a holder the custodian already opens that claim for."""
+    doc = _with_second_banked_pop(default_doc)
+    assert_valid(doc)
+    error = refused(doc, "delete_pop", pop_id="pop_b", on_reference="rebind", rebind_map={"*": "pop_main"})
+    assert error.reason == "rebind_target_invalid"
+    assert error.details["codes"] == ["E_CLAIM_REF_INVALID"]
+    assert "already has an opening row" in error.message
+    # The row can still go with the Pop.
+    assert_valid(apply(doc, "delete_pop", pop_id="pop_b", on_reference="remove_dependents"))
+
+
+def test_rebind_accepts_invalid_target_a_holder_that_declares_no_such_claim(default_doc):
+    """Finding rebind-accepts-invalid-target (b): an opening claim row is not
+    handed to a holder that declares no such claim at that custodian."""
+    error = refused(default_doc, "delete_vendor", vendor_id="vendor_beta", on_reference="rebind",
+                    rebind_map={"*": {"product_id": "prod_acquiring"}})
+    assert error.reason == "rebind_target_invalid"
+    assert error.details["codes"] == ["E_CLAIM_REF_INVALID"]
+    assert "declares no claim" in error.message
+    # A Pop that keeps its claim under another claim_ref, or at no custodian.
+    doc = _with_second_banked_pop(default_doc)
+    _v, bank = d.require_product(doc, "prod_proto_bank_deposits")
+    bank["deposit_opening_balances"] = [
+        r for r in bank["deposit_opening_balances"] if r["holder_id"] != "pop_main"]
+    main = d.require_pop(doc, "pop_main")["own_funds"]
+    main["claim_ref"] = "savings"
+    error = refused(doc, "delete_pop", pop_id="pop_b", on_reference="rebind", rebind_map={"*": "pop_main"})
+    assert error.reason == "rebind_target_invalid" and "declares no claim 'own_funds'" in error.message
+    del main["claim_ref"], main["custodian_product"]
+    error = refused(doc, "delete_pop", pop_id="pop_b", on_reference="rebind", rebind_map={"*": "pop_main"})
+    assert error.reason == "rebind_target_invalid" and "declares no claim" in error.message
+
+
+def test_rebind_accepts_invalid_target_two_rows_handed_to_one_holder(default_doc):
+    """Finding rebind-accepts-invalid-target (a), within one delete: two rows
+    of one claim_ref are not both handed to the same holder."""
+    doc = copy.deepcopy(default_doc)
+    d.vendors(doc).append({"vendor_id": "vendor_gamma", "vendor_label": "Gamma", "operational": True,
+                           "products": []})
+    _v, beta = d.require_product(doc, "prod_prepaid_beta")
+    _v, bank = d.require_product(doc, "prod_proto_bank_deposits")
+    for product_id in ("prod_gamma_one", "prod_gamma_two", "prod_gamma_three"):
+        d.products_of(d.require_vendor(doc, "vendor_gamma")).append({
+            "product_id": product_id, "product_label": product_id, "product_class": "GenericProduct",
+            "pipeline_role_bindings": {"entity_roles": {
+                "correspondent_product": dict(d.entity_roles(beta)["correspondent_product"])}},
+            "claims": [{"claim_ref": "fees", "custodian_role": "correspondent_product"}]})
+    for product_id in ("prod_gamma_one", "prod_gamma_two"):
+        bank["deposit_opening_balances"].append(
+            {"holder_id": product_id, "claim_ref": "fees", "opening_amount": 0.0, "currency": "USD"})
+    batch = [{"op": "delete_product", "args": {
+        "product_id": product_id, "on_reference": "rebind", "rebind_map": {"*": "prod_gamma_three"}}}
+        for product_id in ("prod_gamma_one", "prod_gamma_two")]
+    ctx = registry.run_batch(doc, batch[:1])
+    assert [r["to"] for r in ctx.rebound] == ["vendor_gamma/prod_gamma_three"]
+    with pytest.raises(OperationError) as info:
+        registry.run_batch(doc, batch)
+    assert info.value.reason == "rebind_target_invalid" and "already has an opening row" in info.value.message
+
+
+def test_rebind_accepts_invalid_target_a_context_scoped_container(default_doc):
+    """Finding rebind-accepts-invalid-target (c): an opening row and a payment
+    policy source are not pointed at a context-scoped container."""
+    error = refused(default_doc, "delete_container", pipeline_profile_id="prepaid_card_pipeline",
+                    container_ref="customer_funds_cash_container", on_reference="rebind",
+                    rebind_map={"*": "customer_funds_container"})
+    assert error.reason == "rebind_target_invalid"
+    assert error.details["codes"] == ["E_CONTEXT_CONTAINER_MISUSE"]
+    assert error.details["path"].endswith("value_container_balances[customer_funds_cash_container]")
+    # A payment policy source, on its own path.
+    key = {"pipeline_profile_id": "custodian_deposit_pipeline", "container_ref": "custodian_cash_container"}
+    doc = copy.deepcopy(default_doc)
+    d.require_profile(doc, "custodian_deposit_pipeline")["value_container_construction"].append(
+        {"container_ref": "second_cash_container", "path_pattern": "[Container][{product_role}][Cash-2]"})
+    paths = reference_paths(refused(doc, "delete_container", **key))
+    policy_paths = {p for p in paths if "settlement_payment_policies" in p}
+    assert policy_paths and policy_paths != paths
+    error = refused(doc, "delete_container", **key, on_reference="rebind",
+                    rebind_map={"*": "second_cash_container",
+                                **{p: "deposit_container" for p in policy_paths}})
+    assert error.reason == "rebind_target_invalid"
+    assert error.details["path"] in policy_paths
+    assert "E_CONTEXT_CONTAINER_MISUSE" in error.details["codes"]
+    # A container that is not context-scoped is a target for both.
+    ctx = apply(doc, "delete_container", **key, on_reference="rebind",
+                rebind_map={"*": "second_cash_container"})
+    assert rebound_paths(ctx) == paths
+    assert_valid(ctx)
+
+
 def test_delete_product_with_rebind_points_every_reference_at_the_target(default_doc):
     doc = with_spare_product(default_doc, "vendor_alpha")
+    # The target of an opening claim row declares that claim at the custodian.
+    _v, issuer = d.require_product(doc, "prod_prepaid_alpha")
+    _v, spare = d.require_product(doc, "prod_spare")
+    spare["claims"] = copy.deepcopy(issuer["claims"])
+    spare["pipeline_role_bindings"] = {"entity_roles": {
+        "correspondent_product": dict(d.entity_roles(issuer)["correspondent_product"])}}
     paths = sorted(reference_paths(refused(doc, "delete_product", product_id="prod_prepaid_alpha")))
     ctx = apply(doc, "delete_product", product_id="prod_prepaid_alpha", on_reference="rebind",
                 rebind_map={path: {"product_id": "prod_spare", "vendor_id": "vendor_alpha"} for path in paths})
@@ -942,10 +1167,19 @@ def test_delete_pop_follows_the_guided_delete_while_an_opening_row_names_it(defa
     assert removed(ctx) == {("pop", "pop_main"), ("deposit_opening", "pop_main/own_funds")}
     assert d.find_pop(ctx.doc, "pop_main") is None
     assert_valid(ctx)
-    # Rebind hands the opening row to another Pop.
+    # A Pop that keeps everything as cash opens with no claim: it takes no row.
+    error = refused(doc, "delete_pop", pop_id="pop_main", on_reference="rebind", rebind_map={"*": "pop_second"})
+    assert error.reason == "rebind_target_invalid"
+    assert error.details["codes"] == ["E_POP_CLAIM_OPENING_INVALID"]
+    # Rebind hands the opening row to another Pop that declares the claim and
+    # has no row for it yet.
+    d.require_pop(doc, "pop_second")["own_funds"]["cash_share"] = d.require_pop(
+        doc, "pop_main")["own_funds"]["cash_share"]
+    assert error_codes(doc) == ["E_POP_CLAIM_OPENING_INVALID"]  # its row is missing
     ctx = apply(doc, "delete_pop", pop_id="pop_main", on_reference="rebind", rebind_map={"*": "pop_second"})
     _v, bank = d.require_product(ctx.doc, "prod_proto_bank_deposits")
     assert "pop_second" in [r["holder_id"] for r in bank["deposit_opening_balances"]]
+    assert_valid(ctx)
     assert refused(doc, "delete_pop", pop_id="pop_main", on_reference="rebind",
                    rebind_map={"*": "pop_nowhere"}).reason == "rebind_target_invalid"
 
@@ -1126,12 +1360,16 @@ def test_delete_container_settles_opening_rows_and_payment_policies(default_doc)
     assert d.require_profile(ctx.doc, "custodian_deposit_pipeline")["settlement_payment_policies"] == []
     assert ("container_opening", "vendor_proto_bank/prod_proto_bank_deposits.custodian_cash_container") in removed(ctx)
     # Rebind inside the profile; a container of another profile is not a target.
-    ctx = apply(default_doc, "delete_container", **key, on_reference="rebind",
-                rebind_map={"*": {"container_ref": "deposit_container"}})
+    doc = copy.deepcopy(default_doc)
+    d.require_profile(doc, "custodian_deposit_pipeline")["value_container_construction"].append(
+        {"container_ref": "second_cash_container", "path_pattern": "[Container][{product_role}][Cash-2]"})
+    ctx = apply(doc, "delete_container", **key, on_reference="rebind",
+                rebind_map={"*": {"container_ref": "second_cash_container"}})
     _v, bank = d.require_product(ctx.doc, "prod_proto_bank_deposits")
-    assert [r["container_ref"] for r in d.container_openings(bank)] == ["deposit_container"]
+    assert [r["container_ref"] for r in d.container_openings(bank)] == ["second_cash_container"]
     assert [(f["amount"], f["opening_amount"], f["payment_source"]) for f in ctx.money_facts] == [
-        ("Container opening balance", 21630000.0, "container 'deposit_container' of that product")]
+        ("Container opening balance", 21630000.0, "container 'second_cash_container' of that product")]
+    assert_valid(ctx)
     assert refused(default_doc, "delete_container", **key, on_reference="rebind",
                    rebind_map={"*": "rail_settlement_container"}).reason == "rebind_target_invalid"
 

@@ -99,10 +99,17 @@
 .wb-entity-changed-mark { color: var(--wb-focus); }
 .wb-entity-was { color: var(--wb-muted); font-size: 10px; }
 .wb-entity-error { color: var(--wb-error); font-size: 10px; }
-/* The help of a field is on its label (title); in Edit it also shows under
-   the input while the field has the keyboard focus. */
-.wb-entity-help { display: none; color: var(--wb-muted); font-size: 10px; }
-.wb-entity-field:focus-within .wb-entity-help { display: block; }
+/* The help of a field is on its label (title); in Edit it is also a line
+   under the field, across both columns. It is always in the flow: nothing in
+   this pane may change its size or place with the focus, or the pane moves
+   under the pointer between the press and the release of a click. */
+.wb-entity-help {
+  grid-column: 1 / -1;
+  margin-bottom: 3px;
+  color: var(--wb-muted);
+  font-size: 10px;
+  word-break: break-word;
+}
 .wb-entity-inline { word-break: break-word; }
 
 .wb-entity-chips { display: flex; flex-wrap: wrap; gap: 3px; }

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Edge, Node } from "@xyflow/react";
 
 import { AssistantPanel } from "./components/AssistantPanel";
+import { BatchTray } from "./components/BatchTray";
 import { DeleteDialog } from "./components/DeleteDialog";
 import { DiagnosticsList } from "./components/DiagnosticsList";
 import { DetailsPane, type DetailsTarget } from "./components/DetailsPane";
@@ -37,15 +38,20 @@ import type {
   EditorMode,
   OnReference,
   OperationCall,
+  PreviewBody,
   SaveResult,
 } from "./lib/editorTypes";
-import { FieldFocusProvider, type FieldFocus } from "./lib/fieldFocus";
+import {
+  diagnosticFieldPath,
+  FieldFocusProvider,
+  type FieldFocus,
+} from "./lib/fieldFocus";
 import { elkLayoutGraph, layoutGraph, neighborhood } from "./lib/layout";
 import {
   diagnosticBelongsToSection,
   nodeKindsForSection,
 } from "./lib/sections";
-import { composeAggregateGraph, isSuperNodeId } from "./lib/supernodes";
+import { composeAggregateGraph, isSuperNodeId, superNodeId } from "./lib/supernodes";
 import {
   classifyEdgeKind,
   sectionForNodeKind,
@@ -83,6 +89,8 @@ interface RunState {
   mode: Mode;
   busy: boolean;
   serverError: string | null;
+  /** The YAML text the reports are about: what the last run sent. */
+  text: string | null;
 }
 
 function emptyState(): RunState {
@@ -93,6 +101,7 @@ function emptyState(): RunState {
     mode: null,
     busy: false,
     serverError: null,
+    text: null,
   };
 }
 
@@ -183,12 +192,24 @@ export default function App() {
   // The form field the selected diagnostic names (lib/fieldFocus.ts).
   const [fieldFocus, setFieldFocus] = useState<FieldFocus | null>(null);
   const focusNonceRef = useRef(0);
+  // The batch tray: operations queued to be previewed together, in order.
+  // Some operations are refused unless a companion is in the same batch, and
+  // a form previews one operation. `trayPreviewOpen` is true while the open
+  // preview is the tray's: confirming it empties the tray, cancelling or a
+  // refusal keeps it.
+  const [batch, setBatch] = useState<OperationCall[]>([]);
+  const [trayPreviewOpen, setTrayPreviewOpen] = useState(false);
+  // The preview that was last confirmed: its graph diff and rebound list say
+  // where a renamed node went (read when the revision it made is rendered).
+  const confirmedPreviewRef = useRef<PreviewBody | null>(null);
 
   const graphRef = useRef<GraphCanvasHandle>(null);
   // Mental-map continuity (spec 74 §Mental-map continuity): cache positions
   // by node id so unchanged nodes stay put across scope switches, filter
-  // toggles, and expand/collapse transitions. ELK only computes positions
-  // for nodes the cache doesn't already cover. Manual drag updates the cache.
+  // toggles, expand/collapse transitions and confirmed edits. A node the
+  // cache does not hold is placed relative to the nodes it does hold, on a
+  // spot of its own (lib/layout.ts `placeAmongAnchored`), and only then
+  // cached. The radial positions of Focus mode are never cached.
   const positionCacheRef = useRef<Record<string, { x: number; y: number }>>({});
 
   // The viewer of spec 74 shows what Validate / Normalize / Analyze returned
@@ -202,6 +223,18 @@ export default function App() {
   const pipelineAggregate = analysis?.pipeline_aggregate ?? null;
 
   const isAggregateScope = pipelineScope === PIPELINE_SCOPE_AGGREGATE;
+
+  // Every node id a view of this analysis can show: the topology graph, the
+  // stage nodes of each profile, and the supernode of each profile.
+  const knownNodeIds = useMemo(() => {
+    const ids = new Set<string>(topologyNodes.map((n) => n.id));
+    for (const view of pipelineViews) {
+      ids.add(superNodeId(view.profile_id));
+      for (const n of view.nodes) ids.add(n.id);
+    }
+    for (const n of pipelineAggregate?.nodes ?? []) ids.add(n.id);
+    return ids;
+  }, [topologyNodes, pipelineViews, pipelineAggregate]);
 
   // -------------------------------------------------- active drill-down view
   const activePipelineView = useMemo(() => {
@@ -382,8 +415,10 @@ export default function App() {
     })
       .then((next) => {
         if (cancelled) return;
-        for (const n of next.nodes) {
-          positionCacheRef.current[n.id] = n.position;
+        if (!focusActive) {
+          for (const n of next.nodes) {
+            positionCacheRef.current[n.id] = n.position;
+          }
         }
         setElkOverlay(next);
       })
@@ -406,32 +441,105 @@ export default function App() {
   ]);
 
   // Update the position cache from the synchronous base layout too, so
-  // mental-map continuity works in tests where ELK doesn't run.
-  for (const n of baseLayout.nodes) {
-    if (!positionCacheRef.current[n.id]) {
-      positionCacheRef.current[n.id] = n.position;
+  // mental-map continuity works in tests where ELK doesn't run. A new node
+  // is cached at the spot the layout gave it among the cached ones.
+  if (!focusActive) {
+    for (const n of baseLayout.nodes) {
+      if (!positionCacheRef.current[n.id]) {
+        positionCacheRef.current[n.id] = n.position;
+      }
     }
   }
 
   const laidOut = elkOverlay ?? baseLayout;
 
-  // Fit the view when a draft is opened, and when an empty graph gets its
-  // first node. A confirmed edit otherwise leaves the viewport where it is
-  // (mental-map continuity).
+  // Fit the view when a draft is opened, when an empty graph gets its first
+  // node, and when the author asks for a layout (Auto layout, Reset manual
+  // layout): the fit waits for the layout it is for. A confirmed edit
+  // otherwise leaves the viewport where it is (mental-map continuity), unless
+  // it added a node that is out of view (see the revision effect below).
   const pendingFitRef = useRef(false);
   const lastNodeCountRef = useRef(0);
   const laidOutCount = laidOut.nodes.length;
   useEffect(() => {
-    const grewFromEmpty = lastNodeCountRef.current === 0 && laidOutCount > 0;
+    const grewFromEmpty =
+      Boolean(session) && lastNodeCountRef.current === 0 && laidOutCount > 0;
     lastNodeCountRef.current = laidOutCount;
-    if (!session || laidOutCount === 0) return;
+    if (laidOutCount === 0) return;
     if (!pendingFitRef.current && !grewFromEmpty) return;
     pendingFitRef.current = false;
     // Twice: once the nodes are measured, and once the ELK pass has landed.
     const timers = [80, 600].map((ms) => setTimeout(() => graphRef.current?.fitView(), ms));
     return () => timers.forEach(clearTimeout);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [laidOutCount, session?.session_id]);
+  }, [laidOutCount, session?.session_id, layoutNonce]);
+
+  // After a confirmed batch, an undo, a redo or a refresh the page shows
+  // another revision of the draft, and the selection must name a node that is
+  // still there. A renamed node is followed to its new id when the confirmed
+  // preview says where it went; any other selection of a node that is gone is
+  // cleared. This is settled while rendering the new revision (React renders
+  // again at once with the new selection), so the details pane never asks
+  // for, or describes, an entity the draft no longer has.
+  const [reconciled, setReconciled] = useState<{ sessionId: string; revision: number } | null>(
+    null,
+  );
+  if (
+    session &&
+    (reconciled?.sessionId !== session.session_id || reconciled.revision !== session.revision)
+  ) {
+    setReconciled({ sessionId: session.session_id, revision: session.revision });
+    if (
+      reconciled?.sessionId === session.session_id &&
+      selectedNodeId &&
+      !knownNodeIds.has(selectedNodeId)
+    ) {
+      const applied = confirmedPreviewRef.current;
+      const followed =
+        applied && applied.preview_id === session.applied_preview_id
+          ? renamedNodeId(selectedNodeId, applied, knownNodeIds)
+          : null;
+      setSelectedNodeId(followed);
+      if (focusedNodeId === selectedNodeId) setFocusedNodeId(followed);
+      setFieldFocus(null);
+    }
+  }
+
+  // A node a new revision added to the view must be in sight: the view is
+  // fitted when one is outside the graph pane, and otherwise left where it is.
+  const graphPaneRef = useRef<HTMLElement>(null);
+  const shownRef = useRef<{ view: string; revision: number; ids: Set<string> } | null>(null);
+  useEffect(() => {
+    const before = shownRef.current;
+    const ids = new Set(activeNodes.map((n) => n.id));
+    const view = `${session?.session_id ?? ""}|${viewMode}|${pipelineScope}`;
+    shownRef.current = { view, revision: session?.revision ?? -1, ids };
+    if (!session || !before || before.view !== view || before.revision === session.revision) {
+      return;
+    }
+    const added = [...ids].filter((id) => !before.ids.has(id));
+    if (added.length === 0) return;
+    const fitIfOutOfView = () => {
+      const pane = graphPaneRef.current;
+      if (!pane) return;
+      const frame = pane.getBoundingClientRect();
+      const outOfView = added.some((id) => {
+        const el = Array.from(pane.querySelectorAll<HTMLElement>(".react-flow__node")).find(
+          (n) => n.getAttribute("data-id") === id,
+        );
+        if (!el) return false;
+        const r = el.getBoundingClientRect();
+        return (
+          r.left < frame.left || r.top < frame.top || r.right > frame.right || r.bottom > frame.bottom
+        );
+      });
+      if (outOfView) graphRef.current?.fitView();
+    };
+    // Twice, as for the fit above: the new nodes are drawn once measured.
+    const timers = [120, 700].map((ms) => setTimeout(fitIfOutOfView, ms));
+    return () => timers.forEach(clearTimeout);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeNodes]);
 
   // -------------------------------------------------- diagnostics source
   // Live after every confirm, undo and redo: they are the session state's.
@@ -517,8 +625,8 @@ export default function App() {
     }
     // Mental-map cache must also clear or reset becomes a no-op visually.
     positionCacheRef.current = {};
+    pendingFitRef.current = true;
     setLayoutNonce((n) => n + 1);
-    graphRef.current?.fitView();
   }
 
   function handleSpacingChange(next: Spacing) {
@@ -531,10 +639,13 @@ export default function App() {
   }
 
   function reapplyAutoLayout() {
-    // Re-run layout but KEEP the position cache so unchanged nodes don't
-    // shift; only newly added or filter-introduced nodes get fresh positions.
+    // Lay out every node of the current view again: the cached positions of
+    // its nodes are dropped, so the result is the layout a newly opened
+    // document gets. Nodes the author dragged stay pinned (Reset manual
+    // layout releases those).
+    for (const n of activeNodes) delete positionCacheRef.current[n.id];
+    pendingFitRef.current = true;
     setLayoutNonce((n) => n + 1);
-    graphRef.current?.fitView();
   }
 
   function toggleProfileExpand(profileId: string) {
@@ -559,9 +670,13 @@ export default function App() {
   function handleDiagnosticClick(diag: Diagnostic, index: number) {
     setFocusedDiagIndex(index);
 
-    // Switch view if hinted.
-    if (diag.graph_view && diag.graph_view !== viewMode) {
-      setViewMode(diag.graph_view);
+    // Switch view if hinted. A node of the topology graph is shown there
+    // also when the diagnostic names no view.
+    const targetView: GraphView | null =
+      diag.graph_view ??
+      (diag.node_id && topologyNodes.some((n) => n.id === diag.node_id) ? "topology" : null);
+    if (targetView && targetView !== viewMode) {
+      setViewMode(targetView);
     }
 
     // Edge target hint takes precedence when both are present, since edges
@@ -592,12 +707,14 @@ export default function App() {
       }
       navigateToNode(diag.node_id, null);
       // In Edit the location is also the form field to open: the node is
-      // selected, so the entity pane shows its form, and the path the
-      // diagnostic names is the field (spec 97 §Editor UI).
+      // selected, so the entity pane shows its form, and the field is the
+      // one whose `data-path` is the diagnostic's `field_path` (the path as
+      // the pane writes it), or its `path` when it carries no field path
+      // (spec 97 §Editor UI).
       focusNonceRef.current += 1;
       setFieldFocus({
         nodeId: diag.node_id,
-        path: diag.path ?? null,
+        path: diagnosticFieldPath(diag),
         code: diag.code,
         nonce: focusNonceRef.current,
       });
@@ -693,7 +810,7 @@ export default function App() {
     }
     setRun((r) => ({ ...r, busy: true, mode: op, serverError: null }));
     try {
-      const next = { ...run, busy: false, mode: op, serverError: null };
+      const next = { ...run, busy: false, mode: op, serverError: null, text: yamlText };
       next.analysis = await api.analyze(yamlText);
       if (op === "validate") {
         next.validation = await api.validate(yamlText);
@@ -871,15 +988,63 @@ export default function App() {
   /** Preview a batch. The preview dialog opens on the result or the refusal;
    *  the session document is unchanged until Confirm. */
   async function previewOperations(operations: OperationCall[]) {
+    setTrayPreviewOpen(false);
     const result = await editor.preview(operations);
     if (result) setFormState(null);
+  }
+
+  /** Preview the queued operations as one batch, in the order of the tray. */
+  async function previewBatch() {
+    if (batch.length === 0) return;
+    const result = await editor.preview(batch);
+    setTrayPreviewOpen(result !== null);
+  }
+
+  /** Confirm the open preview. The tray empties when the preview was its own. */
+  async function confirmPreview() {
+    const open = editor.currentPreview;
+    confirmedPreviewRef.current = open?.kind === "proposed" ? open.body : null;
+    const fromTray = trayPreviewOpen;
+    const state = await editor.apply();
+    if (!state) return;
+    setTrayPreviewOpen(false);
+    if (fromTray) setBatch([]);
+  }
+
+  /** Close the preview dialog. Nothing is applied; the tray keeps its batch. */
+  function cancelPreview() {
+    setTrayPreviewOpen(false);
+    editor.cancelPreview();
+  }
+
+  /** A refusal named a companion operation: queue what was refused (the tray
+   *  already holds it when the preview was the tray's) and open the
+   *  companion's form, whose "Add to batch" puts it in the same batch. When
+   *  the refusal says what the companion must write (`details.expected`), the
+   *  form starts from those of its values that are arguments of the companion. */
+  function addCompanionToBatch(companion: string) {
+    const open = editor.currentPreview;
+    if (!open || open.kind !== "refused") return;
+    if (!trayPreviewOpen) setBatch((queued) => [...queued, ...open.operations]);
+    const entry = editor.catalog
+      ? [...editor.catalog.operations, ...editor.catalog.kits].find((e) => e.name === companion)
+      : undefined;
+    const expected = open.refusal?.details?.expected;
+    const args: Record<string, unknown> = {};
+    if (entry && expected !== null && typeof expected === "object" && !Array.isArray(expected)) {
+      for (const [name, value] of Object.entries(expected as Record<string, unknown>)) {
+        if (name in entry.arguments.properties) args[name] = value;
+      }
+    }
+    cancelPreview();
+    openOperation(companion, args);
   }
 
   function handleEditArguments() {
     const open = editor.currentPreview;
     if (!open || open.operations.length !== 1) return;
     const call = open.operations[0];
-    editor.cancelPreview();
+    cancelPreview();
     openOperation(call.op, call.args ?? {});
   }
 
@@ -913,6 +1078,12 @@ export default function App() {
     a.click();
     URL.revokeObjectURL(url);
   }
+
+  // The queued batch belongs to the draft it was made for.
+  useEffect(() => {
+    setBatch([]);
+    setTrayPreviewOpen(false);
+  }, [session?.session_id]);
 
   // The label field follows the session; Save draft sends it when it differs.
   useEffect(() => {
@@ -976,6 +1147,7 @@ export default function App() {
       : null;
   const canEditArguments =
     currentPreview !== null &&
+    !trayPreviewOpen &&
     currentPreview.operations.length === 1 &&
     (currentPreview.kind === "refused" || currentPreview.body.origin === "ui") &&
     Boolean(
@@ -985,7 +1157,17 @@ export default function App() {
         ),
     );
 
-  const validBadge = renderValidBadge(session ? session.validation : null, run);
+  const catalogNames = useMemo(
+    () =>
+      new Set(
+        editor.catalog
+          ? [...editor.catalog.operations, ...editor.catalog.kits].map((e) => e.name)
+          : [],
+      ),
+    [editor.catalog],
+  );
+
+  const validBadge = renderValidBadge(session ? session.validation : null, run, yamlText);
 
   return (
     <div className="wb-app" data-testid="wb-app" data-view-mode={viewMode}>
@@ -1243,6 +1425,16 @@ export default function App() {
         </div>
       )}
 
+      {session && editorMode === "edit" && (
+        <BatchTray
+          operations={batch}
+          busy={editor.busy}
+          onRemove={(index) => setBatch((queued) => queued.filter((_, i) => i !== index))}
+          onClear={() => setBatch([])}
+          onPreview={() => void previewBatch()}
+        />
+      )}
+
       <div className="wb-toolbar">
         <input
           type="file"
@@ -1489,6 +1681,9 @@ export default function App() {
             value={effectiveYaml}
             readOnly={Boolean(session)}
             onChange={(e) => {
+              // The verdict of the last run is about the text that was sent;
+              // once the pane holds another text the badge is "no run"
+              // (`renderValidBadge`).
               if (!session) setYamlText(e.target.value);
             }}
             placeholder="Paste YAML or use Load YAML…"
@@ -1496,6 +1691,7 @@ export default function App() {
         </aside>
 
         <section
+          ref={graphPaneRef}
           className="wb-pane wb-pane-graph"
           data-testid="graph-pane"
           data-flavor={flavor}
@@ -1642,6 +1838,14 @@ export default function App() {
             }
             busy={editor.busy}
             onSubmit={(call) => void previewOperations([call])}
+            onAddToBatch={
+              editorMode === "edit"
+                ? (call) => {
+                    setBatch((queued) => [...queued, call]);
+                    setFormState(null);
+                  }
+                : undefined
+            }
             onCancel={() => setFormState(null)}
           />
         </Modal>
@@ -1652,11 +1856,13 @@ export default function App() {
           preview={currentPreview}
           currentValidation={session?.validation ?? null}
           busy={editor.busy}
-          onConfirm={() => void editor.apply()}
-          onCancel={editor.cancelPreview}
+          onConfirm={() => void confirmPreview()}
+          onCancel={cancelPreview}
           onPreviewAgain={() => void editor.preview(currentPreview.operations)}
           onEditArguments={canEditArguments ? handleEditArguments : undefined}
           onIssueConfirmToken={editor.issueConfirmToken}
+          companionOperations={editorMode === "edit" ? catalogNames : undefined}
+          onAddCompanion={editorMode === "edit" ? addCompanionToBatch : undefined}
           refusalActions={
             activeDeleteFlow ? (
               <DeleteDialog
@@ -1671,7 +1877,7 @@ export default function App() {
                 onChoose={(onReference, rebindMap) =>
                   void handleDeleteChoice(onReference, rebindMap)
                 }
-                onCancel={editor.cancelPreview}
+                onCancel={cancelPreview}
               />
             ) : undefined
           }
@@ -1729,12 +1935,26 @@ function diagnosticKey(d: Diagnostic): string {
 }
 
 /** The verdict shown is the service's. With a session open it is the
- *  session's validation report and nothing else (spec 97 criterion 9). */
-function renderValidBadge(sessionValidation: ValidationReport | null, run: RunState) {
-  const v = sessionValidation ?? run.analysis ?? run.validation ?? run.normalization;
+ *  session's validation report and nothing else (spec 97 criterion 9). With
+ *  none it is the verdict of the last run, and only while the YAML pane still
+ *  holds the text that run sent: an edited text has not been validated, so
+ *  the badge is back to "no run" until it is. */
+function renderValidBadge(
+  sessionValidation: ValidationReport | null,
+  run: RunState,
+  paneText: string,
+) {
+  const ofRun = run.analysis ?? run.validation ?? run.normalization;
+  const edited = !sessionValidation && ofRun !== null && run.text !== paneText;
+  const v = sessionValidation ?? (edited ? null : ofRun);
   if (!v) {
     return (
-      <span className="wb-badge wb-badge-muted" data-testid="valid-badge" data-valid="unknown">
+      <span
+        className="wb-badge wb-badge-muted"
+        data-testid="valid-badge"
+        data-valid="unknown"
+        title={edited ? "The YAML text changed since the last run" : undefined}
+      >
         no run
       </span>
     );
@@ -1751,6 +1971,50 @@ function renderValidBadge(sessionValidation: ValidationReport | null, run: RunSt
       INVALID
     </span>
   );
+}
+
+/**
+ * Where a node went that a confirmed batch renamed, or null when the batch
+ * does not say. `selected` must be a node the preview's graph diff removes.
+ * The rebound list names the ids that changed (`from` -> `to`): the node is
+ * followed when its id with that change is a node the diff adds. With nothing
+ * rebound (nothing referred to the entity), a batch that removes no entity and
+ * replaces exactly one node of the kind by one other renamed it.
+ */
+export function renamedNodeId(
+  selected: string,
+  applied: Pick<PreviewBody, "graph_diff" | "rebound" | "removed">,
+  present: Set<string>,
+): string | null {
+  const removed = applied.graph_diff?.nodes_removed ?? [];
+  if (!removed.includes(selected)) return null;
+  const kind = selected.slice(0, selected.indexOf(":") + 1);
+  const candidates = (applied.graph_diff?.nodes_added ?? []).filter(
+    (id) => id.startsWith(kind) && present.has(id),
+  );
+  const own = selected.slice(kind.length);
+  for (const r of applied.rebound ?? []) {
+    if (typeof r.from !== "string" || typeof r.to !== "string") continue;
+    const from = r.from;
+    const to = r.to;
+    const next =
+      own === from
+        ? to
+        : own
+            .split("/")
+            .map((part) => (part === from ? to : part))
+            .join("/");
+    if (next !== own && candidates.includes(kind + next)) return kind + next;
+  }
+  const removedOfKind = removed.filter((id) => id.startsWith(kind));
+  if (
+    candidates.length === 1 &&
+    removedOfKind.length === 1 &&
+    (applied.removed ?? []).length === 0
+  ) {
+    return candidates[0];
+  }
+  return null;
 }
 
 function parseSyntheticEdgeIndex(syntheticId: string): number | null {

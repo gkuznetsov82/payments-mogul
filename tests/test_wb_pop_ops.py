@@ -23,6 +23,7 @@ from typing import Any
 
 import pytest
 
+from engine.config import models
 from engine.world_builder.editor import document as d
 from engine.world_builder.editor import registry
 from engine.world_builder.editor.errors import EditorError, OperationError
@@ -324,8 +325,11 @@ def test_create_pop_on_blank_skeleton():
     ctx = run(doc, op("create_pop", **new_pop()))
     pop = pop_of(ctx.doc, "pop_new")
     assert pop["product_links"] == [] and pop["channel_links"] == []
-    assert pop["own_funds"] == {"opening_amount": 50, "daily_income": 5}
-    assert pop["daily_transact_amount"] == 12
+    # No Pop authors a money field yet: the skeleton's money.enforce_money_object decides.
+    assert doc["money"]["enforce_money_object"] is True
+    assert pop["own_funds"] == {"opening_amount": {"amount": 50, "currency": "USD"},
+                                "daily_income": {"amount": 5, "currency": "USD"}}
+    assert pop["daily_transact_amount"] == {"amount": 12, "currency": "USD"}
     # The skeleton has no vendor yet; the Pop is no longer what is missing.
     assert error_codes(ctx.doc) == ["E_WORLD_MISSING_VENDOR"]
 
@@ -338,7 +342,7 @@ def test_create_pop_writes_chapter_40_fields_in_the_documents_money_form(default
     pop = pop_of(ctx.doc, "pop_new")
     assert pop["pop_label"] == "New segment" and pop["pop_count"] == 1000
     assert pop["region_id"] == "region_x"
-    # The default world authors Pop money as money objects.
+    # The default world authors these Pop money fields as money objects ...
     assert pop["daily_transact_amount"] == {"amount": 12, "currency": "USD"}
     assert pop["own_funds"]["opening_amount"] == {"amount": 50, "currency": "USD"}
     assert pop["own_funds"]["daily_income"] == {"amount": 5, "currency": "USD"}
@@ -346,7 +350,8 @@ def test_create_pop_writes_chapter_40_fields_in_the_documents_money_form(default
     assert pop["product_links"] == [{
         "vendor_id": "vendor_alpha", "product_id": ALPHA, "known": True, "onboarded_count": 0,
         "load_target_amount": {"amount": 20, "currency": "USD"},
-        "opening_balance": {"amount": 0, "currency": "USD"}}]
+        # ... and every link opening_balance as a scalar.
+        "opening_balance": 0}]
     assert pop["channel_links"] == [{
         "vendor_id": "vendor_merchants_row", "product_id": CHANNEL, "known": True, "spend_share": 0.25}]
     # The region does not exist: written, and the loader reports it.
@@ -558,10 +563,8 @@ def test_set_own_funds_refusals(default_doc, fixture_doc):
     assert error.reason == "missing_money_fact"
     assert error.details["missing"] == ["daily_income"]
     ctx = run(fixture_doc, op("set_own_funds", pop_id=POP, opening_amount=5, daily_income=1))
-    # No value to replace: the form other Pop money fields of the document use.
-    assert pop_of(ctx.doc)["own_funds"] == {
-        "opening_amount": {"amount": 5, "currency": "USD"},
-        "daily_income": {"amount": 1, "currency": "USD"}}
+    # No value to replace: the form the same field has on the other Pop of the fixture.
+    assert pop_of(ctx.doc)["own_funds"] == {"opening_amount": 5, "daily_income": 1}
     assert_valid(ctx.doc)
 
 
@@ -960,3 +963,374 @@ def test_session_preview_of_a_pop_edit_returns_money_facts_and_validation():
     assert [e["op"] for e in body["expanded_operations"]] == ["set_own_funds"]
     assert body["diff"]
     assert session.yaml_text == text  # a preview does not change the draft
+
+
+# ------------------------------------------------- review findings (handoff 98)
+#
+# One group of tests per finding id of the delivery review.
+
+
+def test_money_form_not_document_form_scalar_takes_the_default_currency(default_doc):
+    """A scalar is by contract in money.default_currency: written over a money
+    object in another currency it does not keep that currency."""
+    pop = pop_of(default_doc)
+    pop["daily_transact_amount"] = {"amount": 22.5, "currency": "EUR"}
+    pop["spending_needs"][0]["avg_ticket"] = {"amount": 18.0, "currency": "EUR"}
+    assert error_codes(default_doc) == ["E_AMOUNT_CURRENCY_MISMATCH"]
+
+    ctx = run(default_doc,
+              op("update_pop", pop_id=POP, daily_transact_amount=30),
+              op("update_spending_need", pop_id=POP, **GROCERY, avg_ticket=19))
+    assert pop_of(ctx.doc)["daily_transact_amount"] == {"amount": 30, "currency": "USD"}
+    assert pop_of(ctx.doc)["spending_needs"][0]["avg_ticket"] == {"amount": 19, "currency": "USD"}
+    assert_valid(ctx.doc)
+
+    # A money object the caller gives keeps the currency the caller gave.
+    ctx = run(default_doc, op("update_pop", pop_id=POP, daily_transact_amount={"amount": 30, "currency": "EUR"}))
+    assert pop_of(ctx.doc)["daily_transact_amount"] == {"amount": 30, "currency": "EUR"}
+
+
+def test_money_form_not_document_form_follows_the_same_field_of_other_entries(fixture_doc):
+    """The fixture authors daily_transact_amount as a money object and every
+    other Pop money field as a scalar: a new value takes the form of its field."""
+    ctx = run(fixture_doc, op("create_spending_need", pop_id="pop_qr", geography="overseas",
+                              category="travel", presence="e_com", share=0, avg_ticket=40))
+    assert [n["avg_ticket"] for n in pop_of(ctx.doc, "pop_qr")["spending_needs"]] == [10.0, 40]
+
+    ctx = run(fixture_doc, op("create_pop", **new_pop(
+        own_funds={"opening_amount": {"amount": 50, "currency": "USD"}, "daily_income": 5},
+        product_links=[{"product_id": ALPHA, "load_target_amount": 20, "opening_balance": 0}])))
+    pop = pop_of(ctx.doc, "pop_new")
+    assert pop["daily_transact_amount"] == {"amount": 12, "currency": "USD"}
+    assert pop["own_funds"] == {"opening_amount": 50, "daily_income": 5}
+    assert pop["spending_needs"][0]["avg_ticket"] == 10
+    assert pop["product_links"][0]["load_target_amount"] == 20
+    assert pop["product_links"][0]["opening_balance"] == 0
+    assert_valid(ctx.doc)
+
+    # A money object in another currency is never flattened to a scalar.
+    ctx = run(fixture_doc, op("create_spending_need", pop_id="pop_qr", geography="overseas",
+                              category="travel", presence="e_com", share=0,
+                              avg_ticket={"amount": 40, "currency": "EUR"}))
+    assert pop_of(ctx.doc, "pop_qr")["spending_needs"][-1]["avg_ticket"] == {"amount": 40, "currency": "EUR"}
+
+
+def test_money_form_not_document_form_with_no_value_of_the_field_yet():
+    """No Pop authors the field: money.enforce_money_object decides when the
+    document has a money section, else the form the caller gave is kept."""
+    as_objects = dict(
+        daily_transact_amount={"amount": 12, "currency": "USD"},
+        own_funds={"opening_amount": {"amount": 50, "currency": "USD"},
+                   "daily_income": {"amount": 5, "currency": "USD"}},
+        spending_needs=[dict(GROCERY, share=1.0, avg_ticket={"amount": 10, "currency": "USD"})])
+
+    blank = d.parse_yaml(template_yaml("blank_v3"))
+    assert blank["money"]["enforce_money_object"] is True and not d.pops(blank)
+    for given in (new_pop(), new_pop(**as_objects)):
+        pop = pop_of(run(blank, op("create_pop", **given)).doc, "pop_new")
+        assert pop["daily_transact_amount"] == {"amount": 12, "currency": "USD"}
+        assert pop["own_funds"] == as_objects["own_funds"]
+        assert pop["spending_needs"] == as_objects["spending_needs"]
+
+    blank["money"]["enforce_money_object"] = False
+    for given in (new_pop(), new_pop(**as_objects)):
+        pop = pop_of(run(blank, op("create_pop", **given)).doc, "pop_new")
+        assert pop["daily_transact_amount"] == 12
+        assert pop["own_funds"] == {"opening_amount": 50, "daily_income": 5}
+        assert pop["spending_needs"][0]["avg_ticket"] == 10
+
+    del blank["money"]
+    pop = pop_of(run(blank, op("create_pop", **new_pop())).doc, "pop_new")
+    assert pop["daily_transact_amount"] == 12 and pop["own_funds"]["opening_amount"] == 50
+    pop = pop_of(run(blank, op("create_pop", **new_pop(**as_objects))).doc, "pop_new")
+    assert pop["daily_transact_amount"] == {"amount": 12, "currency": "USD"}
+    assert pop["own_funds"] == as_objects["own_funds"]
+
+
+def _rail_of(doc: dict[str, Any], product_id: str) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """The funding rail `(vendor, product, profile)` the document binds to an instrument."""
+    instrument = d.require_product(doc, product_id)[1]
+    vendor, rail = d.resolve_role_product(doc, instrument, models.FUNDING_RAIL_ROLE)
+    return vendor, rail, d.require_profile(doc, rail["pipeline_profile_id"])
+
+
+def test_link_load_fact_not_read_from_document_names_the_rail_profile_and_its_debtor(default_doc, fixture_doc):
+    rail_vendor, rail, profile = _rail_of(default_doc, BETA)
+    authored_role = d.require_demand(profile, models.SD_LOAD_POP_TO_RAIL)["debtor_role"]
+    assert authored_role == models.LOAD_PAYER_ROLE  # the default world has a banked Pop
+
+    # An unbanked Pop: the authored role resolves to the Pop, which pays from cash.
+    ctx = run(default_doc, op("create_pop", **new_pop()),
+              op("create_product_link", pop_id="pop_new", product_id=BETA, load_target_amount=40))
+    load = fact(ctx, "Load")
+    assert f"profile '{profile['pipeline_profile_id']}'" in load["profile_and_field"]
+    assert f"'{models.SD_LOAD_POP_TO_RAIL}'" in load["profile_and_field"]
+    assert f"debtor_role '{authored_role}'" in load["profile_and_field"]
+    assert f"debtor_role '{authored_role}'" in load["holder"] and "ctx.pop" in load["holder"]
+    assert load["payment_source"] == "the Pop's cash"
+    assert "claim" not in load["runtime_resolution"]
+    assert load["pipeline_profile_id"] == profile["pipeline_profile_id"]
+    assert load["funding_rail_product"] == {"vendor_id": rail_vendor["vendor_id"],
+                                            "product_id": rail["product_id"]}
+    assert load["debtor_role"] == authored_role
+    assert load["operation"] == "create_product_link" and load["from_kit"] is None
+
+    # A banked Pop: the custodian pays for it, claim first.
+    ctx = run(default_doc, op("update_product_link", pop_id=POP, product_id=ALPHA, load_target_amount=150))
+    load = fact(ctx, "Load")
+    assert BANK in load["holder"] and POP in load["holder"]
+    assert load["payment_source"] == "the Pop's claim at its custodian, then the Pop's cash"
+    assert "claim first, then cash" in load["runtime_resolution"]
+
+    # The fixture banks no Pop and its rail names ctx.pop.
+    _, _, profile = _rail_of(fixture_doc, ALPHA)
+    assert d.require_demand(profile, models.SD_LOAD_POP_TO_RAIL)["debtor_role"] == "ctx.pop"
+    ctx = run(fixture_doc, op("update_product_link", pop_id="pop_qr", product_id=ALPHA, load_target_amount=60))
+    load = fact(ctx, "Load")
+    assert f"profile '{profile['pipeline_profile_id']}'" in load["profile_and_field"]
+    assert "debtor_role 'ctx.pop'" in load["holder"] and load["payment_source"] == "the Pop's cash"
+
+
+def test_link_load_fact_not_read_from_document_says_what_is_missing(default_doc):
+    change = op("update_product_link", pop_id=POP, product_id=BETA, load_target_amount=90, opening_balance=0)
+    _, _, profile = _rail_of(default_doc, BETA)
+
+    # No balance container: no Load is accepted, no demand accrues, nothing pays.
+    doc = copy.deepcopy(default_doc)
+    del d.require_product(doc, BETA)[1]["balance_container_ref"]
+    ctx = run(doc, change)
+    load = fact(ctx, "Load")
+    assert load["codes"] == ["NO_BALANCE_CONTAINER"]
+    assert "balance_container_ref" in load["profile_and_field"]
+    assert load["profile_and_field"].startswith("none:") and load["payment_source"].startswith("none:")
+    assert "NO_BALANCE_CONTAINER" in load["runtime_resolution"]
+    assert load["pipeline_profile_id"] is None and load["debtor_role"] is None
+    balance = fact(ctx, "Instrument opening balance")
+    assert balance["payment_source"].startswith("none:")
+    assert "E_OPENING_BALANCE_WITHOUT_CONTAINER" in balance["runtime_resolution"]
+
+    # No funding rail bound.
+    doc = copy.deepcopy(default_doc)
+    del d.entity_roles(d.require_product(doc, BETA)[1])[models.FUNDING_RAIL_ROLE]
+    load = fact(run(doc, change), "Load")
+    assert load["codes"] == ["E_FUNDING_RAIL_UNBOUND"]
+    assert models.FUNDING_RAIL_ROLE in load["profile_and_field"]
+    assert load["payment_source"].startswith("none:")
+
+    # The rail's profile has no load demand.
+    doc = copy.deepcopy(default_doc)
+    sequence, demand = d.find_demand(_rail_of(doc, BETA)[2], models.SD_LOAD_POP_TO_RAIL)
+    sequence["settlement_demands"].remove(demand)
+    load = fact(run(doc, change), "Load")
+    assert load["codes"] == ["E_POP_SETTLEMENT_INVALID"]
+    assert f"profile '{profile['pipeline_profile_id']}'" in load["profile_and_field"]
+    assert load["pipeline_profile_id"] == profile["pipeline_profile_id"] and load["debtor_role"] is None
+
+    # The demand names the role of a world with no banked Pop, and a Pop is banked.
+    doc = copy.deepcopy(default_doc)
+    d.require_demand(_rail_of(doc, BETA)[2], models.SD_LOAD_POP_TO_RAIL)["debtor_role"] = "ctx.pop"
+    load = fact(run(doc, change), "Load")
+    assert load["codes"] == ["E_POP_SETTLEMENT_INVALID"]
+    assert "debtor_role 'ctx.pop'" in load["holder"]
+    assert models.LOAD_PAYER_ROLE in load["payment_source"]
+
+
+def test_link_load_fact_not_read_from_document_reads_the_document_the_batch_leaves(default_doc):
+    """A later operation of the batch may change what a Load of the link
+    meets; the fact names the final document."""
+    if registry.get_spec("set_role_binding") is None:
+        pytest.skip("set_role_binding is not registered yet (another operation family)")
+    doc = copy.deepcopy(default_doc)
+    binding = d.entity_roles(d.require_product(doc, BETA)[1]).pop(models.FUNDING_RAIL_ROLE)
+    ctx = run(doc,
+              op("update_product_link", pop_id=POP, product_id=BETA, load_target_amount=90),
+              op("set_role_binding", product_id=BETA, role=models.FUNDING_RAIL_ROLE, selector=binding))
+    load = fact(ctx, "Load")
+    assert "codes" not in load and load["debtor_role"] == models.LOAD_PAYER_ROLE
+    assert load["operation"] == "update_product_link"
+
+
+def test_pop_bank_claim_is_named_once_when_the_batch_sets_the_row(default_doc):
+    """bind_pop_custodian and set_deposit_opening of one batch name one row:
+    the operation that writes the row names it, with the amount it wrote."""
+    if registry.get_spec("set_deposit_opening") is None:
+        pytest.skip("set_deposit_opening is not registered yet (another operation family)")
+    ctx = run(
+        default_doc,
+        op("bind_pop_custodian", pop_id=POP, custodian_product={"product_id": BANK}, cash_share=0.75),
+        op("set_deposit_opening", vendor_id=BANK_VENDOR, product_id=BANK, holder_id=POP,
+           claim_ref="own_funds", opening_amount=500000.0),
+    )
+    claims = [f for f in ctx.money_facts if f["amount"] == "Pop bank claim"]
+    assert [f["operation"] for f in claims] == ["set_deposit_opening"]
+    assert [f["operation"] for f in ctx.money_facts if f["amount"] == "Pop cash"] == ["bind_pop_custodian"]
+
+    # The row of another Pop set in the same batch does not take this Pop's fact away.
+    put_claim_row(default_doc, "pop_new", 0.0)
+    ctx = run(
+        default_doc,
+        op("create_pop", **new_pop(own_funds={
+            "opening_amount": 50, "daily_income": 5,
+            "custodian_product": {"product_id": BANK}, "cash_share": 0.5})),
+        op("set_deposit_opening", vendor_id=BANK_VENDOR, product_id=BANK, holder_id="pop_new",
+           claim_ref="own_funds", opening_amount=25000.0),
+        op("set_own_funds", pop_id=POP, daily_income=31),
+    )
+    claims = [(f["operation"], f["holder"]) for f in ctx.money_facts if f["amount"] == "Pop bank claim"]
+    assert len(claims) == 2
+    assert sorted(operation for operation, _ in claims) == ["set_deposit_opening", "set_own_funds"]
+    assert next(holder for operation, holder in claims if operation == "set_own_funds").count(POP)
+
+    # Alone, the binding still names the claim.
+    ctx = run(default_doc, op("set_own_funds", pop_id=POP, daily_income=31))
+    assert [f["amount"] for f in ctx.money_facts] == ["Pop cash", "Pop bank claim"]
+
+
+def test_pop_bank_claim_is_named_once_by_kit_bank_pop(default_doc):
+    if registry.get_spec("kit_bank_pop") is None:
+        pytest.skip("kit_bank_pop is not registered yet (another operation family)")
+    ctx = run(default_doc, op("create_pop", **new_pop()),
+              op("kit_bank_pop", pop_id="pop_new", custodian_product={"product_id": BANK},
+                 cash_share=0.25, top_up_backing_cash=True))
+    assert "set_deposit_opening" in [e["op"] for e in ctx.expanded]
+    claims = [f for f in ctx.money_facts if f["amount"] == "Pop bank claim"]
+    assert len(claims) == 1 and claims[0]["operation"] == "set_deposit_opening"
+    assert claims[0]["from_kit"] == "kit_bank_pop"
+
+
+@pytest.mark.parametrize("empty", ["", "   ", "\t"])
+def test_empty_string_ids_accepted_are_refused_in_the_pop_family(empty, default_doc):
+    def invalid(operation: dict[str, Any], argument: str) -> None:
+        error = refused(default_doc, operation)
+        assert error.reason == "invalid_argument", (argument, error.reason, error.message)
+        assert "must not be empty" in error.message and argument in error.message
+
+    invalid(op("create_pop", **new_pop(pop_id=empty)), "pop_id")
+    invalid(op("clone_pop", pop_id=POP, new_pop_id=empty), "new_pop_id")
+    invalid(op("create_spending_need", pop_id=POP, geography="domestic", category=empty,
+               presence="e_com", share=0, avg_ticket=5), "category")
+    invalid(op("create_pop", **new_pop(spending_needs=[
+        {"geography": "domestic", "category": empty, "presence": "e_com", "share": 1.0, "avg_ticket": 5}])),
+        "category")
+    invalid(op("update_spending_need", pop_id=POP, **GROCERY, new_category=empty), "new_category")
+    invalid(op("create_pop", **new_pop(product_links=[{"product_id": empty}])), "product_id")
+    invalid(op("create_pop", **new_pop(channel_links=[{"product_id": empty, "spend_share": 0.1}])), "product_id")
+    invalid(op("create_pop", **new_pop()) | {"args": {**new_pop(), "product_links": [
+        {"vendor_id": empty, "product_id": ALPHA}]}}, "vendor_id")
+    invalid(op("set_own_funds", pop_id=POP, custodian_product={"product_id": empty}, cash_share=0.5),
+            "product_id")
+
+
+def test_empty_string_ids_accepted_even_when_such_a_product_is_in_the_draft(default_doc):
+    """A hand-written draft may hold a product whose id is the empty string;
+    a new link still does not name it."""
+    d.require_product(default_doc, BETA)[1]["product_id"] = ""
+    error = refused(default_doc, op("create_pop", **new_pop(product_links=[{"product_id": ""}])))
+    assert error.reason == "invalid_argument"
+    error = refused(default_doc, op("create_pop", **new_pop()),
+                    op("create_product_link", pop_id="pop_new", product_id=""))
+    assert error.reason == "invalid_argument" and error.details["argument"] == "product_id"
+
+
+def _nested_object_schemas(schema: dict[str, Any], path: str):
+    """Every object schema with declared properties under `schema`."""
+    if not isinstance(schema, dict):
+        return
+    if schema.get("type") == "object" and "properties" in schema:
+        yield path, schema
+    for key, sub in (schema.get("properties") or {}).items():
+        yield from _nested_object_schemas(sub, f"{path}.{key}")
+    if isinstance(schema.get("items"), dict):
+        yield from _nested_object_schemas(schema["items"], f"{path}[]")
+    for index, sub in enumerate(schema.get("anyOf") or []):
+        yield from _nested_object_schemas(sub, f"{path}|{index}")
+
+
+def test_nested_unknown_keys_written_every_pop_object_schema_has_a_fixed_shape():
+    money_object = registry.MONEY["anyOf"][1]  # the shared money object is the registry's
+    checked = 0
+    for name in POP_OPERATIONS:
+        for param, schema in registry.get_spec(name).params.items():
+            for path, nested in _nested_object_schemas(schema, f"{name}.{param}"):
+                if {k: nested[k] for k in money_object if k in nested} == money_object:
+                    continue
+                assert nested.get("additionalProperties") is False, path
+                checked += 1
+    assert checked >= 7
+
+
+def test_nested_unknown_keys_written_are_refused_in_the_pop_family(default_doc):
+    def unknown(operation: dict[str, Any], key: str) -> None:
+        error = refused(default_doc, operation)
+        assert error.reason == "unknown_argument", (key, error.reason, error.message)
+        assert error.details["unknown"] == [key]
+
+    unknown(op("bind_pop_custodian", pop_id=POP, cash_share=0.5,
+               custodian_product={"product_id": BANK, "branch": "x"}), "branch")
+    unknown(op("set_own_funds", pop_id=POP, cash_share=0.5,
+               custodian_product={"product_id": BANK, "agent_id": BANK_VENDOR}), "agent_id")
+    unknown(op("create_pop", **new_pop(own_funds={
+        "opening_amount": 1, "daily_income": 1, "cash_share": 0.5,
+        "custodian_product": {"product_id": BANK, "branch": "x"}})), "branch")
+    unknown(op("create_pop", **new_pop(own_funds={"opening_amount": 1, "daily_income": 1, "clear": []})), "clear")
+    unknown(op("create_pop", **new_pop(spending_needs=[
+        dict(GROCERY, share=1.0, avg_ticket=10, mcc="5411")])), "mcc")
+    unknown(op("create_pop", **new_pop(product_links=[{"product_id": ALPHA, "load_amount": 5}])), "load_amount")
+    unknown(op("create_pop", **new_pop(channel_links=[
+        {"product_id": CHANNEL, "spend_share": 0.1, "share": 0.2}])), "share")
+
+
+def test_optional_fields_not_clearable_set_own_funds_clears_the_claim_ref(default_doc, fixture_doc):
+    spec = registry.get_spec("set_own_funds")
+    assert spec.params["clear"]["items"]["enum"] == ["claim_ref"]
+
+    # An unbanked Pop: the reference is simply taken out.
+    pop_of(fixture_doc)["own_funds"]["claim_ref"] = "savings"
+    ctx = run(fixture_doc, op("set_own_funds", pop_id=POP, clear=["claim_ref"]))
+    assert "claim_ref" not in pop_of(ctx.doc)["own_funds"]
+    assert_valid(ctx.doc)
+    # Clearing a field that is not authored changes nothing and is not an error here.
+    run(ctx.doc, op("set_own_funds", pop_id=POP, clear=["claim_ref"], daily_income=1))
+
+    error = refused(fixture_doc, op("set_own_funds", pop_id=POP, clear=["claim_ref"], claim_ref="other"))
+    assert error.reason == "invalid_argument" and error.details["fields"] == ["claim_ref"]
+    assert refused(fixture_doc, op("set_own_funds", pop_id=POP, clear=[])).reason == "nothing_to_change"
+    assert refused(fixture_doc, op("set_own_funds", pop_id=POP, clear=["cash_share"])).reason == "invalid_argument"
+
+    # A banked Pop: back at the default reference its claim is another row.
+    pop_of(default_doc)["own_funds"]["claim_ref"] = "savings"
+    claim_row(default_doc, POP)["claim_ref"] = "savings"
+    assert_valid(default_doc)
+    error = refused(default_doc, op("set_own_funds", pop_id=POP, clear=["claim_ref"]))
+    assert error.reason == "missing_companion"
+    assert error.details["expected"]["claim_ref"] == "own_funds"
+    if registry.get_spec("set_deposit_opening") is None or registry.get_spec("clear_deposit_opening") is None:
+        return
+    amount = error.details["expected"]["opening_amount"]
+    ctx = run(
+        default_doc,
+        op("set_own_funds", pop_id=POP, clear=["claim_ref"]),
+        op("clear_deposit_opening", vendor_id=BANK_VENDOR, product_id=BANK, holder_id=POP, claim_ref="savings"),
+        op("set_deposit_opening", vendor_id=BANK_VENDOR, product_id=BANK, holder_id=POP,
+           claim_ref="own_funds", opening_amount=amount),
+    )
+    assert "claim_ref" not in pop_of(ctx.doc)["own_funds"]
+    assert claim_row(ctx.doc, POP)["opening_amount"] == amount and claim_row(ctx.doc, POP, "savings") is None
+    assert_valid(ctx.doc)
+
+
+@pytest.mark.parametrize("key, value, operation", [
+    ("own_funds", 5, op("set_own_funds", pop_id=POP, opening_amount=1, daily_income=1)),
+    ("own_funds", [1], op("bind_pop_custodian", pop_id=POP, custodian_product={"product_id": BANK}, cash_share=1)),
+    ("spending_needs", {"a": 1}, op("create_spending_need", pop_id=POP, geography="domestic",
+                                    category="other", presence="e_com", share=0, avg_ticket=5)),
+    ("product_links", "none", op("create_product_link", pop_id=POP, product_id=ALPHA)),
+    ("channel_links", 0, op("create_channel_link", pop_id=POP, product_id=CHANNEL, spend_share=0.1)),
+])
+def test_non_mapping_section_crash_a_pop_field_of_another_type_is_refused(key, value, operation, default_doc):
+    pop_of(default_doc)[key] = value
+    error = refused(default_doc, operation)
+    assert error.reason == "not_allowed"
+    word = "mapping" if key == "own_funds" else "list"
+    assert f"world.pops[{POP}].{key} is not a {word} in the draft" in error.message
+    assert error.details["path"] == f"world.pops[{POP}].{key}"

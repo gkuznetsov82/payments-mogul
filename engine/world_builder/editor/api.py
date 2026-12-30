@@ -9,10 +9,20 @@ Refusals are structured: `{ok: false, reason, message, ...}` with a status of
 404 (unknown session, preview or draft), 409 (stale preview, export of a
 draft with hard errors, unsaved changes on close, nothing to undo) or 422 (a
 batch that cannot be applied; `refusal` names the operation and the reason).
+
+Every body goes through `json_safe`, so a draft that holds a value JSON cannot
+carry (a YAML `.nan` or `.inf`, a `!!binary` value, a date key, a very deep
+nesting) is still answered: the value is shown as text in `parsed`, in the
+analysis and in the diff, while `yaml_text` stays the true text of the draft.
+A failure nothing here foresaw is answered `500 {ok: false, reason:
+"internal_error"}`, never as a bare text body.
 """
 
 from __future__ import annotations
 
+import base64
+import datetime
+import math
 from typing import Any, Optional
 
 from fastapi import APIRouter, FastAPI, Request
@@ -59,8 +69,75 @@ class ConfirmTokenRequest(BaseModel):
     preview_id: str
 
 
+#: Nesting below this depth is shown as a note instead of its content, so a
+#: document far deeper than any world is still answered.
+MAX_JSON_DEPTH = 100
+_TOO_DEEP = f"<nested more than {MAX_JSON_DEPTH} levels deep; see the YAML text>"
+
+
+def _float_text(value: float) -> str:
+    """A non-finite float, written the way YAML writes it."""
+    if math.isnan(value):
+        return ".nan"
+    return ".inf" if value > 0 else "-.inf"
+
+
+def _key_text(key: Any) -> str:
+    """A mapping key as JSON carries it: text."""
+    if key is None:
+        return "null"
+    if isinstance(key, bool):
+        return "true" if key else "false"
+    if isinstance(key, float) and not math.isfinite(key):
+        return _float_text(key)
+    safe = json_safe(key)
+    return safe if isinstance(safe, str) else str(safe)
+
+
+def json_safe(value: Any, _depth: int = 0) -> Any:
+    """`value` as something JSON can carry, for display.
+
+    YAML holds more than JSON does. A non-finite float becomes `".nan"`,
+    `".inf"` or `"-.inf"`; bytes become `"!!binary <base64>"`; a date becomes
+    its ISO text; a set becomes a list; a string that is not Unicode text has
+    its lone surrogates escaped; a non-string key becomes text. Everything
+    else is unchanged. It never raises on a value a parsed YAML document or a
+    session body can hold.
+    """
+    if value is None or isinstance(value, (bool, int)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else _float_text(value)
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            return value.encode("utf-8", "backslashreplace").decode("utf-8")
+        return value
+    if isinstance(value, (bytes, bytearray)):
+        return "!!binary " + base64.b64encode(bytes(value)).decode("ascii")
+    if isinstance(value, (datetime.date, datetime.time)):
+        return value.isoformat()
+    if _depth >= MAX_JSON_DEPTH:
+        return _TOO_DEEP
+    if isinstance(value, dict):
+        return {(k if isinstance(k, str) and k.isascii() else _key_text(k)): json_safe(v, _depth + 1)
+                for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [json_safe(v, _depth + 1) for v in value]
+    if isinstance(value, (set, frozenset)):
+        return [json_safe(v, _depth + 1) for v in sorted(value, key=repr)]
+    try:  # a dataclass, a model, an enum: FastAPI's own encoding, then checked again
+        encoded = jsonable_encoder(value)
+    except Exception:  # noqa: BLE001
+        return repr(value)
+    if type(encoded) is type(value):
+        return repr(value)
+    return json_safe(encoded, _depth + 1)
+
+
 def _json(body: Any, status: int = 200) -> JSONResponse:
-    return JSONResponse(jsonable_encoder(body), status_code=status)
+    return JSONResponse(json_safe(body), status_code=status)
 
 
 @router.post("/session/open")
@@ -69,7 +146,13 @@ async def open_session(req: Optional[OpenRequest] = None) -> Any:
     session = store.open(
         yaml_text=req.yaml_text, template=req.template, draft_id=req.draft_id,
         label=req.label, origin="ui")
-    return _json(session.state())
+    try:
+        return _json(session.state())
+    except Exception:
+        # The caller never learns the session id, so no half-opened session
+        # stays behind as the current draft of the UI.
+        store.close(session.session_id, on_dirty="discard")
+        raise
 
 
 @router.get("/session/current")
@@ -88,7 +171,15 @@ async def get_session(session_id: str) -> Any:
 
 @router.post("/session/{session_id}/preview")
 async def preview(session_id: str, req: PreviewRequest) -> Any:
-    return _json(store.get(session_id).preview(req.operations, origin="ui"))
+    session = store.get(session_id)
+    body = session.preview(req.operations, origin="ui")
+    try:
+        return _json(body)
+    except Exception:
+        # A preview the caller never received must not stay pending: it could
+        # be listed and applied without anyone having seen it.
+        session.previews.pop(body["preview_id"], None)
+        raise
 
 
 @router.get("/session/{session_id}/preview/{preview_id}")
@@ -203,5 +294,15 @@ def install(app: FastAPI) -> None:
     @app.exception_handler(EditorError)
     async def _editor_error(_: Request, exc: EditorError) -> JSONResponse:  # noqa: ANN202
         return _json(exc.to_dict(), exc.status)
+
+    @app.exception_handler(Exception)
+    async def _internal_error(_: Request, exc: Exception) -> JSONResponse:  # noqa: ANN202
+        """A failure no route foresaw: a structured envelope (spec 74 §UX
+        failure behavior). The server logs the exception itself."""
+        return JSONResponse(
+            {"ok": False, "reason": "internal_error",
+             "message": f"World Builder failed on this request ({type(exc).__name__}); "
+                        "the server log has the details"},
+            status_code=500)
 
     app.include_router(router)

@@ -6,6 +6,10 @@
 Each writes fields chapter 40 defines. A value the loader would reject is
 still written (a draft may be invalid) unless the spec fixes it: `scenario.id`,
 `agent_method_order` and `agent_iteration_policy` are not arguments at all.
+
+A section the draft holds as something other than a mapping is never
+overwritten: the operation is refused and names the section. `remove` on the
+optional sections (`money`, `currency_catalog`, `fx`) takes such a section out.
 """
 
 from __future__ import annotations
@@ -20,6 +24,42 @@ from engine.world_builder.editor.registry import (
 
 _ROUNDING_MODES = ("half_up", "half_even", "down", "up", "floor", "ceiling")
 _SCENARIO_ID = "prototype_vendor_pop_v1"
+#: Optional scenario fields `set_scenario` can take out again (spec 40).
+_SCENARIO_CLEARABLE = ("start_date",)
+
+
+def _clear_list(args: dict[str, Any], op: str) -> list[str]:
+    """The `clear` argument; a field is not both set and cleared in one call."""
+    clear = list(args.get("clear") or [])
+    both = [name for name in clear if args.get(name) is not None]
+    if both:
+        raise OperationError(
+            "invalid_argument", f"{op}: {both} cannot be both set and cleared",
+            details={"argument": "clear", "fields": both})
+    return clear
+
+
+def _pop_money_objects(doc: dict[str, Any]) -> list[str]:
+    """Paths of the Pop money fields the document authors as money objects."""
+    found: list[str] = []
+    for pop in d.pops(doc):
+        if not isinstance(pop, dict):
+            continue
+        where = f"world.pops[{pop.get('pop_id')}]"
+        if isinstance(pop.get("daily_transact_amount"), dict):
+            found.append(f"{where}.daily_transact_amount")
+        own = pop.get("own_funds")
+        if isinstance(own, dict):
+            found += [f"{where}.own_funds.{key}" for key in ("opening_amount", "daily_income")
+                      if isinstance(own.get(key), dict)]
+        for list_key, keys in (("product_links", ("load_target_amount", "opening_balance")),
+                               ("spending_needs", ("avg_ticket",))):
+            rows = pop.get(list_key)
+            for index, row in enumerate(rows if isinstance(rows, list) else []):
+                if isinstance(row, dict):
+                    found += [f"{where}.{list_key}[{index}].{key}" for key in keys
+                              if isinstance(row.get(key), dict)]
+    return found
 
 
 @operation(
@@ -30,16 +70,22 @@ _SCENARIO_ID = "prototype_vendor_pop_v1"
         "seed": described(INTEGER, "scenario.seed"),
         "market_id": described(STRING, "scenario.market_id"),
         "start_date": described(STRING, "scenario.start_date: 'today' or YYYY-MM-DD"),
+        "clear": array_of(
+            enum(_SCENARIO_CLEARABLE), "Optional fields to remove from the scenario: start_date"),
     },
     codes=("E_SCENARIO_ID_UNSUPPORTED", "E_START_DATE_INVALID"),
 )
 def set_scenario(ctx: OpContext, args: dict[str, Any]) -> None:
     fields = ("seed", "market_id", "start_date")
-    d.require_any(args, fields, "set_scenario")
+    clear = _clear_list(args, "set_scenario")
+    if not clear:
+        d.require_any(args, fields, "set_scenario")
     scenario = d.section(ctx.doc, "scenario", create=True)
     # The only scenario the loader supports; the editor always writes it.
     scenario["id"] = _SCENARIO_ID
     d.set_fields(scenario, args, fields)
+    for name in clear:
+        scenario.pop(name, None)
     ctx.doc.setdefault("config_version", "v0")
 
 
@@ -101,10 +147,13 @@ def set_control_defaults(ctx: OpContext, args: dict[str, Any]) -> None:
         "default_currency": described(STRING, "ISO 4217 alpha-3 code"),
         "amount_rounding_mode": enum(_ROUNDING_MODES, "money.amount_rounding_mode"),
         "enforce_money_object": described(BOOLEAN, "money.enforce_money_object"),
+        "remove": described(BOOLEAN, "true removes the money section"),
     },
     companions=(
         "money.default_currency is required once the money section exists; a first "
         "set_money must give it",
+        "remove is refused while a Pop money field is authored as a money object {amount, "
+        "currency}: a money object needs the money section",
     ),
     codes=(
         "E_DEFAULT_CURRENCY_INVALID", "E_ROUNDING_MODE_INVALID",
@@ -113,19 +162,35 @@ def set_control_defaults(ctx: OpContext, args: dict[str, Any]) -> None:
     ),
 )
 def set_money(ctx: OpContext, args: dict[str, Any]) -> None:
+    if args.get("remove"):
+        if "money" in ctx.doc:
+            del ctx.doc["money"]
+            ctx.defer(_check_no_money_objects)
+        return
     fields = ("default_currency", "amount_rounding_mode", "enforce_money_object")
     d.require_any(args, fields, "set_money")
-    money = ctx.doc.get("money")
-    if not isinstance(money, dict):
-        if args.get("default_currency") is None:
-            raise OperationError(
-                "missing_companion",
-                "set_money: the document has no money section yet, and money.default_currency "
-                "is required in it; give default_currency",
-                details={"missing": ["default_currency"]})
-        money = {}
-        ctx.doc["money"] = money
-    d.set_fields(money, args, fields)
+    if ctx.doc.get("money") is None and args.get("default_currency") is None:
+        raise OperationError(
+            "missing_companion",
+            "set_money: the document has no money section yet, and money.default_currency "
+            "is required in it; give default_currency",
+            details={"missing": ["default_currency"]})
+    d.set_fields(d.section(ctx.doc, "money", create=True), args, fields)
+
+
+def _check_no_money_objects(doc: dict[str, Any]) -> None:
+    """After the batch: a document left with no money section authors no Pop
+    money field as a money object (spec 50 `E_AMOUNT_CURRENCY_WITHOUT_MONEY`)."""
+    if doc.get("money") is not None:
+        return  # a later operation of the batch added the section again
+    fields = _pop_money_objects(doc)
+    if fields:
+        raise OperationError(
+            "not_allowed",
+            f"set_money: the money section cannot be removed while {len(fields)} Pop money "
+            f"field(s) are authored as money objects {{amount, currency}} (first: {fields[0]}); "
+            "a money object needs money.default_currency",
+            details={"fields": fields, "codes": ["E_AMOUNT_CURRENCY_WITHOUT_MONEY"]})
 
 
 @operation(
@@ -146,20 +211,14 @@ def set_currency_catalog(ctx: OpContext, args: dict[str, Any]) -> None:
         ctx.doc.pop("currency_catalog", None)
         return
     d.require_any(args, ("path", "format", "allow_local_overrides"), "set_currency_catalog")
-    catalog = ctx.doc.get("currency_catalog")
-    if not isinstance(catalog, dict):
-        if args.get("path") is None:
-            raise OperationError(
-                "missing_companion",
-                "set_currency_catalog: the document has no currency_catalog yet; give path",
-                details={"missing": ["path"]})
-        catalog = {"source_type": "local_file", "local_file": {}}
-        ctx.doc["currency_catalog"] = catalog
+    if ctx.doc.get("currency_catalog") is None and args.get("path") is None:
+        raise OperationError(
+            "missing_companion",
+            "set_currency_catalog: the document has no currency_catalog yet; give path",
+            details={"missing": ["path"]})
+    catalog = d.section(ctx.doc, "currency_catalog", create=True)
     catalog["source_type"] = "local_file"
-    local = catalog.get("local_file")
-    if not isinstance(local, dict):
-        local = {}
-        catalog["local_file"] = local
+    local = d.child(catalog, "local_file", path="currency_catalog.local_file", create=True)
     d.set_fields(local, args, ("path", "format"))
     d.set_fields(catalog, args, ("allow_local_overrides",))
 
@@ -212,22 +271,16 @@ def set_fx(ctx: OpContext, args: dict[str, Any]) -> None:
         args,
         ("source_policy", "local_file", "clear_local_file", "frankfurter_sources", "source_refs"),
         "set_fx")
-    fx = ctx.doc.get("fx")
-    if not isinstance(fx, dict):
-        if args.get("source_policy") is None:
-            raise OperationError(
-                "missing_companion",
-                "set_fx: the document has no fx section yet, and fx.source_policy is required "
-                "in it; give source_policy",
-                details={"missing": ["source_policy"]})
-        fx = {}
-        ctx.doc["fx"] = fx
+    if ctx.doc.get("fx") is None and args.get("source_policy") is None:
+        raise OperationError(
+            "missing_companion",
+            "set_fx: the document has no fx section yet, and fx.source_policy is required "
+            "in it; give source_policy",
+            details={"missing": ["source_policy"]})
+    fx = d.section(ctx.doc, "fx", create=True)
     d.set_fields(fx, args, ("source_policy", "frankfurter_sources"))
     if args.get("local_file") is not None:
-        sources = fx.get("sources")
-        if not isinstance(sources, dict):
-            sources = {}
-            fx["sources"] = sources
+        sources = d.child(fx, "sources", path="fx.sources", create=True)
         sources["local_file"] = dict(args["local_file"])
     if args.get("clear_local_file"):
         sources = fx.get("sources")
@@ -264,9 +317,5 @@ def set_mal(ctx: OpContext, args: dict[str, Any]) -> None:
             raise OperationError(
                 "id_in_use", f"set_mal: '{new_id}' is a vendor_id; MAL is not a vendor",
                 details={"kind": "vendor", "id": new_id, "codes": ["E_MAL_ID_INVALID"]})
-    world = d.world(ctx.doc, create=True)
-    mal = world.get("mal")
-    if not isinstance(mal, dict):
-        mal = {}
-        world["mal"] = mal
+    mal = d.child(d.world(ctx.doc, create=True), "mal", path="world.mal", create=True)
     d.set_fields(mal, args, ("mal_id", "mal_label"))

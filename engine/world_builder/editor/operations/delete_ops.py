@@ -15,7 +15,11 @@ what happens to them:
   every reference. Nothing is removed.
 - `rebind`: every reference is pointed at the target `rebind_map` gives for
   it. A missing target, one that does not exist, one of the wrong class, or
-  one this delete removes fails with `rebind_target_invalid`.
+  one this delete removes fails with `rebind_target_invalid`. So does a
+  target the reference cannot name: an opening claim row handed to a holder
+  that declares no such claim at that custodian, already has a row for it,
+  or is a Pop that opens with no claim (`cash_share` 1), and an opening row
+  or a payment-policy source pointed at a context-scoped container.
 - `remove_dependents`: the rows that hold the references are removed (links,
   opening rows, role bindings, a Pop's custodian binding, trigger entries,
   and rules that have no id of their own and name the entity), then the
@@ -46,7 +50,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Optional
 
-from engine.config.models import CUSTODIAN_PRODUCT_CLASS, POP_CASH_CONTAINER_REF
+from engine.config.models import (
+    CUSTODIAN_PRODUCT_CLASS, POP_CASH_CONTAINER_REF, is_holder_scoped_pattern,
+)
 from engine.world_builder.editor import document as d
 from engine.world_builder.editor import references as refs
 from engine.world_builder.editor.errors import OperationError
@@ -92,6 +98,9 @@ class _Plan:
         self.primary = primary
         self.items: list[_Item] = []
         self._ids: set[int] = set()
+        #: Opening claim rows a rebind has handed over so far:
+        #: `(id(custodian), holder_id, claim_ref)`.
+        self._rebound_rows: set[tuple[int, Any, Any]] = set()
         self.add(primary, f"deleted by {op}")
 
     # -- what is deleted ------------------------------------------------------
@@ -148,6 +157,7 @@ class _Plan:
                 f"{self.op}: rebind_map names {unknown}, which is not the path of a remaining "
                 "reference", remaining, unknown_paths=unknown)
         resolved: list[tuple[refs.Reference, dict[str, Any], str]] = []
+        self._rebound_rows.clear()
         for ref in remaining:
             target = rebind_map.get(ref.path, rebind_map.get("*"))
             if target is None:
@@ -225,7 +235,52 @@ class _Plan:
             raise bad(f"fee '{new_id}' would trigger itself")
         if kind == "product":
             self._check_product_target(ref, entity, bad)
+        if ref.kind == "deposit_opening_holder":
+            self._check_holder_target(ref, entity, bad)
+        if (ref.kind in ("container_opening", "payment_policy_source")
+                and is_holder_scoped_pattern(str(entity.obj.get("path_pattern") or ""))):
+            what = ("takes no product opening" if ref.kind == "container_opening"
+                    else "is not the source of a payment policy")
+            codes = ["E_CONTEXT_CONTAINER_MISUSE"]
+            if ref.kind == "payment_policy_source":
+                codes.append("E_CUSTODIAN_CASH_MISSING")  # the loader's code on a custodian profile
+            raise bad(f"container '{new_id}' is context-scoped (its path has {{ctx.holder}}): it "
+                      f"holds one row per holder and {what}", codes=codes)
         return entity.key, entity.label if kind == "product" else new_id
+
+    def _check_holder_target(self, ref: refs.Reference, entity: refs.Entity, bad: Any) -> None:
+        """An opening claim row opens a claim its holder declares at that
+        custodian, once (the loader's `E_CLAIM_REF_INVALID`), and none for a
+        Pop that keeps everything as cash (`E_POP_CLAIM_OPENING_INVALID`).
+        The amount is not judged: the preview names it and the loader checks
+        it."""
+        row, custodian, custodian_vendor = ref.holders[0], ref.holders[1], ref.holders[2]
+        claim_ref = row.get("claim_ref")
+        noun = _NOUNS[entity.kind]
+        at = f"custodian '{custodian_vendor.get('vendor_id')}/{custodian.get('product_id')}'"
+        if not refs.claim_declared(self.doc, custodian_vendor, custodian, entity.kind, entity.obj, claim_ref):
+            raise bad(f"{noun} '{entity.label}' declares no claim '{claim_ref}' at {at}, so the "
+                      "opening row would open a claim no holder declares",
+                      codes=["E_CLAIM_REF_INVALID"])
+        if entity.kind == "pop":
+            own = entity.obj.get("own_funds")
+            share = own.get("cash_share") if isinstance(own, dict) else None
+            if not isinstance(share, (int, float)) or isinstance(share, bool) or share >= 1:
+                # As the loader reads `cash_share`: absent counts as 1.
+                raise bad(f"Pop '{entity.label}' keeps everything as cash (cash_share 1) and opens "
+                          f"with no claim, so {at} authors no opening row for it",
+                          codes=["E_POP_CLAIM_OPENING_INVALID"])
+        holder_id = entity.own_id
+        key = (id(custodian), holder_id, claim_ref)
+        has_row = any(
+            isinstance(other, dict) and other is not row
+            and other.get("holder_id") == holder_id and other.get("claim_ref") == claim_ref
+            for other in custodian.get("deposit_opening_balances") or [])
+        if has_row or key in self._rebound_rows:
+            raise bad(f"{at} already has an opening row for claim '{claim_ref}' of {noun} "
+                      f"'{entity.label}'; remove this row with remove_dependents and change the "
+                      "other with set_deposit_opening", codes=["E_CLAIM_REF_INVALID"])
+        self._rebound_rows.add(key)
 
     def _check_product_target(self, ref: refs.Reference, entity: refs.Entity, bad: Any) -> None:
         """Class rules the loader has for what a reference may name, and no
@@ -254,18 +309,7 @@ class _Plan:
                         codes=["E_CHANNEL_LINK_DUPLICATE"] if ref.kind == "channel_link" else [])
 
     def _intent_known(self, intent_id: str) -> bool:
-        for profile in d.profiles(self.doc):
-            if not isinstance(profile, dict) or id(profile) in self._ids:
-                continue
-            for intent in d.profile_list(profile, "transaction_intents"):
-                if not isinstance(intent, dict) or id(intent) in self._ids:
-                    continue
-                if intent.get("intent_id") == intent_id:
-                    return True
-                if any(isinstance(dest, dict) and dest.get("outgoing_intent_id") == intent_id
-                       for dest in intent.get("destinations") or []):
-                    return True
-        return False
+        return refs.intent_id_known(self.doc, intent_id, self._ids)
 
     def _demand_anywhere(self, demand_id: str) -> Optional[dict[str, Any]]:
         for profile in d.profiles(self.doc):

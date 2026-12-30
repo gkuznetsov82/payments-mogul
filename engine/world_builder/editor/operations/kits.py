@@ -90,6 +90,12 @@ from engine.world_builder.editor.registry import (
 
 _GROUP = "kits"
 
+# The registry's money schema with its object form closed, so a kit refuses a
+# key a money object does not have instead of handing it on to be dropped.
+_MONEY = {**MONEY, "anyOf": [
+    {**form, "additionalProperties": False} if form.get("type") == "object" else form
+    for form in MONEY["anyOf"]]}
+
 # Product class names (spec 31 §Product classes): contract tokens.
 _PREPAID_CLASS = "RetailPayment-Card-Prepaid"
 _SINK_CLASS, _CHANNEL_CLASS = SINK_PRODUCT_CLASSES
@@ -206,6 +212,7 @@ def _names_param(entries: dict[str, str]) -> dict[str, Any]:
             "suggested default; a suggestion that is used is shown in the preview as a "
             "default_applied note."),
         "properties": {key: described(STRING, text) for key, text in entries.items()},
+        "additionalProperties": False,
     }
 
 
@@ -455,6 +462,7 @@ _FEE_PARAM = {
             "properties": {"amount": NUMBER,
                            "currency": described(STRING, "Defaults to money.default_currency")},
             "required": ["amount"],
+            "additionalProperties": False,
             "description": "Price: an amount charged per counted transaction",
         },
         "amount_percentage": described(NUMBER, "Price: share of the transaction amount (0.02 is 2%)"),
@@ -464,6 +472,7 @@ _FEE_PARAM = {
         **{key: described(STRING, f"fees[].{key}; suggested same_day") for key, _ in _FEE_TERMS},
         **{key: described(INTEGER, f"fees[].{key}; required for a plus_x policy") for _, key in _FEE_TERMS},
     },
+    "additionalProperties": False,
 }
 # A fee whose triggers the kit decides (the fees of a rail).
 _FIXED_TRIGGER_FEE_PARAM = {
@@ -588,11 +597,13 @@ _PRODUCT_REF = {
         "product_id": described(STRING, "product_id of a product of the document"),
     },
     "required": ["product_id"],
+    "additionalProperties": False,
 }
 _SELECTOR = {
     "type": "object",
     "description": "A role selector: {product_id} (agent_id may accompany it), {agent_id} or {local: true}",
     "properties": {"agent_id": STRING, "product_id": STRING, "local": BOOLEAN},
+    "additionalProperties": False,
 }
 _SELF_NAMES = {
     "self_agent_role": f"Role bound to the vendor; suggested '{_SELF_AGENT_ROLE}'",
@@ -604,6 +615,7 @@ _FRICTION = {
     "type": "object",
     "properties": {"min": NUMBER, "max": NUMBER},
     "required": ["min", "max"],
+    "additionalProperties": False,
 }
 
 
@@ -1054,10 +1066,12 @@ def kit_prepaid_issuer(ctx: OpContext, args: dict[str, Any]) -> None:
                                "funding rail product", "kit_funding_rail")
     custodian_vendor, custodian = _custodian(kit, doc, correspondent_ref, "correspondent_product")
 
-    spend_id = args.get("spend_intent_id") or _suggest(
+    # An id that is given is checked as given: an empty one is refused below,
+    # not replaced by the suggestion.
+    spend_id = args["spend_intent_id"] if args.get("spend_intent_id") is not None else _suggest(
         ctx, kit, "spend_intent_id", _SUGGESTED_SPEND_INTENT,
         "the last hop of the spend route must relabel a money-moving purchase into it")
-    refund_id = args.get("refund_intent_id") or _suggest(
+    refund_id = args["refund_intent_id"] if args.get("refund_intent_id") is not None else _suggest(
         ctx, kit, "refund_intent_id", _SUGGESTED_REFUND_INTENT,
         "the last hop of the spend route must relabel a money-moving refund into it")
     _check_intent_id(kit, "spend_intent_id", spend_id)
@@ -1164,6 +1178,7 @@ _FORWARD = {
             STRING, "The id the destination receives; never a channel message id or a root id"),
     },
     "required": ["intent_id", "outgoing_intent_id"],
+    "additionalProperties": False,
 }
 _PATH_SINK_PARAMS = {
     **_PARTY_IDS,
@@ -1311,6 +1326,7 @@ _SERVED_NEED = {
     "properties": {"geography": enum(NEED_GEOGRAPHIES), "category": STRING,
                    "presence": enum(NEED_PRESENCES)},
     "required": ["geography", "category", "presence"],
+    "additionalProperties": False,
 }
 _CHANNEL_FIELDS = {
     "accepted_instrument_classes": array_of(
@@ -1454,7 +1470,7 @@ def kit_channel(ctx: OpContext, args: dict[str, Any]) -> None:
 
 def _nested(properties: dict[str, Any], required: tuple[str, ...], description: str) -> dict[str, Any]:
     return {"type": "object", "description": description, "properties": copy.deepcopy(properties),
-            "required": list(required)}
+            "required": list(required), "additionalProperties": False}
 
 
 _INSTRUMENT_INTENTS = {
@@ -1469,6 +1485,7 @@ _INSTRUMENT_INTENTS = {
         "spend_authorization": described(STRING, "Purchase authorization; suggested '<spend>-Authorization'"),
         "refund_authorization": described(STRING, "Refund authorization; suggested '<refund>-Authorization'"),
     },
+    "additionalProperties": False,
 }
 _HOP_INTENTS = {
     "type": "object",
@@ -1476,6 +1493,7 @@ _HOP_INTENTS = {
         "Intermediate intent ids: hop (acquirer | scheme | processor) -> {message id -> the id "
         "that hop receives}. Suggested '<Hop>-<the id at the instrument>'"),
     "properties": {hop: {"type": "object"} for hop in _HOPS},
+    "additionalProperties": False,
 }
 
 
@@ -1747,8 +1765,8 @@ def _profiles_with_demand(doc: dict[str, Any], demand_id: str) -> list[tuple[dic
             STRING, f"own_funds.claim_ref; the Pop's current one, else the loader default "
                     f"'{DEFAULT_POP_CLAIM_REF}'"),
         "opening_amount": described(
-            MONEY, "own_funds.opening_amount per unit of pop_count; kept when omitted"),
-        "daily_income": described(MONEY, "own_funds.daily_income per unit per tick; kept when omitted"),
+            _MONEY, "own_funds.opening_amount per unit of pop_count; kept when omitted"),
+        "daily_income": described(_MONEY, "own_funds.daily_income per unit per tick; kept when omitted"),
         "top_up_backing_cash": _TOP_UP,
     },
     required=("pop_id",),
@@ -1800,6 +1818,10 @@ def kit_bank_pop(ctx: OpContext, args: dict[str, Any]) -> None:
             "invalid_argument", f"{kit}: cash_share must be in [0, 1], got {share:g}",
             details={"argument": "cash_share", "codes": ["E_CASH_SHARE_INVALID"]})
 
+    if args.get("claim_ref") is not None:
+        # An empty claim_ref is not "not given": the Pop would be bound under
+        # it while the opening row was written under another one.
+        d.require_id(args["claim_ref"], f"{kit}: claim_ref")
     claim_ref = args.get("claim_ref") or own.get("claim_ref") or DEFAULT_POP_CLAIM_REF
     count = _number(pop.get("pop_count")) or 0.0
     claim_amount = 0.0
@@ -1943,10 +1965,10 @@ def _links_opening_total(doc: dict[str, Any], vendor_id: Any, product_id: Any) -
         "vendor_id": described(STRING, "Optional: the vendor that owns the instrument, to narrow the lookup"),
         "product_id": described(STRING, "product_id of the existing instrument"),
         "load_target_amount": described(
-            MONEY, "Money fact, required: target balance per onboarded unit; it drives each "
+            _MONEY, "Money fact, required: target balance per onboarded unit; it drives each "
                    "Load. 0 is a legal explicit value (the Pop never loads)"),
         "opening_balance": described(
-            MONEY, "Money fact, required: the Pop's already settled balance at the instrument "
+            _MONEY, "Money fact, required: the Pop's already settled balance at the instrument "
                    "at world start, covered by the issuer's customer-funds cash; 0 is a legal "
                    "explicit value"),
         "loads_per_month": described(NUMBER, "Times per 30 ticks the active mass loads; suggested 1"),

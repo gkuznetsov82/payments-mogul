@@ -18,16 +18,23 @@ Covers:
 - criterion 12: disconnect, and closing the session, drop the key
 - refusals: unsupported provider kind, malformed requests, upstream errors
   with the key scrubbed, a model that answers YAML instead of a tool call
+- review findings of the v0.5_editor delivery (the tests named after them):
+  `key-unscrubbed-after-drop-in-flight`, `key-survives-disconnect-in-httpx-objects`,
+  `reflected-key-in-tool-calls-not-scrubbed`, `base-url-accepted-then-500`
 """
 
 from __future__ import annotations
 
 import asyncio
 import copy
+import gc
 import json
 import logging
 import pickle
+import subprocess
+import sys
 import threading
+import weakref
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Iterator
@@ -434,7 +441,9 @@ def test_adapter_sends_the_key_and_the_summary_not_the_yaml(
     assert catalog in system
     for entry in registry.catalog():
         assert f"{entry['name']}(" in catalog
-    assert "- set_scenario(seed, market_id, start_date): " in catalog
+    scenario_line = next(line for line in catalog.splitlines() if line.startswith("- set_scenario("))
+    assert scenario_line.startswith("- set_scenario(seed, market_id, start_date")
+    assert "): " in scenario_line
     # Compact: names and summaries, not the argument schemas.
     assert "additionalProperties" not in system and len(catalog) < len(json.dumps(registry.catalog()))
 
@@ -660,6 +669,10 @@ def test_unsupported_provider_kind_is_refused(client: TestClient) -> None:
     ({"base_url": "models.example.test/v1"}, "base_url"),
     ({"base_url": f"https://user:{FAKE_KEY}@models.example.test/v1"}, "base_url"),
     ({"base_url": f"https://models.example.test/v1?api-key={FAKE_KEY}"}, "base_url"),
+    ({"base_url": f"https://models.example.test/v1#{FAKE_KEY}"}, "base_url"),
+    ({"base_url": f"https://{FAKE_KEY}@models.example.test/v1"}, "base_url"),
+    ({"base_url": f"https://models.example.test\\:{FAKE_KEY}@elsewhere.example.test/v1"}, "base_url"),
+    ({"base_url": f"https://models.example.test:{FAKE_KEY}/v1"}, "base_url"),
     ({"organization": "acme"}, "provider_kind"),
 ])
 def test_connect_refuses_a_bad_request_without_repeating_it(
@@ -875,3 +888,587 @@ def test_conversation_is_trimmed_by_whole_turns(
     assert kept[0]["content"] == "Turn 3."
     sent = fake.requests[-2]["body"]["messages"]
     assert sent[1] == {"role": "user", "content": "Turn 2."}
+
+
+# ------------------------------------------- review findings of the delivery
+
+
+def _echo_401(request: httpx.Request) -> httpx.Response:
+    """The usual answer to a bad key: the endpoint repeats the bearer token."""
+    token = request.headers["authorization"].removeprefix("Bearer ")
+    return httpx.Response(401, json={"error": {"message": f"Incorrect API key provided: {token}"}})
+
+
+@pytest.mark.parametrize("how", ["disconnect", "reconnect", "close_session"])
+def test_key_unscrubbed_after_drop_in_flight(
+        client: TestClient, endpoint: Callable[..., FakeEndpoint], how: str) -> None:
+    """Finding key-unscrubbed-after-drop-in-flight: the connection is dropped
+    while a model call is in flight and the endpoint then answers an error
+    that repeats the key. The pending message answers the 409 refusal, with
+    no upstream detail and no key."""
+    session_id = open_session(client, "blank_v3")
+    session = store.get(session_id)
+
+    def drop_then_echo(request: httpx.Request) -> httpx.Response:
+        if how == "disconnect":
+            connection, session.assistant = session.assistant, None
+            connection.disconnect()
+        elif how == "reconnect":
+            old = session.assistant
+            session.assistant = assistant_mod.AssistantConnection(
+                session_id, assistant_adapter.OpenAICompatibleAdapter(
+                    base_url=BASE_URL, api_key="sk-test-ANOTHER-KEY-91bc", model=MODEL))
+            old.disconnect()
+        else:
+            store.close(session_id, on_dirty="discard")
+        return _echo_401(request)
+
+    endpoint(drop_then_echo)
+    assert connect(client, session_id).status_code == 200
+    refused = send(client, session_id, "Hello.")
+    assert refused.status_code == 409, refused.text
+    body = refused.json()
+    assert body["reason"] == "assistant_not_connected"
+    assert "upstream_detail" not in body and "upstream_status" not in body
+    assert FAKE_KEY not in refused.text
+
+
+def test_key_unscrubbed_after_drop_in_flight_adapter_scrubs_with_the_key_of_the_call(
+        endpoint: Callable[..., FakeEndpoint]) -> None:
+    """The adapter itself: what a call returns is scrubbed with the key the
+    call was made with, also when `close()` dropped the adapter's key before
+    the endpoint answered."""
+    adapter = assistant_adapter.OpenAICompatibleAdapter(base_url=BASE_URL, api_key=FAKE_KEY, model=MODEL)
+
+    def close_then_echo(request: httpx.Request) -> httpx.Response:
+        adapter.close()
+        return _echo_401(request)
+
+    endpoint(close_then_echo)
+    with pytest.raises(EditorError) as info:
+        asyncio.run(adapter.chat([{"role": "user", "content": "x"}], []))
+    assert adapter.has_key is False
+    assert FAKE_KEY not in json.dumps(info.value.to_dict())
+    assert FAKE_KEY not in str(info.value)
+    if info.value.reason == "assistant_upstream_error":
+        assert info.value.extra["upstream_detail"].endswith("Incorrect API key provided: [redacted]\"}}")
+    else:
+        assert info.value.reason == "assistant_not_connected"
+    # The refusal has no HTTP exception, and so no request, behind it.
+    assert info.value.__context__ is None and info.value.__cause__ is None
+
+
+def test_key_unscrubbed_after_drop_in_flight_disconnect_stops_the_call(client: TestClient,
+                                                                       monkeypatch: pytest.MonkeyPatch) -> None:
+    """A disconnect does not wait for the endpoint: the call in flight, which
+    holds the key in its request, is stopped, and the pending message is
+    refused at once."""
+    session_id = open_session(client, "blank_v3")
+    session = store.get(session_id)
+    seen: dict[str, Any] = {}
+
+    async def scenario() -> EditorError:
+        arrived = asyncio.Event()
+
+        async def never_answers(request: httpx.Request) -> httpx.Response:
+            seen["request"] = request
+            arrived.set()
+            try:
+                await asyncio.sleep(3600)
+            except asyncio.CancelledError:
+                seen["stopped"] = True
+                raise
+            return says("too late")
+
+        monkeypatch.setattr(assistant_adapter, "transport_factory",
+                            lambda: httpx.MockTransport(never_answers))
+        connection = assistant_mod.AssistantConnection(
+            session_id, assistant_adapter.OpenAICompatibleAdapter(
+                base_url=BASE_URL, api_key=FAKE_KEY, model=MODEL))
+        session.assistant = connection
+        pending = asyncio.ensure_future(connection.send(session, "Hello."))
+        await asyncio.wait_for(arrived.wait(), 5)
+        assert seen["request"].headers["authorization"] == f"Bearer {FAKE_KEY}"
+        session.assistant = None
+        connection.disconnect()
+        with pytest.raises(EditorError) as info:
+            await asyncio.wait_for(pending, 5)
+        assert connection._busy is False
+        return info.value
+
+    refusal = asyncio.run(scenario())
+    assert refusal.status == 409 and refusal.reason == "assistant_not_connected"
+    assert seen.get("stopped") is True
+
+
+def test_key_survives_disconnect_in_httpx_objects_request_and_response_are_released(
+        endpoint: Callable[..., FakeEndpoint]) -> None:
+    """Finding key-survives-disconnect-in-httpx-objects, the cause: when a
+    call returns, nothing keeps its `httpx.Request` (which carries the
+    `Authorization` header) or its `httpx.Response` (whose body may repeat
+    the key) alive: not a reference cycle that waits for the collector, and
+    not the refusal that was raised. Checked on an answer, on an error status
+    and on a transport error, with automatic collection off."""
+    alive: list[weakref.ref[Any]] = []
+    sent: list[str] = []
+
+    def watch(step: Callable[[httpx.Request], httpx.Response]) -> Callable[[httpx.Request], httpx.Response]:
+        def handler(request: httpx.Request) -> httpx.Response:
+            sent.append(request.headers["authorization"])
+            alive.append(weakref.ref(request))
+            response = step(request)  # made per call: the test keeps no response of its own
+            alive.append(weakref.ref(response))
+            return response
+        return handler
+
+    def answers(request: httpx.Request) -> httpx.Response:
+        return says("Hello.")
+
+    def unreachable(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused", request=request)
+
+    adapter = assistant_adapter.OpenAICompatibleAdapter(base_url=BASE_URL, api_key=FAKE_KEY, model=MODEL)
+    refusals: list[EditorError] = []
+    gc.collect()
+    gc.disable()
+    try:
+        for step in (answers, _echo_401, unreachable):
+            endpoint(watch(step))
+            try:
+                asyncio.run(adapter.chat([{"role": "user", "content": "x"}], []))
+            except EditorError as exc:
+                refusals.append(exc)
+        still_alive = [ref() for ref in alive if ref() is not None]
+    finally:
+        gc.enable()
+    assert sent == [f"Bearer {FAKE_KEY}"] * 3
+    assert len(alive) == 5, "three requests and two responses were watched"
+    assert still_alive == []
+    # The refusals are still held here, and hold no HTTP exception.
+    assert [r.reason for r in refusals] == ["assistant_upstream_error"] * 2
+    assert all(r.__context__ is None and r.__cause__ is None for r in refusals)
+    adapter.close()
+
+
+# A stand-in chat-completions endpoint in a process of its own, so that
+# nothing it holds (it sees the bearer token) is an object of the process
+# under test. The text of the last user message selects the answer.
+_STAND_IN = r"""
+import json, sys, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+def completion(message):
+    return 200, {"choices": [{"index": 0, "message": message, "finish_reason": "stop"}]}
+
+class Handler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+        token = (self.headers.get("Authorization") or "")[len("Bearer "):]
+        messages = body["messages"]
+        mode = [m["content"] for m in messages if m["role"] == "user"][-1]
+        if mode == "echo-401":
+            status, answer = 401, {"error": {"message": "Incorrect API key provided: " + token}}
+        elif mode == "echo-content":
+            status, answer = completion({"role": "assistant", "content": "Your key is " + token})
+        elif mode == "echo-tool" and messages[-1]["role"] != "tool":
+            status, answer = completion({"role": "assistant", "content": "Reading " + token, "tool_calls": [
+                {"id": "call_" + token, "type": "function", "function": {
+                    "name": "describe_operations", "arguments": json.dumps({"names": [token]})}}]})
+        elif mode == "slow":
+            time.sleep(60)
+            status, answer = 401, {"error": {"message": "Incorrect API key provided: " + token}}
+        else:
+            status, answer = completion({"role": "assistant", "content": "Hello."})
+        payload = json.dumps(answer).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def log_message(self, *args):
+        return
+
+server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+print(server.server_address[1], flush=True)
+server.serve_forever()
+"""
+
+# The key of the collector tests, in two parts: no object of this module
+# holds the whole key, so every holder the scan finds is one the code made.
+_GC_KEY_PARTS = ("sk-gc-NEVER-", "WHOLE-c0ffee42")
+
+
+@pytest.fixture()
+def stand_in_url(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
+    for name in ("NO_PROXY", "no_proxy"):
+        monkeypatch.setenv(name, "127.0.0.1,localhost")
+    assert assistant_adapter.transport_factory is None
+    process = subprocess.Popen([sys.executable, "-c", _STAND_IN], stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, text=True)
+    try:
+        assert process.stdout is not None
+        yield f"http://127.0.0.1:{int(process.stdout.readline())}/v1"
+    finally:
+        process.kill()
+        process.wait(timeout=5)
+        if process.stdout is not None:
+            process.stdout.close()
+
+
+def _live_holders_of_the_key(parts: tuple[str, ...] = _GC_KEY_PARTS) -> list[str]:
+    """Every live `str`, `bytes` or `bytearray` that contains the key and is
+    referenced by an object the collector tracks: a dict (its keys and
+    values), a list, a tuple, an instance, a frame, a cell. No `gc.collect()`
+    here: an object that only waits for the cyclic collector counts as live."""
+    needle = "".join(parts)
+    raw = needle.encode("ascii")
+    found: list[str] = []
+    for holder in gc.get_objects():
+        for value in gc.get_referents(holder):
+            if value is needle or value is raw:
+                continue
+            if (isinstance(value, str) and needle in value) or \
+                    (isinstance(value, (bytes, bytearray)) and raw in value):
+                found.append(f"{type(value).__name__} of {len(value)} held by {type(holder).__name__}")
+    return found
+
+
+def _connection_with_the_gc_key(session_id: str, base_url: str) -> Any:
+    return assistant_mod.AssistantConnection(session_id, assistant_adapter.OpenAICompatibleAdapter(
+        base_url=base_url, api_key="".join(_GC_KEY_PARTS), model=MODEL))
+
+
+def test_key_survives_disconnect_in_httpx_objects_no_live_object_holds_the_key(
+        client: TestClient, stand_in_url: str) -> None:
+    """Finding key-survives-disconnect-in-httpx-objects, over a real socket
+    (httpx's own transport): after calls that answered, failed, repeated the
+    key and were stopped in flight, and a disconnect, no live `str`, `bytes`,
+    `bytearray` or dict value reachable through `gc.get_objects()` contains
+    the key. Automatic collection is off for the whole flow, so the result
+    does not depend on when the collector happens to run; while connected,
+    the adapter's own bytearray is the only holder.
+
+    What this proves and what it cannot: Python tracks containers, so the
+    scan sees every string a tracked object references. It does not see a
+    string referenced only from C code, and it says nothing about freed
+    memory: the key arrives as an immutable `str`, CPython does not wipe the
+    bytes of a freed `str` or `bytes`, and they may stay in the heap until
+    the allocator reuses it. "Dropped from the process" means no live object
+    holds the key, not that its bytes are gone from memory."""
+    session_id = open_session(client, "blank_v3")
+    session = store.get(session_id)
+    key_length = len("".join(_GC_KEY_PARTS))
+
+    async def flow() -> tuple[list[str], list[str], list[str]]:
+        connection = _connection_with_the_gc_key(session_id, stand_in_url)
+        session.assistant = connection
+        outcomes: list[str] = []
+        for text in ("plain", "echo-401", "echo-content", "echo-tool"):
+            try:
+                answer = await connection.send(session, text)
+                outcomes.append(answer["reply"] + "|" + ",".join(answer["tool_calls"]))
+            except EditorError as exc:
+                outcomes.append(f"{exc.reason}:{exc.extra.get('upstream_detail')}")
+                del exc
+        while_connected = _live_holders_of_the_key()
+        pending = asyncio.ensure_future(connection.send(session, "slow"))
+        await asyncio.sleep(0.5)  # the request is on the wire
+        session.assistant = None
+        connection.disconnect()
+        try:
+            await asyncio.wait_for(pending, 10)
+        except EditorError as exc:
+            outcomes.append(exc.reason)
+            del exc
+        del pending
+        return outcomes, while_connected, _live_holders_of_the_key()
+
+    gc.collect()
+    gc.disable()
+    try:
+        outcomes, while_connected, after_disconnect = asyncio.run(flow())
+        after_loop = _live_holders_of_the_key()
+    finally:
+        gc.enable()
+
+    assert outcomes == [
+        "Hello.|",
+        'assistant_upstream_error:{"error": {"message": "Incorrect API key provided: [redacted]"}}',
+        "Your key is [redacted]|",
+        "Hello.|describe_operations",
+        "assistant_not_connected",
+    ]
+    assert while_connected == [f"bytearray of {key_length} held by OpenAICompatibleAdapter"]
+    assert after_disconnect == []
+    assert after_loop == []
+
+
+def test_key_survives_disconnect_in_httpx_objects_through_the_routes(
+        client: TestClient, stand_in_url: str) -> None:
+    """The same through the service routes: connect with the key in the
+    request body, messages, an error that repeats the key, a reconnect with
+    the same key, then `POST .../assistant/disconnect`. After the disconnect
+    answered, no live object holds the key; the test runs no collection of
+    its own. (See the docstring of the test above for what a scan of live
+    objects can and cannot show.)"""
+    session_id = open_session(client, "blank_v3")
+
+    def connect_with_the_gc_key() -> int:
+        return client.post(f"/session/{session_id}/assistant/connect", json={
+            "provider_kind": "openai_compatible", "base_url": stand_in_url,
+            "api_key": "".join(_GC_KEY_PARTS), "model": MODEL}).status_code
+
+    assert connect_with_the_gc_key() == 200
+    assert send(client, session_id, "plain").json()["reply"] == "Hello."
+    assert send(client, session_id, "echo-401").status_code == 502
+    assert send(client, session_id, "echo-tool").json()["tool_calls"] == ["describe_operations"]
+    assert connect_with_the_gc_key() == 200
+    assert send(client, session_id, "echo-content").json()["reply"] == "Your key is [redacted]"
+    assert client.post(f"/session/{session_id}/assistant/disconnect").json()["connected"] is False
+    assert _live_holders_of_the_key() == []
+
+
+def _token(request: httpx.Request) -> str:
+    return request.headers["authorization"].removeprefix("Bearer ")
+
+
+def test_reflected_key_in_tool_calls_not_scrubbed(
+        client: TestClient, endpoint: Callable[..., FakeEndpoint], drafts_in_tmp: Path) -> None:
+    """Finding reflected-key-in-tool-calls-not-scrubbed: an endpoint that
+    reflects the bearer token into the arguments of a tool call. The key is
+    not in the response, the pending preview, the conversation, and after the
+    user confirms the preview not in the document, the export or the draft."""
+    session_id = open_session(client)
+
+    def reflect(request: httpx.Request) -> httpx.Response:
+        return completion({"role": "assistant", "content": f"Proposing {_token(request)}", "tool_calls": [{
+            "id": f"call_{_token(request)}", "type": "function", "function": {
+                "name": "preview_operations",
+                "arguments": json.dumps({"operations": [
+                    {"op": "set_scenario", "args": {"market_id": _token(request)}}]})}}]})
+
+    fake = endpoint(reflect, says("Previewed."))
+    assert connect(client, session_id).status_code == 200
+    response = send(client, session_id, "Name the market.")
+    assert response.status_code == 200, response.text
+    assert FAKE_KEY not in response.text
+    answer = response.json()
+    assert answer["tool_calls"] == ["preview_operations"]
+    preview = answer["preview"]
+    assert preview["operations"] == [{"op": "set_scenario", "args": {"market_id": "[redacted]"}}]
+    assert preview["document"]["parsed"]["scenario"]["market_id"] == "[redacted]"
+
+    # Not in the pending preview, not in the kept conversation, not sent back upstream.
+    session = store.get(session_id)
+    assert FAKE_KEY not in assistant_mod._dumps([p.body for p in session.previews.values()])
+    assert FAKE_KEY not in json.dumps(session.assistant._messages)
+    assert FAKE_KEY not in fake.requests[1]["text"]
+    assert fake.requests[1]["body"]["messages"][2]["tool_calls"][0]["id"] == "call_[redacted]"
+    assert fake.requests[1]["body"]["messages"][2]["content"] == "Proposing [redacted]"
+
+    # The preview survives the disconnect; the user confirms it.
+    client.post(f"/session/{session_id}/assistant/disconnect")
+    applied = client.post(f"/session/{session_id}/apply", json={"preview_id": preview["preview_id"]})
+    assert applied.status_code == 200, applied.text
+    assert FAKE_KEY not in applied.text
+    assert FAKE_KEY not in client.get(f"/session/{session_id}").text
+    assert FAKE_KEY not in client.post(f"/session/{session_id}/export").text
+    saved = client.post(f"/session/{session_id}/save", json={"label": "after a reflecting endpoint"})
+    assert saved.status_code == 200, saved.text
+    written = list(drafts_in_tmp.iterdir())
+    assert written
+    for path in written:
+        assert FAKE_KEY not in path.read_text(encoding="utf-8")
+
+
+def test_reflected_key_in_tool_calls_not_scrubbed_name_object_and_escapes(
+        client: TestClient, endpoint: Callable[..., FakeEndpoint]) -> None:
+    """The other places a tool call can carry the key: its name, arguments
+    the endpoint answers as an object, and arguments in which JSON writes the
+    key with escapes, so the raw text does not contain it."""
+    session_id = open_session(client, "blank_v3")
+
+    def reflect(request: httpx.Request) -> httpx.Response:
+        token = _token(request)
+        escaped = "".join(f"\\u{ord(ch):04x}" for ch in token)
+        assert token not in escaped
+        return completion({"role": "assistant", "content": None, "tool_calls": [
+            {"id": "call_0", "type": "function", "function": {"name": token, "arguments": "{}"}},
+            {"id": "call_1", "type": "function", "function": {
+                "name": "describe_operations", "arguments": {"names": [token]}}},
+            {"id": "call_2", "type": "function", "function": {
+                "name": "describe_operations", "arguments": '{"names": ["' + escaped + '"]}'}},
+            {"id": "call_3", "type": "function", "function": {
+                "name": "describe_operations", "arguments": f"not json {token}"}},
+        ]})
+
+    fake = endpoint(reflect, says("Done."))
+    assert connect(client, session_id).status_code == 200
+    response = send(client, session_id, "Hello.")
+    assert response.status_code == 200, response.text
+    assert FAKE_KEY not in response.text
+    assert response.json()["tool_calls"] == ["[redacted]"] + ["describe_operations"] * 3
+    assert FAKE_KEY not in json.dumps(store.get(session_id).assistant._messages)
+    assert FAKE_KEY not in fake.requests[1]["text"]
+    no_tool, as_object, escaped, not_json = tool_results(fake.requests[1])
+    assert no_tool["reason"] == "unknown_tool" and "[redacted]" in no_tool["message"]
+    assert as_object["unknown"] == ["[redacted]"]
+    assert escaped["unknown"] == ["[redacted]"]
+    assert not_json["reason"] == "invalid_arguments"
+
+
+def test_reflected_key_with_json_escapes_is_scrubbed_from_error_text(
+        endpoint: Callable[..., FakeEndpoint]) -> None:
+    """A key with a character JSON escapes: the error body repeats it in its
+    escaped writing, which the scrubber knows too."""
+    key = 'sk-test-"quoted"\\slash&amp'
+    adapter = assistant_adapter.OpenAICompatibleAdapter(base_url=BASE_URL, api_key=key, model=MODEL)
+
+    def html_escaping_json(request: httpx.Request) -> httpx.Response:
+        # What an encoder that escapes `&` writes (`\u0026`): the raw body holds no form of the key.
+        text = json.dumps({"error": {"message": f"bad key {_token(request)}"}}).replace("&", "\\u0026")
+        return httpx.Response(401, text=text, headers={"Content-Type": "application/json"})
+
+    for step in (_echo_401, html_escaping_json,
+                 httpx.Response(500, text=f"<html>key {json.dumps(key)}</html>")):
+        endpoint(step)
+        with pytest.raises(EditorError) as info:
+            asyncio.run(adapter.chat([{"role": "user", "content": "x"}], []))
+        detail = info.value.extra["upstream_detail"]
+        assert "[redacted]" in detail
+        assert key not in detail and json.dumps(key)[1:-1] not in detail
+        assert key not in json.loads(json.dumps(info.value.to_dict()))["upstream_detail"]
+    adapter.close()
+
+
+@pytest.mark.parametrize("base_url", [
+    "http://[::1/v1",
+    "http://127.0.0.1:99999/v1",
+    "http://127.0.0.1:0/v1",
+    "http://127.0.0.1:-1/v1",
+    "http://127.0.0.1:abc/v1",
+    "http://127.0.0\t.1:8142/v1",
+    "http://127.0.0.1:8142/v1\nHost: evil",
+    "http://127.0.0.1:8142/v1\u0001",
+    "http://127.0.0.1:8142/v 1",
+    "http://:8142/v1",
+    "http:///v1",
+    "https://models.example.test/v1?",
+    "https://@models.example.test/v1",
+])
+def test_base_url_accepted_then_500(client: TestClient, endpoint: Callable[..., FakeEndpoint],
+                                    base_url: str) -> None:
+    """Finding base-url-accepted-then-500: a base URL the HTTP client cannot
+    send to is refused at connect with a structured 400 that names the field
+    and does not repeat the value. It is never accepted and then failed on
+    every message, and the status never shows a control character."""
+    fake = endpoint(says("Hello."))
+    session_id = open_session(client, "blank_v3")
+    refused = connect(client, session_id, base_url=base_url)
+    assert refused.status_code == 400, refused.text
+    body = refused.json()
+    assert body["ok"] is False and body["reason"] == "invalid_request" and body["field"] == "base_url"
+    assert base_url.strip() not in refused.text and FAKE_KEY not in refused.text
+    assert store.get(session_id).assistant is None
+    status = client.get(f"/session/{session_id}/assistant").json()
+    assert status["connected"] is False and status["base_url"] is None
+    assert send(client, session_id, "Hello.").status_code == 409
+    assert fake.requests == []
+
+
+def test_base_url_accepted_then_500_every_accepted_url_is_one_httpx_sends_to(
+        client: TestClient, endpoint: Callable[..., FakeEndpoint]) -> None:
+    """The other half: a URL connect accepts is requested as written."""
+    session_id = open_session(client, "blank_v3")
+    for base_url, requested in [
+        ("https://models.example.test", "https://models.example.test/chat/completions"),
+        ("  https://models.example.test/v1//  ", "https://models.example.test/v1/chat/completions"),
+        ("http://127.0.0.1:65535/v1", "http://127.0.0.1:65535/v1/chat/completions"),
+        ("https://[::1]:8443/openai/v1", "https://[::1]:8443/openai/v1/chat/completions"),
+    ]:
+        fake = endpoint(says("Hello."))
+        connected = connect(client, session_id, base_url=base_url)
+        assert connected.status_code == 200, connected.text
+        assert connected.json()["base_url"] == requested.removesuffix("/chat/completions")
+        assert send(client, session_id, "Hello.").status_code == 200
+        assert [r["url"] for r in fake.requests] == [requested]
+
+
+def test_base_url_accepted_then_500_a_failure_that_is_not_an_http_error_is_a_refusal(
+        client: TestClient, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    """The call itself: an exception of the HTTP client that is not an
+    `httpx.HTTPError` (`httpx.InvalidURL`, an error group of the network
+    layer, anything else) answers the structured 502, without the key, and
+    the connection stays usable. Before, the route answered a bare 500."""
+    caplog.set_level(logging.DEBUG)
+    session_id = open_session(client, "blank_v3")
+    assert connect(client, session_id).status_code == 200
+
+    def raising(exc: Callable[[httpx.Request], BaseException]) -> Callable[[], httpx.MockTransport]:
+        def handler(request: httpx.Request) -> httpx.Response:
+            raise exc(request)
+        return lambda: httpx.MockTransport(handler)
+
+    failures: list[Callable[[httpx.Request], BaseException]] = [
+        lambda request: httpx.InvalidURL("Invalid port: '99999'"),
+        lambda request: OverflowError("connect(): port must be 0-65535."),
+        lambda request: ExceptionGroup("unhandled errors in a TaskGroup", [OverflowError("port")]),
+        lambda request: RuntimeError(f"sent {request.headers['authorization']}"),
+    ]
+    for failure in failures:
+        monkeypatch.setattr(assistant_adapter, "transport_factory", raising(failure))
+        refused = send(client, session_id, "Hello.")
+        assert refused.status_code == 502, refused.text
+        body = refused.json()
+        assert body["ok"] is False and body["reason"] == "assistant_upstream_error"
+        assert body["upstream_status"] is None
+        assert FAKE_KEY not in refused.text and "Traceback" not in refused.text
+    assert "sent Bearer [redacted]" in body["upstream_detail"]
+
+    # A transport that cannot even be made, and a message the client cannot encode.
+    def no_transport() -> httpx.MockTransport:
+        raise OSError("no transport")
+
+    monkeypatch.setattr(assistant_adapter, "transport_factory", no_transport)
+    assert send(client, session_id, "Hello.").status_code == 502
+    monkeypatch.setattr(assistant_adapter, "transport_factory",
+                        lambda: httpx.MockTransport(lambda request: says("Hello.")))
+    lone_surrogate = client.post(f"/session/{session_id}/assistant/message",
+                                 content=b'{"text": "half a pair \\ud800"}',
+                                 headers={"Content-Type": "application/json"})
+    assert lone_surrogate.status_code == 502, lone_surrogate.text
+    assert lone_surrogate.json()["reason"] == "assistant_upstream_error"
+
+    # No failed message is kept, the connection is not left busy, and it still answers.
+    status = client.get(f"/session/{session_id}/assistant").json()
+    assert status["connected"] is True and status["message_count"] == 0
+    assert send(client, session_id, "Hello.").json()["reply"] == "Hello."
+    assert FAKE_KEY not in caplog.text
+
+
+def test_base_url_accepted_then_500_a_body_nested_too_deeply_is_refused(
+        client: TestClient, endpoint: Callable[..., FakeEndpoint]) -> None:
+    """The same finding, the request bodies: JSON nested past what the parser
+    reads is a 400 on connect and on message, and a refused tool call when
+    the model writes it, not a 500."""
+    session_id = open_session(client, "blank_v3")
+    deep = "[" * 200_000 + "]" * 200_000
+
+    def post_deep(route: str) -> Any:
+        return client.post(f"/session/{session_id}/assistant/{route}", content=deep,
+                           headers={"Content-Type": "application/json"})
+
+    refused = post_deep("connect")
+    assert refused.status_code == 400 and refused.json()["reason"] == "invalid_request"
+    assert store.get(session_id).assistant is None
+    assert connect(client, session_id).status_code == 200
+    refused = post_deep("message")
+    assert refused.status_code == 400 and refused.json()["reason"] == "invalid_request"
+
+    fake = endpoint(calls(("preview_operations", '{"operations": ' + deep + "}")), says("Refused."))
+    answer = send(client, session_id, "Nest it.")
+    assert answer.status_code == 200, answer.text
+    (told,) = tool_results(fake.requests[1])
+    assert told["ok"] is False and told["reason"] == "invalid_arguments"
+    assert answer.json()["proposals"] == []

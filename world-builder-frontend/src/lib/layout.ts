@@ -80,10 +80,11 @@ export type Flavor =
 export interface LayoutOptions {
   /** Manual position overrides (from user drag). Pinned: never re-laid out. */
   overrides?: Record<string, { x: number; y: number }>;
-  /** Mental-map cache: positions from the previous layout that should be
-   *  preserved if the same node id appears in this layout (spec 74 §Mental-map
-   *  continuity). Caller passes the cache; layout writes computed positions
-   *  for *new* nodes only. */
+  /** Mental-map cache: positions from the previous layout that are
+   *  preserved when the same node id appears in this layout (spec 74 §Mental-map
+   *  continuity). A node the cache does not hold is placed relative to the
+   *  nodes it does hold, on a spot no other node has (`placeAmongAnchored`).
+   *  With no cached node in the graph the layout is a fresh one. */
   hintPositions?: Record<string, { x: number; y: number }>;
   flavor?: Flavor;
   /** For aggregate flavor: profile id stack order. */
@@ -113,7 +114,6 @@ export function layoutGraph(
 ): LaidOutGraph {
   const flavor = options.flavor ?? "topology";
   const overrides = options.overrides ?? {};
-  const hints = options.hintPositions ?? {};
   if (flavor === "pipeline_aggregate") {
     return layoutAggregateDagre(analyzeNodes, analyzeEdges, options);
   }
@@ -150,16 +150,159 @@ export function layoutGraph(
 
   dagre.layout(g);
 
-  const nodes: Node[] = analyzeNodes.map((n) => {
+  const computed: Positions = {};
+  for (const n of analyzeNodes) {
     const pos = g.node(n.id);
-    const computed = pos
+    computed[n.id] = pos
       ? { x: pos.x - NODE_WIDTH / 2, y: pos.y - NODE_HEIGHT / 2 }
       : { x: 0, y: 0 };
-    const final = overrides[n.id] ?? hints[n.id] ?? computed;
-    return makeNode(n, final, Boolean(overrides[n.id]));
-  });
+  }
+  const placed = placeAmongAnchored(analyzeNodes, validEdges, computed, options);
+  const nodes: Node[] = analyzeNodes.map((n) =>
+    makeNode(n, placed[n.id], Boolean(overrides[n.id])),
+  );
   const edges = makeEdges(validEdges);
   return { nodes, edges };
+}
+
+type Position = { x: number; y: number };
+type Positions = Record<string, Position>;
+
+/** Free space kept around a node when a new one is fitted in beside it.
+ *  Smaller than the gaps of a computed layout at any spacing, so a fresh
+ *  layout is never read as a collision. */
+const FIT_MARGIN_X = 20;
+const FIT_MARGIN_Y = 20;
+
+/**
+ * The positions a layout shows, given the positions it computed and the
+ * positions that are already fixed (spec 74 §Mental-map continuity).
+ *
+ * A node is ANCHORED when the user dragged it (`overrides`) or the mental-map
+ * cache holds it (`hintPositions`); it stays where it is. Every other node is
+ * NEW: a confirmed batch, an undo or an expanded profile brought it in. A new
+ * node must not take its computed position as it stands, because the anchored
+ * nodes sit where an EARLIER layout put them, and the computed spot may be one
+ * of theirs. So the new nodes are placed relative to the rest, one linked
+ * group of new nodes at a time:
+ *
+ *   1. the group moves by the offset of one anchored node, the one it is
+ *      linked to that is nearest in the computed layout, or with no such link
+ *      the nearest anchored node of all;
+ *   2. if a node of the group would then cover another node, the whole group
+ *      steps sideways, nearest free place first.
+ *
+ * So no new node is drawn on another node, and a group keeps the arrangement
+ * the computed layout gave it. With no cached node in the graph the layout is
+ * a fresh one: offsets are zero, and only a node the user pinned can push the
+ * computed positions aside.
+ */
+export function placeAmongAnchored(
+  layoutNodes: { id: string }[],
+  layoutEdges: { source: string; target: string }[],
+  computed: Positions,
+  options: Pick<LayoutOptions, "overrides" | "hintPositions" | "spacingFactor"> = {},
+): Positions {
+  const overrides = options.overrides ?? {};
+  const hints = options.hintPositions ?? {};
+  const at = (id: string): Position => computed[id] ?? { x: 0, y: 0 };
+
+  const placed: Positions = {};
+  const fresh = new Set<string>();
+  let anyHint = false;
+  for (const n of layoutNodes) {
+    const pinned = overrides[n.id] ?? hints[n.id];
+    if (hints[n.id]) anyHint = true;
+    if (pinned) placed[n.id] = pinned;
+    else fresh.add(n.id);
+  }
+  if (fresh.size === 0) return placed;
+
+  const anchored = Object.keys(placed);
+  const anchoredSet = new Set(anchored);
+  const neighbours = new Map<string, string[]>();
+  const link = (a: string, b: string) => {
+    if (!neighbours.has(a)) neighbours.set(a, []);
+    neighbours.get(a)!.push(b);
+  };
+  for (const e of layoutEdges) {
+    if (e.source === e.target) continue;
+    link(e.source, e.target);
+    link(e.target, e.source);
+  }
+
+  // Linked groups of new nodes, in reading order of the computed layout.
+  const readingOrder = (a: string, b: string) =>
+    at(a).y - at(b).y || at(a).x - at(b).x || (a < b ? -1 : a > b ? 1 : 0);
+  const groups: string[][] = [];
+  const grouped = new Set<string>();
+  for (const start of [...fresh].sort(readingOrder)) {
+    if (grouped.has(start)) continue;
+    const group = [start];
+    grouped.add(start);
+    for (let i = 0; i < group.length; i++) {
+      for (const next of neighbours.get(group[i]) ?? []) {
+        if (!fresh.has(next) || grouped.has(next)) continue;
+        grouped.add(next);
+        group.push(next);
+      }
+    }
+    groups.push(group);
+  }
+
+  const distance = (a: string, b: string) =>
+    Math.abs(at(a).x - at(b).x) + Math.abs(at(a).y - at(b).y);
+  /** The anchored node of `candidates(member)` nearest to any member. */
+  const nearestAnchored = (group: string[], candidates: (member: string) => string[]) => {
+    let best: { anchor: string; d: number } | null = null;
+    for (const member of group) {
+      for (const anchor of candidates(member)) {
+        const d = distance(member, anchor);
+        if (best === null || d < best.d) best = { anchor, d };
+      }
+    }
+    return best?.anchor ?? null;
+  };
+
+  const spacing = clampSpacing(options.spacingFactor);
+  const stride = NODE_WIDTH + Math.round(56 * spacing);
+  const taken: Position[] = anchored.map((id) => placed[id]);
+  const isFree = (p: Position) =>
+    taken.every(
+      (q) =>
+        Math.abs(p.x - q.x) >= NODE_WIDTH + FIT_MARGIN_X ||
+        Math.abs(p.y - q.y) >= NODE_HEIGHT + FIT_MARGIN_Y,
+    );
+
+  for (const group of groups) {
+    // --- 1. the offset the group moves by
+    let move: Position = { x: 0, y: 0 };
+    if (anyHint) {
+      const lead =
+        nearestAnchored(group, (m) =>
+          (neighbours.get(m) ?? []).filter((n) => anchoredSet.has(n)),
+        ) ?? nearestAnchored(group, () => anchored);
+      if (lead !== null) {
+        move = { x: placed[lead].x - at(lead).x, y: placed[lead].y - at(lead).y };
+      }
+    }
+    // --- 2. a place of its own
+    const fits = (dx: number) =>
+      group.every((id) => isFree({ x: at(id).x + move.x + dx, y: at(id).y + move.y }));
+    let shift = 0;
+    // A placed node can block two steps on each side for each node of the
+    // group at most, so a free place is found within this many steps.
+    const limit = 2 * group.length * taken.length + 1;
+    for (let step = 1; !fits(shift) && step <= limit; step++) {
+      if (fits(step * stride)) shift = step * stride;
+      else if (fits(-step * stride)) shift = -step * stride;
+    }
+    for (const id of group) {
+      placed[id] = { x: at(id).x + move.x + shift, y: at(id).y + move.y };
+      taken.push(placed[id]);
+    }
+  }
+  return placed;
 }
 
 /** Async ELK-layered layout. Primary engine in the browser. Output is
@@ -193,7 +336,6 @@ async function elkLayoutSingle(
   yOffset = 0,
 ): Promise<LaidOutGraph> {
   const overrides = options.overrides ?? {};
-  const hints = options.hintPositions ?? {};
   const flavor = options.flavor ?? "topology";
 
   const ids = new Set(analyzeNodes.map((n) => n.id));
@@ -230,18 +372,18 @@ async function elkLayoutSingle(
     return layoutGraph(analyzeNodes, analyzeEdges, options);
   }
 
-  const positions: Record<string, { x: number; y: number }> = {};
+  const positions: Positions = {};
+  for (const n of analyzeNodes) positions[n.id] = { x: 0, y: yOffset };
   for (const c of result.children ?? []) {
     if (c.x !== undefined && c.y !== undefined) {
       positions[c.id] = { x: c.x, y: c.y + yOffset };
     }
   }
 
-  const nodes: Node[] = analyzeNodes.map((n) => {
-    const computed = positions[n.id] ?? { x: 0, y: yOffset };
-    const final = overrides[n.id] ?? hints[n.id] ?? computed;
-    return makeNode(n, final, Boolean(overrides[n.id]));
-  });
+  const placed = placeAmongAnchored(analyzeNodes, validEdges, positions, options);
+  const nodes: Node[] = analyzeNodes.map((n) =>
+    makeNode(n, placed[n.id], Boolean(overrides[n.id])),
+  );
   const edges = makeEdges(validEdges);
   return { nodes, edges };
 }
@@ -294,16 +436,19 @@ async function elkLayoutAggregate(
     }
   }
 
+  // The bands are computed without anchors; the whole graph is then placed
+  // among its anchored nodes once, so a band offset is never applied twice.
+  const bandOptions: LayoutOptions = {
+    ...options,
+    flavor: "pipeline",
+    overrides: {},
+    hintPositions: {},
+  };
   const allLaidNodes: Node[] = [];
   let yOffset = 0;
 
   if (supernodes.length > 0) {
-    const sub = await elkLayoutSingle(
-      supernodes,
-      supernodeEdges,
-      { ...options, flavor: "pipeline" },
-      yOffset,
-    );
+    const sub = await elkLayoutSingle(supernodes, supernodeEdges, bandOptions, yOffset);
     allLaidNodes.push(...sub.nodes);
     let groupMaxY = yOffset;
     for (const n of sub.nodes) {
@@ -315,12 +460,7 @@ async function elkLayoutAggregate(
   for (const profileId of expandedBandOrder) {
     const bandNodes = expandedByProfile.get(profileId) ?? [];
     const bandEdges = intra[profileId] ?? [];
-    const sub = await elkLayoutSingle(
-      bandNodes,
-      bandEdges,
-      { ...options, flavor: "pipeline" },
-      yOffset,
-    );
+    const sub = await elkLayoutSingle(bandNodes, bandEdges, bandOptions, yOffset);
     allLaidNodes.push(...sub.nodes);
     let bandMaxY = yOffset;
     for (const n of sub.nodes) {
@@ -332,9 +472,19 @@ async function elkLayoutAggregate(
   const validIds = new Set(analyzeNodes.map((n) => n.id));
   const crossInScope = cross.filter((e) => validIds.has(e.source) && validIds.has(e.target));
   const intraInScope = expandedBandOrder.flatMap((p) => intra[p] ?? []);
-  const allEdges = makeEdges([...supernodeEdges, ...intraInScope, ...crossInScope]);
+  const scopeEdges = [...supernodeEdges, ...intraInScope, ...crossInScope];
+  const allEdges = makeEdges(scopeEdges);
 
-  return { nodes: allLaidNodes, edges: allEdges };
+  const computed: Positions = {};
+  for (const n of allLaidNodes) computed[n.id] = n.position;
+  const placed = placeAmongAnchored(allLaidNodes, scopeEdges, computed, options);
+  const overrides = options.overrides ?? {};
+  const nodes = allLaidNodes.map((n) => ({
+    ...n,
+    position: placed[n.id],
+    data: { ...n.data, manualPlaced: Boolean(overrides[n.id]) },
+  }));
+  return { nodes, edges: allEdges };
 }
 
 function layoutAggregateDagre(
@@ -392,14 +542,19 @@ function layoutAggregateDagre(
     }
   }
 
-  const placed: Record<string, { x: number; y: number }> = {};
+  // The bands are computed without anchors; the whole graph is then placed
+  // among its anchored nodes once, so a band offset is never applied twice.
+  const bandOptions: LayoutOptions = {
+    ...options,
+    flavor: "pipeline",
+    overrides: {},
+    hintPositions: {},
+  };
+  const placed: Positions = {};
   let yOffset = 0;
 
   if (supernodes.length > 0) {
-    const sub = layoutGraph(supernodes, supernodeEdges, {
-      ...options,
-      flavor: "pipeline",
-    });
+    const sub = layoutGraph(supernodes, supernodeEdges, bandOptions);
     let groupMaxY = yOffset;
     for (const sn of sub.nodes) {
       const pos = { x: sn.position.x, y: sn.position.y + yOffset };
@@ -412,10 +567,7 @@ function layoutAggregateDagre(
   for (const profileId of expandedBandOrder) {
     const bandNodes = expandedByProfile.get(profileId) ?? [];
     const bandEdges = intra[profileId] ?? [];
-    const sub = layoutGraph(bandNodes, bandEdges, {
-      ...options,
-      flavor: "pipeline",
-    });
+    const sub = layoutGraph(bandNodes, bandEdges, bandOptions);
     let bandMaxY = yOffset;
     for (const sn of sub.nodes) {
       const pos = { x: sn.position.x, y: sn.position.y + yOffset };
@@ -425,17 +577,15 @@ function layoutAggregateDagre(
     yOffset = bandMaxY + BAND_GAP;
   }
 
-  const overrides = options.overrides ?? {};
-  const hints = options.hintPositions ?? {};
-  const nodes: Node[] = analyzeNodes.map((n) => {
-    const computed = placed[n.id] ?? { x: 0, y: 0 };
-    const final = overrides[n.id] ?? hints[n.id] ?? computed;
-    return makeNode(n, final, Boolean(overrides[n.id]));
-  });
-
   const validIds = new Set(analyzeNodes.map((n) => n.id));
   const validEdges = analyzeEdges.filter(
     (e) => validIds.has(e.source) && validIds.has(e.target),
+  );
+
+  const overrides = options.overrides ?? {};
+  const shown = placeAmongAnchored(analyzeNodes, validEdges, placed, options);
+  const nodes: Node[] = analyzeNodes.map((n) =>
+    makeNode(n, shown[n.id], Boolean(overrides[n.id])),
   );
   return { nodes, edges: makeEdges(validEdges) };
 }

@@ -239,3 +239,31 @@ describe("OperationForm", () => {
     expect(onCancel).toHaveBeenCalled();
   });
 });
+
+// The batch tray (orchestrator decision): "Add to batch" beside Preview.
+describe("OperationForm: Add to batch", () => {
+  it("is not offered without a handler", () => {
+    setup(catalogEntry("create_profile"));
+    expect(screen.queryByTestId("operation-form-add-to-batch")).toBeNull();
+  });
+
+  it("hands over the operation as typed, and does not preview it", async () => {
+    const onAddToBatch = vi.fn();
+    const { onSubmit, user } = setup(catalogEntry("create_profile"), { onAddToBatch });
+    await user.type(screen.getByTestId("arg-pipeline_profile_id"), "profile_x");
+    await user.click(screen.getByTestId("operation-form-add-to-batch"));
+    expect(onAddToBatch).toHaveBeenCalledWith({
+      op: "create_profile",
+      args: { pipeline_profile_id: "profile_x" },
+    });
+    expect(onSubmit).not.toHaveBeenCalled();
+  });
+
+  it("makes the same checks as Preview: a missing required argument queues nothing", async () => {
+    const onAddToBatch = vi.fn();
+    const { user } = setup(catalogEntry("create_profile"), { onAddToBatch });
+    await user.click(screen.getByTestId("operation-form-add-to-batch"));
+    expect(onAddToBatch).not.toHaveBeenCalled();
+    expect(screen.getByTestId("arg-error-pipeline_profile_id")).toHaveTextContent("required");
+  });
+});

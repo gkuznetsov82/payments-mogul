@@ -17,6 +17,10 @@
 //   submitLabel    text of the submit button (default "Preview")
 //   onSubmit       called with `{op, args}`; `args` holds only the arguments
 //                  the user set (an empty input is "not given")
+//   onAddToBatch   optional; renders "Add to batch" beside the submit button.
+//                  Called with the same `{op, args}` instead of `onSubmit`:
+//                  the operation is queued to be previewed with others as
+//                  one batch (components/BatchTray.tsx)
 //   onCancel       optional; renders a Cancel button
 //
 // Input per schema: string -> text; number / integer -> number; boolean ->
@@ -241,6 +245,7 @@ export interface OperationFormProps {
   busy?: boolean;
   submitLabel?: string;
   onSubmit: (call: OperationCall) => void;
+  onAddToBatch?: (call: OperationCall) => void;
   onCancel?: () => void;
 }
 
@@ -252,6 +257,7 @@ export function OperationForm({
   busy = false,
   submitLabel = "Preview",
   onSubmit,
+  onAddToBatch,
   onCancel,
 }: OperationFormProps) {
   const formId = useId();
@@ -279,8 +285,9 @@ export function OperationForm({
     });
   }
 
-  function handleSubmit(e: FormEvent) {
-    e.preventDefault();
+  /** The operation as typed, or null (with the errors shown) when an
+   *  argument is missing or cannot be read. */
+  function readCall(): OperationCall | null {
     const args: Record<string, unknown> = {};
     const nextErrors: Record<string, string> = {};
     for (const name of names) {
@@ -299,8 +306,19 @@ export function OperationForm({
       }
     }
     setErrors(nextErrors);
-    if (Object.keys(nextErrors).length > 0) return;
-    onSubmit({ op: entry.name, args });
+    if (Object.keys(nextErrors).length > 0) return null;
+    return { op: entry.name, args };
+  }
+
+  function handleSubmit(e: FormEvent) {
+    e.preventDefault();
+    const call = readCall();
+    if (call) onSubmit(call);
+  }
+
+  function handleAddToBatch() {
+    const call = readCall();
+    if (call) onAddToBatch?.(call);
   }
 
   return (
@@ -565,6 +583,16 @@ export function OperationForm({
         <button type="submit" data-testid="operation-form-submit" disabled={busy}>
           {busy ? "Previewing…" : submitLabel}
         </button>
+        {onAddToBatch && (
+          <button
+            type="button"
+            data-testid="operation-form-add-to-batch"
+            title="Queue this operation, to preview it with others as one batch"
+            onClick={handleAddToBatch}
+          >
+            Add to batch
+          </button>
+        )}
         {onCancel && (
           <button type="button" data-testid="operation-form-cancel" onClick={onCancel}>
             Cancel

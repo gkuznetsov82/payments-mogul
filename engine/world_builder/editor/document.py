@@ -43,12 +43,59 @@ def in_use(kind: str, entity_id: Any) -> OperationError:
                           details={"kind": kind, "id": entity_id})
 
 
+def wrong_type(path: str, expected: type, found: Any) -> OperationError:
+    """The refusal of an operation that would write into a place of the draft
+    that holds something of another type (a scalar or a list where a mapping
+    belongs). An operation never overwrites what is there."""
+    word = "mapping" if expected is dict else "list"
+    return OperationError(
+        "not_allowed",
+        f"{path} is not a {word} in the draft; an operation writes into a {word} there and does "
+        "not overwrite what the draft holds. Correct that part of the YAML text first",
+        details={"path": path, "expected": word, "found": type(found).__name__})
+
+
+def child(parent: dict[str, Any], key: str, *, path: str, kind: type = dict, create: bool = False) -> Any:
+    """The mapping or list at `parent[key]`.
+
+    A reader (`create` unset) gets an empty one when the key is absent or
+    holds another type. A writer (`create` set) gets the one in the draft,
+    created empty when the key is absent or null, and is refused with
+    `wrong_type` when the draft holds another type there.
+    """
+    value = parent.get(key)
+    if isinstance(value, kind):
+        return value
+    if not create:
+        return kind()
+    if value is not None:
+        raise wrong_type(path, kind, value)
+    value = kind()
+    parent[key] = value
+    return value
+
+
 def section(doc: dict[str, Any], key: str, *, create: bool = False, kind: type = dict) -> Any:
-    """A top-level section; created empty when `create` is set."""
+    """A top-level section. A reader gets None when the section is absent or
+    is not a `kind`; with `create` it is created empty when absent, and the
+    operation is refused when the draft holds another type there."""
     value = doc.get(key)
-    if value is None and create:
-        value = kind()
-        doc[key] = value
+    if isinstance(value, kind):
+        return value
+    if not create:
+        return None
+    return child(doc, key, path=key, kind=kind, create=True)
+
+
+def require_id(value: Any, what: str, *, argument: Optional[str] = None) -> str:
+    """The id of an entity an operation creates: a string an author can
+    address, so not empty and not only whitespace (spec 97 §Operation catalog:
+    a created entity requires a stable id). `what` names the operation and the
+    argument, as in `"create_pop: pop_id"`."""
+    if not isinstance(value, str) or not value.strip():
+        raise OperationError(
+            "invalid_argument", f"{what} must not be empty",
+            details={"argument": argument or what.rsplit(": ", 1)[-1]})
     return value
 
 
@@ -82,35 +129,16 @@ def require_any(args: dict[str, Any], names: Any, op: str) -> None:
 
 
 def world(doc: dict[str, Any], *, create: bool = False) -> dict[str, Any]:
-    w = doc.get("world")
-    if not isinstance(w, dict):
-        if not create:
-            return {}
-        w = {}
-        doc["world"] = w
-    return w
+    return child(doc, "world", path="world", create=create)
 
 
 def vendors(doc: dict[str, Any], *, create: bool = False) -> list[dict[str, Any]]:
-    w = world(doc, create=create)
-    v = w.get("vendor_agents")
-    if not isinstance(v, list):
-        if not create:
-            return []
-        v = []
-        w["vendor_agents"] = v
-    return v
+    return child(world(doc, create=create), "vendor_agents", path="world.vendor_agents",
+                 kind=list, create=create)
 
 
 def pops(doc: dict[str, Any], *, create: bool = False) -> list[dict[str, Any]]:
-    w = world(doc, create=create)
-    p = w.get("pops")
-    if not isinstance(p, list):
-        if not create:
-            return []
-        p = []
-        w["pops"] = p
-    return p
+    return child(world(doc, create=create), "pops", path="world.pops", kind=list, create=create)
 
 
 def find_vendor(doc: dict[str, Any], vendor_id: str) -> Optional[dict[str, Any]]:
@@ -125,13 +153,8 @@ def require_vendor(doc: dict[str, Any], vendor_id: str) -> dict[str, Any]:
 
 
 def products_of(vendor: dict[str, Any], *, create: bool = False) -> list[dict[str, Any]]:
-    p = vendor.get("products")
-    if not isinstance(p, list):
-        if not create:
-            return []
-        p = []
-        vendor["products"] = p
-    return p
+    return child(vendor, "products", path=f"world.vendor_agents[{vendor.get('vendor_id')}].products",
+                 kind=list, create=create)
 
 
 def iter_products(doc: dict[str, Any]) -> Iterator[tuple[dict[str, Any], dict[str, Any]]]:
@@ -208,36 +231,22 @@ def require_unused_pop_id(doc: dict[str, Any], pop_id: str) -> None:
 
 def bindings(product: dict[str, Any], *, create: bool = False) -> dict[str, Any]:
     """`pipeline_role_bindings` of a product."""
-    b = product.get("pipeline_role_bindings")
-    if not isinstance(b, dict):
-        if not create:
-            return {}
-        b = {}
-        product["pipeline_role_bindings"] = b
-    return b
+    return child(product, "pipeline_role_bindings", path=_bindings_path(product), create=create)
+
+
+def _bindings_path(product: dict[str, Any]) -> str:
+    return f"product '{product.get('product_id')}' pipeline_role_bindings"
 
 
 def entity_roles(product: dict[str, Any], *, create: bool = False) -> dict[str, Any]:
-    b = bindings(product, create=create)
-    roles = b.get("entity_roles")
-    if not isinstance(roles, dict):
-        if not create:
-            return {}
-        roles = {}
-        b["entity_roles"] = roles
-    return roles
+    return child(bindings(product, create=create), "entity_roles",
+                 path=f"{_bindings_path(product)}.entity_roles", create=create)
 
 
 def container_openings(product: dict[str, Any], *, create: bool = False) -> list[dict[str, Any]]:
     """`pipeline_role_bindings.value_container_balances` of a product."""
-    b = bindings(product, create=create)
-    rows = b.get("value_container_balances")
-    if not isinstance(rows, list):
-        if not create:
-            return []
-        rows = []
-        b["value_container_balances"] = rows
-    return rows
+    return child(bindings(product, create=create), "value_container_balances",
+                 path=f"{_bindings_path(product)}.value_container_balances", kind=list, create=create)
 
 
 def resolve_role_product(
@@ -268,14 +277,15 @@ def profiles(doc: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def require_pipeline(doc: dict[str, Any]) -> dict[str, Any]:
-    p = pipeline(doc)
-    if p is None:
+    """The pipeline section, for an operation that writes into it; its
+    `pipeline_profiles` list is there afterwards."""
+    if doc.get("pipeline") is None:
         raise OperationError(
             "missing_companion",
             "the document has no pipeline section; add it first with create_pipeline",
             details={"companion": "create_pipeline"})
-    if not isinstance(p.get("pipeline_profiles"), list):
-        p["pipeline_profiles"] = []
+    p = child(doc, "pipeline", path="pipeline", create=True)
+    child(p, "pipeline_profiles", path="pipeline.pipeline_profiles", kind=list, create=True)
     return p
 
 
@@ -293,13 +303,9 @@ def require_profile(doc: dict[str, Any], profile_id: str) -> dict[str, Any]:
 
 def profile_list(profile: dict[str, Any], key: str, *, create: bool = False) -> list[Any]:
     """One rule list of a profile (`transaction_intents`, `posting_rules`, ...)."""
-    rows = profile.get(key)
-    if not isinstance(rows, list):
-        if not create:
-            return []
-        rows = []
-        profile[key] = rows
-    return rows
+    return child(
+        profile, key, kind=list, create=create,
+        path=f"pipeline.pipeline_profiles[{profile.get('pipeline_profile_id')}].{key}")
 
 
 def iter_fees(profile: dict[str, Any]) -> Iterator[tuple[dict[str, Any], dict[str, Any]]]:
@@ -380,44 +386,85 @@ def money_amount(value: Any) -> float:
     return float(value)
 
 
-def _doc_uses_money_objects(doc: dict[str, Any]) -> bool:
-    """Whether the document authors Pop money fields as money objects."""
+#: Where each money-typed Pop field is authored on a `world.pops[]` entry:
+#: on the Pop itself (None), in its `own_funds` mapping, or in the entries of
+#: one of its lists. `money_value` reads the sibling values of a field here.
+_POP_MONEY_FIELD_HOME: dict[str, Optional[str]] = {
+    "daily_transact_amount": None,
+    "opening_amount": "own_funds",
+    "daily_income": "own_funds",
+    "load_target_amount": "product_links",
+    "opening_balance": "product_links",
+    "avg_ticket": "spending_needs",
+}
+
+
+def _pop_money_values(doc: dict[str, Any], field: str) -> Iterator[Any]:
+    """Every authored value of one money-typed Pop field, over all Pops."""
+    home = _POP_MONEY_FIELD_HOME[field]
     for pop in pops(doc):
         if not isinstance(pop, dict):
             continue
-        candidates: list[Any] = [pop.get("daily_transact_amount")]
-        own = pop.get("own_funds")
-        if isinstance(own, dict):
-            candidates += [own.get("opening_amount"), own.get("daily_income")]
-        for link in pop.get("product_links") or []:
-            if isinstance(link, dict):
-                candidates += [link.get("load_target_amount"), link.get("opening_balance")]
-        for need in pop.get("spending_needs") or []:
-            if isinstance(need, dict):
-                candidates.append(need.get("avg_ticket"))
-        if any(isinstance(c, dict) for c in candidates):
-            return True
-    return False
+        if home is None:
+            holders: list[Any] = [pop]
+        else:
+            held = pop.get(home)
+            holders = held if isinstance(held, list) else [held]
+        for holder in holders:
+            if isinstance(holder, dict) and holder.get(field) is not None:
+                yield holder[field]
 
 
-def money_value(doc: dict[str, Any], value: Any, existing: Any = None) -> Any:
+def _money_object_form(doc: dict[str, Any], field: str, existing: Any) -> Optional[bool]:
+    """Whether `field` is written as a money object (True), as a scalar
+    (False), or as the caller gave it (None)."""
+    if existing is not None:
+        return isinstance(existing, dict)
+    objects = scalars = 0
+    for value in _pop_money_values(doc, field):
+        if isinstance(value, dict):
+            objects += 1
+        else:
+            scalars += 1
+    if objects != scalars:
+        return objects > scalars
+    money = doc.get("money")
+    if isinstance(money, dict):
+        flag = money.get("enforce_money_object")
+        if isinstance(flag, bool):
+            return flag
+        from engine.config.models import MoneyConfig
+        return bool(MoneyConfig.model_fields["enforce_money_object"].default)
+    return None
+
+
+def money_value(doc: dict[str, Any], value: Any, existing: Any = None, *, field: str) -> Any:
     """A money-typed Pop field in the form the document already uses (spec 97
-    §Operation catalog): the form of the value being replaced when there is
-    one, else the form other Pop money fields of the document use. A money
-    object the caller gives is kept as given when the document uses objects.
+    §Operation catalog). `field` is the chapter-40 name of the field written
+    (`daily_transact_amount`, `opening_amount`, `daily_income`,
+    `load_target_amount`, `opening_balance`, `avg_ticket`). The form is, in
+    this order:
+
+    - the form of the value being replaced, when there is one;
+    - the form the other values of the same field use in the document (the
+      more common one when they differ);
+    - `money.enforce_money_object`, when the document has a money section;
+    - the form the caller gave.
+
+    A scalar the caller gives is in `money.default_currency`: written as an
+    object it takes that currency, never the currency of the value it
+    replaces. A money object in another currency is never written as a
+    scalar, which would change its meaning; the loader reports the mismatch.
     """
     if value is None:
         return None
-    use_object = isinstance(existing, dict) if existing is not None else _doc_uses_money_objects(doc)
+    use_object = _money_object_form(doc, field, existing)
+    default = default_currency(doc)
     if isinstance(value, dict):
-        if use_object or default_currency(doc) is None:
-            return {"amount": value.get("amount"), "currency": value.get("currency")}
-        if value.get("currency") == default_currency(doc):
-            return value.get("amount")
-        return {"amount": value.get("amount"), "currency": value.get("currency")}
-    if use_object:
-        currency = (existing or {}).get("currency") if isinstance(existing, dict) else None
-        currency = currency or default_currency(doc)
-        if currency is not None:
-            return {"amount": value, "currency": currency}
+        given = {"amount": value.get("amount"), "currency": value.get("currency")}
+        if use_object is False and default is not None and given["currency"] == default:
+            return given["amount"]
+        return given
+    if use_object and default is not None:
+        return {"amount": value, "currency": default}
     return value

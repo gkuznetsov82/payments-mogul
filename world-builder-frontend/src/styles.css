@@ -429,8 +429,14 @@ body {
   color: var(--wb-accent);
 }
 
+/* The scope strip holds one button per profile. It wraps onto further rows
+   and may shrink inside the toolbar, so every scope stays reachable at any
+   window width (spec 74 §Pipeline scope UX). */
 .wb-scope-control {
   display: inline-flex;
+  flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
   align-items: center;
   gap: 4px;
   background: var(--wb-bg);
@@ -683,6 +689,26 @@ body {
   font-size: 11px;
 }
 .wb-banner .wb-diag-codes { flex-basis: 100%; }
+
+/* Batch tray: the operations queued to be previewed as one batch */
+.wb-batch-items {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.wb-batch-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--wb-border);
+  background: var(--wb-bg);
+  padding: 2px 6px;
+}
+.wb-batch-op { font-weight: 600; }
+.wb-banner button.wb-btn-primary { border-color: var(--wb-accent); color: var(--wb-accent); font-weight: 600; }
 
 /* Extension slots in the side panes */
 .wb-slot { display: flex; flex-direction: column; flex-shrink: 0; }

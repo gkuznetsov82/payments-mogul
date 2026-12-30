@@ -105,9 +105,8 @@ def _taken(kind: str, entity_id: Any, *codes: str, **details: Any) -> OperationE
 
 
 def _require_id(op: str, name: str, value: Any) -> None:
-    """A new entity takes a stable id: not an empty string."""
-    if not isinstance(value, str) or not value.strip():
-        raise _refuse("invalid_argument", f"{op}: {name} must not be empty", argument=name)
+    """A new entity takes a stable id: not an empty or whitespace-only string."""
+    d.require_id(value, f"{op}: {name}", argument=name)
 
 
 def _only_known(op: str, given: dict[str, Any], known: Iterable[str], where: str) -> None:
@@ -272,6 +271,9 @@ def _policy(description: str) -> dict[str, Any]:
     return enum(VALUE_DATE_POLICIES, description)
 
 
+# A nested object whose keys chapter 40 fixes declares `additionalProperties:
+# False`: the registry then refuses a misnamed key instead of writing a key the
+# loader would ignore.
 _CLAIM_END = {
     "type": "object",
     "properties": {
@@ -279,6 +281,7 @@ _CLAIM_END = {
         "claim_ref": described(STRING, "The owning product's reference for its claim at that custodian"),
     },
     "required": ["custodian_role", "claim_ref"],
+    "additionalProperties": False,
 }
 
 _COUNT_COST = {
@@ -288,6 +291,7 @@ _COUNT_COST = {
         "currency": described(STRING, "ISO 4217 alpha-3 code"),
     },
     "required": ["amount", "currency"],
+    "additionalProperties": False,
 }
 
 _AMOUNT = {
@@ -295,7 +299,8 @@ _AMOUNT = {
         {"type": "number"},
         {"type": "object",
          "properties": {"amount": {"type": "number"}, "currency": {"type": "string"}},
-         "required": ["amount"]},
+         "required": ["amount"],
+         "additionalProperties": False},
     ],
 }
 
@@ -417,6 +422,7 @@ _DESTINATION_ITEM = {
     "type": "object",
     "properties": {**_DESTINATION_KEY, **_DESTINATION_FIELDS},
     "required": ["destination_role", "outgoing_intent_id"],
+    "additionalProperties": False,
 }
 
 _DESTINATION_CODES = (
@@ -432,6 +438,10 @@ def _check_destination(
 ) -> None:
     """What spec 97 says a destination operation refuses."""
     outgoing = leg.get("outgoing_intent_id")
+    if reserved:
+        # The id an intent is relabelled into is an intent id: add_intent takes
+        # no empty one, so none could ever receive it.
+        _require_id(op, "outgoing_intent_id", outgoing)
     if reserved and outgoing in RESERVED_INTENT_IDS:
         raise _refuse(
             "reserved_id",
@@ -1125,6 +1135,7 @@ _STEP_ITEM = {
     "type": "object",
     "properties": _STEP_FIELDS,
     "required": ["event_type", "date_policy", "text"],
+    "additionalProperties": False,
 }
 
 _STEP_CODES = (
@@ -1210,9 +1221,29 @@ def _penalty_ids(profile: dict[str, Any]) -> set[str]:
     return ids
 
 
-def _require_unused_contract_id(profile: dict[str, Any], kind: str, entity_id: str) -> None:
+def _intent_id_use(doc: dict[str, Any], entity_id: str) -> Optional[tuple[str, Any]]:
+    """Where an id is known as an intent: `(field, pipeline_profile_id)` of the
+    first profile that declares it as an `intent_id`, else of the first that
+    relabels into it as an `outgoing_intent_id`. The loader reads both, of
+    every profile, as triggers."""
+    intents = [(profile, intent) for profile in d.profiles(doc) if isinstance(profile, dict)
+               for intent in d.profile_list(profile, "transaction_intents") if isinstance(intent, dict)]
+    for profile, intent in intents:
+        if intent.get("intent_id") == entity_id:
+            return "intent_id", _pid(profile)
+    for profile, intent in intents:
+        for leg in intent.get("destinations") or []:
+            if isinstance(leg, dict) and leg.get("outgoing_intent_id") == entity_id:
+                return "outgoing_intent_id", _pid(profile)
+    return None
+
+
+def _require_unused_contract_id(doc: dict[str, Any], profile: dict[str, Any], kind: str, entity_id: str) -> None:
     """A fee id and a demand id share one space in a profile, with the
-    penalty fee ids its non-payment steps issue."""
+    penalty fee ids its non-payment steps issue. A trigger names a fee, a
+    demand or an intent by id alone, so the id of a new contract is also not
+    an intent id or an outgoing intent id of any profile: a trigger that names
+    that intent would otherwise read as naming the contract too."""
     taken = _contract_ids(profile).get(entity_id)
     if taken is not None:
         raise _taken(kind, entity_id, pipeline_profile_id=_pid(profile), used_by=taken)
@@ -1220,6 +1251,16 @@ def _require_unused_contract_id(profile: dict[str, Any], kind: str, entity_id: s
         raise _taken(
             kind, entity_id, "E_NON_PAYMENT_PENALTY_ID_INVALID",
             pipeline_profile_id=_pid(profile), used_by="penalty_fee_id")
+    intent = _intent_id_use(doc, entity_id)
+    if intent is not None:
+        field_name, profile_id = intent
+        raise _refuse(
+            "id_in_use",
+            f"{kind} id '{entity_id}' is already an {field_name} of profile '{profile_id}'; a "
+            "trigger names a fee, a settlement demand or an intent by id alone, so one id is "
+            "not both",
+            kind=kind, id=entity_id, pipeline_profile_id=_pid(profile), used_by=field_name,
+            used_in_profile=profile_id)
 
 
 def _check_penalty_ids(profile: dict[str, Any], steps: Iterable[Any]) -> None:
@@ -1407,7 +1448,7 @@ def add_fee(ctx: OpContext, args: dict[str, Any]) -> None:
     profile = _profile(ctx, args)
     sequence = _sequence(profile, "fee_sequences", args["sequence_id"], "add_fee_sequence")
     _require_id(op, "fee_id", args["fee_id"])
-    _require_unused_contract_id(profile, "fee", args["fee_id"])
+    _require_unused_contract_id(ctx.doc, profile, "fee", args["fee_id"])
     fee = _ordered(args, _FEE_ORDER)
     _require_driver(op, fee, "E_FEE_DRIVER_MISSING")
     for policy_field, offset_field in _FEE_DATES:
@@ -1558,7 +1599,7 @@ def add_settlement_demand(ctx: OpContext, args: dict[str, Any]) -> None:
     sequence = _sequence(
         profile, "settlement_demand_sequences", args["sequence_id"], "add_settlement_demand_sequence")
     _require_id(op, "settlement_demand_id", args["settlement_demand_id"])
-    _require_unused_contract_id(profile, "settlement demand", args["settlement_demand_id"])
+    _require_unused_contract_id(ctx.doc, profile, "settlement demand", args["settlement_demand_id"])
     demand = _ordered(args, _DEMAND_ORDER)
     _require_driver(op, demand, "E_SETTLEMENT_DEMAND_DRIVER_MISSING")
     for policy_field, offset_field in _DEMAND_DATES:

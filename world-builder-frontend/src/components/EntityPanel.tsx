@@ -34,9 +34,10 @@
 //   onSelectNode     optional. (nodeId) => void. With it, a row that names a
 //                    graph node (`rows[].node_id`) is a link that selects it.
 //
-// When the route refuses (404: no such entity in the draft; 501: a service
-// without inspect; 409 or anything else) the pane falls back to the fields of
-// the analysis node, read-only, and says why.
+// When the route does not answer labeled fields (404 `node_not_found`: the
+// draft has no such entity; 409 `document_unparsed`: the draft is not a YAML
+// mapping; a network failure; an answer that is not the contract) the pane
+// falls back to the fields of the analysis node, read-only, and says why.
 //
 // Every field element carries the document path of its field as `data-path`.
 // That is how a selected diagnostic opens its field (lib/fieldFocus.ts,
@@ -321,7 +322,6 @@ interface Failure {
 }
 
 function failureText(failure: Failure): string {
-  if (failure.status === 501) return "This service does not answer labeled fields yet.";
   if (failure.status === 404) return "The draft has no labeled fields for this selection.";
   return `Labeled fields could not be read: ${failure.message}`;
 }
@@ -533,12 +533,19 @@ export function EntityPanel({
                   {reading.error}
                 </span>
               )}
-              {field.help && <span className="wb-entity-help">{field.help}</span>}
             </>
           ) : (
             <FieldValue field={field} />
           )}
         </div>
+        {/* Always in the flow, focused or not: a line that came and went with
+            the focus moved everything under it between the press and the
+            release of a click, and the click was lost. */}
+        {editable && field.help && (
+          <span className="wb-entity-help" data-testid="entity-field-help">
+            {field.help}
+          </span>
+        )}
       </div>
     );
   };

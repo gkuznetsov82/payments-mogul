@@ -16,6 +16,7 @@ in-app assistant call, so all three see the same sessions and the same rules.
 from __future__ import annotations
 
 import copy
+import logging
 import secrets
 import threading
 import uuid
@@ -24,7 +25,8 @@ from typing import Any, Optional
 
 import yaml
 
-from engine.world_builder.analyze import analyze_yaml_string
+from engine.world_builder.analyze import AnalysisReport, analyze_yaml_string
+from engine.world_builder.editor import diagnostic_targets
 from engine.world_builder.editor import drafts as drafts_store
 from engine.world_builder.editor import registry
 from engine.world_builder.editor.diff import diff_documents, diff_graphs
@@ -32,7 +34,9 @@ from engine.world_builder.editor.document import dump_yaml, parse_yaml
 from engine.world_builder.editor.errors import EditorError, OperationError
 from engine.world_builder.editor.templates import TEMPLATE_NAMES, template_yaml
 from engine.world_builder.normalize import normalize_yaml_string
-from engine.world_builder.validation import validate_yaml_string
+from engine.world_builder.validation import Diagnostic, ValidationReport, validate_yaml_string
+
+logger = logging.getLogger(__name__)
 
 #: Previews a session keeps before the oldest is dropped.
 MAX_PENDING_PREVIEWS = 16
@@ -42,17 +46,95 @@ MAX_UNDO_DEPTH = 200
 EMPTY_DOCUMENT_TEXT = "{}\n"
 
 
-def _evaluate(yaml_text: str) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Validation and analysis of a draft text, as plain dicts."""
-    return validate_yaml_string(yaml_text).to_dict(), analyze_yaml_string(yaml_text).to_dict()
+_UNPARSED = object()
+
+
+def _evaluate(yaml_text: str, doc: Any = _UNPARSED) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Validation and analysis of a draft text, as plain dicts.
+
+    It always answers (spec 97 §Document model: a draft that fails hard
+    validation stays open, and the graph shows the parseable structure). The
+    validation is the loader's. When the viewer's analysis cannot read a
+    structurally wrong document, the analysis is an empty graph that carries
+    the validation diagnostics and says so in `analysis_error`.
+
+    `doc` is the parsed draft when the caller already holds it. The
+    diagnostics that name a location by index get their graph and form
+    targets from it (`diagnostic_targets.enrich`).
+    """
+    try:
+        validation = validate_yaml_string(yaml_text).to_dict()
+    except Exception as exc:  # noqa: BLE001 - the draft opens whatever happens here
+        refusal = _yaml_refusal(yaml_text)
+        if refusal is None:
+            _log_failure("validation", exc)
+        # A text the YAML constructor refuses is a text that does not parse.
+        # Anything else has no stable code of its own (as a schema error
+        # without one, in `validate_yaml_string`).
+        validation = ValidationReport(valid=False, errors=[Diagnostic(
+            code="E_YAML_PARSE" if refusal is not None else "E_CONFIG_INVALID",
+            message=refusal if refusal is not None else (
+                f"The document could not be validated ({type(exc).__name__}: {exc})."),
+        )]).to_dict()
+    try:
+        analysis = analyze_yaml_string(yaml_text).to_dict()
+    except Exception as exc:  # noqa: BLE001
+        analysis = AnalysisReport(valid=bool(validation.get("valid"))).to_dict()
+        analysis["errors"] = copy.deepcopy(validation.get("errors") or [])
+        analysis["warnings"] = copy.deepcopy(validation.get("warnings") or [])
+        if _yaml_refusal(yaml_text) is None:
+            _log_failure("analysis", exc)
+            analysis["analysis_error"] = (
+                f"The graph could not be built for this document ({type(exc).__name__}: {exc}). "
+                "Its structure is not one the analysis can read; the validation diagnostics "
+                "say what is wrong. The draft is open and its text can be corrected."
+            )
+    if doc is _UNPARSED:
+        doc = _parse(yaml_text)
+    diagnostic_targets.enrich(validation, analysis, doc)
+    return validation, analysis
+
+
+def _yaml_refusal(yaml_text: str) -> Optional[str]:
+    """Why the YAML constructor refuses the text with something other than a
+    `yaml.YAMLError` (an integer too long to convert, say), else None."""
+    try:
+        parse_yaml(yaml_text)
+    except yaml.YAMLError:
+        return None
+    except Exception as exc:  # noqa: BLE001
+        return f"{type(exc).__name__}: {exc}"
+    return None
+
+
+def _log_failure(what: str, exc: Exception) -> None:
+    logger.warning("%s failed on a draft (%s: %s); the draft stays open", what,
+                   type(exc).__name__, exc)
+    logger.debug("%s failure", what, exc_info=exc)
 
 
 def _parse(yaml_text: str) -> Optional[dict[str, Any]]:
+    """The parsed draft, or None when the text has no parsed mapping."""
     try:
         parsed = parse_yaml(yaml_text)
-    except yaml.YAMLError:
+    except Exception:  # noqa: BLE001 - yaml.YAMLError, or the constructor's own ValueError
         return None
     return parsed if isinstance(parsed, dict) else None
+
+
+def _require_text(name: str, value: Optional[str]) -> None:
+    """A label or a document text must be Unicode text: a lone surrogate
+    cannot be written to a draft file or returned in a response."""
+    if value is None:
+        return
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        around = value[max(0, exc.start - 20):exc.start + 20]
+        raise EditorError(
+            400, "invalid_text",
+            f"{name} is not valid Unicode text: it holds a lone surrogate at character "
+            f"{exc.start} ({around!a})")
 
 
 @dataclass
@@ -89,8 +171,8 @@ class EditorSession:
     origin: str = "api"
     source: dict[str, Any] = field(default_factory=dict)
     revision: int = 0
-    #: The text last saved as a draft, exported, or opened. The draft is
-    #: dirty while its text differs from it.
+    #: The text last saved as a draft, or opened. The draft is dirty while
+    #: its text differs from it. An export is not a save and leaves it alone.
     saved_text: Optional[str] = None
     draft_id: Optional[str] = None
     undo: list[dict[str, Any]] = field(default_factory=list)
@@ -106,7 +188,9 @@ class EditorSession:
 
     @property
     def dirty(self) -> bool:
-        """Changes that are neither saved as a draft nor exported."""
+        """Changes that are not saved as a draft. A saved draft is not an
+        export and an export is not a save (spec 97 §Document model): after an
+        export the draft stays dirty until it is saved or discarded."""
         return self.saved_text != self.yaml_text
 
     @property
@@ -119,7 +203,7 @@ class EditorSession:
         self.yaml_text = yaml_text
         self.doc = doc
         if validation is None or analysis is None:
-            validation, analysis = _evaluate(yaml_text)
+            validation, analysis = _evaluate(yaml_text, doc)
         self.validation = validation
         self.analysis = analysis
 
@@ -139,8 +223,8 @@ class EditorSession:
             "exportable": self.valid,
             "undo_depth": len(self.undo),
             "redo_depth": len(self.redo),
-            "undo_label": self.undo[-1]["label"] if self.undo else None,
-            "redo_label": self.redo[-1]["label"] if self.redo else None,
+            "undo_label": self.undo[-1].get("label") if self.undo else None,
+            "redo_label": self.redo[-1].get("label") if self.redo else None,
             "document": {
                 "yaml_text": self.yaml_text,
                 "parses": self.doc is not None,
@@ -164,12 +248,19 @@ class EditorSession:
                 session_id=self.session_id)
         try:
             ctx = registry.run_batch(self.doc, operations)
+            text = dump_yaml(ctx.doc)
+            diff = diff_documents(self.doc, ctx.doc)
         except OperationError as exc:
             raise EditorError(
                 422, "operation_refused", exc.message,
                 session_id=self.session_id, refusal=exc.to_dict())
-        text = dump_yaml(ctx.doc)
-        validation, analysis = _evaluate(text)
+        except RecursionError:
+            raise EditorError(
+                409, "document_too_deep",
+                "the draft is nested too deeply for an operation to be applied to it; "
+                "open the corrected text as a new session",
+                session_id=self.session_id)
+        validation, analysis = _evaluate(text, ctx.doc)
         preview_id = "prev_" + uuid.uuid4().hex[:12]
         body = {
             "ok": True,
@@ -187,7 +278,7 @@ class EditorSession:
             "valid": bool(validation.get("valid")),
             "validation": validation,
             "analysis": analysis,
-            "diff": diff_documents(self.doc, ctx.doc),
+            "diff": diff,
             "graph_diff": diff_graphs(self.analysis, analysis),
         }
         self.previews[preview_id] = Preview(
@@ -258,36 +349,46 @@ class EditorSession:
         if not self.undo:
             raise EditorError(409, "nothing_to_undo", "there is no applied batch to undo",
                               session_id=self.session_id)
-        entry = self.undo.pop()
-        self.redo.append({"yaml_text": self.yaml_text, "label": entry["label"],
-                          "operations": entry.get("operations", [])})
+        entry = self.undo[-1]
+        previous = self.yaml_text
+        # Restored before the stacks move, so a failure leaves both as they were.
         self._restore(entry["yaml_text"])
+        self.undo.pop()
+        self.redo.append({"yaml_text": previous, "label": entry.get("label"),
+                          "operations": entry.get("operations", [])})
         return self.state()
 
     def redo_last(self) -> dict[str, Any]:
         if not self.redo:
             raise EditorError(409, "nothing_to_redo", "there is no undone batch to redo",
                               session_id=self.session_id)
-        entry = self.redo.pop()
-        self.undo.append({"yaml_text": self.yaml_text, "label": entry["label"],
-                          "operations": entry.get("operations", [])})
+        entry = self.redo[-1]
+        previous = self.yaml_text
         self._restore(entry["yaml_text"])
+        self.redo.pop()
+        self.undo.append({"yaml_text": previous, "label": entry.get("label"),
+                          "operations": entry.get("operations", [])})
         return self.state()
 
     def _restore(self, yaml_text: str) -> None:
-        self._set_document(yaml_text, _parse(yaml_text))
+        doc = _parse(yaml_text)
+        validation, analysis = _evaluate(yaml_text, doc)
+        self._set_document(yaml_text, doc, validation, analysis)
         self.revision += 1
 
     # ------------------------------------------------------------ save/export
 
     def save(self, *, label: Optional[str] = None, include_history: bool = True,
              autosave: bool = False) -> dict[str, Any]:
-        """Write the current draft, valid or not, to the local drafts directory."""
-        if label:
-            self.label = label
+        """Write the current draft, valid or not, to the local drafts directory.
+
+        A write that fails is `EditorError(500, "draft_write_failed")` naming
+        the directory, and changes nothing: the session keeps its label, its
+        draft id and its dirty flag."""
+        _require_text("label", label)
         entry = drafts_store.write_draft(
             draft_id=None if autosave else self.draft_id,
-            label=self.label,
+            label=label or self.label,
             yaml_text=self.yaml_text,
             valid=self.valid,
             error_codes=[e.get("code") for e in self.validation.get("errors", [])],
@@ -296,12 +397,17 @@ class EditorSession:
             autosave=autosave,
         )
         if not autosave:
+            # Committed only now that the file is written. An autosave draft
+            # is a copy: it renames nothing and the session stays dirty.
+            if label:
+                self.label = label
             self.draft_id = entry["draft_id"]
             self.saved_text = self.yaml_text
         return {"ok": True, "session_id": self.session_id, "dirty": self.dirty, **entry}
 
     def export(self) -> dict[str, Any]:
-        """Normalized YAML, refused while validation has any hard error."""
+        """Normalized YAML, refused while validation has any hard error. The
+        dirty flag is unchanged: closing still asks, shutdown still autosaves."""
         validation = validate_yaml_string(self.yaml_text).to_dict()
         if not validation.get("valid"):
             raise EditorError(
@@ -314,7 +420,6 @@ class EditorSession:
             raise EditorError(
                 409, "export_refused", "the normalized document does not load",
                 session_id=self.session_id, errors=[d.to_dict() for d in report.errors])
-        self.saved_text = self.yaml_text
         return {
             "ok": True,
             "session_id": self.session_id,
@@ -352,6 +457,8 @@ class SessionStore:
         if len(given) > 1:
             raise EditorError(400, "ambiguous_source",
                               f"give one of yaml_text, template, draft_id; got {given}")
+        _require_text("yaml_text", yaml_text)
+        _require_text("label", label)
         undo: list[dict[str, Any]] = []
         redo: list[dict[str, Any]] = []
         if draft_id is not None:
@@ -359,8 +466,15 @@ class SessionStore:
             text = record["yaml_text"]
             source = {"kind": "draft", "draft_id": draft_id}
             label = label or record.get("label") or draft_id
-            undo = [e for e in record.get("undo") or [] if isinstance(e, dict) and "yaml_text" in e]
-            redo = [e for e in record.get("redo") or [] if isinstance(e, dict) and "yaml_text" in e]
+            undo, redo = record["undo"], record["redo"]
+            dropped = record["dropped_history"]
+            if dropped["undo"] or dropped["redo"]:
+                # The file held history entries that cannot be restored.
+                source["dropped_history"] = dict(dropped)
+                source["note"] = (
+                    "malformed history of the saved draft was dropped "
+                    f"(undo entries: {dropped['undo']}, redo entries: {dropped['redo']}); "
+                    "the document itself is as saved")
         elif template is not None:
             text = template_yaml(template)
             source = {"kind": "template", "template": template}
@@ -371,10 +485,11 @@ class SessionStore:
         else:
             text = EMPTY_DOCUMENT_TEXT
             source = {"kind": "empty"}
-        validation, analysis = _evaluate(text)
+        doc = _parse(text)
+        validation, analysis = _evaluate(text, doc)
         session = EditorSession(
             session_id="sess_" + uuid.uuid4().hex[:12],
-            yaml_text=text, doc=_parse(text), validation=validation, analysis=analysis,
+            yaml_text=text, doc=doc, validation=validation, analysis=analysis,
             label=label or "untitled", origin=origin, source=source,
             saved_text=text,
             draft_id=draft_id,
@@ -444,11 +559,17 @@ class SessionStore:
     def autosave_dirty(self) -> list[dict[str, Any]]:
         """Process shutdown: nothing can ask the author, so every dirty draft
         is written as an autosave draft instead of being discarded (ADR-0012
-        decision 20). Reopen lists it."""
+        decision 20). Reopen lists it. A draft that cannot be written does
+        not keep the others from being written."""
         saved: list[dict[str, Any]] = []
         for session in self.sessions():
-            if session.dirty:
+            if not session.dirty:
+                continue
+            try:
                 saved.append(session.save(label=f"{session.label} (autosave)", autosave=True))
+            except Exception:  # noqa: BLE001 - shutdown: write every draft that can be written
+                logger.error("autosave of the draft of session %s failed", session.session_id,
+                             exc_info=True)
         return saved
 
     # ---------------------------------------------------------------- catalog

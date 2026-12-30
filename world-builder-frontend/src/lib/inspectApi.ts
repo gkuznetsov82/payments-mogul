@@ -1,11 +1,11 @@
 // Client of `GET /session/{id}/inspect` for the details pane (spec 97 §Editor
 // UI; contract: the docstring of engine/world_builder/editor/inspect.py).
 //
-// `editorApi.inspect` asks by analysis node id. A selected edge (a Pop's
-// product link or channel link) has no node id, so the route also takes the
-// edge by its ends and kind: `edge_source`, `edge_target`, `edge_kind`. Both
-// lookups go through one function here, so the pane asks the same way for
-// either selection.
+// The route takes a selected node by its analysis node id (`node_id`). A
+// selected edge (a Pop's product link or channel link) has no node id, so the
+// route also takes an edge by its ends and kind: `edge_source`,
+// `edge_target`, `edge_kind`. Both lookups go through one function here, so
+// the pane asks the same way for either selection.
 
 import { ApiRefusal } from "./editorApi";
 import type { InspectPayload, RefusalBody } from "./editorTypes";
@@ -32,14 +32,15 @@ export function inspectPath(sessionId: string, selection: InspectSelection): str
     query.set("edge_target", selection.target);
     query.set("edge_kind", selection.kind);
   }
-  // `URLSearchParams` writes a space as `+`; the route reads both, and `%20`
-  // keeps the path the same as `editorApi.inspect` builds it.
+  // `URLSearchParams` writes a space as `+`; the route reads both. `%20` is
+  // what `encodeURIComponent` writes, as in every other editor path.
   return `/session/${encodeURIComponent(sessionId)}/inspect?${query.toString().replace(/\+/g, "%20")}`;
 }
 
 /** The labeled fields of the selection. Any non-2xx answer is thrown as an
- *  `ApiRefusal` (404: the draft has no such entity; 501: the service has no
- *  inspect; 409: the draft cannot be read), as every editor route does. */
+ *  `ApiRefusal` (404 `node_not_found`: the draft has no such entity; 409
+ *  `document_unparsed`: the draft is not a YAML mapping), as every editor
+ *  route does. */
 export async function fetchInspect(
   sessionId: string,
   selection: InspectSelection,

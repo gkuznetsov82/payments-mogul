@@ -160,6 +160,7 @@ _HOLIDAY_SOURCES = {
             "type": "object",
             "properties": {"enabled": BOOLEAN, "path": STRING},
             "required": ["path"],
+            "additionalProperties": False,
         },
         "nager_date": {
             "type": "object",
@@ -169,8 +170,10 @@ _HOLIDAY_SOURCES = {
                 "country_code": described(STRING, "ISO 3166-1 alpha-2"),
                 "types": array_of(STRING),
             },
+            "additionalProperties": False,
         },
     },
+    "additionalProperties": False,
 }
 _CALENDAR_FIELDS = ("weekend_profile", "holiday_source_policy", "non_working_overrides", "holiday_sources")
 _CALENDAR_PARAMS = {
@@ -204,6 +207,7 @@ _CALENDAR_CODES = (
 )
 def create_calendar(ctx: OpContext, args: dict[str, Any]) -> None:
     calendar_id = args["calendar_id"]
+    d.require_id(calendar_id, "create_calendar: calendar_id")
     if _find_calendar(ctx.doc, calendar_id) is not None:
         raise d.in_use("calendar", calendar_id)
     calendar: dict[str, Any] = {"calendar_id": calendar_id}
@@ -248,6 +252,7 @@ def update_calendar(ctx: OpContext, args: dict[str, Any]) -> None:
 )
 def create_region(ctx: OpContext, args: dict[str, Any]) -> None:
     region_id = args["region_id"]
+    d.require_id(region_id, "create_region: region_id")
     if _find_region(ctx.doc, region_id) is not None:
         raise d.in_use("region", region_id)
     region: dict[str, Any] = {"region_id": region_id}
@@ -887,10 +892,14 @@ def _defer_deposit_check(ctx: OpContext, custodian: dict[str, Any], holder_id: A
 # ============================================================== product building
 
 
+# A nested object whose keys chapter 40 fixes declares `additionalProperties:
+# False`: the registry then refuses a misnamed key instead of writing a key the
+# loader would ignore.
 _FRICTION = {
     "type": "object",
     "properties": {"min": NUMBER, "max": NUMBER},
     "required": ["min", "max"],
+    "additionalProperties": False,
 }
 _SELECTOR = {
     "type": "object",
@@ -899,6 +908,7 @@ _SELECTOR = {
         "product_id": described(STRING, "A product_id"),
         "local": described(BOOLEAN, "true: the local sink; not combined with agent_id or product_id"),
     },
+    "additionalProperties": False,
 }
 _CLAIM = {
     "type": "object",
@@ -907,11 +917,13 @@ _CLAIM = {
         "custodian_role": described(STRING, "A role the product binds to a CustodianProduct"),
     },
     "required": ["claim_ref", "custodian_role"],
+    "additionalProperties": False,
 }
 _CLAIM_END = {
     "type": "object",
     "properties": {"custodian_role": STRING, "claim_ref": STRING},
     "required": ["custodian_role", "claim_ref"],
+    "additionalProperties": False,
 }
 _CONTAINER_OPENING = {
     "type": "object",
@@ -921,6 +933,7 @@ _CONTAINER_OPENING = {
         "currency": described(STRING, "ISO 4217 alpha-3; defaults to money.default_currency"),
     },
     "required": ["container_ref", "opening_amount"],
+    "additionalProperties": False,
 }
 _DEPOSIT_OPENING = {
     "type": "object",
@@ -931,6 +944,7 @@ _DEPOSIT_OPENING = {
         "currency": described(STRING, "Defaults to money.default_currency, which it must equal"),
     },
     "required": ["holder_id", "claim_ref", "opening_amount"],
+    "additionalProperties": False,
 }
 _SERVED_NEED = {
     "type": "object",
@@ -940,7 +954,12 @@ _SERVED_NEED = {
         "presence": enum(NEED_PRESENCES),
     },
     "required": ["geography", "category", "presence"],
+    "additionalProperties": False,
 }
+# One `coding_table` entry (spec 40 §Stage 5). The table is a map from a
+# category the author names to an entry, so its keys are open and its entries
+# are checked by `_check_coding_table`.
+_CODING_ENTRY_KEYS = ("mcc", "threeds_rate")
 _CODING_TABLE = {
     "type": "object",
     "description": (
@@ -1017,6 +1036,24 @@ _PRODUCT_COMPANIONS = (
 )
 
 
+def _check_coding_table(op: str, table: Any) -> None:
+    """Refuse a key a `coding_table` entry does not have, so a misnamed field
+    is told instead of written into a table the loader would read without it."""
+    if not isinstance(table, dict):
+        return
+    for category, entry in table.items():
+        if not isinstance(entry, dict):
+            continue
+        unknown = sorted(str(k) for k in entry if k not in _CODING_ENTRY_KEYS)
+        if unknown:
+            raise OperationError(
+                "unknown_argument",
+                f"{op}: coding_table entry '{category}' has unknown key(s) {unknown}; it takes "
+                f"{list(_CODING_ENTRY_KEYS)}",
+                details={"unknown": unknown, "accepted": list(_CODING_ENTRY_KEYS),
+                         "argument": "coding_table", "category": category})
+
+
 def _selector(role: Any, raw: Any, op: str) -> dict[str, Any]:
     """One `entity_roles` entry in the form chapter 40 allows: `{agent_id}`,
     `{product_id}`, `{agent_id, product_id}` or `{local: true}`."""
@@ -1035,10 +1072,11 @@ def _selector(role: Any, raw: Any, op: str) -> dict[str, Any]:
             "invalid_argument", f"{op}: the selector of role '{role}' must be a mapping", details=invalid)
     unknown = sorted(str(k) for k in raw if k not in ("agent_id", "product_id", "local"))
     if unknown:
+        # The same refusal the registry gives for a selector it checks by schema.
         raise OperationError(
-            "invalid_argument",
+            "unknown_argument",
             f"{op}: the selector of role '{role}' takes agent_id, product_id or local, not {unknown}",
-            details=invalid)
+            details={**invalid, "unknown": unknown, "accepted": ["agent_id", "local", "product_id"]})
     agent_id, product_id, local = raw.get("agent_id"), raw.get("product_id"), raw.get("local")
     for name, value in (("agent_id", agent_id), ("product_id", product_id)):
         if value is not None and not isinstance(value, str):
@@ -1079,10 +1117,12 @@ def _add_product(ctx: OpContext, vendor: dict[str, Any], args: dict[str, Any], o
     `vendor`, and register the checks that run after the batch."""
     doc = ctx.doc
     product_id, product_class = args["product_id"], args["product_class"]
+    d.require_id(product_id, f"{op}: product_id")
     d.require_unused_product_id(doc, product_id)
     forbidden = _forbidden_keys(product_class, [k for k, v in args.items() if v is not None])
     if forbidden:
         raise _forbidden(op, product_class, forbidden)
+    _check_coding_table(op, args.get("coding_table"))
 
     product: dict[str, Any] = {
         "product_id": product_id,
@@ -1117,6 +1157,8 @@ def _add_product(ctx: OpContext, vendor: dict[str, Any], args: dict[str, Any], o
 
     claims = args.get("claims")
     if claims is not None:
+        for claim in claims:
+            d.require_id(claim["claim_ref"], f"{op}: claims[].claim_ref")
         product["claims"] = [{"claim_ref": c["claim_ref"], "custodian_role": c["custodian_role"]}
                              for c in claims]
     for key in ("settlement_claim_ref", "fee_claim_ref"):
@@ -1168,6 +1210,7 @@ def _add_product(ctx: OpContext, vendor: dict[str, Any], args: dict[str, Any], o
             "description": "The vendor's first product: the arguments of create_product, without vendor_id",
             "properties": {**_PRODUCT_ID_PARAMS, **_PRODUCT_OPTIONAL_PARAMS},
             "required": ["product_id", "product_label", "product_class"],
+            "additionalProperties": False,
         },
     },
     required=("vendor_id", "vendor_label", "product"),
@@ -1176,15 +1219,11 @@ def _add_product(ctx: OpContext, vendor: dict[str, Any], args: dict[str, Any], o
 )
 def create_vendor(ctx: OpContext, args: dict[str, Any]) -> None:
     vendor_id = args["vendor_id"]
+    d.require_id(vendor_id, "create_vendor: vendor_id")
     d.require_unused_vendor_id(ctx.doc, vendor_id)
-    # The first product is checked as create_product checks its arguments, so
-    # a misnamed field of the nested object is refused the same way.
-    if "vendor_id" in args["product"]:
-        raise OperationError(
-            "unknown_argument",
-            "create_vendor: product takes the arguments of create_product without vendor_id; "
-            "the product belongs to the vendor being created",
-            details={"unknown": ["product.vendor_id"]})
+    # The first product is checked as create_product checks its arguments. A
+    # key the nested object does not have, vendor_id included (the product
+    # belongs to the vendor being created), is refused by its closed schema.
     product_args = check_arguments(get_spec("create_product"), {**args["product"], "vendor_id": vendor_id})
     vendor: dict[str, Any] = {
         "vendor_id": vendor_id,
@@ -1323,6 +1362,7 @@ def clone_vendor(ctx: OpContext, args: dict[str, Any]) -> None:
     doc = ctx.doc
     source = d.require_vendor(doc, args["vendor_id"])
     source_id, new_id = source.get("vendor_id"), args["new_vendor_id"]
+    d.require_id(new_id, "clone_vendor: new_vendor_id")
     d.require_unused_vendor_id(doc, new_id)
     id_map = args["product_id_map"]
     source_ids = [p.get("product_id") for p in d.products_of(source) if isinstance(p, dict)]
@@ -1445,6 +1485,7 @@ def update_product(ctx: OpContext, args: dict[str, Any]) -> None:
     forbidden = _forbidden_keys(product_class, [k for k in _UPDATE_FIELDS if args.get(k) is not None])
     if forbidden:
         raise _forbidden("update_product", product_class, forbidden)
+    _check_coding_table("update_product", args.get("coding_table"))
     if ("deposit_opening_balances" in (args.get("clear") or [])
             and product_class == CUSTODIAN_PRODUCT_CLASS):
         raise OperationError(
@@ -1486,6 +1527,7 @@ def clone_product(ctx: OpContext, args: dict[str, Any]) -> None:
     target_vendor = (d.require_vendor(doc, args["target_vendor_id"])
                      if args.get("target_vendor_id") is not None else source_vendor)
     new_id = args["new_product_id"]
+    d.require_id(new_id, "clone_product: new_product_id")
     d.require_unused_product_id(doc, new_id)
     source_id = source.get("product_id")
     source_vendor_id, target_vendor_id = source_vendor.get("vendor_id"), target_vendor.get("vendor_id")

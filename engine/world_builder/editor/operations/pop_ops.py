@@ -21,6 +21,14 @@ hold once the whole batch has been applied:
 An operation that writes an amount names it in the preview (spec 97 §Money
 facts the editor must be able to name): the Pop's cash, the Pop's bank claim,
 the instrument opening balance of a link, and the Load a link's target drives.
+The Load is named from the document the batch leaves: the profile of the
+funding rail the instrument binds and the debtor role its load demand authors,
+or what is missing for a Load to settle. The Pop's bank claim is named once per
+batch: when the batch writes the Pop's row with `set_deposit_opening`, that
+operation names it.
+
+An id an operation writes (a new `pop_id`, the category of a new need, the
+target of a new link, a custodian) is never empty or whitespace only.
 
 The retired `daily_load`, `daily_withdraw` and `daily_transact_count` are not
 arguments of any operation here.
@@ -36,6 +44,7 @@ from engine.config.models import (
     CUSTODIAN_PRODUCT_CLASS,
     CUSTOMER_FUNDS_CASH_CONTAINER_REF,
     DEFAULT_POP_CLAIM_REF,
+    FUNDING_RAIL_ROLE,
     LOAD_PAYER_ROLE,
     NEED_GEOGRAPHIES,
     NEED_PRESENCES,
@@ -69,6 +78,7 @@ _CUSTODIAN_REF = {
         "product_id": described(STRING, "product_id of a CustodianProduct"),
     },
     "required": ["product_id"],
+    "additionalProperties": False,
     "description": "own_funds.custodian_product: the CustodianProduct that holds the Pop's claim",
 }
 _CASH_SHARE = described(
@@ -80,6 +90,12 @@ _CLAIM_REF = described(
             f"(default '{DEFAULT_POP_CLAIM_REF}')")
 
 _OWN_FUNDS_FIELDS = ("opening_amount", "daily_income", "custodian_product", "cash_share", "claim_ref")
+#: Optional own_funds fields `set_own_funds` can take out again: without
+#: `claim_ref` the Pop's claim has the default reference.
+_OWN_FUNDS_CLEARABLE = ("claim_ref",)
+#: The operation of the vendors-and-products family that writes one custodian
+#: opening row, and names that row in the preview itself.
+_SET_DEPOSIT_OPENING = "set_deposit_opening"
 _OWN_FUNDS = {
     "type": "object",
     "properties": {
@@ -90,6 +106,7 @@ _OWN_FUNDS = {
         "claim_ref": _CLAIM_REF,
     },
     "required": ["opening_amount", "daily_income"],
+    "additionalProperties": False,
     "description": "world.pops[].own_funds",
 }
 
@@ -107,6 +124,7 @@ _NEED = {
         "share": _NEED_SHARE, "avg_ticket": _AVG_TICKET,
     },
     "required": list(_NEED_FIELDS),
+    "additionalProperties": False,
 }
 
 _LINK_VENDOR = described(STRING, "vendor_id of the linked product (optional: narrows product_id)")
@@ -134,6 +152,7 @@ _PRODUCT_LINK = {
         **_PRODUCT_LINK_PARAMS,
     },
     "required": ["product_id"],
+    "additionalProperties": False,
 }
 
 _CHANNEL_LINK_FIELDS = ("known", "spend_share")
@@ -149,6 +168,7 @@ _CHANNEL_LINK = {
         **_CHANNEL_LINK_PARAMS,
     },
     "required": ["product_id", "spend_share"],
+    "additionalProperties": False,
 }
 
 _POP_FIELDS = (
@@ -188,17 +208,6 @@ _CHANNEL_COMPANION = "after the batch the channel_links spend_share of the Pop s
 # --------------------------------------------------------------------- helpers
 
 
-def _only_keys(value: dict[str, Any], allowed: Any, op: str, what: str) -> None:
-    """Refuse a key the nested object does not take (the registry checks only
-    the top level), so a misnamed or retired field is named, not dropped."""
-    unknown = sorted(k for k in value if k not in allowed)
-    if unknown:
-        raise OperationError(
-            "unknown_argument",
-            f"{op}: {what} has unknown key(s) {unknown}; it takes {sorted(allowed)}",
-            details={"unknown": unknown, "accepted": sorted(allowed), "argument": what})
-
-
 def _number(value: Any) -> Optional[float]:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
@@ -214,13 +223,7 @@ def _amount_scale_dp(doc: dict[str, Any]) -> int:
 
 
 def _pop_list(pop: dict[str, Any], key: str, *, create: bool = False) -> list[Any]:
-    rows = pop.get(key)
-    if not isinstance(rows, list):
-        if not create:
-            return []
-        rows = []
-        pop[key] = rows
-    return rows
+    return d.child(pop, key, path=f"world.pops[{pop.get('pop_id')}].{key}", kind=list, create=create)
 
 
 def _own_funds(pop: dict[str, Any]) -> Optional[dict[str, Any]]:
@@ -248,7 +251,7 @@ def _effective_cash_share(own: dict[str, Any]) -> float:
 def _require_custodian(doc: dict[str, Any], ref: dict[str, Any], op: str) -> dict[str, str]:
     """The `custodian_product` object to write: the product exists and is a
     `CustodianProduct` (spec 50 `E_CUSTODIAN_INVALID`)."""
-    _only_keys(ref, ("vendor_id", "product_id"), op, "custodian_product")
+    d.require_id(ref["product_id"], f"{op}: custodian_product.product_id")
     found = d.find_product(doc, ref["product_id"], ref.get("vendor_id"))
     if found is None:
         error = d.not_found("product", ref["product_id"], vendor_id=ref.get("vendor_id"))
@@ -431,6 +434,29 @@ def _own_funds_facts(ctx: OpContext, pop: dict[str, Any]) -> None:
         pop_id=pop_id, cash_share=share, claim_ref=_claim_ref(own),
         custodian_product=copy.deepcopy(ref),
     )
+    _defer_single_claim_fact(ctx, ctx.money_facts[-1])
+
+
+def _defer_single_claim_fact(ctx: OpContext, fact: dict[str, Any]) -> None:
+    """Name the Pop bank claim once per batch. When the same batch writes the
+    Pop's row with `set_deposit_opening`, that operation names the row with
+    the amount it wrote, and the `fact` this family emitted is dropped."""
+    pop_id, claim_ref, ref = fact["pop_id"], fact["claim_ref"], fact["custodian_product"]
+
+    def check(doc: dict[str, Any]) -> None:
+        found = d.find_product(doc, ref.get("product_id"), ref.get("vendor_id"))
+        if found is None or not _claim_rows(found[1], pop_id, claim_ref):
+            return  # no row at the end of the batch: nothing else names the claim
+        vendor, custodian = found
+        for entry in ctx.expanded:
+            args = entry.get("args") or {}
+            if (entry.get("op") == _SET_DEPOSIT_OPENING
+                    and args.get("holder_id") == pop_id and args.get("claim_ref") == claim_ref
+                    and args.get("product_id") == custodian.get("product_id")
+                    and args.get("vendor_id") in (None, vendor.get("vendor_id"))):
+                ctx.money_facts[:] = [f for f in ctx.money_facts if f is not fact]
+                return
+    ctx.defer(check)
 
 
 def _opening_balance_fact(ctx: OpContext, pop: dict[str, Any], link: dict[str, Any]) -> None:
@@ -449,41 +475,155 @@ def _opening_balance_fact(ctx: OpContext, pop: dict[str, Any], link: dict[str, A
             if (isinstance(entry, dict) and entry.get("vendor_id") == link.get("vendor_id")
                     and entry.get("product_id") == link.get("product_id")):
                 links_total += d.money_amount(entry.get("opening_balance"))
+    # An instrument that is in the document and holds no balances.
+    has_balance = found is None or bool(found[1].get("balance_container_ref"))
     ctx.money_fact(
         amount="Instrument opening balance",
         profile_and_field="world.pops[].product_links[].opening_balance",
         holder=(f"Pop '{pop.get('pop_id')}' on instrument "
                 f"({link.get('vendor_id')}, {link.get('product_id')})"),
         opening_amount=d.money_amount(link.get("opening_balance")),
-        payment_source=(f"the issuer's '{CUSTOMER_FUNDS_CASH_CONTAINER_REF}' opening in "
-                        "value_container_balances of that instrument"),
-        runtime_resolution=("already settled funds: opens the Pop's customer_funds row; "
-                            "E_OPENING_CASH_SHORT when the issuer's opening cash is below the sum "
-                            "of the link opening balances"),
+        payment_source=(
+            (f"the issuer's '{CUSTOMER_FUNDS_CASH_CONTAINER_REF}' opening in "
+             "value_container_balances of that instrument") if has_balance else
+            ("none: the instrument has no balance_container_ref, so it holds no balance for "
+             "the Pop and no issuer cash stands behind one")),
+        runtime_resolution=(
+            ("already settled funds: opens the Pop's customer_funds row; "
+             "E_OPENING_CASH_SHORT when the issuer's opening cash is below the sum "
+             "of the link opening balances") if has_balance else
+            ("no balance opens: an opening_balance above 0 on this link is "
+             "E_OPENING_BALANCE_WITHOUT_CONTAINER")),
         pop_id=pop.get("pop_id"), vendor_id=link.get("vendor_id"), product_id=link.get("product_id"),
         issuer_cash_opening=issuer_cash, link_opening_balances_total=links_total,
     )
 
 
-def _load_fact(ctx: OpContext, pop: dict[str, Any], link: dict[str, Any]) -> None:
-    """Name the Load a link's `load_target_amount` drives. Nothing opens at
-    authoring: the amount comes from each accepted Load."""
-    banked = _custodian_of(_own_funds(pop)) is not None
+def _load_route(doc: dict[str, Any], link: dict[str, Any]) -> dict[str, Any]:
+    """What the document authors for a Load to the instrument of `link`: the
+    funding rail the instrument binds, that rail's profile and the load
+    demand of that profile. `missing` says what is not there, with the code
+    the loader or the runtime gives for it."""
+    route: dict[str, Any] = {"rail": None, "profile_id": None, "debtor_role": None, "missing": None}
+    target = f"({link.get('vendor_id')}, {link.get('product_id')})"
+    found = d.find_product(doc, link.get("product_id"), link.get("vendor_id"))
+    if found is None:
+        route["missing"] = (f"instrument {target} is not in the document", "E_LINK_TARGET_MISSING")
+        return route
+    instrument = found[1]
+    if not instrument.get("balance_container_ref"):
+        route["missing"] = (f"instrument {target} has no balance_container_ref", "NO_BALANCE_CONTAINER")
+        return route
+    rail = d.resolve_role_product(doc, instrument, FUNDING_RAIL_ROLE)
+    if rail is None:
+        route["missing"] = (
+            f"instrument {target} binds no product as '{FUNDING_RAIL_ROLE}'", "E_FUNDING_RAIL_UNBOUND")
+        return route
+    rail_vendor, rail_product = rail
+    route["rail"] = {"vendor_id": rail_vendor.get("vendor_id"), "product_id": rail_product.get("product_id")}
+    where = f"funding rail ({rail_vendor.get('vendor_id')}, {rail_product.get('product_id')})"
+    profile_id = rail_product.get("pipeline_profile_id")
+    profile = d.find_profile(doc, profile_id) if profile_id else None
+    if profile is None:
+        route["missing"] = (
+            (f"{where} binds profile '{profile_id}', which is not in the document" if profile_id
+             else f"{where} binds no pipeline profile"), "E_POP_SETTLEMENT_INVALID")
+        return route
+    route["profile_id"] = profile_id
+    demand = d.find_demand(profile, SD_LOAD_POP_TO_RAIL)
+    if demand is None:
+        route["missing"] = (
+            f"profile '{profile_id}' of {where} has no settlement demand '{SD_LOAD_POP_TO_RAIL}'",
+            "E_POP_SETTLEMENT_INVALID")
+        return route
+    route["debtor_role"] = demand[1].get("debtor_role")
+    return route
+
+
+def _load_fact(ctx: OpContext, pop: dict[str, Any], link: dict[str, Any], op: str) -> None:
+    """Name the Load a link's `load_target_amount` drives, as the document
+    authors it: the settlement demand of the profile of the funding rail the
+    instrument binds. Nothing opens at authoring: the amount comes from each
+    accepted Load. When the rail, its profile or the demand is not in the
+    document the fact says what is missing instead of naming a payment.
+
+    The fact is read from the document the batch leaves, since a later
+    operation of the batch may bind the rail, bank the Pop or change the
+    debtor role."""
+    pop_id, kit = pop.get("pop_id"), ctx.in_kit
+    vendor_id, product_id = link.get("vendor_id"), link.get("product_id")
+
+    def name(doc: dict[str, Any]) -> None:
+        final_pop = d.find_pop(doc, pop_id)
+        if final_pop is None:
+            return  # a Pop removed or renamed later in the batch is not named here
+        links = _find_link(_pop_list(final_pop, "product_links"), product_id, vendor_id)
+        if links:
+            _name_load(ctx, doc, final_pop, links[0], op, kit)
+    ctx.defer(name)
+
+
+def _name_load(ctx: OpContext, doc: dict[str, Any], pop: dict[str, Any], link: dict[str, Any],
+               op: str, kit: Optional[str]) -> None:
+    pop_id = pop.get("pop_id")
+    route = _load_route(doc, link)
+    extra = dict(
+        operation=op, from_kit=kit,
+        pop_id=pop_id, vendor_id=link.get("vendor_id"), product_id=link.get("product_id"),
+        load_target_amount_per_unit=d.money_amount(link.get("load_target_amount")),
+        loads_per_month=link.get("loads_per_month"),
+        funding_rail_product=route["rail"], pipeline_profile_id=route["profile_id"],
+        debtor_role=route["debtor_role"],
+    )
+    if route["missing"] is not None:
+        what, code = route["missing"]
+        ctx.money_fact(
+            amount="Load",
+            profile_and_field=f"none: {what}; world.pops[].product_links[].load_target_amount is written",
+            holder=f"Pop '{pop_id}'",
+            opening_amount=None,
+            payment_source="none: no Load of this link can settle while that is missing",
+            runtime_resolution=(
+                "every Load of this link is rejected NO_BALANCE_CONTAINER; no demand accrues and "
+                "the Pop's own funds stay (ADR-0005 decision 46)" if code == "NO_BALANCE_CONTAINER"
+                else f"the loader reports {code}; no '{SD_LOAD_POP_TO_RAIL}' demand can accrue"),
+            missing=what, codes=[code], **extra)
+        return
+    role = route["debtor_role"]
+    where = (f"profile '{route['profile_id']}' settlement demand '{SD_LOAD_POP_TO_RAIL}' of funding rail "
+             f"({route['rail']['vendor_id']}, {route['rail']['product_id']}), debtor_role '{role}'; "
+             "driven by world.pops[].product_links[].load_target_amount and loads_per_month")
+    # Spec 40 §Money storage: the load demand names `load_payer` while any Pop
+    # binds a custodian and `ctx.pop` while none does; `load_payer` is the
+    # Pop's custodian for a banked Load and the Pop otherwise.
+    any_banked = any(_custodian_of(_own_funds(other)) is not None
+                     for other in d.pops(doc) if isinstance(other, dict))
+    expected = LOAD_PAYER_ROLE if any_banked else CTX_POP_PLACEHOLDER
+    if role != expected:
+        ctx.money_fact(
+            amount="Load", profile_and_field=where,
+            holder=f"debtor_role '{role}', for a Load of Pop '{pop_id}'",
+            opening_amount=None,
+            payment_source=f"none until that debtor_role is '{expected}': the loader rejects the world",
+            runtime_resolution=(
+                f"E_POP_SETTLEMENT_INVALID: the demand names '{expected}' while "
+                f"{'a' if any_banked else 'no'} Pop binds a custodian (set_demand_parties)"),
+            codes=["E_POP_SETTLEMENT_INVALID"], **extra)
+        return
+    custodian = _custodian_of(_own_funds(pop))
+    banked = custodian is not None
     ctx.money_fact(
-        amount="Load",
-        profile_and_field=(f"funding rail settlement demand '{SD_LOAD_POP_TO_RAIL}'; driven by "
-                           "world.pops[].product_links[].load_target_amount and loads_per_month"),
-        holder=(f"debtor '{LOAD_PAYER_ROLE}': the custodian of Pop '{pop.get('pop_id')}', for the Pop"
-                if banked else f"debtor '{CTX_POP_PLACEHOLDER}': Pop '{pop.get('pop_id')}'"),
+        amount="Load", profile_and_field=where,
+        holder=(f"debtor_role '{role}' resolves to the custodian '{custodian.get('product_id')}' "
+                f"of Pop '{pop_id}', for the Pop" if banked
+                else f"debtor_role '{role}' resolves to '{CTX_POP_PLACEHOLDER}': Pop '{pop_id}'"),
         opening_amount=None,
         payment_source=("the Pop's claim at its custodian, then the Pop's cash" if banked
                         else "the Pop's cash"),
-        runtime_resolution=("ADR-0008: the amount is the accepted Load; claim first, then cash; "
-                            "the balance rises when the rail has paid the issuer"),
-        pop_id=pop.get("pop_id"), vendor_id=link.get("vendor_id"), product_id=link.get("product_id"),
-        load_target_amount_per_unit=d.money_amount(link.get("load_target_amount")),
-        loads_per_month=link.get("loads_per_month"),
-    )
+        runtime_resolution=("ADR-0008: the amount is the accepted Load; "
+                            + ("claim first, then cash; " if banked else "paid from the Pop's cash; ")
+                            + "the balance rises when the rail has paid the issuer"),
+        **extra)
 
 
 def _note_defaults(ctx: OpContext, what: str, item: dict[str, Any], defaults: dict[str, Any]) -> None:
@@ -498,16 +638,15 @@ def _note_defaults(ctx: OpContext, what: str, item: dict[str, Any], defaults: di
 def _write_own_funds(ctx: OpContext, pop: dict[str, Any], given: dict[str, Any], op: str) -> None:
     """Write the given `own_funds` fields onto the Pop and name the amounts."""
     doc = ctx.doc
-    own = _own_funds(pop)
-    if own is None:
-        own = {}
-        pop["own_funds"] = own
+    own = d.child(pop, "own_funds", path=f"world.pops[{pop.get('pop_id')}].own_funds", create=True)
     for key in ("opening_amount", "daily_income"):
         if given.get(key) is not None:
-            own[key] = d.money_value(doc, given[key], own.get(key))
+            own[key] = d.money_value(doc, given[key], own.get(key), field=key)
     if given.get("custodian_product") is not None:
         own["custodian_product"] = _require_custodian(doc, given["custodian_product"], op)
     d.set_fields(own, given, ("cash_share", "claim_ref"))
+    for name in given.get("clear") or []:
+        own.pop(name, None)
 
     missing = [key for key in ("opening_amount", "daily_income") if key not in own]
     if missing:
@@ -573,7 +712,13 @@ def _note_stale_claim_row(ctx: OpContext, pop: dict[str, Any], before: Any) -> N
 # --------------------------------------------------------------- link writers
 
 
-def _resolve_target(doc: dict[str, Any], item: dict[str, Any], code: str) -> tuple[dict[str, Any], dict[str, Any]]:
+def _resolve_target(doc: dict[str, Any], item: dict[str, Any], code: str,
+                    op: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The `(vendor, product)` a new link points at. A link names its target
+    by id, so an empty id is refused before any lookup."""
+    d.require_id(item["product_id"], f"{op}: product_id")
+    if item.get("vendor_id") is not None:
+        d.require_id(item["vendor_id"], f"{op}: vendor_id")
     found = d.find_product(doc, item["product_id"], item.get("vendor_id"))
     if found is None:
         error = d.not_found("product", item["product_id"], vendor_id=item.get("vendor_id"))
@@ -596,7 +741,7 @@ def _require_link(pop: dict[str, Any], list_key: str, kind: str, args: dict[str,
 
 
 def _add_product_link(ctx: OpContext, pop: dict[str, Any], item: dict[str, Any], op: str) -> dict[str, Any]:
-    vendor, product = _resolve_target(ctx.doc, item, "E_LINK_TARGET_MISSING")
+    vendor, product = _resolve_target(ctx.doc, item, "E_LINK_TARGET_MISSING", op)
     rows = _pop_list(pop, "product_links", create=True)
     if _find_link(rows, product.get("product_id"), vendor.get("vendor_id")):
         raise OperationError(
@@ -614,19 +759,20 @@ def _add_product_link(ctx: OpContext, pop: dict[str, Any], item: dict[str, Any],
     for key in _PRODUCT_LINK_FIELDS[2:]:
         if item.get(key) is None:
             continue
-        link[key] = d.money_value(ctx.doc, item[key]) if key in _PRODUCT_LINK_MONEY else item[key]
+        link[key] = (d.money_value(ctx.doc, item[key], field=key)
+                     if key in _PRODUCT_LINK_MONEY else item[key])
     rows.append(link)
     _note_defaults(ctx, f"product link of Pop '{pop.get('pop_id')}' to '{link['product_id']}'",
                    item, {"known": True, "onboarded_count": 0})
     if item.get("opening_balance") is not None:
         _opening_balance_fact(ctx, pop, link)
     if item.get("load_target_amount") is not None:
-        _load_fact(ctx, pop, link)
+        _load_fact(ctx, pop, link, op)
     return link
 
 
 def _add_channel_link(ctx: OpContext, pop: dict[str, Any], item: dict[str, Any], op: str) -> dict[str, Any]:
-    vendor, product = _resolve_target(ctx.doc, item, "E_CHANNEL_LINK_TARGET_MISSING")
+    vendor, product = _resolve_target(ctx.doc, item, "E_CHANNEL_LINK_TARGET_MISSING", op)
     if product.get("product_class") != _CHANNEL_CLASS:
         raise OperationError(
             "not_allowed",
@@ -675,6 +821,8 @@ def _require_need(pop: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _add_need(ctx: OpContext, pop: dict[str, Any], item: dict[str, Any], op: str) -> None:
+    # geography and presence are enumerations; category is the free part of the key.
+    d.require_id(item["category"], f"{op}: category")
     key = _need_key(item)
     if _find_need(pop, key) is not None:
         raise OperationError(
@@ -688,7 +836,7 @@ def _add_need(ctx: OpContext, pop: dict[str, Any], item: dict[str, Any], op: str
         "category": item["category"],
         "presence": item["presence"],
         "share": item["share"],
-        "avg_ticket": d.money_value(ctx.doc, item["avg_ticket"]),
+        "avg_ticket": d.money_value(ctx.doc, item["avg_ticket"], field="avg_ticket"),
     })
 
 
@@ -727,21 +875,21 @@ def _add_need(ctx: OpContext, pop: dict[str, Any], item: dict[str, Any], op: str
 )
 def create_pop(ctx: OpContext, args: dict[str, Any]) -> None:
     doc = ctx.doc
-    pop_id = args["pop_id"]
+    pop_id = d.require_id(args["pop_id"], "create_pop: pop_id")
     d.require_unused_pop_id(doc, pop_id)
     needs = args["spending_needs"]
     if not needs:
         raise OperationError(
             "invalid_argument", "create_pop: spending_needs must hold at least one need",
             details={"argument": "spending_needs", "codes": ["E_SPENDING_NEEDS_INVALID"]})
-    _only_keys(args["own_funds"], _OWN_FUNDS_FIELDS, "create_pop", "own_funds")
     pop: dict[str, Any] = {
         "pop_id": pop_id,
         "pop_label": args["pop_label"],
         "pop_count": args["pop_count"],
         "daily_onboard": args["daily_onboard"],
         "daily_active": args["daily_active"],
-        "daily_transact_amount": d.money_value(doc, args["daily_transact_amount"]),
+        "daily_transact_amount": d.money_value(
+            doc, args["daily_transact_amount"], field="daily_transact_amount"),
         "refund_to_purchase_ratio": args["refund_to_purchase_ratio"],
         "spending_needs": [],
         "own_funds": {},
@@ -751,17 +899,14 @@ def create_pop(ctx: OpContext, args: dict[str, Any]) -> None:
     if args.get("region_id") is not None:
         pop["region_id"] = args["region_id"]
     for item in needs:
-        _only_keys(item, _NEED_FIELDS, "create_pop", "spending_needs[]")
         _add_need(ctx, pop, item, "create_pop")
     # The Pop joins the document before its funds and links are written, so
     # the money facts and the document's money form see it.
     d.pops(doc, create=True).append(pop)
     _write_own_funds(ctx, pop, args["own_funds"], "create_pop")
     for item in args.get("product_links") or []:
-        _only_keys(item, ("vendor_id", "product_id") + _PRODUCT_LINK_FIELDS, "create_pop", "product_links[]")
         _add_product_link(ctx, pop, item, "create_pop")
     for item in args.get("channel_links") or []:
-        _only_keys(item, ("vendor_id", "product_id") + _CHANNEL_LINK_FIELDS, "create_pop", "channel_links[]")
         _add_channel_link(ctx, pop, item, "create_pop")
     _defer_need_shares(ctx, pop_id, "create_pop")
     _defer_channel_shares(ctx, pop_id, "create_pop")
@@ -791,7 +936,8 @@ def update_pop(ctx: OpContext, args: dict[str, Any]) -> None:
     d.set_fields(pop, args, [f for f in _POP_FIELDS if f != "daily_transact_amount"])
     if args.get("daily_transact_amount") is not None:
         pop["daily_transact_amount"] = d.money_value(
-            ctx.doc, args["daily_transact_amount"], pop.get("daily_transact_amount"))
+            ctx.doc, args["daily_transact_amount"], pop.get("daily_transact_amount"),
+            field="daily_transact_amount")
     if _claim_state(ctx.doc, pop) != before:
         # pop_count is a factor of the Pop's opening cash and opening claim.
         _own_funds_facts(ctx, pop)
@@ -817,7 +963,7 @@ def update_pop(ctx: OpContext, args: dict[str, Any]) -> None:
 def clone_pop(ctx: OpContext, args: dict[str, Any]) -> None:
     doc = ctx.doc
     source = d.require_pop(doc, args["pop_id"])
-    new_id = args["new_pop_id"]
+    new_id = d.require_id(args["new_pop_id"], "clone_pop: new_pop_id")
     d.require_unused_pop_id(doc, new_id)
     clone = copy.deepcopy(source)
     clone["pop_id"] = new_id
@@ -846,6 +992,10 @@ def clone_pop(ctx: OpContext, args: dict[str, Any]) -> None:
         "custodian_product": _CUSTODIAN_REF,
         "cash_share": _CASH_SHARE,
         "claim_ref": _CLAIM_REF,
+        "clear": array_of(
+            enum(_OWN_FUNDS_CLEARABLE),
+            f"Optional fields to remove from own_funds: claim_ref (the claim then has the default "
+            f"reference '{DEFAULT_POP_CLAIM_REF}')"),
     },
     required=("pop_id",),
     companions=(
@@ -856,7 +1006,14 @@ def clone_pop(ctx: OpContext, args: dict[str, Any]) -> None:
     codes=_OWN_FUNDS_CODES,
 )
 def set_own_funds(ctx: OpContext, args: dict[str, Any]) -> None:
-    d.require_any(args, _OWN_FUNDS_FIELDS, "set_own_funds")
+    clear = list(args.get("clear") or [])
+    both = [name for name in clear if args.get(name) is not None]
+    if both:
+        raise OperationError(
+            "invalid_argument", f"set_own_funds: {both} cannot be both set and cleared",
+            details={"argument": "clear", "fields": both})
+    if not clear:
+        d.require_any(args, _OWN_FUNDS_FIELDS, "set_own_funds")
     pop = d.require_pop(ctx.doc, args["pop_id"])
     before = _claim_state(ctx.doc, pop)
     _write_own_funds(ctx, pop, args, "set_own_funds")
@@ -984,6 +1141,8 @@ def update_spending_need(ctx: OpContext, args: dict[str, Any]) -> None:
     d.require_any(args, fields, "update_spending_need")
     pop = d.require_pop(ctx.doc, args["pop_id"])
     need = _require_need(pop, args)
+    if args.get("new_category") is not None:
+        d.require_id(args["new_category"], "update_spending_need: new_category")
     new_key = tuple(
         args[f"new_{part}"] if args.get(f"new_{part}") is not None else need.get(part)
         for part in _NEED_KEY)
@@ -1000,7 +1159,8 @@ def update_spending_need(ctx: OpContext, args: dict[str, Any]) -> None:
     if args.get("share") is not None:
         need["share"] = args["share"]
     if args.get("avg_ticket") is not None:
-        need["avg_ticket"] = d.money_value(ctx.doc, args["avg_ticket"], need.get("avg_ticket"))
+        need["avg_ticket"] = d.money_value(
+            ctx.doc, args["avg_ticket"], need.get("avg_ticket"), field="avg_ticket")
     _defer_need_shares(ctx, args["pop_id"], "update_spending_need")
 
 
@@ -1092,12 +1252,12 @@ def update_product_link(ctx: OpContext, args: dict[str, Any]) -> None:
     for key in _PRODUCT_LINK_FIELDS:
         if args.get(key) is None:
             continue
-        link[key] = (d.money_value(ctx.doc, args[key], link.get(key))
+        link[key] = (d.money_value(ctx.doc, args[key], link.get(key), field=key)
                      if key in _PRODUCT_LINK_MONEY else args[key])
     if args.get("opening_balance") is not None:
         _opening_balance_fact(ctx, pop, link)
     if args.get("load_target_amount") is not None:
-        _load_fact(ctx, pop, link)
+        _load_fact(ctx, pop, link, "update_product_link")
 
 
 @operation(

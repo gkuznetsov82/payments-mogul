@@ -33,7 +33,7 @@ Launch command:
 python -m engine.world_builder.mcp
 ```
 
-Stdout carries only MCP messages. Logs go to stderr. The process binds no port.
+Stdout carries only MCP messages. Logs go to stderr; `--log-level` (`debug`, `info`, `warning`, `error`; default `warning`) sets their level. At every level the HTTP client loggers (`httpx`, `httpcore`) stay at `info` or above, so no request or response header, and so no assistant key, is written to the log. The process binds no port.
 
 ### Host config
 

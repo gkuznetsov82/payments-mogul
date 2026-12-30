@@ -18,15 +18,21 @@ and in-process tests of the dispatcher and the tool handlers.
 from __future__ import annotations
 
 import asyncio
+import datetime
+import http.server
+import io
 import json
+import logging
 import os
 import queue
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
 import threading
+import time
 import urllib.request
 from pathlib import Path
 from typing import Any, Optional
@@ -38,11 +44,13 @@ from engine.world_builder.editor import drafts as drafts_store
 from engine.world_builder.editor.session import SessionStore
 from engine.world_builder.mcp import SERVER_NAME, content
 from engine.world_builder.mcp.protocol import (
-    INVALID_PARAMS, INVALID_REQUEST, LATEST_PROTOCOL_VERSION, METHOD_NOT_FOUND, PARSE_ERROR,
-    PROTOCOL_VERSIONS, RESOURCE_NOT_FOUND,
+    INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, LATEST_PROTOCOL_VERSION, METHOD_NOT_FOUND,
+    PARSE_ERROR, PROTOCOL_VERSIONS, RESOURCE_NOT_FOUND,
 )
-from engine.world_builder.mcp.server import EditorUiThread, McpServer
-from engine.world_builder.mcp.tools import ToolHost
+from engine.world_builder.mcp import __main__ as mcp_main
+from engine.world_builder.mcp import server as mcp_server
+from engine.world_builder.mcp.server import EditorUiThread, McpServer, tool_result
+from engine.world_builder.mcp.tools import ToolHost, result_text
 
 REPO = Path(__file__).resolve().parents[1]
 BRIEF_FILE = REPO / "docs" / "spec" / "102-world-builder-learning-path.md"
@@ -86,6 +94,16 @@ def _find_key(obj: Any, key: str) -> Any:
     return None
 
 
+def _strict_json(line: Any) -> Any:
+    """Parse one stdout line the way a strict JSON parser (a JavaScript host)
+    does: UTF-8 without errors, and no bare NaN / Infinity token."""
+    def refuse(token: str) -> Any:
+        raise AssertionError(f"not JSON: the bare token {token} in {line[:200]!r}")
+
+    text = line.decode("utf-8") if isinstance(line, (bytes, bytearray)) else line
+    return json.loads(text, parse_constant=refuse)
+
+
 # ------------------------------------------------------------- raw stdio host
 
 
@@ -127,7 +145,7 @@ class RawHost:
     def read(self, timeout: float = 90.0) -> Any:
         line = self._queue.get(timeout=timeout)
         assert line is not None, f"the server closed stdout; stderr:\n{self.stderr_text()}"
-        return json.loads(line)
+        return _strict_json(line)
 
     def request(self, method: str, params: Optional[dict[str, Any]] = None) -> dict[str, Any]:
         self._next_id += 1
@@ -194,7 +212,7 @@ class RawHost:
         assert self.lines, "the server wrote nothing"
         for line in self.lines:
             assert line.endswith(b"\n"), line
-            parsed = json.loads(line.decode("utf-8"))
+            parsed = _strict_json(line)
             # One response, or the array that answers a JSON-RPC batch.
             messages = parsed if isinstance(parsed, list) else [parsed]
             assert messages
@@ -1111,3 +1129,472 @@ def test_world_builder_readme_names_the_launch_and_both_working_directory_forms(
         assert f"`{tool}`" in readme
     for name in PROMPTS + ["payments-mogul://brief", "payments-mogul://operations"]:
         assert name in readme
+
+
+# ------------------------------------- review findings: the stream stays JSON-RPC
+
+#: A draft that is allowed to be invalid and holds non-finite numbers. No id
+#: of a shipped world.
+NON_FINITE_YAML = """\
+scenario:
+  id: prototype_vendor_pop_v1
+  seed: 1
+world:
+  pops:
+    - pop_id: pop_nf
+      pop_label: "a pop"
+      pop_count: .inf
+      product_links:
+        - vendor_id: vendor_nf
+          product_id: product_nf
+          daily_onboard: .nan
+          floor: -.inf
+"""
+
+
+def _tool_line(request_id: int, name: str, arguments: dict[str, Any]) -> str:
+    return json.dumps({"jsonrpc": "2.0", "id": request_id, "method": "tools/call",
+                       "params": {"name": name, "arguments": arguments}})
+
+
+def test_mcp_stdout_nan_infinity_not_json(host: RawHost) -> None:
+    """Finding mcp-stdout-nan-infinity-not-json. A non-finite number in a
+    draft, in an argument or as an id never puts a bare NaN / Infinity token
+    on stdout, and NaN / Infinity on stdin is a parse error. `RawHost.read`
+    parses every line as a strict JSON parser does."""
+    host.initialize()
+    opened, _ = host.call("open_session", {"yaml_text": NON_FINITE_YAML})
+    assert opened["parses"] is True and opened["valid"] is False
+    session_id = opened["session_id"]
+
+    entity, result = host.call("get_entity", {"session_id": session_id, "kind": "pop", "id": "pop_nf"})
+    assert result["isError"] is False
+    assert entity["entity"]["pop_count"] == "Infinity"
+    assert entity["entity"]["product_links"][0]["daily_onboard"] == "NaN"
+    assert entity["entity"]["product_links"][0]["floor"] == "-Infinity"
+    summary, _ = host.call("get_world_summary", {"session_id": session_id})
+    assert _find_key(summary, "pop_count") == "Infinity"
+    read = host.result("resources/read", {"uri": f"payments-mogul://session/{session_id}/summary"})
+    assert _find_key(_strict_json(read["contents"][0]["text"]), "pop_count") == "Infinity"
+
+    # A JSON number that overflows (valid JSON) as an argument: answered in JSON.
+    huge = _tool_line(900, "preview_operations", {
+        "session_id": session_id, "operations": [{"op": "set_scenario", "args": {"seed": "__HUGE__"}}]})
+    host.send_raw(huge.replace('"__HUGE__"', "1e999"))
+    response = host.read()
+    assert response["id"] == 900 and "result" in response
+    assert _strict_json(response["result"]["content"][0]["text"]) == response["result"]["structuredContent"]
+    # ... and as the id: there is nothing finite to echo.
+    host.send_raw('{"jsonrpc":"2.0","id":1e999,"method":"ping"}')
+    response = host.read()
+    assert response["id"] is None and response["error"]["code"] == INVALID_REQUEST
+    # NaN / Infinity are not JSON.
+    for line in ('{"jsonrpc":"2.0","id":NaN,"method":"ping"}',
+                 '{"jsonrpc":"2.0","id":5,"method":"ping","params":{"x":Infinity}}',
+                 '{"jsonrpc":"2.0","id":6,"method":"ping","params":{"x":-Infinity}}'):
+        host.send_raw(line)
+        response = host.read()
+        assert response["id"] is None and response["error"]["code"] == PARSE_ERROR, response
+
+    assert host.result("ping") == {}
+    assert host.close() == 0
+    host.assert_stdout_is_only_mcp()
+    for line in host.lines:
+        assert b"NaN," not in line.replace(b'"NaN"', b"") and b":Infinity" not in line
+
+
+def test_mcp_tool_results_and_messages_are_strict_json() -> None:
+    """Finding mcp-stdout-nan-infinity-not-json, in-process: the JSON text of
+    a tool result, its structured content and the message line never hold a
+    token strict JSON does not have, whatever the body holds."""
+    body = {
+        "nan": float("nan"), "list": [float("inf"), -float("inf"), 1.5],
+        float("inf"): "a non-finite key", ("a", 1): "a tuple key",
+        "bytes": b"\xff\x00", "when": datetime.date(2026, 2, 1), "set": {3, 1, 2},
+    }
+    text = result_text(body)
+    expected = {
+        "nan": "NaN", "list": ["Infinity", "-Infinity", 1.5],
+        "Infinity": "a non-finite key", "('a', 1)": "a tuple key",
+        "bytes": "\\xff\x00", "when": "2026-02-01", "set": [1, 2, 3],
+    }
+    assert _strict_json(text) == expected
+    result = tool_result(body, False)
+    assert result["structuredContent"] == expected
+    line = mcp_server._dump({"jsonrpc": "2.0", "id": 1, "result": {"raw": body}})
+    assert "\n" not in line
+    assert _strict_json(line)["result"]["raw"] == expected
+
+
+def test_mcp_lone_surrogate_silent_exit(host: RawHost) -> None:
+    """Finding mcp-lone-surrogate-silent-exit. Valid JSON can carry half a
+    character (one UTF-16 surrogate escape without its pair). Each such
+    request is answered with a JSON-RPC error and the server stays up."""
+    host.initialize()
+    opened, _ = host.call("open_session", {"template": "blank_v3"})
+
+    host.send_raw('{"jsonrpc":"2.0","id":41,"method":"tools/call","params":{"name":"open_session",'
+                  '"arguments":{"template":"blank_v3","label":"draft \\ud83d"}}}')
+    response = host.read(timeout=30)
+    assert response["id"] == 41 and response["error"]["code"] == INVALID_PARAMS, response
+    host.send_raw('{"jsonrpc":"2.0","id":42,"method":"x\\ud800"}')
+    response = host.read(timeout=30)
+    assert response["id"] == 42 and response["error"]["code"] == INVALID_REQUEST, response
+    host.send_raw('{"jsonrpc":"2.0","id":"\\udfff","method":"ping"}')
+    response = host.read(timeout=30)
+    assert response["id"] is None and response["error"]["code"] == INVALID_REQUEST, response
+    # A notification is never answered, and a pair is a character like any other.
+    host.send_raw('{"jsonrpc":"2.0","method":"x\\ud800","params":{"k":"\\udc00"}}')
+    host.send_raw('{"jsonrpc":"2.0","id":43,"method":"x\\ud83d\\ude00"}')
+    response = host.read(timeout=30)
+    assert response["id"] == 43 and response["error"]["code"] == METHOD_NOT_FOUND
+    assert response["error"]["message"].endswith("\U0001f600")
+
+    # The connection and its session are still there.
+    assert host.result("ping") == {}
+    diagnostics, result = host.call("list_diagnostics", {"session_id": opened["session_id"]})
+    assert result["isError"] is False and diagnostics["session_id"] == opened["session_id"]
+    assert [s for s in host.call("list_drafts")[0]["drafts"]] == []
+    assert host.close() == 0
+    host.assert_stdout_is_only_mcp()
+    assert "Traceback" not in host.stderr_text()
+
+
+def test_mcp_a_response_that_holds_a_lone_surrogate_is_escaped_not_dropped(tool_host: ToolHost) -> None:
+    """Finding mcp-lone-surrogate-silent-exit, the output side: text that
+    cannot be encoded as UTF-8 (a draft can hold it through a YAML escape) is
+    written as its JSON escape. The response is never dropped and an encoding
+    error is not taken for a closed pipe."""
+    server = McpServer(tool_host)
+    server._methods["ping"] = lambda params: {"label": "half \ud83d", "\udfff": [b"\xed\xa0\xbd"]}
+    out = io.BytesIO()
+    mcp_server.serve(server, io.BytesIO(
+        b'{"jsonrpc":"2.0","id":1,"method":"ping"}\n'
+        b'{"jsonrpc":"2.0","id":2,"method":"prompts/list"}\n'), out)
+    first, second = out.getvalue().splitlines(keepends=True)
+    assert b"\\ud83d" in first and b"\\udfff" in first
+    assert _strict_json(first) == {
+        "jsonrpc": "2.0", "id": 1, "result": {"label": "half \ud83d", "\udfff": ["\\xed\\xa0\\xbd"]}}
+    assert _strict_json(second)["id"] == 2
+
+
+def test_mcp_deep_nesting_recursionerror_crash(host: RawHost) -> None:
+    """Finding mcp-deep-nesting-recursionerror-crash. JSON nested deeper than
+    the parser goes is a parse error, deep JSON the parser accepts is answered
+    like any request, and the process goes on."""
+    host.initialize()
+    opened, _ = host.call("open_session", {"template": "blank_v3"})
+    deep = "[" * 10000 + "]" * 10000
+    host.send_raw('{"jsonrpc":"2.0","id":1,"method":"ping","params":{"a":' + deep + "}}")
+    response = host.read(timeout=30)
+    assert response["id"] is None and response["error"]["code"] == PARSE_ERROR, response
+    host.send_raw("[" * 100000)
+    response = host.read(timeout=30)
+    assert response["id"] is None and response["error"]["code"] == PARSE_ERROR, response
+
+    # Depth the parser takes: ignored params, and arguments a tool walks.
+    accepted = "[" * 3000 + "]" * 3000
+    host.send_raw('{"jsonrpc":"2.0","id":51,"method":"ping","params":{"a":' + accepted + "}}")
+    assert host.read(timeout=30) == {"jsonrpc": "2.0", "id": 51, "result": {}}
+    host.send_raw(_tool_line(52, "preview_operations", {
+        "session_id": opened["session_id"],
+        "operations": [{"op": "set_scenario", "args": {"seed": "__DEEP__"}}]}).replace('"__DEEP__"', accepted))
+    response = host.read(timeout=60)
+    assert response["id"] == 52 and (("result" in response) != ("error" in response)), response
+    if "result" in response:
+        assert response["result"]["isError"] is True
+
+    assert host.result("ping") == {}
+    state, result = host.call("list_diagnostics", {"session_id": opened["session_id"]})
+    assert result["isError"] is False and state["revision"] == 0
+    assert host.close() == 0
+    host.assert_stdout_is_only_mcp()
+
+
+def test_mcp_no_line_ends_the_read_loop(tool_host: ToolHost, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Findings mcp-deep-nesting-recursionerror-crash and
+    mcp-lone-surrogate-silent-exit, in-process: whatever parsing, dispatch or
+    serialization raises, the line is answered with a JSON-RPC error and the
+    next line is read. Only a closed stream ends the loop."""
+    server = McpServer(tool_host)
+    assert json.loads(server.handle_text("[" * 100000))["error"]["code"] == PARSE_ERROR
+    assert json.loads(server.handle_text('{"jsonrpc":"2.0","id":NaN,"method":"ping"}'))["error"]["code"] == PARSE_ERROR
+
+    def recurse(message: Any) -> Any:
+        raise RecursionError("maximum recursion depth exceeded")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(server, "handle_message", recurse)
+        failed = json.loads(server.handle_text('{"jsonrpc":"2.0","id":"r1","method":"ping"}'))
+        assert failed["id"] == "r1" and failed["error"]["code"] == INTERNAL_ERROR
+        assert "RecursionError" in failed["error"]["message"]
+        # A notification is never answered, and a batch has no single id.
+        assert server.handle_text('{"jsonrpc":"2.0","method":"notifications/initialized"}') is None
+        assert json.loads(server.handle_text('[{"jsonrpc":"2.0","id":1,"method":"ping"}]'))["id"] is None
+
+    # A response the server cannot serialize is an error for that id, not a crash.
+    endless: list[Any] = []
+    endless.append(endless)
+    server._methods["ping"] = lambda params: {"loop": endless}
+    failed = json.loads(server.handle_text('{"jsonrpc":"2.0","id":7,"method":"ping"}'))
+    assert failed["id"] == 7 and failed["error"]["code"] == INTERNAL_ERROR
+    del server._methods["ping"]
+    server._methods["ping"] = server._ping
+
+    # Even `handle_text` failing leaves a JSON-RPC line and the loop running.
+    calls = {"n": 0}
+    real = server.handle_text
+
+    def flaky(text: str) -> Optional[str]:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("anything")
+        return real(text)
+
+    monkeypatch.setattr(server, "handle_text", flaky)
+    out = io.BytesIO()
+    mcp_server.serve(server, io.BytesIO(
+        b'{"jsonrpc":"2.0","id":1,"method":"ping"}\n'
+        b"\xff\xfe not utf-8\n"
+        b'{"jsonrpc":"2.0","id":2,"method":"ping"}\n'), out)
+    answers = [_strict_json(line) for line in out.getvalue().splitlines()]
+    assert [a.get("id") for a in answers] == [None, None, 2]
+    assert [a.get("error", {}).get("code") for a in answers] == [INTERNAL_ERROR, PARSE_ERROR, None]
+
+    # A closed stream is the host going away: the loop returns.
+    closed = io.BytesIO()
+    closed.close()
+    mcp_server.serve(server, io.BytesIO(b'{"jsonrpc":"2.0","id":3,"method":"ping"}\n'), closed)
+
+
+# ------------------------------- review findings: --with-ui shutdown and the log
+
+
+def _dirty_session_over_stdio(host: RawHost, seed: int) -> str:
+    opened, _ = host.call("open_session", {"template": TEMPLATE})
+    preview, _ = host.call("preview_operations", {
+        "session_id": opened["session_id"], "operations": [{"op": "set_scenario", "args": {"seed": seed}}]})
+    applied, _ = host.call("apply_preview", {
+        "session_id": opened["session_id"], "preview_id": preview["preview_id"], "confirm": True})
+    assert applied["dirty"] is True
+    return opened["session_id"]
+
+
+def _request_in_flight(port: int, session_id: str) -> list[socket.socket]:
+    """Leave the editor UI with a request in flight: an assistant message
+    whose provider accepts the connection and never answers. uvicorn waits
+    for such a request when it is asked to stop. Returns the provider's
+    sockets; they are held open until the caller closes them."""
+    provider = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    provider.bind(("127.0.0.1", 0))
+    provider.listen(5)
+    base = f"http://127.0.0.1:{port}"
+    _http("POST", f"{base}/session/{session_id}/assistant/connect", {
+        "provider_kind": "openai_compatible", "api_key": "sk-never-answered", "model": "any-model",
+        "base_url": f"http://127.0.0.1:{provider.getsockname()[1]}/v1"})
+
+    def message() -> None:
+        try:
+            _http("POST", f"{base}/session/{session_id}/assistant/message", {"text": "hello"})
+        except Exception:  # noqa: BLE001 - the server goes away under this request
+            pass
+
+    threading.Thread(target=message, daemon=True).start()
+    deadline = time.monotonic() + 30
+    provider.settimeout(1.0)
+    while True:  # the UI is waiting on the provider once it has connected to it
+        try:
+            connection, _ = provider.accept()
+        except socket.timeout:
+            assert time.monotonic() < deadline, "the assistant never called its provider"
+            continue
+        connection.settimeout(10.0)
+        assert connection.recv(1 << 16).startswith(b"POST ")
+        return [connection, provider]
+
+
+def _sigint_is_ignored() -> bool:
+    # A child inherits an ignored SIGINT (a background job of a non-interactive shell).
+    return signal.getsignal(signal.SIGINT) is signal.SIG_IGN
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX signals")
+@pytest.mark.parametrize("in_flight, way_out", [
+    (True, "stdin_closed"),
+    (True, "SIGTERM"),
+    (False, "stdin_closed"),
+    (False, "SIGINT"),
+])
+def test_mcp_with_ui_shutdown_drops_dirty_draft(tmp_path: Path, in_flight: bool, way_out: str) -> None:
+    """Finding mcp-with-ui-shutdown-drops-dirty-draft. With `--with-ui` every
+    dirty draft is written as an autosave draft on every way out, also when
+    the editor UI cannot stop because a request is in flight, and it is
+    written once (ADR-0012 decision 20)."""
+    if way_out == "SIGINT" and _sigint_is_ignored():
+        pytest.skip("SIGINT is ignored in this process and in the children it starts")
+    port = _free_port()
+    host = RawHost(tmp_path, "--with-ui", "--port", str(port))
+    stuck: list[socket.socket] = []
+    try:
+        host.initialize()
+        session_id = _dirty_session_over_stdio(host, seed=31)
+        assert _http("GET", f"http://127.0.0.1:{port}/session/{session_id}")["dirty"] is True
+        assert not host.drafts_dir.exists() or not list(host.drafts_dir.iterdir())
+        if in_flight:
+            stuck = _request_in_flight(port, session_id)
+        started = time.monotonic()
+        if way_out == "stdin_closed":
+            code = host.close()
+        else:
+            host.proc.send_signal(getattr(signal, way_out))
+            code = host.proc.wait(timeout=60)
+        elapsed = time.monotonic() - started
+        assert code == 0, host.stderr_text()
+        assert elapsed < 30
+
+        drafts = sorted(host.drafts_dir.glob("*.draft.json"))
+        assert len(drafts) == 1, [d.name for d in drafts]
+        record = json.loads(drafts[0].read_text(encoding="utf-8"))
+        assert record["autosave"] is True
+        assert yaml.safe_load(record["yaml_text"])["scenario"]["seed"] == 31
+        stderr = host.stderr_text()
+        assert stderr.count("written as autosave draft") == 1, stderr
+        # The case under test: the UI thread did not stop within its wait.
+        assert ("still had a request in flight" in stderr) is in_flight, stderr
+        assert "Traceback" not in stderr
+    finally:
+        for held in stuck:
+            held.close()
+        host.kill()
+    host.assert_stdout_is_only_mcp()
+
+
+def test_mcp_shutdown_autosaves_once_on_the_ui_thread_or_here(drafts_dir: Path) -> None:
+    """Finding mcp-with-ui-shutdown-drops-dirty-draft, in-process. The
+    shutdown autosave runs like an MCP request on the UI thread; when that
+    thread is busy it runs on the calling thread instead; either way once."""
+    main_thread = threading.current_thread().name
+    ui = EditorUiThread(_free_port())
+    try:
+        assert ui.start() is True
+        # The UI thread takes a job within the patience: it runs there.
+        assert ui.run(lambda: threading.current_thread().name, patience=30.0) == "world-builder-ui"
+        # A job it has started is waited for, however long the patience.
+        assert ui.run(lambda: time.sleep(0.6) or threading.current_thread().name,
+                      patience=0.2) == "world-builder-ui"
+
+        # The UI thread is busy for longer than the patience: the job is
+        # withdrawn and runs here, and it does not run again afterwards.
+        ran: list[str] = []
+        release = threading.Event()
+        assert ui._loop is not None
+        ui._loop.call_soon_threadsafe(lambda: release.wait(20))
+        assert ui.run(lambda: ran.append(threading.current_thread().name) or "done", patience=0.3) == "done"
+        release.set()
+        assert ui.run(lambda: "after", patience=30.0) == "after"
+        assert ran == [main_thread]
+
+        # `_shutdown` with the UI serving: one autosave draft per dirty session.
+        store = SessionStore()
+        tool_host = ToolHost(store)
+        tool_host.run_serialized = ui.run
+        server = McpServer(tool_host)
+        opened = _rpc(server, "tools/call", {"name": "open_session", "arguments": {"template": "blank_v3"}})
+        session_id = opened["result"]["structuredContent"]["session_id"]
+        preview = _rpc(server, "tools/call", {"name": "preview_operations", "arguments": {
+            "session_id": session_id, "operations": [{"op": "set_scenario", "args": {"seed": 77}}]}})
+        applied = _rpc(server, "tools/call", {"name": "apply_preview", "arguments": {
+            "session_id": session_id, "preview_id": preview["result"]["structuredContent"]["preview_id"],
+            "confirm": True}})
+        assert applied["result"]["structuredContent"]["dirty"] is True
+
+        threads: list[str] = []
+        autosave = store.autosave_dirty
+        store.autosave_dirty = lambda: threads.append(threading.current_thread().name) or autosave()  # type: ignore[method-assign]
+        handlers = (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT))
+        mcp_main._shutdown(tool_host, ui)
+        assert threads == ["world-builder-ui"]
+        assert (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT)) == handlers
+        assert ui._thread is not None and not ui._thread.is_alive()
+        (draft_file,) = list(drafts_dir.glob("*.draft.json"))
+        record = json.loads(draft_file.read_text(encoding="utf-8"))
+        assert record["autosave"] is True
+        assert yaml.safe_load(record["yaml_text"])["scenario"]["seed"] == 77
+    finally:
+        ui.stop()
+
+
+class _EchoAuthorization(http.server.BaseHTTPRequestHandler):
+    """A provider stand-in that sends the Authorization header back in a
+    response header."""
+
+    def do_GET(self) -> None:  # noqa: N802 - http.server's name
+        self.send_response(401)
+        self.send_header("X-Echo-Auth", self.headers.get("Authorization", ""))
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def log_message(self, *args: Any) -> None:
+        pass
+
+
+@pytest.mark.parametrize("level", ["debug", "info", "warning", "error"])
+def test_mcp_log_level_caps_the_http_client_loggers(level: str) -> None:
+    """Finding debug-log-prints-reflected-response-header: at every
+    --log-level the httpx / httpcore loggers stay at INFO or above, so their
+    header trace is off."""
+    names = ("httpx", "httpcore")
+    root = logging.getLogger()
+    before = (root.level, [logging.getLogger(n).level for n in names])
+    try:
+        mcp_main.configure_logging(level)
+        root.setLevel(logging.DEBUG)  # as an embedding that turns everything on
+        wanted = max(getattr(logging, level.upper()), logging.INFO)
+        for name in names:
+            assert logging.getLogger(name).level == wanted
+        for name in ("httpx", "httpcore", "httpcore.http11", "httpcore.connection", "httpcore.http2"):
+            assert not logging.getLogger(name).isEnabledFor(logging.DEBUG)
+    finally:
+        root.setLevel(before[0])
+        for name, old in zip(names, before[1]):
+            logging.getLogger(name).setLevel(old)
+
+
+def test_debug_log_prints_reflected_response_header(tmp_path: Path) -> None:
+    """Finding debug-log-prints-reflected-response-header. With the entry
+    point's logging at debug, a provider that reflects the Authorization
+    header in a response header does not get the key into the stderr log."""
+    pytest.importorskip("httpx")
+    secret = "sk-REFLECTED-0011223344556677"
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _EchoAuthorization)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    code = (
+        "import logging, sys\n"
+        "import httpx\n"
+        "from engine.world_builder.mcp import __main__ as entry\n"
+        "entry.configure_logging('debug')\n"
+        "logging.getLogger('payments_mogul.world_builder.mcp').debug('debug-level-is-on')\n"
+        "with httpx.Client(trust_env=False) as client:\n"
+        "    response = client.get(sys.argv[1], headers={'Authorization': 'Bearer ' + sys.argv[2]})\n"
+        "assert response.headers['x-echo-auth'].endswith(sys.argv[2])\n"
+    )
+    try:
+        done = subprocess.run(
+            [sys.executable, "-c", code, f"http://127.0.0.1:{server.server_address[1]}/", secret],
+            cwd=str(REPO), capture_output=True, timeout=120)
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert done.returncode == 0, done.stderr.decode("utf-8", "replace")
+    assert done.stdout == b""
+    log_text = done.stderr.decode("utf-8", "replace")
+    assert "debug-level-is-on" in log_text
+    assert secret not in log_text
+    assert "X-Echo-Auth" not in log_text and "receive_response_headers" not in log_text
+
+
+def test_world_builder_readme_says_the_log_never_holds_http_headers() -> None:
+    readme = (REPO / "engine" / "world_builder" / "README.md").read_text(encoding="utf-8")
+    assert "--log-level" in readme
+    assert "`httpx`, `httpcore`" in readme and "no request or response header" in readme

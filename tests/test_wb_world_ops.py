@@ -943,10 +943,13 @@ def test_set_role_binding_refusals(example):
     err = refused(example, ("set_role_binding", {**base, "role": "ctx.instrument", "selector": {"agent_id": SCHEME}}))
     assert (err.reason, err.details["codes"]) == ("reserved_id", ["E_PIPELINE_ROLE_NAME_RESERVED"])
     for selector in ({}, {"local": False}, {"local": True, "product_id": SCHEME_ACCESS},
-                     {"local": True, "agent_id": SCHEME}, {"agent_id": ""}, {"vendor_id": SCHEME}):
+                     {"local": True, "agent_id": SCHEME}, {"agent_id": ""}):
         err = refused(example, ("set_role_binding", {**base, "selector": selector}))
         assert err.reason == "invalid_argument", selector
         assert err.details["codes"] == ["E_PIPELINE_ROLE_SELECTOR_INVALID"]
+    # A misnamed selector key is an unknown argument, as a misnamed top-level one is.
+    err = refused(example, ("set_role_binding", {**base, "selector": {"vendor_id": SCHEME}}))
+    assert (err.reason, err.details["unknown"]) == ("unknown_argument", ["vendor_id"])
     assert refused(example, ("set_role_binding", {**base, "selector": {"agent_id": 7}})).reason == "invalid_argument"
     assert refused(example, ("set_role_binding", base)).reason == "missing_argument"
     assert refused(example, ("set_role_binding", {**base, "product_id": "ghost",
@@ -1356,3 +1359,151 @@ def test_operations_do_not_carry_ids_of_a_shipped_world():
     assert "customer_funds_cash_container" in shipped and "vault" in shipped
     for name in sorted(shipped):
         assert not re.search(rf"""["']{re.escape(name)}["']""", source), name
+
+
+# ------------------------------------------------------------- review findings
+
+
+_GROCERY = {"geography": "domestic", "category": "grocery", "presence": "in_person"}
+_CLAIM_END = {"custodian_role": "correspondent_product", "claim_ref": "settlement"}
+
+# Finding nested-unknown-keys-written: (operation, arguments, the stray key).
+NESTED_UNKNOWN_KEYS: list[tuple[str, dict[str, Any], str]] = [
+    ("update_product", {"product_id": ALPHA_CARD,
+                        "onboarding_friction": {"min": 0.1, "max": 0.2, "mean": 0.15}}, "mean"),
+    ("update_product", {"product_id": ALPHA_CARD,
+                        "transaction_friction": {"min": 0.1, "max": 0.2, "mode": 0.15}}, "mode"),
+    ("update_product", {"product_id": CARD_CHANNEL, "served_needs": [{**_GROCERY, "share": 0.5}]}, "share"),
+    ("update_product", {"product_id": CARD_CHANNEL,
+                        "coding_table": {"default": {"mcc": "5999", "threeds_rate": 0.1,
+                                                     "interchange": 0.02}}}, "interchange"),
+    ("create_product", {**CHANNEL_PRODUCT,
+                        "coding_table": {"default": {"mcc": "5999", "threeds_rate": 0.1},
+                                         "grocery": {"mcc": "5411", "threeds_rate": 0.1, "fee": 1}}}, "fee"),
+    ("create_vendor", {"vendor_id": "vendor_acquirer_two", "vendor_label": "Second Acquirer",
+                       "product": {**SINK_PRODUCT, "onboarding_friction": {"min": 0, "max": 1, "avg": 0.5}}},
+     "avg"),
+    ("create_product", {**ISSUER_PRODUCT, "vendor_id": ALPHA, "value_container_balances": [
+        {"container_ref": "customer_funds_cash_container", "opening_amount": 250.0, "amount": 1}]}, "amount"),
+    ("create_product", {**ISSUER_PRODUCT, "vendor_id": ALPHA, "claims": [
+        {"claim_ref": "settlement", "custodian_role": "correspondent_product", "opening_amount": 5}]},
+     "opening_amount"),
+    ("create_product", {**ISSUER_PRODUCT, "vendor_id": ALPHA,
+                        "settlement_claim_ref": {**_CLAIM_END, "container_ref": "x"}}, "container_ref"),
+    ("create_product", {**ISSUER_PRODUCT, "vendor_id": ALPHA,
+                        "fee_claim_ref": {**_CLAIM_END, "container_ref": "x"}}, "container_ref"),
+    ("create_product", {**ISSUER_PRODUCT, "vendor_id": ALPHA, "deposit_opening_balances": [
+        {"holder_id": POP, "claim_ref": "deposit", "opening_amount": 1, "amount": 1}]}, "amount"),
+    ("create_product", {**CHANNEL_PRODUCT, "entity_roles": {"partner": {"agent_id": SCHEME, "vendor_id": SCHEME}}},
+     "vendor_id"),
+    ("create_calendar", {"calendar_id": "cal_main", "holiday_sources": {"google": {}}}, "google"),
+    ("create_calendar", {"calendar_id": "cal_main",
+                         "holiday_sources": {"local_file": {"path": "x", "fmt": "y"}}}, "fmt"),
+    ("create_calendar", {"calendar_id": "cal_main",
+                         "holiday_sources": {"nager_date": {"country_code": "AE", "api_key": "k"}}}, "api_key"),
+]
+
+
+@pytest.mark.parametrize("name,args,stray", NESTED_UNKNOWN_KEYS,
+                         ids=[f"{n}:{k}" for n, _, k in NESTED_UNKNOWN_KEYS])
+def test_nested_unknown_keys_written_are_refused(example, name, args, stray):
+    """A key a nested object does not have is refused like a misnamed
+    top-level argument, not written into the draft for the loader to ignore."""
+    err = refused(example, (name, args))
+    assert err.reason == "unknown_argument", err.message
+    assert err.details["unknown"] == [stray]
+    assert stray in err.message
+
+
+def test_nested_unknown_keys_written_declared_keys_still_apply(example):
+    ctx = run(example,
+              ("update_product", {"product_id": ALPHA_CARD, "onboarding_friction": {"min": 0.1, "max": 0.2}}),
+              ("update_product", {"product_id": CARD_CHANNEL, "served_needs": [_GROCERY],
+                                  "coding_table": {"default": {"mcc": "5999", "threeds_rate": 0.1},
+                                                   "grocery": {"mcc": "5411", "threeds_rate": 0.2}}}),
+              ("create_calendar", {"calendar_id": "cal_main", "holiday_sources": {
+                  "local_file": {"enabled": True, "path": "configs/reference/calendar_local_example.yaml"},
+                  "nager_date": {"enabled": False, "country_code": "AE", "types": ["Public"]}}}))
+    assert product(ctx, CARD_CHANNEL)["coding_table"]["grocery"] == {"mcc": "5411", "threeds_rate": 0.2}
+    assert_valid(ctx)
+
+
+def test_nested_unknown_keys_written_every_fixed_shape_is_closed():
+    """Every nested object of this family that declares its keys refuses the
+    rest; an object left open is a map whose keys the author names."""
+    open_maps = {
+        ("create_product", "coding_table"), ("create_product", "entity_roles"),
+        ("update_product", "coding_table"), ("clone_vendor", "product_id_map"),
+        ("create_vendor", "product.coding_table"), ("create_vendor", "product.entity_roles"),
+    }
+    found: set[tuple[str, str]] = set()
+
+    def walk(name: str, path: str, schema: Any) -> None:
+        if not isinstance(schema, dict):
+            return
+        for option in schema.get("anyOf", ()):
+            walk(name, path, option)
+        if schema.get("type") == "object":
+            if "properties" in schema:
+                assert schema.get("additionalProperties") is False, (name, path)
+            else:
+                found.add((name, path))
+            for key, sub in (schema.get("properties") or {}).items():
+                walk(name, f"{path}.{key}", sub)
+        walk(name, path, schema.get("items"))
+
+    for name in ALL_OPS:
+        for key, schema in registry.get_spec(name).params.items():
+            walk(name, key, schema)
+    assert found == open_maps
+
+
+# Finding empty-string-ids-accepted: (operation, arguments) that name a new id.
+def _empty_id_cases(empty: str) -> list[tuple[str, dict[str, Any]]]:
+    sink = {**SINK_PRODUCT, "product_id": "prod_new", "entity_roles": {"self_agent": {"agent_id": "vendor_new"}}}
+    sink.pop("default_product_role")
+    return [
+        ("create_calendar", {"calendar_id": empty}),
+        ("create_region", {"region_id": empty, "calendar_id": "cal_main"}),
+        ("create_vendor", {"vendor_id": empty, "vendor_label": "V", "product": sink}),
+        ("create_vendor", {"vendor_id": "vendor_new", "vendor_label": "V",
+                           "product": {**sink, "product_id": empty}}),
+        ("create_product", {**sink, "vendor_id": ACQUIRER, "product_id": empty}),
+        ("create_product", {**sink, "vendor_id": ACQUIRER, "entity_roles": {empty: {"agent_id": ACQUIRER}}}),
+        ("create_product", {**sink, "vendor_id": ACQUIRER,
+                            "claims": [{"claim_ref": empty, "custodian_role": "correspondent_product"}]}),
+        ("clone_vendor", {"vendor_id": ALPHA, "new_vendor_id": empty,
+                          "product_id_map": {ALPHA_CARD: "prod_prepaid_gamma"}}),
+        ("clone_vendor", {"vendor_id": ALPHA, "new_vendor_id": "vendor_gamma",
+                          "product_id_map": {ALPHA_CARD: empty}}),
+        ("clone_product", {"product_id": ACQUIRING, "new_product_id": empty}),
+        ("set_role_binding", {"product_id": ACQUIRING, "role": empty, "selector": {"agent_id": SCHEME}}),
+        ("set_product_claim", {"product_id": ALPHA_CARD, "claim_ref": empty,
+                               "custodian_role": "correspondent_product"}),
+    ]
+
+
+@pytest.mark.parametrize("empty", ["", "   "], ids=["empty", "whitespace"])
+@pytest.mark.parametrize("case", range(len(_empty_id_cases(""))))
+def test_empty_string_ids_accepted_are_refused(example, empty, case):
+    """An operation that creates an entity requires a stable id (spec 97
+    §Operation catalog): an empty or whitespace-only string is not one."""
+    name, args = _empty_id_cases(empty)[case]
+    setup = [("create_calendar", {"calendar_id": "cal_main"})] if name == "create_region" else []
+    err = refused(example, *setup, (name, args))
+    assert err.reason == "invalid_argument", (name, err.reason, err.message)
+    assert err.operation == name
+
+
+def test_empty_string_ids_accepted_on_the_blank_template(blank):
+    """The reproduction of the finding: a vendor, its first product and a
+    calendar with an empty id on the blank template."""
+    for name, args in (
+            ("create_vendor", {"vendor_id": "", "vendor_label": "V", "product": {
+                "product_id": "", "product_label": "P", "product_class": "RetailPayment-Card-Prepaid"}}),
+            ("create_vendor", {"vendor_id": "v", "vendor_label": "V", "product": {
+                "product_id": "", "product_label": "P", "product_class": "RetailPayment-Card-Prepaid"}}),
+            ("create_calendar", {"calendar_id": ""})):
+        err = refused(blank, (name, args))
+        assert err.reason == "invalid_argument", name
+        assert "must not be empty" in err.message
