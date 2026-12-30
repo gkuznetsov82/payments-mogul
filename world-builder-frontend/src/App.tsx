@@ -9,6 +9,7 @@ import { DirtyDialog } from "./components/DirtyDialog";
 import { DraftsDialog } from "./components/DraftsDialog";
 import { EdgeFilters } from "./components/EdgeFilters";
 import { EntityPanel } from "./components/EntityPanel";
+import { FieldFocusScope } from "./components/FieldFocusScope";
 import { GraphActions } from "./components/GraphActions";
 import { GraphCanvas, type GraphCanvasHandle } from "./components/GraphCanvas";
 import { KitMenu } from "./components/KitMenu";
@@ -20,10 +21,16 @@ import { PreviewDialog } from "./components/PreviewDialog";
 import { SectionNav } from "./components/SectionNav";
 import { useEditorSession, type ExportOutcome } from "./hooks/useEditorSession";
 import { api } from "./lib/api";
+import {
+  batchWithChoice,
+  continueDeleteFlow,
+  resolveDeleteFlow,
+  type DeleteFlow,
+  type PendingChoice,
+} from "./lib/deleteFlow";
 import type { OpenSource } from "./lib/editorApi";
 import { downloadText, exportFileName, knownValuesByKey } from "./lib/editorFormat";
 import type {
-  Catalog,
   CatalogEntry,
   DirtyChoice,
   DraftListing,
@@ -32,6 +39,7 @@ import type {
   OperationCall,
   SaveResult,
 } from "./lib/editorTypes";
+import { FieldFocusProvider, type FieldFocus } from "./lib/fieldFocus";
 import { elkLayoutGraph, layoutGraph, neighborhood } from "./lib/layout";
 import {
   diagnosticBelongsToSection,
@@ -168,6 +176,13 @@ export default function App() {
   const [savedDraft, setSavedDraft] = useState<SaveResult | null>(null);
   const [labelDraft, setLabelDraft] = useState<string>("");
   const formNonceRef = useRef(0);
+  // The guided delete the author is in (spec 97 §Delete): the flow last acted
+  // on, and the path whose preview has been asked for.
+  const [deleteFlow, setDeleteFlow] = useState<DeleteFlow | null>(null);
+  const [deletePending, setDeletePending] = useState<PendingChoice | null>(null);
+  // The form field the selected diagnostic names (lib/fieldFocus.ts).
+  const [fieldFocus, setFieldFocus] = useState<FieldFocus | null>(null);
+  const focusNonceRef = useRef(0);
 
   const graphRef = useRef<GraphCanvasHandle>(null);
   // Mental-map continuity (spec 74 §Mental-map continuity): cache positions
@@ -576,8 +591,19 @@ export default function App() {
         });
       }
       navigateToNode(diag.node_id, null);
+      // In Edit the location is also the form field to open: the node is
+      // selected, so the entity pane shows its form, and the path the
+      // diagnostic names is the field (spec 97 §Editor UI).
+      focusNonceRef.current += 1;
+      setFieldFocus({
+        nodeId: diag.node_id,
+        path: diag.path ?? null,
+        code: diag.code,
+        nonce: focusNonceRef.current,
+      });
       return;
     }
+    setFieldFocus(null);
     setNoTargetFallback({
       code: diag.code,
       reason:
@@ -707,6 +733,7 @@ export default function App() {
     setFocusedEdgeId(null);
     setFocusedDiagIndex(null);
     setNoTargetFallback(null);
+    setFieldFocus(null);
     setActiveSection(null);
     setPipelineScope(PIPELINE_SCOPE_AGGREGATE);
     setExpandedProfiles(new Set());
@@ -856,25 +883,23 @@ export default function App() {
     openOperation(call.op, call.args ?? {});
   }
 
-  /** A delete was refused while references remain: preview the same batch
-   *  again with the path the author chose (spec 97 §Delete). */
-  function handleDeleteChoice(onReference: OnReference, rebindMap?: Record<string, unknown>) {
-    const open = editor.currentPreview;
-    if (!open || open.kind !== "refused" || !open.refusal) return;
-    const index = open.refusal.index ?? 0;
-    const operations = open.operations.map((call, i) =>
-      i === index
-        ? {
-            ...call,
-            args: {
-              ...(call.args ?? {}),
-              on_reference: onReference,
-              ...(rebindMap ? { rebind_map: rebindMap } : {}),
-            },
-          }
-        : call,
-    );
-    void editor.preview(operations);
+  /** A delete was refused while references remain, and the author chose how
+   *  to settle them: preview the same batch with that path (spec 97 §Delete).
+   *  Nothing is deleted here. A proposed batch opens in the preview dialog and
+   *  waits for Confirm; a refusal keeps the delete dialog open on it. */
+  async function handleDeleteChoice(onReference: OnReference, rebindMap?: Record<string, unknown>) {
+    const flow = activeDeleteFlow;
+    if (!flow) return;
+    const pending: PendingChoice = {
+      operations: batchWithChoice(flow, onReference, rebindMap),
+      onReference,
+      rebindMap: rebindMap ?? null,
+    };
+    setDeleteFlow(flow);
+    setDeletePending(pending);
+    const result = await editor.preview(pending.operations);
+    setDeleteFlow(continueDeleteFlow(flow, pending, result));
+    setDeletePending(null);
   }
 
   function downloadNormalized() {
@@ -937,16 +962,17 @@ export default function App() {
 
   const hardErrorCount = session ? session.validation.errors.length : 0;
   const currentPreview = editor.currentPreview;
-  const refusedDelete =
-    currentPreview &&
-    currentPreview.kind === "refused" &&
-    currentPreview.refusal?.reason === "references_remain" &&
-    !currentPreview.refusal.from_kit
-      ? currentPreview
-      : null;
-  const refusedCall =
-    refusedDelete?.refusal && refusedDelete.operations[refusedDelete.refusal.index ?? 0]
-      ? refusedDelete.operations[refusedDelete.refusal.index ?? 0]
+  // The guided delete the page is in: a refused delete that still has
+  // references, and every later refusal of a path the author chose for it.
+  const activeDeleteFlow = useMemo(
+    () => resolveDeleteFlow(deleteFlow, deletePending, currentPreview, editor.catalog),
+    [deleteFlow, deletePending, currentPreview, editor.catalog],
+  );
+  // A diagnostic's field is open only in Edit, and only while its node is
+  // the one selected.
+  const activeFieldFocus =
+    editorMode === "edit" && fieldFocus && fieldFocus.nodeId === selectedNodeId
+      ? fieldFocus
       : null;
   const canEditArguments =
     currentPreview !== null &&
@@ -1439,6 +1465,7 @@ export default function App() {
                 selectedNodeId={selectedNodeId}
                 analysis={session.analysis}
                 onOpenOperation={openOperation}
+                onPreview={(operations) => void previewOperations(operations)}
               />
               <OperationsMenu catalog={editor.catalog} onOpenOperation={openOperation} />
             </aside>
@@ -1489,6 +1516,7 @@ export default function App() {
               setFocusedEdgeId(null);
               setFocusedDiagIndex(null);
               setNoTargetFallback(null);
+              setFieldFocus(null);
               // Supernode click expands/collapses the underlying profile —
               // primary progressive-disclosure interaction (spec 74).
               if (id && isSuperNodeId(id)) {
@@ -1522,9 +1550,27 @@ export default function App() {
 
         <aside className="wb-pane wb-pane-right">
           <h2>Details</h2>
+          {/* Labeled fields of the selected entity (Inspect: read-only; Edit:
+              a form that previews operations). With a session open this is
+              the main content of the pane; DetailsPane below keeps the
+              connections. */}
+          <FieldFocusProvider value={activeFieldFocus}>
+            <FieldFocusScope className="wb-slot" testId="slot-entity" focus={activeFieldFocus}>
+              <EntityPanel
+                session={session}
+                mode={editorMode}
+                nodeId={selectedNodeId}
+                target={detailsTarget}
+                onSelectNode={(nodeId) => navigateToNode(nodeId, null)}
+                onPreview={(operations) => void previewOperations(operations)}
+                onOpenOperation={openOperation}
+              />
+            </FieldFocusScope>
+          </FieldFocusProvider>
           <DetailsPane
             target={detailsTarget}
             edges={activeEdges}
+            connectionsOnly={Boolean(session)}
             onRelatedEdgeClick={(e) => {
               // Find the synthetic id of this edge in the laid-out array so
               // the canvas can highlight it.
@@ -1543,17 +1589,6 @@ export default function App() {
               navigateToNode(nodeId, null);
             }}
           />
-          {/* Extension slot: labeled fields of the selected entity (Inspect:
-              read-only; Edit: a form that previews operations). */}
-          <aside className="wb-slot" data-testid="slot-entity">
-            <EntityPanel
-              session={session}
-              mode={editorMode}
-              nodeId={selectedNodeId}
-              onPreview={(operations) => void previewOperations(operations)}
-              onOpenOperation={openOperation}
-            />
-          </aside>
           <h2>Diagnostics</h2>
           <DiagnosticsList
             diagnostics={diagnostics}
@@ -1623,15 +1658,19 @@ export default function App() {
           onEditArguments={canEditArguments ? handleEditArguments : undefined}
           onIssueConfirmToken={editor.issueConfirmToken}
           refusalActions={
-            refusedDelete?.refusal &&
-            refusedCall &&
-            hasOnReference(editor.catalog, refusedCall.op) ? (
+            activeDeleteFlow ? (
               <DeleteDialog
-                refusal={refusedDelete.refusal}
-                operation={refusedCall}
+                refusal={activeDeleteFlow.refusal}
+                operation={activeDeleteFlow.operations[activeDeleteFlow.index] ?? null}
                 choices={editor.catalog?.helpers.on_reference}
+                references={activeDeleteFlow.references}
+                document={session?.document.parsed ?? null}
+                attempt={activeDeleteFlow.attempt}
+                blocked={activeDeleteFlow.blocked}
                 busy={editor.busy}
-                onChoose={handleDeleteChoice}
+                onChoose={(onReference, rebindMap) =>
+                  void handleDeleteChoice(onReference, rebindMap)
+                }
                 onCancel={editor.cancelPreview}
               />
             ) : undefined
@@ -1712,12 +1751,6 @@ function renderValidBadge(sessionValidation: ValidationReport | null, run: RunSt
       INVALID
     </span>
   );
-}
-
-function hasOnReference(catalog: Catalog | null, op: string): boolean {
-  if (!catalog) return false;
-  const entry = [...catalog.operations, ...catalog.kits].find((e) => e.name === op);
-  return Boolean(entry && "on_reference" in entry.arguments.properties);
 }
 
 function parseSyntheticEdgeIndex(syntheticId: string): number | null {

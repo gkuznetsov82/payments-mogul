@@ -171,8 +171,25 @@ async def entity(session_id: str, kind: str, id: str, profile_id: Optional[str] 
 
 
 @router.get("/session/{session_id}/inspect")
-async def inspect(session_id: str, node_id: str) -> Any:
-    return _json(inspect_mod.inspect_node(store.get(session_id), node_id))
+async def inspect(
+    session_id: str,
+    node_id: Optional[str] = None,
+    edge_source: Optional[str] = None,
+    edge_target: Optional[str] = None,
+    edge_kind: Optional[str] = None,
+) -> Any:
+    """The labeled fields of a selected node (`node_id`) or of a selected edge
+    (`edge_source`, `edge_target` and `edge_kind` together)."""
+    session = store.get(session_id)
+    edge = (edge_source, edge_target, edge_kind)
+    if node_id is not None and all(part is None for part in edge):
+        return _json(inspect_mod.inspect_node(session, node_id))
+    if node_id is None and all(part is not None for part in edge):
+        return _json(inspect_mod.inspect_edge(session, edge_source, edge_target, edge_kind))
+    raise EditorError(
+        400, "invalid_request",
+        "give node_id, or edge_source, edge_target and edge_kind together",
+        session_id=session_id)
 
 
 @router.get("/session/{session_id}/diagnostic/{code}")

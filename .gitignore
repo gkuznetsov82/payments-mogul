@@ -30,3 +30,10 @@ Thumbs.db
 
 # Office lock files (e.g. ~$ Notes.docx)
 ~$*
+
+# World Builder local drafts and vault (spec 97 §Document model, ADR-0012
+# decision 16). They live outside the repository by default
+# (~/.payments-mogul/); these rules cover one created inside the tree by mistake.
+.payments-mogul/
+**/world-builder/drafts/
+*.draft.json

@@ -1,4 +1,5 @@
-import { render, screen } from "@testing-library/react";
+import { render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
 
 import { DetailsPane } from "../components/DetailsPane";
@@ -9,7 +10,7 @@ describe("DetailsPane", () => {
     expect(screen.getByTestId("details-empty")).toBeInTheDocument();
   });
 
-  it("renders id/kind/label/attrs for a node target", () => {
+  it("renders id/kind/label for a node target and keeps the raw payload in a collapsed block", () => {
     render(
       <DetailsPane
         target={{
@@ -28,9 +29,191 @@ describe("DetailsPane", () => {
     );
     expect(screen.getByTestId("details-kind")).toHaveTextContent("product");
     expect(screen.getByTestId("details-label")).toHaveTextContent("Alpha Prepaid Card");
+    // The raw payload is still in the pane, as a secondary view.
     const attrs = screen.getByTestId("details-attrs");
     expect(attrs.textContent).toContain("RetailPayment-Card-Prepaid");
     expect(attrs.textContent).toContain("vendor_alpha");
+    expect(attrs.closest("details")).toBe(screen.getByTestId("details-raw"));
+  });
+
+  it("the raw analysis payload is collapsed by default and is not the main content (ADR-0012 decision 21)", async () => {
+    const user = userEvent.setup();
+    render(
+      <DetailsPane
+        target={{
+          kind: "node",
+          node: {
+            id: "product:V/P",
+            kind: "product",
+            label: "P",
+            attrs: {
+              vendor_id: "V",
+              product_class: "SinkProduct",
+              pipeline_profile_id: "acquiring_pipeline",
+            },
+          },
+        }}
+      />,
+    );
+    const raw = screen.getByTestId("details-raw");
+    expect(raw.tagName).toBe("DETAILS");
+    expect(raw).not.toHaveAttribute("open");
+    expect(within(raw).getByText("Raw analysis payload")).toBeVisible();
+    expect(screen.getByTestId("details-attrs")).not.toBeVisible();
+    // No "attrs" heading and no JSON outside the collapsed block.
+    expect(screen.queryByText("attrs")).toBeNull();
+    const pane = screen.getByTestId("details-pane");
+    const outside = pane.cloneNode(true) as HTMLElement;
+    outside.querySelector("details")!.remove();
+    expect(outside.textContent).not.toContain('"product_class"');
+    expect(outside.textContent).not.toContain("{");
+    // The labeled fields are the main content, and they are visible.
+    const summary = screen.getByTestId("kind-summary-product");
+    expect(summary).toBeVisible();
+    expect(within(summary).getByText("class")).toBeVisible();
+    expect(within(summary).getByText("SinkProduct")).toBeVisible();
+    expect(within(summary).getByText("acquiring_pipeline")).toBeVisible();
+    // The author may still open the raw view.
+    await user.click(within(raw).getByText("Raw analysis payload"));
+    expect(raw).toHaveAttribute("open");
+    expect(screen.getByTestId("details-attrs")).toBeVisible();
+  });
+
+  it("labels every attribute of a node kind that has no summary of its own", () => {
+    render(
+      <DetailsPane
+        target={{
+          kind: "node",
+          node: {
+            id: "calendar:cal_default",
+            kind: "calendar",
+            label: "cal_default",
+            attrs: {
+              weekend_profile: "sat_sun",
+              holiday_source_policy: "local_only",
+              non_working_overrides: ["2026-01-01", "2026-12-25"],
+              holiday_sources: { local_file: { enabled: true } },
+              label: null,
+            },
+          },
+        }}
+      />,
+    );
+    const fields = screen.getByTestId("details-fields");
+    const rows = within(fields).getAllByTestId("details-field");
+    expect(rows.map((r) => r.getAttribute("data-key"))).toEqual([
+      "weekend_profile",
+      "holiday_source_policy",
+      "non_working_overrides",
+      "holiday_sources",
+      "label",
+    ]);
+    expect(rows[0]).toHaveTextContent("weekend_profile");
+    expect(rows[0]).toHaveTextContent("sat_sun");
+    // Lists and objects read as text, not as JSON.
+    expect(rows[2]).toHaveTextContent("2026-01-01, 2026-12-25");
+    expect(rows[3].textContent).not.toContain("{");
+    expect(rows[3]).toHaveTextContent("enabled: yes");
+    expect(rows[4]).toHaveTextContent("—");
+    expect(screen.getByTestId("details-raw")).not.toHaveAttribute("open");
+  });
+
+  it("shows no fields block for a node without attributes", () => {
+    render(
+      <DetailsPane
+        target={{ kind: "node", node: { id: "region:r", kind: "region", label: "r", attrs: {} } }}
+      />,
+    );
+    expect(screen.queryByTestId("details-fields")).toBeNull();
+    expect(screen.getByTestId("details-raw")).not.toHaveAttribute("open");
+  });
+
+  it("labels the attributes of an edge and collapses its raw payload", () => {
+    render(
+      <DetailsPane
+        target={{
+          kind: "edge",
+          edge: {
+            source: "pop:pop_main",
+            target: "product:vendor_alpha/prod_prepaid_alpha",
+            kind: "linked_to",
+            attrs: { known: true, onboarded_count: 0 },
+          },
+        }}
+      />,
+    );
+    const rows = within(screen.getByTestId("details-fields")).getAllByTestId("details-field");
+    expect(rows.map((r) => r.textContent)).toEqual(["knownyes", "onboarded_count0"]);
+    const raw = screen.getByTestId("details-raw");
+    expect(raw).not.toHaveAttribute("open");
+    expect(screen.getByTestId("details-attrs")).not.toBeVisible();
+    expect(screen.getByTestId("details-attrs").textContent).toContain('"onboarded_count": 0');
+  });
+
+  it("with connectionsOnly a node shows its connections and leaves the fields to the entity pane", () => {
+    render(
+      <DetailsPane
+        connectionsOnly
+        target={{
+          kind: "node",
+          node: {
+            id: "product:V/P",
+            kind: "product",
+            label: "P",
+            attrs: { vendor_id: "V", product_class: "SinkProduct" },
+          },
+        }}
+        edges={[{ source: "vendor:V", target: "product:V/P", kind: "owns", attrs: {} }]}
+      />,
+    );
+    expect(screen.getByTestId("details-pane")).toHaveAttribute("data-connections-only", "true");
+    expect(screen.getAllByTestId("related-edge-row")).toHaveLength(1);
+    expect(screen.queryByTestId("details-label")).toBeNull();
+    expect(screen.queryByTestId("kind-summary-product")).toBeNull();
+    expect(screen.queryByTestId("details-raw")).toBeNull();
+    expect(screen.queryByTestId("details-attrs")).toBeNull();
+  });
+
+  it("with connectionsOnly an edge shows its two ends, and the cross-pipeline jump when it is one", async () => {
+    const user = userEvent.setup();
+    const clicked: string[] = [];
+    const { rerender } = render(
+      <DetailsPane
+        connectionsOnly
+        onRelatedNodeClick={(id) => clicked.push(id)}
+        target={{
+          kind: "edge",
+          edge: { source: "pop:POP", target: "product:V/P", kind: "linked_to", attrs: { known: true } },
+        }}
+      />,
+    );
+    expect(screen.getByTestId("details-pane")).toHaveAttribute("data-connections-only", "true");
+    expect(screen.getByTestId("edge-source-link")).toHaveTextContent("pop:POP");
+    expect(screen.getByTestId("edge-target-link")).toHaveTextContent("product:V/P");
+    await user.click(screen.getByTestId("edge-target-link"));
+    expect(clicked).toEqual(["product:V/P"]);
+    // The fields and the raw payload of the edge are the entity pane's.
+    expect(screen.queryByTestId("details-id")).toBeNull();
+    expect(screen.queryByTestId("details-fields")).toBeNull();
+    expect(screen.queryByTestId("details-raw")).toBeNull();
+
+    rerender(
+      <DetailsPane
+        connectionsOnly
+        target={{
+          kind: "edge",
+          edge: {
+            source: "pv:a:outgoing:X",
+            target: "pv:b:fee:f",
+            kind: "pv_cross_pipeline",
+            attrs: { trigger_id: "X", target_profile_id: "b", target_node_id: "pv:b:fee:f" },
+          },
+        }}
+      />,
+    );
+    expect(screen.getByTestId("kind-summary-cross-pipeline")).toBeInTheDocument();
+    expect(screen.getByTestId("cross-target-link")).toHaveTextContent("pv:b:fee:f");
+    expect(screen.queryByTestId("details-raw")).toBeNull();
   });
 
   it("renders source/target/kind for an edge target", () => {

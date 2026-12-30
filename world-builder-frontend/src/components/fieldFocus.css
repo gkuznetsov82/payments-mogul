@@ -1,0 +1,7 @@
+/* The form field a selected diagnostic names (lib/fieldFocus.ts). */
+
+[data-field-focused="true"] {
+  outline: 2px solid var(--wb-focus);
+  outline-offset: 2px;
+  background: rgba(255, 211, 61, 0.08);
+}

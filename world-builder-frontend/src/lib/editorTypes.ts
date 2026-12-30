@@ -15,11 +15,22 @@ export interface OperationCall {
   args: Record<string, unknown>;
 }
 
+/** The assistant connection of a session; never the key, not even masked.
+ *  `SessionState.assistant` is `{connected: false}` while no connection was
+ *  made, and otherwise the status without `supported_provider_kinds`;
+ *  `GET /session/{id}/assistant` and the connect / disconnect answers carry
+ *  every field. */
 export interface AssistantStatus {
+  ok?: boolean;
+  session_id?: string;
   connected: boolean;
   provider_kind?: string | null;
   base_url?: string | null;
   model?: string | null;
+  /** User messages and final replies the service holds for this connection. */
+  message_count?: number;
+  /** The provider kinds `POST .../assistant/connect` accepts (assistant routes only). */
+  supported_provider_kinds?: string[];
   [extra: string]: unknown;
 }
 
@@ -351,11 +362,22 @@ export interface InspectPayload {
   sections: InspectSection[];
   actions: InspectAction[];
   raw: Record<string, unknown>;
+  /** Present when a selected edge was asked for (`edge_source`, `edge_target`,
+   *  `edge_kind`): the edge the payload is about. `node_id` is then
+   *  `<source>-><target>:<kind>`. */
+  edge?: { source: string; target: string; kind: string };
 }
 
 // ---------------------------------------------------------------- assistant
-// Routes of engine/world_builder/assistant.py (next delivery stage).
+// Routes of engine/world_builder/assistant.py. A refusal is a `RefusalBody`
+// with a `reason`: `assistant_not_connected` (409), `assistant_busy` (409),
+// `assistant_upstream_error` (502, with `upstream_status` and a scrubbed
+// `upstream_detail`), `unsupported_provider_kind` (400, with
+// `supported_provider_kinds`), `invalid_request` (400, with `field` or
+// `missing`).
 
+/** Body of `POST /session/{id}/assistant/connect`. The key goes to the local
+ *  service in this body only; no response carries it. */
 export interface AssistantConnectRequest {
   provider_kind: "openai_compatible" | string;
   base_url: string;
@@ -363,11 +385,32 @@ export interface AssistantConnectRequest {
   model: string;
 }
 
+/** One batch the assistant previewed while it answered a message. */
+export interface AssistantProposal {
+  preview_id: string;
+  /** Whether the loader accepts the proposed document. */
+  valid: boolean;
+  /** Operation names of the batch, in order. */
+  operations: string[];
+  /** Hard error codes of the proposed document. */
+  error_codes: string[];
+}
+
+/** `POST /session/{id}/assistant/message` (200). */
 export interface AssistantMessageResult {
   ok?: boolean;
+  session_id?: string;
   /** The assistant's text reply. */
-  reply?: string | null;
-  /** A proposed batch, already previewed by the service, when the model proposed one. */
-  preview?: PreviewBody | null;
+  reply: string;
+  /** Every batch previewed for this message, in order. */
+  proposals: AssistantProposal[];
+  /** The full preview body of the last proposal that is still pending, or null. */
+  preview: PreviewBody | null;
+  /** Names of the tools the model called, in order. */
+  tool_calls: string[];
+  /** Model calls this message took. */
+  rounds: number;
+  /** `completed`, or `round_limit` when the model was stopped with calls open. */
+  stopped: "completed" | "round_limit" | string;
   [extra: string]: unknown;
 }

@@ -1,0 +1,230 @@
+/* The structured details pane (spec 97 §Editor UI, ADR-0012 decision 21):
+   labeled fields of the selected entity, read-only in Inspect, a form in
+   Edit. Colors are the variables of styles.css. */
+
+.wb-entity-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 11px;
+}
+.wb-entity-panel[data-state="empty"] { display: none; }
+.wb-entity-panel:not([data-state="empty"]) {
+  background: var(--wb-bg);
+  border: 1px solid var(--wb-border);
+  padding: 8px;
+  margin-top: 6px;
+}
+
+.wb-entity-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+}
+.wb-entity-header h3 { margin: 0; font-size: 13px; color: var(--wb-fg); }
+.wb-entity-id {
+  flex-basis: 100%;
+  color: var(--wb-muted);
+  font-family: inherit;
+  font-size: 10px;
+  word-break: break-all;
+}
+
+.wb-entity-shape {
+  align-self: flex-start;
+  border: 1px solid var(--wb-accent);
+  border-left-width: 3px;
+  background: var(--wb-panel-2);
+  color: var(--wb-fg);
+  padding: 2px 8px;
+  cursor: help;
+}
+.wb-entity-shape-label { font-weight: 600; color: var(--wb-accent); }
+.wb-entity-shape code { color: var(--wb-muted); font-family: inherit; font-size: 10px; }
+
+.wb-entity-note {
+  color: var(--wb-muted);
+  font-style: italic;
+  border-left: 3px solid var(--wb-border);
+  padding: 2px 6px;
+}
+.wb-entity-note[data-testid="entity-fallback"] { border-left-color: var(--wb-warn); }
+
+.wb-entity-form { display: flex; flex-direction: column; gap: 6px; margin: 0; }
+
+.wb-entity-section {
+  background: var(--wb-panel-2);
+  border: 1px solid var(--wb-border);
+  padding: 6px 8px;
+}
+.wb-entity-fold > summary { cursor: pointer; list-style-position: inside; color: var(--wb-muted); }
+.wb-entity-fold > summary h4 { display: inline; }
+.wb-entity-fold[open] > summary { margin-bottom: 4px; }
+.wb-entity-section h4 {
+  margin: 0;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 1px;
+  color: var(--wb-accent);
+}
+.wb-entity-count { color: var(--wb-muted); letter-spacing: 0; }
+.wb-entity-none { color: var(--wb-muted); font-style: italic; }
+
+.wb-entity-fields { display: flex; flex-direction: column; gap: 2px; }
+.wb-entity-field {
+  display: grid;
+  grid-template-columns: minmax(78px, 34%) 1fr;
+  gap: 2px 8px;
+  align-items: baseline;
+  border-left: 2px solid transparent;
+  padding-left: 4px;
+  margin-left: -6px;
+}
+.wb-entity-field-label { color: var(--wb-muted); word-break: break-word; }
+.wb-entity-field-label[title] { cursor: help; }
+.wb-entity-field-value {
+  color: var(--wb-fg);
+  word-break: break-word;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.wb-entity-unset { color: var(--wb-muted); }
+
+.wb-entity-field-changed { border-left-color: var(--wb-focus); }
+.wb-entity-field-changed .wb-entity-field-label { color: var(--wb-focus); }
+.wb-entity-field-invalid { border-left-color: var(--wb-error); }
+.wb-entity-changed-mark { color: var(--wb-focus); }
+.wb-entity-was { color: var(--wb-muted); font-size: 10px; }
+.wb-entity-error { color: var(--wb-error); font-size: 10px; }
+/* The help of a field is on its label (title); in Edit it also shows under
+   the input while the field has the keyboard focus. */
+.wb-entity-help { display: none; color: var(--wb-muted); font-size: 10px; }
+.wb-entity-field:focus-within .wb-entity-help { display: block; }
+.wb-entity-inline { word-break: break-word; }
+
+.wb-entity-chips { display: flex; flex-wrap: wrap; gap: 3px; }
+.wb-entity-chip {
+  border: 1px solid var(--wb-border);
+  background: var(--wb-bg);
+  padding: 0 5px;
+}
+.wb-entity-list { margin: 0; padding-left: 14px; }
+.wb-entity-list li { margin-bottom: 1px; }
+.wb-entity-subkey { color: var(--wb-muted); }
+.wb-entity-subline { display: block; }
+
+/* `.wb-pane textarea` of styles.css is the YAML box (tall, growing); the
+   inputs of a field are small, so these rules are one class more specific. */
+.wb-entity-panel .wb-entity-field input[type="text"],
+.wb-entity-panel .wb-entity-field input[type="number"],
+.wb-entity-panel .wb-entity-field select,
+.wb-entity-panel .wb-entity-field textarea {
+  background: var(--wb-bg);
+  color: var(--wb-fg);
+  border: 1px solid var(--wb-border);
+  padding: 3px 6px;
+  font-family: inherit;
+  font-size: 11px;
+  width: 100%;
+  min-width: 0;
+}
+.wb-entity-field input:focus,
+.wb-entity-field select:focus,
+.wb-entity-field textarea:focus { outline: 1px solid var(--wb-accent); outline-offset: -1px; }
+.wb-entity-panel .wb-entity-field textarea {
+  flex: none;
+  resize: vertical;
+  min-height: 34px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.wb-entity-panel .wb-entity-field-invalid input,
+.wb-entity-panel .wb-entity-field-invalid select,
+.wb-entity-panel .wb-entity-field-invalid textarea { border-color: var(--wb-error); }
+.wb-entity-money { display: grid; grid-template-columns: 1fr 64px; gap: 4px; }
+.wb-entity-multi { display: flex; flex-direction: column; gap: 2px; }
+.wb-entity-panel .wb-entity-field textarea.wb-entity-longtext { word-break: break-word; }
+.wb-entity-check { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+
+.wb-entity-rows { display: flex; flex-direction: column; gap: 4px; margin-top: 4px; }
+.wb-entity-row {
+  background: var(--wb-bg);
+  border: 1px solid var(--wb-border);
+  padding: 4px 8px;
+}
+/* The actions of a row sit at the right of its title, small; when the two do
+   not fit on one line the actions go under the title. */
+.wb-entity-row-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 8px;
+  margin-bottom: 2px;
+}
+.wb-entity-row-head > .wb-entity-actions { margin: 0 0 0 auto; gap: 3px; }
+.wb-entity-panel .wb-entity-row-head button[data-testid="entity-action"] { font-size: 10px; padding: 0 5px; }
+.wb-entity-row-title { color: var(--wb-fg); font-weight: 600; overflow-wrap: anywhere; }
+.wb-entity-panel .wb-entity-row-link {
+  background: transparent;
+  border: none;
+  padding: 0;
+  color: var(--wb-fg);
+  font-weight: 600;
+  text-decoration: underline dotted;
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.wb-entity-panel .wb-entity-row-link:hover { color: var(--wb-accent); }
+
+.wb-entity-actions { display: flex; flex-wrap: wrap; gap: 4px 10px; margin-top: 4px; }
+.wb-entity-action-group { display: inline-flex; flex-wrap: wrap; gap: 4px; }
+.wb-entity-panel button {
+  background: var(--wb-panel);
+  color: var(--wb-fg);
+  border: 1px solid var(--wb-border);
+  padding: 3px 8px;
+  cursor: pointer;
+  font-family: inherit;
+  font-size: 11px;
+}
+.wb-entity-panel button:hover:not(:disabled) { border-color: var(--wb-accent); color: var(--wb-accent); }
+.wb-entity-panel button:disabled { opacity: 0.5; cursor: not-allowed; }
+.wb-entity-panel button.wb-btn-primary { border-color: var(--wb-accent); color: var(--wb-accent); font-weight: 600; }
+.wb-entity-panel button.wb-btn-danger { border-color: var(--wb-error); color: var(--wb-error); }
+.wb-entity-panel button.wb-btn-danger:hover:not(:disabled) { background: var(--wb-error); color: #fff; }
+
+.wb-entity-formbar {
+  position: sticky;
+  bottom: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  background: var(--wb-bg);
+  border-top: 1px solid var(--wb-border);
+  padding: 6px 0 2px 0;
+}
+.wb-entity-batch { color: var(--wb-muted); font-size: 10px; word-break: break-word; }
+
+.wb-entity-raw summary {
+  color: var(--wb-muted);
+  cursor: pointer;
+  font-size: 11px;
+  user-select: none;
+}
+.wb-entity-raw summary:hover { color: var(--wb-accent); }
+.wb-entity-raw pre {
+  background: var(--wb-panel-2);
+  border: 1px solid var(--wb-border);
+  padding: 6px;
+  font-size: 11px;
+  white-space: pre-wrap;
+  word-break: break-all;
+  overflow: auto;
+  max-height: 200px;
+  margin: 4px 0 0 0;
+}

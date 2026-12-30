@@ -1,0 +1,504 @@
+/* The guided delete, the graph actions and the diagnostics of the World
+ * Builder page, end to end (spec 97 §Delete, §Editor UI; ADR-0012 decision
+ * 22; acceptance criteria 7 and 19, UI side). The service is a mocked `fetch`
+ * that answers with payloads captured from the real service
+ * (deleteHarness.ts).
+ */
+
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import App from "../App";
+import type { SessionState } from "../lib/editorTypes";
+import {
+  deleteCaptured,
+  deleteService,
+  GIFT_LINK_PATH,
+  type DeleteFamily,
+} from "./deleteHarness";
+import { captured } from "./editorHarness";
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+type User = ReturnType<typeof userEvent.setup>;
+
+const GIFT_NODE = "product:vendor_alpha/prod_gift_alpha";
+const DELETE_GIFT = { product_id: "prod_gift_alpha", vendor_id: "vendor_alpha" };
+
+function graphNodeIds(): string[] {
+  return Array.from(document.querySelectorAll(".react-flow__node")).map(
+    (n) => n.getAttribute("data-id") ?? "",
+  );
+}
+
+function diagnosticCodes(): string[] {
+  return screen.queryAllByTestId("diagnostic-row").map((r) => r.getAttribute("data-code") ?? "");
+}
+
+function yamlText(): string {
+  return (screen.getByTestId("yaml-input") as HTMLTextAreaElement).value;
+}
+
+/** The codes the page lists for a session state: the analysis diagnostics,
+ *  then what only the loader reported. */
+function codesOf(state: SessionState): string[] {
+  const { analysis, validation } = state;
+  const key = (d: { severity: string; code: string; path: string | null; message: string }) =>
+    `${d.severity}|${d.code}|${d.path ?? ""}|${d.message}`;
+  const listed = [...analysis.errors, ...analysis.warnings, ...analysis.unresolved_refs];
+  const seen = new Set(listed.map(key));
+  for (const d of [...validation.errors, ...validation.warnings]) {
+    if (!seen.has(key(d))) listed.push(d);
+  }
+  return listed.map((d) => d.code);
+}
+
+/** Open the captured world as a draft from pasted text. */
+async function openWorld(family: DeleteFamily = "product") {
+  const service = deleteService(family);
+  const user = userEvent.setup();
+  render(<App />);
+  await waitFor(() =>
+    expect((screen.getByTestId("select-template") as HTMLSelectElement).options.length).toBe(
+      captured.templates().body.templates.length + 1,
+    ),
+  );
+  fireEvent.change(screen.getByTestId("yaml-input"), {
+    target: { value: "config_version: v0\n# the service is mocked\n" },
+  });
+  await user.click(screen.getByTestId("btn-open-text"));
+  await screen.findByTestId("session-status");
+  await waitFor(() => expect(service.callsTo("GET", "/operations")).toHaveLength(1));
+  await waitFor(() => expect(graphNodeIds().length).toBeGreaterThan(0));
+  return { service, user };
+}
+
+async function editMode(user: User) {
+  await user.click(screen.getByTestId("mode-edit"));
+  await screen.findByTestId("graph-actions");
+}
+
+/** Select a node on the graph, as a click on it does. */
+async function selectNode(nodeId: string) {
+  const node = document.querySelector(`.react-flow__node[data-id="${nodeId}"]`);
+  if (!node) throw new Error(`the graph has no node '${nodeId}'`);
+  fireEvent.click(node);
+  await waitFor(() =>
+    expect(screen.getByTestId("graph-selection-actions")).toHaveAttribute("data-node-id", nodeId),
+  );
+}
+
+function graphAction(op: string): HTMLElement {
+  const found = screen.getAllByTestId("graph-action").find((b) => b.getAttribute("data-op") === op);
+  if (!found) throw new Error(`no graph action for '${op}'`);
+  return found;
+}
+
+/** Edit mode, the linked product selected, Delete pressed: the delete dialog. */
+async function refusedDeleteOfGift(family: DeleteFamily = "product") {
+  const ctx = await openWorld(family);
+  await editMode(ctx.user);
+  await selectNode(GIFT_NODE);
+  await ctx.user.click(graphAction("delete_product"));
+  const dialog = await screen.findByTestId("delete-dialog");
+  return { ...ctx, dialog };
+}
+
+function previewBodies(service: ReturnType<typeof deleteService>) {
+  return service.callsTo("POST", "/preview").map((c) => c.body);
+}
+
+describe("guided delete (criterion 7)", () => {
+  it("a delete refused while a Pop link names the product opens the dialog with that link", async () => {
+    const { service, dialog } = await refusedDeleteOfGift();
+    // The delete was previewed with the default on_reference: nothing chosen yet.
+    expect(previewBodies(service)).toEqual([
+      { operations: [{ op: "delete_product", args: DELETE_GIFT }] },
+    ]);
+    expect(screen.getByTestId("preview-refusal")).toHaveAttribute("data-reason", "references_remain");
+    expect(dialog).toHaveAttribute("data-op", "delete_product");
+    expect(dialog.textContent).toContain("1 reference remains");
+    const rows = within(dialog).getAllByTestId("delete-reference");
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toHaveAttribute("data-kind", "product_link");
+    expect(rows[0].textContent).toContain(GIFT_LINK_PATH);
+    expect(rows[0].textContent).toContain("Pop 'pop_main' links to instrument");
+    for (const id of ["delete-cancel", "delete-rebind", "delete-remove-dependents", "delete-cascade"]) {
+      expect(within(dialog).getByTestId(id)).toBeInTheDocument();
+    }
+    // The rebind targets come from the open draft.
+    expect(within(dialog).getByTestId("delete-rebind-target")).toHaveAttribute(
+      "data-candidate-count",
+      "3",
+    );
+    // Nothing was removed.
+    expect(graphNodeIds()).toContain(GIFT_NODE);
+    expect(service.callsTo("POST", "/apply")).toHaveLength(0);
+    expect(screen.queryByTestId("preview-confirm")).toBeNull();
+  });
+
+  it("Remove dependents is previewed, lists the link it removes, Confirm applies and Undo restores", async () => {
+    const { service, user, dialog } = await refusedDeleteOfGift();
+    const before = yamlText();
+    const openCodes = codesOf(deleteCaptured.open().body);
+    expect(diagnosticCodes()).toEqual(openCodes);
+
+    await user.click(within(dialog).getByTestId("delete-remove-dependents"));
+    await waitFor(() => expect(service.callsTo("POST", "/preview")).toHaveLength(2));
+    expect(previewBodies(service)[1]).toEqual({
+      operations: [
+        { op: "delete_product", args: { ...DELETE_GIFT, on_reference: "remove_dependents" } },
+      ],
+    });
+
+    // The chosen path opens in the ordinary preview dialog and waits for Confirm.
+    const removed = await screen.findAllByTestId("removed-row");
+    expect(screen.queryByTestId("delete-dialog")).toBeNull();
+    expect(removed).toHaveLength(2);
+    const link = removed.find((r) => r.textContent?.includes("product_link"))!;
+    expect(link.textContent).toContain(GIFT_LINK_PATH);
+    expect(link.textContent).toContain("names the deleted product 'vendor_alpha/prod_gift_alpha'");
+    expect(removed.map((r) => r.textContent).join(" ")).toContain(
+      "world.vendor_agents[vendor_alpha].products[prod_gift_alpha]",
+    );
+    // The dialog shows the proposed document's diagnostics; the page still the session's.
+    const preview = deleteCaptured.productRemoveDependents().body;
+    expect(
+      within(screen.getByTestId("preview-dialog"))
+        .getAllByTestId("preview-diagnostic")
+        .map((d) => d.getAttribute("data-code")),
+    ).toEqual([...preview.validation.errors, ...preview.validation.warnings].map((d) => d.code));
+    expect(diagnosticCodes()).toEqual(openCodes);
+    expect(service.callsTo("POST", "/apply")).toHaveLength(0);
+    expect(graphNodeIds()).toContain(GIFT_NODE);
+    expect(yamlText()).toBe(before);
+
+    // Confirm applies that batch.
+    await user.click(screen.getByTestId("preview-confirm"));
+    await waitFor(() => expect(screen.queryByTestId("preview-dialog")).toBeNull());
+    expect(service.callsTo("POST", "/apply")[0].body).toEqual({ preview_id: preview.preview_id });
+    const applied = deleteCaptured.productApplied().body;
+    await waitFor(() => expect(graphNodeIds()).not.toContain(GIFT_NODE));
+    expect(yamlText()).toBe(applied.document.yaml_text);
+    expect(yamlText()).not.toContain("prod_gift_alpha");
+    // The diagnostics list is the new session's.
+    expect(diagnosticCodes()).toEqual(codesOf(applied));
+    expect(diagnosticCodes()).not.toEqual(openCodes);
+    expect(screen.getByTestId("session-dirty")).toHaveAttribute("data-dirty", "true");
+    const undo = screen.getByTestId("btn-undo");
+    expect(undo).toBeEnabled();
+    expect(undo).toHaveAttribute("title", "Undo: delete_product");
+
+    // Undo restores the product and the link.
+    await user.click(undo);
+    await waitFor(() => expect(graphNodeIds()).toContain(GIFT_NODE));
+    expect(yamlText()).toBe(before);
+    expect(yamlText()).toContain("product_id: prod_gift_alpha\n      known: true");
+    expect(diagnosticCodes()).toEqual(openCodes);
+  });
+
+  it("Cancel leaves the session unchanged", async () => {
+    const { service, user, dialog } = await refusedDeleteOfGift();
+    const before = yamlText();
+    await user.click(within(dialog).getByTestId("delete-cancel"));
+    expect(screen.queryByTestId("delete-dialog")).toBeNull();
+    expect(screen.queryByTestId("preview-dialog")).toBeNull();
+    expect(service.callsTo("POST", "/preview")).toHaveLength(1);
+    expect(service.callsTo("POST", "/apply")).toHaveLength(0);
+    expect(yamlText()).toBe(before);
+    expect(graphNodeIds()).toContain(GIFT_NODE);
+    expect(screen.getByTestId("session-revision")).toHaveTextContent("rev 0");
+    expect(screen.getByTestId("session-dirty")).toHaveAttribute("data-dirty", "false");
+    expect(screen.getByTestId("btn-undo")).toBeDisabled();
+  });
+
+  it("the same dialog opens when the delete is previewed from the operation form", async () => {
+    const { service, user } = await openWorld();
+    await editMode(user);
+    const filter = await screen.findByTestId("operations-filter");
+    await user.type(filter, "delete_product");
+    await user.click(
+      screen.getAllByTestId("operation-item").find((b) => b.getAttribute("data-op") === "delete_product")!,
+    );
+    await screen.findByTestId("operation-form");
+    await user.type(screen.getByTestId("arg-product_id"), "prod_gift_alpha");
+    await user.click(screen.getByTestId("operation-form-submit"));
+    const dialog = await screen.findByTestId("delete-dialog");
+    expect(within(dialog).getAllByTestId("delete-reference")).toHaveLength(1);
+    expect(previewBodies(service)[0]).toEqual({
+      operations: [{ op: "delete_product", args: { product_id: "prod_gift_alpha" } }],
+    });
+  });
+});
+
+describe("guided delete: cascade", () => {
+  it("a path the service refuses is shown in the dialog; Cascade is previewed, confirmed and undone", async () => {
+    const { service, user } = await openWorld("calendar");
+    await editMode(user);
+    await selectNode("calendar:cal_main");
+    const before = yamlText();
+    await user.click(graphAction("delete_calendar"));
+    const dialog = await screen.findByTestId("delete-dialog");
+    expect(within(dialog).getByTestId("delete-reference")).toHaveAttribute(
+      "data-path",
+      "regions[region_home].calendar_id",
+    );
+    expect(within(dialog).queryByTestId("delete-attempt-error")).toBeNull();
+
+    // A region cannot stand without its calendar: remove dependents is refused.
+    await user.click(within(dialog).getByTestId("delete-remove-dependents"));
+    const error = await screen.findByTestId("delete-attempt-error");
+    expect(error).toHaveAttribute("data-on-reference", "remove_dependents");
+    expect(error.textContent).toContain("cannot settle 1 reference(s)");
+    expect(error.textContent).toContain("The draft is unchanged");
+    expect(previewBodies(service)[1]).toEqual({
+      operations: [{ op: "delete_calendar", args: { calendar_id: "cal_main", on_reference: "remove_dependents" } }],
+    });
+    // The dialog is still open on the same reference, and that path is closed.
+    expect(screen.getAllByTestId("delete-reference")).toHaveLength(1);
+    expect(screen.getByTestId("delete-remove-dependents")).toBeDisabled();
+    expect(service.callsTo("POST", "/apply")).toHaveLength(0);
+    expect(yamlText()).toBe(before);
+
+    // The author chooses again.
+    await user.click(screen.getByTestId("delete-cascade"));
+    await waitFor(() => expect(service.callsTo("POST", "/preview")).toHaveLength(3));
+    expect(previewBodies(service)[2]).toEqual({
+      operations: [{ op: "delete_calendar", args: { calendar_id: "cal_main", on_reference: "cascade" } }],
+    });
+    const removed = await screen.findAllByTestId("removed-row");
+    // Every entity the cascade removes is listed before Confirm.
+    expect(removed.map((r) => r.textContent).join(" | ")).toContain("calendars[cal_main]");
+    expect(removed.map((r) => r.textContent).join(" | ")).toContain("regions[region_home]");
+    expect(removed.map((r) => r.textContent).join(" | ")).toContain(
+      "world.vendor_agents[vendor_alpha].region_id",
+    );
+    expect(removed).toHaveLength(deleteCaptured.calendarCascade().body.removed.length);
+    expect(screen.queryByTestId("delete-dialog")).toBeNull();
+    expect(graphNodeIds()).toEqual(expect.arrayContaining(["calendar:cal_main", "region:region_home"]));
+    expect(yamlText()).toBe(before);
+
+    await user.click(screen.getByTestId("preview-confirm"));
+    await waitFor(() => expect(screen.queryByTestId("preview-dialog")).toBeNull());
+    await waitFor(() => expect(graphNodeIds()).not.toContain("calendar:cal_main"));
+    expect(graphNodeIds()).not.toContain("region:region_home");
+    expect(yamlText()).toBe(deleteCaptured.calendarApplied().body.document.yaml_text);
+    expect(screen.getByTestId("btn-undo")).toHaveAttribute("title", "Undo: delete_calendar");
+
+    await user.click(screen.getByTestId("btn-undo"));
+    await waitFor(() =>
+      expect(graphNodeIds()).toEqual(expect.arrayContaining(["calendar:cal_main", "region:region_home"])),
+    );
+    expect(yamlText()).toBe(before);
+  });
+});
+
+describe("guided delete: rebind (criterion 19)", () => {
+  it("a rebind to a missing target is refused in the dialog and leaves the session unchanged", async () => {
+    const { service, user, dialog } = await refusedDeleteOfGift();
+    const before = yamlText();
+
+    // A target typed by hand that the draft does not have.
+    const missing = { [GIFT_LINK_PATH]: { vendor_id: "vendor_alpha", product_id: "prod_missing" } };
+    const map = within(dialog).getByTestId("delete-rebind-map");
+    await user.click(map);
+    await user.paste(JSON.stringify(missing));
+    await user.click(within(dialog).getByTestId("delete-rebind"));
+
+    const error = await screen.findByTestId("delete-attempt-error");
+    expect(previewBodies(service)[1]).toEqual({
+      operations: [
+        { op: "delete_product", args: { ...DELETE_GIFT, on_reference: "rebind", rebind_map: missing } },
+      ],
+    });
+    expect(error).toHaveAttribute("data-reason", "rebind_target_invalid");
+    expect(screen.getByTestId("delete-attempt-message")).toHaveTextContent(
+      "product 'prod_missing' is not in the document",
+    );
+    expect(screen.getByTestId("delete-reference")).toHaveAttribute("data-refused", "true");
+    // Nothing to confirm, nothing applied, the session as it was.
+    expect(screen.queryByTestId("preview-confirm")).toBeNull();
+    expect(service.callsTo("POST", "/apply")).toHaveLength(0);
+    expect(yamlText()).toBe(before);
+    expect(graphNodeIds()).toContain(GIFT_NODE);
+    expect(screen.getByTestId("session-revision")).toHaveTextContent("rev 0");
+    expect(screen.getByTestId("session-dirty")).toHaveAttribute("data-dirty", "false");
+    expect(screen.getByTestId("btn-undo")).toBeDisabled();
+    // What the author typed is still there to correct.
+    expect(JSON.parse((screen.getByTestId("delete-rebind-map") as HTMLTextAreaElement).value)).toEqual(
+      missing,
+    );
+  });
+
+  it("a picked target builds the rebind map; a refused one can be changed, and the rebind is previewed", async () => {
+    const { service, user, dialog } = await refusedDeleteOfGift();
+    const before = yamlText();
+    const target = within(dialog).getByTestId("delete-rebind-target");
+
+    // The Pop already links to this product: the service refuses the target.
+    await user.selectOptions(target, "vendor_alpha/prod_prepaid_alpha (RetailPayment-Card-Prepaid)");
+    await user.click(within(dialog).getByTestId("delete-rebind"));
+    const error = await screen.findByTestId("delete-attempt-error");
+    expect(previewBodies(service)[1].operations[0].args).toEqual({
+      ...DELETE_GIFT,
+      on_reference: "rebind",
+      rebind_map: { [GIFT_LINK_PATH]: { vendor_id: "vendor_alpha", product_id: "prod_prepaid_alpha" } },
+    });
+    expect(error).toHaveAttribute("data-reason", "rebind_target_invalid");
+    expect(error.textContent).toContain("already links to 'vendor_alpha/prod_prepaid_alpha'");
+    expect(yamlText()).toBe(before);
+
+    // Choose again: a product nothing links to.
+    await user.selectOptions(
+      screen.getByTestId("delete-rebind-target"),
+      "vendor_alpha/prod_travel_alpha (RetailPayment-Card-Prepaid)",
+    );
+    await user.click(screen.getByTestId("delete-rebind"));
+    await waitFor(() => expect(service.callsTo("POST", "/preview")).toHaveLength(3));
+    expect(previewBodies(service)[2].operations[0].args).toEqual({
+      ...DELETE_GIFT,
+      on_reference: "rebind",
+      rebind_map: { [GIFT_LINK_PATH]: { vendor_id: "vendor_alpha", product_id: "prod_travel_alpha" } },
+    });
+    // The preview dialog lists what is rebound and what is removed.
+    const rebound = await screen.findAllByTestId("rebound-row");
+    expect(rebound).toHaveLength(1);
+    expect(rebound[0].textContent).toContain(GIFT_LINK_PATH);
+    expect(rebound[0].textContent).toContain("vendor_alpha/prod_gift_alpha → vendor_alpha/prod_travel_alpha");
+    expect(screen.getAllByTestId("removed-row")).toHaveLength(1);
+    expect(screen.queryByTestId("delete-dialog")).toBeNull();
+    expect(screen.getByTestId("preview-confirm")).toBeEnabled();
+
+    // Still only a preview: Cancel leaves the session unchanged.
+    await user.click(screen.getByTestId("preview-cancel"));
+    expect(screen.queryByTestId("preview-dialog")).toBeNull();
+    expect(service.callsTo("POST", "/apply")).toHaveLength(0);
+    expect(yamlText()).toBe(before);
+    expect(screen.getByTestId("session-revision")).toHaveTextContent("rev 0");
+  });
+});
+
+describe("graph actions on the page", () => {
+  it("are an Edit surface: hidden in Inspect", async () => {
+    const { user } = await openWorld();
+    expect(screen.getByTestId("mode-inspect")).toHaveAttribute("data-active", "true");
+    expect(screen.queryByTestId("graph-actions")).toBeNull();
+    await editMode(user);
+    expect(screen.getByTestId("graph-actions")).toBeInTheDocument();
+    await user.click(screen.getByTestId("mode-inspect"));
+    expect(screen.queryByTestId("graph-actions")).toBeNull();
+    expect(screen.queryByTestId("graph-action")).toBeNull();
+  });
+
+  it("open the operation form with the arguments of the selected vendor, product and Pop", async () => {
+    const { user } = await openWorld();
+    await editMode(user);
+
+    await selectNode("vendor:vendor_alpha");
+    await user.click(graphAction("create_product"));
+    await screen.findByTestId("operation-form");
+    expect(screen.getByTestId("arg-vendor_id")).toHaveValue("vendor_alpha");
+    expect(screen.getByTestId("arg-product_id")).toHaveValue("");
+    await user.click(screen.getByTestId("operation-form-cancel"));
+
+    await selectNode(GIFT_NODE);
+    await user.click(graphAction("set_role_binding"));
+    await screen.findByTestId("operation-form");
+    expect(screen.getByTestId("arg-product_id")).toHaveValue("prod_gift_alpha");
+    expect(screen.getByTestId("arg-vendor_id")).toHaveValue("vendor_alpha");
+    await user.click(screen.getByTestId("operation-form-cancel"));
+
+    await user.click(graphAction("rename_product"));
+    await screen.findByTestId("operation-form");
+    expect(screen.getByTestId("arg-product_id")).toHaveValue("prod_gift_alpha");
+    expect(screen.getByTestId("arg-new_product_id")).toHaveValue("");
+    await user.click(screen.getByTestId("operation-form-cancel"));
+
+    await selectNode("pop:pop_main");
+    await user.click(graphAction("create_channel_link"));
+    await screen.findByTestId("operation-form");
+    expect(screen.getByTestId("arg-pop_id")).toHaveValue("pop_main");
+    expect(screen.getByTestId("arg-product_id")).toHaveValue("");
+    await user.click(screen.getByTestId("operation-form-cancel"));
+
+    await user.click(graphAction("create_product_link"));
+    await screen.findByTestId("operation-form");
+    expect(screen.getByTestId("arg-pop_id")).toHaveValue("pop_main");
+  });
+});
+
+describe("diagnostics (spec 97 §Editor UI)", () => {
+  const WITH_NODE = "world.pops[pop_main].product_links";
+
+  function rowAt(path: string): HTMLElement {
+    const row = screen
+      .getAllByTestId("diagnostic-row")
+      .find((r) => r.textContent?.includes(`@ ${path}`));
+    if (!row) throw new Error(`no diagnostic at '${path}'`);
+    return row;
+  }
+
+  it("in Edit a diagnostic selects its node and names the form field to open", async () => {
+    const { user } = await openWorld("broken");
+    expect(diagnosticCodes()).toEqual(codesOf(deleteCaptured.openBroken().body));
+    await editMode(user);
+    const slot = screen.getByTestId("slot-entity");
+    expect(slot).toHaveAttribute("data-focus-node-id", "");
+
+    const row = rowAt(WITH_NODE);
+    expect(row).toHaveAttribute("data-has-target", "true");
+    await user.click(row);
+    // The node is selected: the graph focuses it and the pane shows its form.
+    await waitFor(() =>
+      expect(screen.getByTestId("graph-selection-actions")).toHaveAttribute(
+        "data-node-id",
+        "pop:pop_main",
+      ),
+    );
+    expect(document.querySelector('.react-flow__node[data-id="pop:pop_main"]')).toHaveClass(
+      "wb-node-focused",
+    );
+    expect(row).toHaveAttribute("data-focused", "true");
+    // The path the diagnostic names is the field to open.
+    expect(slot).toHaveAttribute("data-focus-node-id", "pop:pop_main");
+    expect(slot).toHaveAttribute("data-focus-path", WITH_NODE);
+    expect(slot).toHaveAttribute("data-focus-code", "E_LINK_TARGET_MISSING");
+    expect(screen.queryByTestId("diagnostic-no-target-fallback")).toBeNull();
+
+    // Selecting another node on the graph closes the field.
+    fireEvent.click(document.querySelector('.react-flow__node[data-id="vendor:vendor_alpha"]')!);
+    await waitFor(() => expect(slot).toHaveAttribute("data-focus-node-id", ""));
+  });
+
+  it("in Inspect a diagnostic focuses the graph and opens no form field", async () => {
+    const { user } = await openWorld("broken");
+    await user.click(rowAt(WITH_NODE));
+    await waitFor(() =>
+      expect(document.querySelector('.react-flow__node[data-id="pop:pop_main"]')).toHaveClass(
+        "wb-node-focused",
+      ),
+    );
+    const slot = screen.getByTestId("slot-entity");
+    expect(slot).toHaveAttribute("data-focus-node-id", "");
+    expect(slot).toHaveAttribute("data-focus-path", "");
+  });
+
+  it("a diagnostic with no known location keeps the no-graph-target fallback", async () => {
+    const { user } = await openWorld("broken");
+    await editMode(user);
+    await user.click(rowAt(WITH_NODE));
+    const slot = screen.getByTestId("slot-entity");
+    await waitFor(() => expect(slot).toHaveAttribute("data-focus-path", WITH_NODE));
+
+    const row = rowAt("world.pops[].product_links");
+    expect(row).toHaveAttribute("data-has-target", "false");
+    await user.click(row);
+    expect(screen.getByTestId("diagnostic-no-target-fallback").textContent).toContain(
+      "E_LINK_TARGET_MISSING",
+    );
+    expect(slot).toHaveAttribute("data-focus-node-id", "");
+  });
+});

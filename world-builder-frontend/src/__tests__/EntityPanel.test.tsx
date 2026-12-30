@@ -1,0 +1,1170 @@
+/* The structured details pane (spec 97 §Editor UI; ADR-0012 decision 21;
+ * acceptance criterion 17): labeled fields of the selected entity, read-only
+ * in Inspect and a form in Edit, with the raw analysis payload collapsed.
+ */
+
+import { act, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { describe, expect, it, vi } from "vitest";
+
+import { EntityPanel, readForm, type EntityPanelProps } from "../components/EntityPanel";
+import { fieldText, initialDraft, jsonText, readDraft } from "../components/EntityFields";
+import type { InspectField, InspectPayload, SessionState } from "../lib/editorTypes";
+import { FieldFocusProvider, type FieldFocus } from "../lib/fieldFocus";
+import { inspectPath } from "../lib/inspectApi";
+import { captured, installFetch, respond, type Captured, type RecordedCall } from "./editorHarness";
+import inspectCaptured from "./fixtures/inspectCaptured.json";
+import {
+  contract,
+  feePayload,
+  linkPayload,
+  popPayload,
+  productPayload,
+  profilePayload,
+} from "./fixtures/inspectContract";
+
+const PRODUCT_NODE = "product:vendor_alpha/prod_prepaid_alpha";
+
+/** An answer of the running service (fixtures/inspectCaptured.json), copied. */
+function service(name: string): Captured<InspectPayload> {
+  const entry = (inspectCaptured as unknown as Record<string, Captured<InspectPayload>>)[name];
+  if (!entry || typeof entry !== "object") throw new Error(`no captured inspect answer '${name}'`);
+  return JSON.parse(JSON.stringify({ status: entry.status, body: entry.body })) as Captured<InspectPayload>;
+}
+
+/** Every field of a payload: those of its sections and those of its rows. */
+function allFields(payload: InspectPayload): InspectField[] {
+  return payload.sections.flatMap((section) => [
+    ...section.fields,
+    ...(section.rows ?? []).flatMap((row) => row.fields),
+  ]);
+}
+
+function session(revision?: number): SessionState {
+  const state = captured.openValid().body;
+  return revision === undefined ? state : { ...state, revision };
+}
+
+const isInspect = (call: RecordedCall) => /^\/session\/[^/]+\/inspect\?/.test(call.path);
+
+/** A service whose inspect route answers `answer` for every selection. */
+function inspectAnswers(answer: Captured | ((call: RecordedCall) => Captured | undefined)) {
+  return installFetch((call) => {
+    if (!isInspect(call)) return undefined;
+    return typeof answer === "function" ? answer(call) : answer;
+  });
+}
+
+function renderPanel(props: Partial<EntityPanelProps> = {}) {
+  const onPreview = vi.fn();
+  const onOpenOperation = vi.fn();
+  const all: EntityPanelProps = {
+    session: session(),
+    mode: "inspect",
+    nodeId: PRODUCT_NODE,
+    onPreview,
+    onOpenOperation,
+    ...props,
+  };
+  const view = render(<EntityPanel {...all} />);
+  return {
+    ...view,
+    onPreview,
+    onOpenOperation,
+    rerenderWith: (next: Partial<EntityPanelProps>) =>
+      view.rerender(<EntityPanel {...all} {...next} />),
+  };
+}
+
+const fieldsByKey = (root: HTMLElement = document.body) =>
+  within(root)
+    .getAllByTestId("entity-field")
+    .map((el) => el.getAttribute("data-key"));
+
+function fieldEl(key: string, root: HTMLElement = document.body): HTMLElement {
+  const found = within(root)
+    .getAllByTestId("entity-field")
+    .find((el) => el.getAttribute("data-key") === key);
+  if (!found) throw new Error(`no field '${key}'`);
+  return found;
+}
+
+function sectionEl(title: string): HTMLElement {
+  const found = screen
+    .getAllByTestId("entity-section")
+    .find((el) => el.getAttribute("data-title") === title);
+  if (!found) throw new Error(`no section '${title}'`);
+  return found;
+}
+
+const inputs = () =>
+  document.querySelectorAll("[data-testid='entity-panel'] input, [data-testid='entity-panel'] select, [data-testid='entity-panel'] textarea");
+
+describe("EntityPanel in Inspect (criterion 17)", () => {
+  it("shows labeled fields for a product, read-only, with the raw payload collapsed", async () => {
+    const { calls } = inspectAnswers({ status: 200, body: contract(productPayload) });
+    renderPanel();
+    const header = await screen.findByTestId("entity-header");
+    expect(calls.map((c) => c.path)).toEqual([
+      `/session/${session().session_id}/inspect?node_id=product%3Avendor_alpha%2Fprod_prepaid_alpha`,
+    ]);
+    // Header: kind, title and id.
+    expect(within(header).getByTestId("entity-kind")).toHaveTextContent("Product");
+    expect(within(header).getByTestId("entity-title")).toHaveTextContent("Alpha Prepaid Card");
+    expect(within(header).getByTestId("entity-id")).toHaveTextContent("prod_prepaid_alpha");
+
+    // Every field of the payload is a labeled value.
+    const product = sectionEl("Product");
+    expect(fieldsByKey(product)).toEqual(productPayload.sections[0].fields.map((f) => f.key));
+    const label = fieldEl("product_label", product);
+    expect(within(label).getByTestId("entity-field-label")).toHaveTextContent("Label");
+    expect(within(label).getByTestId("entity-field-value")).toHaveTextContent("Alpha Prepaid Card");
+    expect(within(fieldEl("product_class", product)).getByTestId("entity-field-value")).toHaveTextContent(
+      "RetailPayment-Card-Prepaid",
+    );
+    // An object is shown key by key, not as JSON.
+    const friction = within(fieldEl("onboarding_friction", product)).getByTestId("entity-field-value");
+    expect(friction.textContent).toContain("min");
+    expect(friction.textContent).toContain("0.1");
+    expect(friction.textContent).not.toContain("{");
+
+    // Inspect is read-only: no input, no action.
+    expect(inputs()).toHaveLength(0);
+    expect(screen.queryByTestId("entity-action")).toBeNull();
+    expect(screen.queryByTestId("entity-preview")).toBeNull();
+
+    // The raw payload is there, collapsed, and is not the main content.
+    const raw = screen.getByTestId("entity-raw");
+    expect(raw.tagName).toBe("DETAILS");
+    expect(raw).not.toHaveAttribute("open");
+    expect(within(raw).getByText("Raw analysis payload")).toBeInTheDocument();
+    expect(screen.getByTestId("entity-raw-json")).not.toBeVisible();
+    expect(screen.getByTestId("entity-raw-json").textContent).toContain('"product_class"');
+    expect(sectionEl("Product").textContent).not.toContain('"product_class"');
+    expect(label).toBeVisible();
+  });
+
+  it("names the kit party shape of the entity", async () => {
+    inspectAnswers({ status: 200, body: contract(productPayload) });
+    renderPanel();
+    const shape = await screen.findByTestId("entity-shape");
+    expect(shape).toHaveTextContent("Prepaid issuer · kit_prepaid_issuer");
+    expect(shape).toHaveAttribute("title", productPayload.shape!.why);
+    expect(shape).toHaveAttribute("data-kit", "kit_prepaid_issuer");
+  });
+
+  it("shows no shape when the entity has none", async () => {
+    inspectAnswers({ status: 200, body: contract(feePayload) });
+    renderPanel({ nodeId: feePayload.node_id });
+    await screen.findByTestId("entity-header");
+    expect(screen.queryByTestId("entity-shape")).toBeNull();
+  });
+
+  it("shows a Pop: fields by type, and needs and links as labeled rows", async () => {
+    inspectAnswers({ status: 200, body: contract(popPayload) });
+    renderPanel({ nodeId: "pop:pop_main" });
+    await screen.findByTestId("entity-header");
+    expect(screen.getByTestId("entity-kind")).toHaveTextContent("Pop");
+    const pop = sectionEl("Pop");
+    const value = (key: string, root: HTMLElement) =>
+      within(fieldEl(key, root)).getByTestId("entity-field-value");
+    expect(value("pop_count", pop)).toHaveTextContent("10000");
+    // Money: amount and currency; a scalar amount as it is authored.
+    expect(value("daily_transact_amount", pop)).toHaveTextContent("22.5 USD");
+    expect(value("daily_income", sectionEl("Own funds"))).toHaveTextContent("30");
+    // A field that is not authored.
+    expect(value("region_id", pop)).toHaveTextContent("—");
+    // The help of a field is on its label.
+    expect(within(fieldEl("daily_onboard", pop)).getByTestId("entity-field-label")).toHaveAttribute(
+      "title",
+      "Share of the Pop that applies each tick, between 0 and 1.",
+    );
+
+    const needs = within(sectionEl("Spending needs")).getAllByTestId("entity-row");
+    expect(needs).toHaveLength(4);
+    expect(needs[0]).toHaveTextContent("domestic / grocery / in_person");
+    expect(within(fieldEl("share", needs[0])).getByTestId("entity-field-label")).toHaveTextContent("Share");
+    expect(within(fieldEl("avg_ticket", needs[0])).getByTestId("entity-field-value")).toHaveTextContent(
+      "18 USD",
+    );
+    const links = within(sectionEl("Product links")).getAllByTestId("entity-row");
+    expect(links.map((r) => r.getAttribute("data-node-id"))).toEqual([
+      "product:vendor_alpha/prod_prepaid_alpha",
+      "product:vendor_beta/prod_prepaid_beta",
+    ]);
+    // A boolean reads yes / no.
+    expect(within(fieldEl("known", links[0])).getByTestId("entity-field-value")).toHaveTextContent("yes");
+    expect(inputs()).toHaveLength(0);
+    expect(screen.queryByTestId("entity-action")).toBeNull();
+  });
+
+  it("shows a fee: parties, price and terms as labeled fields", async () => {
+    inspectAnswers({ status: 200, body: contract(feePayload) });
+    renderPanel({ nodeId: feePayload.node_id });
+    await screen.findByTestId("entity-header");
+    expect(screen.getByTestId("entity-kind")).toHaveTextContent("Fee");
+    expect(screen.getAllByTestId("entity-section").map((s) => s.getAttribute("data-title"))).toEqual(
+      feePayload.sections.map((s) => s.title),
+    );
+    expect(within(fieldEl("amount_percentage", sectionEl("Price"))).getByTestId("entity-field-value")).toHaveTextContent(
+      "0.0015",
+    );
+    expect(within(fieldEl("trigger_ids", sectionEl("Fee"))).getByTestId("entity-field-value")).toHaveTextContent(
+      "Purchase-Clearing-Scheme",
+    );
+    expect(
+      within(fieldEl("settlement_value_date_policy", sectionEl("Payment terms"))).getByTestId(
+        "entity-field-label",
+      ),
+    ).toHaveTextContent("Settlement date");
+    expect(within(fieldEl("non_payable_statement", sectionEl("Fee"))).getByTestId("entity-field-value")).toHaveTextContent(
+      "no",
+    );
+    expect(within(sectionEl("Non-payment sequence")).getAllByTestId("entity-row")).toHaveLength(2);
+    expect(inputs()).toHaveLength(0);
+    expect(screen.getByTestId("entity-raw")).not.toHaveAttribute("open");
+  });
+
+  it("shows a profile: its rules as rows that name their graph node", async () => {
+    inspectAnswers({ status: 200, body: contract(profilePayload) });
+    const onSelectNode = vi.fn();
+    const user = userEvent.setup();
+    renderPanel({ nodeId: profilePayload.node_id, onSelectNode });
+    await screen.findByTestId("entity-header");
+    expect(screen.getByTestId("entity-kind")).toHaveTextContent("Pipeline profile");
+    expect(within(fieldEl("bound_products", sectionEl("Profile"))).getByTestId("entity-field-value")).toHaveTextContent(
+      "vendor_scheme/prod_scheme_access",
+    );
+    const fees = within(sectionEl("Fees")).getAllByTestId("entity-row");
+    expect(fees).toHaveLength(1);
+    expect(within(fieldEl("amount_percentage", fees[0])).getByTestId("entity-field-label")).toHaveTextContent(
+      "Percentage of amount",
+    );
+    // A row with a node id selects that node.
+    await user.click(within(fees[0]).getByTestId("entity-row-link"));
+    expect(onSelectNode).toHaveBeenCalledWith("pv:scheme_access_pipeline:fee:fee_scheme_access");
+    expect(inputs()).toHaveLength(0);
+  });
+
+  it("a row is plain text when the pane has no way to select a node", async () => {
+    inspectAnswers({ status: 200, body: contract(profilePayload) });
+    renderPanel({ nodeId: profilePayload.node_id });
+    await screen.findByTestId("entity-header");
+    expect(screen.queryByTestId("entity-row-link")).toBeNull();
+    expect(screen.getAllByTestId("entity-row-title")[0]).toHaveTextContent("Purchase-Clearing-Scheme");
+  });
+
+  it("says a section is empty instead of leaving it blank", async () => {
+    inspectAnswers({ status: 200, body: contract(productPayload) });
+    renderPanel();
+    await screen.findByTestId("entity-header");
+    expect(sectionEl("Deposit openings")).toHaveTextContent("None authored.");
+  });
+});
+
+describe("EntityPanel in Edit", () => {
+  it("is a form: an input only for a field with an edit hint, of the right kind", async () => {
+    inspectAnswers({ status: 200, body: contract(productPayload) });
+    renderPanel({ mode: "edit" });
+    await screen.findByTestId("entity-header");
+    const product = sectionEl("Product");
+    // Read-only fields stay text.
+    for (const key of ["product_id", "vendor_id", "product_class"]) {
+      const el = fieldEl(key, product);
+      expect(el).toHaveAttribute("data-editable", "false");
+      expect(el.querySelector("input, select, textarea")).toBeNull();
+    }
+    expect(screen.queryByTestId("entity-input-product_id")).toBeNull();
+    // Editable fields are inputs of the declared type.
+    const label = screen.getByTestId("entity-input-product_label") as HTMLInputElement;
+    expect(label.tagName).toBe("INPUT");
+    expect(label.type).toBe("text");
+    expect(label.value).toBe("Alpha Prepaid Card");
+    const container = screen.getByTestId("entity-input-balance_container_ref") as HTMLSelectElement;
+    expect(container.tagName).toBe("SELECT");
+    expect([...container.options].map((o) => o.textContent)).toEqual([
+      "customer_funds_container",
+      "settlement_funds_container",
+    ]);
+    expect(container.selectedOptions[0].textContent).toBe("customer_funds_container");
+    const friction = screen.getByTestId("entity-input-onboarding_friction") as HTMLTextAreaElement;
+    expect(friction.tagName).toBe("TEXTAREA");
+    expect(JSON.parse(friction.value)).toEqual({ min: 0.1, max: 0.25 });
+    const opening = screen.getByTestId("entity-input-opening_amount") as HTMLInputElement;
+    expect(opening.type).toBe("number");
+    expect(opening.value).toBe("0");
+    expect((screen.getByTestId("entity-input-opening_amount-currency") as HTMLInputElement).value).toBe("USD");
+    // Nothing is changed yet.
+    expect(screen.getByTestId("entity-preview")).toBeDisabled();
+    expect(screen.getByTestId("entity-reset")).toBeDisabled();
+    expect(screen.getByTestId("entity-raw")).not.toHaveAttribute("open");
+  });
+
+  it("number, integer and checkbox inputs for a Pop and its links", async () => {
+    inspectAnswers({ status: 200, body: contract(popPayload) });
+    renderPanel({ mode: "edit", nodeId: "pop:pop_main" });
+    await screen.findByTestId("entity-header");
+    const count = screen.getByTestId("entity-input-pop_count") as HTMLInputElement;
+    expect(count.type).toBe("number");
+    expect(count.step).toBe("1");
+    expect((screen.getByTestId("entity-input-daily_onboard") as HTMLInputElement).step).toBe("any");
+    const known = screen.getAllByTestId("entity-input-known") as HTMLInputElement[];
+    expect(known).toHaveLength(2);
+    expect(known[0].type).toBe("checkbox");
+    expect(known[0].checked).toBe(true);
+    // An unauthored ref offers "not set" and the options.
+    const region = screen.getByTestId("entity-input-region_id") as HTMLSelectElement;
+    expect([...region.options].map((o) => o.textContent)).toEqual([
+      "— not set —",
+      "region_home",
+      "region_abroad",
+    ]);
+    // The custodian has no edit hint.
+    expect(fieldEl("custodian_product", sectionEl("Own funds")).querySelector("textarea")).toBeNull();
+  });
+
+  it("two changed fields of one operation preview as one operation with both arguments", async () => {
+    const user = userEvent.setup();
+    inspectAnswers({ status: 200, body: contract(productPayload) });
+    const { onPreview } = renderPanel({ mode: "edit" });
+    await screen.findByTestId("entity-header");
+    const label = screen.getByTestId("entity-input-product_label");
+    await user.clear(label);
+    await user.type(label, "Alpha Card");
+    await user.selectOptions(screen.getByTestId("entity-input-balance_container_ref"), "settlement_funds_container");
+
+    // Changed fields are marked.
+    const product = sectionEl("Product");
+    expect(fieldEl("product_label", product)).toHaveAttribute("data-changed", "true");
+    expect(fieldEl("balance_container_ref", product)).toHaveAttribute("data-changed", "true");
+    expect(fieldEl("onboarding_friction", product)).toHaveAttribute("data-changed", "false");
+    expect(within(fieldEl("product_label", product)).getByTestId("entity-field-was")).toHaveTextContent(
+      "was Alpha Prepaid Card",
+    );
+    expect(screen.getByTestId("entity-batch-summary")).toHaveTextContent("1 operation: update_product");
+
+    await user.click(screen.getByTestId("entity-preview"));
+    expect(onPreview).toHaveBeenCalledTimes(1);
+    expect(onPreview).toHaveBeenCalledWith([
+      {
+        op: "update_product",
+        args: {
+          vendor_id: "vendor_alpha",
+          product_id: "prod_prepaid_alpha",
+          product_label: "Alpha Card",
+          balance_container_ref: "settlement_funds_container",
+        },
+      },
+    ]);
+  });
+
+  it("fields of two operations preview as two operations, in the order of the pane", async () => {
+    const user = userEvent.setup();
+    inspectAnswers({ status: 200, body: contract(productPayload) });
+    const { onPreview } = renderPanel({ mode: "edit" });
+    await screen.findByTestId("entity-header");
+    const amount = screen.getByTestId("entity-input-opening_amount");
+    await user.clear(amount);
+    await user.type(amount, "2500");
+    await user.selectOptions(screen.getByTestId("entity-input-pipeline_profile_id"), "funding_rail_pipeline");
+    const label = screen.getByTestId("entity-input-product_label");
+    await user.clear(label);
+    await user.type(label, "Alpha Card");
+    expect(screen.getByTestId("entity-preview")).toHaveTextContent("Preview changes (3)");
+    await user.click(screen.getByTestId("entity-preview"));
+    expect(onPreview).toHaveBeenCalledWith([
+      {
+        op: "update_product",
+        args: { vendor_id: "vendor_alpha", product_id: "prod_prepaid_alpha", product_label: "Alpha Card" },
+      },
+      {
+        op: "bind_pipeline_profile",
+        args: {
+          vendor_id: "vendor_alpha",
+          product_id: "prod_prepaid_alpha",
+          pipeline_profile_id: "funding_rail_pipeline",
+        },
+      },
+      {
+        op: "set_container_opening",
+        args: {
+          vendor_id: "vendor_alpha",
+          product_id: "prod_prepaid_alpha",
+          container_ref: "customer_funds_cash_container",
+          opening_amount: { amount: 2500, currency: "USD" },
+        },
+      },
+    ]);
+  });
+
+  it("the same operation on two rows is two operations: the id arguments differ", async () => {
+    const user = userEvent.setup();
+    inspectAnswers({ status: 200, body: contract(popPayload) });
+    const { onPreview } = renderPanel({ mode: "edit", nodeId: "pop:pop_main" });
+    await screen.findByTestId("entity-header");
+    const [alpha, beta] = within(sectionEl("Product links")).getAllByTestId("entity-row");
+    await user.click(within(alpha).getByTestId("entity-input-known"));
+    const loads = within(alpha).getByTestId("entity-input-loads_per_month");
+    await user.clear(loads);
+    await user.type(loads, "4");
+    const onboarded = within(beta).getByTestId("entity-input-onboarded_count");
+    await user.clear(onboarded);
+    await user.type(onboarded, "250");
+    await user.click(screen.getByTestId("entity-preview"));
+    expect(onPreview).toHaveBeenCalledWith([
+      {
+        op: "update_product_link",
+        args: {
+          pop_id: "pop_main",
+          vendor_id: "vendor_alpha",
+          product_id: "prod_prepaid_alpha",
+          known: false,
+          loads_per_month: 4,
+        },
+      },
+      {
+        op: "update_product_link",
+        args: {
+          pop_id: "pop_main",
+          vendor_id: "vendor_beta",
+          product_id: "prod_prepaid_beta",
+          onboarded_count: 250,
+        },
+      },
+    ]);
+  });
+
+  it("Enter in a field previews the form", async () => {
+    const user = userEvent.setup();
+    inspectAnswers({ status: 200, body: contract(feePayload) });
+    const { onPreview } = renderPanel({ mode: "edit", nodeId: feePayload.node_id });
+    await screen.findByTestId("entity-header");
+    const pct = screen.getByTestId("entity-input-amount_percentage");
+    await user.clear(pct);
+    await user.type(pct, "0.002{Enter}");
+    expect(onPreview).toHaveBeenCalledWith([
+      {
+        op: "set_fee_price",
+        args: {
+          pipeline_profile_id: "scheme_access_pipeline",
+          fee_id: "fee_scheme_access",
+          amount_percentage: 0.002,
+        },
+      },
+    ]);
+  });
+
+  it("Reset discards the edits", async () => {
+    const user = userEvent.setup();
+    inspectAnswers({ status: 200, body: contract(productPayload) });
+    const { onPreview } = renderPanel({ mode: "edit" });
+    await screen.findByTestId("entity-header");
+    const label = screen.getByTestId("entity-input-product_label") as HTMLInputElement;
+    await user.clear(label);
+    await user.type(label, "Other");
+    expect(screen.getByTestId("entity-preview")).toBeEnabled();
+    await user.click(screen.getByTestId("entity-reset"));
+    expect((screen.getByTestId("entity-input-product_label") as HTMLInputElement).value).toBe(
+      "Alpha Prepaid Card",
+    );
+    expect(fieldEl("product_label")).toHaveAttribute("data-changed", "false");
+    expect(screen.getByTestId("entity-preview")).toBeDisabled();
+    expect(screen.getByTestId("entity-batch-summary")).toHaveTextContent("No changes");
+    expect(onPreview).not.toHaveBeenCalled();
+  });
+
+  it("typing a value back is not a change", async () => {
+    const user = userEvent.setup();
+    inspectAnswers({ status: 200, body: contract(productPayload) });
+    renderPanel({ mode: "edit" });
+    await screen.findByTestId("entity-header");
+    const label = screen.getByTestId("entity-input-product_label");
+    await user.type(label, "x");
+    expect(screen.getByTestId("entity-preview")).toBeEnabled();
+    await user.type(label, "{Backspace}");
+    expect(fieldEl("product_label")).toHaveAttribute("data-changed", "false");
+    expect(screen.getByTestId("entity-preview")).toBeDisabled();
+  });
+
+  it("text that cannot be read as the field's type stops the preview and says why", async () => {
+    const user = userEvent.setup();
+    inspectAnswers({ status: 200, body: contract(productPayload) });
+    const { onPreview } = renderPanel({ mode: "edit" });
+    await screen.findByTestId("entity-header");
+    const friction = screen.getByTestId("entity-input-onboarding_friction");
+    await user.clear(friction);
+    await user.click(friction);
+    await user.paste("{min: 0.1");
+    const el = fieldEl("onboarding_friction");
+    expect(within(el).getByTestId("entity-field-error")).toHaveTextContent("Not valid JSON");
+    expect(screen.getByTestId("entity-preview")).toBeDisabled();
+    expect(screen.getByTestId("entity-batch-summary")).toHaveTextContent("1 field cannot be read");
+    // An emptied field is not sent as a value.
+    const label = screen.getByTestId("entity-input-product_label");
+    await user.clear(label);
+    expect(within(fieldEl("product_label")).getByTestId("entity-field-error")).toHaveTextContent(
+      "An empty field is not sent",
+    );
+    await user.clear(friction);
+    await user.click(friction);
+    await user.paste('{"min": 0.2, "max": 0.3}');
+    await user.type(label, "Alpha Card");
+    await user.click(screen.getByTestId("entity-preview"));
+    expect(onPreview).toHaveBeenCalledWith([
+      {
+        op: "update_product",
+        args: {
+          vendor_id: "vendor_alpha",
+          product_id: "prod_prepaid_alpha",
+          product_label: "Alpha Card",
+          onboarding_friction: { min: 0.2, max: 0.3 },
+        },
+      },
+    ]);
+  });
+
+  it("actions open the operation form with the id arguments prefilled", async () => {
+    const user = userEvent.setup();
+    inspectAnswers({ status: 200, body: contract(productPayload) });
+    const { onOpenOperation, onPreview } = renderPanel({ mode: "edit" });
+    await screen.findByTestId("entity-header");
+    const entity = screen.getByTestId("entity-actions-entity");
+    const buttons = within(entity).getAllByTestId("entity-action");
+    // Grouped by kind, delete last and styled as danger.
+    expect(buttons.map((b) => b.getAttribute("data-op"))).toEqual([
+      "create_product_link",
+      "rename_product",
+      "clone_product",
+      "delete_product",
+    ]);
+    const del = buttons[buttons.length - 1];
+    expect(del).toHaveClass("wb-btn-danger");
+    expect(buttons[0]).not.toHaveClass("wb-btn-danger");
+    await user.click(buttons[1]);
+    expect(onOpenOperation).toHaveBeenLastCalledWith("rename_product", {
+      vendor_id: "vendor_alpha",
+      product_id: "prod_prepaid_alpha",
+    });
+    await user.click(del);
+    expect(onOpenOperation).toHaveBeenLastCalledWith("delete_product", {
+      vendor_id: "vendor_alpha",
+      product_id: "prod_prepaid_alpha",
+    });
+    // A row has its own actions.
+    const bindings = within(sectionEl("Role bindings")).getAllByTestId("entity-row");
+    await user.click(within(bindings[0]).getByTestId("entity-action"));
+    expect(onOpenOperation).toHaveBeenLastCalledWith("clear_role_binding", {
+      vendor_id: "vendor_alpha",
+      product_id: "prod_prepaid_alpha",
+      role: "scheme_access_product",
+    });
+    // An action opens a form; it never previews by itself.
+    expect(onPreview).not.toHaveBeenCalled();
+  });
+});
+
+describe("EntityPanel and the session", () => {
+  it("renders nothing without a session, and an empty slot without a selection", () => {
+    const { calls } = inspectAnswers({ status: 200, body: contract(productPayload) });
+    const { container, rerenderWith } = renderPanel({ session: null });
+    expect(container).toBeEmptyDOMElement();
+    rerenderWith({ session: session(), nodeId: null });
+    const panel = screen.getByTestId("entity-panel");
+    expect(panel).toHaveAttribute("data-state", "empty");
+    expect(panel).toHaveAttribute("data-mode", "inspect");
+    expect(panel).toBeEmptyDOMElement();
+    expect(calls).toHaveLength(0);
+  });
+
+  it.each([
+    [501, { ok: false, reason: "not_implemented", message: "inspect_node is not implemented yet" }, "does not answer labeled fields yet"],
+    [404, { ok: false, reason: "node_not_found", message: "no node" }, "no labeled fields for this selection"],
+    [409, { ok: false, reason: "document_unparseable", message: "the draft is not a YAML mapping" }, "the draft is not a YAML mapping"],
+  ])("a %i answer falls back to the fields of the analysis node", async (status, body, text) => {
+    inspectAnswers({ status, body });
+    renderPanel({ mode: "edit" });
+    const note = await screen.findByTestId("entity-fallback");
+    expect(note).toHaveAttribute("data-status", String(status));
+    expect(note).toHaveTextContent(text);
+    // The viewer's own fields of the node, labeled and read-only.
+    const node = session().analysis.graph.nodes.find((n) => n.id === PRODUCT_NODE)!;
+    expect(screen.getByTestId("entity-title")).toHaveTextContent(node.label);
+    expect(screen.getByTestId("entity-kind")).toHaveTextContent("Product");
+    expect(fieldsByKey()).toEqual(Object.keys(node.attrs));
+    expect(within(fieldEl("product_class")).getByTestId("entity-field-label")).toHaveTextContent(
+      "Product class",
+    );
+    expect(within(fieldEl("product_class")).getByTestId("entity-field-value")).toHaveTextContent(
+      String(node.attrs.product_class),
+    );
+    expect(inputs()).toHaveLength(0);
+    expect(screen.queryByTestId("entity-preview")).toBeNull();
+    expect(screen.getByTestId("entity-raw")).not.toHaveAttribute("open");
+    expect(screen.getByTestId("entity-panel")).toHaveAttribute("data-state", "fallback");
+  });
+
+  it("does not crash on a network failure, an answer that is not JSON, or a node the graph lacks", async () => {
+    globalThis.fetch = vi.fn(() => Promise.reject(new Error("connection refused"))) as typeof fetch;
+    const { rerenderWith } = renderPanel();
+    expect(await screen.findByTestId("entity-fallback")).toHaveTextContent("connection refused");
+
+    globalThis.fetch = vi.fn(() => Promise.resolve(respond(200, "<html>"))) as typeof fetch;
+    rerenderWith({ nodeId: "vendor:vendor_alpha" });
+    await waitFor(() =>
+      expect(screen.getByTestId("entity-fallback")).toHaveTextContent("without labeled fields"),
+    );
+
+    inspectAnswers({ status: 404, body: { detail: "Not Found" } });
+    rerenderWith({ nodeId: "pv_super:gone" });
+    await waitFor(() => expect(screen.getByTestId("entity-id")).toHaveTextContent("pv_super:gone"));
+    expect(await screen.findByTestId("entity-fallback")).toHaveAttribute("data-status", "404");
+    expect(screen.queryByTestId("entity-section")).toBeNull();
+  });
+
+  it("fetches again when the revision changes and when the selection changes", async () => {
+    const renamed = contract(productPayload);
+    renamed.title = "Alpha Card";
+    let answer: InspectPayload = contract(productPayload);
+    const { calls } = inspectAnswers(() => ({ status: 200, body: answer }));
+    const { rerenderWith } = renderPanel({ session: session(4) });
+    expect(await screen.findByTestId("entity-title")).toHaveTextContent("Alpha Prepaid Card");
+    expect(calls).toHaveLength(1);
+
+    // A re-render with nothing new does not fetch.
+    rerenderWith({ session: session(4) });
+    expect(calls).toHaveLength(1);
+
+    // A confirm, an undo or a redo moves the revision.
+    answer = renamed;
+    rerenderWith({ session: session(5) });
+    await waitFor(() => expect(screen.getByTestId("entity-title")).toHaveTextContent("Alpha Card"));
+    expect(calls).toHaveLength(2);
+    expect(screen.getByTestId("entity-panel")).toHaveAttribute("data-revision", "5");
+
+    answer = contract(popPayload);
+    rerenderWith({ session: session(5), nodeId: "pop:pop_main" });
+    await waitFor(() => expect(screen.getByTestId("entity-title")).toHaveTextContent("Main Pop Segment"));
+    expect(calls).toHaveLength(3);
+    expect(calls[2].path).toContain("node_id=pop%3Apop_main");
+  });
+
+  it("the edits of a form end when the confirmed revision arrives", async () => {
+    const user = userEvent.setup();
+    inspectAnswers({ status: 200, body: contract(productPayload) });
+    const { rerenderWith } = renderPanel({ mode: "edit", session: session(1) });
+    await screen.findByTestId("entity-header");
+    const label = screen.getByTestId("entity-input-product_label");
+    await user.type(label, " v2");
+    // Switching to Inspect and back keeps what was typed.
+    rerenderWith({ mode: "inspect", session: session(1) });
+    expect(inputs()).toHaveLength(0);
+    rerenderWith({ mode: "edit", session: session(1) });
+    expect((screen.getByTestId("entity-input-product_label") as HTMLInputElement).value).toBe(
+      "Alpha Prepaid Card v2",
+    );
+    rerenderWith({ mode: "edit", session: session(2) });
+    await waitFor(() =>
+      expect((screen.getByTestId("entity-input-product_label") as HTMLInputElement).value).toBe(
+        "Alpha Prepaid Card",
+      ),
+    );
+    expect(screen.getByTestId("entity-preview")).toBeDisabled();
+  });
+
+  it("ignores an answer that arrives after a newer selection", async () => {
+    const pending: { path: string; resolve: (r: Response) => void }[] = [];
+    globalThis.fetch = vi.fn(
+      (input: RequestInfo | URL) =>
+        new Promise<Response>((resolve) => pending.push({ path: String(input), resolve })),
+    ) as typeof fetch;
+    const { rerenderWith } = renderPanel();
+    expect(screen.getByTestId("entity-loading")).toBeInTheDocument();
+    // While the first answer is on its way the header already names the node.
+    expect(screen.getByTestId("entity-title")).toHaveTextContent("Alpha Prepaid Card");
+    expect(screen.queryByTestId("entity-section")).toBeNull();
+    rerenderWith({ nodeId: "pop:pop_main" });
+    expect(pending).toHaveLength(2);
+    // The newer selection answers first, the older one late.
+    await act(async () => {
+      pending[1].resolve(respond(200, contract(popPayload)));
+    });
+    await waitFor(() => expect(screen.getByTestId("entity-title")).toHaveTextContent("Main Pop Segment"));
+    await act(async () => {
+      pending[0].resolve(respond(200, contract(productPayload)));
+    });
+    expect(screen.getByTestId("entity-title")).toHaveTextContent("Main Pop Segment");
+    expect(screen.getByTestId("entity-kind")).toHaveTextContent("Pop");
+    expect(screen.queryByTestId("entity-shape")).toHaveTextContent("Banked Pop");
+  });
+
+  it("asks for a selected edge by its ends and kind, and shows the link as a form", async () => {
+    const user = userEvent.setup();
+    const { calls } = inspectAnswers({ status: 200, body: contract(linkPayload) });
+    const edge = {
+      source: "pop:pop_main",
+      target: PRODUCT_NODE,
+      kind: "linked_to" as const,
+      attrs: { known: true, onboarded_count: 0 },
+    };
+    const { onPreview } = renderPanel({ nodeId: null, mode: "edit", target: { kind: "edge", edge } });
+    await screen.findByTestId("entity-header");
+    expect(calls[0].path).toBe(
+      `/session/${session().session_id}/inspect?edge_source=pop%3Apop_main&edge_target=product%3Avendor_alpha%2Fprod_prepaid_alpha&edge_kind=linked_to`,
+    );
+    expect(screen.getByTestId("entity-kind")).toHaveTextContent("Product link");
+    await user.click(screen.getByTestId("entity-input-known"));
+    await user.click(screen.getByTestId("entity-preview"));
+    expect(onPreview).toHaveBeenCalledWith([
+      {
+        op: "update_product_link",
+        args: { pop_id: "pop_main", vendor_id: "vendor_alpha", product_id: "prod_prepaid_alpha", known: false },
+      },
+    ]);
+  });
+
+  it("an edge the service has no fields for falls back to the edge's own attributes", async () => {
+    inspectAnswers({ status: 404, body: { ok: false, reason: "node_not_found", message: "no" } });
+    renderPanel({
+      nodeId: null,
+      target: {
+        kind: "edge",
+        edge: { source: "vendor:vendor_alpha", target: PRODUCT_NODE, kind: "owns", attrs: { since: 1 } },
+      },
+    });
+    await screen.findByTestId("entity-fallback");
+    expect(fieldsByKey()).toEqual(["source", "target", "since"]);
+    expect(within(fieldEl("target")).getByTestId("entity-field-value")).toHaveTextContent(PRODUCT_NODE);
+  });
+});
+
+describe("reading the form", () => {
+  const base: InspectField = {
+    key: "k",
+    label: "K",
+    value: null,
+    type: "string",
+    options: null,
+    path: "",
+    edit: { op: "op", arg: "k", args: {} },
+    help: null,
+  };
+  const f = (extra: Partial<InspectField>): InspectField => ({ ...base, ...extra });
+
+  it("formats a value by its type", () => {
+    expect(fieldText({ type: "money", value: { amount: 15000, currency: "USD" } })).toBe("15000 USD");
+    expect(fieldText({ type: "money", value: 12.5 })).toBe("12.5");
+    expect(fieldText({ type: "boolean", value: true })).toBe("yes");
+    expect(fieldText({ type: "boolean", value: false })).toBe("no");
+    expect(fieldText({ type: "enum", value: "dual_message" })).toBe("dual_message");
+    expect(fieldText({ type: "list", value: ["a", "b"] })).toBe("a, b");
+    expect(fieldText({ type: "list", value: [] })).toBe("none");
+    expect(fieldText({ type: "object", value: { min: 0.1, max: 0.2 } })).toBe("min: 0.1 · max: 0.2");
+    expect(fieldText({ type: "integer", value: 0 })).toBe("0");
+    expect(fieldText({ type: "string", value: null })).toBe("—");
+  });
+
+  it("reads a draft as unchanged, changed or unreadable", () => {
+    const text = f({ value: "a" });
+    expect(readDraft(text, undefined)).toEqual({ state: "unchanged" });
+    expect(readDraft(text, { text: "a", currency: "" })).toEqual({ state: "unchanged" });
+    expect(readDraft(text, { text: " b ", currency: "" })).toEqual({ state: "changed", value: "b" });
+    expect(readDraft(text, { text: "", currency: "" }).state).toBe("invalid");
+    // An unauthored field left empty is not a change.
+    expect(readDraft(f({ value: null }), { text: " ", currency: "" })).toEqual({ state: "unchanged" });
+
+    const int = f({ type: "integer", value: 3 });
+    expect(readDraft(int, { text: "4", currency: "" })).toEqual({ state: "changed", value: 4 });
+    expect(readDraft(int, { text: "3.0", currency: "" })).toEqual({ state: "unchanged" });
+    expect(readDraft(int, { text: "4.5", currency: "" })).toEqual({ state: "invalid", error: "Not a whole number." });
+
+    const flag = f({ type: "boolean", value: null });
+    expect(initialDraft(flag)).toEqual({ text: "false", currency: "" });
+    expect(readDraft(flag, { text: "true", currency: "" })).toEqual({ state: "changed", value: true });
+
+    // Money keeps the form it is typed in: a scalar without a currency.
+    const money = f({ type: "money", value: { amount: 200, currency: "USD" } });
+    expect(readDraft(money, { text: "200.00", currency: "USD" })).toEqual({ state: "unchanged" });
+    expect(readDraft(money, { text: "250", currency: "USD" })).toEqual({
+      state: "changed",
+      value: { amount: 250, currency: "USD" },
+    });
+    expect(readDraft(money, { text: "250", currency: "" })).toEqual({ state: "changed", value: 250 });
+    expect(readDraft(f({ type: "money", value: 30 }), { text: "35", currency: "" })).toEqual({
+      state: "changed",
+      value: 35,
+    });
+    expect(readDraft(f({ type: "money", value: null }), { text: "", currency: "USD" }).state).toBe("invalid");
+
+    // An authored value that is not among the options stays selectable.
+    const ref = f({ type: "ref", value: "gone", options: ["a", "b"] });
+    expect(initialDraft(ref)).toEqual({ text: "0", currency: "" });
+    expect(readDraft(ref, { text: "2", currency: "" })).toEqual({ state: "changed", value: "b" });
+    // An enum without options is a text field.
+    expect(readDraft(f({ type: "enum", value: "x" }), { text: "y", currency: "" })).toEqual({
+      state: "changed",
+      value: "y",
+    });
+    // A list reordered as the same JSON is not a change; key order does not count.
+    const obj = f({ type: "object", value: { a: 1, b: 2 } });
+    expect(readDraft(obj, { text: '{"b": 2, "a": 1}', currency: "" })).toEqual({ state: "unchanged" });
+  });
+
+  it("groups changed fields by operation and id arguments, whatever the key order", () => {
+    const payload: InspectPayload = {
+      node_id: "n",
+      kind: "product",
+      id: "p",
+      title: "P",
+      shape: null,
+      sections: [
+        {
+          title: "A",
+          fields: [
+            f({ key: "x", value: 1, type: "integer", edit: { op: "update", arg: "x", args: { a: 1, b: 2 } } }),
+            f({ key: "y", value: "old", edit: { op: "update", arg: "y", args: { b: 2, a: 1 } } }),
+            f({ key: "z", value: "ro", edit: null }),
+          ],
+          rows: null,
+        },
+      ],
+      actions: [],
+      raw: {},
+    };
+    const reading = readForm(payload, {
+      "s0:f:0:x": { text: "2", currency: "" },
+      "s0:f:1:y": { text: "new", currency: "" },
+      "s0:f:2:z": { text: "ignored", currency: "" },
+    });
+    expect(reading.changed).toBe(2);
+    expect(reading.invalid).toBe(0);
+    expect(reading.operations).toEqual([{ op: "update", args: { a: 1, b: 2, x: 2, y: "new" } }]);
+  });
+
+  it("builds the inspect path for a node and for an edge", () => {
+    expect(inspectPath("s 1", { type: "node", nodeId: "product:vendor_a/prod b" })).toBe(
+      "/session/s%201/inspect?node_id=product%3Avendor_a%2Fprod%20b",
+    );
+    expect(inspectPath("s", { type: "edge", source: "pop:p", target: "product:v/x", kind: "spends_at" })).toBe(
+      "/session/s/inspect?edge_source=pop%3Ap&edge_target=product%3Av%2Fx&edge_kind=spends_at",
+    );
+  });
+});
+
+describe("EntityPanel on the answers of the service", () => {
+  const SELECTIONS: [string, string, string][] = [
+    ["product_issuer", "product", "Product"],
+    ["product_channel", "product", "Product"],
+    ["pop", "pop", "Pop"],
+    ["fee", "pv_fee", "Fee"],
+    ["profile", "pipeline_profile", "Pipeline profile"],
+  ];
+
+  it.each(SELECTIONS)(
+    "Inspect shows every field of the captured %s labeled and read-only (criterion 17)",
+    async (name, kind, kindText) => {
+      const answer = service(name);
+      const payload = answer.body;
+      expect(payload.kind).toBe(kind);
+      inspectAnswers(answer);
+      renderPanel({ nodeId: payload.node_id });
+      await screen.findByTestId("entity-header");
+      expect(screen.getByTestId("entity-kind")).toHaveTextContent(kindText);
+      expect(screen.getByTestId("entity-title")).toHaveTextContent(payload.title);
+      expect(screen.getByTestId("entity-id")).toHaveTextContent(payload.id);
+      // One labeled value per field of the answer, in its order.
+      const fields = allFields(payload);
+      expect(fields.length).toBeGreaterThan(3);
+      const shown = screen.getAllByTestId("entity-field");
+      expect(shown.map((el) => el.getAttribute("data-key"))).toEqual(fields.map((f) => f.key));
+      shown.forEach((el, idx) => {
+        expect(within(el).getByTestId("entity-field-label")).toHaveTextContent(fields[idx].label);
+        expect(within(el).getByTestId("entity-field-value").textContent).not.toBe("");
+        expect(el).toBeVisible();
+      });
+      expect(screen.getAllByTestId("entity-section").map((el) => el.getAttribute("data-title"))).toEqual(
+        payload.sections.map((section) => section.title),
+      );
+      // Read-only, and the raw payload is a collapsed secondary view.
+      expect(inputs()).toHaveLength(0);
+      expect(screen.queryByTestId("entity-action")).toBeNull();
+      expect(screen.getByTestId("entity-raw")).not.toHaveAttribute("open");
+      expect(screen.getByTestId("entity-raw-json")).not.toBeVisible();
+      expect(JSON.parse(screen.getByTestId("entity-raw-json").textContent ?? "")).toEqual(payload.raw);
+      if (payload.shape) {
+        expect(screen.getByTestId("entity-shape")).toHaveTextContent(
+          `${payload.shape.label} · ${payload.shape.kit}`,
+        );
+        expect(screen.getByTestId("entity-shape")).toHaveAttribute("title", payload.shape.why);
+      } else {
+        expect(screen.queryByTestId("entity-shape")).toBeNull();
+      }
+    },
+  );
+
+  it.each(SELECTIONS)(
+    "Edit turns exactly the fields of the captured %s that carry an edit hint into inputs",
+    async (name) => {
+      const answer = service(name);
+      const payload = answer.body;
+      inspectAnswers(answer);
+      renderPanel({ nodeId: payload.node_id, mode: "edit" });
+      await screen.findByTestId("entity-header");
+      const fields = allFields(payload);
+      const shown = screen.getAllByTestId("entity-field");
+      expect(shown).toHaveLength(fields.length);
+      shown.forEach((el, idx) => {
+        const editable = fields[idx].edit !== null;
+        expect(el.getAttribute("data-editable")).toBe(editable ? "true" : "false");
+        expect(el.querySelector("input, select, textarea") !== null).toBe(editable);
+        expect(el).toHaveAttribute("data-changed", "false");
+      });
+      expect(fields.some((f) => f.edit !== null)).toBe(true);
+      expect(fields.some((f) => f.edit === null)).toBe(true);
+      // Nothing is a change until the author types.
+      expect(screen.getByTestId("entity-preview")).toBeDisabled();
+      expect(screen.getByTestId("entity-batch-summary")).toHaveTextContent("No changes");
+      // Every action of the entity and of its rows is a button.
+      const actions = [
+        ...payload.sections.flatMap((s) => (s.rows ?? []).flatMap((r) => r.actions)),
+        ...payload.actions,
+      ];
+      expect(screen.getAllByTestId("entity-action")).toHaveLength(actions.length);
+    },
+  );
+
+  it("the shape of an issuer, a channel, a banked Pop and a path profile is named", () => {
+    expect(service("product_issuer").body.shape?.kit).toBe("kit_prepaid_issuer");
+    expect(service("product_channel").body.shape?.kit).toBe("kit_channel");
+    expect(service("pop").body.shape?.kit).toBe("kit_bank_pop");
+    expect(service("profile").body.shape?.kit).toBe("kit_path_sink");
+  });
+
+  it("a pair of fields that are each other's companion previews as one operation with both new values", async () => {
+    const user = userEvent.setup();
+    const answer = service("product_issuer");
+    const fields = allFields(answer.body);
+    const role = fields.find((f) => f.key === "settlement_claim_ref.custodian_role")!;
+    const ref = fields.find((f) => f.key === "settlement_claim_ref.claim_ref")!;
+    // The service hands each half the current value of the other.
+    expect(role.edit).toMatchObject({ op: "set_settlement_claim_ref", arg: "custodian_role" });
+    expect(role.edit!.args.claim_ref).toBe(ref.value);
+    expect(ref.edit!.args.custodian_role).toBe(role.value);
+    inspectAnswers(answer);
+    const { onPreview } = renderPanel({ mode: "edit" });
+    await screen.findByTestId("entity-header");
+
+    // One half changed: the other goes with it at its current value.
+    const refInput = screen.getByTestId("entity-input-settlement_claim_ref.claim_ref");
+    await user.clear(refInput);
+    await user.type(refInput, "fees");
+    await user.click(screen.getByTestId("entity-preview"));
+    expect(onPreview).toHaveBeenLastCalledWith([
+      {
+        op: "set_settlement_claim_ref",
+        args: {
+          vendor_id: "vendor_alpha",
+          product_id: "prod_prepaid_alpha",
+          custodian_role: "correspondent_product",
+          claim_ref: "fees",
+        },
+      },
+    ]);
+
+    // Both halves changed: one operation, and neither new value is lost to
+    // the old one the other half carries.
+    const roleInput = screen.getByTestId("entity-input-settlement_claim_ref.custodian_role");
+    await user.clear(roleInput);
+    await user.type(roleInput, "funding_rail_product");
+    await user.click(screen.getByTestId("entity-preview"));
+    expect(onPreview).toHaveBeenLastCalledWith([
+      {
+        op: "set_settlement_claim_ref",
+        args: {
+          vendor_id: "vendor_alpha",
+          product_id: "prod_prepaid_alpha",
+          custodian_role: "funding_rail_product",
+          claim_ref: "fees",
+        },
+      },
+    ]);
+    // The fee claim, the same pair under another operation, is not touched.
+    expect(fieldEl("fee_claim_ref.claim_ref")).toHaveAttribute("data-changed", "false");
+  });
+
+  it("a renamed key keeps the arguments that address the row (a spending need)", async () => {
+    const user = userEvent.setup();
+    const answer = service("pop");
+    inspectAnswers(answer);
+    const { onPreview } = renderPanel({ mode: "edit", nodeId: "pop:pop_main" });
+    await screen.findByTestId("entity-header");
+    const needs = within(sectionEl("Spending needs")).getAllByTestId("entity-row");
+    const first = answer.body.sections.find((s) => s.title === "Spending needs")!.rows![0];
+    const share = first.fields.find((f) => f.key === "share")!;
+    const category = first.fields.find((f) => f.key === "category")!;
+    const categoryInput = within(needs[0]).getByTestId("entity-input-category");
+    await user.clear(categoryInput);
+    await user.type(categoryInput, "pharmacy");
+    const shareInput = within(needs[0]).getByTestId("entity-input-share");
+    await user.clear(shareInput);
+    await user.type(shareInput, "0.35");
+    await user.click(screen.getByTestId("entity-preview"));
+    expect(onPreview).toHaveBeenCalledWith([
+      {
+        op: "update_spending_need",
+        args: { ...share.edit!.args, [category.edit!.arg]: "pharmacy", share: 0.35 },
+      },
+    ]);
+    // The address of the need is still in the batch, beside its new name.
+    const sent = onPreview.mock.calls[0][0][0].args;
+    expect(sent.category).toBe(category.value);
+    expect(sent.pop_id).toBe("pop_main");
+  });
+
+  it("a list of declared values is a set of checkboxes (the classes a channel accepts)", async () => {
+    const user = userEvent.setup();
+    const answer = service("product_channel");
+    const accepted = allFields(answer.body).find((f) => f.key === "accepted_instrument_classes")!;
+    expect(accepted.type).toBe("list");
+    expect(Array.isArray(accepted.options)).toBe(true);
+    inspectAnswers(answer);
+    const { onPreview } = renderPanel({ mode: "edit", nodeId: answer.body.node_id });
+    await screen.findByTestId("entity-header");
+    const group = screen.getByTestId("entity-input-accepted_instrument_classes");
+    const boxes = within(group).getAllByTestId("entity-input-accepted_instrument_classes-option") as HTMLInputElement[];
+    expect(boxes.map((b) => b.getAttribute("data-value"))).toEqual(accepted.options);
+    expect(boxes.filter((b) => b.checked).map((b) => b.getAttribute("data-value"))).toEqual(accepted.value);
+    const other = boxes.find((b) => !b.checked)!;
+    await user.click(other);
+    await user.click(screen.getByTestId("entity-preview"));
+    expect(onPreview).toHaveBeenCalledWith([
+      {
+        op: accepted.edit!.op,
+        args: {
+          ...accepted.edit!.args,
+          accepted_instrument_classes: [...(accepted.value as string[]), other.getAttribute("data-value")],
+        },
+      },
+    ]);
+    // Unticking it again is no change.
+    await user.click(other);
+    expect(screen.getByTestId("entity-preview")).toBeDisabled();
+  });
+
+  it("a composite reference reads as its ids, in Inspect and as an option", async () => {
+    const answer = service("pop");
+    const custodian = allFields(answer.body).find((f) => f.key === "custodian_product")!;
+    expect(custodian.value).toEqual({ vendor_id: "vendor_proto_bank", product_id: "prod_proto_bank_deposits" });
+    inspectAnswers(answer);
+    const { rerenderWith } = renderPanel({ nodeId: "pop:pop_main" });
+    await screen.findByTestId("entity-header");
+    expect(within(fieldEl("custodian_product")).getByTestId("entity-field-value")).toHaveTextContent(
+      "vendor_proto_bank / prod_proto_bank_deposits",
+    );
+    rerenderWith({ nodeId: "pop:pop_main", mode: "edit" });
+    const select = screen.getByTestId("entity-input-custodian_product") as HTMLSelectElement;
+    expect(select.selectedOptions[0].textContent).toBe("vendor_proto_bank / prod_proto_bank_deposits");
+  });
+
+  it("the captured link of a Pop to an instrument is a form of its own (a selected edge)", async () => {
+    const user = userEvent.setup();
+    const answer = service("product_link_edge");
+    const edge = answer.body.edge!;
+    const { calls } = inspectAnswers(answer);
+    const { onPreview, onOpenOperation } = renderPanel({
+      nodeId: null,
+      mode: "edit",
+      target: { kind: "edge", edge: { ...edge, kind: "linked_to", attrs: {} } },
+    });
+    await screen.findByTestId("entity-header");
+    expect(calls[0].path).toContain(`edge_kind=${edge.kind}`);
+    expect(screen.getByTestId("entity-kind")).toHaveTextContent("Product link");
+    const onboarded = screen.getByTestId("entity-input-onboarded_count");
+    await user.clear(onboarded);
+    await user.type(onboarded, "120");
+    const target = screen.getByTestId("entity-input-load_target_amount");
+    await user.clear(target);
+    await user.type(target, "150");
+    await user.click(screen.getByTestId("entity-preview"));
+    expect(onPreview).toHaveBeenCalledWith([
+      {
+        op: "update_product_link",
+        args: {
+          pop_id: "pop_main",
+          vendor_id: "vendor_alpha",
+          product_id: "prod_prepaid_alpha",
+          onboarded_count: 120,
+          load_target_amount: { amount: 150, currency: "USD" },
+        },
+      },
+    ]);
+    const del = screen.getAllByTestId("entity-action").find((b) => b.getAttribute("data-kind") === "delete")!;
+    expect(del).toHaveClass("wb-btn-danger");
+    await user.click(del);
+    expect(onOpenOperation).toHaveBeenLastCalledWith(del.getAttribute("data-op"), {
+      pop_id: "pop_main",
+      vendor_id: "vendor_alpha",
+      product_id: "prod_prepaid_alpha",
+    });
+  });
+
+  it("a long text is a multi-line box, and a small object is one line of JSON", async () => {
+    const answer = service("fee");
+    const steps = answer.body.sections.find((s) => (s.rows ?? []).some((r) => r.fields.some((f) => f.key === "text")))!;
+    const text = steps.rows![0].fields.find((f) => f.key === "text")!;
+    expect(String(text.value).length).toBeGreaterThan(44);
+    inspectAnswers(answer);
+    renderPanel({ mode: "edit", nodeId: answer.body.node_id });
+    await screen.findByTestId("entity-header");
+    const box = screen.getAllByTestId("entity-input-text")[0] as HTMLTextAreaElement;
+    expect(box.tagName).toBe("TEXTAREA");
+    expect(box.value).toBe(text.value);
+    // A short string stays a one-line input.
+    expect(screen.getByTestId("entity-input-beneficiary_role").tagName).toBe("INPUT");
+    expect(jsonText({ product_id: "prod_scheme_access" })).toBe('{"product_id":"prod_scheme_access"}');
+    expect(jsonText([{ geography: "domestic", category: "grocery", presence: "in_person" }])).toContain("\n");
+  });
+
+  it("a section can be folded, and a diagnostic that names a field of the entity unfolds it", async () => {
+    const answer = service("product_issuer");
+    inspectAnswers(answer);
+    const props = {
+      session: session(),
+      mode: "edit" as const,
+      nodeId: PRODUCT_NODE,
+      onPreview: vi.fn(),
+      onOpenOperation: vi.fn(),
+    };
+    const page = (focus: FieldFocus | null) => (
+      <FieldFocusProvider value={focus}>
+        <EntityPanel {...props} />
+      </FieldFocusProvider>
+    );
+    const { rerender } = render(page(null));
+    await screen.findByTestId("entity-header");
+    const folds = () => [...document.querySelectorAll<HTMLDetailsElement>("details.wb-entity-fold")];
+    // Every section is open until the author folds it.
+    expect(folds().length).toBe(answer.body.sections.length);
+    expect(folds().every((fold) => fold.open)).toBe(true);
+    const frictions = sectionEl("Frictions").querySelector<HTMLDetailsElement>("details.wb-entity-fold")!;
+    frictions.open = false;
+    expect(screen.getByTestId("entity-input-onboarding_friction")).not.toBeVisible();
+    // The field keeps its document path, which is how a diagnostic finds it.
+    const friction = allFields(answer.body).find((f) => f.key === "onboarding_friction")!;
+    expect(fieldEl("onboarding_friction")).toHaveAttribute("data-path", friction.path);
+    // A diagnostic of another node changes nothing here.
+    rerender(page({ nodeId: "pop:pop_main", path: friction.path, code: "E_FRICTION_RANGE_INVALID", nonce: 1 }));
+    expect(frictions.open).toBe(false);
+    rerender(page({ nodeId: PRODUCT_NODE, path: friction.path, code: "E_FRICTION_RANGE_INVALID", nonce: 2 }));
+    expect(frictions.open).toBe(true);
+    expect(screen.getByTestId("entity-input-onboarding_friction")).toBeVisible();
+  });
+
+  it("the 404 of the service for a node the draft lacks falls back", async () => {
+    const answer = service("node_not_found") as unknown as Captured;
+    expect(answer.status).toBe(404);
+    inspectAnswers(answer);
+    renderPanel({ nodeId: PRODUCT_NODE });
+    expect(await screen.findByTestId("entity-fallback")).toHaveAttribute("data-status", "404");
+    expect(screen.getByTestId("entity-title")).toHaveTextContent("Alpha Prepaid Card");
+  });
+});

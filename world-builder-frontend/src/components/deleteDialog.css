@@ -1,0 +1,59 @@
+/* Guided delete dialog (spec 97 §Delete). Base box, buttons and field styles
+   come from styles.css (.wb-delete-dialog, .wb-delete-choices, .wb-field). */
+
+.wb-delete-dialog h3 { margin: 0 0 4px 0; font-size: 13px; }
+.wb-delete-dialog h4 {
+  margin: 8px 0 4px 0;
+  font-size: 11px;
+  color: var(--wb-muted);
+  text-transform: uppercase;
+}
+.wb-delete-dialog > .wb-muted { margin: 0 0 8px 0; font-size: 11px; }
+
+.wb-delete-attempt { border-color: var(--wb-error); }
+.wb-delete-attempt p:last-child { margin-bottom: 0; }
+
+.wb-delete-refs {
+  list-style: none;
+  margin: 0 0 8px 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 34vh;
+  overflow: auto;
+}
+.wb-delete-ref {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(180px, 38%);
+  gap: 4px 10px;
+  align-items: start;
+  border: 1px solid var(--wb-border);
+  border-left: 3px solid var(--wb-warn);
+  background: var(--wb-bg);
+  padding: 5px 8px;
+  font-size: 12px;
+}
+.wb-delete-ref-refused { border-left-color: var(--wb-error); border-color: var(--wb-error); }
+.wb-delete-ref-what { min-width: 0; }
+
+.wb-delete-pick { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.wb-delete-pick select,
+.wb-delete-rebind textarea {
+  background: var(--wb-bg);
+  color: var(--wb-fg);
+  border: 1px solid var(--wb-border);
+  padding: 4px 6px;
+  font-family: inherit;
+  font-size: 12px;
+  width: 100%;
+}
+.wb-delete-pick select:focus,
+.wb-delete-rebind textarea:focus { outline: 1px solid var(--wb-accent); }
+
+.wb-delete-rebind { margin-bottom: 8px; }
+.wb-delete-rebind > .wb-delete-pick { margin: 4px 0 6px 0; max-width: 420px; }
+
+.wb-delete-choices { margin: 8px 0 0 0; }
+.wb-delete-choices button:hover:not(:disabled) { border-color: var(--wb-accent); color: var(--wb-accent); }
+.wb-delete-choices button[data-blocked="true"] { text-decoration: line-through; }

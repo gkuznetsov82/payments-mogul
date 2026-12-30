@@ -1,0 +1,385 @@
+// The guided delete (spec 97 §Delete, ADR-0012 decision 22), as the page
+// follows it.
+//
+// A delete with the default `on_reference` is refused while references
+// remain, and the refusal lists them. The author then chooses a path: rebind
+// every reference to another target, remove the dependents, or cascade. The
+// chosen path is PREVIEWED (the same delete with `on_reference`, and
+// `rebind_map` for a rebind); the ordinary preview dialog lists what it
+// removes and rebinds, and only Confirm applies it. The service may refuse the
+// chosen path too (a rebind target that does not exist, a dependent row that
+// cannot be removed); the author then chooses again.
+//
+// Nothing here validates. The reference list, the choices and every refusal
+// are the service's. `rebindCandidates` only offers ids the draft already
+// holds as suggestions; the service decides whether a target is valid.
+
+import type { PreviewState } from "../hooks/useEditorSession";
+import type { Catalog, OnReference, OperationCall, Refusal } from "./editorTypes";
+import { formatValue, knownValuesByKey } from "./editorFormat";
+
+/** The refusal reason of a delete that still has references. */
+export const REFERENCES_REMAIN = "references_remain";
+
+/** One field that still names the entity (`Reference.to_dict` of the service). */
+export interface DeleteReference {
+  path: string;
+  kind: string | null;
+  description: string | null;
+  owner: { kind: string | null; id: string | null } | null;
+  /** Kind of the entity the field names: `vendor`, `product`, `pop`, ... */
+  targetKind: string | null;
+  /** The key of the entity the field names now. */
+  target: Record<string, unknown> | null;
+  current: unknown;
+}
+
+/** A path the author chose that the service refused. */
+export interface DeleteAttempt {
+  onReference: OnReference;
+  rebindMap: Record<string, unknown> | null;
+  status: number;
+  reason: string | null;
+  message: string;
+  /** The reference path the refusal names, when it names one. */
+  path: string | null;
+}
+
+/** One guided delete, from the first refusal until a path previews or the
+ *  author cancels. */
+export interface DeleteFlow {
+  /** The batch as first submitted. */
+  operations: OperationCall[];
+  /** Index of the refused delete in that batch. */
+  index: number;
+  /** The first refusal of the flow. */
+  refusal: Refusal;
+  /** Every reference a refusal of this flow has named, by path, first seen first. */
+  references: DeleteReference[];
+  /** Paths the service said cannot settle the references (`details.blocked`). */
+  blocked: string[];
+  /** The last chosen path, when the service refused it. */
+  attempt: DeleteAttempt | null;
+  /** The refused preview the dialog belongs to. The flow is over once the
+   *  page shows another preview. */
+  shown: PreviewState;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function text(value: unknown): string | null {
+  return typeof value === "string" && value !== "" ? value : null;
+}
+
+/** The references a refusal lists (`details.references`), read leniently. */
+export function referencesOf(refusal: Refusal | null | undefined): DeleteReference[] {
+  const listed = refusal?.details?.references;
+  if (!Array.isArray(listed)) return [];
+  const out: DeleteReference[] = [];
+  for (const entry of listed) {
+    if (!isRecord(entry)) continue;
+    const path = text(entry.path);
+    if (path === null) continue;
+    const owner = isRecord(entry.owner)
+      ? { kind: text(entry.owner.kind), id: text(entry.owner.id) }
+      : null;
+    out.push({
+      path,
+      kind: text(entry.kind),
+      description: text(entry.description),
+      owner,
+      targetKind: text(entry.target_kind),
+      target: isRecord(entry.target) ? entry.target : null,
+      current: entry.current,
+    });
+  }
+  return out;
+}
+
+function mergeReferences(known: DeleteReference[], more: DeleteReference[]): DeleteReference[] {
+  const paths = new Set(known.map((r) => r.path));
+  const out = [...known];
+  for (const ref of more) {
+    if (paths.has(ref.path)) continue;
+    paths.add(ref.path);
+    out.push(ref);
+  }
+  return out;
+}
+
+/** The `on_reference` values a refusal still offers (`details.choices`), or
+ *  null when it names none. `cancel` is the dialog's own button. */
+export function choicesOf(refusal: Refusal | null | undefined): string[] | null {
+  const listed = refusal?.details?.choices;
+  if (!Array.isArray(listed)) return null;
+  return listed.filter((c): c is string => typeof c === "string");
+}
+
+function takesOnReference(catalog: Catalog | null, op: string): boolean {
+  if (!catalog) return false;
+  const entry = [...catalog.operations, ...catalog.kits].find((e) => e.name === op);
+  return Boolean(entry && "on_reference" in entry.arguments.properties);
+}
+
+/** Index of the refused delete of a refused preview, or null when the
+ *  refusal is not one of a delete that still has references. */
+export function refusedDeleteIndex(
+  preview: PreviewState | null,
+  catalog: Catalog | null,
+): number | null {
+  if (!preview || preview.kind !== "refused" || !preview.refusal) return null;
+  const refusal = preview.refusal;
+  if (refusal.reason !== REFERENCES_REMAIN || refusal.from_kit) return null;
+  const index = refusal.index ?? 0;
+  const call = preview.operations[index];
+  if (!call || !takesOnReference(catalog, call.op)) return null;
+  return index;
+}
+
+/** Start a guided delete on the answer of a preview, when that answer is the
+ *  refusal of a delete that still has references. */
+export function startDeleteFlow(
+  result: PreviewState | null,
+  catalog: Catalog | null,
+): DeleteFlow | null {
+  const index = refusedDeleteIndex(result, catalog);
+  if (index === null || !result || result.kind !== "refused" || !result.refusal) return null;
+  const blocked = text(result.refusal.details?.blocked);
+  return {
+    operations: result.operations,
+    index,
+    refusal: result.refusal,
+    references: referencesOf(result.refusal),
+    blocked: blocked ? [blocked] : [],
+    attempt: null,
+    shown: result,
+  };
+}
+
+/** The flow after the author chose a path and the service answered its
+ *  preview. A proposed batch ends the flow (the preview dialog takes over); a
+ *  refusal keeps it, with the refusal as the last attempt; no answer (the
+ *  request failed) leaves it as it was. */
+export function continueDeleteFlow(
+  flow: DeleteFlow,
+  choice: { onReference: OnReference; rebindMap?: Record<string, unknown> | null },
+  result: PreviewState | null,
+): DeleteFlow | null {
+  if (!result) return flow;
+  if (result.kind !== "refused") return null;
+  const refusal = result.refusal;
+  const blocked = text(refusal?.details?.blocked);
+  return {
+    ...flow,
+    references: mergeReferences(flow.references, referencesOf(refusal)),
+    blocked: blocked && !flow.blocked.includes(blocked) ? [...flow.blocked, blocked] : flow.blocked,
+    attempt: {
+      onReference: choice.onReference,
+      rebindMap: choice.rebindMap ?? null,
+      status: result.status,
+      reason: refusal?.reason ?? result.reason,
+      message: refusal?.message ?? result.message,
+      path: text(refusal?.details?.path),
+    },
+    shown: result,
+  };
+}
+
+/** A chosen path whose preview has been asked for. */
+export interface PendingChoice {
+  /** The batch sent, as `batchWithChoice` built it. */
+  operations: OperationCall[];
+  onReference: OnReference;
+  rebindMap?: Record<string, unknown> | null;
+}
+
+/**
+ * The guided delete the page is in, given the preview it shows.
+ *
+ * `flow` is the flow the author last acted on and `pending` the path whose
+ * preview was asked for. A refused preview that is the answer to that path
+ * continues the flow; any other refused delete with references starts one;
+ * every other preview is none.
+ */
+export function resolveDeleteFlow(
+  flow: DeleteFlow | null,
+  pending: PendingChoice | null,
+  preview: PreviewState | null,
+  catalog: Catalog | null,
+): DeleteFlow | null {
+  if (!preview || preview.kind !== "refused") return null;
+  if (flow) {
+    if (flow.shown === preview) return flow;
+    if (pending && pending.operations === preview.operations) {
+      return continueDeleteFlow(flow, pending, preview);
+    }
+  }
+  return startDeleteFlow(preview, catalog);
+}
+
+/** The batch of a flow with the chosen path on the refused delete. Only that
+ *  operation changes; `rebind_map` goes with `rebind` and with nothing else. */
+export function batchWithChoice(
+  flow: Pick<DeleteFlow, "operations" | "index">,
+  onReference: OnReference,
+  rebindMap?: Record<string, unknown> | null,
+): OperationCall[] {
+  return flow.operations.map((call, i) => {
+    if (i !== flow.index) return call;
+    const args: Record<string, unknown> = { ...(call.args ?? {}) };
+    delete args.on_reference;
+    delete args.rebind_map;
+    args.on_reference = onReference;
+    if (onReference === "rebind" && rebindMap) args.rebind_map = rebindMap;
+    return { ...call, args };
+  });
+}
+
+// ------------------------------------------------------------------ rebind
+// Suggestions for a rebind target, read from the open draft. A target has the
+// shape of the key the reference names now (`reference.target`): its last
+// field is the entity's own id. The service checks every target; a suggestion
+// it does not accept comes back as `rebind_target_invalid`.
+
+/** A target the author may pick for one reference. */
+export interface RebindCandidate {
+  /** What the picker shows. */
+  label: string;
+  /** What goes into `rebind_map`. */
+  target: Record<string, unknown>;
+  /** A heading the picker groups the candidate under, when it has one. */
+  group: string | null;
+}
+
+/** Stable text of a target, to compare two of them. */
+export function targetKey(target: unknown): string {
+  if (!isRecord(target)) return JSON.stringify(target ?? null);
+  const sorted: Record<string, unknown> = {};
+  for (const key of Object.keys(target).sort()) sorted[key] = target[key];
+  return JSON.stringify(sorted);
+}
+
+function rows(value: unknown): Record<string, unknown>[] {
+  return Array.isArray(value) ? value.filter(isRecord) : [];
+}
+
+/** The products the draft declares, with the vendor that owns each. */
+function declaredProducts(doc: unknown): { vendorId: string; product: Record<string, unknown> }[] {
+  const world = isRecord(doc) && isRecord(doc.world) ? doc.world : null;
+  const out: { vendorId: string; product: Record<string, unknown> }[] = [];
+  for (const vendor of rows(world?.vendor_agents)) {
+    const vendorId = text(vendor.vendor_id);
+    if (vendorId === null) continue;
+    for (const product of rows(vendor.products)) {
+      if (text(product.product_id) !== null) out.push({ vendorId, product });
+    }
+  }
+  return out;
+}
+
+/** The profile of the draft with this id, when the target sits in one. */
+function profileOf(doc: unknown, profileId: unknown): Record<string, unknown> | null {
+  const pipeline = isRecord(doc) && isRecord(doc.pipeline) ? doc.pipeline : null;
+  return (
+    rows(pipeline?.pipeline_profiles).find((p) => p.pipeline_profile_id === profileId) ?? null
+  );
+}
+
+/**
+ * Other targets of the same kind the draft holds, for one reference.
+ *
+ * `deleted` is the entity the delete removes (`details.target` of the
+ * refusal); it and what goes with it (a deleted vendor's products) are left
+ * out. For a product reference the products of the class the reference names
+ * now come first: a channel link names a channel, a custodian reference a
+ * custodian, and the class of the product being replaced says which.
+ */
+export function rebindCandidates(
+  doc: unknown,
+  reference: DeleteReference,
+  deleted?: Record<string, unknown> | null,
+): RebindCandidate[] {
+  const target = reference.target;
+  if (!target) return [];
+  const fields = Object.keys(target);
+  const idField = fields[fields.length - 1];
+  if (!idField) return [];
+  const currentKey = targetKey(target);
+  const deletedVendor = deleted && deleted.kind === "vendor" ? text(deleted.vendor_id) : null;
+
+  if (reference.targetKind === "product") {
+    const products = declaredProducts(doc);
+    const current = products.find(
+      (p) => p.vendorId === target.vendor_id && p.product.product_id === target.product_id,
+    );
+    const currentClass = text(current?.product.product_class);
+    const out: RebindCandidate[] = [];
+    for (const { vendorId, product } of products) {
+      const candidate = { vendor_id: vendorId, product_id: product.product_id };
+      if (targetKey(candidate) === currentKey) continue;
+      if (deletedVendor !== null && vendorId === deletedVendor) continue;
+      const productClass = text(product.product_class);
+      const sameClass = currentClass !== null && productClass === currentClass;
+      out.push({
+        label: `${vendorId}/${formatValue(product.product_id)}${productClass ? ` (${productClass})` : ""}`,
+        target: candidate,
+        group: currentClass === null ? null : sameClass ? `same class (${currentClass})` : "other classes",
+      });
+    }
+    // Same class first; the order within a group is the document's.
+    return [
+      ...out.filter((c) => c.group === null || c.group.startsWith("same class")),
+      ...out.filter((c) => c.group === "other classes"),
+    ];
+  }
+
+  // Every other kind is addressed by one id of its own. An id inside a
+  // profile is looked for in that profile; any other in the whole draft.
+  const scope =
+    "pipeline_profile_id" in target && idField !== "pipeline_profile_id" &&
+    reference.targetKind !== "intent" && reference.targetKind !== "demand"
+      ? profileOf(doc, target.pipeline_profile_id)
+      : doc;
+  const known = knownValuesByKey(scope);
+  const ids = new Set<string>(known[idField] ?? []);
+  if (reference.targetKind === "intent") {
+    // A trigger may also name an intent another profile forwards.
+    for (const id of known.outgoing_intent_id ?? []) ids.add(id);
+  }
+  const out: RebindCandidate[] = [];
+  for (const id of [...ids].sort()) {
+    if (id === target[idField]) continue;
+    out.push({ label: id, target: { [idField]: id }, group: null });
+  }
+  return out;
+}
+
+/** The candidates every list has, in the order of the first. */
+export function commonCandidates(lists: RebindCandidate[][]): RebindCandidate[] {
+  if (lists.length === 0) return [];
+  const [first, ...rest] = lists;
+  const keys = rest.map((list) => new Set(list.map((c) => targetKey(c.target))));
+  return first.filter((c) => keys.every((set) => set.has(targetKey(c.target))));
+}
+
+/** The JSON text of a rebind map, as the dialog shows and sends it. */
+export function rebindMapText(map: Record<string, unknown>): string {
+  return Object.keys(map).length === 0 ? "" : JSON.stringify(map, null, 2);
+}
+
+/** Read the rebind map the author sees. `error` says why the text is not one. */
+export function parseRebindMap(
+  source: string,
+): { map: Record<string, unknown>; error: null } | { map: null; error: string } {
+  if (source.trim() === "") return { map: {}, error: null };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(source);
+  } catch (exc) {
+    return { map: null, error: `not valid JSON: ${exc instanceof Error ? exc.message : String(exc)}` };
+  }
+  if (!isRecord(parsed)) return { map: null, error: "the rebind map is a JSON object" };
+  return { map: parsed, error: null };
+}

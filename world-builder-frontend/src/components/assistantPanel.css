@@ -1,0 +1,205 @@
+/* The Assistant panel (components/AssistantPanel.tsx). The root keeps the
+ * `wb-assistant` box of styles.css; everything below is `wb-asst-*`. */
+
+.wb-assistant {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.wb-asst-block,
+.wb-asst-form,
+.wb-asst-connected {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.wb-asst-lead { color: var(--wb-fg); }
+.wb-asst-hint { color: var(--wb-muted); font-size: 11px; line-height: 1.4; }
+.wb-asst-notice {
+  border-left: 3px solid var(--wb-warn);
+  background: var(--wb-panel-2);
+  color: var(--wb-fg);
+  padding: 4px 8px;
+  font-size: 11px;
+}
+
+/* Connection form */
+.wb-asst-field { display: flex; flex-direction: column; gap: 2px; }
+.wb-asst-label {
+  color: var(--wb-muted);
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+}
+.wb-asst-field input,
+.wb-asst-field select {
+  background: var(--wb-panel);
+  color: var(--wb-fg);
+  border: 1px solid var(--wb-border);
+  padding: 4px 6px;
+  font-family: inherit;
+  font-size: 12px;
+  width: 100%;
+  min-width: 0;
+}
+.wb-asst-field input:focus-visible,
+.wb-asst-field select:focus-visible,
+.wb-assistant .wb-asst-input:focus-visible,
+.wb-asst-btn:focus-visible {
+  outline: 2px solid var(--wb-focus);
+  outline-offset: -1px;
+}
+.wb-asst-field input:disabled,
+.wb-asst-field select:disabled { opacity: 0.6; }
+
+.wb-asst-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+.wb-asst-btn {
+  background: var(--wb-panel);
+  color: var(--wb-fg);
+  border: 1px solid var(--wb-border);
+  padding: 4px 10px;
+  cursor: pointer;
+  font-family: inherit;
+  font-size: 11px;
+  flex-shrink: 0;
+}
+.wb-asst-btn:hover:not(:disabled) { border-color: var(--wb-accent); color: var(--wb-accent); }
+.wb-asst-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.wb-asst-btn-primary { border-color: var(--wb-accent); color: var(--wb-accent); font-weight: 600; }
+
+/* Connected: status line */
+.wb-asst-statusbar { display: flex; align-items: flex-start; gap: 8px; }
+.wb-asst-status {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 8px;
+  font-size: 11px;
+  color: var(--wb-fg);
+}
+.wb-asst-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--wb-ok);
+  flex-shrink: 0;
+}
+.wb-asst-status-part {
+  color: var(--wb-muted);
+  overflow-wrap: anywhere;
+}
+
+/* Conversation */
+.wb-asst-conversation {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 46vh;
+  min-height: 60px;
+  overflow: auto;
+  border: 1px solid var(--wb-border);
+  background: var(--wb-panel);
+  padding: 6px;
+}
+.wb-asst-conversation > * { flex-shrink: 0; }
+.wb-asst-msg {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 5px 7px;
+  border-left: 3px solid var(--wb-border);
+  background: var(--wb-bg);
+  min-width: 0;
+}
+.wb-asst-msg-user { border-left-color: var(--wb-accent); }
+.wb-asst-msg-assistant { border-left-color: var(--wb-ok); }
+.wb-asst-msg-failed { border-left-color: var(--wb-error); opacity: 0.75; }
+.wb-asst-who {
+  color: var(--wb-muted);
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+}
+.wb-asst-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.45;
+}
+.wb-asst-busy { color: var(--wb-accent); font-size: 11px; }
+
+/* Proposals of one answer */
+.wb-asst-proposals {
+  list-style: none;
+  margin: 2px 0 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.wb-asst-proposal {
+  border: 1px solid var(--wb-border);
+  background: var(--wb-panel-2);
+  padding: 4px 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.wb-asst-proposal[data-state="applied"],
+.wb-asst-proposal[data-state="gone"] { opacity: 0.7; }
+.wb-asst-proposal-head { display: flex; align-items: center; gap: 6px; }
+.wb-asst-proposal-head .wb-badge { margin-left: 0; padding: 1px 6px; font-size: 10px; flex-shrink: 0; }
+.wb-asst-proposal-ops { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.wb-asst-proposal-codes { display: flex; flex-wrap: wrap; gap: 2px 8px; font-size: 11px; }
+.wb-asst-proposal-codes code { color: var(--wb-error); font-family: inherit; }
+
+/* Errors */
+.wb-asst-error {
+  border: 1px solid var(--wb-error);
+  border-left-width: 3px;
+  background: var(--wb-bg);
+  padding: 5px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.wb-asst-error-lead { color: var(--wb-error); font-weight: 600; }
+.wb-asst-error-message { overflow-wrap: anywhere; }
+.wb-asst-error-detail {
+  margin: 0;
+  max-height: 120px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: inherit;
+  font-size: 11px;
+  color: var(--wb-muted);
+  background: var(--wb-panel);
+  border: 1px solid var(--wb-border);
+  padding: 4px 6px;
+}
+
+/* Message box. `.wb-pane textarea` of styles.css makes every textarea of a
+ * pane grow; this one keeps its own height. */
+.wb-asst-compose { display: flex; align-items: flex-end; gap: 6px; }
+.wb-assistant .wb-asst-input {
+  flex: 1;
+  min-width: 0;
+  min-height: 54px;
+  max-height: 30vh;
+  background: var(--wb-panel);
+  color: var(--wb-fg);
+  border: 1px solid var(--wb-border);
+  padding: 5px 7px;
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.4;
+  resize: vertical;
+}
