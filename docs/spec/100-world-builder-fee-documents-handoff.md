@@ -29,7 +29,7 @@ Read first:
 
 - Simulation fee runtime, shipped configs, and validation codes.
 - The public repository must not gain a real MCBS, IRF, or processor document or rate.
-- Parked interchange lines stay parked.
+- An interchange line stays parked when it needs a filter or a missing party. A single selected rate may import as a fee when those facts resolve.
 
 ## Money
 
@@ -41,4 +41,4 @@ The criteria are those of `99` §Acceptance criteria, items 1–12. This handoff
 
 ## Out of scope
 
-Fee-runtime extensions. Interchange settlement. Real confidential fixtures. Merging `world-builder` to `main`.
+Fee-runtime extensions, including fee filters. Real confidential fixtures. Merging `world-builder` to `main`.

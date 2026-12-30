@@ -126,7 +126,7 @@ Each line carries:
 - proposed drivers the current runtime can execute: `count_cost`, `amount_percentage`, or both
 - proposed date policies, using tokens chapter `40` already allows
 - `status`: `runnable` or `parked`
-- when parked, `park_reason`: `tiered`, `periodic_trigger`, `filter_required`, `interchange_runtime`, `variable_rate`, `unparsed`, or `user_held`
+- when parked, `park_reason`: `tiered`, `periodic_trigger`, `filter_required`, `missing_party`, `variable_rate`, `unparsed`, or `user_held`
 
 ### What can be runnable today
 
@@ -135,13 +135,26 @@ The current fee runtime executes `count_cost` times count and `amount_percentage
 - the rate is a single quantity rate or a single amount rate for the dimensions the user selected,
 - the trigger slot can be bound to an intent the open world already has,
 - the parties resolve to roles the target product binds,
-- no tier, period minimum, MCC filter, or interchange direction is required to state the price.
+- no tier, period minimum, or MCC filter is required to state the price.
 
 A domestic purchase assessment billed as a percent of amount, triggered by the scheme's purchase clearing intent, is the kind of line that can be runnable. A tiered event, a weekly card-count fee, or an IRF rate that depends on MCC is parked until the runtime can execute that driver.
 
 ### Interchange
 
-Interchange is not runtime-binding (ADR-0005, chapter `21`). An IRF import still produces a template. Every interchange line is `parked` with reason `interchange_runtime`, and keeps the dimensions and rates the manual stated. The preview shows the schedule. Confirm does not write an interchange fee into the world until a later fee-economics handoff makes that contract binding. The user can still export the parked template for local use.
+Interchange is a fee. The fee engine already computes `count_cost` and `amount_percentage` and can name any resolved creditor and debtor. Chapter `21` still has to finish the interchange taxonomy, caps, and pass-through rules. That unfinished chapter does not stop a single selected IRF rate from running as a fee.
+
+A purchase IRF line is runnable when the user has selected one rate, and when the open world can name:
+
+- creditor: the issuer instrument, which must already have a fee receipt,
+- debtor: the acquirer product, which must already have a fee payment source,
+- trigger: the clearing intent on the profile that authors the fee,
+- profile: the scheme profile, or the issuer profile, as the author chooses. The scheme sets the rate. The scheme is the creditor of its own assessment fees. It is the creditor of interchange only when the world authors the scheme as a pass-through party.
+
+The shipped default world does not yet bind those interchange parties or give the acquirer a fee payment source. Import of a runnable IRF line therefore previews the fee and any missing role binding. If the acquirer has no fee payment source, or the issuer has no fee receipt, the line is `parked` with reason `missing_party`, and the preview names the missing receipt or payment source. Import does not invent a container.
+
+An IRF row whose rate depends on MCC, product, geography, or presence is `parked` with reason `filter_required`. The channel already writes `mcc` on the intent. The fee executor does not read `filter`, and it does not select a rate from `mcc`.
+
+Refund interchange, and any line whose creditor and debtor reverse, is runnable only when the template states that direction explicitly. The runtime does not infer a reversal from the words "interchange".
 
 ### Scheme fees and processor fees
 
@@ -215,7 +228,7 @@ Default model payload is the tool results: catalogue rows, coverage, template li
 1. A synthetic MCBS-shaped pricing guide in the test fixture parses into a catalogue with service id, event id, rate basis, and rate rows. The fixture contains no real rate.
 2. A synthetic billing extract links to that catalogue. An unknown code is `unresolved`. A shared tier id is `ambiguous`.
 3. A synthetic processor schedule becomes a template whose flat lines are `runnable` and whose tiered line is `parked` with reason `tiered`.
-4. A synthetic IRF table becomes a template whose lines are all `parked` with reason `interchange_runtime`, and confirm does not add those fees to the world.
+4. A synthetic IRF table with one unfiltered rate, imported into a world whose issuer has a fee receipt and whose acquirer has a fee payment source, previews a runnable fee. The same table imported into the shipped default world parks that line with reason `missing_party`. A row that needs an MCC filter is parked with reason `filter_required`.
 5. Import of a runnable processor line previews `add_fee` on the bound processor product. Confirm adds that fee. Undo removes it.
 6. Import onto a creditor with no fee receipt fails preview with `E_CREDITOR_RECEIPT_MISSING`.
 7. `ingest_local_document` on a file outside the vault is refused. A vault file is not copied into the repository.
@@ -236,7 +249,7 @@ This slice starts after the editor can `add_fee` and `set_fee_price` (`97` deliv
 3. Processor contract and billing-sample adapters.
 4. Billing link and coverage.
 5. Fee template, parking rules, and import preview.
-6. IRF adapter, parked interchange templates.
+6. IRF adapter and interchange templates, with runnable single-rate lines and parked filtered lines.
 7. MCP tools and assistant workflow.
 8. Documents and Template panels.
 

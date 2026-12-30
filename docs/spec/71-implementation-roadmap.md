@@ -161,4 +161,4 @@ This track is separate from the main pipeline. Specs and later implementation la
 | Step | Delivers | Handoff | Starts when |
 |---|---|---|---|
 | Editor, kits, MCP, and in-app assistant | Create and modify a world through named operations; preview and undo; assistant limited to those operations | `98-world-builder-editor-handoff.md` | Not ready. Waits for owner acceptance of ADR-0012. |
-| Local fee documents | Parse confidential processor, MCBS, and IRF documents on a local instance and import runnable fee lines | `100-world-builder-fee-documents-handoff.md` | Not ready. Waits for ADR-0012 and for the editor fee operations. |
+| Local fee documents | Parse confidential processor, MCBS, and IRF documents on a local instance and import runnable fee lines, including a single selected interchange rate when parties and payment sources resolve | `100-world-builder-fee-documents-handoff.md` | Not ready. Waits for ADR-0012 and for the editor fee operations. |
