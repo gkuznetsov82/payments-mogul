@@ -131,7 +131,8 @@ This step starts after ADR-0007 handoff `91` is delivered.
 
 | Step | Delivers | Handoff | Starts when |
 |---|---|---|---|
-| Money storage | Cash-in-hand and claims on a custodian; default bank; issuer cash at the correspondent | `92-money-storage-handoff.md` | Implemented 2026-12-28 (`7091103`). Fix pass `1c46a11` is on `main` and not accepted. Decisions 83–94 are ready for the next pass. Decision 94 rules the `Withdraw` ledger. |
+| Money storage | Cash-in-hand and claims on a custodian; default bank; issuer cash at the correspondent | `92-money-storage-handoff.md` | Implemented 2026-12-28 (`7091103`). Second fix pass `e13af62` is on `main` and not accepted. Decisions 95–104 are ready for the next pass. Decision 95 retires payment failure for good from this delivery. |
+| Payment failure actions | A payment that cannot complete takes another action instead of retrying forever. A settlement demand or invoice stays due, because another party requested it. A payment need that starts with the paying agent may pay what it can. | later handoff | Deferred. Not part of handoff `92`. |
 
 Done when every acceptance criterion of the handoff is met and covered by tests, and the full test suite passes.
 

@@ -369,7 +369,7 @@ This section formalizes transaction-pipeline config contracts. Binding depends o
   - `path_pattern` (`string`) - ledger path template that may include role placeholders, e.g. `{product_role}` / `{counterparty_role}`
   - optional `normal_side` (`string`) - `debit` or `credit`
   - `posting_rules` (`array[object]`) - dual-entry posting generation contracts:
-  - `trigger_id` (`string`) - transaction intent ID, fee ID, or settlement demand ID. A settlement demand ID runs the posting when that demand is `paid`.
+  - `trigger_id` (`string`) - transaction intent ID, fee ID, or settlement demand ID. A settlement demand ID runs the posting when that demand is `paid`. A `trigger_id` that matches none of those is `E_FEE_TRIGGER_UNKNOWN`.
   - `source_ledger_ref` (`string`) - reference to `ledger_construction[].ledger_ref`
   - `destination_ledger_ref` (`string`) - reference to `ledger_construction[].ledger_ref`
   - `amount_basis` (`string`)
@@ -379,7 +379,7 @@ This section formalizes transaction-pipeline config contracts. Binding depends o
   - `container_ref` (`string`, unique) - symbolic reference used by asset-transfer rules
   - `path_pattern` (`string`) - container path template that may include role placeholders
   - `asset_transfer_rules` (`array[object]`) - value-container movement contracts:
-  - `trigger_id` (`string`) - transaction intent ID or fee ID
+  - `trigger_id` (`string`) - transaction intent ID, fee ID, or settlement demand ID. A settlement demand ID runs the transfer when that demand is `paid`. A `trigger_id` that matches none of those is `E_FEE_TRIGGER_UNKNOWN`.
   - `source_container_ref` (`string`, optional) - reference to `value_container_construction[].container_ref`. Required unless `source_claim` is authored.
   - `destination_container_ref` (`string`, optional) - reference to `value_container_construction[].container_ref`. Required unless `destination_claim` is authored.
   - `source_claim` (`object`, optional) - ADR-0008 claim endpoint: `custodian_role`, `claim_ref`. The holder is the product that owns the rule.
@@ -393,8 +393,8 @@ This section formalizes transaction-pipeline config contracts. Binding depends o
     - `fee_id` (`string`)
     - `trigger_ids` (`array[string]`) - transaction intent IDs and/or prior fee IDs
     - `beneficiary_role` (`string`) - role of fee beneficiary agent (creditor side)
-    - optional `payer_role` (`string`) - role of fee payer agent (debtor side) when direction must be explicit
-    - optional `beneficiary_product_role` (`string`) - role of beneficiary product. Required when the beneficiary vendor owns more than one product.
+    - `payer_role` (`string`) - role of the fee payer. A payable fee names its payer here, or the profile binds the role `payer_role`. A payable fee with neither is `E_FEE_PAYER_MISSING`. A non-payable statement may omit it.
+    - optional `beneficiary_product_role` (`string`) - role of beneficiary product. A vendor side that owns more than one product must name the product through this field or through another role that resolves to the product.
     - `invoice_issue_date_policy` (`string`) - invoice/advisement issue-date policy token
     - `invoice_issue_date_offset_days` (`integer`, `>= 0`) - required when issue-date policy contains `plus_x`
     - `payment_due_date_policy` (`string`) - payment due-date policy token
@@ -457,13 +457,14 @@ This section formalizes transaction-pipeline config contracts. Binding depends o
 - Use `beneficiary_product_role` when:
   - beneficiary agent has multiple products, or
   - product-specific fee contracts differ within the same beneficiary agent.
-- It may be omitted only when the beneficiary vendor owns one product. When that vendor owns more than one product, a fee or a settlement demand whose vendor side names only the agent is `E_INVOICE_PARTY_PRODUCT_MISSING`. The same rule applies to the payer, the creditor, and the debtor.
+- It may be omitted when the beneficiary vendor owns one product, or when `beneficiary_role` itself resolves to the product. When that vendor owns more than one product, a fee or a settlement demand whose vendor side names only the agent is `E_INVOICE_PARTY_PRODUCT_MISSING`. The same rule applies to the payer, the creditor, and the debtor. A side that names a product its vendor does not own is `E_INVOICE_PARTY_PRODUCT_INVALID`. A payable fee with no payer is `E_FEE_PAYER_MISSING`.
 
 #### Intent of `payer_role` for fee directionality
 
-- `payer_role` is optional for simple one-direction fee contracts where debtor is implied.
-- `payer_role` should be explicit for bilateral fee contracts where direction can flip by scenario context (for example interchange reimbursement).
-- Runtime outputs must still emit resolved creditor/debtor identities even when `payer_role` is implicit.
+- A payable fee names its payer. The name is `payer_role`, or the binding of the role `payer_role` when the field is omitted. A payable fee with neither is `E_FEE_PAYER_MISSING`.
+- A non-payable statement may omit `payer_role`.
+- `payer_role` is explicit for bilateral fee contracts where direction can flip by scenario context (for example interchange reimbursement).
+- Runtime outputs emit the resolved creditor and debtor identities.
 
 #### Product-level role resolution (required for pipeline role references)
 
@@ -1271,8 +1272,9 @@ This section replaces the Stage 3 path placeholder `{ctx.pop}`, the Stage 3 and 
   - `claim_ref` (`string`, default `own_funds`) - the Pop's reference for its claim at the custodian.
 - An issuer instrument product binds `correspondent_product` in `entity_roles`.
 - The issuer profile declares `customer_funds_container` with `{ctx.holder}` and local cash container `customer_funds_cash_container`. It does not declare the correspondent's deposit containers.
-- The issuer `customer_funds` ledger path contains `{ctx.holder}`. An accepted purchase posts that holder's `customer_funds` to `settlement_funds` in the tick the money-moving message is accepted. An accepted refund posts the reverse. The load credit posts to that ledger when `sd_load_rail_to_issuer` is paid. A link `opening_balance` opens the ledger row. Available balance reads that ledger row.
-- An accepted `Withdraw` posts that holder's `customer_funds` to `settlement_funds` in the acceptance tick and places no hold. The issuer profile declares `withdrawn_funds`, product-wide, opening at `0`. When `sd_withdraw_issuer_to_rail` is `paid`, the profile posts that amount from `settlement_funds` to `withdrawn_funds`. If that payment fails for good, the engine reverses the acceptance posting to that holder's `customer_funds`. The shipped issuer profile authors these two posting rules.
+- The issuer `customer_funds` ledger path contains `{ctx.holder}`. An accepted purchase posts that holder's `customer_funds` to `settlement_funds` in the tick the money-moving message is accepted. An accepted refund posts the reverse. The load credit posts to that ledger when `sd_load_rail_to_issuer` is paid. A link `opening_balance` opens the ledger row. Available balance reads that ledger row, and is not below zero. A clearing posts even when that drives the ledger row below zero. An instrument with a balance container whose profile misses that ledger, that path, or that load-credit posting is `E_CUSTOMER_FUNDS_LEDGER_INVALID`.
+- A `Withdraw` is accepted only when available balance covers the amount that would be accepted plus every fee that acceptance will take from the same `customer_funds` row. Otherwise it is rejected with `INSUFFICIENT_BALANCE`, and nothing posts. The instrument does not reduce the amount to leave room for the fee.
+- An accepted `Withdraw` posts that holder's `customer_funds` to `settlement_funds` in the acceptance tick and places no hold. The issuer profile declares `withdrawn_funds`, product-wide, opening at `0`. When `sd_withdraw_issuer_to_rail` is `paid`, the profile posts that amount from `settlement_funds` to `withdrawn_funds`. An unpaid payment to the rail is retried. This delivery does not reverse an accepted `Withdraw`. The shipped issuer profile authors these two posting rules.
 - `world.vendor_agents[].products[]` additions for an issuer instrument:
   - `claims[]` - each entry `claim_ref` and `custodian_role`. `claim_ref` is unique for that product at that custodian.
   - `settlement_claim_ref` and `fee_claim_ref` - each is an object `{custodian_role, claim_ref}` that matches an entry of `claims[]`.

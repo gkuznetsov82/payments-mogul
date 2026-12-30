@@ -35,9 +35,9 @@ System dynamics layer explicitly: feedback loops named and linked to ABM outputs
 
 Identities:
 
-- Available balance = the Pop's `customer_funds` ledger balance − open authorization holds. An accepted `Spend` and an accepted `Withdraw` reduce the ledger in the tick they are accepted.
+- Available balance = the Pop's `customer_funds` ledger balance − open authorization holds. An accepted `Spend` and an accepted `Withdraw` reduce the ledger in the tick they are accepted. A clearing may drive the ledger row below zero. Available balance used for a later `Spend` or `Withdraw` is not below zero.
 - `MAL` mass = `pop_count − Σ onboarded_count` (Stage 4).
-- Instrument balance `>= 0`, holds `>= 0`, `own_funds >= 0`, at every tick boundary.
+- The balance-container row `>= 0`, holds `>= 0`, `own_funds >= 0`, at every tick boundary. The `customer_funds` ledger row may be negative after a clearing.
 
 ### Flows
 
@@ -64,7 +64,7 @@ Flow equations (per tick, per Pop; accepted quantities are what the path returns
 - `Load` cannot exceed the pop's own funds.
   - Stage 4 narrows this to the share of own funds that belongs to pop mass on resolved instruments: `own_funds × Σ onboarded_count / pop_count`.
   - Stage 5 returns to the plain limit.
-- `Spend` and `Withdraw` through an instrument cannot exceed that instrument's available balance.
+- `Spend` through an instrument cannot exceed that instrument's available balance. A `Withdraw` is accepted only when available balance covers the amount that would be accepted plus every fee that acceptance will take from the same `customer_funds` row.
 - Absorption by `MAL` cannot exceed the pop's own funds (Stage 4: the share that belongs to `MAL` mass).
 
 ### Leaving an instrument

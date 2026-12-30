@@ -202,7 +202,7 @@ This prototype UI remains text-first and does not require graphical chart render
 
 - Connect order: `GET /snapshot`, fill from `GET /history/events`, then SSE `/events`. One unfiltered paged query may feed every windowed section. Join by `seq` and `last_event_seq` as **`52`** §Client use of history.
 - Window depth is `config.debug_history_default_ticks`, clamped to `config.debug_history_max_ticks`. Line cap is 2000 per windowed list.
-- Current state, `obligations[]`, `ledgers[]` and container `current_balance` / `movement_*` come from the snapshot.
+- Current state, `obligations[]`, `ledgers[]` and container `current_balance` / `movement_*` come from the snapshot. Books shows one ledger row per `ledgers[]` entry, including `holder_id` when the ledger is kept per holder.
 - Older / Live apply to Logs, Pipeline, Books / Movements and Accounts / Movements, with the same rules as **§TUI history window** Stage 3.
 - Windowed event names:
   - Pipeline: `transaction_intent_event`, `fee_accrual_event`, `invoice_transaction_event`, `settlement_demand_event`
