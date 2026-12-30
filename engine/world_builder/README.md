@@ -38,6 +38,12 @@ Besides the diff and the diagnostics, a preview carries two editor findings. Nei
 - **Route mismatches** (`route_mismatches`). A purchase or a refund reaches an instrument under an intent id its issuer profile does not post on. Each entry names the channel, the instrument, the message, the id that arrives, the ids the profile posts on, and the consequence: the purchase does not lower the balance, or the refund does not raise it. The page shows them as warnings above the diff.
 - **Companion fixes** (`companion_fixes`). The batch leaves a hard error that a known list of operations repairs. Two cases are offered: a second product added to a vendor that fee or settlement contracts name without a product (`E_INVOICE_PARTY_PRODUCT_MISSING`), and a load debtor out of step with whether any Pop is banked (`E_POP_SETTLEMENT_INVALID`). The editor never applies a fix unasked. The author adds its operations to the batch and previews again.
 
+A fix changes who is named on a contract. It opens no money.
+
+- **Second product.** Each contract side that names the vendor alone is pointed at a role that names the product the vendor owned before the batch. The fix uses a role that already names that product, or binds a new one. The original role stays.
+- **No new role on an instrument for another product.** When a settlement demand is paid, the simulation runs the items it triggers at every product the instrument names by `product_id`. A new role that names a product the instrument does not name yet would make that product settle the instrument's demands too. Such a side gets no fix, and the text of the fix names it.
+- **Load debtor.** With a banked Pop the debtor of `sd_load_pop_to_rail` becomes `load_payer`, and the demand and `fee_funding_rail_load` also trigger on `Load-Funding`. With no banked Pop the debtor becomes `ctx.pop`.
+
 ### Kits
 
 A kit is a named batch of primitive operations. The preview shows the expanded batch.
@@ -51,7 +57,7 @@ A kit is a named batch of primitive operations. The preview shows the expanded b
 
 A delete takes `on_reference`: `refuse` (default), `rebind`, `remove_dependents`, or `cascade`. A refusal lists the remaining references and the paths that can be used. For each path that cannot, it gives the reason, and the dialog shows that path disabled.
 
-- **Last product of a vendor.** `cascade` also deletes the vendor and lists it. The other paths are refused unless the same batch adds another product to the vendor or deletes the vendor.
+- **Last product of a vendor.** `cascade` also deletes the vendor and lists it. The other paths are refused unless the same batch adds another product to the vendor or deletes the vendor. When a batch deletes a last product, adds one, and deletes that one too, the refusal is raised for the delete that leaves the vendor empty.
 - **`delete_pop`** does not offer `rebind`. `remove_dependents` removes the Pop's opening claim row.
 
 ## Design assistant

@@ -1,7 +1,9 @@
 /* Test harness for the editor (spec 97): a mocked `fetch` that answers the
  * session API with payloads captured from the running service
- * (fixtures/editorPayloads.json), and a small stateful stand-in for one
- * session so the App flows can be driven end to end.
+ * (fixtures/editorPayloads.json, written by
+ * fixtures/capture_editor_payloads.mjs), and a small stateful stand-in for
+ * one session so the App flows can be driven end to end. The catalog it
+ * serves is the whole catalog of the service, for an empty draft.
  */
 
 import { vi } from "vitest";

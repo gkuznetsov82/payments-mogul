@@ -147,12 +147,15 @@ describe("PreviewDialog", () => {
 
   it("shows a money fact with no opening amount", () => {
     const body = captured.previewUpdateProductLink().body;
-    expect(body.money_facts[0].opening_amount).toBeNull();
+    const fact = body.money_facts[0];
+    expect(fact.opening_amount).toBeNull();
     setup(proposed(body));
     expect(screen.getAllByTestId("money-fact-opening")[0]).toHaveTextContent("—");
-    expect(screen.getAllByTestId("money-fact-field")[0].textContent).toContain(
-      "sd_load_pop_to_rail",
-    );
+    // The load target of a link, as the service words it for this world: its
+    // instrument has no balance container, so no Load of the link can settle.
+    expect(fact.profile_and_field).toContain("load_target_amount");
+    expect(screen.getAllByTestId("money-fact-field")[0]).toHaveTextContent(fact.profile_and_field);
+    expect(screen.getAllByTestId("money-fact-source")[0]).toHaveTextContent(fact.payment_source);
   });
 
   it("lists every entity a delete removes", () => {
@@ -160,11 +163,16 @@ describe("PreviewDialog", () => {
     setup(proposed(body));
     const rows = screen.getAllByTestId("removed-row");
     expect(rows).toHaveLength(body.removed.length);
-    expect(rows[0].textContent).toContain("channel_link");
-    expect(rows[0].textContent).toContain(
+    // The vendor, its product and the Pop's link to it, in the service's order.
+    expect(body.removed.map((entry) => entry.kind).sort()).toEqual(["channel_link", "product", "vendor"]);
+    body.removed.forEach((entry, index) => {
+      expect(rows[index].textContent).toContain(entry.kind);
+      expect(rows[index].textContent).toContain(entry.path);
+    });
+    const link = rows[body.removed.findIndex((entry) => entry.kind === "channel_link")];
+    expect(link.textContent).toContain(
       "world.pops[pop_main].channel_links[vendor_merchants_row/prod_card_acceptance]",
     );
-    expect(rows.map((r) => r.textContent).join(" ")).toContain("vendor_merchants_row");
   });
 
   it("shows a refusal with its reason, message, operation and named gaps", async () => {
@@ -205,7 +213,7 @@ describe("PreviewDialog", () => {
     expect(refs).toHaveLength(1);
     expect(refs[0].textContent).toContain("Pop 'pop_main' links to channel");
     expect(refs[0].textContent).toContain(
-      "world.pops[pop_main].channel_links[vendor_merchants_row/prod_card_acceptance].vendor_id",
+      "world.pops[pop_main].channel_links[vendor_merchants_row/prod_card_acceptance]",
     );
     expect(screen.getByTestId("slot-probe")).toBeInTheDocument();
   });

@@ -2,7 +2,8 @@
  * bring-your-own key"; ADR-0012 decision 11; acceptance criteria 11 and 12 on
  * the UI side). The service is a mocked `fetch` that answers with payloads
  * captured from the running service and a stand-in model endpoint
- * (fixtures/assistantPayloads.json).
+ * (fixtures/assistantPayloads.json, written by
+ * fixtures/capture_assistant_payloads.mjs).
  */
 
 import { render, screen, waitFor, within } from "@testing-library/react";
@@ -45,9 +46,10 @@ interface ServiceOptions {
   connected?: string[];
   supportedKinds?: string[];
   messageCount?: number;
-  /** `key_scrubbed` of a connected status. Left out, the status has no such
-   *  field, as in the captured payloads. */
-  keyScrubbed?: boolean;
+  /** `key_scrubbed` of a connected status. Left out, it is the captured one
+   *  (true: the service masked the placeholder the capture connected with).
+   *  "absent" answers a connected status without the field. */
+  keyScrubbed?: boolean | "absent";
   /** Answer of `GET .../assistant`; undefined falls through to the stand-in's state. */
   status?: (sessionId: string, nth: number) => Answer;
   connect?: (body: Record<string, unknown>) => Answer;
@@ -65,15 +67,19 @@ function assistantService(options: ServiceOptions = {}) {
   let statusReads = 0;
   let messages = 0;
 
-  const statusBody = (sessionId: string): AssistantStatus => ({
-    ...fx<AssistantStatus>(connected.has(sessionId) ? "status_connected" : "status_disconnected").body,
-    session_id: sessionId,
-    supported_provider_kinds: kinds,
-    ...(connected.has(sessionId) ? { message_count: options.messageCount ?? 0 } : {}),
-    ...(connected.has(sessionId) && options.keyScrubbed !== undefined
-      ? { key_scrubbed: options.keyScrubbed }
-      : {}),
-  });
+  const statusBody = (sessionId: string): AssistantStatus => {
+    const body: AssistantStatus = {
+      ...fx<AssistantStatus>(connected.has(sessionId) ? "status_connected" : "status_disconnected").body,
+      session_id: sessionId,
+      supported_provider_kinds: kinds,
+      ...(connected.has(sessionId) ? { message_count: options.messageCount ?? 0 } : {}),
+    };
+    if (connected.has(sessionId) && options.keyScrubbed !== undefined) {
+      if (options.keyScrubbed === "absent") delete body.key_scrubbed;
+      else body.key_scrubbed = options.keyScrubbed;
+    }
+    return body;
+  };
 
   const route = (call: RecordedCall): Answer => {
     const m = /^\/session\/([^/]+)\/(assistant(?:\/[a-z]+)?|preview\/[^/]+)$/.exec(call.path);
@@ -505,11 +511,20 @@ describe("a short key is a placeholder (key_scrubbed)", () => {
     expect(screen.queryByTestId("assistant-placeholder-key")).toBeNull();
   });
 
-  it("is not said when the status has no such field: an absent field is read as true", async () => {
+  it("is not said for the status the service answers to a key it masks", async () => {
+    // As captured: the capture connected with a placeholder of ordinary length.
+    expect(fx<AssistantStatus>("status_connected").body.key_scrubbed).toBe(true);
     assistantService();
     const { user } = renderPanel();
     await connect(user);
-    expect(fx<AssistantStatus>("status_connected").body).not.toHaveProperty("key_scrubbed");
+    expect(screen.queryByTestId("assistant-placeholder-key")).toBeNull();
+  });
+
+  it("is not said when the status has no such field: an absent field is read as true", async () => {
+    const service = assistantService({ keyScrubbed: "absent" });
+    const { user } = renderPanel();
+    await connect(user);
+    expect(service.callsTo("GET", "/assistant").length).toBeGreaterThan(0);
     expect(screen.queryByTestId("assistant-placeholder-key")).toBeNull();
   });
 
@@ -535,12 +550,8 @@ describe("a short key is a placeholder (key_scrubbed)", () => {
 
   it("a not-connected status with key_scrubbed false shows the form and no such line", async () => {
     // The service answers `key_scrubbed: false` while no key is held.
-    assistantService({
-      status: () => ({
-        status: 200,
-        body: { ...fx<AssistantStatus>("status_disconnected").body, key_scrubbed: false },
-      }),
-    });
+    expect(fx<AssistantStatus>("status_disconnected").body.key_scrubbed).toBe(false);
+    assistantService();
     renderPanel();
     await screen.findByTestId("assistant-form");
     expect(screen.queryByTestId("assistant-placeholder-key")).toBeNull();

@@ -13,41 +13,19 @@ import { DraftsDialog } from "../components/DraftsDialog";
 import { GraphActions, idsOfNode } from "../components/GraphActions";
 import { KitMenu } from "../components/KitMenu";
 import { OperationsMenu } from "../components/OperationsMenu";
-import type { Catalog, CatalogEntry, DraftListing } from "../lib/editorTypes";
+import type { Catalog, DraftListing } from "../lib/editorTypes";
 import { knownValuesByKey, exportFileName } from "../lib/editorFormat";
 import { captured } from "./editorHarness";
 
-/** A kit entry in the shape `OperationSpec.to_catalog` gives a kit (`kit`,
- *  `shape`, `authors`). Written by hand: the catalog captured in
- *  fixtures/editorPayloads.json lists no kit (`kits` is empty there), and
- *  these tests read only the shape of an entry. The name, `shape` and
- *  `authors` are those of the service's `kit_bank_pop`; the summary, the
- *  arguments, `required_companions` (empty here) and the validation codes
- *  are cut down. The kits the service registers are captured in
- *  fixtures/kitCatalog.json (KitMenu.test.tsx). */
-const KIT_ENTRY: CatalogEntry = {
-  name: "kit_bank_pop",
-  group: "kits",
-  summary: "Bind a Pop's own funds to a custodian with a cash share and the opening row.",
-  kit: true,
-  arguments: {
-    type: "object",
-    properties: {
-      pop_id: { type: "string", description: "The Pop to bank" },
-      cash_share: { type: "number", description: "Share of own funds held as cash" },
-    },
-    required: ["pop_id"],
-    additionalProperties: false,
-  },
-  required_companions: [],
-  validation_codes: ["E_POP_CLAIM_OPENING_INVALID"],
-  shape: "Banked Pop",
-  authors: "Pop own funds bound to a custodian, cash_share, and the custodian opening row",
-};
-
+/** The captured catalog with one of its kits, so a test can address the one
+ *  item: the kit the service registers for a banked Pop, as it answered it
+ *  (`kit`, `shape`, `authors`). The whole kit catalogue is tested in
+ *  KitMenu.test.tsx. */
 function catalogWithKit(): Catalog {
   const catalog = captured.catalog().body;
-  return { ...catalog, kits: [KIT_ENTRY] };
+  const kit = catalog.kits.find((entry) => entry.name === "kit_bank_pop");
+  if (!kit) throw new Error("the captured catalog has no 'kit_bank_pop'");
+  return { ...catalog, kits: [kit] };
 }
 
 describe("OperationsMenu", () => {
@@ -120,7 +98,9 @@ describe("KitMenu", () => {
   });
 
   it("says so when the catalog has no kits", () => {
-    render(<KitMenu catalog={captured.catalog().body} mode="inspect" onOpenOperation={vi.fn()} />);
+    render(
+      <KitMenu catalog={{ ...captured.catalog().body, kits: [] }} mode="inspect" onOpenOperation={vi.fn()} />,
+    );
     expect(screen.getByTestId("kit-menu-empty")).toBeInTheDocument();
   });
 });
@@ -239,23 +219,43 @@ describe("DeleteDialog", () => {
     expect(onCancel).toHaveBeenCalledTimes(1);
   });
 
-  it("sends the rebind map with rebind, and refuses text that is not a JSON object", async () => {
+  it("sends the rebind map with rebind, built from one labeled picker per reference, and has no raw input", async () => {
+    // A delete whose references can be rebound, with the catalog of its draft
+    // (deleteHarness.ts): the vendor whose two products the Pop links to.
+    const { deleteCaptured } = await import("./deleteHarness");
+    const rebindable = deleteCaptured.vendorRefused().body.refusal!;
     const user = userEvent.setup();
     const onChoose = vi.fn();
     render(
-      <DeleteDialog refusal={refusal} operation={operation} onChoose={onChoose} onCancel={vi.fn()} />,
+      <DeleteDialog
+        refusal={rebindable}
+        operation={{ op: "delete_vendor", args: { vendor_id: "vendor_alpha" } }}
+        catalog={deleteCaptured.catalog().body}
+        onChoose={onChoose}
+        onCancel={vi.fn()}
+      />,
     );
     expect(screen.getByTestId("delete-rebind")).toBeDisabled();
-    const map = screen.getByTestId("delete-rebind-map");
-    await user.click(map);
-    await user.paste("[1]");
+    // No JSON is typed: there is no textarea, only the pickers.
+    expect(screen.queryByTestId("delete-rebind-map")).toBeNull();
+    expect(screen.getByTestId("delete-dialog").querySelector("textarea")).toBeNull();
+    const pickers = screen.getAllByTestId("delete-rebind-target");
+    const paths = pickers.map((input) => input.getAttribute("data-path")!);
+    expect(paths).toEqual((rebindable.details.references as { path: string }[]).map((r) => r.path));
+    pickers.forEach((input, i) => expect(screen.getByLabelText(`rebind ${paths[i]} to`)).toBe(input));
+    // One target chosen from the entries of the draft, one typed.
+    await user.click(pickers[0]);
+    const list = document.getElementById(pickers[0].getAttribute("aria-controls")!)!;
+    const offered = within(list).getAllByRole("option");
+    expect(offered.map((o) => o.getAttribute("data-value"))).toEqual(["prod_card_acceptance"]);
+    await user.click(offered[0]);
+    await user.type(pickers[1], "prod_other");
     await user.click(screen.getByTestId("delete-rebind"));
-    expect(onChoose).not.toHaveBeenCalled();
-    expect(screen.getByTestId("delete-rebind-error")).toHaveTextContent("JSON object");
-    await user.clear(map);
-    await user.paste('{"*": {"vendor_id": "vendor_other"}}');
-    await user.click(screen.getByTestId("delete-rebind"));
-    expect(onChoose).toHaveBeenCalledWith("rebind", { "*": { vendor_id: "vendor_other" } });
+    // The closed shape of rebind_map: path -> a group of id fields.
+    expect(onChoose).toHaveBeenCalledWith("rebind", {
+      [paths[0]]: { product_id: "prod_card_acceptance", vendor_id: "vendor_merchants_row" },
+      [paths[1]]: { product_id: "prod_other" },
+    });
   });
 });
 
@@ -277,7 +277,9 @@ describe("DraftsDialog", () => {
     expect(rows).toHaveLength(drafts.length + 1);
     expect(rows[0]).toHaveAttribute("data-valid", "false");
     expect(rows[0].textContent).toContain("first steps");
-    expect(rows[0].textContent).toContain("2026-12-30");
+    // The day the draft was saved, as the listing gives it.
+    expect(drafts[0].saved_at).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+    expect(rows[0].textContent).toContain(drafts[0].saved_at.slice(0, 10));
     expect(within(rows[0]).getByTestId("draft-valid").textContent).toContain("INVALID");
     expect(within(rows[0]).getByTestId("draft-valid").textContent).toContain("E_WORLD_MISSING_POP");
     expect(within(rows[rows.length - 1]).getByTestId("draft-valid").textContent).toBe("VALID");

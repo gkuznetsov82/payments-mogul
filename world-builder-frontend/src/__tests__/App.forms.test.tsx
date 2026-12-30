@@ -245,6 +245,171 @@ describe("a kit that is refused for a missing money fact", () => {
   });
 });
 
+describe("a queued kit that asks the author to choose among candidates", () => {
+  /** The running service's answers to the issuer kit, wherever the kit is in
+   *  the batch: its refusal names the kit's place (`refusal.index`). */
+  function batched(operations: OperationCall[]): Captured | undefined {
+    const at = operations.findIndex((call) => call.op === "kit_prepaid_issuer");
+    if (at < 0) return undefined;
+    const answer = issuerKit([operations[at]]);
+    if (!answer || answer.status !== 422) return answer;
+    const body = copy(answer.body) as RefusalBody;
+    body.refusal!.index = at;
+    return { status: answer.status, body };
+  }
+
+  async function queue(user: User, op: string) {
+    await user.type(screen.getByTestId("operations-filter"), op);
+    await user.click(screen.getAllByTestId("operation-item").find((b) => b.getAttribute("data-op") === op)!);
+    await screen.findByTestId("operation-form");
+    await user.click(screen.getByTestId("operation-form-add-to-batch"));
+    await user.clear(screen.getByTestId("operations-filter"));
+  }
+
+  const trayOps = () => screen.queryAllByTestId("batch-item").map((item) => item.getAttribute("data-op"));
+  const NO_ARGS = { op: "create_pipeline", args: {} };
+  const ISSUER = { op: "kit_prepaid_issuer", args: { ...ISSUER_ARGS, ...OPENINGS } };
+
+  it("the refusal of the batch preview opens the kit's form on the field, with the candidates, and the choice goes back into the batch", async () => {
+    const { fake, user } = await openWorld(batched);
+    await queue(user, "create_pipeline");
+    await openKit(user, "kit_prepaid_issuer");
+    await fillIssuer(user, true);
+    await user.click(screen.getByTestId("operation-form-add-to-batch"));
+    expect(trayOps()).toEqual(["create_pipeline", "kit_prepaid_issuer"]);
+    expect(screen.queryByTestId("operation-form")).toBeNull();
+
+    await user.click(screen.getByTestId("batch-preview"));
+    // The refusal names an argument of the second queued operation: its form
+    // opens on that field. It is not left in a dialog that can only be closed.
+    const form = await screen.findByTestId("operation-form");
+    expect(form).toHaveAttribute("data-op", "kit_prepaid_issuer");
+    expect(screen.queryByTestId("preview-dialog")).toBeNull();
+    expect(screen.getByTestId("operation-form-dialog")).toHaveAttribute(
+      "aria-label",
+      "Operation 2 of the batch (2)",
+    );
+    expect(screen.getByTestId("operation-form-refusal")).toHaveAttribute("data-reason", "missing_argument");
+    expect(fake.callsTo("POST", "/preview")).toHaveLength(1);
+    expect(fake.callsTo("POST", "/preview")[0].body).toEqual({ operations: [NO_ARGS, ISSUER] });
+    // The form holds what was queued.
+    expect(control("vendor_id")).toHaveValue("vendor_1");
+    expect(control("correspondent_product.product_id")).toHaveValue(BANK.id);
+    expect(control("fee_claim_opening_amount")).toHaveValue(0);
+    // The candidates of the batch are buttons.
+    const offered = within(screen.getByRole("group", { name: `Candidates for ${ROLE_PATH}` })).getAllByRole(
+      "button",
+    );
+    expect(offered).toHaveLength(CANDIDATES.length);
+    await user.click(offered[1]);
+
+    // The form of a queued operation previews the batch it is part of.
+    const submit = screen.getByTestId("operation-form-submit");
+    expect(submit).toHaveTextContent("Preview batch (2)");
+    expect(screen.getByTestId("operation-form-add-to-batch")).toHaveTextContent("Update in batch");
+    await user.click(submit);
+    await screen.findByTestId("preview-dialog");
+    expect(screen.queryByTestId("operation-form")).toBeNull();
+    const chosen = {
+      op: "kit_prepaid_issuer",
+      args: { ...ISSUER.args, instrument_roles: { [refusals.role]: CANDIDATES[1] } },
+    };
+    expect(fake.callsTo("POST", "/preview")).toHaveLength(2);
+    expect(fake.callsTo("POST", "/preview")[1].body).toEqual({ operations: [NO_ARGS, chosen] });
+
+    // The tray keeps the choice: the preview is cancelled and asked for again.
+    await user.click(screen.getByTestId("preview-cancel"));
+    expect(trayOps()).toEqual(["create_pipeline", "kit_prepaid_issuer"]);
+    await user.click(screen.getByTestId("batch-preview"));
+    await screen.findByTestId("preview-dialog");
+    expect(fake.callsTo("POST", "/preview")[2].body).toEqual({ operations: [NO_ARGS, chosen] });
+    expect(fake.callsTo("POST", "/apply")).toHaveLength(0);
+  });
+
+  it("a queued operation is opened again from the tray and written back to its place", async () => {
+    const { fake, user } = await openWorld(batched);
+    await openKit(user, "kit_prepaid_issuer");
+    await fillIssuer(user, true);
+    await user.click(screen.getByTestId("operation-form-add-to-batch"));
+    await queue(user, "create_pipeline");
+    expect(trayOps()).toEqual(["kit_prepaid_issuer", "create_pipeline"]);
+
+    await user.click(within(screen.getAllByTestId("batch-item")[0]).getByTestId("batch-item-edit"));
+    const form = await screen.findByTestId("operation-form");
+    expect(form).toHaveAttribute("data-op", "kit_prepaid_issuer");
+    expect(screen.getByTestId("operation-form-dialog")).toHaveAttribute(
+      "aria-label",
+      "Operation 1 of the batch (2)",
+    );
+    expect(screen.queryByTestId("operation-form-refusal")).toBeNull();
+    expect(control("vendor_id")).toHaveValue("vendor_1");
+    await user.type(control("vendor_label"), "Lark");
+    await user.click(screen.getByTestId("operation-form-add-to-batch"));
+    // Same place, same count: the operation was replaced, not added.
+    expect(screen.queryByTestId("operation-form")).toBeNull();
+    expect(trayOps()).toEqual(["kit_prepaid_issuer", "create_pipeline"]);
+    expect(fake.callsTo("POST", "/preview")).toHaveLength(0);
+
+    // Cancel on the form of a queued operation changes nothing.
+    await user.click(within(screen.getAllByTestId("batch-item")[0]).getByTestId("batch-item-edit"));
+    await user.type(await screen.findByLabelText("product_label"), "dropped");
+    await user.click(screen.getByTestId("operation-form-cancel"));
+
+    await user.click(screen.getByTestId("batch-preview"));
+    await screen.findByTestId("operation-form-refusal");
+    expect(fake.callsTo("POST", "/preview")[0].body).toEqual({
+      operations: [{ op: "kit_prepaid_issuer", args: { ...ISSUER.args, vendor_label: "Lark" } }, NO_ARGS],
+    });
+    // The refusal names the first operation this time.
+    expect(screen.getByTestId("operation-form-dialog")).toHaveAttribute(
+      "aria-label",
+      "Operation 1 of the batch (2)",
+    );
+    expect(control("vendor_label")).toHaveValue("Lark");
+  });
+
+  it("a form does not offer an unused id that a queued operation already names", async () => {
+    const { user } = await openWorld(batched);
+    await openKit(user, "kit_prepaid_issuer");
+    await fillIssuer(user, true);
+    await user.click(screen.getByTestId("operation-form-add-to-batch"));
+    // The queued kit took vendor_1, prod_1 and profile_1.
+    await openKit(user, "kit_funding_rail");
+    expect(screen.getByTestId("suggest-vendor_id")).toHaveTextContent("unused id: vendor_2");
+    expect(screen.getByTestId("suggest-product_id")).toHaveTextContent("unused id: prod_2");
+    expect(screen.getByTestId("suggest-pipeline_profile_id")).toHaveTextContent("unused id: profile_2");
+    await user.click(screen.getByTestId("operation-form-cancel"));
+    // The queued operation's own form is not told its own ids are taken.
+    await user.click(within(screen.getByTestId("batch-item")).getByTestId("batch-item-edit"));
+    await screen.findByTestId("operation-form");
+    await user.clear(control("vendor_id"));
+    expect(screen.getByTestId("suggest-vendor_id")).toHaveTextContent("unused id: vendor_1");
+  });
+
+  it("a refusal about the batch as a whole stays in the preview dialog", async () => {
+    const { user } = await openWorld(() => captured.previewRefusedMissingField());
+    await queue(user, "create_pipeline");
+    await queue(user, "create_pipeline");
+    await user.click(screen.getByTestId("batch-preview"));
+    await screen.findByTestId("preview-refusal");
+    expect(screen.queryByTestId("operation-form")).toBeNull();
+    expect(trayOps()).toEqual(["create_pipeline", "create_pipeline"]);
+  });
+
+  it("the form's dialog leaves the scrolling to the form: its actions stay under the fields", async () => {
+    const { user } = await openWorld(batched);
+    await openKit(user, "kit_prepaid_issuer");
+    const dialog = screen.getByTestId("operation-form-dialog");
+    const body = dialog.querySelector(".wb-modal-body")!;
+    expect(body).toHaveClass("wb-modal-body-fill");
+    const region = screen.getByTestId("operation-form-scroll");
+    expect(region.contains(screen.getByTestId("operation-form-submit"))).toBe(false);
+    expect(region.contains(control("fee_claim_opening_amount"))).toBe(true);
+    // The dialog has the focus, not the page behind it.
+    expect(dialog.contains(document.activeElement)).toBe(true);
+  });
+});
+
 describe("any other refusal stays the preview dialog's", () => {
   it("is shown there, and Edit arguments brings the form back with the field the refusal names", async () => {
     const { fake, user } = await openWorld(() => captured.previewRefusedMissingField());
@@ -340,9 +505,11 @@ describe("every surface opens the generated form", () => {
     );
     await screen.findByTestId("operation-form");
     expectGenerated("add_asset_transfer");
-    // Each side is a choice between a container and a claim.
-    const choices = screen.getAllByText("container / claim");
-    expect(choices).toHaveLength(2);
+    // Each side is a choice between a container and a claim, and says which
+    // side it is.
+    expect(screen.getByLabelText("source: container / claim").tagName).toBe("SELECT");
+    expect(screen.getByLabelText("destination: container / claim").tagName).toBe("SELECT");
+    expect(screen.queryByLabelText("container / claim")).toBeNull();
     await user.click(screen.getByTestId("operation-form-cancel"));
 
     for (const kit of capturedCatalog().kits) {

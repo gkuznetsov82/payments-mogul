@@ -48,6 +48,25 @@ describe("BatchTray", () => {
     expect(onPreview).toHaveBeenCalledTimes(1);
   });
 
+  it("offers to open a queued operation again, by position, when the page can edit it", async () => {
+    const onEdit = vi.fn();
+    const handlers = { onRemove: vi.fn(), onClear: vi.fn(), onPreview: vi.fn() };
+    render(<BatchTray operations={QUEUE} onEdit={onEdit} {...handlers} />);
+    const user = userEvent.setup();
+    const items = screen.getAllByTestId("batch-item");
+    const edit = within(items[1]).getByTestId("batch-item-edit");
+    expect(edit).toHaveAccessibleName("Edit set_deposit_opening, operation 2 of the batch");
+    await user.click(edit);
+    expect(onEdit).toHaveBeenCalledWith(1);
+    expect(handlers.onRemove).not.toHaveBeenCalled();
+    expect(handlers.onPreview).not.toHaveBeenCalled();
+  });
+
+  it("has no edit action without a handler for it", () => {
+    setup(QUEUE);
+    expect(screen.queryByTestId("batch-item-edit")).toBeNull();
+  });
+
   it("does not preview while a request runs", () => {
     setup(QUEUE, true);
     expect(screen.getByTestId("batch-preview")).toBeDisabled();

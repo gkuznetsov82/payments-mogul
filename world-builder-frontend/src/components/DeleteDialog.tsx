@@ -1,5 +1,5 @@
 // The guided delete dialog (spec 97 §Delete and §Editor UI "A delete dialog";
-// ADR-0012 decisions 22, 27 and 29).
+// ADR-0012 decisions 22, 26, 27 and 29).
 //
 // App.tsx renders it inside the preview dialog when a previewed delete was
 // refused with `references_remain` (or, for a vendor's last product that
@@ -16,25 +16,33 @@
 //
 // Which paths. The service says it, before the author chooses, and for the
 // batch the delete is in:
-//   - a path among the refusal's `details.choices` can be used;
+//   - a path among the refusal's `details.choices` can be used, when the
+//     operation takes it (`choices`: the `on_reference` values of its catalog
+//     entry);
 //   - a path in `details.unavailable` cannot: its button is shown disabled,
 //     with the reason beside it (what the references are, a vendor's last
-//     product, or where a later operation of the batch refuses);
-//   - a path in neither, or one the operation does not offer (`choices`), is
-//     not shown: `delete_pop` has no Rebind.
+//     product, where a later operation of the batch refuses, or why the
+//     operation has no such path). This holds for every operation that opens
+//     the dialog, whether or not its catalog entry lists the path;
+//   - a path in neither is not shown: `delete_pop` has no Rebind, and its
+//     refusal names none.
 // When the cascade deletes more than the target (`details.also_deletes`: the
 // vendor of a last product), the Cascade button says so.
 //
-// Rebind: each reference has a picker of other targets of the same kind that
-// the open draft holds (`document`), and, when every reference can take the
-// same target, one picker for all. A target is the closed group the catalog
-// declares for the delete (id field -> id). The picks write the `rebind_map`
-// shown under them; that text is what is sent, and it can be edited for a
-// target the pickers do not list. The dialog checks the shape of the map and
-// nothing else: the service decides whether a target is valid.
+// Rebind: each remaining reference has its own labeled picker of the targets
+// the draft holds for it. The catalog entry of the delete publishes the
+// closed shape of `rebind_map` (a target group of id fields, each with its
+// `x-ref`), and `helpers.references` the entries; the picker is the combobox
+// of the generated forms over the same lookup (components/forms/RefCombobox,
+// lib/catalogSchema.ts), so an id that is not listed can be typed. When
+// several references take the same field, one more picker gives a target to
+// every reference that has none of its own (the key `*`). The dialog sends
+// that closed shape and no other; there is no raw input. A reference with no
+// target yet is marked. The dialog judges no target: the service decides
+// whether one is valid.
 //
 // The dialog belongs to one question. When another delete of the batch asks
-// its own, the dialog starts again for it, with no rebind text carried over.
+// its own, the dialog starts again for it, with no target carried over.
 //
 // PROPS
 //   refusal     the refusal of the delete
@@ -42,7 +50,8 @@
 //   choices     the `on_reference` values the operation offers (its catalog
 //               entry); "refuse" is the refusal itself
 //   references  the references to list; defaults to `refusal.details.references`
-//   document    the open draft (`session.document.parsed`), for the pickers
+//   catalog     the catalog of the open session: the shape of `rebind_map`
+//               and the entries the pickers offer
 //   attempt     the last chosen path, when the service refused it
 //   unavailable paths the service said cannot be used, each with its reason;
 //               defaults to `refusal.details.unavailable`
@@ -50,27 +59,40 @@
 //   onChoose    (on_reference, rebind_map?) => void
 //   onCancel    close the dialog; the draft is unchanged
 
-import { useMemo, useState } from "react";
+import { useId, useMemo, useState, type ReactNode } from "react";
 
+import type { PickerOption } from "../lib/catalogSchema";
 import {
+  ALL_REFERENCES,
   DELETE_PATHS,
   alsoDeletesOf,
+  buildRebindMap,
   choicesOf,
-  commonCandidates,
   describeDeleted,
-  parseRebindMap,
-  rebindCandidates,
-  rebindMapText,
+  mergeRebindParts,
+  rebindField,
+  rebindOptions,
+  rebindShape,
+  rebindTarget,
   referencesOf,
-  targetKey,
   unavailableOf,
   type DeleteAttempt,
   type DeleteReference,
-  type RebindCandidate,
+  type RebindField,
+  type RebindPart,
 } from "../lib/deleteFlow";
 import { formatValue } from "../lib/editorFormat";
-import type { OnReference, OperationCall, RebindMap, RebindTarget, Refusal } from "../lib/editorTypes";
+import type {
+  Catalog,
+  OnReference,
+  OperationCall,
+  RebindMap,
+  RebindTarget,
+  Refusal,
+} from "../lib/editorTypes";
+import { RefCombobox } from "./forms/RefCombobox";
 
+import "./forms/schemaForm.css";
 import "./deleteDialog.css";
 
 export interface DeleteDialogProps {
@@ -78,7 +100,7 @@ export interface DeleteDialogProps {
   operation: OperationCall | null;
   choices?: OnReference[];
   references?: DeleteReference[];
-  document?: Record<string, unknown> | null;
+  catalog?: Catalog | null;
   attempt?: DeleteAttempt | null;
   unavailable?: Record<string, string>;
   busy?: boolean;
@@ -88,11 +110,12 @@ export interface DeleteDialogProps {
 
 const DEFAULT_CHOICES: OnReference[] = ["refuse", "rebind", "remove_dependents", "cascade"];
 
-/** The key of `rebind_map` that gives one target to every reference. */
-const ALL = "*";
-
-/** Value of a picker option that stands for a target the pickers do not list. */
-const CUSTOM = "__custom__";
+/** What the author typed or chose in one picker, and the target it stands
+ *  for. */
+interface Chosen {
+  text: string;
+  target: RebindTarget | null;
+}
 
 const CHOICE_LABEL: Record<string, string> = {
   rebind: "Rebind",
@@ -130,16 +153,20 @@ function DeleteQuestion({
   operation,
   choices = DEFAULT_CHOICES,
   references,
-  document: draft = null,
+  catalog = null,
   attempt = null,
   unavailable,
   busy = false,
   onChoose,
   onCancel,
 }: DeleteDialogProps) {
-  const [rebindText, setRebindText] = useState("");
-  const [rebindError, setRebindError] = useState<string | null>(null);
+  const formId = useId();
+  // What is chosen for one reference, by its path, and for every reference
+  // of a kind, by the field of the target group.
+  const [picks, setPicks] = useState<Record<string, Chosen>>({});
+  const [allPicks, setAllPicks] = useState<Record<string, Chosen>>({});
 
+  const op = operation?.op ?? refusal.operation ?? "";
   const refs = useMemo(() => references ?? referencesOf(refusal), [references, refusal]);
   const count = Array.isArray(refusal.details?.references) || references ? refs.length : null;
   const deleted =
@@ -147,9 +174,10 @@ function DeleteQuestion({
       ? (refusal.details.target as Record<string, unknown>)
       : null;
 
-  // A path the operation offers is usable when the refusal names it among its
-  // choices (or names none), shown disabled when the service gave a reason it
-  // cannot be used, and not shown otherwise.
+  // A path can be used when the operation takes it and the refusal names it
+  // among its choices (or names none) with no reason against it. A path the
+  // service gave a reason for is shown disabled, whether or not the
+  // operation takes it. Any other path is not shown.
   const stillOffered = choicesOf(refusal);
   const reasons = useMemo(() => unavailable ?? unavailableOf(refusal), [unavailable, refusal]);
   const reasonOf = (value: OnReference): string | null => reasons[value] ?? null;
@@ -157,9 +185,8 @@ function DeleteQuestion({
     choices.includes(value) &&
     reasonOf(value) === null &&
     (stillOffered === null || stillOffered.includes(value));
-  const shows = (value: OnReference) =>
-    choices.includes(value) && (offers(value) || reasonOf(value) !== null);
-  const notAvailable = DELETE_PATHS.filter((value) => shows(value) && reasonOf(value) !== null);
+  const shows = (value: OnReference) => offers(value) || reasonOf(value) !== null;
+  const notAvailable = DELETE_PATHS.filter((value) => reasonOf(value) !== null);
 
   // What the cascade deletes beyond the target: the vendor of a last product.
   const alsoDeleted = useMemo(() => alsoDeletesOf(refusal).map(describeDeleted), [refusal]);
@@ -170,36 +197,73 @@ function DeleteQuestion({
         ? `Cascade: also delete ${alsoDeleted.join(" and ")}`
         : `Cascade: also delete ${alsoDeleted.length} more entities`;
 
-  const candidates = useMemo(
-    () => refs.map((ref) => rebindCandidates(draft, ref, deleted)),
-    [refs, draft, deleted],
+  // Rebind: the closed shape of `rebind_map` and what its pickers offer.
+  const pick = offers("rebind");
+  const shape = useMemo(() => (pick ? rebindShape(catalog, op) : null), [pick, catalog, op]);
+  const index = catalog?.helpers.references ?? null;
+  const args = operation?.args ?? null;
+  const fields = useMemo(
+    () => refs.map((ref) => (shape ? rebindField(shape.each, ref.targetKind) : null)),
+    [refs, shape],
   );
-  const forAll = useMemo(
-    () => (refs.length > 1 ? commonCandidates(candidates) : []),
-    [refs.length, candidates],
+  const options = useMemo(
+    () =>
+      refs.map((ref, i) => {
+        const field = fields[i];
+        return shape && field
+          ? rebindOptions(index, shape, shape.each, field, args, [ref.target], deleted)
+          : [];
+      }),
+    [refs, fields, shape, index, args, deleted],
   );
-
-  const parsed = parseRebindMap(rebindText);
-  const map: RebindMap = parsed.map ?? {};
-
-  /** Set or clear one entry of the map the author sees. */
-  function writeEntry(key: string, target: RebindTarget | null) {
-    const next: RebindMap = { ...map };
-    if (target === null) delete next[key];
-    else next[key] = target;
-    setRebindText(rebindMapText(next));
-    setRebindError(null);
-  }
-
-  function chooseRebind() {
-    const result = parseRebindMap(rebindText);
-    if (result.map === null) {
-      setRebindError(result.error);
-      return;
+  // One picker for all, per field that several references take.
+  const forAll = useMemo(() => {
+    const out: { field: RebindField; references: DeleteReference[]; options: PickerOption[] }[] = [];
+    if (!shape) return out;
+    for (const ref of refs) {
+      const field = rebindField(shape.all, ref.targetKind);
+      if (!field) continue;
+      const known = out.find((entry) => entry.field.name === field.name);
+      if (known) known.references.push(ref);
+      else out.push({ field, references: [ref], options: [] });
     }
-    setRebindError(null);
-    onChoose("rebind", result.map);
-  }
+    return out
+      .filter((entry) => entry.references.length > 1)
+      .map((entry) => ({
+        ...entry,
+        options: rebindOptions(
+          index,
+          shape,
+          shape.all,
+          entry.field,
+          args,
+          entry.references.map((ref) => ref.target),
+          deleted,
+        ),
+      }));
+  }, [refs, shape, index, args, deleted]);
+
+  const allTarget = useMemo(() => {
+    const parts: RebindPart[] = [];
+    for (const { field } of forAll) {
+      const target = allPicks[field.name]?.target;
+      if (target) parts.push({ field: field.name, target });
+    }
+    return mergeRebindParts(parts);
+  }, [forAll, allPicks]);
+  const rebindMap: RebindMap = useMemo(() => {
+    const each: Record<string, RebindTarget | null> = {};
+    refs.forEach((ref, i) => {
+      if (fields[i]) each[ref.path] = picks[ref.path]?.target ?? null;
+    });
+    return buildRebindMap(allTarget, each);
+  }, [refs, fields, picks, allTarget]);
+
+  /** Where the target of a reference comes from: its own picker, the one for
+   *  all, or nowhere yet. */
+  const sourceOf = (ref: DeleteReference, field: RebindField | null): "own" | "all" | "none" =>
+    rebindMap[ref.path] ? "own" : field && allTarget[field.name] ? "all" : "none";
+  const withoutTarget = pick && shape ? refs.filter((ref, i) => sourceOf(ref, fields[i]) === "none") : [];
 
   const targetNoun = deleted ? formatValue(deleted.kind) : "target";
 
@@ -207,7 +271,7 @@ function DeleteQuestion({
     <section
       className="wb-delete-dialog"
       data-testid="delete-dialog"
-      data-op={operation?.op ?? refusal.operation ?? ""}
+      data-op={op}
       data-reference-count={refs.length}
     >
       <h3 data-testid="delete-heading">
@@ -221,7 +285,7 @@ function DeleteQuestion({
       </h3>
       <p className="wb-muted">
         Nothing is deleted yet. Each choice is previewed as one batch, and the preview lists
-        what it removes{shows("rebind") ? " and rebinds" : ""} before you confirm.
+        what it removes{pick ? " and rebinds" : ""} before you confirm.
       </p>
 
       {attempt && (
@@ -244,72 +308,83 @@ function DeleteQuestion({
       )}
 
       {refs.length > 0 && (
-        <ul className="wb-delete-refs" data-testid="delete-references">
+        <ul
+          className="wb-delete-refs"
+          data-testid="delete-references"
+          data-pick={pick && shape ? "true" : "false"}
+        >
           {refs.map((ref, idx) => (
             <ReferenceRow
               key={ref.path}
               reference={ref}
-              candidates={candidates[idx]}
-              entry={map[ref.path]}
-              inherited={map[ALL]}
               refused={attempt?.path === ref.path}
-              pick={offers("rebind")}
-              busy={busy}
-              onPick={(target) => writeEntry(ref.path, target)}
-            />
+            >
+              {pick && shape && (
+                <TargetPicker
+                  id={`${formId}-ref-${idx}`}
+                  testId="delete-rebind-target"
+                  argPath={`rebind_map.${ref.path}`}
+                  reference={ref}
+                  field={fields[idx]}
+                  options={options[idx]}
+                  pick={picks[ref.path]}
+                  source={sourceOf(ref, fields[idx])}
+                  inherited={fields[idx] ? allTarget[fields[idx]!.name] : undefined}
+                  busy={busy}
+                  onPick={(next) => setPicks((held) => ({ ...held, [ref.path]: next }))}
+                />
+              )}
+            </ReferenceRow>
           ))}
         </ul>
       )}
 
-      {offers("rebind") && (
+      {pick && (
         <div className="wb-delete-rebind" data-testid="delete-rebind-section">
           <h4>Rebind</h4>
-          <p className="wb-field-help">
-            Point every remaining reference at another {targetNoun} of the same kind: pick one
-            per reference above
-            {forAll.length > 0 ? ", or one for all here" : ""}. The service checks every target.
-          </p>
-          {forAll.length > 0 && (
-            <label className="wb-delete-pick">
-              <span className="wb-field-name">every reference</span>
-              <TargetSelect
-                testId="delete-rebind-all"
-                candidates={forAll}
-                entry={map[ALL]}
-                placeholder="one target for all…"
-                disabled={busy}
-                onPick={(target) => writeEntry(ALL, target)}
-              />
-            </label>
-          )}
-          <div className="wb-field">
-            <label className="wb-field-label" htmlFor="wb-delete-rebind-map">
-              <span className="wb-field-name">rebind_map</span>
-              <span className="wb-field-type">path -&gt; target (JSON), as it is sent</span>
-            </label>
-            <textarea
-              id="wb-delete-rebind-map"
-              data-testid="delete-rebind-map"
-              rows={Math.min(10, Math.max(3, rebindText.split("\n").length))}
-              spellCheck={false}
-              placeholder={'{"*": {"<id field>": "<id of the other target>"}}'}
-              value={rebindText}
-              onChange={(e) => {
-                setRebindText(e.target.value);
-                setRebindError(null);
-              }}
-            />
-            <p className="wb-field-help">
-              One target for all (<code>{'{"*": target}'}</code>) or one per reference path. A
-              target carries the id of the other {targetNoun}, as the pickers write it. Edit the
-              text for a target the pickers do not list.
-            </p>
-            {rebindError && (
-              <p className="wb-field-error" role="alert" data-testid="delete-rebind-error">
-                {rebindError}
+          {shape ? (
+            <>
+              <p className="wb-field-help">
+                Point every remaining reference at another {targetNoun} of the same kind: each
+                reference above has its picker of the targets the draft holds
+                {forAll.length > 0
+                  ? ", and a target chosen here goes to every reference that has none of its own"
+                  : ""}
+                . An id that is not listed can be typed. The service checks every target.
               </p>
-            )}
-          </div>
+              {forAll.map(({ field, references: taking, options: offered }) => (
+                <TargetPicker
+                  key={field.name}
+                  id={`${formId}-all-${field.name}`}
+                  testId="delete-rebind-all"
+                  argPath={`rebind_map.${ALL_REFERENCES}`}
+                  count={taking.length}
+                  field={field}
+                  options={offered}
+                  pick={allPicks[field.name]}
+                  busy={busy}
+                  onPick={(next) => setAllPicks((held) => ({ ...held, [field.name]: next }))}
+                />
+              ))}
+              {withoutTarget.length > 0 && Object.keys(rebindMap).length > 0 && (
+                <p
+                  className="wb-field-help wb-delete-missing"
+                  data-testid="delete-rebind-missing"
+                  data-count={withoutTarget.length}
+                >
+                  {withoutTarget.length === 1
+                    ? "1 reference has no target yet"
+                    : `${withoutTarget.length} references have no target yet`}
+                  : a rebind needs one for every reference.
+                </p>
+              )}
+            </>
+          ) : (
+            <p className="wb-field-help" data-testid="delete-rebind-no-shape">
+              The catalog publishes no rebind_map shape for this operation, so no target can be
+              chosen here.
+            </p>
+          )}
         </div>
       )}
 
@@ -336,24 +411,30 @@ function DeleteQuestion({
 
       <div className="wb-delete-choices" data-testid="delete-choices">
         {DELETE_PATHS.filter((value) => shows(value)).map((value) => {
-            const why = reasonOf(value);
-            const waitsForTarget = value === "rebind" && rebindText.trim() === "";
-            return (
-              <button
-                key={value}
-                type="button"
-                className={value === "cascade" ? "wb-btn-danger" : undefined}
-                data-testid={PATH_TEST_ID[value]}
-                data-unavailable={why !== null ? "true" : "false"}
-                aria-describedby={why !== null ? `wb-delete-why-${value}` : undefined}
-                disabled={busy || why !== null || waitsForTarget}
-                title={why !== null ? `Cannot be used: ${why}` : CHOICE_TITLE[value]}
-                onClick={value === "rebind" ? chooseRebind : () => onChoose(value)}
-              >
-                {value === "cascade" ? cascadeLabel : CHOICE_LABEL[value]}
-              </button>
-            );
-          })}
+          const why = reasonOf(value);
+          const waitsForTarget = value === "rebind" && Object.keys(rebindMap).length === 0;
+          return (
+            <button
+              key={value}
+              type="button"
+              className={value === "cascade" ? "wb-btn-danger" : undefined}
+              data-testid={PATH_TEST_ID[value]}
+              data-unavailable={why !== null ? "true" : "false"}
+              aria-describedby={why !== null ? `wb-delete-why-${value}` : undefined}
+              disabled={busy || why !== null || waitsForTarget}
+              title={
+                why !== null
+                  ? `Cannot be used: ${why}`
+                  : waitsForTarget
+                    ? "Choose a target first"
+                    : CHOICE_TITLE[value]
+              }
+              onClick={value === "rebind" ? () => onChoose("rebind", rebindMap) : () => onChoose(value)}
+            >
+              {value === "cascade" ? cascadeLabel : CHOICE_LABEL[value]}
+            </button>
+          );
+        })}
         <button
           type="button"
           data-testid="delete-cancel"
@@ -369,25 +450,14 @@ function DeleteQuestion({
 
 function ReferenceRow({
   reference,
-  candidates,
-  entry,
-  inherited,
   refused,
-  pick,
-  busy,
-  onPick,
+  children,
 }: {
   reference: DeleteReference;
-  candidates: RebindCandidate[];
-  /** The target the map gives this path, if any. */
-  entry: unknown;
-  /** The target the map gives every reference, if any. */
-  inherited: unknown;
   /** The service refused the last rebind at this reference. */
   refused: boolean;
-  pick: boolean;
-  busy: boolean;
-  onPick: (target: RebindTarget | null) => void;
+  /** The picker of the reference's new target, when a rebind can be used. */
+  children?: ReactNode;
 }) {
   return (
     <li
@@ -412,102 +482,130 @@ function ReferenceRow({
           </code>
         </div>
       </div>
-      {pick && (
-        <label className="wb-delete-pick">
-          <span className="wb-muted">rebind to</span>
-          <TargetSelect
-            testId="delete-rebind-target"
-            path={reference.path}
-            candidates={candidates}
-            entry={entry}
-            placeholder={
-              inherited !== undefined
-                ? `the target for all (${describeTarget(inherited)})`
-                : candidates.length > 0
-                  ? "choose a target…"
-                  : "no other target in the draft"
-            }
-            disabled={busy}
-            onPick={onPick}
-          />
-        </label>
-      )}
+      {children}
     </li>
   );
 }
 
-function describeTarget(target: unknown): string {
-  if (target !== null && typeof target === "object" && !Array.isArray(target)) {
-    return Object.values(target as Record<string, unknown>)
-      .map((v) => formatValue(v))
-      .join("/");
-  }
-  return formatValue(target);
-}
-
-/** A picker over candidate targets. The value shown is read back from the
- *  map: a target the map holds that is no candidate shows as "as typed". */
-function TargetSelect({
+/**
+ * The labeled picker of one target: of one reference (`reference`), or of
+ * every reference that takes `field` (`count` of them). The control is the
+ * combobox of the generated forms; what it holds is the id under `field`.
+ */
+function TargetPicker({
+  id,
   testId,
-  path,
-  candidates,
-  entry,
-  placeholder,
-  disabled,
+  argPath,
+  reference,
+  count,
+  field,
+  options,
+  pick,
+  source,
+  inherited,
+  busy,
   onPick,
 }: {
+  id: string;
   testId: string;
-  path?: string;
-  candidates: RebindCandidate[];
-  entry: unknown;
-  placeholder: string;
-  disabled: boolean;
-  onPick: (target: RebindTarget | null) => void;
+  /** Dotted path of the entry of `rebind_map` the picker writes. */
+  argPath: string;
+  reference?: DeleteReference;
+  count?: number;
+  /** Null: the target group has no field for this kind of reference. */
+  field: RebindField | null;
+  options: PickerOption[];
+  pick: Chosen | undefined;
+  /** Where the reference's target comes from now. */
+  source?: "own" | "all" | "none";
+  /** The id the picker for all gives this reference, if any. */
+  inherited?: string;
+  busy: boolean;
+  onPick: (next: Chosen) => void;
 }) {
-  const index =
-    entry === undefined
-      ? -1
-      : candidates.findIndex((c) => targetKey(c.target) === targetKey(entry));
-  const value = entry === undefined ? "" : index >= 0 ? String(index) : CUSTOM;
-  const groups: { group: string | null; items: { candidate: RebindCandidate; idx: number }[] }[] = [];
-  candidates.forEach((candidate, idx) => {
-    const last = groups[groups.length - 1];
-    if (last && last.group === candidate.group) last.items.push({ candidate, idx });
-    else groups.push({ group: candidate.group, items: [{ candidate, idx }] });
-  });
+  if (!field) {
+    return (
+      <p
+        className="wb-field-help wb-delete-pick"
+        data-testid="delete-rebind-no-field"
+        data-path={reference?.path}
+      >
+        The catalog names no target field for a reference to a{" "}
+        {reference?.targetKind ?? "entity of this kind"}, so it has no picker here.
+      </p>
+    );
+  }
+  const path = `${argPath}.${field.name}`;
+  const name = reference ? `Rebind ${reference.path} to` : `Rebind every ${field.mark.kind} reference to`;
+  const filled = pick?.target
+    ? Object.entries(pick.target).filter(([key]) => key !== field.name)
+    : [];
   return (
-    <select
-      data-testid={testId}
-      data-path={path}
-      data-candidate-count={candidates.length}
-      aria-label={path ? `Rebind ${path} to` : "Rebind every reference to"}
-      value={value}
-      disabled={disabled}
-      onChange={(e) => {
-        const chosen = e.target.value;
-        if (chosen === CUSTOM) return;
-        onPick(chosen === "" ? null : (candidates[Number(chosen)]?.target ?? null));
-      }}
+    <div
+      className="wb-delete-pick"
+      data-testid={`${testId}-field`}
+      data-path={reference?.path}
+      data-field={field.name}
+      data-target={source}
     >
-      <option value="">{placeholder}</option>
-      {groups.map(({ group, items }, gi) =>
-        group === null ? (
-          items.map(({ candidate, idx }) => (
-            <option key={idx} value={String(idx)}>
-              {candidate.label}
-            </option>
-          ))
-        ) : (
-          <optgroup key={`g-${gi}`} label={group}>
-            {items.map(({ candidate, idx }) => (
-              <option key={idx} value={String(idx)}>
-                {candidate.label}
-              </option>
-            ))}
-          </optgroup>
-        ),
+      <div className="wb-field-label">
+        <label htmlFor={id} className="wb-field-path">
+          {reference ? (
+            <span className="wb-field-name">
+              rebind <span className="wb-sr-only">{reference.path} </span>to
+            </span>
+          ) : (
+            <span className="wb-field-name">
+              rebind every {field.mark.kind} reference to
+            </span>
+          )}
+        </label>
+        <span className="wb-field-type">
+          {field.name} · picker: {field.mark.kind}
+          {count !== undefined ? ` · ${count} references` : ""}
+        </span>
+      </div>
+      <RefCombobox
+        id={id}
+        path={path}
+        label={name}
+        value={pick?.text ?? ""}
+        options={options}
+        onChange={(typed, option) => onPick({ text: typed, target: rebindTarget(field, typed, option) })}
+        inputProps={{
+          "data-testid": testId,
+          "data-path": reference?.path,
+          "data-field": field.name,
+          "aria-describedby": field.schema.description ? `${id}-help` : undefined,
+          disabled: busy,
+          placeholder:
+            source === "all" && inherited !== undefined
+              ? `the target for all: ${inherited}`
+              : options.length > 0
+                ? "choose or type a target…"
+                : "no other target in the draft; type an id",
+        }}
+      />
+      {filled.length > 0 && (
+        <span className="wb-field-help" data-testid={`${testId}-filled`}>
+          with {filled.map(([key, value]) => `${key} ${value}`).join(", ")}
+        </span>
       )}
-      {value === CUSTOM && <option value={CUSTOM}>as typed: {describeTarget(entry)}</option>}
-    </select>
+      {source === "none" && (
+        <span className="wb-delete-no-target" data-testid="delete-rebind-status">
+          no target yet
+        </span>
+      )}
+      {source === "all" && inherited !== undefined && (
+        <span className="wb-field-help" data-testid="delete-rebind-status">
+          takes the target for all: {inherited}
+        </span>
+      )}
+      {field.schema.description && (
+        <p id={`${id}-help`} className="wb-field-help">
+          {field.schema.description}
+        </p>
+      )}
+    </div>
   );
 }

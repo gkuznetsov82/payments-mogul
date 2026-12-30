@@ -8,9 +8,14 @@
 //                 the list is not given, unless it is sent as an empty list
 //   multi-select  one checkbox per enum value
 //   map           fixed keys always shown (a fixed key with `x-when` only
-//                 while its condition holds), then key and value rows
+//                 while its condition holds), then key and value rows. A row
+//                 whose key is typed as the name of a fixed key becomes that
+//                 key's row when its key input is left, not while it is typed
 //   picker        a combobox of the entries of the draft (`x-ref`); a product
 //                 with its vendor part is one picker that fills the vendor
+//   which one     a whole number that goes with a picker whose picked id
+//                 several entries share (the rules of one trigger): a choice
+//                 among them, 0 to count - 1
 //   select        an enum; boolean: not set / true / false
 //   money         an amount and an optional currency
 //   text, number, integer
@@ -22,34 +27,52 @@
 // kit asks the author to choose from. A field hidden by `x-when` or by an
 // unchosen alternative is not rendered and not sent.
 //
+// A map that gives a new id to each entry its key picker selects (the copy of
+// each product of one vendor) has one row per entry as soon as the arguments
+// that scope the picker have a value, and follows them when they change. A
+// row the author typed a value in is never dropped.
+//
 // Every input has a label tied to it whose text is the dotted path of the
 // argument (the part before the field's own name is not shown), has that
-// path as its accessible name, and carries it as `data-arg-path`. Nothing
-// here names an operation, a kit or an id.
+// path as its accessible name, and carries it as `data-arg-path`. No two
+// controls of one form share a name: an option of a multi-select is
+// "<path>: <value>", and two choices with the same alternatives say what
+// each is about ("source: container / claim"). Nothing here names an
+// operation, a kit or an id.
 //
 // Reusable outside OperationForm: wrap `GroupFields` (or one `Field`) in a
 // `FormEnvContext.Provider`, hold the `GroupState` of lib/formState.ts, and
 // read the arguments with `readForm`.
 
-import { createContext, useContext, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 
 import {
   anyOfMarks,
   candidateText,
+  choiceAlternatives,
   choiceLabel,
+  choiceSubject,
   choicesOf,
   controlOf,
   isEmptyValue,
   isFlagOption,
+  numberedOptions,
+  offeredEntries,
   pickerOptions,
+  scopedIds,
+  scopesOf,
   suggestedIdFor,
   type Control,
+  type NumberedOption,
   type PickerOption,
 } from "../../lib/catalogSchema";
 import type { ArgumentSchema, ReferenceIndex } from "../../lib/editorTypes";
 import {
+  accompaniedPicker,
   chosenOption,
   conform,
+  coverMap,
+  coveringMaps,
   emptyState,
   groupFrame,
   hintRequired,
@@ -94,8 +117,8 @@ export interface FormEnv {
   references: ReferenceIndex | null;
   /** `helpers.suggested_ids`: one unused id per entity kind. */
   suggestedIds: Record<string, string> | null;
-  /** The ids the form and the draft already use: an unused id that is offered
-   *  is none of them. */
+  /** The ids the form, the draft and the queued batch already use: an unused
+   *  id that is offered is none of them. */
   taken: ReadonlySet<string>;
   /** Path -> why the form could not be sent as typed. */
   errors: Record<string, string>;
@@ -322,6 +345,9 @@ export interface FieldProps {
   /** Label text other than the path (the key of a row of a map). */
   labelPath?: string;
   labelName?: string;
+  /** For a whole number: the entries it chooses among, when the picker it
+   *  goes with holds an id several entries share. */
+  numbered?: NumberedOption[];
 }
 
 export function Field(props: FieldProps) {
@@ -346,6 +372,7 @@ function LeafField({
   trailing,
   labelPath,
   labelName,
+  numbered,
   control,
 }: FieldProps & { control: Control }) {
   const env = useContext(FormEnvContext);
@@ -435,10 +462,13 @@ function LeafField({
           const value = String(option);
           const checked = state.selected.includes(value);
           return (
+            // The name of an option is the field and the value: a field that
+            // lists other fields (`clear`) does not repeat their names.
             <label key={value} className="wb-multi-option">
               <input
                 type="checkbox"
                 data-testid={`arg-${path}-option-${value}`}
+                data-option={value}
                 checked={checked}
                 onChange={() => {
                   env.touch(path);
@@ -448,6 +478,7 @@ function LeafField({
                   });
                 }}
               />
+              <span className="wb-sr-only">{labelPath ?? path}: </span>
               {value}
             </label>
           );
@@ -456,7 +487,21 @@ function LeafField({
     );
   } else if (control === "picker") {
     const mark = schema["x-ref"]!;
-    const options = pickerOptions(env.references, mark, scopeValues(mark, frames), typedKeys(mark, frames));
+    const scopes = scopeValues(mark, frames);
+    // A vendor narrows the products when it was chosen first. Once the
+    // picker holds an entry of that very vendor (the pick itself filled the
+    // vendor in), the vendor says nothing the product does not: the list is
+    // whole again, so another product can be chosen from it.
+    const vendorScope = pair
+      ? Object.entries(scopesOf(mark)).find(([, argument]) => argument === pair.name)?.[0]
+      : undefined;
+    if (vendorScope !== undefined && scopes[vendorScope] !== undefined && text.trim() !== "") {
+      const { [vendorScope]: vendor, ...others } = scopes;
+      const held = offeredEntries(env.references, mark, others).find((entry) => entry.id === text.trim());
+      const own = held?.[vendorScope];
+      if (held && (Array.isArray(own) ? own.includes(vendor) : own === vendor)) delete scopes[vendorScope];
+    }
+    const options = pickerOptions(env.references, mark, scopes, typedKeys(mark, frames));
     body = (
       <RefCombobox
         id={inputId}
@@ -485,6 +530,28 @@ function LeafField({
         <option value="">(not set)</option>
         <option value="true">true</option>
         <option value="false">false</option>
+      </select>
+    );
+  } else if (control === "integer" && numbered && numbered.length > 0) {
+    const held = text.trim();
+    body = (
+      <select
+        {...common}
+        id={inputId}
+        data-numbered={numbered.length}
+        value={text}
+        onChange={(e) => setText(e.target.value)}
+      >
+        <option value="">(not set)</option>
+        {numbered.map((option) => (
+          <option key={option.value} value={String(option.value)}>
+            {option.value}: {option.label}
+          </option>
+        ))}
+        {held !== "" && !numbered.some((option) => String(option.value) === held) && (
+          // What was typed before the entries were known is kept, and shown.
+          <option value={text}>{held} (none of the {numbered.length})</option>
+        )}
       </select>
     );
   } else if (control === "number" || control === "integer") {
@@ -538,7 +605,9 @@ function LeafField({
       <div className="wb-field-label">
         <PathLabel path={labelPath ?? path} name={labelName ?? name} htmlFor={labelFor} id={labelId} />
         <Marks schema={schema} required={required} path={path} />
-        <span className="wb-field-type">{typeHint(schema, control)}</span>
+        <span className="wb-field-type">
+          {numbered && numbered.length > 0 ? `which of ${numbered.length}` : typeHint(schema, control)}
+        </span>
         {trailing}
       </div>
       {body}
@@ -547,7 +616,7 @@ function LeafField({
           type="button"
           className="wb-field-suggest"
           data-testid={`suggest-${path}`}
-          title="An id the draft does not use yet. Nothing is applied until you preview."
+          title="An id neither the draft nor the queued batch uses yet. Nothing is applied until you preview."
           onClick={() => setText(suggestion)}
         >
           unused id: {suggestion}
@@ -797,9 +866,28 @@ function MapField({
   const legendId = `${id}-legend`;
   const keySchema = schema.propertyNames as ArgumentSchema;
   const inner = [...frames, mapFrame(schema, state)];
+  // The row whose key input has the focus. It stays where it is while its key
+  // is typed: a key that begins with the name of a fixed key passes through
+  // that name on the way.
+  const [typing, setTyping] = useState<number | null>(null);
+  const rootRef = useRef<HTMLDivElement>(null);
+  // A row that became the row of a fixed key as its key input was left for
+  // another control of the same row: that control is gone with the row, so
+  // the focus goes to the fixed key's first control, where the values now are.
+  const focusFixed = useRef<string | null>(null);
+  useEffect(() => {
+    const key = focusFixed.current;
+    if (key === null) return;
+    focusFixed.current = null;
+    const testId = `map-fixed-${joinPath(path, key)}`;
+    const holder = Array.from(rootRef.current?.querySelectorAll<HTMLElement>(".wb-map-fixed") ?? []).find(
+      (el) => el.getAttribute("data-testid") === testId,
+    );
+    holder?.querySelector<HTMLElement>("input, select, textarea")?.focus();
+  });
   // A fixed key is a row of its own while its condition holds; a row typed
-  // under that name is then that row.
-  const { fixed, fixedRows, authored, segments } = mapRows(schema, state, inner);
+  // under that name is then that row, once its key input is left.
+  const { fixed, fixedRows, authored, segments } = mapRows(schema, state, inner, typing);
 
   function setValue(key: string, next: FieldState) {
     const index = state.rows.findIndex((row) => rowKey(row) === key);
@@ -811,6 +899,7 @@ function MapField({
 
   return (
     <div
+      ref={rootRef}
       className={`wb-group wb-map${env.asked[path] ? " wb-field-asked" : ""}`}
       role="group"
       aria-label={labelPath ?? path}
@@ -871,7 +960,25 @@ function MapField({
               rows: state.rows.map((r) => (r.id === row.id ? { ...r, ...patch } : r)),
             });
           return (
-            <div key={row.id} className="wb-row wb-map-row" data-testid={`map-row-${path}-${i}`}>
+            <div
+              key={row.id}
+              className="wb-row wb-map-row"
+              data-testid={`map-row-${path}-${i}`}
+              data-typing={typing === row.id ? "true" : undefined}
+            >
+              <div
+                className="wb-map-key"
+                onFocus={() => setTyping(row.id)}
+                onBlur={(e) => {
+                  const next = e.relatedTarget instanceof Node ? e.relatedTarget : null;
+                  // Still inside the key's own controls (its list, Remove).
+                  if (next && e.currentTarget.contains(next)) return;
+                  const key = rowKey(row);
+                  const folds = fixed.includes(key) && !(key in fixedRows);
+                  if (folds && next && e.currentTarget.parentElement?.contains(next)) focusFixed.current = key;
+                  setTyping((current) => (current === row.id ? null : current));
+                }}
+              >
               <Field
                 name={`key ${i + 1}`}
                 path={keyPath}
@@ -901,6 +1008,7 @@ function MapField({
                   </button>
                 }
               />
+              </div>
               <Field
                 name={segments[i]}
                 path={at}
@@ -995,6 +1103,49 @@ export function GroupFields({ schema, state, onChange, frames, path, uid }: Grou
     onChange({ ...state, fields: { ...state.fields, ...patch } });
   }
 
+  // A map that gives a new id to each entry its key picker selects has one
+  // row per entry: when the form opens with the scoping arguments given and
+  // the map empty, and whenever the selected entries change.
+  const covering = coveringMaps(properties);
+  const selected: Record<string, string[] | null> = {};
+  for (const [key, mark] of Object.entries(covering)) {
+    selected[key] = isActive(inner, key) ? scopedIds(env.references, mark, scopeValues(mark, inner)) : null;
+  }
+  const selectedText = JSON.stringify(selected);
+  const covered = useRef<Record<string, string> | null>(null);
+  useEffect(() => {
+    const opening = covered.current === null;
+    const before = covered.current ?? {};
+    const patch: Record<string, FieldState> = {};
+    const now: Record<string, string> = {};
+    for (const [key, ids] of Object.entries(selected)) {
+      now[key] = JSON.stringify(ids);
+      if (before[key] === now[key]) continue;
+      const sub = properties[key];
+      const current = conform(sub, state.fields[key]);
+      if (current.kind !== "map") continue;
+      // Rows the form was opened with are the author's: nothing is added to them.
+      if (opening && current.rows.length > 0) continue;
+      const next = coverMap(sub, current, ids ?? []);
+      if (next !== current) patch[key] = next;
+    }
+    covered.current = now;
+    if (Object.keys(patch).length > 0) setFields(patch);
+    // Only when the selected entries change: not on every keystroke, and not
+    // after the author removed a row.
+  }, [selectedText]);
+
+  /** For a whole number that goes with a picker: the entries that share the
+   *  picked id, when the index counts several. */
+  function numberedFor(key: string, sub: ArgumentSchema): NumberedOption[] | undefined {
+    if (controlOf(sub) !== "integer") return undefined;
+    const owner = accompaniedPicker(schema, key);
+    const mark = owner !== null && isActive(inner, owner) ? properties[owner]["x-ref"] : undefined;
+    if (!owner || !mark) return undefined;
+    const options = numberedOptions(env.references, mark, scopeValues(mark, inner), lookup(inner, owner), key);
+    return options.length > 0 ? options : undefined;
+  }
+
   /** A product picker with its vendor part: choosing an entry fills the
    *  vendor; typing another id drops a vendor that was the old entry's. */
   function setProduct(key: string, vendorKey: string, next: FieldState, picked?: PickerOption | null) {
@@ -1021,10 +1172,13 @@ export function GroupFields({ schema, state, onChange, frames, path, uid }: Grou
     const at = joinPath(path, i === 0 ? "(choice)" : `(choice ${i + 1})`);
     const inputId = `${domId(env, uid)}-choice${i}`;
     const option = chosen[i];
-    // The label is the whole name; what is shown is its last part.
-    const full = choiceLabel(path, choice, schema["x-shape"]);
+    // The label is the whole name; what is shown is its last part. Two
+    // choices with the same alternatives are told apart by what each is
+    // about (the source and the destination of a transfer).
+    const subject = choiceSubject(choice, choices);
+    const full = choiceLabel(path, choice, schema["x-shape"], subject);
     const short =
-      schema["x-shape"] === "role_selector" ? "selector kind" : choice.options.map((o) => o.label).join(" / ");
+      schema["x-shape"] === "role_selector" ? "selector kind" : choiceAlternatives(choice, subject);
     const prefix = full.endsWith(short) ? full.slice(0, full.length - short.length) : "";
     return (
       <div
@@ -1032,6 +1186,7 @@ export function GroupFields({ schema, state, onChange, frames, path, uid }: Grou
         className="wb-field wb-choice"
         data-testid={`choice-${at}`}
         data-kind="choice"
+        data-subject={subject === "" ? undefined : subject}
         data-required={choice.required ? "true" : "false"}
       >
         <div className="wb-field-label">
@@ -1098,6 +1253,7 @@ export function GroupFields({ schema, state, onChange, frames, path, uid }: Grou
         state={stateOf(key)}
         frames={inner}
         required={requiredBy(key, sub)}
+        numbered={numberedFor(key, sub)}
         onChange={(next, picked) =>
           paired ? setProduct(key, vendorKey, next, picked) : setFields({ [key]: next })
         }

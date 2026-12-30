@@ -1900,3 +1900,213 @@ def test_what_a_kit_says_holds_for_the_operation_it_applies_only(example, probe_
     assert sorted((f["amount"], f.get("note")) for f in ctx.money_facts) == [
         ("Issuer settlement claim", "kit"), ("Path-sink or rail vault", None)]
     assert ctx.fact_named_by_caller is None
+
+
+# ------------------------------ an opening row is named once per batch
+#
+# Every operation that writes an opening row names it after the batch, with
+# the amount the batch leaves. The preview names the row once: the first
+# operation gives the fact and the others are listed in `also_written_by`.
+
+
+def _written_by(fact: dict[str, Any]) -> list[tuple[Any, Any]]:
+    return [(w["operation"], w["from_kit"]) for w in fact.get("also_written_by", [])]
+
+
+def test_an_opening_container_row_written_twice_is_named_once_with_the_last_amount(example):
+    first = ("set_container_opening", {**ALPHA_ADDR, "container_ref": CASH_REF, "opening_amount": 100})
+    second = ("set_container_opening", {**ALPHA_ADDR, "container_ref": CASH_REF, "opening_amount": 9000000})
+    # One write: the fact as it always was, with no list of other writers.
+    (alone,) = run(example, second).money_facts
+    assert "also_written_by" not in alone
+    (fact,) = run(example, first, second).money_facts
+    assert fact["amount"] == "Issuer customer-funds cash"
+    assert fact["opening_amount"]["amount"] == 9000000
+    assert (fact["operation"], fact["from_kit"]) == ("set_container_opening", None)
+    assert fact["also_written_by"] == [{"operation": "set_container_opening", "from_kit": None}]
+    assert {k: v for k, v in fact.items() if k != "also_written_by"} == alone
+    # Three writes: two others, in the order they ran.
+    (fact,) = run(example, first, second, first).money_facts
+    assert fact["opening_amount"]["amount"] == 100 and len(fact["also_written_by"]) == 2
+    # Another row of the same product, and the same container of another product, are other rows.
+    beta = ("set_container_opening", {"product_id": "prod_prepaid_beta", "container_ref": CASH_REF,
+                                      "opening_amount": 5})
+    assert [(f["product_id"], _written_by(f)) for f in run(example, first, beta, second).money_facts] == [
+        (ALPHA_CARD, [("set_container_opening", None)]), ("prod_prepaid_beta", [])]
+
+
+def test_an_opening_claim_row_written_twice_is_named_once_per_amount_it_is(example):
+    def row(amount: float) -> tuple[str, dict[str, Any]]:
+        return ("set_deposit_opening", {**BANK_ADDR, "holder_id": ALPHA_CARD, "claim_ref": "settlement",
+                                        "opening_amount": amount})
+
+    (fact,) = run(example, row(1), row(7)).money_facts
+    assert fact["amount"] == "Issuer settlement claim" and fact["opening_amount"]["amount"] == 7
+    assert (fact["holder_id"], fact["claim_ref"]) == (ALPHA_CARD, "settlement")
+    assert _written_by(fact) == [("set_deposit_opening", None)]
+    # The other claim of the same holder is another row.
+    fees = ("set_deposit_opening", {**BANK_ADDR, "holder_id": ALPHA_CARD, "claim_ref": "fees",
+                                    "opening_amount": 3})
+    ctx = run(example, row(1), fees, row(7))
+    assert [(f["amount"], _written_by(f)) for f in ctx.money_facts] == [
+        ("Issuer settlement claim", [("set_deposit_opening", None)]), ("Issuer fee claim", [])]
+    # One row that is both the settlement claim and the fee claim of its holder
+    # is two amounts of spec 97, each named once.
+    doc = copy.deepcopy(example)
+    d.require_product(doc, ALPHA_CARD)[1]["fee_claim_ref"] = dict(_CLAIM_END)
+    ctx = run(doc, row(1), row(7))
+    assert [(f["amount"], f["opening_amount"]["amount"], _written_by(f)) for f in ctx.money_facts] == [
+        ("Issuer settlement claim", 7, [("set_deposit_opening", None)]),
+        ("Issuer fee claim", 7, [("set_deposit_opening", None)])]
+
+
+def test_a_row_a_kit_named_stands_whichever_operation_wrote_first(example, probe_kit):
+    name, steps = probe_kit
+    opening = {"product_id": SCHEME_ACCESS, "vendor_id": SCHEME,
+               "container_ref": "scheme_settlement_container", "opening_amount": 250.0}
+    plain = ("set_container_opening", {**opening, "opening_amount": 10.0})
+    steps.append(lambda ctx: ctx.apply("set_container_opening", opening, money_fact={
+        "amount": "Scheme settlement container", "given_as": "scheme.settlement_opening_amount"}))
+    # The kit first: its row, and the later write beside it.
+    (fact,) = run(example, (name, {}), plain).money_facts
+    assert fact["amount"] == "Scheme settlement container" and fact["from_kit"] == name
+    assert fact["opening_amount"] == {"amount": 10.0, "currency": "USD"}
+    assert _written_by(fact) == [("set_container_opening", None)]
+    # The kit last: its row stands in place of the one no caller named.
+    (fact,) = run(example, plain, (name, {})).money_facts
+    assert fact["amount"] == "Scheme settlement container" and fact["from_kit"] == name
+    assert fact["given_as"] == "scheme.settlement_opening_amount"
+    assert fact["opening_amount"] == {"amount": 250.0, "currency": "USD"}
+    assert _written_by(fact) == [("set_container_opening", None)]
+    # Between two writes no caller named: one row, the others in the order they ran.
+    (fact,) = run(example, plain, (name, {}), plain).money_facts
+    assert fact["amount"] == "Scheme settlement container"
+    assert _written_by(fact) == [("set_container_opening", None), ("set_container_opening", None)]
+    # Two kits that name it: the first one's row.
+    steps.append(lambda ctx: ctx.apply("set_container_opening", opening, money_fact={"amount": "Second word"}))
+    (fact,) = run(example, (name, {})).money_facts
+    assert fact["amount"] == "Scheme settlement container"
+    assert _written_by(fact) == [("set_container_opening", name)]
+
+
+def test_the_row_of_a_copy_written_again_is_named_once(example):
+    clone = ("clone_product", {**ALPHA_ADDR, "new_product_id": "prod_copy"})
+    (copied,) = run(example, clone).money_facts
+    assert copied["operation"] == "clone_product" and "also_written_by" not in copied
+    again = ("set_container_opening", {"product_id": "prod_copy", "container_ref": CASH_REF,
+                                       "opening_amount": 12})
+    (fact,) = run(example, clone, again).money_facts
+    assert (fact["product_id"], fact["operation"]) == ("prod_copy", "clone_product")
+    assert fact["opening_amount"]["amount"] == 12
+    assert _written_by(fact) == [("set_container_opening", None)]
+    # The row of the source is another row.
+    source = ("set_container_opening", {**ALPHA_ADDR, "container_ref": CASH_REF, "opening_amount": 4})
+    assert sorted((f["product_id"], _written_by(f)) for f in run(example, clone, source).money_facts) == [
+        ("prod_copy", []), (ALPHA_CARD, [])]
+
+
+def test_a_row_written_and_then_renamed_or_cleared_is_named_by_what_the_batch_leaves(example):
+    first = ("set_container_opening", {**ALPHA_ADDR, "container_ref": CASH_REF, "opening_amount": 100})
+    second = ("set_container_opening", {**ALPHA_ADDR, "container_ref": CASH_REF, "opening_amount": 200})
+    rename = ("rename_product", {"product_id": ALPHA_CARD, "new_product_id": "prod_x"})
+    after = ("set_container_opening", {"product_id": "prod_x", "container_ref": CASH_REF, "opening_amount": 300})
+    (fact,) = run(example, first, second, rename, after).money_facts
+    assert fact["product_id"] == "prod_x" and fact["opening_amount"]["amount"] == 300
+    assert len(fact["also_written_by"]) == 2 and ALPHA_CARD not in repr(fact)
+    # Cleared after the writes: no row is left and none is named.
+    clear = ("clear_container_opening", {**ALPHA_ADDR, "container_ref": CASH_REF})
+    assert run(example, first, second, clear).money_facts == []
+    # Cleared between two writes: the row the batch leaves is named once.
+    (fact,) = run(example, first, clear, second).money_facts
+    assert fact["opening_amount"]["amount"] == 200 and _written_by(fact) == [("set_container_opening", None)]
+
+
+def test_opening_fact_keeps_one_fact_per_row_and_part():
+    """The rule itself, on a context with no document."""
+    ctx = registry.OpContext({}, [])
+    told = dict(profile_and_field="f", holder="h", opening_amount=1, payment_source="s",
+                runtime_resolution="r")
+    row, other = {"container_ref": "a"}, {"container_ref": "a"}       # equal, and two rows
+    first = ctx.opening_fact(row, "container", None, amount="A", operation="op_1", from_kit=None, **told)
+    assert ctx.opening_fact(other, "container", None, amount="A", operation="op_2", from_kit=None, **told) is not first
+    assert ctx.opening_fact(row, "other part", None, amount="B", operation="op_3", from_kit=None, **told) is not first
+    assert len(ctx.money_facts) == 3 and all("also_written_by" not in f for f in ctx.money_facts)
+    again = ctx.opening_fact(row, "container", None, amount="A2", operation="op_4", from_kit="kit_k", **told)
+    assert again is first and first["amount"] == "A" and first["operation"] == "op_1"
+    assert first["also_written_by"] == [{"operation": "op_4", "from_kit": "kit_k"}]
+    # A caller's word: its keys replace the operation's, and its fact stands.
+    named = ctx.opening_fact(row, "container", lambda ids: {"amount": "Named", "operation": "kit_k"},
+                             amount="A3", operation="op_5", from_kit="kit_k", **told)
+    assert named is first and ctx.money_facts[0] is first and len(ctx.money_facts) == 3
+    assert (first["amount"], first["operation"], first["from_kit"]) == ("Named", "kit_k", "kit_k")
+    assert first["also_written_by"] == [{"operation": "op_1", "from_kit": None},
+                                        {"operation": "op_4", "from_kit": "kit_k"}]
+    ctx.opening_fact(row, "container", {"amount": "Named again"}, amount="A4", operation="op_6",
+                     from_kit=None, **told)
+    assert first["amount"] == "Named" and first["also_written_by"][-1] == {"operation": "op_6", "from_kit": None}
+    # A fact that is no opening row is never merged.
+    ctx.money_fact(amount="A", **told)
+    ctx.money_fact(amount="A", **told)
+    assert len(ctx.money_facts) == 5
+
+
+def test_a_whole_kit_world_built_in_one_batch_names_each_opening_row_once():
+    """Three kits raise the custodian's cash and two the issuer's
+    customer-funds cash. The preview names each of those rows once."""
+    from tests.test_wb_kits import BANK, CARD, DIRECT_WORLD, PATH_WORLD, POP as READERS, RAIL
+
+    def rows_of(ctx: registry.OpContext) -> list[tuple]:
+        """The opening rows of the document the batch leaves, as their facts key them."""
+        found = []
+        for vendor in d.vendors(ctx.doc):
+            for item in d.products_of(vendor):
+                for row in d.container_openings(item):
+                    found.append(("container", item["product_id"], row["container_ref"]))
+                for row in item.get("deposit_opening_balances") or []:
+                    found.append(("claim", item["product_id"], row["holder_id"], row["claim_ref"]))
+        return sorted(found)
+
+    def named(ctx: registry.OpContext) -> list[tuple]:
+        keys = []
+        for fact in ctx.money_facts:
+            opening = fact["opening_amount"]
+            if "container_ref" in fact and isinstance(opening, dict) and "amount" in opening:
+                keys.append(("container", fact["product_id"], fact["container_ref"]))
+            elif "holder_id" in fact and "claim_ref" in fact:
+                keys.append(("claim", fact["product_id"], fact["holder_id"], fact["claim_ref"]))
+        return sorted(keys)
+
+    ctx = registry.run_batch(d.parse_yaml(BLANK_V3), list(DIRECT_WORLD))
+    assert validate_yaml_string(d.dump_yaml(ctx.doc)).valid
+    # Every opening row of the world, once.
+    assert named(ctx) == rows_of(ctx) and len(set(rows_of(ctx))) == len(rows_of(ctx)) == 6
+    (cash,) = facts(ctx, "Custodian cash")
+    assert (cash["product_id"], cash["from_kit"]) == (BANK, "kit_custodian_bank")
+    assert cash["opening_amount"] == {"amount": 126000.0, "currency": "USD", "at_least": 126000.0}
+    assert _written_by(cash) == [("set_container_opening", "kit_prepaid_issuer"),
+                                 ("set_container_opening", "kit_bank_pop")]
+    (issuer_cash,) = facts(ctx, "Issuer customer-funds cash")
+    assert (issuer_cash["product_id"], issuer_cash["from_kit"]) == (CARD, "kit_prepaid_issuer")
+    assert issuer_cash["opening_amount"] == {"amount": 2000.0, "currency": "USD", "at_least": 2000.0}
+    assert _written_by(issuer_cash) == [("set_container_opening", "kit_attach_instrument")]
+    for amount, product_id in (("Path-sink or rail vault", RAIL), ("Issuer settlement claim", BANK),
+                               ("Issuer fee claim", BANK), ("Pop bank claim", BANK)):
+        (fact,) = facts(ctx, amount)
+        assert fact["product_id"] == product_id and "also_written_by" not in fact
+    assert facts(ctx, "Pop bank claim")[0]["holder_id"] == READERS
+    # What each kit raised is still told apart: those facts are no opening rows.
+    assert [(f["from_kit"], f["opening_amount"]["raised_by"]) for f in facts(ctx, "Backing cash top-up")] == [
+        ("kit_prepaid_issuer", 51000.0), ("kit_bank_pop", 75000.0), ("kit_attach_instrument", 2000.0)]
+    assert len(facts(ctx, "Pop cash")) == 2 and len(facts(ctx, "Load")) == 3
+    # The preview of a session carries the same list.
+    from engine.world_builder.editor.session import SessionStore
+    body = SessionStore().open(yaml_text=BLANK_V3).preview(list(DIRECT_WORLD))
+    assert body["money_facts"] == ctx.money_facts
+    assert [f["amount"] for f in body["money_facts"]].count("Custodian cash") == 1
+
+    # The four-party world writes each row once: nothing is merged, and the
+    # scheme's container keeps the name its kit gave it.
+    path = registry.run_batch(d.parse_yaml(BLANK_V3), list(PATH_WORLD))
+    assert named(path) == rows_of(path) and len(rows_of(path)) == 7
+    assert all("also_written_by" not in fact for fact in path.money_facts)
+    assert len(facts(path, "Scheme settlement container")) == 1

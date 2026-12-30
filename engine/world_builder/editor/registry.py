@@ -20,7 +20,7 @@ from __future__ import annotations
 import copy
 import math
 from dataclasses import dataclass, field
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Sequence
 
 from engine.world_builder.editor.errors import OperationError, PathTrial
 
@@ -763,7 +763,7 @@ class FinalIds:
     that was deleted keeps its last id and a lookup by it finds nothing.
     """
 
-    def __init__(self, renames: list[Rename], since: int) -> None:
+    def __init__(self, renames: Sequence[Rename], since: int) -> None:
         self._renames = renames
         self._since = since
 
@@ -809,7 +809,25 @@ class FinalIds:
         return out
 
 
+#: The rename record of a batch that renamed nothing: every id comes back as
+#: it is.
+NO_RENAMES = FinalIds((), 0)
+
+
 # -------------------------------------------------------------------- context
+
+
+@dataclass
+class _OpeningRow:
+    """One opening row of the document a batch named (`OpContext.opening_fact`)."""
+
+    #: The row mapping of the working document. Held so that it stays the
+    #: object the key was taken from.
+    row: Any
+    #: The one money fact that names the row.
+    fact: dict[str, Any]
+    #: The caller of `apply` said which amount it is.
+    named_by_caller: bool
 
 
 class OpContext:
@@ -833,6 +851,9 @@ class OpContext:
         self.removed: list[dict[str, Any]] = []
         #: References a delete rebinds: {"path", "from", "to"}.
         self.rebound: list[dict[str, Any]] = []
+        #: What operations of the batch keep for the ones that follow, each
+        #: under a key of its own.
+        self.kept: dict[Any, Any] = {}
         self._deferred: list[tuple[str, int, Optional[str], int, Callable[[dict[str, Any]], None]]] = []
         self._kit_stack: list[str] = []
         self._current_op: Optional[str] = None
@@ -846,6 +867,8 @@ class OpContext:
         self._rendered: list[tuple[dict[str, Any], Callable[[FinalIds], dict[str, Any]], int]] = []
         #: What each running `apply` said about the money fact of its operation.
         self._fact_names: list[Any] = []
+        #: The opening rows named so far: (id of the row mapping, part) -> row.
+        self._opening_rows: dict[tuple[int, str], _OpeningRow] = {}
 
     # -- kits -----------------------------------------------------------------
 
@@ -857,8 +880,9 @@ class OpContext:
         `set_deposit_opening`): a mapping of `money_fact` keys, for one
         `amount` the row of spec 97 §Money facts the opening is, or
         `render(ids)` returning that mapping with every id asked from `ids`.
-        The operation still names the amount once; these keys replace its
-        own. It holds for this operation only, not for those it applies."""
+        The operation still names the amount once (`opening_fact`); these
+        keys replace its own. It holds for this operation only, not for
+        those it applies."""
         self._fact_names.append(money_fact)
         try:
             _dispatch(self, name, args)
@@ -894,6 +918,13 @@ class OpContext:
         """Record that a rename operation changed the id of an entity. A copy
         (a clone) is another entity and is not recorded."""
         self._renames.append(Rename(kind, old, new, parent_id))
+
+    @property
+    def renames(self) -> FinalIds:
+        """The rename record of the whole batch: asked with an id of the
+        document the batch started on, it gives the id at the end of the
+        batch. A batch that renamed nothing gives every id back as it is."""
+        return FinalIds(self._renames, 0)
 
     @property
     def ids(self) -> FinalIds:
@@ -933,7 +964,26 @@ class OpContext:
         later operation of the batch may change is named with
         `money_fact_by`, unless it is named from a deferred check, which
         already reads the document the batch leaves."""
-        fact = {
+        fact = self._fact(
+            amount=amount, profile_and_field=profile_and_field, holder=holder,
+            opening_amount=opening_amount, payment_source=payment_source,
+            runtime_resolution=runtime_resolution, **extra)
+        self.money_facts.append(fact)
+        return fact
+
+    def _fact(
+        self,
+        *,
+        amount: str,
+        profile_and_field: str,
+        holder: str,
+        opening_amount: Any,
+        payment_source: str,
+        runtime_resolution: str,
+        **extra: Any,
+    ) -> dict[str, Any]:
+        """One money fact, not yet in `money_facts`."""
+        return {
             "amount": amount,
             "profile_and_field": profile_and_field,
             "holder": holder,
@@ -944,8 +994,6 @@ class OpContext:
             "from_kit": self.in_kit,
             **extra,
         }
-        self.money_facts.append(fact)
-        return fact
 
     def money_fact_by(self, render: Callable[[FinalIds], dict[str, Any]]) -> dict[str, Any]:
         """Name one amount whose text names entities by id.
@@ -961,13 +1009,43 @@ class OpContext:
         self._rendered.append((fact, render, len(self._renames)))
         return fact
 
-    def money_fact_as(self, named: Any, **fact: Any) -> dict[str, Any]:
-        """Name one amount an operation opens, with what the caller of
-        `apply` said about it (`fact_named_by_caller`, read when the
-        operation ran): the caller's keys replace the operation's."""
+    def opening_fact(self, row: Any, part: str, named: Any, **fact: Any) -> dict[str, Any]:
+        """Name the amount of one opening row of the document, once per batch.
+
+        `row` is the row mapping of the working document (an entry of
+        `value_container_balances` or of `deposit_opening_balances`); `part`
+        tells apart the amounts one row is named as (a claim row that is both
+        the settlement claim and the fee claim of its holder). `fact` are the
+        arguments of `money_fact`, with `operation` and `from_kit` of the
+        operation that wrote the row. `named` is what the caller of `apply`
+        said about the amount (`fact_named_by_caller`, read when the
+        operation ran): its keys replace the operation's.
+
+        The row is named from a check deferred to the end of the batch, so
+        every operation that wrote it names the amount the batch leaves. The
+        first to do so gives the fact. Each later one is listed in the fact's
+        `also_written_by` as `{operation, from_kit}`, in the order the
+        operations ran. A fact named by a caller of `apply` stands in place
+        of one no caller named, which is then listed the same way."""
         if callable(named):
             named = named(self.ids)
-        return self.money_fact(**{**fact, **(named or {})})
+        told = self._fact(**{**fact, **(named or {})})
+        key = (id(row), part)
+        known = self._opening_rows.get(key)
+        if known is None:
+            self.money_facts.append(told)
+            self._opening_rows[key] = _OpeningRow(row, told, bool(named))
+            return told
+        kept = known.fact
+        if named and not known.named_by_caller:
+            writers = [_writer(kept), *kept.get("also_written_by", [])]
+            kept.clear()
+            kept.update(told)
+            known.named_by_caller = True
+        else:
+            writers = [*kept.get("also_written_by", []), _writer(told)]
+        kept["also_written_by"] = writers
+        return kept
 
     def _name_facts_by_final_ids(self) -> None:
         for fact, render, mark in self._rendered:
@@ -981,6 +1059,11 @@ class OpContext:
 
     def will_rebind(self, path: str, old: Any, new: Any) -> None:
         self.rebound.append({"path": path, "from": old, "to": new, "operation": self._current_op})
+
+
+def _writer(fact: dict[str, Any]) -> dict[str, Any]:
+    """The operation a money fact was named for, as `also_written_by` lists it."""
+    return {"operation": fact.get("operation"), "from_kit": fact.get("from_kit")}
 
 
 def _dispatch(ctx: OpContext, name: Any, args: Any) -> None:

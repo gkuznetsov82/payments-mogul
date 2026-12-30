@@ -10,6 +10,9 @@ These tests hold that:
   outgoing id renames, the messages of each pattern;
 - the purchase ids and refund ids of an issuer profile leave out roots,
   channel message ids, fee ids and settlement demand ids of any profile;
+- each posting rule has one direction or none, and the legs that hand a
+  money-moving message to an instrument are named as their profile authors
+  them: what the pickers of the kits' purchase and refund ids offer;
 - nothing in `routes` raises on a malformed draft;
 - acceptance criterion 24: a batch that leaves a mismatch previews
   successfully and reports it in `route_mismatches[]`; a batch that creates a
@@ -181,6 +184,38 @@ def test_the_posted_ids_leave_out_roots_fees_and_settlement_demands():
     assert world.posted_by(SCHEME) == {"purchase": [], "refund": []}
 
 
+def test_each_posting_rule_has_the_direction_the_posted_ids_are_read_by():
+    """`posting_direction` is the one reading of a rule: the posted ids of a
+    profile are the triggers of the rules it gives a direction."""
+    doc = default_doc()
+    world = routes.World(doc)
+    profile = d.require_profile(doc, ISSUER_PROFILE)
+    directions = {rule["trigger_id"]: world.posting_direction(rule) for rule in profile["posting_rules"]}
+    assert directions["Purchase-Clearing-Issuer"] == "purchase"
+    assert directions["Refund-Clearing-Issuer"] == "refund"
+    # The root and the paid demand post between the same two ledgers and are neither.
+    assert directions["Withdraw"] is None and directions["sd_load_rail_to_issuer"] is None
+    assert {t for t, direction in directions.items() if direction} == {
+        "Purchase-Clearing-Issuer", "Refund-Clearing-Issuer"}
+    for found in world.profiles.values():
+        by_direction = {direction: [] for direction in routes.DIRECTIONS}
+        for rule in found.get("posting_rules") or []:
+            direction = world.posting_direction(rule)
+            if direction and rule["trigger_id"] not in by_direction[direction]:
+                by_direction[direction].append(rule["trigger_id"])
+        assert by_direction == world.posted_ids(found)
+    # A channel message id, a fee id, another ledger and a rule that is no rule.
+    for rule in ({"trigger_id": "Spend-Clearing", "source_ledger_ref": "customer_funds",
+                  "destination_ledger_ref": "settlement_funds"},
+                 {"trigger_id": "fee_scheme_access", "source_ledger_ref": "customer_funds",
+                  "destination_ledger_ref": "settlement_funds"},
+                 {"trigger_id": "Purchase-Clearing-Issuer", "source_ledger_ref": "customer_funds",
+                  "destination_ledger_ref": "withdrawn_funds"},
+                 {"source_ledger_ref": "customer_funds", "destination_ledger_ref": "settlement_funds"},
+                 None, 5, "x", []):
+        assert world.posting_direction(rule) is None, rule
+
+
 # A small world of this file: one channel, two sinks and one instrument.
 
 SHOP, HUB, GATE, CARD = ("v_shop", "p_shop"), ("v_hub", "p_hub"), ("v_gate", "p_gate"), ("v_card", "p_card")
@@ -229,6 +264,54 @@ def small_world() -> dict[str, Any]:
                     balance_container_ref="balance"),
         ]},
     }
+
+
+def test_the_money_moving_deliveries_are_the_legs_that_hand_a_purchase_or_a_refund_to_an_instrument():
+    """One entry per destination leg a profile authors, named as the profile
+    names it, with the direction of the money-moving message that takes it."""
+    world = routes.World(small_world())
+    assert world.money_moving_deliveries() == {
+        ("gate_profile", "Gate-Buy", "ctx.instrument", "Buy"): ["purchase"],
+        ("gate_profile", "Gate-Back", "ctx.instrument", "Back"): ["refund"]}
+    # The other legs of the refund (to the hub, to the channel, to the local
+    # sink) hand nothing to the instrument.
+    assert not [leg for leg in world.money_moving_deliveries() if leg[3] in ("Echo", "Seen", "Dropped")]
+
+    # A dual-message channel: the two clearings are deliveries, the two
+    # authorizations reach the instrument and are none.
+    default = routes.World(default_doc())
+    assert default.money_moving_deliveries() == {
+        ("processor_services_pipeline", "Purchase-Clearing-Processor", "ctx.instrument",
+         "Purchase-Clearing-Issuer"): ["purchase"],
+        ("processor_services_pipeline", "Refund-Clearing-Processor", "ctx.instrument",
+         "Refund-Clearing-Issuer"): ["refund"]}
+    authorization = default.route(CARDS, ALPHA, message(default, CARDS, "Spend-Authorization"))
+    assert authorization.walk.arriving_ids == ["Purchase-Authorization-Issuer"]
+    # Each delivery is an id a money-moving route arrives under, and the other way round.
+    for world_ in (world, default, routes.World(fixture_doc())):
+        arriving = {(route.message.direction, intent_id)
+                    for route in world_.routes(money_moving_only=True) for intent_id in route.walk.arriving_ids}
+        assert arriving == {(direction, leg[3]) for leg, directions in world_.money_moving_deliveries().items()
+                            for direction in directions}
+
+    # One leg that takes both a purchase and a refund has both directions.
+    both = small_world()
+    gate = both["pipeline"]["pipeline_profiles"][2]["transaction_intents"]
+    hub = both["pipeline"]["pipeline_profiles"][1]["transaction_intents"]
+    hub[1]["destinations"] = _legs(("ctx.instrument.gate", "Gate-Buy"))
+    assert routes.World(both).money_moving_deliveries() == {
+        ("gate_profile", "Gate-Buy", "ctx.instrument", "Buy"): ["purchase", "refund"]}
+    assert gate[0]["intent_id"] == "Gate-Buy"
+    # A bound role that selects the instrument delivers like `ctx.instrument`.
+    bound = small_world()
+    bound["pipeline"]["pipeline_profiles"][2]["transaction_intents"][0]["destinations"] = _legs(("card", "Buy"))
+    bound["world"]["vendor_agents"][2]["products"][0]["pipeline_role_bindings"]["entity_roles"]["card"] = {
+        "product_id": "p_card"}
+    assert ("gate_profile", "Gate-Buy", "card", "Buy") in routes.World(bound).money_moving_deliveries()
+    # No channel, no route, no delivery.
+    no_channel = small_world()
+    del no_channel["world"]["vendor_agents"][0]
+    assert routes.World(no_channel).money_moving_deliveries() == {}
 
 
 def test_context_references_resolve_from_the_walk_and_a_local_sink_forwards_nothing():
@@ -461,6 +544,11 @@ def _never_raises(doc: Any) -> None:
     for channel in world.channels():
         world.accepted_instruments(channel)
         world.messages(channel)
+    assert isinstance(world.money_moving_deliveries(), dict)
+    for profile in world.profiles.values():
+        rules = profile.get("posting_rules")
+        for rule in rules if isinstance(rules, list) else [rules]:
+            assert world.posting_direction(rule) in (None, *routes.DIRECTIONS)
     assert isinstance(routes.route_mismatches(None, doc), list)
     assert isinstance(routes.route_mismatches(doc, doc), list)
     assert isinstance(routes.route_mismatches(small_world(), doc), list)

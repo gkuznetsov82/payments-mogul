@@ -151,6 +151,39 @@ describe("the details pane on the page (criterion 17)", () => {
     expect(service.callsTo("POST", "/apply")).toHaveLength(0);
   });
 
+  it("in Edit an object of the entity is edited through the generated controls of the session's catalog, not as JSON", async () => {
+    // ADR-0012 decision 26: structured at every depth. The page hands the
+    // pane the catalog it read from `GET /session/{id}/operations`.
+    const { service, user } = await openWorld({
+      [PRODUCT_NODE]: { status: 200, body: contract(productPayload) },
+    });
+    expect(captured.catalog().body.operations.some((entry) => entry.name === "update_product")).toBe(true);
+    selectNode(PRODUCT_NODE);
+    await screen.findByTestId("entity-header");
+    await user.click(screen.getByTestId("mode-edit"));
+    const friction = await screen.findByTestId("entity-input-onboarding_friction");
+    expect(friction).toHaveAttribute("data-control", "structured");
+    expect(document.querySelectorAll("[data-testid='entity-panel'] textarea")).toHaveLength(0);
+    const max = within(friction).getByLabelText("onboarding_friction.max") as HTMLInputElement;
+    expect(max.type).toBe("number");
+    await user.clear(max);
+    await user.type(max, "0.4");
+    await user.click(screen.getByTestId("entity-preview"));
+    await waitFor(() => expect(service.callsTo("POST", "/preview")).toHaveLength(1));
+    expect(service.callsTo("POST", "/preview")[0].body).toEqual({
+      operations: [
+        {
+          op: "update_product",
+          args: {
+            vendor_id: "vendor_alpha",
+            product_id: "prod_prepaid_alpha",
+            onboarding_friction: { min: 0.1, max: 0.4 },
+          },
+        },
+      ],
+    });
+  });
+
   it("an action of the entity opens the operation form with its ids", async () => {
     const { user } = await openWorld({
       [PRODUCT_NODE]: { status: 200, body: contract(productPayload) },

@@ -23,24 +23,39 @@
 //
 // A rebind target is the closed group the catalog declares for the delete
 // (`rebind_map`): id field -> id. `rebind_map` maps the path of a reference,
-// or `*` for every reference it does not name, to such a group.
+// or `*` for every reference it does not name, to such a group. The dialog
+// builds the map from one picker per reference; which field of the group a
+// reference takes and what its picker offers are read from the catalog
+// (`rebindShape`, `rebindField`, `rebindOptions`).
 //
 // Nothing here validates. The reference list, the paths, their reasons and
-// every refusal are the service's. `rebindCandidates` only offers ids the
-// draft already holds as suggestions; the service decides whether a target is
-// valid.
+// every refusal are the service's. A picker offers entries of the draft and
+// takes a typed id too; the service decides whether a target is valid.
 
 import type { PreviewState } from "../hooks/useEditorSession";
+import {
+  controlOf,
+  isEmptyValue,
+  pickerOptions,
+  scopesOf,
+  valueOf,
+  type PickerOption,
+  type SchemaFrame,
+  type ValueScope,
+} from "./catalogSchema";
 import type {
   AlsoDeleted,
+  ArgumentSchema,
   Catalog,
   OnReference,
   OperationCall,
   RebindMap,
   RebindTarget,
+  ReferenceIndex,
+  RefMark,
   Refusal,
 } from "./editorTypes";
-import { formatValue, knownValuesByKey } from "./editorFormat";
+import { formatValue } from "./editorFormat";
 
 /** The refusal reason of a delete that still has references. */
 export const REFERENCES_REMAIN = "references_remain";
@@ -350,172 +365,186 @@ export function batchWithChoice(
 }
 
 // ------------------------------------------------------------------ rebind
-// Suggestions for a rebind target, read from the open draft. A target is the
-// group the catalog declares for the delete: the id field of the kind the
-// reference names (the last field of `reference.target`) with the new id, and
-// for a product its `vendor_id` too. The service checks every target; a
-// suggestion it does not accept comes back as `rebind_target_invalid`.
+// What the dialog needs to build `rebind_map`, read from the catalog. The
+// entry of a delete publishes the map as one closed shape: a key is the path
+// of a remaining reference, or `*` for every reference the map does not
+// name; a value is a closed group of id fields, each a picker (`x-ref`) of
+// one entity kind. A reference names an entity of one kind (`target_kind`),
+// and the field of the group that takes its new target is the one whose
+// `x-ref` has that kind. What a picker offers is the lookup of the generated
+// forms (lib/catalogSchema.ts `pickerOptions`) over `helpers.references`: the
+// scopes of the mark are read from the group, then from the arguments of the
+// delete (catalog contract §3.1). Nothing here knows an operation or an id.
 
-/** A target the author may pick for one reference. */
-export interface RebindCandidate {
-  /** What the picker shows. */
-  label: string;
-  /** What goes into `rebind_map`. */
-  target: RebindTarget;
-  /** A heading the picker groups the candidate under, when it has one. */
-  group: string | null;
+/** The key of `rebind_map` that gives one target to every reference the map
+ *  does not name by its path. */
+export const ALL_REFERENCES = "*";
+
+/** The closed shape of `rebind_map` the catalog entry of a delete declares. */
+export interface RebindShape {
+  /** The arguments of the delete: where a scope of a mark is looked up when
+   *  the target group does not have it. */
+  arguments: SchemaFrame;
+  /** The target group of a reference named by its path. */
+  each: ArgumentSchema;
+  /** The target group of `*`. */
+  all: ArgumentSchema;
 }
 
-/** Stable text of a target, to compare two of them. */
-export function targetKey(target: unknown): string {
-  if (!isRecord(target)) return JSON.stringify(target ?? null);
-  const sorted: Record<string, unknown> = {};
-  for (const key of Object.keys(target).sort()) sorted[key] = target[key];
-  return JSON.stringify(sorted);
+/** The shape of `rebind_map` for an operation, or null when its catalog
+ *  entry publishes none (the operation takes no rebind). */
+export function rebindShape(
+  catalog: Catalog | null | undefined,
+  op: string | null | undefined,
+): RebindShape | null {
+  if (!catalog || !op) return null;
+  const entry = [...catalog.operations, ...catalog.kits].find((e) => e.name === op);
+  const map = entry?.arguments.properties.rebind_map;
+  if (!entry || !map || controlOf(map) !== "map") return null;
+  const each = map.additionalProperties as ArgumentSchema;
+  if (controlOf(each) !== "group") return null;
+  const all = map.properties?.[ALL_REFERENCES];
+  return {
+    arguments: entry.arguments.properties,
+    each,
+    all: all && controlOf(all) === "group" ? all : each,
+  };
 }
 
-function rows(value: unknown): Record<string, unknown>[] {
-  return Array.isArray(value) ? value.filter(isRecord) : [];
+/** The field of a target group that takes the new target of one kind of
+ *  reference. */
+export interface RebindField {
+  /** The id field: `product_id`, `calendar_id`, `intent_id`, ... */
+  name: string;
+  schema: ArgumentSchema;
+  mark: RefMark;
+  /** Scope key of the mark -> the field of the same group a chosen entry
+   *  fills with its own value (the vendor of a product). */
+  fills: Record<string, string>;
 }
 
-/** The products the draft declares, with the vendor that owns each. */
-function declaredProducts(doc: unknown): { vendorId: string; product: Record<string, unknown> }[] {
-  const world = isRecord(doc) && isRecord(doc.world) ? doc.world : null;
-  const out: { vendorId: string; product: Record<string, unknown> }[] = [];
-  for (const vendor of rows(world?.vendor_agents)) {
-    const vendorId = text(vendor.vendor_id);
-    if (vendorId === null) continue;
-    for (const product of rows(vendor.products)) {
-      if (text(product.product_id) !== null) out.push({ vendorId, product });
+/** The field of `group` a reference to an entity of `targetKind` is rebound
+ *  through: the picker whose `x-ref` has that kind. Null when the group has
+ *  none. */
+export function rebindField(group: ArgumentSchema, targetKind: string | null): RebindField | null {
+  if (targetKind === null) return null;
+  const properties = group.properties ?? {};
+  for (const [name, schema] of Object.entries(properties)) {
+    const mark = schema?.["x-ref"];
+    if (!mark || mark.kind !== targetKind || controlOf(schema) !== "picker") continue;
+    const fills: Record<string, string> = {};
+    for (const [scope, argument] of Object.entries(scopesOf(mark))) {
+      if (argument !== name && argument in properties) fills[scope] = argument;
     }
+    return { name, schema, mark, fills };
   }
-  return out;
+  return null;
 }
 
-/** The profile of the draft with this id, when the target sits in one. */
-function profileOf(doc: unknown, profileId: unknown): Record<string, unknown> | null {
-  const pipeline = isRecord(doc) && isRecord(doc.pipeline) ? doc.pipeline : null;
-  return (
-    rows(pipeline?.pipeline_profiles).find((p) => p.pipeline_profile_id === profileId) ?? null
-  );
+/** The own id of an entity key: its last field that is not `kind`. */
+function ownId(key: Record<string, unknown>): string | null {
+  const ids = Object.entries(key).filter(([field]) => field !== "kind");
+  return ids.length > 0 ? text(ids[ids.length - 1][1]) : null;
 }
 
 /**
- * Other targets of the same kind the draft holds, for one reference.
- *
- * `deleted` is the entity the delete removes (`details.target` of the
- * refusal); it and what goes with it (a deleted vendor's products) are left
- * out. For a product reference the products of the class the reference names
- * now come first: a channel link names a channel, a custodian reference a
- * custodian, and the class of the product being replaced says which.
+ * The targets a picker offers for `field`: the entries of the draft the mark
+ * selects, as the generated forms look them up, without those a rebind cannot
+ * point at. Left out are what the references name now (`current`: the key of
+ * each reference the picker is for) and what goes with the deleted entity
+ * (`deleted`: `details.target` of the refusal): an entry that carries the
+ * deleted entity under the name of its kind, like the products of a deleted
+ * vendor. The service checks every target all the same.
  */
-export function rebindCandidates(
-  doc: unknown,
-  reference: DeleteReference,
-  deleted?: Record<string, unknown> | null,
-): RebindCandidate[] {
-  const target = reference.target;
-  if (!target) return [];
-  const fields = Object.keys(target);
-  const idField = fields[fields.length - 1];
-  if (!idField) return [];
-  const currentKey = targetKey(target);
-  const deletedVendor = deleted && deleted.kind === "vendor" ? text(deleted.vendor_id) : null;
-
-  if (reference.targetKind === "product") {
-    const products = declaredProducts(doc);
-    const current = products.find(
-      (p) => p.vendorId === target.vendor_id && p.product.product_id === target.product_id,
+export function rebindOptions(
+  index: ReferenceIndex | null | undefined,
+  shape: RebindShape,
+  group: ArgumentSchema,
+  field: RebindField,
+  args: Record<string, unknown> | null | undefined,
+  current: (Record<string, unknown> | null)[] = [],
+  deleted: Record<string, unknown> | null = null,
+): PickerOption[] {
+  // A field of the group is not typed here (a chosen entry fills it), so it
+  // narrows nothing; an argument of the delete does.
+  const scopes: ValueScope[] = [
+    [shape.arguments, args ?? {}],
+    [group.properties ?? {}, {}],
+  ];
+  const values: Record<string, unknown> = {};
+  for (const [scope, name] of Object.entries(scopesOf(field.mark))) {
+    const value = valueOf(scopes, name);
+    if (!isEmptyValue(value)) values[scope] = value;
+  }
+  const deletedKind = deleted ? text(deleted.kind) : null;
+  const deletedId = deleted ? ownId(deleted) : null;
+  return pickerOptions(index, field.mark, values).filter((option) => {
+    const entry = option.entry;
+    if (!entry) return true;
+    if (deletedKind !== null && deletedId !== null && entry[deletedKind] === deletedId) return false;
+    return !current.some(
+      (key) =>
+        key !== null &&
+        key[field.name] === option.id &&
+        Object.entries(field.fills).every(
+          ([scope, argument]) => key[argument] === undefined || entry[scope] === key[argument],
+        ),
     );
-    const currentClass = text(current?.product.product_class);
-    const out: RebindCandidate[] = [];
-    for (const { vendorId, product } of products) {
-      const productId = text(product.product_id);
-      if (productId === null) continue;
-      const candidate: RebindTarget = { vendor_id: vendorId, product_id: productId };
-      if (targetKey(candidate) === currentKey) continue;
-      if (deletedVendor !== null && vendorId === deletedVendor) continue;
-      const productClass = text(product.product_class);
-      const sameClass = currentClass !== null && productClass === currentClass;
-      out.push({
-        label: `${vendorId}/${productId}${productClass ? ` (${productClass})` : ""}`,
-        target: candidate,
-        group: currentClass === null ? null : sameClass ? `same class (${currentClass})` : "other classes",
-      });
+  });
+}
+
+/** The target an id typed or chosen in the picker of `field` stands for: the
+ *  id under the field, and, when an entry was chosen, what it fills (the
+ *  vendor of the chosen product). Null for no id. */
+export function rebindTarget(
+  field: RebindField,
+  typed: string,
+  option: PickerOption | null,
+): RebindTarget | null {
+  const id = typed.trim();
+  if (id === "") return null;
+  const target: RebindTarget = { [field.name]: id };
+  if (option?.entry && option.id === id) {
+    for (const [scope, argument] of Object.entries(field.fills)) {
+      const value = option.entry[scope];
+      if (typeof value === "string" && value !== "") target[argument] = value;
     }
-    // Same class first; the order within a group is the document's.
-    return [
-      ...out.filter((c) => c.group === null || c.group.startsWith("same class")),
-      ...out.filter((c) => c.group === "other classes"),
-    ];
   }
-
-  // Every other kind is addressed by one id of its own. An id inside a
-  // profile is looked for in that profile; any other in the whole draft.
-  const scope =
-    "pipeline_profile_id" in target && idField !== "pipeline_profile_id" &&
-    reference.targetKind !== "intent" && reference.targetKind !== "demand"
-      ? profileOf(doc, target.pipeline_profile_id)
-      : doc;
-  const known = knownValuesByKey(scope);
-  const ids = new Set<string>(known[idField] ?? []);
-  if (reference.targetKind === "intent") {
-    // A trigger may also name an intent another profile forwards.
-    for (const id of known.outgoing_intent_id ?? []) ids.add(id);
-  }
-  const out: RebindCandidate[] = [];
-  for (const id of [...ids].sort()) {
-    if (id === target[idField]) continue;
-    out.push({ label: id, target: { [idField]: id }, group: null });
-  }
-  return out;
+  return target;
 }
 
-/** The candidates every list has, in the order of the first. */
-export function commonCandidates(lists: RebindCandidate[][]): RebindCandidate[] {
-  if (lists.length === 0) return [];
-  const [first, ...rest] = lists;
-  const keys = rest.map((list) => new Set(list.map((c) => targetKey(c.target))));
-  return first.filter((c) => keys.every((set) => set.has(targetKey(c.target))));
+/** One target chosen for every reference of a kind: the field it was chosen
+ *  in, and the target. */
+export interface RebindPart {
+  field: string;
+  target: RebindTarget;
 }
 
-/** The JSON text of a rebind map, as the dialog shows and sends it. */
-export function rebindMapText(map: RebindMap): string {
-  return Object.keys(map).length === 0 ? "" : JSON.stringify(map, null, 2);
-}
-
-/** Whether a value has the shape of a rebind target: id field -> id. */
-export function isRebindTarget(value: unknown): value is RebindTarget {
-  return (
-    isRecord(value) &&
-    Object.keys(value).length > 0 &&
-    Object.values(value).every((id) => typeof id === "string")
-  );
-}
-
-/** Read the rebind map the author sees. `error` says why the text is not one:
- *  it is not JSON, not an object, or an entry is not a target (a bare id is
- *  not one). Whether a target is valid is the service's answer. */
-export function parseRebindMap(
-  source: string,
-): { map: RebindMap; error: null } | { map: null; error: string } {
-  if (source.trim() === "") return { map: {}, error: null };
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(source);
-  } catch (exc) {
-    return { map: null, error: `not valid JSON: ${exc instanceof Error ? exc.message : String(exc)}` };
+/** The one target of `*`, from the targets chosen for every reference of
+ *  each kind. An id chosen in its own field wins over the same field filled
+ *  by the entry of another (a vendor chosen for the vendor references over
+ *  the vendor of a chosen product). */
+export function mergeRebindParts(parts: RebindPart[]): RebindTarget {
+  const merged: RebindTarget = {};
+  for (const { field, target } of parts) {
+    for (const [key, value] of Object.entries(target)) if (key !== field) merged[key] = value;
   }
-  if (!isRecord(parsed)) return { map: null, error: "the rebind map is a JSON object" };
+  for (const { field, target } of parts) {
+    if (target[field] !== undefined) merged[field] = target[field];
+  }
+  return merged;
+}
+
+/** The `rebind_map` of the closed shape: the target of `*` when one is
+ *  chosen, then one entry per reference that has its own. */
+export function buildRebindMap(
+  forAll: RebindTarget,
+  each: Record<string, RebindTarget | null | undefined>,
+): RebindMap {
   const map: RebindMap = {};
-  for (const [path, target] of Object.entries(parsed)) {
-    if (!isRebindTarget(target)) {
-      return {
-        map: null,
-        error: `the target of ${path} is an object that carries the id of the new target, like {"product_id": "..."}; a bare id is not a target`,
-      };
-    }
-    map[path] = target;
+  if (Object.keys(forAll).length > 0) map[ALL_REFERENCES] = forAll;
+  for (const [path, target] of Object.entries(each)) {
+    if (target && Object.keys(target).length > 0) map[path] = target;
   }
-  return { map, error: null };
+  return map;
 }

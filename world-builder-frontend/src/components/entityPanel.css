@@ -235,3 +235,13 @@
   max-height: 200px;
   margin: 4px 0 0 0;
 }
+
+/* A field edited with the generated controls of its argument (groups, rows,
+   pickers) takes the width of the pane, under its label. */
+.wb-entity-field-structured { grid-template-columns: 1fr; }
+.wb-entity-field-structured .wb-entity-field-value { grid-column: 1 / -1; }
+.wb-entity-structured { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.wb-entity-structured .wb-field-type { font-size: 9px; }
+.wb-entity-structured button { align-self: flex-start; }
+.wb-entity-inform { display: flex; flex-direction: column; gap: 3px; }
+.wb-entity-open-form { align-self: flex-start; font-size: 10px; padding: 1px 6px; }

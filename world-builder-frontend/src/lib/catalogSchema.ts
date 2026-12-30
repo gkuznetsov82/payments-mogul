@@ -81,12 +81,15 @@ export function isMoneyForms(schema: ArgumentSchema): boolean {
   );
 }
 
-/** Text the document may hold as a number: a string, or an integer. */
+/** Text the document may hold as a number: exactly the two forms the
+ *  registry writes, a string then an integer, with nothing else on either
+ *  (the reference reading compares the list as a whole). */
 export function isTextForms(schema: ArgumentSchema): boolean {
   const forms = schema.anyOf;
   if (!Array.isArray(forms) || forms.length !== 2) return false;
-  const types = forms.map((f) => f?.type).sort();
-  return types[0] === "integer" && types[1] === "string";
+  const bare = (form: unknown, type: string) =>
+    isObject(form) && Object.keys(form).length === 1 && form.type === type;
+  return bare(forms[0], "string") && bare(forms[1], "integer");
 }
 
 /** Which control a schema takes (catalog contract §1). */
@@ -182,10 +185,19 @@ export function valueOf(scopes: ValueScope[], name: string): unknown {
  *  listed values, or (`true` / `false`) holds any value / none. A missing
  *  value does not satisfy a list. */
 export function conditionHolds(condition: unknown, scopes: ValueScope[]): boolean {
+  return conditionHoldsFor(condition, (name) => valueOf(scopes, name));
+}
+
+/** The one rule of a condition, whatever the values are read from (`read`
+ *  gives the value of the argument a name means): the bare `true` always
+ *  holds; a mapping holds when every named argument has one of the listed
+ *  values, or (`true` / `false`) holds any value / none. A missing value
+ *  does not satisfy a list. Anything else does not hold. */
+export function conditionHoldsFor(condition: unknown, read: (name: string) => unknown): boolean {
   if (condition === true) return true;
   if (!isObject(condition)) return false;
   for (const [name, wanted] of Object.entries(condition)) {
-    const value = valueOf(scopes, name);
+    const value = read(name);
     if (typeof wanted === "boolean") {
       if (isEmptyValue(value) === wanted) return false;
     } else if (!Array.isArray(wanted) || isEmptyValue(value) || !wanted.includes(value)) {
@@ -195,16 +207,15 @@ export function conditionHolds(condition: unknown, scopes: ValueScope[]): boolea
   return true;
 }
 
-/** The entries of the index a picker offers for an `x-ref` mark, given the
- *  values of the arguments its scopes name (scope key -> value; a missing
- *  value does not filter). One entry per distinct id, in the index's order. */
-export function offeredEntries(
+/** Every entry of the index an `x-ref` mark selects, given the values of the
+ *  arguments its scopes name (scope key -> value; a missing value does not
+ *  filter). Entries that share an id are all here, in the index's order. */
+function selectedEntries(
   index: ReferenceIndex | null | undefined,
   mark: RefMark,
-  values: Record<string, unknown> = {},
+  values: Record<string, unknown>,
 ): ReferenceEntry[] {
   const out: ReferenceEntry[] = [];
-  const seen = new Set<string>();
   const scopes = Object.keys(scopesOf(mark));
   // On a mark with `keys_of` the argument names a role of a product the call
   // creates: nothing of the draft is offered before its scopes have a value.
@@ -222,9 +233,70 @@ export function offeredEntries(
       const held = entry[scope];
       kept = kept && (Array.isArray(held) ? held.includes(value) : held === value);
     }
-    if (!kept || seen.has(entry.id)) continue;
+    if (kept) out.push(entry);
+  }
+  return out;
+}
+
+/** The entries of the index a picker offers for an `x-ref` mark, given the
+ *  values of the arguments its scopes name (scope key -> value; a missing
+ *  value does not filter). One entry per distinct id, in the index's order. */
+export function offeredEntries(
+  index: ReferenceIndex | null | undefined,
+  mark: RefMark,
+  values: Record<string, unknown> = {},
+): ReferenceEntry[] {
+  const seen = new Set<string>();
+  return selectedEntries(index, mark, values).filter((entry) => {
+    if (seen.has(entry.id)) return false;
     seen.add(entry.id);
-    out.push(entry);
+    return true;
+  });
+}
+
+/** The ids of the entries a mark selects once every one of its scopes has a
+ *  value: the products of one vendor, the rules of one profile. Null while a
+ *  scope has none (the picker then offers the whole draft, which is no such
+ *  set), and for a mark without a scope. */
+export function scopedIds(
+  index: ReferenceIndex | null | undefined,
+  mark: RefMark,
+  values: Record<string, unknown> = {},
+): string[] | null {
+  const scopes = Object.keys(scopesOf(mark));
+  if (scopes.length === 0 || scopes.some((scope) => isEmptyValue(values[scope]))) return null;
+  return offeredEntries(index, mark, values).map((entry) => entry.id);
+}
+
+/** One of several entries that share an id, by the number that tells them apart. */
+export interface NumberedOption {
+  value: number;
+  label: string;
+}
+
+/** The entries behind one id of a picker, when the index counts several of
+ *  them (`count` above 1, as for the rules of a profile that share a
+ *  trigger): one option per number, 0 to `count` - 1, labeled by the entry
+ *  that carries that number in `field`, with its position in the list
+ *  (`index`) when it has one. Empty when the id is not an entry, is one
+ *  entry alone, or its entries do not carry `field`. */
+export function numberedOptions(
+  index: ReferenceIndex | null | undefined,
+  mark: RefMark,
+  values: Record<string, unknown>,
+  id: unknown,
+  field: string,
+): NumberedOption[] {
+  if (typeof id !== "string" || id === "") return [];
+  const entries = selectedEntries(index, mark, values).filter((entry) => entry.id === id);
+  if (!entries.some((entry) => typeof entry[field] === "number")) return [];
+  const count = Math.max(0, ...entries.map((entry) => (typeof entry.count === "number" ? entry.count : 0)));
+  if (!Number.isInteger(count) || count <= 1) return [];
+  const out: NumberedOption[] = [];
+  for (let value = 0; value < count; value += 1) {
+    const entry = entries.find((candidate) => candidate[field] === value);
+    const label = typeof entry?.label === "string" ? entry.label : id;
+    out.push({ value, label: typeof entry?.index === "number" ? `${label} (position ${entry.index})` : label });
   }
   return out;
 }
@@ -374,11 +446,38 @@ export function isFlagOption(option: ChoiceOption, properties: SchemaFrame): boo
   return option.keys.length === 1 && properties[option.keys[0]]?.type === "boolean";
 }
 
-/** The text a choice selector is labeled with. A role selector is "a choice
- *  of selector kind"; any other choice is named by its alternatives. */
-export function choiceLabel(path: string, choice: ChoiceMark, shape?: string): string {
-  if (shape === "role_selector") return `${path} selector kind`;
+/** What a choice is about, when its alternatives alone do not say: two
+ *  choices of one object that offer the same alternatives (the source and
+ *  the destination of a transfer, each "container / claim") are told apart
+ *  by what the keys of each have in common (`source`, `destination`), or by
+ *  their position when the keys share nothing. "" for a choice whose
+ *  alternatives no other choice of the object repeats. */
+export function choiceSubject(choice: ChoiceMark, all: ChoiceMark[]): string {
+  const alternatives = (mark: ChoiceMark) => mark.options.map((o) => o.label).join(" / ");
+  const mine = alternatives(choice);
+  if (!all.some((other) => other !== choice && alternatives(other) === mine)) return "";
+  const keys = choice.options.flatMap((option) => option.keys).map((key) => key.split("_"));
+  const shared: string[] = [];
+  for (let i = 0; keys.length > 0 && i < keys[0].length; i += 1) {
+    if (!keys.every((words) => words[i] === keys[0][i])) break;
+    shared.push(keys[0][i]);
+  }
+  return shared.length > 0 ? shared.join("_") : `choice ${all.indexOf(choice) + 1}`;
+}
+
+/** The alternatives of a choice as one text, after what the choice is about
+ *  when that has to be said (`choiceSubject`). */
+export function choiceAlternatives(choice: ChoiceMark, subject = ""): string {
   const alternatives = choice.options.map((o) => o.label).join(" / ");
+  return subject === "" ? alternatives : `${subject}: ${alternatives}`;
+}
+
+/** The text a choice selector is labeled with. A role selector is "a choice
+ *  of selector kind"; any other choice is named by its alternatives, after
+ *  what it is about when another choice of the object has the same ones. */
+export function choiceLabel(path: string, choice: ChoiceMark, shape?: string, subject = ""): string {
+  if (shape === "role_selector") return `${path} selector kind`;
+  const alternatives = choiceAlternatives(choice, subject);
   return path === "" ? alternatives : `${path}: ${alternatives}`;
 }
 

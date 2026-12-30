@@ -30,6 +30,7 @@ from engine.config.models import (
     is_holder_scoped_pattern,
 )
 from engine.pipeline.role_resolver import CTX_INSTRUMENT, CTX_ORIGIN, CTX_POP, CTX_UPSTREAM
+from engine.world_builder.editor import routes
 from engine.world_builder.editor.registry import REF_KINDS
 
 logger = logging.getLogger(__name__)
@@ -271,8 +272,12 @@ def _intent_entries(draft: _Draft) -> list[dict[str, Any]]:
 
 
 def _outgoing_intent_entries(draft: _Draft) -> list[dict[str, Any]]:
-    """One entry per destination of an intent."""
+    """One entry per destination of an intent. `delivers_purchase` /
+    `delivers_refund`: a money-moving purchase / refund of some channel
+    reaches an instrument that channel accepts over this destination, under
+    this id (spec 97 §Fitting kits to existing routes)."""
     out = []
+    delivered = routes.World(draft.doc).money_moving_deliveries()
     for profile_id, profile in _profiles(draft.doc):
         for intent_id, legs in _intents(profile):
             for leg in legs:
@@ -280,9 +285,12 @@ def _outgoing_intent_entries(draft: _Draft) -> list[dict[str, Any]]:
                 if outgoing is None:
                     continue
                 role = _text(leg.get("destination_role"))
+                directions = delivered.get((profile_id, intent_id, role, outgoing), ())
                 out.append({"id": outgoing, "label": f"{outgoing} (to {role or 'no role'})",
                             **draft.in_profile(profile_id), "intent": intent_id,
-                            "destination_role": role})
+                            "destination_role": role,
+                            "delivers_purchase": routes.PURCHASE in directions,
+                            "delivers_refund": routes.REFUND in directions})
     return out
 
 
@@ -370,13 +378,16 @@ def _end_text(rule: dict[str, Any], side: str, ref_key: str) -> str:
     return "?"
 
 
-def _rule_entries(draft: _Draft, list_key: str, ref_key: str) -> list[dict[str, Any]]:
+def _rule_entries(draft: _Draft, list_key: str, ref_key: str, *, posts: bool = False) -> list[dict[str, Any]]:
     """The rules of one list of each profile that have no id of their own
     (posting rules, asset transfers): one entry per rule, named by its
     trigger. `index` is the rule's position in the list; `occurrence` its
     position among the rules of the profile with the same trigger, of which
-    there are `count`."""
+    there are `count`. With `posts`, each entry says whether the rule is a
+    purchase posting or a refund posting of an issuer profile (`posts`:
+    `purchase`, `refund` or null; spec 97 §Fitting kits to existing routes)."""
     out = []
+    world = routes.World(draft.doc) if posts else None
     for profile_id, profile in _profiles(draft.doc):
         value = profile.get(list_key)
         rules = value if isinstance(value, list) else []
@@ -394,6 +405,7 @@ def _rule_entries(draft: _Draft, list_key: str, ref_key: str) -> list[dict[str, 
                          f"{_end_text(rule, 'destination', ref_key)}",
                 **draft.in_profile(profile_id),
                 "index": index, "occurrence": occurrence,
+                **({"posts": world.posting_direction(rule)} if world is not None else {}),
             })
         for entry in entries:
             entry["count"] = seen[entry["id"]]
@@ -523,7 +535,7 @@ _BUILDERS: dict[str, Callable[[_Draft], list[dict[str, Any]]]] = {
     "holder": _holder_entries,
     "product_link": lambda draft: _link_entries(draft, "product_links"),
     "channel_link": lambda draft: _link_entries(draft, "channel_links"),
-    "posting_rule": lambda draft: _rule_entries(draft, "posting_rules", "ledger_ref"),
+    "posting_rule": lambda draft: _rule_entries(draft, "posting_rules", "ledger_ref", posts=True),
     "asset_transfer": lambda draft: _rule_entries(draft, "asset_transfer_rules", "container_ref"),
     CONTEXT_ROLE: _context_role_entries,
 }

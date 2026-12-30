@@ -321,8 +321,8 @@ function ProposedView({
   const validation = body.validation;
   const errors = validation?.errors ?? [];
   const warnings = validation?.warnings ?? [];
-  const mismatches = body.route_mismatches ?? [];
-  const fixes = body.companion_fixes ?? [];
+  const mismatches = body.route_mismatches;
+  const fixes = body.companion_fixes;
   const acceptedFixes = preview.acceptedFixes ?? [];
   // The verdict on the proposed document is the service's, never computed here.
   const proposedValid = Boolean(validation?.valid);

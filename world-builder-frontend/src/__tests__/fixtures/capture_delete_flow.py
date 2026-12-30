@@ -87,7 +87,8 @@ out = {
         "the issuer, a Pop link to one of them, a calendar, a region and the issuer in that "
         "region. The merchants vendor keeps its one product, the channel the Pop links to. "
         "The `batch_*` and `channel_batch_*` entries are previews of two operations: the "
-        "paths of their refusals hold for the batch. "
+        "paths of their refusals hold for the batch. `vendor_refused` is the delete of the "
+        "issuer, whose two products the Pop links to. "
         "Regenerate with capture_delete_flow.py rather than edit by hand."
     ),
 }
@@ -127,10 +128,11 @@ def with_args(call_, **extra):
 refused = preview(sid, [DELETE_PRODUCT], 422)
 out["product_refused"] = refused
 link_path = refused["body"]["refusal"]["details"]["references"][0]["path"]
-# Rebind previews on the same revision (criterion 19).
+# Rebind previews on the same revision (criterion 19). An id typed in the
+# dialog's picker is sent under its field alone; a chosen entry fills the vendor.
 out["product_rebind_missing"] = preview(
     sid, [with_args(DELETE_PRODUCT, on_reference="rebind",
-                    rebind_map={link_path: {"vendor_id": "vendor_alpha", "product_id": "prod_missing"}})], 422)
+                    rebind_map={link_path: {"product_id": "prod_missing"}})], 422)
 out["product_rebind_duplicate"] = preview(
     sid, [with_args(DELETE_PRODUCT, on_reference="rebind",
                     rebind_map={link_path: {"vendor_id": "vendor_alpha", "product_id": "prod_prepaid_alpha"}})], 422)
@@ -195,6 +197,7 @@ close(sid)
 # The vendor stands in this batch, so remove_dependents can be used; a cascade
 # would delete the vendor the later operation adds the product to.
 state, sid = fresh("delete-flow.yaml")
+out["open_channel_batch"] = state
 SECOND_PRODUCT = {"op": "create_product", "args": {
     "vendor_id": "vendor_merchants_row", "product_id": "prod_second_row",
     "product_label": "Second product", "product_class": "GenericProduct"}}
@@ -204,10 +207,30 @@ assert details["choices"] == ["cancel", "remove_dependents"], details
 assert sorted(details["unavailable"]) == ["cascade", "rebind"], details
 assert "operation 2 (create_product)" in details["unavailable"]["cascade"], details
 out["channel_batch_refused"] = refused
-out["channel_batch_remove_dependents"] = preview(
-    sid, [with_args(DELETE_CHANNEL, on_reference="remove_dependents"), SECOND_PRODUCT])
 out["channel_batch_cascade_refused"] = preview(
     sid, [with_args(DELETE_CHANNEL, on_reference="cascade"), SECOND_PRODUCT], 422)
+# The chosen path previews the whole batch; confirm applies both operations
+# as one batch, and one undo takes both back.
+pv = preview(sid, [with_args(DELETE_CHANNEL, on_reference="remove_dependents"), SECOND_PRODUCT])
+out["channel_batch_remove_dependents"] = pv
+applied = apply(sid, pv)
+products = [p["product_id"] for v in applied["body"]["document"]["parsed"]["world"]["vendor_agents"]
+            if v["vendor_id"] == "vendor_merchants_row" for p in v["products"]]
+assert products == ["prod_second_row"], products
+out["channel_batch_applied"] = applied
+undone = ok(call("POST", f"/session/{sid}/undo"))
+assert undone["body"]["document"]["yaml_text"] == world_text, "one undo restores both"
+out["channel_batch_undone"] = undone
+close(sid)
+
+# ---------- family 6: delete_vendor, two references to products of the vendor
+# The Pop links to two products of the issuer: a rebind needs a target for
+# each, or one for both.
+state, sid = fresh("delete-flow.yaml")
+refused = preview(sid, [{"op": "delete_vendor", "args": {"vendor_id": "vendor_alpha"}}], 422)
+details = refused["body"]["refusal"]["details"]
+assert [r["target_kind"] for r in details["references"]] == ["product", "product"], details
+out["vendor_refused"] = refused
 close(sid)
 
 # -------------------- a draft whose diagnostics name a node and a path

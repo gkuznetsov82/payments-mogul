@@ -689,7 +689,8 @@ def _container_fact(ctx: OpContext, doc: dict[str, Any], product: dict[str, Any]
     issuer customer-funds cash, custodian cash, path-sink or rail vault).
     `named` is what the caller of `ctx.apply` said about the amount: a kit
     that knows which row of the table the opening is says so, and its keys
-    replace the ones found here."""
+    replace the ones found here. The row is named once per batch, whatever
+    the number of operations that wrote it (`OpContext.opening_fact`)."""
     vendor = _owner_of(doc, product) or {}
     product_id, vendor_id = product.get("product_id"), vendor.get("vendor_id")
     product_class = product.get("product_class")
@@ -708,8 +709,9 @@ def _container_fact(ctx: OpContext, doc: dict[str, Any], product: dict[str, Any]
             for link in d.rows(pop, "product_links")
             if link.get("vendor_id") == vendor_id and link.get("product_id") == product_id)
         opening["at_least"] = links_total
-        ctx.money_fact_as(
-            named, amount="Issuer customer-funds cash", profile_and_field=field, holder=holder,
+        ctx.opening_fact(
+            row, "container", named,
+            amount="Issuer customer-funds cash", profile_and_field=field, holder=holder,
             opening_amount=opening,
             payment_source=f"that cash container ('{container_ref}' of product '{product_id}')",
             runtime_resolution=(
@@ -724,8 +726,9 @@ def _container_fact(ctx: OpContext, doc: dict[str, Any], product: dict[str, Any]
             and container_ref == _cash_container_ref(profile)):
         rows_total = sum(d.money_amount(r.get("opening_amount")) for r in _deposit_rows(product))
         opening["at_least"] = rows_total
-        ctx.money_fact_as(
-            named, amount="Custodian cash", profile_and_field=field, holder=holder, opening_amount=opening,
+        ctx.opening_fact(
+            row, "container", named,
+            amount="Custodian cash", profile_and_field=field, holder=holder, opening_amount=opening,
             payment_source=f"that cash container ('{container_ref}' of product '{product_id}')",
             runtime_resolution=(
                 "backs every claim row the custodian holds: it must be at least the sum of its "
@@ -743,8 +746,8 @@ def _container_fact(ctx: OpContext, doc: dict[str, Any], product: dict[str, Any]
     else:
         source = (f"no payment policy of profile '{profile_id}' is sourced from '{container_ref}'; "
                   "the amount leaves only through an asset-transfer rule that names the container")
-    ctx.money_fact_as(
-        named,
+    ctx.opening_fact(
+        row, "container", named,
         amount=("Path-sink or rail vault" if product_class in SINK_PRODUCT_CLASSES
                 else "Product container opening"),
         profile_and_field=field, holder=holder, opening_amount=opening, payment_source=source,
@@ -785,8 +788,8 @@ def _deposit_fact(ctx: OpContext, doc: dict[str, Any], custodian: dict[str, Any]
         if (isinstance(share, (int, float)) and not isinstance(share, bool)
                 and isinstance(count, (int, float)) and not isinstance(count, bool)):
             opening["expected"] = (1.0 - float(share)) * d.money_amount(own.get("opening_amount")) * count
-        ctx.money_fact_as(
-            named, amount="Pop bank claim", profile_and_field=field,
+        ctx.opening_fact(
+            row, "claim", named, amount="Pop bank claim", profile_and_field=field,
             holder=f"Pop '{holder_id}', claim_ref '{claim_ref}' (own_funds.claim_ref)",
             opening_amount=opening, payment_source=cash,
             runtime_resolution=(
@@ -798,8 +801,8 @@ def _deposit_fact(ctx: OpContext, doc: dict[str, Any], custodian: dict[str, Any]
 
     found = d.find_product(doc, holder_id) if isinstance(holder_id, str) else None
     if found is None:
-        ctx.money_fact_as(
-            named, amount="Claim opening", profile_and_field=field,
+        ctx.opening_fact(
+            row, "claim", named, amount="Claim opening", profile_and_field=field,
             holder=f"'{holder_id}', claim_ref '{claim_ref}' (no Pop or product of that id is in the document)",
             opening_amount=opening, payment_source=cash,
             runtime_resolution="none until a holder declares the claim (E_CLAIM_REF_INVALID)",
@@ -822,8 +825,8 @@ def _deposit_fact(ctx: OpContext, doc: dict[str, Any], custodian: dict[str, Any]
                       "moves only through a payment policy or an asset-transfer rule whose claim "
                       "end names it; claim first, then cash (ADR-0008)"))
     for label, key, resolution in kinds:
-        ctx.money_fact_as(
-            named, amount=label, profile_and_field=f"{field}; holder product {key}",
+        ctx.opening_fact(
+            row, key, named, amount=label, profile_and_field=f"{field}; holder product {key}",
             holder=f"product '{holder_id}' of vendor '{found[0].get('vendor_id')}', claim_ref '{claim_ref}'",
             opening_amount=opening,
             payment_source=("correspondent cash: " + cash) if key != "claims[]" else cash,

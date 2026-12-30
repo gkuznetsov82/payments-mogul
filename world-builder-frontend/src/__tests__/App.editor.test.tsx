@@ -10,7 +10,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import App from "../App";
 import type { SessionState } from "../lib/editorTypes";
 import { captured, fakeService, type FakeServiceOptions } from "./editorHarness";
-import { capturedCatalogOfEmptyDraft } from "./formHarness";
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -52,22 +51,11 @@ function yamlText(): string {
   return (screen.getByTestId("yaml-input") as HTMLTextAreaElement).value;
 }
 
-/** The page generates its forms from the catalog of the session: the one the
- *  running service publishes (fixtures/kitCatalog.json), here with no entry
- *  to pick, so every argument that names a party is typed. */
-function withCatalog(options: FakeServiceOptions): FakeServiceOptions {
-  return {
-    ...options,
-    extra: (call) =>
-      options.extra?.(call) ??
-      (call.method === "GET" && /^\/session\/[^/]+\/operations$/.test(call.path)
-        ? { status: 200, body: capturedCatalogOfEmptyDraft() }
-        : undefined),
-  };
-}
-
 async function start(options: FakeServiceOptions = {}) {
-  const service = fakeService(withCatalog(options));
+  // The page generates its forms from the catalog of the session: the one the
+  // service answered for the empty draft, with no entry to pick, so every
+  // argument that names a party is typed.
+  const service = fakeService(options);
   const user = userEvent.setup();
   render(<App />);
   // The page asks for the templates when it mounts.

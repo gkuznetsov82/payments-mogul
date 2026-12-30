@@ -6,7 +6,8 @@
 
 import { describe, expect, it } from "vitest";
 
-import type { ArgumentSchema, ChoiceMark } from "../lib/editorTypes";
+import type { ArgumentSchema, ChoiceMark, ConditionMark } from "../lib/editorTypes";
+import { conditionHolds } from "../lib/catalogSchema";
 import {
   emptyGroup,
   groupFrame,
@@ -15,6 +16,8 @@ import {
   holds,
   isActive,
   lookup,
+  mapFrame,
+  mapRows,
   pathExists,
   readForm,
   revealPaths,
@@ -357,5 +360,73 @@ describe("writing at a path (the candidates of a refusal)", () => {
       processor: { agent_id: "other" },
       scheme: { agent_id: "s" },
     });
+  });
+});
+
+describe("a bare true as a condition (catalog contract §0.2)", () => {
+  it("holds for what is typed as it does for plain values", () => {
+    const schema: ObjectSchema = { properties: { kind: text(), extra: { ...text(), "x-when": true } } };
+    const state = groupFromValue(schema, { kind: "k", extra: "e" }, true);
+    const frames = framesAt(schema, state);
+    expect(holds(true, frames)).toBe(true);
+    expect(conditionHolds(true, [])).toBe(true);
+    // The two readings agree on a mapping, on nothing and on a non-condition.
+    const conditions: ConditionMark[] = [{ kind: ["k"] }, { kind: ["x"] }, { kind: true }, { kind: false }, {}];
+    for (const condition of conditions) {
+      expect(holds(condition, frames), JSON.stringify(condition)).toBe(
+        conditionHolds(condition, [[schema.properties ?? {}, { kind: "k", extra: "e" }]]),
+      );
+    }
+    expect(holds(false, frames)).toBe(false);
+  });
+
+  it("a field shown by `x-when: true` is shown and sent", () => {
+    const schema: ObjectSchema = { properties: { kind: text(), extra: { ...text(), "x-when": true } } };
+    const state = groupFromValue(schema, { kind: "k", extra: "e" }, true);
+    expect(isActive(framesAt(schema, state), "extra")).toBe(true);
+    expect(readForm(schema, state).args).toEqual({ kind: "k", extra: "e" });
+  });
+
+  it("an `x-any-of` entry with `when: true` applies", () => {
+    const schema: ObjectSchema = {
+      properties: { a: text(), b: text() },
+      "x-any-of": [{ keys: ["a", "b"], text: "one of them", when: true }],
+    };
+    const none = readForm(schema, emptyGroup(schema, true));
+    expect(none.report.warnings).toEqual([{ path: "", kind: "any-of", text: "one of them" }]);
+    expect(readForm(schema, groupFromValue(schema, { b: "x" }, true)).report.warnings).toEqual([]);
+  });
+});
+
+describe("the rows of a map with a fixed key", () => {
+  const table: ArgumentSchema = {
+    type: "object",
+    propertyNames: text(),
+    additionalProperties: text(),
+    properties: { default: text() },
+  };
+  const schema: ObjectSchema = { properties: { table } };
+
+  it("a row under the fixed key's name is that key's row, except the row whose key is being typed", () => {
+    const state = groupFromValue(schema, { table: { default: "d", other: "o" } }, true);
+    const map = state.fields.table;
+    if (map.kind !== "map") throw new Error("not a map");
+    const frames = [...framesAt(schema, state), mapFrame(table, map)];
+    const row = map.rows[0];
+    // As read (what is sent, what a lookup sees): the fixed key's row.
+    const read = mapRows(table, map, frames);
+    expect(read.fixedRows.default).toBe(row);
+    expect(read.authored.map((r) => r.id)).toEqual([map.rows[1].id]);
+    expect(read.segments).toEqual(["other"]);
+    // As shown while its key input has the focus: still an authored row,
+    // under a segment of its own, and the fixed key has no row yet.
+    const typing = mapRows(table, map, frames, row.id);
+    expect(typing.fixedRows).toEqual({});
+    expect(typing.authored.map((r) => r.id)).toEqual([row.id, map.rows[1].id]);
+    expect(typing.segments).toEqual(["default#1", "other"]);
+    // Another row being typed changes nothing for this one.
+    expect(mapRows(table, map, frames, map.rows[1].id).fixedRows.default).toBe(row);
+    // What the form sends does not depend on where the focus is.
+    expect(readForm(schema, state).args).toEqual({ table: { default: "d", other: "o" } });
   });
 });

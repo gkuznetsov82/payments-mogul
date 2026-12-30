@@ -45,6 +45,15 @@ previewed document reports:
     for an intent and is never such a side. A side that is such a side and
     gets no fix is named in the text.
 
+    A new role is never bound on an instrument when it would name a product
+    the instrument does not name yet. When a settlement demand is paid, the
+    items it triggers run at every product the instrument of its chain names
+    by `product_id`. A role that adds a product there makes that product's
+    profile run for the instrument's demands too, so the product would no
+    longer pay and receive as before the batch. Such a side gets no fix. A
+    role that names the instrument itself, or a product the instrument
+    already names by `product_id`, adds nothing and is bound.
+
 `E_POP_SETTLEMENT_INVALID`
     The debtor of a rail's `sd_load_pop_to_rail` is out of step with whether
     any Pop binds a custodian. The fix is the switch `kit_bank_pop` makes
@@ -91,13 +100,14 @@ _NOT_A_ROLE_CHAR_RE = re.compile(r"[^a-zA-Z0-9_]")
 
 
 def companion_fixes(before: Optional[dict[str, Any]], after: dict[str, Any],
-                    validation: dict[str, Any], renames: Any = None) -> list[dict[str, Any]]:
+                    validation: dict[str, Any], renames: Any) -> list[dict[str, Any]]:
     """The fixes offered for the document a batch leaves: `before` is the
     session document, `after` the document of the preview, `validation` the
     loader's answer on `after`. `renames` is the batch's record of the ids
-    it renamed (`registry.FinalIds`, asked for the id a product of `before`
-    has in `after`); None when the batch renamed nothing. Empty when no rule
-    of spec 97 §Companion fixes applies. Never raises on a malformed draft."""
+    it renamed (`OpContext.renames`, asked for the id a product of `before`
+    has in `after`); an empty record (`registry.NO_RENAMES`) when the batch
+    renamed nothing. Empty when no rule of spec 97 §Companion fixes applies.
+    Never raises on a malformed draft."""
     if not isinstance(after, dict):
         return []
     codes = _reported_codes(validation)
@@ -282,7 +292,7 @@ class _PartyProducts:
     """The sides a grown vendor leaves without a product, and the role that
     names the product on each."""
 
-    def __init__(self, before: Any, after: dict[str, Any], renames: Any = None) -> None:
+    def __init__(self, before: Any, after: dict[str, Any], renames: Any) -> None:
         self.after = _World(after)
         # Vendors that owned one product before the batch and own more after
         # it, with that product, both by the id they have after the batch.
@@ -290,8 +300,7 @@ class _PartyProducts:
         for vendor_id, was in _World(before).owned.items():
             if len(was) != 1:
                 continue
-            now_vendor, now_product = (
-                (vendor_id, was[0]) if renames is None else renames.product(was[0], vendor_id))
+            now_vendor, now_product = renames.product(was[0], vendor_id)
             owned = self.after.owned.get(now_vendor) if _text_id(now_vendor) else None
             if owned is not None and len(owned) > 1 and owned.count(now_product) == 1:
                 self.grown[now_vendor] = now_product
@@ -407,6 +416,29 @@ class _PartyProducts:
             return written == _BOUND and product["product_id"] == target
         return product_id == target and len(self.after.owners_of(product_id, agent_id)) == 1
 
+    def new_role_joins_a_chain(self, plan: _Plan) -> bool:
+        """Whether a role bound new on the products of the plan would give
+        an instrument a product it does not name yet. The items a paid
+        demand triggers run at every product the instrument of its chain
+        names by `product_id`, so that product's profile would run for the
+        instrument's demands too."""
+        for (_, product), target in zip(plan.where, plan.targets):
+            if target == product["product_id"]:
+                continue
+            if not any(product is instrument for _, instrument in self.instruments):
+                continue
+            if not any(self._names_by_product_id(selector, target)
+                       for selector in d.entity_roles(product).values()):
+                return True
+        return False
+
+    def _names_by_product_id(self, selector: Any, target: str) -> bool:
+        parts = _selector_parts(selector)
+        if parts is None or parts[2]:
+            return False
+        agent_id, product_id, _ = parts
+        return product_id == target and len(self.after.owners_of(product_id, agent_id)) == 1
+
     def role_that_names(self, plan: _Plan) -> Optional[str]:
         """A role every product of the plan already binds to its product,
         under a name the side can be set to."""
@@ -433,7 +465,7 @@ def _new_role_name(role: str, taken: set[str]) -> str:
     return name
 
 
-def _party_product_fix(before: Any, after: dict[str, Any], renames: Any = None) -> Optional[dict[str, Any]]:
+def _party_product_fix(before: Any, after: dict[str, Any], renames: Any) -> Optional[dict[str, Any]]:
     parties = _PartyProducts(before, after, renames)
     if not parties.grown:
         return None
@@ -442,6 +474,9 @@ def _party_product_fix(before: Any, after: dict[str, Any], renames: Any = None) 
     party_ops: dict[tuple[str, str, str], dict[str, Any]] = {}
     repaired: list[str] = []
     left: list[str] = []
+    # Sides a new role would repair only by adding a product to the chain of
+    # an instrument.
+    kept_off: list[str] = []
     vendors: set[str] = set()
     references_used: list[str] = []
     # One role per distinct set of products the sides stand for.
@@ -466,6 +501,9 @@ def _party_product_fix(before: Any, after: dict[str, Any], renames: Any = None) 
             role = chosen.get(plan.key)
             if role is None:
                 role = parties.role_that_names(plan) or created.get(plan.key[1:])
+                if role is None and parties.new_role_joins_a_chain(plan):
+                    kept_off.append(where)
+                    continue
                 if role is None:
                     taken = {name for _, product in plan.where for name in d.entity_roles(product)
                              if isinstance(name, str)}
@@ -514,6 +552,11 @@ def _party_product_fix(before: Any, after: dict[str, Any], renames: Any = None) 
         text += ("; no fix is offered where the product cannot be told on every product that "
                  "binds the profile, or on every instrument that binds the role a ctx.instrument "
                  f"side reads ({'; '.join(left)})")
+    if kept_off:
+        text += ("; no fix is offered where a new role on an instrument would name a product "
+                 "that instrument does not name yet, because the items a paid settlement demand "
+                 "triggers run at every product the instrument names by product_id, and that "
+                 f"product would then settle the instrument's demands too ({'; '.join(kept_off)})")
     text += "."
     return {
         "fix_id": f"{PARTY_PRODUCT_MISSING}:{','.join(named)}",

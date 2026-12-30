@@ -7,6 +7,8 @@
  * Every vendor of that world owns one product. `prod_prepaid_beta` is the
  * last product of `vendor_beta`; a link of `pop_main` and two opening rows of
  * the bank name it. `pop_main` is banked: an opening row of the bank names it.
+ * The issuers hold claims at the bank, and the profiles trigger on each
+ * other's intents and settlement demands.
  */
 
 import payloads from "./fixtures/deleteLastProductPayloads.json";
@@ -25,7 +27,7 @@ function cap<T>(name: string): Captured<T> {
 }
 
 export const lastProductCaptured = {
-  /** The catalog entries of `delete_vendor`, `delete_product` and `delete_pop`. */
+  /** The catalog of that world, with the entries of the operations below. */
   catalog: () => cap<Catalog>("catalog"),
   /** `delete_product` of the linked last product, default `on_reference`. */
   productRefused: () => cap<RefusalBody>("product_refused"),
@@ -45,6 +47,14 @@ export const lastProductCaptured = {
   popRebindRefused: () => cap<RefusalBody>("pop_rebind_refused"),
   /** `delete_product` of a last product nothing references, default `on_reference`. */
   soloRefused: () => cap<RefusalBody>("solo_refused"),
+  /** `clear_product_claim` of an issuer's claim its claim ref and an opening
+   *  row still name: an operation with two paths of its own. */
+  claimRefused: () => cap<RefusalBody>("claim_refused"),
+  /** `delete_profile` of the issuers' profile: references to the profile, to
+   *  two of its intents and to one of its settlement demands. */
+  profileRefused: () => cap<RefusalBody>("profile_refused"),
+  /** `delete_ledger` of a ledger four posting rules of its profile name. */
+  ledgerRefused: () => cap<RefusalBody>("ledger_refused"),
 };
 
 export const DELETE_BETA = {
@@ -52,6 +62,23 @@ export const DELETE_BETA = {
   args: { product_id: "prod_prepaid_beta", vendor_id: "vendor_beta" },
 };
 export const DELETE_POP = { op: "delete_pop", args: { pop_id: "pop_main" } };
+export const CLEAR_CLAIM = {
+  op: "clear_product_claim",
+  args: {
+    product_id: "prod_prepaid_beta",
+    vendor_id: "vendor_beta",
+    claim_ref: "settlement",
+    custodian_role: "correspondent_product",
+  },
+};
+export const DELETE_ISSUER_PROFILE = {
+  op: "delete_profile",
+  args: { pipeline_profile_id: "prepaid_card_pipeline" },
+};
+export const DELETE_LEDGER = {
+  op: "delete_ledger",
+  args: { pipeline_profile_id: "prepaid_card_pipeline", ledger_ref: "customer_funds" },
+};
 /** The later operation of the `productBatchRefused` capture. */
 export const BETA_SECOND_PRODUCT = {
   op: "create_product",

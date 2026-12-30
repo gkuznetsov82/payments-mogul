@@ -61,7 +61,11 @@ a new id (`new_id`), an existing party (`ref`), a role selector, a map with
 authored keys, one field per channel message under the pattern that has it,
 each money fact the kit requires (`money_fact`: always, or with the case it
 is required in) and each value read from the draft when omitted
-(`from_document`). The marks are hints. The handlers make every refusal.
+(`from_document`). The destination of a channel or a path sink is a choice:
+a role the new product binds, with its selector, or a context reference
+alone. A picker of a purchase or refund id offers the ids of its own
+direction (`routes.World.posting_direction`, `money_moving_deliveries`). The
+marks are hints. The handlers make every refusal.
 """
 
 from __future__ import annotations
@@ -110,6 +114,7 @@ from engine.world_builder.editor.registry import (
     OpContext,
     any_of,
     array_of,
+    choice,
     described,
     enum,
     from_document,
@@ -117,6 +122,7 @@ from engine.world_builder.editor.registry import (
     money_fact,
     new_id,
     operation,
+    option,
     ref,
     required_when,
     role_selector,
@@ -745,6 +751,14 @@ def _destination_role(description: str) -> dict[str, Any]:
 
 _DESTINATION_SELECTOR = role_selector(
     "Required when destination_role is a bound role: what the new product binds the role to")
+# The two ways to say where a new channel or path sink forwards, as
+# `_destination` takes them: a role the new product binds, which needs the
+# selector, or a context reference, which takes none. A form marks the
+# selector before submit by the alternative the author chose.
+_DESTINATION_CHOICE = choice(
+    option("bound role", "destination_selector", also=("destination_role",)),
+    option("context reference", "destination_role"),
+    required=True)
 _SELF_NAMES = {
     "self_agent_role": new_id("role", f"Role bound to the vendor; suggested '{_SELF_AGENT_ROLE}'"),
     "self_product_role": new_id(
@@ -1429,7 +1443,8 @@ _INSTRUMENT_ROLES = from_document(mapping_of(
         "top_up_backing_cash": _top_up_param(
             "Custodian cash",
             "when the correspondent's cash does not cover the two claim openings"),
-        # The ids existing parties forward to the instrument under are on offer.
+        # On offer: the ids under which the routes of the draft hand a
+        # money-moving purchase, or refund, to an instrument.
         "spend_intent_id": from_document(ref(
             "outgoing_intent",
             "The intent id the profile posts a purchase on: the id a money-moving purchase "
@@ -1437,12 +1452,12 @@ _INSTRUMENT_ROLES = from_document(mapping_of(
             "to the new instrument, else the id the issuer profiles of the other instruments "
             "post on; several candidates fail the preview and are listed; none: suggested "
             f"'{_SUGGESTED_SPEND_INTENT}'",
-            where={"destination_role": CTX_INSTRUMENT}), _READS_ROUTES),
+            where={"delivers_purchase": True}), _READS_ROUTES),
         "refund_intent_id": from_document(ref(
             "outgoing_intent",
             "The intent id the profile posts a refund on. Omitted: read like spend_intent_id; "
             f"none: suggested '{_SUGGESTED_REFUND_INTENT}'",
-            where={"destination_role": CTX_INSTRUMENT}), _READS_ROUTES),
+            where={"delivers_refund": True}), _READS_ROUTES),
         "instrument_roles": _INSTRUMENT_ROLES,
         "names": _names_param({
             **_SELF_NAMES,
@@ -1598,12 +1613,10 @@ def kit_prepaid_issuer(ctx: OpContext, args: dict[str, Any]) -> None:
     if payout is None:
         declared = _rail_payout_intents(doc, rail)
         if len(declared) == 1:
-            payout = declared[0]
-            ctx.note(
-                "read_from_document",
-                f"{kit}: names.withdraw_payout_intent_id was not given; the profile of rail "
-                f"product '{rail.get('product_id')}' declares '{payout}', which is used",
-                kit=kit, field="names.withdraw_payout_intent_id", value=payout)
+            payout = _read(
+                ctx, kit, "names.withdraw_payout_intent_id", declared[0],
+                f"the profile of rail product '{rail.get('product_id')}' declares it, and no "
+                f"other intent beside {kp.LOAD_ROOT} and {LOAD_FUNDING_INTENT_ID}")
         else:
             payout = names["withdraw_payout_intent_id"]
     _check_intent_id(kit, "names.withdraw_payout_intent_id", payout)
@@ -1785,6 +1798,7 @@ def _path_sink_missing(kit: str, doc: dict[str, Any], args: dict[str, Any], miss
         "destination_selector": _DESTINATION_SELECTOR,
     },
     required=_PARTY_REQUIRED + ("forwards", "destination_role"),
+    choices=(_DESTINATION_CHOICE,),
     companions=(
         "the upstream party forwards under the intent_id of each forward; the destination's "
         "profile handles each outgoing_intent_id",
@@ -2074,6 +2088,7 @@ def _channel_forwards(ctx: OpContext, kit: str, args: dict[str, Any], bound: dic
                 "message to that product under")),
     },
     required=_PARTY_REQUIRED + _CHANNEL_REQUIRED + ("destination_role",),
+    choices=(_DESTINATION_CHOICE,),
     companions=(
         "the destination handles each outgoing id: an issuer profile posts on the ids of the "
         "money-moving messages (kit_prepaid_issuer spend_intent_id / refund_intent_id); a "
@@ -2132,15 +2147,16 @@ _INSTRUMENT_INTENTS = {
         "instrument_profile_id when that is given, else from the issuer profiles of the "
         "instruments the channel accepts; several candidates fail the preview and are listed"),
     "properties": {
-        # The ids an issuer profile posts on are the triggers of its posting rules.
+        # The ids an issuer profile posts on are the triggers of its purchase
+        # postings and of its refund postings: each picker offers its own.
         "spend": from_document(ref(
             "posting_rule", "Money-moving purchase at the instrument; with no candidate, suggested "
                             f"'{_SUGGESTED_SPEND_INTENT}'",
-            profile="instrument_profile_id"), _READS_ISSUER_IDS),
+            where={"posts": routes.PURCHASE}, profile="instrument_profile_id"), _READS_ISSUER_IDS),
         "refund": from_document(ref(
             "posting_rule", "Money-moving refund at the instrument; with no candidate, suggested "
                             f"'{_SUGGESTED_REFUND_INTENT}'",
-            profile="instrument_profile_id"), _READS_ISSUER_IDS),
+            where={"posts": routes.REFUND}, profile="instrument_profile_id"), _READS_ISSUER_IDS),
         "spend_authorization": when(from_document(new_id(
             "outgoing_intent", "Purchase authorization. Omitted: the id existing routes deliver to "
                                "the instrument, else suggested '<spend>-Authorization'"),

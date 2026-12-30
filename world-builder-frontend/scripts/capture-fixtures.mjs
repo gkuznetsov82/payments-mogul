@@ -8,10 +8,17 @@
 //                                                the author for an argument of a kit: one that
 //                                                lists candidates, one that names missing money
 //                                                facts
+//   src/__tests__/fixtures/editorPayloads.json   answers of the session API on an empty draft and
+//                                                on a valid world, with the whole catalog (the
+//                                                capture is fixtures/capture_editor_payloads.mjs)
+//   src/__tests__/fixtures/assistantPayloads.json answers of the assistant routes, with a scripted
+//                                                model endpoint on the loopback interface (the
+//                                                capture is fixtures/capture_assistant_payloads.mjs)
 //
-// Start the World Builder service from the repository root, with its drafts
-// directory somewhere disposable, then run this file with Node 18 or later
-// (it uses the built-in `fetch`; it has no dependency):
+// Start the World Builder service from the repository root, on this machine,
+// with its drafts directory empty and somewhere disposable (a capture saves
+// two drafts and removes them), then run this file with Node 18 or later (it
+// uses the built-in `fetch`; it has no dependency):
 //
 //   PAYMENTS_MOGUL_WB_DRAFTS_DIR=/tmp/wb-drafts \
 //     python -m uvicorn engine.world_builder.service:app --port 8090
@@ -26,9 +33,11 @@
 //   node world-builder-frontend/scripts/capture-fixtures.mjs --check [service URL] [template]
 //
 // writes nothing: it captures again, compares with the committed files
-// (session ids, `_note` and the capture time aside) and exits 1 naming what
-// differs. Run it after a change to the inspect payload, the kits or an
-// operation's argument schema; when it reports a difference, capture again.
+// (`_note`, the capture time and what differs on every run aside: session,
+// preview and draft ids, the time a draft was saved, the port of the scripted
+// model) and exits 1 naming what differs. Run it after a change to the
+// inspect payload, the kits, an operation's argument schema or the body of a
+// preview or a session state; when it reports a difference, capture again.
 //
 // The selections are chosen by what the service says about the world, not by
 // id, so the capture follows the template when its ids change: the first
@@ -40,6 +49,10 @@
 import { readFile, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+
+import { ASSISTANT_FILE, captureAssistantPayloads } from "../src/__tests__/fixtures/capture_assistant_payloads.mjs";
+import { EDITOR_FILE, captureEditorPayloads } from "../src/__tests__/fixtures/capture_editor_payloads.mjs";
+import { fixtureText } from "../src/__tests__/fixtures/captureSupport.mjs";
 
 const argv = process.argv.slice(2);
 const CHECK = argv.includes("--check");
@@ -328,23 +341,17 @@ function expectEntry(entry, status, what) {
 
 // ------------------------------------------------------------------- compare
 
-/** The fixture without what differs on every run: the note, the capture time
- *  and session ids. */
+/** The fixture without what differs on every run: the note, the capture
+ *  time, the ids the service makes up (sessions, previews, drafts), the time
+ *  a draft was saved and the port of the scripted model endpoint. */
 function comparable(fixture) {
   const { _note: _ignoredNote, _captured_at: _ignoredTime, ...rest } = fixture;
-  return JSON.parse(JSON.stringify(rest).replace(/sess_[0-9a-f]+/g, "sess_*"));
-}
-
-/** The fixture as text: one top-level entry per line (one kit per line in a
- *  list), so a later capture reads as a diff of the entries that changed. */
-function fixtureText(fixture) {
-  const lines = Object.entries(fixture).map(([key, value]) => {
-    const text = Array.isArray(value)
-      ? `[\n${value.map((item) => `  ${JSON.stringify(item)}`).join(",\n")}\n ]`
-      : JSON.stringify(value);
-    return ` ${JSON.stringify(key)}: ${text}`;
-  });
-  return `{\n${lines.join(",\n")}\n}\n`;
+  return JSON.parse(
+    JSON.stringify(rest)
+      .replace(/\b(sess|prev|draft)_[0-9a-f]{12}\b/g, "$1_*")
+      .replace(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+00:00/g, "*")
+      .replace(/(http:\/\/127\.0\.0\.1):\d+/g, "$1:*"),
+  );
 }
 
 /** Paths at which two JSON values differ, at most `limit` of them. */
@@ -382,6 +389,10 @@ const committedInspect = await readCommitted(INSPECT_FILE);
 const committedRefusals = await readCommitted(REFUSAL_FILE);
 const template = await chooseTemplate(committedInspect ?? committedKits);
 const { kits, inspectEntries, refusals } = await capture(template);
+const editorFixture = await captureEditorPayloads(BASE);
+const assistantFixture = await captureAssistantPayloads(BASE);
+const committedEditor = await readCommitted(EDITOR_FILE);
+const committedAssistant = await readCommitted(ASSISTANT_FILE);
 const when = new Date().toISOString();
 const how =
   "Regenerate with `node world-builder-frontend/scripts/capture-fixtures.mjs`; do not edit by hand.";
@@ -422,6 +433,8 @@ if (CHECK) {
     ["kitCatalog.json", committedKits, kitFixture],
     ["inspectCaptured.json", committedInspect, inspectFixture],
     ["kitRefusals.json", committedRefusals, refusalFixture],
+    ["editorPayloads.json", committedEditor, editorFixture],
+    ["assistantPayloads.json", committedAssistant, assistantFixture],
   ]) {
     const found = committed === null ? ["the committed file is missing or is not JSON"] : differences(comparable(committed), comparable(live));
     if (found.length === 0) {
@@ -438,7 +451,12 @@ if (CHECK) {
 await writeFile(KIT_FILE, fixtureText(kitFixture));
 await writeFile(INSPECT_FILE, fixtureText(inspectFixture));
 await writeFile(REFUSAL_FILE, fixtureText(refusalFixture));
+await writeFile(EDITOR_FILE, fixtureText(editorFixture));
+await writeFile(ASSISTANT_FILE, fixtureText(assistantFixture));
 console.log(`captured from ${BASE}, template '${template}', at ${when}`);
 console.log(`  ${KIT_FILE}: ${kits.kits.length} kits, ${kits.operations.length} operations`);
 console.log(`  ${INSPECT_FILE}: ${Object.keys(inspectEntries).join(", ")}`);
 console.log(`  ${REFUSAL_FILE}: ${Object.keys(refusals).join(", ")}`);
+for (const [file, fixture] of [[EDITOR_FILE, editorFixture], [ASSISTANT_FILE, assistantFixture]]) {
+  console.log(`  ${file}: ${Object.keys(fixture).filter((key) => !key.startsWith("_")).join(", ")}`);
+}

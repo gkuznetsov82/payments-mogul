@@ -849,7 +849,7 @@ def test_the_model_reads_the_route_mismatches_and_companion_fixes_of_a_preview(
     them in full. The entries here stand in for the editor's findings."""
     monkeypatch.setattr(routes_mod, "route_mismatches", lambda before, after: [dict(ROUTE_MISMATCH)])
     monkeypatch.setattr(companion_fixes_mod, "companion_fixes",
-                        lambda before, after, validation: [dict(COMPANION_FIX)])
+                        lambda before, after, validation, renames: [dict(COMPANION_FIX)])
     session_id = open_session(client)
     operations = [{"op": "set_scenario", "args": {"seed": 7}}]
     fake = endpoint(calls(("preview_operations", {"operations": operations})),
@@ -871,7 +871,7 @@ def test_the_model_reads_the_route_mismatches_and_companion_fixes_of_a_preview(
 
     # With no finding the lists are there, empty, and nothing more is asked.
     monkeypatch.setattr(routes_mod, "route_mismatches", lambda before, after: [])
-    monkeypatch.setattr(companion_fixes_mod, "companion_fixes", lambda before, after, validation: [])
+    monkeypatch.setattr(companion_fixes_mod, "companion_fixes", lambda before, after, validation, renames: [])
     plain = assistant_mod.run_tool(store.get(session_id), "preview_operations",
                                    json.dumps({"operations": operations}), [])
     assert plain["route_mismatches"] == [] and plain["companion_fixes"] == []
@@ -973,6 +973,18 @@ def test_the_assistant_rules_carry_the_review_fixes(
     assert "The kit reads them from the routes and issuer profiles the world already has" in rules
     assert "When a kit refusal lists candidates for an argument, show the candidates to the user and ask which one to use" in rules
     assert "Do not choose one yourself" in rules
+    # Kits: roles read through the instrument, settlement at the scheme, onboarding.
+    assert "instrument_roles names a selector only where the world gives several" in rules
+    assert "settles purchases and refunds at the scheme" in rules
+    assert "settlement container is a money fact the user must name" in rules
+    assert "declares the Onboard intent" in rules
+    # A fix may leave a side unrepaired; arguments that name an entity come from the world.
+    assert "Its text may name a contract side it does not repair" in rules
+    assert "Take such a value from the world summary or from get_entity" in rules
+    # Delete: the paths of a refusal, the last product of a vendor, a Pop.
+    assert "the paths that can be used, and the reason for each path that cannot" in rules
+    assert "For the last product of a vendor only cascade can be used, and it deletes the vendor too" in rules
+    assert "delete_pop offers no rebind" in rules
     # The brief names two tools of the MCP server; the rules say they are not the assistant's.
     brief = (Path(__file__).parent.parent / "docs" / "spec" / "102-world-builder-learning-path.md").read_text()
     assert "`undo_last`" in brief and "`export_world`" in brief

@@ -23,7 +23,13 @@ Stable reasons of a refused delete (spec 97 §Delete):
 - `would_leave_vendor_without_product`: `delete_product` of a vendor's last
   product on a path other than `cascade`, when the batch leaves the vendor
   with no product. Same `details`. A rebind asked there is refused with this
-  reason whatever its map.
+  reason whatever its map. It is raised after the batch, for the delete that
+  left the vendor empty: an earlier delete of a last product that the batch
+  followed with another product is not the one refused. When a later
+  operation of the batch renamed the vendor, `details.target` names it by the
+  id it has at the end of the batch, `details.target_when_run` keeps the key
+  the delete ran with, and the message gives both ids. `details.references`
+  are those the delete listed when it ran.
 - `rebind_target_invalid`: a rebind target is missing or cannot be named by
   the reference.
 - `rebind_not_offered`: `rebind` asked of a delete that does not offer it

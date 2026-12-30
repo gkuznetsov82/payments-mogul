@@ -330,3 +330,60 @@ describe("operationsFromFixes", () => {
     expect(operationsFromFixes([call("f1")], [fix("E_ONE", "f1", "f2")]).size).toBe(0);
   });
 });
+
+// Spec 97 §Fitting kits to existing routes: when a kit reads an id from the
+// document "the preview says where it was read"; §Kits: "Kit defaults are
+// suggestions shown in the preview." The Notes section is where the page
+// shows both.
+describe("PreviewDialog: the notes of a kit", () => {
+  it("says where an id was read from the document, and which defaults the kit applied", () => {
+    const body = findings.mcpKiosk().body;
+    const read = body.notes.filter((note) => note.kind === "read_from_document");
+    const defaults = body.notes.filter((note) => note.kind === "default_applied");
+    // The channel of the capture left its refund id to the kit.
+    expect(read.length).toBeGreaterThan(0);
+    expect(defaults.length).toBeGreaterThan(0);
+    setup(proposed(body));
+
+    const list = screen.getByTestId("preview-notes");
+    expect(list.closest("section")).toHaveTextContent("Notes");
+    const rows = within(list).getAllByRole("listitem");
+    expect(rows).toHaveLength(body.notes.length);
+    body.notes.forEach((note, i) => {
+      // Each note in the order the service gave it: its kind, then its sentence.
+      expect(text(rows[i])).toBe(`${note.kind} ${note.message}`);
+      expect(rows[i].querySelector(".wb-kind-tag")).toHaveTextContent(note.kind);
+    });
+    for (const note of read) {
+      const row = rows[body.notes.indexOf(note)];
+      const fields = note as unknown as { field: string; value: string; source: string };
+      // The argument that was left out, the id that is used, and where it was read.
+      expect(text(row)).toContain(fields.field);
+      expect(text(row)).toContain(`'${fields.value}'`);
+      expect(text(row)).toContain(fields.source);
+    }
+  });
+
+  it("every captured preview that has notes lists each of them", () => {
+    const withNotes = [findings.issuerAuthorIds(), findings.both(), findings.unbankFixed(), findings.unbankKioskFixed()];
+    let readNotes = 0;
+    for (const { body } of withNotes) {
+      expect(body.notes.length).toBeGreaterThan(0);
+      const view = render(
+        <PreviewDialog preview={proposed(body)} onConfirm={vi.fn()} onCancel={vi.fn()} onPreviewAgain={vi.fn()} />,
+      );
+      const rows = within(screen.getByTestId("preview-notes")).getAllByRole("listitem");
+      expect(rows.map(text)).toEqual(body.notes.map((note) => `${note.kind} ${note.message}`));
+      readNotes += body.notes.filter((note) => note.kind === "read_from_document").length;
+      view.unmount();
+    }
+    expect(readNotes).toBeGreaterThan(0);
+  });
+
+  it("is not shown for a preview with no note", () => {
+    const body = { ...findings.unrelated().body, notes: [] };
+    setup(proposed(body));
+    expect(screen.queryByTestId("preview-notes")).toBeNull();
+    expect(screen.queryByRole("heading", { name: "Notes" })).toBeNull();
+  });
+});

@@ -1155,6 +1155,73 @@ def test_refusal_in_a_batch_whose_earlier_operation_added_the_vendors_other_prod
         assert d.find_product(ctx.doc, "prod_prepaid_beta") is None
 
 
+@pytest.mark.parametrize("asked", ["remove_dependents", None], ids=["remove_dependents", "default"])
+def test_the_delete_that_leaves_the_vendor_empty_is_the_one_refused(default_doc, asked):
+    """Delete the last product, add another, delete that one too. The first
+    delete is allowed: the batch adds another product after it. The third
+    operation empties the vendor, so the refusal is raised for it, names its
+    product, and offers the cascade, which stands."""
+    first = _op("delete_product", product_id="prod_prepaid_beta", on_reference="remove_dependents")
+    create = _second_product("vendor_beta", "prod_beta_two")
+    last = _op("delete_product", product_id="prod_beta_two", **({"on_reference": asked} if asked else {}))
+    batch = [first, create, last]
+    error = question_in_batch(default_doc, batch)
+    assert error.reason == "would_leave_vendor_without_product"
+    assert error.index == 2 and error.operation == "delete_product"
+    _assert_last_product_paths(error, "vendor_beta", "prod_beta_two")
+    assert error.details["references"] == []
+    assert f"on_reference={asked or 'refuse'} would leave vendor 'vendor_beta' with no product" in error.message
+    assert "Choose on_reference: cascade." in error.message
+    assert "cascade also deletes vendor 'vendor_beta'." in error.message
+    assert "prod_prepaid_beta" not in error.message
+    # The path it offers is applied: both products and the vendor go, all listed.
+    ctx = registry.run_batch(default_doc, _with_path(batch, 2, "cascade"))
+    assert d.find_vendor(ctx.doc, "vendor_beta") is None
+    assert {("product", "vendor_beta/prod_prepaid_beta"), ("product", "vendor_beta/prod_beta_two"),
+            ("vendor", "vendor_beta")} <= set(removed(ctx))
+    # The same three operations with the product added first: the same refusal.
+    other_order = question_in_batch(default_doc, [create, first, last])
+    assert other_order.index == 2
+    assert other_order.details == error.details
+
+
+def test_a_product_added_after_the_last_delete_lets_every_earlier_delete_stand(default_doc):
+    """Each delete removes the last product the vendor has at that moment,
+    and the batch ends by adding one: no delete is refused."""
+    batch = [
+        _op("delete_product", product_id="prod_prepaid_beta", on_reference="remove_dependents"),
+        _second_product("vendor_beta", "prod_beta_two"),
+        _op("delete_product", product_id="prod_beta_two", on_reference="remove_dependents"),
+        _second_product("vendor_beta", "prod_beta_three"),
+    ]
+    ctx = registry.run_batch(default_doc, batch)
+    assert [p["product_id"] for p in d.products_of(d.require_vendor(ctx.doc, "vendor_beta"))] == ["prod_beta_three"]
+    assert ("vendor", "vendor_beta") not in removed(ctx)
+
+
+def test_the_first_question_of_a_batch_that_empties_the_vendor_later_is_its_own(default_doc):
+    """The first delete asks for a path, and a later delete empties the
+    vendor. The first is no last-product delete in this batch: it can take
+    `remove_dependents`, and no reason calls its product a last one. Once it
+    is answered, the delete that empties the vendor asks its own question."""
+    first = _op("delete_product", product_id="prod_prepaid_beta")
+    batch = [first, _second_product("vendor_beta", "prod_beta_two"),
+             _op("delete_product", product_id="prod_beta_two")]
+    error = question_in_batch(default_doc, batch)
+    assert error.reason == "references_remain" and error.index == 0
+    assert error.details["choices"] == ["cancel", "remove_dependents"]
+    assert list(error.details["unavailable"]) == ["rebind", "cascade"]
+    assert "last product" not in error.message
+    assert error.details["unavailable"]["cascade"].startswith(
+        "with this path the batch is refused at operation 2 (create_product): ")
+    answered = _with_path(batch, 0, "remove_dependents")
+    second = question_in_batch(default_doc, answered)
+    assert second.index == 2 and second.reason == "would_leave_vendor_without_product"
+    _assert_last_product_paths(second, "vendor_beta", "prod_beta_two")
+    assert d.find_vendor(registry.run_batch(default_doc, _with_path(answered, 2, "cascade")).doc,
+                         "vendor_beta") is None
+
+
 def test_rebind_is_offered_on_a_last_product_when_the_batch_adds_another(default_doc):
     """`rebind` cannot be tried without a map, so it keeps the judgment of
     the references: here a link, which another product can take."""
@@ -1224,7 +1291,8 @@ def test_a_refusal_raised_at_the_end_of_a_batch_is_judged_in_the_batch_too(defau
     assert error.reason == "would_leave_vendor_without_product" and error.index == 0
     assert error.details["choices"] == ["cancel"]
     assert list(error.details["unavailable"]) == ["rebind", "remove_dependents", "cascade"]
-    last = "'prod_solo' is the last product of vendor 'vendor_solo'"
+    # Raised after the rename: the vendor is named by the id it has now, and by the one it had.
+    last = "'prod_solo' is the last product of vendor 'vendor_single' (vendor 'vendor_solo' when the operation ran)"
     assert last in error.details["unavailable"]["rebind"] and last in error.details["unavailable"]["remove_dependents"]
     assert error.details["unavailable"]["cascade"].startswith(
         "with this path the batch is refused at operation 2 (rename_vendor): ")
@@ -1239,6 +1307,80 @@ def test_a_refusal_raised_at_the_end_of_a_batch_is_judged_in_the_batch_too(defau
     assert info.value.index == 0
     _assert_last_product_paths(info.value, "vendor_solo", "prod_solo")
     assert registry.run_batch(doc, _with_path([delete, unrelated], 0, "cascade")).doc != doc
+
+
+def test_a_refusal_raised_at_the_end_of_a_batch_names_the_vendor_a_later_operation_renamed(default_doc):
+    """The last-product refusal is built when the delete runs and raised
+    after the batch. A vendor renamed in between is named by the id it has
+    at the end of the batch; the text gives both ids."""
+    doc = with_solo_vendor(default_doc, linked=True)
+    delete = _op("delete_product", product_id="prod_solo", on_reference="remove_dependents")
+    key_when_run = {"kind": "product", "vendor_id": "vendor_solo", "product_id": "prod_solo"}
+    link = "world.pops[pop_main].product_links[vendor_solo/prod_solo]"
+
+    def refusal(*later: dict[str, Any], first: dict[str, Any] = delete) -> OperationError:
+        before = copy.deepcopy(doc)
+        with pytest.raises(OperationError) as info:
+            registry.run_batch(doc, [first, *later])
+        assert doc == before
+        error = info.value
+        assert (error.reason, error.index, error.operation) == (
+            "would_leave_vendor_without_product", 0, "delete_product")
+        return error
+
+    # Nothing renamed: the ids the delete ran with, and no second key.
+    for later in ([], [_op("set_scenario", seed=7)], [_op("rename_pop", pop_id="pop_main", new_pop_id="pop_first")]):
+        error = refusal(*later)
+        _assert_last_product_paths(error, "vendor_solo", "prod_solo")
+        assert error.details["vendor_id"] == "vendor_solo" and "target_when_run" not in error.details
+        assert "would leave vendor 'vendor_solo' with no product." in error.message
+        assert "when the operation ran" not in error.message
+
+    # Renamed once, and renamed again: the last id, whatever stands between.
+    once = [_op("rename_vendor", vendor_id="vendor_solo", new_vendor_id="vendor_single")]
+    chain = [*once, _op("rename_pop", pop_id="pop_main", new_pop_id="pop_first"),
+             _op("rename_vendor", vendor_id="vendor_single", new_vendor_id="vendor_one")]
+    for later, now in ((once, "vendor_single"), (chain, "vendor_one")):
+        error = refusal(*later)
+        details = error.details
+        assert details["target"] == {"kind": "product", "vendor_id": now, "product_id": "prod_solo"}
+        assert details["target_when_run"] == key_when_run
+        assert (details["vendor_id"], details["product_id"]) == (now, "prod_solo")
+        assert details["also_deletes"] == [{"kind": "vendor", "vendor_id": now}]
+        both = f"vendor '{now}' (vendor 'vendor_solo' when the operation ran)"
+        assert f"delete_product: on_reference=remove_dependents would leave {both} with no product." in error.message
+        for path in ("rebind", "remove_dependents"):
+            assert f"'prod_solo' is the last product of {both}" in details["unavailable"][path]
+            assert details["unavailable"][path] in error.message
+        # The cascade is no way out either: the rename that follows finds no vendor.
+        assert details["choices"] == ["cancel"]
+        assert details["unavailable"]["cascade"].startswith(
+            "with this path the batch is refused at operation 2 (rename_vendor): ")
+        # The references are those the delete listed when it ran.
+        assert reference_paths(error) == {link}
+        assert details["references"][0]["target"] == {"vendor_id": "vendor_solo", "product_id": "prod_solo"}
+
+    # A rebind that is valid in itself is refused the same way, after the batch.
+    rebind = _op("delete_product", product_id="prod_solo", on_reference="rebind",
+                 rebind_map={link: {"product_id": "prod_acquiring"}})
+    error = refusal(*once, first=rebind)
+    assert error.details["target"]["vendor_id"] == "vendor_single"
+    assert error.details["target_when_run"] == key_when_run
+    assert ("delete_product: on_reference=rebind would leave vendor 'vendor_single' "
+            "(vendor 'vendor_solo' when the operation ran) with no product.") in error.message
+
+    # A vendor renamed before the delete ran was never known by another id.
+    renamed_first = [once[0], _op("delete_product", product_id="prod_solo", vendor_id="vendor_single",
+                                  on_reference="remove_dependents")]
+    with pytest.raises(OperationError) as info:
+        registry.run_batch(doc, renamed_first)
+    assert info.value.index == 1 and "target_when_run" not in info.value.details
+    _assert_last_product_paths(info.value, "vendor_single", "prod_solo")
+    assert "when the operation ran" not in info.value.message
+
+    # The batch that lets the vendor stand is applied under the new id.
+    ctx = registry.run_batch(doc, [delete, *once, _second_product("vendor_single", "prod_solo_two")])
+    assert [p["product_id"] for p in d.products_of(d.require_vendor(ctx.doc, "vendor_single"))] == ["prod_solo_two"]
 
 
 def test_a_single_operation_is_judged_once(default_doc, monkeypatch):

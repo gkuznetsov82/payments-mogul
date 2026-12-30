@@ -7,8 +7,11 @@ import { describe, expect, it } from "vitest";
 
 import {
   candidateText,
+  choiceAlternatives,
   choiceLabel,
+  choiceSubject,
   conditionHolds,
+  conditionHoldsFor,
   controlOf,
   isEmptyValue,
   offered,
@@ -49,6 +52,15 @@ describe("controlOf (catalog contract §1)", () => {
     ["a money mark on other forms", { anyOf: [{ type: "number" }, { type: "string" }], "x-shape": "money" }, "?"],
     ["text that may arrive as a number", TEXT, "text"],
     ["a string or an integer without the mark", { anyOf: TEXT.anyOf }, "?"],
+    // The reference compares the two forms as a whole: a string, then an
+    // integer, with nothing else on either (`_is_text`).
+    ["a text mark on the forms the other way round", { anyOf: [{ type: "integer" }, { type: "string" }], "x-shape": "text" }, "?"],
+    [
+      "a text mark on forms that say more than their type",
+      { anyOf: [{ type: "string", description: "x" }, { type: "integer" }], "x-shape": "text" },
+      "?",
+    ],
+    ["a text mark on three forms", { anyOf: [{ type: "string" }, { type: "integer" }, { type: "number" }], "x-shape": "text" }, "?"],
     ["a reference", { type: "string", "x-ref": { kind: "vendor" } }, "picker"],
     ["an enum", { type: "string", enum: ["a", "b"] }, "select"],
     ["a reference with an enum is still a picker", { type: "string", enum: ["a"], "x-ref": { kind: "vendor" } }, "picker"],
@@ -310,6 +322,28 @@ describe("conditions (catalog contract §0.2, §6)", () => {
     expect(holds(true)).toBe(true);
   });
 
+  it("is one rule, whatever the values are read from", () => {
+    const read = (values: Record<string, unknown>) => (name: string) => values[name];
+    // The bare `true` always holds; anything that is no condition does not.
+    expect(conditionHoldsFor(true, read({}))).toBe(true);
+    for (const none of [false, null, undefined, "x", 1, ["a"]]) {
+      expect(conditionHoldsFor(none, read({ a: "x" })), JSON.stringify(none)).toBe(false);
+    }
+    expect(conditionHoldsFor({ a: ["x"], b: true, c: false }, read({ a: "x", b: 0 }))).toBe(true);
+    expect(conditionHoldsFor({ a: ["x"], b: true }, read({ a: "x" }))).toBe(false);
+    expect(conditionHoldsFor({ a: "x" }, read({ a: "x" }))).toBe(false);
+    // conditionHolds is that rule over the enclosing objects.
+    for (const [condition, values] of [
+      [true, {}],
+      [{ kind: ["a"] }, { kind: "a" }],
+      [{ kind: ["a"] }, { kind: "b" }],
+      [{ other: false }, { other: [] }],
+      [{ other: 3 }, { other: 3 }],
+    ] as [unknown, Record<string, unknown>][]) {
+      expect(holds(condition, values)).toBe(conditionHoldsFor(condition, read(values)));
+    }
+  });
+
   it("looks the names up like every annotation: innermost object first, dotted names descend", () => {
     expect(holds({ "group.inner": true }, { group: { inner: 1 } })).toBe(true);
     expect(holds({ "group.inner": true }, { group: {} })).toBe(false);
@@ -338,6 +372,42 @@ describe("what the controls say", () => {
     expect(choiceLabel("", choice)).toBe("bind / remove");
     expect(choiceLabel("source", choice)).toBe("source: bind / remove");
     expect(choiceLabel("selector", choice, "role_selector")).toBe("selector selector kind");
+  });
+
+  it("tells two choices with the same alternatives apart by what the keys of each share", () => {
+    const side = (prefix: string) => ({
+      required: true,
+      options: [
+        { label: "container", keys: [`${prefix}_container_ref`] },
+        { label: "claim", keys: [`${prefix}_claim`] },
+      ],
+    });
+    const address = {
+      required: true,
+      options: [{ label: "by trigger", keys: ["trigger_id"], with: ["occurrence"] }, { label: "by position", keys: ["index"] }],
+    };
+    const all = [address, side("source"), side("destination")];
+    expect(all.map((choice) => choiceSubject(choice, all))).toEqual(["", "source", "destination"]);
+    expect(choiceAlternatives(all[1], "source")).toBe("source: container / claim");
+    expect(choiceAlternatives(all[0])).toBe("by trigger / by position");
+    expect(choiceLabel("", all[2], undefined, "destination")).toBe("destination: container / claim");
+    expect(choiceLabel("rule", all[1], undefined, "source")).toBe("rule: source: container / claim");
+    // A choice alone needs no subject, and the whole words of the keys count.
+    expect(choiceSubject(all[1], [all[1]])).toBe("");
+    const pair = (first: string, second: string) => ({
+      required: false,
+      options: [{ label: "x", keys: [first] }, { label: "y", keys: [second] }],
+    });
+    const settle = pair("settlement_claim_ref", "settlement_cash");
+    const fee = pair("fee_claim_ref", "fee_cash");
+    expect(choiceSubject(settle, [settle, fee])).toBe("settlement");
+    // Keys that share nothing: the position of the choice.
+    const one = pair("a", "b");
+    const two = pair("c", "d");
+    expect([one, two].map((choice) => choiceSubject(choice, [one, two]))).toEqual(["choice 1", "choice 2"]);
+    // In the captured catalog the two sides of a transfer are told apart.
+    const transfer = entryOf("add_asset_transfer").arguments["x-choice"] ?? [];
+    expect(transfer.map((choice) => choiceSubject(choice, transfer))).toEqual(["source", "destination"]);
   });
 
   it("shows a candidate as an id or as a role selector", () => {

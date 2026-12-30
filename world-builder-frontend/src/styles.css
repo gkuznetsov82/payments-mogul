@@ -821,7 +821,31 @@ body {
   color: var(--wb-muted);
 }
 .wb-modal .wb-modal-close { border: none; background: none; font-size: 16px; padding: 0 4px; }
-.wb-modal-body { padding: 12px; overflow: auto; font-size: 12px; }
+/* The footer of a dialog sticks to the bottom of the scrolling body, over
+   its content: what is scrolled into view (a control that takes the focus)
+   stops above it. */
+.wb-modal-body {
+  padding: 12px;
+  overflow: auto;
+  font-size: 12px;
+  scroll-padding-bottom: 60px;
+  /* The containing block of what is positioned inside (a picker's list, the
+     hidden part of a label): it scrolls with the content and does not make
+     the backdrop scroll. */
+  position: relative;
+}
+/* A dialog whose content scrolls by itself and keeps its footer under the
+   scrolling region (the operation form). */
+.wb-modal-body-fill {
+  padding: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  scroll-padding-bottom: 0;
+}
+.wb-modal:focus { outline: none; }
 .wb-modal-body h3 { margin: 0 0 6px 0; font-size: 12px; color: var(--wb-fg); }
 .wb-modal-body h4 { margin: 8px 0 4px 0; font-size: 11px; color: var(--wb-muted); text-transform: uppercase; }
 .wb-modal-actions {
@@ -958,15 +982,20 @@ body {
 .wb-field-help { margin: 0; color: var(--wb-muted); font-size: 10px; }
 .wb-field-error { margin: 0; color: var(--wb-error); font-size: 11px; }
 .wb-field-suggest { align-self: flex-start; font-size: 10px; padding: 2px 6px; color: var(--wb-muted); }
+/* The form is a column: what a refused preview said, the scrolling region
+   with the fields, then the actions. The actions are outside the scrolling
+   region, so no field is ever behind them. */
+.wb-opform { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; }
+.wb-opform-scroll { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 12px; position: relative; }
+.wb-opform-errors { flex: 0 0 auto; margin: 0; padding: 6px 12px 0 12px; }
 .wb-opform-actions {
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
-  margin-top: 12px;
-  padding: 10px 0 12px 0;
+  padding: 10px 12px 12px 12px;
   border-top: 1px solid var(--wb-border);
-  position: sticky;
-  bottom: -12px;
   background: var(--wb-panel);
 }
 .wb-opform-meta summary { cursor: pointer; }

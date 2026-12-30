@@ -37,6 +37,7 @@
 .wb-rows-foot { display: flex; align-items: center; gap: 10px; }
 .wb-rows-empty { color: var(--wb-muted); font-size: 10px; }
 .wb-row { display: flex; flex-direction: column; gap: 4px; }
+.wb-map-key { display: flex; flex-direction: column; gap: 4px; }
 .wb-map-row {
   border: 1px solid var(--wb-border);
   padding: 6px;
@@ -103,10 +104,15 @@
 
 /* What a refused preview said, and what is marked required and not given. */
 .wb-opform-refusal {
-  margin: 8px 0 0 0;
+  flex: 0 0 auto;
+  margin: 12px 12px 0 12px;
   padding: 6px 8px;
   border: 1px solid var(--wb-error);
   font-size: 11px;
+  /* A long message (the candidates of several arguments) scrolls in place
+     and leaves the fields their room. */
+  max-height: 22vh;
+  overflow: auto;
 }
 .wb-opform-refusal p { margin: 0 0 2px 0; }
 .wb-opform-warnings {

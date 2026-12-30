@@ -15,9 +15,16 @@
 // (spec 97 §Companion fixes) joins the queue at its end, so the tray stays
 // the batch the preview shows.
 //
+// A queued operation can be opened again: "edit" opens its form with the
+// arguments it was queued with, and the form writes the result back into the
+// same place of the batch. That is also where a refused batch preview goes
+// when it asks for an argument of one queued operation (a choice among
+// candidates that exist only at that point of the batch).
+//
 // PROPS
 //   operations  the queued operations, in batch order
 //   busy        disables Preview while a request runs
+//   onEdit      optional; (index) => void   open the form of one operation
 //   onRemove    (index) => void   take one operation out
 //   onClear     () => void        empty the tray
 //   onPreview   () => void        preview the queue as one batch
@@ -28,12 +35,13 @@ import { formatValue } from "../lib/editorFormat";
 export interface BatchTrayProps {
   operations: OperationCall[];
   busy?: boolean;
+  onEdit?: (index: number) => void;
   onRemove: (index: number) => void;
   onClear: () => void;
   onPreview: () => void;
 }
 
-export function BatchTray({ operations, busy = false, onRemove, onClear, onPreview }: BatchTrayProps) {
+export function BatchTray({ operations, busy = false, onEdit, onRemove, onClear, onPreview }: BatchTrayProps) {
   if (operations.length === 0) return null;
   return (
     <div
@@ -56,6 +64,18 @@ export function BatchTray({ operations, busy = false, onRemove, onClear, onPrevi
             <span className="wb-batch-op">
               {index + 1}. {call.op}
             </span>
+            {onEdit && (
+              <button
+                type="button"
+                className="wb-link-btn"
+                data-testid="batch-item-edit"
+                aria-label={`Edit ${call.op}, operation ${index + 1} of the batch`}
+                title="Open the form with the arguments queued here; the result goes back to this place"
+                onClick={() => onEdit(index)}
+              >
+                edit
+              </button>
+            )}
             <button
               type="button"
               className="wb-link-btn"

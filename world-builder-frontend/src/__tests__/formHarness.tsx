@@ -43,16 +43,6 @@ export function capturedCatalog(): Catalog {
   };
 }
 
-/** The captured catalog for a draft that holds nothing: every reference
- *  kind is there and empty, so each picker is a text field. For page flows
- *  that are not about the pickers. */
-export function capturedCatalogOfEmptyDraft(): Catalog {
-  const catalog = capturedCatalog();
-  const references: ReferenceIndex = {};
-  for (const kind of Object.keys(catalog.helpers.references ?? {})) references[kind] = [];
-  return { ...catalog, helpers: { ...catalog.helpers, references } };
-}
-
 /** `helpers.references` of the captured catalog. */
 export function capturedReferences(): ReferenceIndex {
   return copy(captured.helpers.references ?? {});

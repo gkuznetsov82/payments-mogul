@@ -38,6 +38,15 @@
 //                    labeled fields for the selection.
 //   onSelectNode     optional. (nodeId) => void. With it, a row that names a
 //                    graph node (`rows[].node_id`) is a link that selects it.
+//   catalog          optional. The operation catalog of the session
+//                    (`GET /session/{id}/operations`). A field whose value is
+//                    an object or a list is edited with the generated controls
+//                    of the argument its edit hint names (ADR-0012 decision
+//                    26: structured at every depth), and a raw JSON input is
+//                    left only for a schema marked `x-open-shape`. Without a
+//                    shape from the catalog such a field has no input here:
+//                    it is shown as it is, with a button that opens the form
+//                    of its operation.
 //
 // When the route does not answer labeled fields (404 `node_not_found`: the
 // draft has no such entity; 409 `document_unparsed`: the draft is not a YAML
@@ -51,6 +60,7 @@
 import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from "react";
 
 import type {
+  Catalog,
   EditorMode,
   InspectAction,
   InspectField,
@@ -69,10 +79,12 @@ import type { DetailsTarget } from "./DetailsPane";
 import {
   FieldInput,
   FieldValue,
+  fieldContext,
   fieldText,
   humanize,
   inferType,
   initialDraft,
+  inputKind,
   readDraft,
   type DraftReading,
   type FieldDraft,
@@ -87,6 +99,7 @@ export interface EntityPanelProps {
   onOpenOperation: (op: string, args?: Record<string, unknown>) => void;
   target?: DetailsTarget;
   onSelectNode?: (nodeId: string) => void;
+  catalog?: Catalog | null;
 }
 
 // ------------------------------------------------------------------ wording
@@ -194,7 +207,11 @@ export interface FormReading {
  * old one, so changing both halves of such a pair sends both new values in
  * one operation.
  */
-export function readForm(payload: InspectPayload, drafts: Record<string, FieldDraft>): FormReading {
+export function readForm(
+  payload: InspectPayload,
+  drafts: Record<string, FieldDraft>,
+  catalog?: Catalog | null,
+): FormReading {
   const slots = slotsOf(payload);
   // scope + operation -> the arguments its fields edit.
   const edited = new Map<string, Set<string>>();
@@ -218,7 +235,7 @@ export function readForm(payload: InspectPayload, drafts: Record<string, FieldDr
   let invalid = 0;
   for (const { uid, scope, field } of slots) {
     if (!field.edit) continue;
-    const reading = readDraft(field, drafts[uid]);
+    const reading = readDraft(field, drafts[uid], fieldContext(field, catalog));
     readings[uid] = reading;
     if (reading.state === "invalid") invalid += 1;
     if (reading.state !== "changed") continue;
@@ -373,6 +390,7 @@ export function EntityPanel({
   onOpenOperation,
   target,
   onSelectNode,
+  catalog = null,
 }: EntityPanelProps) {
   const sessionId = session?.session_id ?? null;
   const revision = session?.revision ?? null;
@@ -451,8 +469,8 @@ export function EntityPanel({
   const payload = fetched ?? fallback;
   const editing = mode === "edit" && fetched !== null;
   const form = useMemo(
-    () => (fetched ? readForm(fetched, drafts) : null),
-    [fetched, drafts],
+    () => (fetched ? readForm(fetched, drafts, catalog) : null),
+    [fetched, drafts, catalog],
   );
   const formId = useId();
 
@@ -501,14 +519,26 @@ export function EntityPanel({
     const changed = reading?.state === "changed";
     const invalid = reading?.state === "invalid";
     const inputId = `${formId}-${uid}`;
+    const context = editable ? fieldContext(field, catalog) : null;
+    const kind = editable ? inputKind(field, context) : null;
+    // The generated controls and the read-only value with its button are
+    // blocks of several controls: no single input for the label to point at.
+    const block = kind === "structured" || kind === "form";
     const classes = [
       "wb-entity-field",
       editable ? "wb-entity-field-editable" : "",
+      kind === "structured" ? "wb-entity-field-structured" : "",
       changed ? "wb-entity-field-changed" : "",
       invalid ? "wb-entity-field-invalid" : "",
     ]
       .filter(Boolean)
       .join(" ");
+    const changedMark = changed && (
+      <span className="wb-entity-changed-mark" title="Changed; not previewed yet">
+        {" "}
+        ●
+      </span>
+    );
     return (
       <div
         key={uid}
@@ -519,8 +549,9 @@ export function EntityPanel({
         data-path={field.path || undefined}
         data-editable={editable ? "true" : "false"}
         data-changed={changed ? "true" : "false"}
+        data-input={kind ?? undefined}
       >
-        {editable ? (
+        {editable && !block ? (
           <label
             className="wb-entity-field-label"
             data-testid="entity-field-label"
@@ -528,13 +559,17 @@ export function EntityPanel({
             title={field.help ?? field.path ?? undefined}
           >
             {field.label}
-            {changed && (
-              <span className="wb-entity-changed-mark" title="Changed; not previewed yet">
-                {" "}
-                ●
-              </span>
-            )}
+            {changedMark}
           </label>
+        ) : editable ? (
+          <span
+            className="wb-entity-field-label"
+            data-testid="entity-field-label"
+            title={field.help ?? field.path ?? undefined}
+          >
+            {field.label}
+            {changedMark}
+          </span>
         ) : (
           <span
             className="wb-entity-field-label"
@@ -550,8 +585,15 @@ export function EntityPanel({
               <FieldInput
                 field={field}
                 inputId={inputId}
-                draft={drafts[uid] ?? initialDraft(field)}
+                context={context}
+                errors={reading?.state === "invalid" ? reading.errors : undefined}
+                draft={drafts[uid] ?? initialDraft(field, context)}
                 onChange={(draft) => setDrafts((prev) => ({ ...prev, [uid]: draft }))}
+                onOpenForm={() => {
+                  if (!field.edit) return;
+                  const held = field.value === null || field.value === undefined ? {} : { [field.edit.arg]: field.value };
+                  onOpenOperation(field.edit.op, { ...(field.edit.args ?? {}), ...held });
+                }}
               />
               {changed && (
                 <span className="wb-entity-was" data-testid="entity-field-was">

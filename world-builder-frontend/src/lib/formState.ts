@@ -15,7 +15,9 @@
 
 import {
   anyOfMarks,
+  choiceSubject,
   choicesOf,
+  conditionHoldsFor,
   controlOf,
   isEmptyValue,
   isFlagOption,
@@ -319,11 +321,19 @@ export function mapFrame(schema: ArgumentSchema, state: MapState): RuntimeFrame 
 /** The rows of a map as the form shows them: the row of each fixed key that
  *  is shown, and the authored rows with the path segment of each. A second
  *  row under one key is an authored row of its own, so it can be seen and
- *  removed. */
+ *  removed.
+ *
+ *  `typing` is the id of the row whose key the author is typing: it stays an
+ *  authored row whatever its key reads at the moment, so a key that begins
+ *  with the name of a fixed key (`default_dining`) can be typed. The row
+ *  becomes the fixed row when the key input is left with exactly that name.
+ *  What the form sends is read without it: a row under a fixed key's name is
+ *  that key's value. */
 export function mapRows(
   schema: ArgumentSchema,
   state: MapState,
   frames: RuntimeFrame[],
+  typing: number | null = null,
 ): { fixed: string[]; fixedRows: Record<string, MapRowState>; authored: MapRowState[]; segments: string[] } {
   const fixed = activeFixedKeys(schema, frames);
   const fixedRows: Record<string, MapRowState> = {};
@@ -332,7 +342,7 @@ export function mapRows(
   const seen = new Set<string>();
   for (const row of state.rows) {
     const key = rowKey(row);
-    if (fixed.includes(key) && !(key in fixedRows)) {
+    if (fixed.includes(key) && !(key in fixedRows) && row.id !== typing) {
       fixedRows[key] = row;
       continue;
     }
@@ -411,24 +421,14 @@ export function isActive(frames: RuntimeFrame[], key: string): boolean {
   return when === undefined || holds(when, frames);
 }
 
-/** Whether a condition of `x-when` / `x-required` holds: every named
- *  argument holds one of the listed values (`true`: any value; `false`:
- *  none). An argument with no value yet does not satisfy a list. */
-export function holds(condition: ConditionMark, frames: RuntimeFrame[]): boolean {
-  if (!isObject(condition)) return false;
-  for (const [name, want] of Object.entries(condition)) {
-    const value = lookup(frames, name);
-    if (want === true) {
-      if (isEmptyValue(value)) return false;
-    } else if (want === false) {
-      if (!isEmptyValue(value)) return false;
-    } else if (Array.isArray(want)) {
-      if (isEmptyValue(value) || !want.includes(value)) return false;
-    } else {
-      return false;
-    }
-  }
-  return true;
+/** Whether a condition of `x-when` / `x-required` / `when` holds for what is
+ *  typed: the bare `true` always holds; otherwise every named argument holds
+ *  one of the listed values (`true`: any value; `false`: none). An argument
+ *  with no value yet, or one that is not shown, does not satisfy a list. The
+ *  rule itself is `conditionHoldsFor` of lib/catalogSchema.ts, the same one
+ *  that reads plain values. */
+export function holds(condition: ConditionMark | boolean, frames: RuntimeFrame[]): boolean {
+  return conditionHoldsFor(condition, (name) => lookup(frames, name));
 }
 
 /** Whether `x-required` marks the field required here. */
@@ -527,6 +527,70 @@ export function vendorPairs(properties: SchemaFrame): Record<string, string> {
     out[of] = key;
   }
   return out;
+}
+
+/** The picker an argument goes with: the key of a choice alternative that
+ *  lists the argument in `with` and is itself a picker (a rule addressed by
+ *  its trigger, with which of the rules that share it). */
+export function accompaniedPicker(schema: ObjectSchema, key: string): string | null {
+  const properties = schema.properties ?? {};
+  for (const choice of choicesOf(schema)) {
+    for (const option of choice.options) {
+      if (!(option.with ?? []).includes(key)) continue;
+      const owner = option.keys.find((k) => k !== key && controlOf(properties[k]) === "picker");
+      if (owner !== undefined) return owner;
+    }
+  }
+  return null;
+}
+
+/** The maps of an object that give a new id to each entry their key picker
+ *  selects (a copy of each product of one vendor): map key -> the mark of
+ *  its key picker. Such a map holds one row per selected entry. */
+export function coveringMaps(properties: SchemaFrame): Record<string, RefMark> {
+  const out: Record<string, RefMark> = {};
+  for (const [key, schema] of Object.entries(properties)) {
+    if (controlOf(schema) !== "map") continue;
+    const mark = schema.propertyNames?.["x-ref"];
+    const each = schema.additionalProperties;
+    if (!mark || "keys_of" in mark || Object.keys(scopesOf(mark)).length === 0) continue;
+    if (!isObject(each) || typeof each["x-new-id"] !== "string") continue;
+    out[key] = mark;
+  }
+  return out;
+}
+
+/** Whether nothing is typed in a state. */
+function untyped(state: FieldState): boolean {
+  switch (state.kind) {
+    case "text":
+      return state.text.trim() === "";
+    case "money":
+      return state.amount.trim() === "" && state.currency.trim() === "";
+    case "multi":
+      return state.selected.length === 0;
+    case "rows":
+      return state.rows.length === 0 && !state.empty;
+    case "map":
+      return state.rows.length === 0;
+    case "group":
+      return !state.present || Object.values(state.fields).every(untyped);
+    default:
+      return !given(state.value);
+  }
+}
+
+/** The map with one row per id of `ids`: a row for each id that has none is
+ *  added, with its value still to type, and a row with no value whose key is
+ *  not among the ids is dropped. A row the author typed a value in stays,
+ *  whatever its key. The same state when nothing changes. */
+export function coverMap(schema: ArgumentSchema, state: MapState, ids: string[]): MapState {
+  const wanted = new Set(ids);
+  const rows = state.rows.filter((row) => wanted.has(rowKey(row)) || !untyped(row.value));
+  const held = new Set(rows.map(rowKey));
+  const added = ids.filter((id, i) => !held.has(id) && ids.indexOf(id) === i).map((id) => newMapRow(schema, id));
+  if (added.length === 0 && rows.length === state.rows.length) return state;
+  return { ...state, rows: [...rows, ...added] };
 }
 
 // -------------------------------------------------------------------- paths
@@ -667,10 +731,11 @@ export function readGroup(
 
   choices.forEach((choice, i) => {
     if (choice.required && !chosen[i]) {
+      const subject = choiceSubject(choice, choices);
       report.warnings.push({
         path,
         kind: "choice",
-        text: `choose one of: ${choice.options.map((o) => o.label).join(", ")}`,
+        text: `${subject === "" ? "" : `${subject}: `}choose one of: ${choice.options.map((o) => o.label).join(", ")}`,
       });
     }
   });

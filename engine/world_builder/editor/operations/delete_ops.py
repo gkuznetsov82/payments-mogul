@@ -53,6 +53,20 @@ other operations the batch runner tries each path in the batch
 add the product that lets the vendor stand, or fail once a cascade has
 removed what it addresses.
 
+The last-product refusal is raised after the batch, by a check the delete
+defers. When several deletes of the batch each removed the last product the
+vendor had at that moment, the one that answers is the last of them: an
+earlier one was followed by an operation that added a product, which is what
+the rule asks of it. So the refusal names the operation that left the vendor
+empty, and `cascade` is judged for that operation.
+
+A later operation of the batch may have renamed the vendor by then.
+The refusal then names the vendor by the id it has at the end of the batch
+(`details.target`, `details.vendor_id`, `details.also_deletes`), keeps the
+key the delete ran with in `details.target_when_run`, and its text gives
+both ids. The ids come from the batch's rename record (`ctx.ids`).
+`details.references` stay as the delete listed them when it ran.
+
 `delete_pop` offers no `rebind`: the opening row of a Pop's claim follows
 from that Pop's own funds. A call that asks for it is refused with
 `rebind_not_offered`.
@@ -85,7 +99,7 @@ from engine.world_builder.editor import references as refs
 from engine.world_builder.editor.errors import OperationError, PathTrial
 from engine.world_builder.editor.registry import (
     ON_REFERENCE, STRING, FinalIds, OpContext, any_of, argument_guard, described, mapping_of,
-    operation, ref, when,
+    operation, ref, required_when, when,
 )
 
 #: The class a channel link names (spec 50 `E_CHANNEL_LINK_CLASS_INVALID`).
@@ -103,6 +117,22 @@ _NOUNS = {
 
 
 # ------------------------------------------------------------- guided delete
+
+
+class _PathQuestion(OperationError):
+    """A refusal that asks the author to choose a path. `head` is what it
+    says before the paths; `tell` writes the message from `head` and from
+    the paths `details` holds at that moment."""
+
+    def __init__(self, reason: str, head: str, details: dict[str, Any]) -> None:
+        super().__init__(reason, head, details=details)
+        self.head = head
+        self.tell()
+
+    def tell(self) -> None:
+        details = self.details
+        self.retell(self.head + _how_to_go_on(
+            details["choices"], details["unavailable"], details["also_deletes"]))
 
 
 @dataclass
@@ -210,14 +240,14 @@ class _Plan:
                 for item in trial.items if item.cascaded and item.listed]
 
     def refusal(self, listed: list[refs.Reference], message: str, *,
-                remaining: Optional[list[refs.Reference]] = None) -> OperationError:
+                remaining: Optional[list[refs.Reference]] = None) -> _PathQuestion:
         """A `references_remain` refusal that lists `listed`. The paths are
         judged on every remaining reference (`remaining`, default `listed`)."""
         return self.question("references_remain", message, listed, remaining=remaining)
 
     def question(self, reason: str, head: str, listed: list[refs.Reference], *,
                  remaining: Optional[list[refs.Reference]] = None,
-                 otherwise: Optional[OperationError] = None, **extra: Any) -> OperationError:
+                 otherwise: Optional[OperationError] = None, **extra: Any) -> _PathQuestion:
         """A refusal that asks the author to choose a path: `head`, then the
         paths that can be used, why the others cannot, and what a cascade
         deletes beyond the entity. Built before the delete changes anything.
@@ -228,16 +258,14 @@ class _Plan:
         remaining = listed if remaining is None else remaining
         choices, unavailable = self.paths(remaining)
         also_deletes = self.cascade_also_deletes()
-        error = OperationError(
-            reason, head + _how_to_go_on(choices, unavailable, also_deletes),
-            details={
-                "target": {"kind": self.primary.kind, **self.primary.key},
-                "references": [r.to_dict() for r in listed],
-                "choices": choices,
-                "unavailable": unavailable,
-                "also_deletes": also_deletes,
-                **extra,
-            })
+        error = _PathQuestion(reason, head, {
+            "target": {"kind": self.primary.kind, **self.primary.key},
+            "references": [r.to_dict() for r in listed],
+            "choices": choices,
+            "unavailable": unavailable,
+            "also_deletes": also_deletes,
+            **extra,
+        })
         # On a last product the paths are refused for the vendor's sake. What
         # the references allow is kept for a batch that lets the vendor stand.
         last_product = self.last_product_vendor() is not None
@@ -260,8 +288,7 @@ class _Plan:
                     usable = [p for p in details["choices"] if p != "cancel"] + ["rebind"]
                     details["unavailable"] = {p: reasons[p] for p in _PATHS if p in reasons}
                     details["choices"] = ["cancel"] + [p for p in _PATHS if p in usable and p not in reasons]
-            error.retell(head + _how_to_go_on(
-                details["choices"], details["unavailable"], details["also_deletes"]))
+            error.tell()
             return None
 
         error.in_batch = in_batch
@@ -659,10 +686,22 @@ def _name_rebound_amount(ctx: OpContext, ref: refs.Reference) -> None:
     ctx.money_fact_by(container)
 
 
-def _last_product_reason(product_id: Any, vendor_id: Any) -> str:
-    return (f"'{product_id}' is the last product of vendor '{vendor_id}' and a vendor keeps at "
-            "least one product, so this path is refused unless the same batch adds another "
-            "product to the vendor or deletes the vendor")
+def _vendor_named(vendor_id: Any, when_run: Any = None) -> str:
+    """A vendor by its id; by both ids when a later operation of the batch
+    renamed it after the delete ran (`when_run`: the id the delete ran with)."""
+    if when_run is None or when_run == vendor_id:
+        return f"vendor '{vendor_id}'"
+    return f"vendor '{vendor_id}' (vendor '{when_run}' when the operation ran)"
+
+
+def _last_product_reason(product_id: Any, vendor_id: Any, when_run: Any = None) -> str:
+    return (f"'{product_id}' is the last product of {_vendor_named(vendor_id, when_run)} and a "
+            "vendor keeps at least one product, so this path is refused unless the same batch "
+            "adds another product to the vendor or deletes the vendor")
+
+
+def _no_product_head(op: str, mode: str, vendor_id: Any, when_run: Any = None) -> str:
+    return f"{op}: on_reference={mode} would leave {_vendor_named(vendor_id, when_run)} with no product."
 
 
 def _how_to_go_on(choices: list[str], unavailable: dict[str, str],
@@ -734,15 +773,58 @@ def _guided_delete(ctx: OpContext, op: str, kind: str, key: dict[str, Any], args
 
 
 def _leaves_no_product(plan: _Plan, mode: str, remaining: list[refs.Reference], *,
-                       otherwise: Optional[OperationError] = None) -> OperationError:
+                       otherwise: Optional[OperationError] = None) -> _PathQuestion:
     """The refusal of a path other than `cascade` on a vendor's last product."""
     vendor_id, product_id = plan.primary.key["vendor_id"], plan.primary.own_id
     return plan.question(
-        "would_leave_vendor_without_product",
-        f"{plan.op}: on_reference={mode} would leave vendor '{vendor_id}' with no product.",
+        "would_leave_vendor_without_product", _no_product_head(plan.op, mode, vendor_id),
         remaining, otherwise=otherwise,
         vendor_id=vendor_id, product_id=product_id,
         companion="create_product | delete_vendor", codes=["E_WORLD_MISSING_VENDOR"])
+
+
+def _key_at_end(ids: FinalIds, kind: str, key: dict[str, Any]) -> dict[str, Any]:
+    """The key of an entity with the ids of the end of the batch."""
+    fields = refs.ID_FIELDS[kind]
+    if len(fields) == 1:
+        return {fields[0]: ids.of(kind, key[fields[0]])}
+    parent_id, own_id = ids.pair(kind, key[fields[1]], key[fields[0]])
+    return {fields[0]: parent_id, fields[1]: own_id}
+
+
+def _named_at_end_of_batch(refused: _PathQuestion, plan: _Plan, mode: str, ids: FinalIds) -> _PathQuestion:
+    """The last-product refusal as it is raised after the batch.
+
+    The delete built it with the ids it ran with. Where a later operation of
+    the batch renamed the vendor, `details.target` and `details.vendor_id`
+    name it by the id it has now, `details.target_when_run` keeps the key the
+    delete ran with, and the message and the last-product reason give both
+    ids. `details.also_deletes` names each entity by its id of now. The
+    deleted product keeps its id: nothing can rename it. `details.references`
+    stay as the delete listed them: what they were when it ran.
+    """
+    details = refused.details
+    details["also_deletes"] = [
+        {"kind": entry["kind"], **_key_at_end(ids, entry["kind"], entry)}
+        for entry in details["also_deletes"]]
+    when_run, product_id = plan.primary.key["vendor_id"], plan.primary.own_id
+    vendor_id = ids.of("vendor", when_run)
+    if vendor_id != when_run:
+        said = _last_product_reason(product_id, when_run)
+        says = _last_product_reason(product_id, vendor_id, when_run)
+        details["unavailable"] = {
+            path: says if why == said else why for path, why in details["unavailable"].items()}
+        details["target_when_run"] = dict(details["target"])
+        details["target"] = {**details["target"], "vendor_id": vendor_id}
+        details["vendor_id"] = vendor_id
+        refused.head = _no_product_head(plan.op, mode, vendor_id, when_run)
+    refused.tell()
+    return refused
+
+
+#: Key of `OpContext.kept`: per vendor mapping of the working document, the
+#: last-product refusal of the delete that answers for it.
+_ANSWERS_FOR_VENDOR = "delete_product: the delete that answers for a vendor's last product"
 
 
 def _keep_a_product(ctx: OpContext, plan: _Plan, mode: str, remaining: list[refs.Reference]) -> bool:
@@ -756,11 +838,17 @@ def _keep_a_product(ctx: OpContext, plan: _Plan, mode: str, remaining: list[refs
     # Built now: the refusal lists the references and the cascade as they
     # are before the delete changes the document.
     refused = _leaves_no_product(plan, mode, remaining)
+    # The last delete that found the vendor at its last product answers for
+    # it. A product was added between an earlier such delete and this one.
+    answers = ctx.kept.setdefault(_ANSWERS_FOR_VENDOR, {})
+    answers[id(vendor)] = (vendor, refused)
 
     def vendor_keeps_a_product(doc: dict[str, Any]) -> None:
+        if answers[id(vendor)][1] is not refused:
+            return
         if not any(v is vendor for v in d.vendors(doc)) or d.rows(vendor, "products"):
             return
-        raise refused
+        raise _named_at_end_of_batch(refused, plan, mode, ctx.ids)
 
     ctx.defer(vendor_keeps_a_product)
     return True
@@ -791,7 +879,7 @@ def _rebind_map(what: str, fields: dict[str, dict[str, Any]], *, required: tuple
             group["x-any-of"] = [copy.deepcopy(one_of)]
         return group
 
-    return when(
+    return when(required_when(
         mapping_of(
             target(f"The new target of that reference: {what}"),
             ("For on_reference=rebind: the new target of each remaining reference, by the path "
@@ -801,7 +889,7 @@ def _rebind_map(what: str, fields: dict[str, dict[str, Any]], *, required: tuple
             fixed={"*": target(
                 f"The new target of every reference the map does not name by its path: {what}")},
         ),
-        on_reference="rebind")
+        on_reference="rebind"), on_reference="rebind")
 
 
 # ------------------------------------------------------ calendars and regions

@@ -22,8 +22,10 @@ Terms (spec 97):
   reverse postings; roots, channel message ids, fee ids and settlement demand
   ids of any profile are left out.
 
-`World` is the index the kits read candidates from. `route_mismatches(before,
-after)` is what a preview reports after a batch. No function here raises on a
+`World` is the index the kits read candidates from, and the pickers of the
+kits' ids what they offer (`posting_direction`, `money_moving_deliveries`,
+published by `catalog_refs`). `route_mismatches(before, after)` is what a
+preview reports after a batch. No function here raises on a
 malformed draft, and none changes the document.
 """
 
@@ -44,6 +46,9 @@ from engine.pipeline.postings import CUSTOMER_FUNDS_LEDGER_REF
 from engine.pipeline.role_resolver import CTX_INSTRUMENT, CTX_ORIGIN, CTX_UPSTREAM
 
 Key = tuple[str, str]  # (vendor_id, product_id)
+#: One destination leg, as a profile authors it: (pipeline_profile_id,
+#: incoming intent id, destination role, outgoing intent id).
+Delivery = tuple[Optional[str], str, Optional[str], str]
 
 PURCHASE, REFUND = "purchase", "refund"
 DIRECTIONS = (PURCHASE, REFUND)
@@ -271,23 +276,30 @@ class World:
             self._contract_ids = ids
         return self._contract_ids
 
+    def posting_direction(self, rule: Any) -> Optional[str]:
+        """`PURCHASE` when a posting rule is one of an issuer profile's
+        purchase postings (`customer_funds` to `settlement_funds`), `REFUND`
+        when it is the reverse, else None. A rule triggered by a root, a
+        channel message id, a fee or a settlement demand of any profile is
+        neither."""
+        rule = _mapping(rule)
+        trigger_id = _text(rule.get("trigger_id"))
+        if trigger_id is None or trigger_id in RESERVED_INTENT_IDS or trigger_id in self.contract_ids():
+            return None
+        ends = (rule.get("source_ledger_ref"), rule.get("destination_ledger_ref"))
+        if ends == (CUSTOMER_FUNDS_LEDGER_REF, SETTLEMENT_FUNDS_LEDGER_REF):
+            return PURCHASE
+        if ends == (SETTLEMENT_FUNDS_LEDGER_REF, CUSTOMER_FUNDS_LEDGER_REF):
+            return REFUND
+        return None
+
     def posted_ids(self, profile: Any) -> dict[str, list[str]]:
         """The purchase ids and the refund ids of an issuer profile."""
-        left_out = set(RESERVED_INTENT_IDS) | self.contract_ids()
         found: dict[str, list[str]] = {PURCHASE: [], REFUND: []}
         for rule in _dicts(_mapping(profile).get("posting_rules")):
-            trigger_id = _text(rule.get("trigger_id"))
-            if trigger_id is None or trigger_id in left_out:
-                continue
-            ends = (rule.get("source_ledger_ref"), rule.get("destination_ledger_ref"))
-            if ends == (CUSTOMER_FUNDS_LEDGER_REF, SETTLEMENT_FUNDS_LEDGER_REF):
-                direction = PURCHASE
-            elif ends == (SETTLEMENT_FUNDS_LEDGER_REF, CUSTOMER_FUNDS_LEDGER_REF):
-                direction = REFUND
-            else:
-                continue
-            if trigger_id not in found[direction]:
-                found[direction].append(trigger_id)
+            direction = self.posting_direction(rule)
+            if direction is not None and rule["trigger_id"] not in found[direction]:
+                found[direction].append(rule["trigger_id"])
         return found
 
     def posted_by(self, instrument: Key) -> dict[str, list[str]]:
@@ -398,6 +410,26 @@ class World:
             for instrument in self.accepted_instruments(channel):
                 out.extend(self.route(channel, instrument, message) for message in messages)
         return out
+
+    def money_moving_deliveries(self) -> dict[Delivery, list[str]]:
+        """The destination legs over which a money-moving message of a route
+        is handed to the route's instrument, each with the directions
+        (`PURCHASE`, `REFUND`) it is handed over for.
+
+        A leg is named as a profile authors it: the profile the forwarding
+        product binds, the incoming intent id, the destination role and the
+        outgoing intent id. The outgoing id is the id the instrument receives
+        the purchase or the refund under."""
+        found: dict[Delivery, list[str]] = {}
+        for route in self.routes(money_moving_only=True):
+            for vendor_id, product_id, incoming, role, outgoing, *target in route.walk.legs:
+                if tuple(target) != route.instrument or outgoing is None:
+                    continue
+                profile_id = _text(self.products[(vendor_id, product_id)].get("pipeline_profile_id"))
+                directions = found.setdefault((profile_id, incoming, role, outgoing), [])
+                if route.message.direction not in directions:
+                    directions.append(route.message.direction)
+        return found
 
 
 # ------------------------------------------------------------------ mismatches

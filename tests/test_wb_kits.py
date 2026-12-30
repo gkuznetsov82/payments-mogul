@@ -21,7 +21,11 @@ A kit is a named batch of primitive operations. These tests hold that:
   27): every money fact a kit always requires is marked and refused by name
   when omitted, a fact required only sometimes carries its case, every id a
   kit reads from the draft is marked, and every argument has a control at
-  every depth;
+  every depth; the destination of a channel or a path sink is a choice that
+  marks the selector a bound role needs; the pickers of a purchase or refund
+  id offer the ids of their own direction;
+- a value a kit reads from the draft is noted with where it was read: the
+  route, the product or the profile;
 - the scheme's container opening is named once, and the `Refund settlement`
   fact says what the engine does on a net-refund day.
 
@@ -43,6 +47,7 @@ import pytest
 from engine.config import models
 from engine.config.loader import load_config_from_string
 from engine.simulation.engine import SimulationEngine
+from engine.world_builder.editor import catalog_refs
 from engine.world_builder.editor import document as d
 from engine.world_builder.editor import registry
 from engine.world_builder.editor import routes
@@ -414,6 +419,43 @@ def test_the_receipt_opening_of_a_path_sink_is_shown_and_required_with_a_fee_onl
     doc, kit_op = staged("kit_path_sink")
     error = refused(doc, without(kit_op, "fee"))
     assert error.reason == "invalid_argument" and error.details["argument"] == "receipt_opening_amount"
+
+
+@pytest.mark.parametrize("kit", ["kit_channel", "kit_path_sink"])
+def test_the_destination_selector_is_marked_by_the_alternative_that_needs_it(kit):
+    """A new channel or path sink forwards to a role it binds, which needs
+    `destination_selector`, or to a context reference, which takes none. The
+    catalog says so as a required choice among the two, so a form marks the
+    selector before submit (spec 97 §Editor UI). Each alternative is what the
+    kit takes, and what an alternative leaves out is what the kit refuses."""
+    arguments = registry.get_spec(kit).input_schema()
+    assert arguments["x-choice"] == [{"required": True, "options": [
+        {"label": "bound role", "keys": ["destination_selector"], "with": ["destination_role"]},
+        {"label": "context reference", "keys": ["destination_role"]}]}]
+    by_label = {option["label"]: option for option in arguments["x-choice"][0]["options"]}
+    # The role is given either way; the selector is asked for by its alternative only.
+    assert "destination_role" in arguments["required"]
+    assert "destination_selector" not in arguments["required"]
+    assert "x-required" not in arguments["properties"]["destination_selector"]
+
+    doc, kit_op = staged(kit)
+    given = {"destination_role": "next_hop", "destination_selector": {"product_id": CARD}}
+    bound = by_label["bound role"]
+    assert set(bound["keys"] + bound["with"]) == set(given)
+    # The bound role with its selector is taken, and bound.
+    taken = run(doc, without(kit_op, **given))
+    assert product(taken.doc, kit_op["args"]["product_id"])["pipeline_role_bindings"]["entity_roles"][
+        "next_hop"] == {"product_id": CARD}
+    # Without the key of the alternative, the kit refuses and names it.
+    error = refused(doc, without(kit_op, destination_role="next_hop"))
+    assert error.reason == "missing_argument" and error.details["missing"] == bound["keys"]
+
+    context = by_label["context reference"]
+    assert context["keys"] == ["destination_role"] and "with" not in context
+    run(doc, without(kit_op, destination_role="ctx.instrument"))
+    # A key the alternative does not have is refused beside a context reference.
+    error = refused(doc, without(kit_op, **{**given, "destination_role": "ctx.instrument"}))
+    assert error.reason == "invalid_argument" and error.details["argument"] == "destination_selector"
 
 
 # The ids a kit reads from the draft when they are omitted.
@@ -1691,6 +1733,26 @@ def read_notes(source: Any) -> dict[str, Any]:
     return {note["field"]: note["value"] for note in notes if note["kind"] == "read_from_document"}
 
 
+def read_from(source: Any) -> dict[str, str]:
+    """Argument -> where the kit says it read the value. The text is the
+    note's `source`, and the note's message says the same to the author."""
+    notes = source.notes if isinstance(source, registry.OpContext) else source["notes"]
+    found: dict[str, str] = {}
+    for note in notes:
+        if note["kind"] != "read_from_document":
+            continue
+        assert isinstance(note["source"], str) and note["source"].strip(), note
+        assert note["source"] in note["message"] and note["field"] in note["message"], note
+        assert repr(note["value"]) in note["message"], note
+        found[note["field"]] = note["source"]
+    return found
+
+
+def assert_read_from(source: Any, argument: str, *words: str) -> None:
+    where = read_from(source)[argument]
+    assert all(word in where for word in words), (argument, where, words)
+
+
 async def run_export(session, ticks: int) -> tuple[SimulationEngine, list[dict]]:
     """Export the session's world, load it with the simulation loader and run
     it. The engine is the shipped one."""
@@ -1746,6 +1808,16 @@ async def test_criterion_21_a_new_issuer_fits_the_shipped_routes_and_its_balance
     for role in ("scheme_access_product", "processor_services_product"):
         assert roles[role] == alpha_roles[role]
         assert read_notes(body)[f"instrument_roles.{role}"] == alpha_roles[role]
+        # "... and the preview says so": the channel whose routes read the
+        # role, the reference they read it through, and that one selector was found.
+        assert_read_from(body, f"instrument_roles.{role}", f"channel(s) '{D_CHANNEL}'", f"role '{role}'",
+                         f"ctx.instrument.{role}", "this one selector")
+    # "One distinct candidate is used, and the preview says where it was
+    # read": the message and the channel of the route that delivers the id.
+    assert_read_from(body, "spend_intent_id", "Spend-Clearing", f"channel '{D_CHANNEL}'",
+                     "reaches the new instrument")
+    assert_read_from(body, "refund_intent_id", "Return-Clearing", f"channel '{D_CHANNEL}'",
+                     "reaches the new instrument")
     # A role no route reads is not copied.
     assert "cardholder_counterparty" not in roles
     # So the shipped channel reaches the new card, under ids it posts on.
@@ -1824,6 +1896,12 @@ def test_an_issuer_made_before_any_route_takes_the_ids_of_the_other_issuer_profi
     ctx = run(doc, second)
     assert read_notes(ctx) == {"names.withdraw_payout_intent_id": "Withdraw-Payout",
                                "spend_intent_id": "Card-Purchase", "refund_intent_id": "Card-Refund"}
+    # The note names the profile and the instrument the id was read from.
+    assert_read_from(ctx, "spend_intent_id", f"profile '{CARD_PROFILE}'", f"instrument '{CARD}'",
+                     "posts a purchase")
+    assert_read_from(ctx, "refund_intent_id", f"profile '{CARD_PROFILE}'", f"instrument '{CARD}'",
+                     "posts a refund")
+    assert_read_from(ctx, "names.withdraw_payout_intent_id", f"the profile of rail product '{RAIL}'")
     assert routes.World(ctx.doc).posted_by(("v_finch", "p_finch_card")) == {
         "purchase": ["Card-Purchase"], "refund": ["Card-Refund"]}
 
@@ -1865,6 +1943,34 @@ D22_READ: dict[str, dict[str, str]] = {
         "instrument_intents.refund_authorization": D_REFUND_AUTH},
 }
 
+# Where each of those is read: what the note of the preview must name.
+_POSTED_BY_BOTH_CARDS = (f"profile '{D_ISSUER_PROFILE}'", f"instrument '{D_ALPHA}'", f"instrument '{D_BETA}'")
+_DELIVERED_TO_BOTH_CARDS = (f"channel '{D_CHANNEL}'", f"instrument '{D_ALPHA}'", f"instrument '{D_BETA}'")
+D22_READ_FROM: dict[str, dict[str, tuple[str, ...]]] = {
+    "channel_to_instrument": {
+        "outgoing_intent_ids.Spend-Clearing": (*_POSTED_BY_BOTH_CARDS, "posts a purchase"),
+        "outgoing_intent_ids.Return-Clearing": (*_POSTED_BY_BOTH_CARDS, "posts a refund"),
+        "outgoing_intent_ids.Spend-Authorization": ("Spend-Authorization", *_DELIVERED_TO_BOTH_CARDS),
+        "outgoing_intent_ids.Return-Authorization": ("Return-Authorization", *_DELIVERED_TO_BOTH_CARDS)},
+    # A single-message purchase is read from the money-moving purchase of the
+    # shipped dual-message channel: its clearing.
+    "channel_to_the_existing_acquirer": {
+        "outgoing_intent_ids.Spend": ("Spend-Clearing", f"channel '{D_CHANNEL}'", f"product '{D_ACQUIRER}'"),
+        "outgoing_intent_ids.Return": ("Return-Clearing", f"channel '{D_CHANNEL}'", f"product '{D_ACQUIRER}'")},
+    "four_party_card_path": {
+        "instrument_intents.spend": (*_POSTED_BY_BOTH_CARDS, "posts a purchase"),
+        "instrument_intents.refund": (*_POSTED_BY_BOTH_CARDS, "posts a refund"),
+        "instrument_intents.spend_authorization": ("Spend-Authorization", *_DELIVERED_TO_BOTH_CARDS),
+        "instrument_intents.refund_authorization": ("Return-Authorization", *_DELIVERED_TO_BOTH_CARDS)},
+}
+
+
+def test_the_four_party_path_with_a_named_profile_says_it_read_the_ids_from_that_profile(default_doc):
+    ctx = run(default_doc, D_FOUR_PARTY_OP)
+    assert read_notes(ctx)["instrument_intents.spend"] == D_PURCHASE
+    assert read_from(ctx)["instrument_intents.spend"] == f"profile '{D_ISSUER_PROFILE}' posts a purchase on it"
+    assert read_from(ctx)["instrument_intents.refund"] == f"profile '{D_ISSUER_PROFILE}' posts a refund on it"
+
 
 @pytest.mark.parametrize("case", sorted(D22_KITS))
 async def test_criterion_22_a_new_channel_delivers_under_the_ids_the_shipped_issuer_posts_on(case):
@@ -1872,6 +1978,10 @@ async def test_criterion_22_a_new_channel_delivers_under_the_ids_the_shipped_iss
     session = default_session()
     body = confirmed(session, kit_op)
     assert read_notes(body) == D22_READ[case]
+    # "One distinct candidate is used, and the preview says where it was read."
+    assert set(read_from(body)) == set(D22_READ[case])
+    for argument, words in D22_READ_FROM[case].items():
+        assert_read_from(body, argument, *words)
     assert body["valid"] is True and body["route_mismatches"] == []
 
     # Purchases and refunds reach both shipped cards under the ids their profile posts on.
@@ -1958,6 +2068,10 @@ def test_a_channel_to_a_product_no_channel_forwards_to_reads_the_ids_that_produc
     assert routes.World(doc).channels() == []
     ctx = run(doc, D22_KITS["channel_to_the_existing_acquirer"])
     assert read_notes(ctx) == D22_READ["channel_to_the_existing_acquirer"]
+    # The note says the id is one the acquirer's profile declares, and where its path ends.
+    for argument, direction in (("outgoing_intent_ids.Spend", "purchase"), ("outgoing_intent_ids.Return", "refund")):
+        assert_read_from(ctx, argument, f"the profile of product '{D_ACQUIRER}' declares it",
+                         f"instrument '{D_ALPHA}'", f"posts a {direction} on")
     # An authorization has no posted id to end at: the suggestion is used.
     ctx = run(doc, without(D22_KITS["channel_to_the_existing_acquirer"],
                            message_pattern="dual_message", capture_delay_days=1))
@@ -2086,6 +2200,111 @@ def test_criterion_23_the_four_party_path_with_two_candidate_ids_fails_and_lists
         last_hop = {i["intent_id"]: i["destinations"][0]["outgoing_intent_id"]
                     for i in profile(ctx.doc, "proc_profile")["transaction_intents"]}
         assert last_hop[f"Processor-{expected}"] == expected
+
+
+# ------------------------- what the pickers of a purchase or refund id offer
+
+
+def test_the_four_party_pickers_offer_the_ids_the_issuer_profile_posts_on_for_their_direction(default_doc):
+    """Spec 97 §Editor UI: a picker offers the matching entries of the draft.
+    `instrument_intents.spend` names a purchase id of the issuer profile and
+    `.refund` a refund id (§Fitting kits to existing routes); roots, fees and
+    settlement demands the profile also posts on are no such id."""
+    from tests.test_wb_catalog_shapes import offered
+
+    index = catalog_refs.reference_index(default_doc)
+    world_now = routes.World(default_doc)
+    issuer_profile = profile(default_doc, D_ISSUER_PROFILE)
+    every = {entry["id"] for entry in index["posting_rule"] if entry["profile"] == D_ISSUER_PROFILE}
+    assert {"Withdraw", "sd_load_rail_to_issuer", "sd_withdraw_issuer_to_rail", D_PURCHASE, D_REFUND} <= every
+    for key, direction, own in (("spend", "purchase", D_PURCHASE), ("refund", "refund", D_REFUND)):
+        mark = schema_at("kit_four_party_card_path", f"instrument_intents.{key}")["x-ref"]
+        assert mark == {"kind": "posting_rule", "where": {"posts": direction},
+                        "profile": "instrument_profile_id"}
+        ids = offered(index, mark, {"profile": D_ISSUER_PROFILE})
+        assert ids == world_now.posted_ids(issuer_profile)[direction] == [own]
+        # Before the profile is chosen: the ids of that direction of every profile.
+        assert offered(index, mark, {}) == [own]
+        # What is offered is what the kit takes for that argument.
+        for intent_id in ids:
+            taken = run(default_doc, without(D_FOUR_PARTY_OP, instrument_intents={key: intent_id}))
+            assert key not in {note["field"].split(".")[-1] for note in notes_of(taken, "read_from_document")}
+        # What is left out, the kit refuses there: the other direction, a
+        # root, a fee, a settlement demand.
+        for intent_id in sorted(every - set(ids)):
+            error = refused(default_doc, without(D_FOUR_PARTY_OP, instrument_intents={key: intent_id}))
+            assert error.reason in ("invalid_argument", "id_in_use", "reserved_id"), (intent_id, error.reason)
+    # The entries say which they are: one direction, or none.
+    posts = {entry["id"]: entry["posts"] for entry in index["posting_rule"]
+             if entry["profile"] == D_ISSUER_PROFILE}
+    assert posts[D_PURCHASE] == "purchase" and posts[D_REFUND] == "refund"
+    assert {posts[left_out] for left_out in every - {D_PURCHASE, D_REFUND}} == {None}
+    # A rule of a profile that is no issuer profile posts neither.
+    assert {entry["posts"] for entry in index["posting_rule"] if entry["profile"] != D_ISSUER_PROFILE} == {None}
+    # Asset transfers have no such reading.
+    assert all("posts" not in entry for entry in index["asset_transfer"])
+
+
+def test_the_issuer_pickers_offer_the_ids_money_moving_routes_deliver_to_an_instrument(default_doc):
+    """`spend_intent_id` is the id a money-moving purchase reaches the
+    instrument under, `refund_intent_id` that of a refund. The pickers offer
+    those, and not the authorization ids or the id of the other direction
+    that the same hop also forwards to the instrument."""
+    from tests.test_wb_catalog_shapes import offered
+
+    index = catalog_refs.reference_index(default_doc)
+    to_instrument = {entry["id"] for entry in index["outgoing_intent"]
+                     if entry["destination_role"] == "ctx.instrument"}
+    assert to_instrument == {D_PURCHASE, D_REFUND, D_PURCHASE_AUTH, D_REFUND_AUTH}
+    read = read_notes(run(default_doc, D_ISSUER_OP))
+    card_key = (ISSUER_V, CARD)
+    for argument, flag, own in (("spend_intent_id", "delivers_purchase", D_PURCHASE),
+                                ("refund_intent_id", "delivers_refund", D_REFUND)):
+        mark = schema_at("kit_prepaid_issuer", argument)["x-ref"]
+        assert mark == {"kind": "outgoing_intent", "where": {flag: True}}
+        ids = offered(index, mark, {})
+        # The one candidate the kit itself reads when the argument is omitted.
+        assert ids == [read[argument]] == [own]
+        # An offered id leaves no mismatch at the new card.
+        for intent_id in ids:
+            body = default_session().preview([without(D_ISSUER_OP, **{argument: intent_id})])
+            assert body["valid"] is True and body["route_mismatches"] == []
+        # An id left out is refused, or leaves the new card with a route
+        # that does not move its balance.
+        for intent_id in sorted(to_instrument - set(ids)):
+            try:
+                body = default_session().preview([without(D_ISSUER_OP, **{argument: intent_id})])
+            except EditorError as error:
+                assert error.extra["refusal"]["reason"] == "invalid_argument", (intent_id, error.extra)
+                continue
+            assert [m for m in body["route_mismatches"]
+                    if (m["instrument"]["vendor_id"], m["instrument"]["product_id"]) == card_key], intent_id
+    # One entry per destination leg; a leg that hands over no money-moving
+    # message has neither flag.
+    for entry in index["outgoing_intent"]:
+        assert isinstance(entry["delivers_purchase"], bool) and isinstance(entry["delivers_refund"], bool)
+        if entry["id"] in (D_PURCHASE_AUTH, D_REFUND_AUTH) or entry["destination_role"] != "ctx.instrument":
+            assert not entry["delivers_purchase"] and not entry["delivers_refund"], entry
+
+
+def test_the_issuer_pickers_follow_the_routes_of_a_kit_built_world_and_offer_nothing_without_one():
+    from tests.test_wb_catalog_shapes import offered
+
+    spend = schema_at("kit_prepaid_issuer", "spend_intent_id")["x-ref"]
+    refund = schema_at("kit_prepaid_issuer", "refund_intent_id")["x-ref"]
+    # Behind acquirer, scheme and processor, with ids of the author's own.
+    index = catalog_refs.reference_index(world(PATH_WORLD))
+    assert offered(index, spend, {}) == ["Card-Purchase"] and offered(index, refund, {}) == ["Card-Refund"]
+    # Straight from a single-message channel to the instrument.
+    index = catalog_refs.reference_index(world(DIRECT_WORLD))
+    assert offered(index, spend, {}) == ["Purchase"] and offered(index, refund, {}) == ["Refund"]
+    # No channel yet: nothing reaches an instrument, so the field is typed.
+    index = catalog_refs.reference_index(world(DIRECT_WORLD[:3]))
+    assert offered(index, spend, {}) == [] and offered(index, refund, {}) == []
+    # A draft that is no document offers nothing, and does not fail.
+    for junk in (None, 5, {"pipeline": 5, "world": "x"}, {"pipeline": {"pipeline_profiles": [5, {}]}}):
+        index = catalog_refs.reference_index(junk)
+        assert offered(index, spend, {}) == [] and index["posting_rule"] == []
 
 
 # ------------------------------------- criterion 25: settlement at the scheme
@@ -2502,3 +2721,36 @@ def test_a_kit_that_reads_routes_answers_or_refuses_on_a_damaged_draft():
         assert damaged == before
         tried += 1
     assert tried == len(positions)
+
+
+# ================================================================
+# A catalog mark outside the kits, found by the same review of the catalog
+# (spec 97 §Delete, §Editor UI): `rebind` requires `rebind_map`.
+
+
+def test_rebind_map_is_marked_required_while_on_reference_is_rebind(default_doc):
+    """Every guided delete that takes `rebind_map` shows it while
+    `on_reference` is `rebind` and marks it required there, so a form says so
+    before submit. The mark is true: with references left, the delete is
+    refused without the map and names it."""
+    takes = sorted(spec.name for spec in registry.all_specs() if "rebind_map" in spec.params)
+    assert all(name.startswith("delete_") for name in takes), takes
+    assert {"delete_calendar", "delete_region", "delete_vendor", "delete_product", "delete_profile",
+            "delete_intent", "delete_ledger", "delete_container", "delete_fee",
+            "delete_settlement_demand"} <= set(takes)
+    # A Pop's references have no other target: `delete_pop` takes no map.
+    assert "delete_pop" not in takes
+    for name in takes:
+        spec = registry.get_spec(name)
+        schema = spec.params["rebind_map"]
+        assert schema["x-when"] == {"on_reference": ["rebind"]}, name
+        assert schema["x-required"] == {"on_reference": ["rebind"]}, name
+        # The delete makes the refusal itself, with the references that remain.
+        assert "rebind_map" not in spec.required, name
+    target = dict(pipeline_profile_id="scheme_access_pipeline", fee_id="fee_scheme_access_refund")
+    error = refused(default_doc, op("delete_fee", **target, on_reference="rebind"))
+    assert error.reason == "missing_argument" and error.details["missing"] == ["rebind_map"]
+    assert error.details["references"]
+    # With the map the same delete is taken.
+    run(default_doc, op("delete_fee", **target, on_reference="rebind",
+                        rebind_map={"*": {"fee_id": "fee_scheme_access"}}))

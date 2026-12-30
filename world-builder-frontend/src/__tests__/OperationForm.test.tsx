@@ -467,11 +467,12 @@ describe("OperationForm: lists", () => {
     expect(screen.getByTestId("field-classes")).toHaveAttribute("data-kind", "multi-select");
     expect(within(group).getAllByRole("checkbox")).toHaveLength(3);
     expect((await submit())?.args).toEqual({});
-    await user.click(within(group).getByLabelText("SinkProduct"));
-    await user.click(within(group).getByLabelText("GenericProduct"));
+    // An option is named by the field and the value.
+    await user.click(within(group).getByLabelText("classes: SinkProduct"));
+    await user.click(within(group).getByLabelText("classes: GenericProduct"));
     // Sent in the order the schema lists them.
     expect((await submit())?.args).toEqual({ classes: ["GenericProduct", "SinkProduct"] });
-    await user.click(within(group).getByLabelText("SinkProduct"));
+    await user.click(within(group).getByLabelText("classes: SinkProduct"));
     expect((await submit())?.args).toEqual({ classes: ["GenericProduct"] });
   });
 });
@@ -546,8 +547,11 @@ describe("OperationForm: maps", () => {
     expect(await submit()).toBeNull();
     expect(screen.getByTestId("arg-error-coding_table.#1(key)")).toHaveTextContent("give the key");
     await user.type(screen.getByLabelText("coding_table key 1"), "default");
-    // The row under the fixed key's name is that key's row.
+    // The row under the fixed key's name is that key's row, once its key
+    // input is left; the focus follows the values to the fixed row.
+    await user.tab();
     expect(control("coding_table.default.mcc")).toHaveValue("5411");
+    expect(control("coding_table.default.mcc")).toHaveFocus();
     expect(await submit()).toBeNull();
     expect(screen.getByTestId("arg-error-coding_table.default.rate")).toHaveTextContent("required");
     await user.type(control("coding_table.default.rate"), "1");

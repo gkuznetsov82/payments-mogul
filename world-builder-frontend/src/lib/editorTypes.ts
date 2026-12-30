@@ -120,6 +120,12 @@ export interface MoneyFact {
   runtime_resolution: string;
   operation?: string | null;
   from_kit?: string | null;
+  /**
+   * On an opening row several operations of the batch wrote: the other
+   * operations, in the order they ran. The row is named once, with the
+   * amount the batch leaves.
+   */
+  also_written_by?: { operation?: string | null; from_kit?: string | null }[];
   [extra: string]: unknown;
 }
 
@@ -281,7 +287,8 @@ export interface ChoiceMark {
 export interface AnyOfMark {
   keys: string[];
   text: string;
-  when?: ConditionMark;
+  /** A condition, or the bare `true` (the entry always applies). */
+  when?: ConditionMark | true;
 }
 
 /** `x-when` / `x-required`: argument name -> the values it holds, or `true`
@@ -316,7 +323,8 @@ export interface ArgumentSchema {
   "x-choice"?: ChoiceMark[];
   "x-any-of"?: AnyOfMark[];
   "x-shape"?: string;
-  "x-when"?: ConditionMark;
+  /** A condition, or the bare `true` (always shown). */
+  "x-when"?: ConditionMark | true;
   "x-required"?: ConditionMark | boolean;
   "x-money-fact"?: MoneyFactMark;
   "x-from-document"?: string;

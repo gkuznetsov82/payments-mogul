@@ -17,6 +17,10 @@ the catalog operations that repair it. These tests hold that:
 - a side written as `ctx.instrument.<role>` is pointed at a role of the
   instruments that names the product, and the text names a side that gets
   no fix;
+- a new role is never bound on an instrument to name a product that
+  instrument does not name yet: the simulation settles an instrument's paid
+  demands at every product it names by `product_id`, so that side gets no
+  fix;
 - the limits of the table: no fix when the vendor already owned several
   products, none for a side whose product cannot be told on every product
   that binds the profile, none on an unrelated edit, none for another cause
@@ -44,7 +48,6 @@ from engine.simulation.engine import SimulationEngine
 from engine.world_builder.editor import companion_fixes as cf
 from engine.world_builder.editor import document as d
 from engine.world_builder.editor import registry
-from engine.world_builder.editor import session as session_mod
 from engine.world_builder.editor.session import EditorSession, SessionStore, store
 from engine.world_builder.service import app
 from engine.world_builder.validation import validate_yaml_string
@@ -57,6 +60,8 @@ FIXTURE = "v3_pipeline_full"
 
 PARTY_MISSING = "E_INVOICE_PARTY_PRODUCT_MISSING"
 POP_SETTLEMENT = "E_POP_SETTLEMENT_INVALID"
+#: The rename record of a batch that renamed nothing.
+NO_RENAMES = registry.NO_RENAMES
 
 # The default world: two issuers on one card profile, one rail, one bank.
 ISSUER_V, ISSUER_P = "vendor_alpha", "prod_prepaid_alpha"
@@ -66,6 +71,7 @@ RAIL_P, RAIL_PROFILE = "prod_bank_transfer", "funding_rail_pipeline"
 BANK_V, BANK_P = "vendor_proto_bank", "prod_proto_bank_deposits"
 POP = "pop_main"
 SECOND_P = "prod_alpha_second"
+ACQUIRER_V, ACQUIRER_P = "vendor_acquirer_row", "prod_acquiring"
 
 # The fixture world: one issuer, two unbanked Pops, a bank.
 FIXTURE_BANK = {"vendor_id": "vendor_bank", "product_id": "prod_bank_deposits"}
@@ -347,43 +353,108 @@ def test_a_fee_beneficiary_is_named_through_beneficiary_product_role(sessions):
     assert resolved_product(fixed["document"]["yaml_text"], scheme_p, "self_product") == scheme_p
 
 
-def test_a_role_is_added_on_every_binding_product_when_none_names_the_product(sessions):
-    """The acquirer pays the cardholder fee through a role both issuers bind
-    to the acquirer's vendor. No role of the issuers names the acquirer's
-    product, so the fix binds a new one on each product of the profile."""
-    session = sessions.open(template=DEFAULT)
-    acquirer_v, acquirer_p = "vendor_acquirer_row", "prod_acquiring"
-    start = session.preview([
-        op("set_role_binding", vendor_id=ISSUER_V, product_id=ISSUER_P, role="acquirer_agent",
-           selector={"agent_id": acquirer_v}),
-        op("set_role_binding", vendor_id=OTHER_ISSUER_V, product_id=OTHER_ISSUER_P,
-           role="acquirer_agent", selector={"agent_id": acquirer_v}),
-        op("set_fee_parties", pipeline_profile_id=CARD_PROFILE, fee_id="fee_issuer_cardholder_2pct",
-           payer_role="acquirer_agent"),
-    ])
-    assert start["valid"] is True
-    session.apply(start["preview_id"])
+def acquirer_pays_the_cardholder_fee(*, issuers_name_its_product: bool) -> list[dict[str, Any]]:
+    """Both issuers bind `acquirer_agent` to the acquirer's vendor alone and
+    the cardholder fee of the card profile is paid through it. With
+    `issuers_name_its_product` each issuer also names the acquirer's product
+    by `product_id`, under a role name of its own."""
+    setup = []
+    for issuer_v, issuer_p, own in ((ISSUER_V, ISSUER_P, "acquirer_of_a"),
+                                    (OTHER_ISSUER_V, OTHER_ISSUER_P, "acquirer_of_b")):
+        setup.append(op("set_role_binding", vendor_id=issuer_v, product_id=issuer_p,
+                        role="acquirer_agent", selector={"agent_id": ACQUIRER_V}))
+        if issuers_name_its_product:
+            setup.append(op("set_role_binding", vendor_id=issuer_v, product_id=issuer_p, role=own,
+                            selector={"product_id": ACQUIRER_P}))
+    setup.append(op("set_fee_parties", pipeline_profile_id=CARD_PROFILE,
+                    fee_id="fee_issuer_cardholder_2pct", payer_role="acquirer_agent"))
+    return setup
 
-    batch = second_product(acquirer_v)
+
+async def same_money_events(before_yaml: str, after_yaml: str, ticks: int = 20) -> list[dict]:
+    """Both worlds for `ticks` ticks: every invoice, settlement and transfer
+    event is the same. Returns the events of the second world."""
+    plain = await run_ticks(before_yaml, ticks)
+    edited = await run_ticks(after_yaml, ticks)
+    for name in ("invoice_transaction_event", "settlement_resolution_event", "value_transfer_event"):
+        assert of(edited, name) == of(plain, name), name
+    return edited
+
+
+async def test_a_role_is_added_on_every_binding_product_when_none_names_the_product(sessions):
+    """The scheme fee is paid through a role the scheme product binds to the
+    first issuer's vendor alone. No role of the scheme product names that
+    issuer's product, so the fix binds a new one on the scheme product. The
+    scheme product is no instrument, so the role adds nothing to a chain:
+    the money events of twenty ticks are those of the world before the batch."""
+    scheme_v, scheme_p = "vendor_scheme", "prod_scheme_access"
+    session = started(
+        sessions, op("set_scenario", start_date="2026-01-20"),
+        op("set_role_binding", vendor_id=scheme_v, product_id=scheme_p, role="client",
+           selector={"agent_id": ISSUER_V}),
+        scheme_fee_parties(payer_role="client"))
+    batch = second_product(ISSUER_V)
     fix = offered(session.preview(batch), PARTY_MISSING)
-    assert fix["fix_id"] == f"{PARTY_MISSING}:{acquirer_v}"
+    assert fix["fix_id"] == f"{PARTY_MISSING}:{ISSUER_V}"
+    new_role = fix["operations"][0]["args"]["role"]
+    assert new_role not in roles(session.doc, scheme_p)
+    assert fix["operations"] == [
+        op("set_role_binding", vendor_id=scheme_v, product_id=scheme_p, role=new_role,
+           selector={"product_id": ISSUER_P}),
+        scheme_fee_parties(payer_role=new_role),
+        *issuer_sides(),
+    ]
+    assert "a role that is new is bound with set_role_binding" in fix["text"]
+    assert "no fix is offered" not in fix["text"]
+    fixed = accept(session, batch, fix)
+    doc = fixed["document"]["parsed"]
+    assert roles(doc, scheme_p)["client"] == {"agent_id": ISSUER_V}     # the original role stays
+    assert resolved_product(fixed["document"]["yaml_text"], scheme_p, new_role) == ISSUER_P
+
+    edited = await same_money_events(session.yaml_text, fixed["document"]["yaml_text"])
+    owed = [i for i in of(edited, "invoice_transaction_event") if i.get("fee_id") == SCHEME_FEE]
+    assert owed and {(i["debtor_agent_id"], i["debtor_product_id"]) for i in owed} == {(ISSUER_V, ISSUER_P)}
+
+
+async def test_a_new_role_on_an_instrument_may_name_a_product_the_instrument_already_names(sessions):
+    """Each issuer already names the acquirer's product by `product_id`,
+    under a role name of its own, so no one role names it on both. The new
+    role names a product both instruments name already: nothing joins their
+    chains, and the money events of twenty ticks are those of the world
+    before the batch."""
+    session = started(sessions, *acquirer_pays_the_cardholder_fee(issuers_name_its_product=True))
+    batch = second_product(ACQUIRER_V)
+    fix = offered(session.preview(batch), PARTY_MISSING)
+    assert fix["fix_id"] == f"{PARTY_MISSING}:{ACQUIRER_V}"
     new_role = fix["operations"][-1]["args"]["payer_role"]
     assert new_role not in roles(session.doc, ISSUER_P)
     assert fix["operations"] == [
         op("set_role_binding", vendor_id=ISSUER_V, product_id=ISSUER_P, role=new_role,
-           selector={"product_id": acquirer_p}),
+           selector={"product_id": ACQUIRER_P}),
         op("set_role_binding", vendor_id=OTHER_ISSUER_V, product_id=OTHER_ISSUER_P, role=new_role,
-           selector={"product_id": acquirer_p}),
+           selector={"product_id": ACQUIRER_P}),
         op("set_fee_parties", pipeline_profile_id=CARD_PROFILE, fee_id="fee_issuer_cardholder_2pct",
            payer_role=new_role),
     ]
+    assert "no fix is offered" not in fix["text"]
     fixed = accept(session, batch, fix)
     doc = fixed["document"]["parsed"]
-    # The original role stays as it was.
-    assert roles(doc, ISSUER_P)["acquirer_agent"] == {"agent_id": acquirer_v}
-    assert roles(doc, OTHER_ISSUER_P)["acquirer_agent"] == {"agent_id": acquirer_v}
     for issuer_p in (ISSUER_P, OTHER_ISSUER_P):
-        assert resolved_product(fixed["document"]["yaml_text"], issuer_p, new_role) == acquirer_p
+        assert roles(doc, issuer_p)["acquirer_agent"] == {"agent_id": ACQUIRER_V}
+        assert resolved_product(fixed["document"]["yaml_text"], issuer_p, new_role) == ACQUIRER_P
+    await same_money_events(session.yaml_text, fixed["document"]["yaml_text"])
+
+
+def test_no_new_role_on_an_instrument_names_a_product_it_does_not_name_yet(sessions):
+    """Neither issuer names the acquirer's product. A new role would add it
+    to the chain of both instruments, so the side gets no fix; it is the
+    only such side, so nothing is offered and the loader's error stands."""
+    session = started(sessions, *acquirer_pays_the_cardholder_fee(issuers_name_its_product=False))
+    body = session.preview(second_product(ACQUIRER_V))
+    assert codes(body) == [PARTY_MISSING]
+    assert "fee_issuer_cardholder_2pct" in body["validation"]["errors"][0]["message"]
+    assert body["companion_fixes"] == []
+
 
 
 # ------------------------------------------------------ limits of the first row
@@ -414,9 +485,9 @@ def test_no_fix_for_a_vendor_created_with_two_products(sessions):
     before = copy.deepcopy(doc)
     before["world"]["vendor_agents"] = [
         v for v in before["world"]["vendor_agents"] if v["vendor_id"] != ISSUER_V]
-    assert cf.companion_fixes(before, after, report) == []
-    assert cf.companion_fixes(None, after, report) == []
-    assert cf.companion_fixes(doc, after, report) != []
+    assert cf.companion_fixes(before, after, report, NO_RENAMES) == []
+    assert cf.companion_fixes(None, after, report, NO_RENAMES) == []
+    assert cf.companion_fixes(doc, after, report, NO_RENAMES) != []
 
 
 def test_a_side_whose_product_cannot_be_told_on_every_binding_product_gets_no_fix(sessions):
@@ -521,18 +592,24 @@ def test_the_rename_record_of_the_batch_is_what_matches_the_vendor_before(sessio
     report = validate_yaml_string(d.dump_yaml(ctx.doc)).to_dict()
     assert [e["code"] for e in report["errors"]] == [PARTY_MISSING]
 
-    renames = session_mod._batch_renames(ctx)
+    renames = ctx.renames
     assert renames.product(ISSUER_P, ISSUER_V) == ("vendor_a2", "prod_pa")
     assert renames.product(OTHER_ISSUER_P, OTHER_ISSUER_V) == (OTHER_ISSUER_V, OTHER_ISSUER_P)
-    assert cf.companion_fixes(session.doc, ctx.doc, report) == []
+    assert cf.companion_fixes(session.doc, ctx.doc, report, NO_RENAMES) == []
     (fix,) = cf.companion_fixes(session.doc, ctx.doc, report, renames)
     assert fix["fix_id"] == f"{PARTY_MISSING}:vendor_a2" and fix["operations"] == issuer_sides()
     assert session.preview(batch)["companion_fixes"] == [fix]
 
-    # A batch that renames nothing has no record, and needs none.
+    # A batch that renames nothing hands over an empty record: every id is its own.
+    for plain in (registry.run_batch(session.doc, second_product(ISSUER_V)),
+                  registry.run_batch(session.doc, [op("set_scenario", seed=7)])):
+        for empty in (plain.renames, NO_RENAMES):
+            assert empty.product(ISSUER_P, ISSUER_V) == (ISSUER_V, ISSUER_P)
+            assert empty.of("vendor", ISSUER_V) == ISSUER_V
     plain = registry.run_batch(session.doc, second_product(ISSUER_V))
-    assert session_mod._batch_renames(plain) is None
-    assert session_mod._batch_renames(registry.run_batch(session.doc, [op("set_scenario", seed=7)])) is None
+    report = validate_yaml_string(d.dump_yaml(plain.doc)).to_dict()
+    assert (cf.companion_fixes(session.doc, plain.doc, report, plain.renames)
+            == cf.companion_fixes(session.doc, plain.doc, report, NO_RENAMES) != [])
 
 
 def test_a_rename_of_another_vendor_in_the_batch_changes_nothing_of_the_fix(sessions):
@@ -600,6 +677,31 @@ def test_a_rename_record_that_cannot_be_read_gives_no_fix_and_does_not_raise(ses
 
     for renames in (Broken(), Junk(), object(), "text", 7):
         assert cf.companion_fixes(session.doc, after, report, renames) == []
+
+
+def test_the_session_calls_the_finder_one_way_whatever_the_batch(sessions, monkeypatch):
+    """The finder takes (before, after, validation, renames) for every
+    preview. A batch that renamed nothing hands over an empty record."""
+    session = sessions.open(template=DEFAULT)
+    calls: list[tuple] = []
+
+    def finder(before, after, validation, renames):
+        calls.append((before, after, validation, renames))
+        return []
+
+    monkeypatch.setattr(cf, "companion_fixes", finder)
+    plain = session.preview(second_product(ISSUER_V))
+    renamed = session.preview([rename_vendor("vendor_a2"), *second_product("vendor_a2")])
+    assert plain["companion_fixes"] == renamed["companion_fixes"] == [] and len(calls) == 2
+    for body, (before, after, validation, renames) in zip((plain, renamed), calls):
+        assert before is session.doc and after is body["document"]["parsed"]
+        assert validation is body["validation"]
+        assert isinstance(renames, registry.FinalIds)
+    assert calls[0][3].product(ISSUER_P, ISSUER_V) == (ISSUER_V, ISSUER_P)
+    assert calls[1][3].product(ISSUER_P, ISSUER_V) == ("vendor_a2", ISSUER_P)
+    # A finder of another call form is a finder that fails: the preview stands and reports none.
+    monkeypatch.setattr(cf, "companion_fixes", lambda before, after, validation: [{"fix_id": "x"}])
+    assert session.preview(second_product(ISSUER_V))["companion_fixes"] == []
 
 
 # ------------------------------ a side read through the instrument (row 1)
@@ -681,60 +783,91 @@ async def test_after_the_fix_the_fee_read_through_the_instrument_is_paid_by_the_
     assert not [i for i in invoices if i["debtor_product_id"] == SECOND_P]
 
 
-def test_a_role_is_added_on_every_instrument_when_none_names_the_product(sessions):
-    """Both issuers bind `scheme_payer` to the first issuer's vendor: the
-    first issuer pays the scheme fee of either card. No role names its
-    product on both, so a new one is bound on each instrument."""
-    payer = {"agent_id": ISSUER_V}
-    session = started(
-        sessions,
-        op("set_role_binding", vendor_id=ISSUER_V, product_id=ISSUER_P, role="scheme_payer", selector=payer),
-        op("set_role_binding", vendor_id=OTHER_ISSUER_V, product_id=OTHER_ISSUER_P, role="scheme_payer",
-           selector=payer),
-        scheme_fee_parties(payer_role=through_instrument("scheme_payer")))
-    batch = second_product(ISSUER_V)
-    fix = offered(session.preview(batch), PARTY_MISSING)
-    new_role = fix["operations"][0]["args"]["role"]
-    assert new_role not in roles(session.doc, ISSUER_P) and new_role not in roles(session.doc, OTHER_ISSUER_P)
-    assert fix["operations"] == [
-        op("set_role_binding", vendor_id=ISSUER_V, product_id=ISSUER_P, role=new_role,
-           selector={"product_id": ISSUER_P}),
-        op("set_role_binding", vendor_id=OTHER_ISSUER_V, product_id=OTHER_ISSUER_P, role=new_role,
-           selector={"product_id": ISSUER_P}),
-        scheme_fee_parties(payer_role=through_instrument(new_role)),
-        *issuer_sides(),
-    ]
-    assert "every instrument that binds the role" in fix["text"]
-    doc = accept(session, batch, fix)["document"]["parsed"]
-    for issuer_p in (ISSUER_P, OTHER_ISSUER_P):
-        assert roles(doc, issuer_p)["scheme_payer"] == payer       # the original role stays
-        assert roles(doc, issuer_p)[new_role] == {"product_id": ISSUER_P}
+KEPT_OFF = "no fix is offered where a new role on an instrument would name a product"
 
 
-def test_one_new_role_serves_a_bound_side_and_a_side_read_through_the_instrument(sessions):
-    """The same role read on the same two products, once as a bound role of
-    the card profile and once through the instrument: one new role is bound,
-    and each side is set to it in its own form."""
+def first_issuer_pays_for_both_cards(*more: dict[str, Any]) -> list[dict[str, Any]]:
+    """Both issuers bind `scheme_payer` to the first issuer's vendor alone,
+    and the scheme fee is paid through the instrument's `scheme_payer`: the
+    first issuer pays the scheme fee of either card."""
     payer = {"agent_id": ISSUER_V}
-    session = started(
-        sessions,
+    return [
         op("set_role_binding", vendor_id=ISSUER_V, product_id=ISSUER_P, role="scheme_payer", selector=payer),
         op("set_role_binding", vendor_id=OTHER_ISSUER_V, product_id=OTHER_ISSUER_P, role="scheme_payer",
            selector=payer),
         scheme_fee_parties(payer_role=through_instrument("scheme_payer")),
-        op("set_fee_parties", pipeline_profile_id=CARD_PROFILE, fee_id="fee_issuer_cardholder_2pct",
-           payer_role="scheme_payer"))
+        *more,
+    ]
+
+
+def test_no_role_is_added_on_another_instrument_to_name_the_product_that_grew(sessions):
+    """No role names the first issuer's product on both instruments. A new
+    one would name it on the other issuer's instrument, which does not name
+    it yet, and so add it to the chain of that instrument. The scheme fee
+    gets no fix and is named; the sides of the issuer profile are repaired."""
+    session = started(sessions, *first_issuer_pays_for_both_cards())
+    before = copy.deepcopy(session.doc)
     batch = second_product(ISSUER_V)
     fix = offered(session.preview(batch), PARTY_MISSING)
-    bound = [o for o in fix["operations"] if o["op"] == "set_role_binding"]
-    assert [(o["args"]["product_id"], o["args"]["selector"]) for o in bound] == [
-        (ISSUER_P, {"product_id": ISSUER_P}), (OTHER_ISSUER_P, {"product_id": ISSUER_P})]
-    (new_role,) = {o["args"]["role"] for o in bound}
-    sides = {(o["args"]["pipeline_profile_id"], o["args"].get("fee_id")): o["args"].get("payer_role")
-             for o in fix["operations"] if o["op"] == "set_fee_parties"}
-    assert sides == {(SCHEME_PROFILE, SCHEME_FEE): through_instrument(new_role),
-                     (CARD_PROFILE, "fee_issuer_cardholder_2pct"): new_role}
-    accept(session, batch, fix)
+    assert fix["operations"] == issuer_sides()
+    not_fixed = fix["text"].split(KEPT_OFF)[1]
+    assert f"fee '{SCHEME_FEE}' payer_role of profile '{SCHEME_PROFILE}'" in not_fixed
+    assert "a role that is new is bound" not in fix["text"]
+
+    body = session.preview(batch + fix["operations"])
+    assert codes(body) == [PARTY_MISSING]
+    assert SCHEME_FEE in body["validation"]["errors"][0]["message"]
+    assert body["companion_fixes"] == []
+    doc = body["document"]["parsed"]
+    assert contract(doc, SCHEME_PROFILE, SCHEME_FEE)["payer_role"] == "ctx.instrument.scheme_payer"
+    for issuer_p in (ISSUER_P, OTHER_ISSUER_P):
+        assert roles(doc, issuer_p) == roles(before, issuer_p)
+
+
+def test_a_bound_side_and_a_side_read_through_the_instrument_are_kept_off_alike(sessions):
+    """The same role read on the same two instruments, once as a bound role
+    of the card profile and once through the instrument: neither side gets a
+    new role, both are named, and no role binding is offered."""
+    session = started(sessions, *first_issuer_pays_for_both_cards(
+        op("set_fee_parties", pipeline_profile_id=CARD_PROFILE, fee_id="fee_issuer_cardholder_2pct",
+           payer_role="scheme_payer")))
+    batch = second_product(ISSUER_V)
+    fix = offered(session.preview(batch), PARTY_MISSING)
+    assert fix["operations"] == issuer_sides()[1:]
+    not_fixed = fix["text"].split(KEPT_OFF)[1]
+    assert f"fee '{SCHEME_FEE}' payer_role of profile '{SCHEME_PROFILE}'" in not_fixed
+    assert f"fee 'fee_issuer_cardholder_2pct' payer_role of profile '{CARD_PROFILE}'" in not_fixed
+    body = session.preview(batch + fix["operations"])
+    assert codes(body) == [PARTY_MISSING] and body["companion_fixes"] == []
+
+
+async def test_a_role_that_names_another_product_on_an_instrument_settles_its_loads_there_too(sessions):
+    """What the rule above rests on, in the unchanged simulation. One role
+    binding that names the first issuer's product on the other issuer's
+    instrument, and nothing else: the first issuer's profile then also
+    accrues `sd_load_rail_to_issuer` for the other card's loads, so the rail
+    is invoiced for more than the Pop paid it."""
+    session = started(sessions, *first_issuer_pays_for_both_cards())
+    body = session.preview([op("set_role_binding", vendor_id=OTHER_ISSUER_V, product_id=OTHER_ISSUER_P,
+                               role="scheme_payer_product", selector={"product_id": ISSUER_P})])
+    assert body["valid"] is True
+
+    def load_invoices(events: list[dict]) -> dict[str, tuple[int, float]]:
+        out: dict[str, list[float]] = {}
+        for i in of(events, "invoice_transaction_event"):
+            if i.get("settlement_demand_id") in ("sd_load_pop_to_rail", "sd_load_rail_to_issuer"):
+                out.setdefault(i["creditor_product_id"], []).append(float(i["amount"]["amount"]))
+        return {creditor: (len(amounts), round(sum(amounts), 2)) for creditor, amounts in out.items()}
+
+    ticks = 20
+    plain = load_invoices(await run_ticks(session.yaml_text, ticks))
+    bound = load_invoices(await run_ticks(body["document"]["yaml_text"], ticks))
+    # Before: one issuer invoice per load, and the rail passes on what it received.
+    assert plain[ISSUER_P][0] == plain[OTHER_ISSUER_P][0] == ticks
+    assert round(plain[ISSUER_P][1] + plain[OTHER_ISSUER_P][1], 2) == plain[RAIL_P][1]
+    # With the role: the first issuer is paid for the other card's loads as well.
+    assert bound[ISSUER_P][0] == 2 * ticks and bound[OTHER_ISSUER_P][0] == ticks
+    assert round(bound[ISSUER_P][1] + bound[OTHER_ISSUER_P][1], 2) > bound[RAIL_P][1]
 
 
 def test_a_side_read_through_the_instrument_that_cannot_be_told_is_named_as_not_fixed(sessions):
@@ -967,7 +1100,7 @@ def test_no_debtor_fix_for_another_cause_of_the_same_code(sessions):
                                      if x["settlement_demand_id"] != "sd_withdraw_rail_to_pop"]
     report = validate_yaml_string(d.dump_yaml(after)).to_dict()
     assert [e["code"] for e in report["errors"]] == [POP_SETTLEMENT]
-    assert cf.companion_fixes(session.doc, after, report) == []
+    assert cf.companion_fixes(session.doc, after, report, NO_RENAMES) == []
 
 
 def test_a_debtor_that_is_neither_token_is_left_alone(sessions):
@@ -1004,9 +1137,9 @@ def test_a_condition_the_loader_does_not_report_offers_nothing(sessions):
     or rejects for another reason, gets none."""
     session = sessions.open(template=DEFAULT)
     after = registry.run_batch(session.doc, second_product(ISSUER_V)).doc
-    assert cf.companion_fixes(session.doc, after, {"valid": True, "errors": []}) == []
+    assert cf.companion_fixes(session.doc, after, {"valid": True, "errors": []}, NO_RENAMES) == []
     assert cf.companion_fixes(session.doc, after, {
-        "valid": False, "errors": [{"code": "E_PIPELINE_PROFILE_NOT_FOUND", "message": "x"}]}) == []
+        "valid": False, "errors": [{"code": "E_PIPELINE_PROFILE_NOT_FOUND", "message": "x"}]}, NO_RENAMES) == []
 
 
 # ------------------------------------------------------------ malformed drafts
@@ -1079,14 +1212,14 @@ MALFORMED = {
 def test_a_malformed_draft_gives_no_fix_and_does_not_raise(name):
     draft = MALFORMED[name]
     for before in (None, draft, {}, "text", MALFORMED["vendors_of_any_type"]):
-        assert cf.companion_fixes(before, copy.deepcopy(draft), _reports_both()) == []
+        assert cf.companion_fixes(before, copy.deepcopy(draft), _reports_both(), NO_RENAMES) == []
         if isinstance(draft, dict):
             # Each rule reads the draft itself; the guard around them is not
             # what keeps the preview standing.
-            assert cf._party_product_fix(before, copy.deepcopy(draft)) is None
+            assert cf._party_product_fix(before, copy.deepcopy(draft), NO_RENAMES) is None
             assert cf._load_debtor_fix(before, copy.deepcopy(draft)) is None
     for report in (None, "text", {}, {"errors": "none"}, {"errors": [None, 3, {"code": 5}]}):
-        assert cf.companion_fixes(None, copy.deepcopy(draft), report) == []
+        assert cf.companion_fixes(None, copy.deepcopy(draft), report, NO_RENAMES) == []
 
 
 def test_a_shipped_world_cut_about_gives_no_fix_and_does_not_raise(sessions):
@@ -1094,7 +1227,7 @@ def test_a_shipped_world_cut_about_gives_no_fix_and_does_not_raise(sessions):
     type, with both codes reported."""
     session = sessions.open(template=DEFAULT)
     grown = registry.run_batch(session.doc, second_product(ISSUER_V)).doc
-    assert cf.companion_fixes(session.doc, grown, _reports_both())      # the whole document: a fix
+    assert cf.companion_fixes(session.doc, grown, _reports_both(), NO_RENAMES)   # the whole document: a fix
     for path in (("world",), ("world", "vendor_agents"), ("world", "pops"), ("pipeline",),
                  ("pipeline", "pipeline_profiles")):
         for junk in (None, 3, "text", ["x"], {"x": 1}):
@@ -1103,11 +1236,11 @@ def test_a_shipped_world_cut_about_gives_no_fix_and_does_not_raise(sessions):
             for key in path[:-1]:
                 holder = holder[key]
             holder[path[-1]] = junk
-            assert isinstance(cf.companion_fixes(session.doc, cut, _reports_both()), list)
-            assert isinstance(cf.companion_fixes(cut, grown, _reports_both()), list)
+            assert isinstance(cf.companion_fixes(session.doc, cut, _reports_both(), NO_RENAMES), list)
+            assert isinstance(cf.companion_fixes(cut, grown, _reports_both(), NO_RENAMES), list)
             for before, after in ((session.doc, cut), (cut, grown)):
                 if isinstance(after, dict):
-                    cf._party_product_fix(before, after)
+                    cf._party_product_fix(before, after, NO_RENAMES)
                     cf._load_debtor_fix(before, after)
 
 

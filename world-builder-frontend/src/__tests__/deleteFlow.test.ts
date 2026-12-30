@@ -2,31 +2,32 @@
  * decisions 22, 27 and 29): what a refusal lists, which paths it says can be
  * used and why the others cannot, how a chosen path is turned into the batch
  * that is previewed, how a refused path keeps the flow open, and the rebind
- * targets the open draft offers.
+ * targets the catalog of the open draft offers.
  */
 
 import { describe, expect, it } from "vitest";
 
 import type { PreviewState } from "../hooks/useEditorSession";
 import {
+  ALL_REFERENCES,
   alsoDeletesOf,
   batchWithChoice,
+  buildRebindMap,
   choicesOf,
-  commonCandidates,
   continueDeleteFlow,
   describeDeleted,
+  mergeRebindParts,
   offeredPaths,
-  isRebindTarget,
-  parseRebindMap,
-  rebindCandidates,
-  rebindMapText,
+  rebindField,
+  rebindOptions,
+  rebindShape,
+  rebindTarget,
   referencesOf,
   refusedDeleteIndex,
   resolveDeleteFlow,
   startDeleteFlow,
-  targetKey,
   unavailableOf,
-  type DeleteReference,
+  type RebindPart,
 } from "../lib/deleteFlow";
 import type { OperationCall, PreviewBody, RefusalBody } from "../lib/editorTypes";
 import {
@@ -35,11 +36,15 @@ import {
   deleteCaptured,
   GIFT_LINK_PATH,
   LAST_PRODUCT_THEN_ANOTHER,
+  PREPAID_LINK_PATH,
 } from "./deleteHarness";
 import type { Captured } from "./editorHarness";
 import {
   BETA_SECOND_PRODUCT,
+  CLEAR_CLAIM,
   DELETE_BETA,
+  DELETE_ISSUER_PROFILE,
+  DELETE_LEDGER,
   DELETE_POP,
   lastProductCaptured,
 } from "./lastProductHarness";
@@ -71,7 +76,8 @@ function proposed(answer: Captured<PreviewBody>): PreviewState {
 }
 
 const catalog = deleteCaptured.catalog().body;
-const doc = deleteCaptured.open().body.document.parsed;
+/** The catalog of the default world, unchanged (lastProductHarness.ts). */
+const defaultCatalog = lastProductCaptured.catalog().body;
 
 describe("a refused delete", () => {
   it("lists every remaining reference with its path, kind and description", () => {
@@ -327,8 +333,6 @@ describe("a delete inside a batch of several operations", () => {
 });
 
 describe("a vendor's last product (criterion 28)", () => {
-  const defaultCatalog = lastProductCaptured.catalog().body;
-
   it("a rebind asked on a last product is refused for the product, and starts the same flow", () => {
     const answer = lastProductCaptured.productRebindRefused();
     const refusal = answer.body.refusal!;
@@ -417,8 +421,6 @@ describe("a vendor's last product (criterion 28)", () => {
 });
 
 describe("delete_pop (criterion 30)", () => {
-  const defaultCatalog = lastProductCaptured.catalog().body;
-
   it("offers no rebind: not in the catalog entry, not in the refusal", () => {
     expect(offeredPaths(defaultCatalog, "delete_pop")).toEqual(["refuse", "remove_dependents", "cascade"]);
     expect(offeredPaths(defaultCatalog, "delete_product")).toEqual([
@@ -448,165 +450,217 @@ describe("delete_pop (criterion 30)", () => {
   });
 });
 
-describe("rebind targets offered from the open draft", () => {
-  const linkRef = referencesOf(deleteCaptured.productRefused().body.refusal)[0];
-  const deleted = deleteCaptured.productRefused().body.refusal!.details.target as Record<string, unknown>;
-
-  it("offers the other products, those of the replaced product's class first", () => {
-    const candidates = rebindCandidates(doc, linkRef, deleted);
-    expect(candidates.map((c) => c.target)).toEqual([
-      { vendor_id: "vendor_alpha", product_id: "prod_prepaid_alpha" },
-      { vendor_id: "vendor_alpha", product_id: "prod_travel_alpha" },
-      { vendor_id: "vendor_merchants_row", product_id: "prod_card_acceptance" },
+/* Spec 97 §Delete and catalog contract §8.1: `clear_product_claim` refuses
+ * with the details of a guided delete. It takes two paths of its own; the
+ * refusal says why the two others are none of its own. */
+describe("clear_product_claim: a guided delete with two paths", () => {
+  it("starts a flow that offers remove dependents and carries the reasons of the paths it has not", () => {
+    const answer = lastProductCaptured.claimRefused();
+    const refusal = answer.body.refusal!;
+    expect(refusal.reason).toBe("references_remain");
+    expect(offeredPaths(defaultCatalog, "clear_product_claim")).toEqual(["refuse", "remove_dependents"]);
+    const flow = startDeleteFlow(refused(answer, [CLEAR_CLAIM]), defaultCatalog)!;
+    expect(flow.offered).toEqual(["refuse", "remove_dependents"]);
+    expect(choicesOf(refusal)).toEqual(["cancel", "remove_dependents"]);
+    expect(Object.keys(flow.unavailable).sort()).toEqual(["cascade", "rebind"]);
+    expect(flow.unavailable.rebind).toContain("set_settlement_claim_ref");
+    expect(flow.unavailable.cascade).toContain("nothing more for a cascade to delete");
+    expect(flow.references.map((r) => r.kind)).toEqual(["settlement_claim_ref", "deposit_opening"]);
+    // The operation publishes no rebind_map: there is no shape to build one from.
+    expect(rebindShape(defaultCatalog, "clear_product_claim")).toBeNull();
+    expect(batchWithChoice(flow, "remove_dependents")).toEqual([
+      { op: "clear_product_claim", args: { ...CLEAR_CLAIM.args, on_reference: "remove_dependents" } },
     ]);
-    expect(candidates.map((c) => c.group)).toEqual([
-      "same class (RetailPayment-Card-Prepaid)",
-      "same class (RetailPayment-Card-Prepaid)",
-      "other classes",
-    ]);
-    expect(candidates[0].label).toBe("vendor_alpha/prod_prepaid_alpha (RetailPayment-Card-Prepaid)");
-    // The product being deleted is not a target.
-    expect(candidates.map((c) => targetKey(c.target))).not.toContain(targetKey(linkRef.target));
   });
+});
 
-  it("puts the other custodians first for a custodian reference, whatever they are called", () => {
-    const world = {
-      world: {
-        vendor_agents: [
-          {
-            vendor_id: "v_bank_a",
-            products: [{ product_id: "deposits_a", product_class: "CustodianProduct" }],
-          },
-          {
-            vendor_id: "v_issuer",
-            products: [{ product_id: "card", product_class: "RetailPayment-Card-Prepaid" }],
-          },
-          {
-            vendor_id: "v_bank_b",
-            products: [{ product_id: "deposits_b", product_class: "CustodianProduct" }],
-          },
-        ],
-      },
-    };
-    const ref: DeleteReference = {
-      path: "world.pops[p].own_funds.custodian_product",
-      kind: "pop_custodian",
-      description: null,
-      owner: { kind: "pop", id: "p" },
-      targetKind: "product",
-      target: { vendor_id: "v_bank_a", product_id: "deposits_a" },
-      current: "v_bank_a/deposits_a",
-    };
-    const candidates = rebindCandidates(world, ref, { kind: "product", ...ref.target });
-    expect(candidates.map((c) => [c.target, c.group])).toEqual([
-      [{ vendor_id: "v_bank_b", product_id: "deposits_b" }, "same class (CustodianProduct)"],
-      [{ vendor_id: "v_issuer", product_id: "card" }, "other classes"],
-    ]);
-    // A deleted vendor takes its products with it: none of them is offered.
-    const whenVendorGoes = rebindCandidates(world, ref, { kind: "vendor", vendor_id: "v_bank_b" });
-    expect(whenVendorGoes.map((c) => c.target.product_id)).toEqual(["card"]);
-  });
+/* The rebind targets: the catalog entry of the delete publishes the closed
+ * shape of `rebind_map`, `helpers.references` the entries of the draft, and
+ * the lookup is the one of the generated forms. */
+describe("rebind targets, from the catalog", () => {
+  const index = catalog.helpers.references!;
+  const productRefusal = deleteCaptured.productRefused().body.refusal!;
+  const linkRef = referencesOf(productRefusal)[0];
+  const deleted = productRefusal.details.target as Record<string, unknown>;
+  const shape = rebindShape(catalog, "delete_product")!;
 
-  it("offers the other ids of the same kind for a single-id target", () => {
-    const calendarRef = referencesOf(deleteCaptured.calendarRefused().body.refusal)[0];
-    const two = { ...(doc as Record<string, unknown>), calendars: [{ calendar_id: "cal_main" }, { calendar_id: "cal_other" }] };
-    expect(rebindCandidates(two, calendarRef)).toEqual([
-      { label: "cal_other", target: { calendar_id: "cal_other" }, group: null },
-    ]);
-    // The draft has only the calendar being deleted: nothing to offer.
-    expect(rebindCandidates(doc, calendarRef)).toEqual([]);
-
-    const vendorRef: DeleteReference = {
-      path: "world.pops[pop_main].channel_links[vendor_merchants_row/prod_card_acceptance].vendor_id",
-      kind: "channel_link",
-      description: null,
-      owner: null,
-      targetKind: "vendor",
-      target: { vendor_id: "vendor_merchants_row" },
-      current: "vendor_merchants_row",
-    };
-    expect(rebindCandidates(doc, vendorRef).map((c) => c.target)).toEqual([{ vendor_id: "vendor_alpha" }]);
-  });
-
-  it("looks for a ref of a profile inside that profile", () => {
-    const withProfiles = {
-      pipeline: {
-        pipeline_profiles: [
-          {
-            pipeline_profile_id: "profile_a",
-            ledger_construction: [{ ledger_ref: "ledger_one" }, { ledger_ref: "ledger_two" }],
-            posting_rules: [{ source_ledger_ref: "ledger_one", destination_ledger_ref: "ledger_two" }],
-          },
-          { pipeline_profile_id: "profile_b", ledger_construction: [{ ledger_ref: "ledger_elsewhere" }] },
-        ],
-      },
-    };
-    const ref: DeleteReference = {
-      path: "pipeline.pipeline_profiles[profile_a].posting_rules[0].source_ledger_ref",
-      kind: "posting_rule_ledger",
-      description: null,
-      owner: null,
-      targetKind: "ledger",
-      target: { pipeline_profile_id: "profile_a", ledger_ref: "ledger_one" },
-      current: "ledger_one",
-    };
-    expect(rebindCandidates(withProfiles, ref).map((c) => c.target)).toEqual([{ ledger_ref: "ledger_two" }]);
-    expect(rebindCandidates(null, ref)).toEqual([]);
-    expect(rebindCandidates(withProfiles, { ...ref, target: null })).toEqual([]);
-  });
-
-  it("keeps for all references only the targets every one of them can take", () => {
-    const a = [
-      { label: "x", target: { vendor_id: "v", product_id: "x" }, group: null },
-      { label: "y", target: { vendor_id: "v", product_id: "y" }, group: null },
-    ];
-    const b = [{ label: "y", target: { product_id: "y", vendor_id: "v" }, group: null }];
-    expect(commonCandidates([a, b]).map((c) => c.label)).toEqual(["y"]);
-    expect(commonCandidates([a, []])).toEqual([]);
-    expect(commonCandidates([])).toEqual([]);
-  });
-
-  it("reads and writes the rebind map as JSON text", () => {
-    expect(rebindMapText({})).toBe("");
-    const map = { "*": { calendar_id: "cal_other" } };
-    expect(parseRebindMap(rebindMapText(map))).toEqual({ map, error: null });
-    expect(parseRebindMap("  ")).toEqual({ map: {}, error: null });
-    expect(parseRebindMap("[1]").error).toContain("JSON object");
-    expect(parseRebindMap("{oops").error).toContain("not valid JSON");
-  });
-
-  it("a target is the group the catalog declares: an object of ids, never a bare id", () => {
-    expect(isRebindTarget({ product_id: "p", vendor_id: "v" })).toBe(true);
-    expect(isRebindTarget({ ledger_ref: "l" })).toBe(true);
-    for (const not of ["prod_other", null, 7, [], {}, { product_id: 7 }, { product_id: { id: "p" } }]) {
-      expect(isRebindTarget(not)).toBe(false);
-    }
-    const bare = parseRebindMap('{"*": "prod_other"}');
-    expect(bare.map).toBeNull();
-    expect(bare.error).toContain("the target of *");
-    expect(bare.error).toContain("a bare id is not a target");
-    const mixed = parseRebindMap(JSON.stringify({ "*": { product_id: "p" }, [GIFT_LINK_PATH]: "p" }));
-    expect(mixed.error).toContain(GIFT_LINK_PATH);
-    // Every candidate the draft offers has that shape, and so matches the
-    // `rebind_map` schema of the catalog entry: a closed group of the same keys.
+  it("reads the closed shape of rebind_map from the catalog entry of the delete", () => {
     const entry = catalog.operations.find((e) => e.name === "delete_product")!;
-    const schema = entry.arguments.properties.rebind_map as unknown as {
-      properties: Record<string, { properties: Record<string, unknown>; additionalProperties: boolean }>;
-      additionalProperties: { properties: Record<string, unknown>; additionalProperties: boolean };
-      "x-when": Record<string, unknown>;
-    };
+    const schema = entry.arguments.properties.rebind_map;
     expect(schema["x-when"]).toEqual({ on_reference: ["rebind"] });
-    expect(Object.keys(schema.properties)).toEqual(["*"]);
-    for (const group of [schema.properties["*"], schema.additionalProperties]) {
+    expect(Object.keys(schema.properties ?? {})).toEqual([ALL_REFERENCES]);
+    expect(shape.arguments).toBe(entry.arguments.properties);
+    expect(shape.each).toBe(schema.additionalProperties);
+    expect(shape.all).toBe(schema.properties!["*"]);
+    for (const group of [shape.each, shape.all]) {
       expect(group.additionalProperties).toBe(false);
-      expect(Object.keys(group.properties).sort()).toEqual(["product_id", "vendor_id"]);
+      expect(Object.keys(group.properties ?? {}).sort()).toEqual(["product_id", "vendor_id"]);
     }
-    const reference = referencesOf(deleteCaptured.productRefused().body.refusal)[0];
-    const candidates = rebindCandidates(doc, reference);
-    expect(candidates.length).toBeGreaterThan(0);
-    for (const candidate of candidates) {
-      expect(isRebindTarget(candidate.target)).toBe(true);
-      expect(Object.keys(candidate.target).sort()).toEqual(["product_id", "vendor_id"]);
+    // No catalog, an unknown operation, or one that takes no rebind: no shape.
+    expect(rebindShape(null, "delete_product")).toBeNull();
+    expect(rebindShape(catalog, "no_such_operation")).toBeNull();
+    expect(rebindShape(catalog, "delete_pop")).toBeNull();
+    expect(rebindShape(catalog, "create_product")).toBeNull();
+  });
+
+  it("finds the field of the group a reference is rebound through by the kind it names", () => {
+    const field = rebindField(shape.each, linkRef.targetKind)!;
+    expect(field.name).toBe("product_id");
+    expect(field.mark.kind).toBe("product");
+    // A chosen product fills the vendor part of the same group.
+    expect(field.fills).toEqual({ vendor: "vendor_id" });
+    expect(rebindField(shape.each, "calendar")).toBeNull();
+    expect(rebindField(shape.each, null)).toBeNull();
+
+    // A group of several kinds: each kind of reference has its own field.
+    const vendorShape = rebindShape(catalog, "delete_vendor")!;
+    expect(rebindField(vendorShape.each, "product")!.name).toBe("product_id");
+    const vendorField = rebindField(vendorShape.each, "vendor")!;
+    expect(vendorField.name).toBe("vendor_id");
+    expect(vendorField.fills).toEqual({});
+    const profileShape = rebindShape(defaultCatalog, "delete_profile")!;
+    expect(
+      ["profile", "intent", "demand"].map((kind) => rebindField(profileShape.each, kind)!.name),
+    ).toEqual(["pipeline_profile_id", "intent_id", "settlement_demand_id"]);
+  });
+
+  it("offers the other products of the draft, as the forms' picker lists them, without the one deleted", () => {
+    const field = rebindField(shape.each, "product")!;
+    const offered = rebindOptions(index, shape, shape.each, field, DELETE_PRODUCT.args, [linkRef.target], deleted);
+    expect(offered.map((o) => o.id)).toEqual(["prod_prepaid_alpha", "prod_travel_alpha", "prod_card_acceptance"]);
+    // Each says what tells it apart: its vendor and its class.
+    expect(offered[0].detail).toContain("vendor_alpha");
+    expect(offered[0].detail).toContain("RetailPayment-Card-Prepaid");
+    expect(offered[2].detail).toContain("SinkChannelProduct");
+    // Every entry of the index for that kind but the product being deleted.
+    expect(index.product.map((e) => e.id).filter((id) => id !== "prod_gift_alpha")).toEqual(
+      offered.map((o) => o.id),
+    );
+    // No index: nothing to offer, and the picker is a text field.
+    expect(rebindOptions(null, shape, shape.each, field, DELETE_PRODUCT.args, [linkRef.target], deleted)).toEqual([]);
+  });
+
+  it("leaves out what goes with a deleted vendor: its other products", () => {
+    const refusal = deleteCaptured.vendorRefused().body.refusal!;
+    const refs = referencesOf(refusal);
+    expect(refs.map((r) => r.path)).toEqual([PREPAID_LINK_PATH, GIFT_LINK_PATH]);
+    const vendorShape = rebindShape(catalog, "delete_vendor")!;
+    const field = rebindField(vendorShape.each, "product")!;
+    const offered = rebindOptions(
+      index,
+      vendorShape,
+      vendorShape.each,
+      field,
+      { vendor_id: "vendor_alpha" },
+      [refs[0].target],
+      refusal.details.target as Record<string, unknown>,
+    );
+    expect(offered.map((o) => o.id)).toEqual(["prod_card_acceptance"]);
+    // A reference to the vendor itself: the other vendors.
+    const vendorField = rebindField(vendorShape.each, "vendor")!;
+    expect(
+      rebindOptions(index, vendorShape, vendorShape.each, vendorField, { vendor_id: "vendor_alpha" }, [
+        { vendor_id: "vendor_alpha" },
+      ]).map((o) => o.id),
+    ).toEqual(["vendor_merchants_row"]);
+  });
+
+  it("narrows by the arguments of the delete: a ledger is rebound inside its profile", () => {
+    const refusal = lastProductCaptured.ledgerRefused().body.refusal!;
+    const refs = referencesOf(refusal);
+    const ledgerShape = rebindShape(defaultCatalog, "delete_ledger")!;
+    const field = rebindField(ledgerShape.each, refs[0].targetKind)!;
+    expect(field.name).toBe("ledger_ref");
+    // The scope names an argument of the operation, not a field of the group.
+    expect(field.mark.profile).toBe("pipeline_profile_id");
+    expect(field.fills).toEqual({});
+    const offered = rebindOptions(
+      defaultCatalog.helpers.references,
+      ledgerShape,
+      ledgerShape.each,
+      field,
+      DELETE_LEDGER.args,
+      refs.map((r) => r.target),
+      refusal.details.target as Record<string, unknown>,
+    );
+    const inProfile = defaultCatalog.helpers
+      .references!.ledger.filter((e) => e.profile === DELETE_LEDGER.args.pipeline_profile_id)
+      .map((e) => e.id);
+    expect(inProfile).toContain("customer_funds");
+    expect(offered.map((o) => o.id)).toEqual(inProfile.filter((id) => id !== "customer_funds"));
+    expect(offered.length).toBeGreaterThan(0);
+  });
+
+  it("leaves out what goes with a deleted profile: its own intents and demands", () => {
+    const refusal = lastProductCaptured.profileRefused().body.refusal!;
+    const refs = referencesOf(refusal);
+    const gone = refusal.details.target as Record<string, unknown>;
+    const profileShape = rebindShape(defaultCatalog, "delete_profile")!;
+    const references = defaultCatalog.helpers.references!;
+    const offeredFor = (kind: string) => {
+      const field = rebindField(profileShape.each, kind)!;
+      const current = refs.filter((r) => r.targetKind === kind).map((r) => r.target);
+      return rebindOptions(references, profileShape, profileShape.each, field, DELETE_ISSUER_PROFILE.args, current, gone).map(
+        (o) => o.id,
+      );
+    };
+    const own = (kind: string) =>
+      references[kind].filter((e) => e.profile === "prepaid_card_pipeline").map((e) => e.id);
+    expect(own("intent").length).toBeGreaterThan(0);
+    expect(own("demand").length).toBeGreaterThan(0);
+    for (const id of own("intent")) expect(offeredFor("intent")).not.toContain(id);
+    for (const id of own("demand")) expect(offeredFor("demand")).not.toContain(id);
+    expect(offeredFor("intent")).toContain("Load");
+    expect(offeredFor("demand")).toContain("sd_load_pop_to_rail");
+    expect(offeredFor("profile")).not.toContain("prepaid_card_pipeline");
+    expect(offeredFor("profile")).toContain("funding_rail_pipeline");
+  });
+
+  it("a chosen entry gives the id and what it fills; a typed id is sent under its field alone", () => {
+    const field = rebindField(shape.each, "product")!;
+    const [prepaid] = rebindOptions(index, shape, shape.each, field, DELETE_PRODUCT.args, [linkRef.target], deleted);
+    expect(rebindTarget(field, prepaid.id, prepaid)).toEqual({
+      product_id: "prod_prepaid_alpha",
+      vendor_id: "vendor_alpha",
+    });
+    expect(rebindTarget(field, " prod_missing ", null)).toEqual({ product_id: "prod_missing" });
+    // Text typed after a pick is no longer that entry.
+    expect(rebindTarget(field, "prod_prepaid_alpha_2", prepaid)).toEqual({ product_id: "prod_prepaid_alpha_2" });
+    expect(rebindTarget(field, "   ", null)).toBeNull();
+  });
+
+  it("builds the closed map: `*` for all, then one entry per reference that has its own", () => {
+    const travel = { product_id: "prod_travel_alpha", vendor_id: "vendor_alpha" };
+    expect(buildRebindMap({}, {})).toEqual({});
+    expect(buildRebindMap({}, { [GIFT_LINK_PATH]: travel, [PREPAID_LINK_PATH]: null })).toEqual({
+      [GIFT_LINK_PATH]: travel,
+    });
+    expect(buildRebindMap(travel, { [GIFT_LINK_PATH]: undefined })).toEqual({ "*": travel });
+    expect(Object.keys(buildRebindMap(travel, { [GIFT_LINK_PATH]: { product_id: "p" } }))).toEqual([
+      "*",
+      GIFT_LINK_PATH,
+    ]);
+    // Every value is a closed group of the catalog's fields: never a bare id.
+    const allowed = Object.keys(shape.each.properties ?? {});
+    for (const target of Object.values(buildRebindMap(travel, { [GIFT_LINK_PATH]: travel }))) {
+      expect(typeof target).toBe("object");
+      for (const key of Object.keys(target)) expect(allowed).toContain(key);
     }
+  });
+
+  it("merges the targets chosen for all into the one target of `*`; an id chosen in its field wins", () => {
+    expect(mergeRebindParts([])).toEqual({});
+    expect(
+      mergeRebindParts([
+        { field: "pipeline_profile_id", target: { pipeline_profile_id: "p" } },
+        { field: "intent_id", target: { intent_id: "Load" } },
+      ]),
+    ).toEqual({ pipeline_profile_id: "p", intent_id: "Load" });
+    const parts: RebindPart[] = [
+      { field: "vendor_id", target: { vendor_id: "vendor_chosen" } },
+      { field: "product_id", target: { product_id: "prod", vendor_id: "vendor_of_prod" } },
+    ];
+    expect(mergeRebindParts(parts)).toEqual({ product_id: "prod", vendor_id: "vendor_chosen" });
+    expect(mergeRebindParts([...parts].reverse())).toEqual({ product_id: "prod", vendor_id: "vendor_chosen" });
   });
 });

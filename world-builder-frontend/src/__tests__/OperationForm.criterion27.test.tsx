@@ -53,7 +53,9 @@ async function takeUnusedIds(user: UserEvent, prefix = "") {
 
 async function fillChannelFields(user: UserEvent, prefix: string, pattern: "single_message" | "dual_message") {
   const classes = screen.getByRole("group", { name: `${prefix}accepted_instrument_classes` });
-  await user.click(within(classes).getByLabelText("RetailPayment-Card-Prepaid"));
+  await user.click(
+    within(classes).getByLabelText(`${prefix}accepted_instrument_classes: RetailPayment-Card-Prepaid`),
+  );
   await user.selectOptions(control(`${prefix}message_pattern`), pattern);
   if (pattern === "dual_message") await user.type(control(`${prefix}capture_delay_days`), "1");
   await user.click(screen.getByRole("button", { name: `Add a row to ${prefix}served_needs` }));
@@ -234,6 +236,11 @@ describe("criterion 27: filled in with no JSON typed", () => {
     noJson();
     await takeUnusedIds(user);
     await fillChannelFields(user, "", "dual_message");
+    // The destination is one of two alternatives: a bound role (which needs
+    // its selector) or a context reference. The role shows once one is chosen.
+    expect(screen.queryByLabelText("destination_role")).toBeNull();
+    await user.selectOptions(screen.getByLabelText("bound role / context reference"), "context reference");
+    expect(screen.queryByTestId("field-destination_selector")).toBeNull();
     await pick(user, "destination_role", "ctx.instrument");
 
     noJson();

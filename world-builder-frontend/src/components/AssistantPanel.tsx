@@ -456,8 +456,8 @@ function AssistantSessionPanel({ sessionId, assistant, onProposal, onChanged }: 
           openedPreviewId: preview ? preview.preview_id : null,
           openedFindings: preview
             ? {
-                routeMismatches: (preview.route_mismatches ?? []).length,
-                companionFixes: (preview.companion_fixes ?? []).length,
+                routeMismatches: preview.route_mismatches.length,
+                companionFixes: preview.companion_fixes.length,
               }
             : null,
           refusedBatches: Math.max(0, previewCalls - proposals.length),

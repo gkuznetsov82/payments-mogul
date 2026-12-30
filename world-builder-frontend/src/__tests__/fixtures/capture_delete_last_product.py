@@ -1,5 +1,6 @@
 """Capture the payloads of the last-product and `delete_pop` tests of the
-guided delete from the running World Builder service into
+guided delete, and of the refusals of the default world the dialog tests
+read, from the running World Builder service into
 `deleteLastProductPayloads.json` (read by `lastProductHarness.ts`).
 
     python -m uvicorn engine.world_builder.service:app --port 8109
@@ -10,9 +11,9 @@ guided delete from the running World Builder service into
 Arguments: the service URL, the fixture to write, the repository root. The
 world is configs/prototype_v3_runtime_example.yaml, unchanged (spec 97
 acceptance criteria 28 and 30). Only refusals and the catalog entries of the
-deletes are kept: the session states of that world are large, and the tests
-that confirm and undo a cascade run on the small world of
-`capture_delete_flow.py`.
+operations previewed here are kept, with `helpers.references`: the session
+states of that world are large, and the tests that confirm and undo a delete
+run on the small world of `capture_delete_flow.py`.
 """
 
 import json
@@ -56,9 +57,9 @@ out = {
     "_note": (
         "Captured from engine.world_builder.service (python -m uvicorn "
         "engine.world_builder.service:app) on 2026-12-30 by the guided-delete tests of a "
-        "vendor's last product and of delete_pop. Each entry is {status, body} exactly as the "
-        "service answered, but for `catalog`, which keeps the three operations the tests read "
-        "and leaves out `helpers.references`. The world is "
+        "vendor's last product, of delete_pop, of clear_product_claim, and of a profile and a "
+        "ledger that are still referenced. Each entry is {status, body} exactly as the service "
+        "answered, but for `catalog`, which keeps the operations the tests read. The world is "
         "configs/prototype_v3_runtime_example.yaml, unchanged. Regenerate with "
         "capture_delete_last_product.py rather than edit by hand."
     ),
@@ -78,12 +79,12 @@ def with_args(call_, **extra):
 # ------------------------------------------------- catalog (a subset of it)
 state, sid = fresh("default-world.yaml")
 catalog = ok(call("GET", f"/session/{sid}/operations"))
-KEEP = {"delete_vendor", "delete_product", "delete_pop"}
+KEEP = {"delete_vendor", "delete_product", "delete_pop", "delete_profile", "delete_ledger",
+        "clear_product_claim"}
 names = {e["name"] for e in catalog["body"]["operations"]}
 assert KEEP <= names, KEEP - names
 catalog["body"]["operations"] = [e for e in catalog["body"]["operations"] if e["name"] in KEEP]
 catalog["body"]["kits"] = []
-catalog["body"]["helpers"].pop("references", None)
 out["catalog"] = catalog
 
 # ----------------- the linked last product of an issuer (criterion 28)
@@ -129,6 +130,38 @@ assert refused["body"]["refusal"]["details"]["choices"] == ["cancel", "remove_de
 out["pop_refused"] = refused
 out["pop_rebind_refused"] = preview(sid, [with_args(DELETE_POP, on_reference="rebind")], 422)
 assert out["pop_rebind_refused"]["body"]["refusal"]["reason"] == "rebind_not_offered"
+
+# ------------------- clear_product_claim: a guided delete with two paths
+# The operation takes refuse and remove_dependents. Its refusal says why the
+# two other paths of spec 97 are none of its own.
+issuer = next(v for v in state["body"]["document"]["parsed"]["world"]["vendor_agents"]
+              if v["vendor_id"] == "vendor_beta")
+claim = issuer["products"][0]["claims"][0]
+CLEAR_CLAIM = {"op": "clear_product_claim", "args": {
+    "product_id": issuer["products"][0]["product_id"], "vendor_id": issuer["vendor_id"],
+    "claim_ref": claim["claim_ref"], "custodian_role": claim["custodian_role"]}}
+refused = preview(sid, [CLEAR_CLAIM], 422)
+details = refused["body"]["refusal"]["details"]
+assert refused["body"]["refusal"]["reason"] == "references_remain", refused["body"]["refusal"]
+assert details["choices"] == ["cancel", "remove_dependents"], details["choices"]
+assert set(details["unavailable"]) == {"rebind", "cascade"}, details["unavailable"]
+out["claim_refused"] = refused
+
+# ---------- delete_profile: references of three kinds (profile, intent, demand)
+refused = preview(sid, [{"op": "delete_profile",
+                         "args": {"pipeline_profile_id": "prepaid_card_pipeline"}}], 422)
+details = refused["body"]["refusal"]["details"]
+assert "rebind" in details["choices"], details["choices"]
+assert {r["target_kind"] for r in details["references"]} == {"profile", "intent", "demand"}, details
+out["profile_refused"] = refused
+
+# ------- delete_ledger: the targets are the other ledgers of the same profile
+refused = preview(sid, [{"op": "delete_ledger", "args": {
+    "pipeline_profile_id": "prepaid_card_pipeline", "ledger_ref": "customer_funds"}}], 422)
+details = refused["body"]["refusal"]["details"]
+assert "rebind" in details["choices"], details["choices"]
+assert {r["target_kind"] for r in details["references"]} == {"ledger"}, details
+out["ledger_refused"] = refused
 
 # --------------- a last product nothing references: refused all the same
 # A vendor with one product, cloned from one the world has; nothing names the clone.

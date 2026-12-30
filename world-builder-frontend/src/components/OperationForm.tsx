@@ -24,14 +24,27 @@
 //                  `details.fields`, `details.candidates`): the form shows
 //                  those fields, says what was asked, and offers the
 //                  candidates as choices
+//   reserved       ids that are spoken for outside the draft and this form:
+//                  what the operations queued in the batch tray name. An
+//                  unused id the form offers is none of them
 //   busy           disables Submit while a preview is running
 //   submitLabel    text of the submit button (default "Preview")
+//   batchLabel     text of the batch button (default "Add to batch")
 //   onSubmit       called with `{op, args}`; `args` holds only what the
 //                  author gave (an empty input is "not given"; a field hidden
 //                  by `x-when` or by an unchosen alternative is not sent)
 //   onAddToBatch   optional; renders "Add to batch" beside the submit button.
 //                  Called with the same `{op, args}` instead of `onSubmit`
 //   onCancel       optional; renders a Cancel button
+//
+// LAYOUT
+// The form is a column of three parts: what a refused preview said (when
+// there is a refusal), one scrolling region with the header and the fields
+// (`operation-form-scroll`), and the actions. The actions are outside the
+// scrolling region, so a field that takes the focus is never behind them;
+// the dialog that holds the form leaves the scrolling to it (`Modal fill`).
+// A refusal that names a field, and a submit that a field stops, bring that
+// field to the middle of the region and give it the focus.
 //
 // What stops a submit: a `required` argument that is not given, and text
 // that cannot be read as its type. What is only marked and named: a field
@@ -118,8 +131,10 @@ export interface OperationFormProps {
   references?: ReferenceIndex | null;
   suggestedIds?: Record<string, string> | null;
   refusal?: Refusal | null;
+  reserved?: ReadonlySet<string> | null;
   busy?: boolean;
   submitLabel?: string;
+  batchLabel?: string;
   onSubmit: (call: OperationCall) => void;
   onAddToBatch?: (call: OperationCall) => void;
   onCancel?: () => void;
@@ -131,8 +146,10 @@ export function OperationForm({
   references = null,
   suggestedIds = null,
   refusal = null,
+  reserved = null,
   busy = false,
   submitLabel = "Preview",
+  batchLabel = "Add to batch",
   onSubmit,
   onAddToBatch,
   onCancel,
@@ -150,10 +167,12 @@ export function OperationForm({
   // are added, a row of a map is added for a key that is not there, and the
   // first of them takes the focus once it is rendered.
   const focusPath = useRef<string | null>(null);
+  const focusTries = useRef(0);
   useEffect(() => {
     const paths = Object.keys(asked);
     if (paths.length === 0) return;
     focusPath.current = paths[0];
+    focusTries.current = 0;
     setState((current) => revealPaths(schema, current, paths));
   }, [asked, schema]);
   useEffect(() => {
@@ -163,12 +182,23 @@ export function OperationForm({
     const holder = Array.from(form.querySelectorAll<HTMLElement>("[data-arg-path]")).find(
       (el) => el.getAttribute("data-arg-path") === path,
     );
-    if (!holder) return;
+    if (!holder) {
+      // The field is rendered by the next pass at the latest (its group is
+      // being added); a path the form never shows is given up.
+      focusTries.current += 1;
+      if (focusTries.current > 3) focusPath.current = null;
+      return;
+    }
     const input = holder.matches("input, select, textarea")
       ? holder
       : holder.querySelector<HTMLElement>("input, select, textarea, button");
     focusPath.current = null;
-    input?.focus();
+    input?.focus({ preventScroll: true });
+    // The whole field goes to the middle of the scrolling region: its label,
+    // what the refusal says there and the candidates under the input. The
+    // focus alone would bring the input no further than the region's edge.
+    const block = holder.closest<HTMLElement>(".wb-field, .wb-group") ?? holder;
+    if (typeof block.scrollIntoView === "function") block.scrollIntoView({ block: "center" });
   });
 
   const live = readForm(schema, state);
@@ -179,8 +209,9 @@ export function OperationForm({
     for (const entries of Object.values(references ?? {})) {
       for (const entry of entries ?? []) if (typeof entry?.id === "string") ids.add(entry.id);
     }
+    for (const id of reserved ?? []) ids.add(id);
     return ids;
-  }, [heldTexts, references]);
+  }, [heldTexts, references, reserved]);
 
   const env: FormEnv = useMemo(
     () => ({
@@ -213,7 +244,14 @@ export function OperationForm({
     const { args, report } = readForm(schema, state);
     setErrors(report.errors);
     setSubmitted(true);
-    if (Object.keys(report.errors).length > 0) return null;
+    const stopped = Object.keys(report.errors);
+    if (stopped.length > 0) {
+      // A long form: the first field that stops the preview is brought into
+      // view and takes the focus.
+      focusPath.current = stopped[0];
+      focusTries.current = 0;
+      return null;
+    }
     return { op: entry.name, args };
   }
 
@@ -239,6 +277,28 @@ export function OperationForm({
       noValidate
       onSubmit={handleSubmit}
     >
+      {refusal && (
+        // Above the scrolling region, so it stays in view while the form is
+        // on the field it names.
+        <div
+          className="wb-opform-refusal"
+          role="alert"
+          data-testid="operation-form-refusal"
+          data-reason={refusal.reason}
+        >
+          <p>
+            The preview was refused (<code>{refusal.reason}</code>). Nothing changed.
+          </p>
+          <p data-testid="operation-form-refusal-message">{refusal.message}</p>
+          {strayAsked.length > 0 && (
+            <p data-testid="operation-form-refusal-stray">It names: {strayAsked.join(", ")}</p>
+          )}
+        </div>
+      )}
+
+      {/* The one scrolling region of the form. The actions are under it, not
+          over it: a field that takes the focus is never behind them. */}
+      <div className="wb-opform-scroll" data-testid="operation-form-scroll">
       <header className="wb-opform-header">
         <h3>
           <span data-testid="operation-form-name">{entry.name}</span>
@@ -288,23 +348,6 @@ export function OperationForm({
         )}
       </header>
 
-      {refusal && (
-        <div
-          className="wb-opform-refusal"
-          role="alert"
-          data-testid="operation-form-refusal"
-          data-reason={refusal.reason}
-        >
-          <p>
-            The preview was refused (<code>{refusal.reason}</code>). Nothing changed.
-          </p>
-          <p data-testid="operation-form-refusal-message">{refusal.message}</p>
-          {strayAsked.length > 0 && (
-            <p data-testid="operation-form-refusal-stray">It names: {strayAsked.join(", ")}</p>
-          )}
-        </div>
-      )}
-
       {names.length === 0 && (
         <p className="wb-empty" data-testid="operation-no-arguments">
           This operation takes no arguments.
@@ -352,8 +395,10 @@ export function OperationForm({
         </div>
       )}
 
+      </div>
+
       {errorCount > 0 && (
-        <p className="wb-field-error" role="alert" data-testid="operation-form-errors">
+        <p className="wb-field-error wb-opform-errors" role="alert" data-testid="operation-form-errors">
           {errorCount} field{errorCount === 1 ? "" : "s"} must be corrected before the preview.
         </p>
       )}
@@ -369,7 +414,7 @@ export function OperationForm({
             title="Queue this operation, to preview it with others as one batch"
             onClick={handleAddToBatch}
           >
-            Add to batch
+            {batchLabel}
           </button>
         )}
         {onCancel && (

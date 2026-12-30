@@ -334,7 +334,7 @@ export function useEditorSession(options: UseEditorSessionOptions = {}): EditorS
         const open_ = previewRef.current;
         if (!current || !open_ || open_.kind !== "proposed") return null;
         // Only a fix the open preview offers: the service found it for this batch.
-        const offered = (open_.body.companion_fixes ?? []).some((f) => f.fix_id === fix.fix_id);
+        const offered = open_.body.companion_fixes.some((f) => f.fix_id === fix.fix_id);
         if (!offered) return null;
         const operations = [...open_.operations, ...fix.operations];
         try {

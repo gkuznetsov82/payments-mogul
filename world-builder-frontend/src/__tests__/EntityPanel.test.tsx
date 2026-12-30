@@ -8,11 +8,28 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 
 import { EntityPanel, readForm, type EntityPanelProps } from "../components/EntityPanel";
-import { fieldText, initialDraft, isMoneyObject, jsonText, readDraft, refText } from "../components/EntityFields";
-import type { CatalogEntry, InspectField, InspectPayload, RefusalBody, SessionState } from "../lib/editorTypes";
+import {
+  fieldContext,
+  fieldText,
+  initialDraft,
+  inputKind,
+  isMoneyObject,
+  jsonText,
+  readDraft,
+  refText,
+} from "../components/EntityFields";
+import type {
+  Catalog,
+  CatalogEntry,
+  InspectField,
+  InspectPayload,
+  RefusalBody,
+  SessionState,
+} from "../lib/editorTypes";
 import { FieldFocusProvider, type FieldFocus } from "../lib/fieldFocus";
 import { inspectPath } from "../lib/inspectApi";
 import { captured, installFetch, respond, type Captured, type RecordedCall } from "./editorHarness";
+import { capturedCatalog } from "./formHarness";
 import inspectCaptured from "./fixtures/inspectCaptured.json";
 import kitCatalog from "./fixtures/kitCatalog.json";
 import {
@@ -25,6 +42,14 @@ import {
 } from "./fixtures/inspectContract";
 
 const PRODUCT_NODE = "product:vendor_alpha/prod_prepaid_alpha";
+
+/** The catalog of the running service (fixtures/kitCatalog.json). */
+const CATALOG: Catalog = capturedCatalog();
+
+/** A control of a structured field, by the path of its argument. */
+function part(fieldKey: string, path: string, root: HTMLElement = document.body): HTMLElement {
+  return within(within(root).getByTestId(`entity-input-${fieldKey}`)).getByLabelText(path);
+}
 
 /** An answer of the running service (fixtures/inspectCaptured.json, written
  *  by scripts/capture-fixtures.mjs), copied. The tests on these answers read
@@ -79,6 +104,9 @@ function renderPanel(props: Partial<EntityPanelProps> = {}) {
     nodeId: PRODUCT_NODE,
     onPreview,
     onOpenOperation,
+    // The page always hands the pane the catalog of the session: the shapes
+    // of the structured fields are read from it.
+    catalog: CATALOG,
     ...props,
   };
   const view = render(<EntityPanel {...all} />);
@@ -323,9 +351,18 @@ describe("EntityPanel in Edit", () => {
       "settlement_funds_container",
     ]);
     expect(container.selectedOptions[0].textContent).toBe("customer_funds_container");
-    const friction = screen.getByTestId("entity-input-onboarding_friction") as HTMLTextAreaElement;
-    expect(friction.tagName).toBe("TEXTAREA");
-    expect(JSON.parse(friction.value)).toEqual({ min: 0.1, max: 0.25 });
+    // An object is the generated controls of its argument, not a JSON box
+    // (ADR-0012 decision 26: structured at every depth).
+    const friction = screen.getByTestId("entity-input-onboarding_friction");
+    expect(friction).toHaveAttribute("data-control", "structured");
+    expect(friction.querySelector("textarea")).toBeNull();
+    expect(fieldEl("onboarding_friction")).toHaveAttribute("data-input", "structured");
+    const min = part("onboarding_friction", "onboarding_friction.min") as HTMLInputElement;
+    const max = part("onboarding_friction", "onboarding_friction.max") as HTMLInputElement;
+    expect([min.type, min.value]).toEqual(["number", "0.1"]);
+    expect([max.type, max.value]).toEqual(["number", "0.25"]);
+    // An authored group is not taken away in the pane.
+    expect(within(friction).queryByRole("button", { name: "Remove onboarding_friction" })).toBeNull();
     const opening = screen.getByTestId("entity-input-opening_amount") as HTMLInputElement;
     expect(opening.type).toBe("number");
     expect(opening.value).toBe("0");
@@ -527,12 +564,13 @@ describe("EntityPanel in Edit", () => {
     inspectAnswers({ status: 200, body: contract(productPayload) });
     const { onPreview } = renderPanel({ mode: "edit" });
     await screen.findByTestId("entity-header");
-    const friction = screen.getByTestId("entity-input-onboarding_friction");
-    await user.clear(friction);
-    await user.click(friction);
-    await user.paste("{min: 0.1");
+    // A group with one of its required parts emptied cannot be read.
+    const min = part("onboarding_friction", "onboarding_friction.min");
+    const max = part("onboarding_friction", "onboarding_friction.max");
+    await user.clear(min);
     const el = fieldEl("onboarding_friction");
-    expect(within(el).getByTestId("entity-field-error")).toHaveTextContent("Not valid JSON");
+    expect(within(el).getByTestId("entity-field-error")).toHaveTextContent("onboarding_friction.min: required");
+    expect(within(el).getByTestId("arg-error-onboarding_friction.min")).toHaveTextContent("required");
     expect(screen.getByTestId("entity-preview")).toBeDisabled();
     expect(screen.getByTestId("entity-batch-summary")).toHaveTextContent("1 field cannot be read");
     // An emptied field is not sent as a value.
@@ -541,9 +579,11 @@ describe("EntityPanel in Edit", () => {
     expect(within(fieldEl("product_label")).getByTestId("entity-field-error")).toHaveTextContent(
       "An empty field is not sent",
     );
-    await user.clear(friction);
-    await user.click(friction);
-    await user.paste('{"min": 0.2, "max": 0.3}');
+    await user.type(min, "0.2");
+    await user.clear(max);
+    await user.type(max, "0.3");
+    expect(within(el).queryByTestId("entity-field-error")).toBeNull();
+    expect(el).toHaveAttribute("data-changed", "true");
     await user.type(label, "Alpha Card");
     await user.click(screen.getByTestId("entity-preview"));
     expect(onPreview).toHaveBeenCalledWith([
@@ -1004,9 +1044,20 @@ describe("reading the form", () => {
       state: "changed",
       value: "y",
     });
-    // A list reordered as the same JSON is not a change; key order does not count.
-    const obj = f({ type: "object", value: { a: 1, b: 2 } });
-    expect(readDraft(obj, { text: '{"b": 2, "a": 1}', currency: "" })).toEqual({ state: "unchanged" });
+    // An open shape is the one raw input. The same JSON with its keys in
+    // another order is not a change.
+    const open = fieldContext(
+      f({ type: "object", value: null, edit: { op: "update_fee", arg: "filter", args: {} } }),
+      CATALOG,
+    );
+    const obj = f({ type: "object", value: { a: 1, b: 2 }, edit: { op: "update_fee", arg: "filter", args: {} } });
+    expect(inputKind(obj, open)).toBe("json");
+    expect(readDraft(obj, { text: '{"b": 2, "a": 1}', currency: "" }, open)).toEqual({ state: "unchanged" });
+    expect(readDraft(obj, { text: '{"a": 2}', currency: "" }, open)).toEqual({ state: "changed", value: { a: 2 } });
+    expect(readDraft(obj, { text: "{a: 2", currency: "" }, open).state).toBe("invalid");
+    // An object the catalog publishes no shape for has no input: nothing typed, nothing read.
+    expect(inputKind(obj, null)).toBe("form");
+    expect(readDraft(obj, { text: '{"a": 2}', currency: "" }, null)).toEqual({ state: "unchanged" });
   });
 
   it("groups changed fields by operation and id arguments, whatever the key order", () => {
@@ -1115,9 +1166,25 @@ describe("EntityPanel on the answers of the service", () => {
       shown.forEach((el, idx) => {
         const editable = fields[idx].edit !== null;
         expect(el.getAttribute("data-editable")).toBe(editable ? "true" : "false");
-        expect(el.querySelector("input, select, textarea") !== null).toBe(editable);
+        // A control: an input, or the Add button of a group that is not authored.
+        expect(el.querySelector("input, select, textarea, button") !== null).toBe(editable);
         expect(el).toHaveAttribute("data-changed", "false");
+        // No field falls back to "open the form": the catalog has its shape.
+        expect(el.getAttribute("data-input")).not.toBe("form");
       });
+      // A raw JSON input only where the catalog marks the shape open.
+      for (const box of document.querySelectorAll<HTMLElement>("[data-testid='entity-panel'] textarea")) {
+        const holder = box.closest<HTMLElement>("[data-testid='entity-field']")!;
+        const field = fields[shown.indexOf(holder)];
+        const jsonBox = box.getAttribute("data-open-shape") === "true";
+        if (jsonBox) {
+          const entry = [...CATALOG.operations, ...CATALOG.kits].find((e) => e.name === field.edit?.op);
+          expect(entry?.arguments.properties[field.edit!.arg]["x-open-shape"]).toBe(true);
+        } else {
+          // The multi-line box of a long text.
+          expect(field.type).toBe("string");
+        }
+      }
       expect(fields.some((f) => f.edit !== null)).toBe(true);
       expect(fields.some((f) => f.edit === null)).toBe(true);
       // Nothing is a change until the author types.
@@ -1444,5 +1511,208 @@ describe("EntityPanel on the answers of the service", () => {
         }
       }
     });
+  });
+});
+
+// ADR-0012 decision 26: "Forms are structured at every depth... A raw JSON
+// input remains only for a value whose shape chapter 40 leaves open." Spec 97
+// §Editor UI: "In Edit, the same pane is a form."
+describe("EntityPanel in Edit: objects and lists are structured controls", () => {
+  const inputs = (key: string) => screen.getAllByTestId(`entity-input-${key}`);
+
+  it("every object or list field of the captured answers has the catalog's shape, and only an open shape is JSON", () => {
+    const seen: Record<string, number> = {};
+    for (const name of CAPTURED_PAYLOADS) {
+      for (const field of allFields(service(name).body)) {
+        if (!field.edit) continue;
+        const context = fieldContext(field, CATALOG);
+        const kind = inputKind(field, context);
+        if (field.type !== "object" && field.type !== "list") continue;
+        seen[kind] = (seen[kind] ?? 0) + 1;
+        if (kind === "json") expect(context?.schema["x-open-shape"], `${name}.${field.key}`).toBe(true);
+        else expect(["structured", "multi"], `${name}.${field.key}`).toContain(kind);
+        // Untouched, it is no change; and what its controls read back for
+        // the authored value is the authored value.
+        expect(readDraft(field, initialDraft(field, context), context)).toEqual({ state: "unchanged" });
+      }
+    }
+    expect(seen.structured).toBeGreaterThan(15);
+    expect(seen.json).toBeGreaterThan(0);
+    expect(seen.form).toBeUndefined();
+  });
+
+  it("the destinations of an intent are rows with a role picker; one changed part sends the whole list", async () => {
+    const user = userEvent.setup();
+    const answer = service("profile");
+    const fields = allFields(answer.body).filter((f) => f.key === "destinations");
+    const field = fields[0];
+    const authored = field.value as Record<string, unknown>[];
+    inspectAnswers(answer);
+    const { onPreview } = renderPanel({ mode: "edit", nodeId: answer.body.node_id });
+    await screen.findByTestId("entity-header");
+    const block = inputs("destinations")[0];
+    expect(block).toHaveAttribute("data-control", "structured");
+    expect(block.querySelector("textarea")).toBeNull();
+    expect(within(block).getByRole("group", { name: "destinations" })).toHaveAttribute(
+      "data-count",
+      String(authored.length),
+    );
+    // The role is a picker of the draft's entries; the policy a choice.
+    const role = within(block).getByLabelText("destinations.0.destination_role") as HTMLInputElement;
+    expect(role).toHaveAttribute("role", "combobox");
+    expect(role.value).toBe(authored[0].destination_role);
+    expect(within(block).getByLabelText("destinations.0.value_date_policy").tagName).toBe("SELECT");
+    const outgoing = within(block).getByLabelText("destinations.0.outgoing_intent_id");
+    await user.clear(outgoing);
+    await user.type(outgoing, "Other-Id");
+    const holder = block.closest<HTMLElement>("[data-testid='entity-field']")!;
+    expect(holder).toHaveAttribute("data-changed", "true");
+    await user.click(screen.getByTestId("entity-preview"));
+    expect(onPreview).toHaveBeenCalledWith([
+      {
+        op: field.edit!.op,
+        args: { ...field.edit!.args, destinations: [{ ...authored[0], outgoing_intent_id: "Other-Id" }] },
+      },
+    ]);
+    // Typed back, it is no change again.
+    await user.clear(outgoing);
+    await user.type(outgoing, authored[0].outgoing_intent_id as string);
+    expect(holder).toHaveAttribute("data-changed", "false");
+    expect(screen.getByTestId("entity-preview")).toBeDisabled();
+  });
+
+  it("a list can get a row, lose a row, and be sent empty on purpose", async () => {
+    const user = userEvent.setup();
+    const answer = service("fee");
+    const field = allFields(answer.body).find((f) => f.key === "trigger_ids")!;
+    const authored = field.value as string[];
+    inspectAnswers(answer);
+    const { onPreview } = renderPanel({ mode: "edit", nodeId: answer.body.node_id });
+    await screen.findByTestId("entity-header");
+    const block = inputs("trigger_ids")[0];
+    const holder = block.closest<HTMLElement>("[data-testid='entity-field']")!;
+    expect(within(block).getByLabelText("trigger_ids.0")).toHaveValue(authored[0]);
+    await user.click(within(block).getByRole("button", { name: "Add a row to trigger_ids" }));
+    await user.type(within(block).getByLabelText(`trigger_ids.${authored.length}`), "Another-Intent");
+    await user.keyboard("{Escape}");
+    await user.click(screen.getByTestId("entity-preview"));
+    expect(onPreview).toHaveBeenLastCalledWith([
+      { op: "update_fee", args: { ...field.edit!.args, trigger_ids: [...authored, "Another-Intent"] } },
+    ]);
+    // Every row removed: not a value. An empty list is said on purpose.
+    await user.click(screen.getByTestId("entity-reset"));
+    for (let i = authored.length - 1; i >= 0; i -= 1) {
+      await user.click(within(block).getByRole("button", { name: `Remove trigger_ids.${i}` }));
+    }
+    expect(within(holder).getByTestId("entity-field-error")).toHaveTextContent("An empty field is not sent");
+    expect(screen.getByTestId("entity-preview")).toBeDisabled();
+    await user.click(within(block).getByLabelText("Send trigger_ids as an empty list"));
+    await user.click(screen.getByTestId("entity-preview"));
+    expect(onPreview).toHaveBeenLastCalledWith([
+      { op: "update_fee", args: { ...field.edit!.args, trigger_ids: [] } },
+    ]);
+  });
+
+  it("a coding table is key and value rows; a role selector is a choice of selector kind with its picker", async () => {
+    const user = userEvent.setup();
+    const answer = service("product_channel");
+    const all = allFields(answer.body);
+    const table = all.find((f) => f.key === "coding_table")!;
+    const authored = table.value as Record<string, { mcc: unknown; threeds_rate: number }>;
+    const category = Object.keys(authored).find((key) => key !== "default")!;
+    inspectAnswers(answer);
+    const { onPreview } = renderPanel({ mode: "edit", nodeId: answer.body.node_id });
+    await screen.findByTestId("entity-header");
+    const block = inputs("coding_table")[0];
+    expect(block.querySelector("textarea")).toBeNull();
+    expect(within(block).getByLabelText("coding_table.default.mcc")).toHaveValue(String(authored.default.mcc));
+    const rate = within(block).getByLabelText(`coding_table.${category}.threeds_rate`);
+    await user.clear(rate);
+    await user.type(rate, "0.9");
+    await user.click(screen.getByTestId("entity-preview"));
+    const sent = onPreview.mock.calls[0][0][0] as { op: string; args: Record<string, unknown> };
+    expect(sent.op).toBe("update_product");
+    const expected: Record<string, unknown> = {};
+    for (const [key, coding] of Object.entries(authored)) {
+      expected[key] = { mcc: String(coding.mcc), threeds_rate: key === category ? 0.9 : coding.threeds_rate };
+    }
+    expect(sent.args).toEqual({ ...table.edit!.args, coding_table: expected });
+
+    // A role binding: the kind of selector, then the product from the draft.
+    const selector = all.find((f) => f.key === "selector")!;
+    const kindOf = within(inputs("selector")[0]).getByLabelText("selector selector kind") as HTMLSelectElement;
+    expect(kindOf.tagName).toBe("SELECT");
+    const value = selector.value as Record<string, unknown>;
+    expect(kindOf.value).toBe(value.local === true ? "local sink" : "product_id" in value ? "product" : "vendor");
+  });
+
+  it("an object that is not authored is added as a whole, and taken away again", async () => {
+    const user = userEvent.setup();
+    const payload = contract(productPayload);
+    const friction = allFields(payload).find((f) => f.key === "onboarding_friction")!;
+    // The same product with no friction authored.
+    friction.value = null;
+    inspectAnswers({ status: 200, body: payload });
+    const { onPreview } = renderPanel({ mode: "edit" });
+    await screen.findByTestId("entity-header");
+    const block = inputs("onboarding_friction")[0];
+    expect(within(block).queryByLabelText("onboarding_friction.min")).toBeNull();
+    await user.click(within(block).getByRole("button", { name: "Add onboarding_friction" }));
+    // Added and still empty: its required parts are named, nothing is sent.
+    expect(screen.getByTestId("entity-preview")).toBeDisabled();
+    await user.type(within(block).getByLabelText("onboarding_friction.min"), "0");
+    await user.type(within(block).getByLabelText("onboarding_friction.max"), "0.5");
+    await user.click(screen.getByTestId("entity-preview"));
+    expect(onPreview).toHaveBeenCalledWith([
+      { op: "update_product", args: { ...friction.edit!.args, onboarding_friction: { min: 0, max: 0.5 } } },
+    ]);
+    // Removed again: as it was, no change.
+    await user.click(within(block).getByRole("button", { name: "Remove onboarding_friction" }));
+    expect(screen.getByTestId("entity-preview")).toBeDisabled();
+    expect(screen.getByTestId("entity-batch-summary")).toHaveTextContent("No changes");
+  });
+
+  it("the open shape of a fee's filter is the one raw JSON input", async () => {
+    const user = userEvent.setup();
+    const answer = service("fee");
+    const field = allFields(answer.body).find((f) => f.key === "filter")!;
+    inspectAnswers(answer);
+    const { onPreview } = renderPanel({ mode: "edit", nodeId: answer.body.node_id });
+    await screen.findByTestId("entity-header");
+    const box = screen.getByTestId("entity-input-filter") as HTMLTextAreaElement;
+    expect(box.tagName).toBe("TEXTAREA");
+    expect(box).toHaveAttribute("data-open-shape", "true");
+    // It is the only JSON box of the pane.
+    const boxes = [...document.querySelectorAll("[data-testid='entity-panel'] textarea")];
+    expect(boxes.filter((el) => el.getAttribute("data-open-shape") === "true")).toEqual([box]);
+    await user.click(box);
+    await user.paste("{mcc: ");
+    expect(within(fieldEl("filter")).getByTestId("entity-field-error")).toHaveTextContent("Not valid JSON");
+    await user.clear(box);
+    await user.click(box);
+    await user.paste('{"mcc": ["5411"]}');
+    await user.click(screen.getByTestId("entity-preview"));
+    expect(onPreview).toHaveBeenCalledWith([
+      { op: "update_fee", args: { ...field.edit!.args, filter: { mcc: ["5411"] } } },
+    ]);
+  });
+
+  it("without a shape from the catalog there is no input: the value, and a button that opens the operation's form", async () => {
+    const user = userEvent.setup();
+    const payload = contract(productPayload);
+    const friction = allFields(payload).find((f) => f.key === "onboarding_friction")!;
+    inspectAnswers({ status: 200, body: payload });
+    const { onOpenOperation } = renderPanel({ mode: "edit", catalog: null });
+    await screen.findByTestId("entity-header");
+    const el = fieldEl("onboarding_friction");
+    expect(el).toHaveAttribute("data-input", "form");
+    expect(el.querySelector("input, select, textarea")).toBeNull();
+    expect(el).toHaveTextContent("min");
+    await user.click(within(el).getByRole("button", { name: "Edit in the operation form" }));
+    expect(onOpenOperation).toHaveBeenCalledWith("update_product", {
+      ...friction.edit!.args,
+      onboarding_friction: friction.value,
+    });
+    expect(screen.getByTestId("entity-preview")).toBeDisabled();
   });
 });

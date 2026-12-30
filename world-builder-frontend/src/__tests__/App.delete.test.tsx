@@ -1,8 +1,8 @@
 /* The guided delete, the graph actions and the diagnostics of the World
  * Builder page, end to end (spec 97 §Delete, §Editor UI; ADR-0012 decisions
- * 22 and 27; acceptance criteria 7, 19 and 28, UI side). The service is a
- * mocked `fetch` that answers with payloads captured from the real service
- * (deleteHarness.ts).
+ * 22, 26 and 27; acceptance criteria 7, 19 and 28, UI side), a delete inside
+ * a batch of two operations included. The service is a mocked `fetch` that
+ * answers with payloads captured from the real service (deleteHarness.ts).
  */
 
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
@@ -16,6 +16,7 @@ import {
   deleteCaptured,
   deleteService,
   GIFT_LINK_PATH,
+  LAST_PRODUCT_THEN_ANOTHER,
   type DeleteFamily,
 } from "./deleteHarness";
 import { captured } from "./editorHarness";
@@ -112,6 +113,34 @@ function previewBodies(service: ReturnType<typeof deleteService>) {
   return service.callsTo("POST", "/preview").map((c) => c.body);
 }
 
+/** The picker of the new target of the one listed reference. */
+function rebindPicker(): HTMLInputElement {
+  return screen.getByTestId("delete-rebind-target") as HTMLInputElement;
+}
+
+/** Open a picker and choose the entry with this id from its list. */
+async function chooseFrom(user: User, input: HTMLElement, id: string) {
+  await user.click(input);
+  const list = document.getElementById(input.getAttribute("aria-controls") ?? "");
+  if (!list) throw new Error("the picker shows no list");
+  const option = within(list)
+    .getAllByRole("option")
+    .find((el) => el.getAttribute("data-value") === id);
+  if (!option) throw new Error(`the picker does not offer '${id}'`);
+  await user.click(option);
+}
+
+/** Open the form of an operation from the operations menu. */
+async function openForm(user: User, op: string) {
+  const filter = await screen.findByTestId("operations-filter");
+  await user.clear(filter);
+  await user.type(filter, op);
+  await user.click(
+    screen.getAllByTestId("operation-item").find((b) => b.getAttribute("data-op") === op)!,
+  );
+  await screen.findByTestId("operation-form");
+}
+
 describe("guided delete (criterion 7)", () => {
   it("a delete refused while a Pop link names the product opens the dialog with that link", async () => {
     const { service, dialog } = await refusedDeleteOfGift();
@@ -130,11 +159,12 @@ describe("guided delete (criterion 7)", () => {
     for (const id of ["delete-cancel", "delete-rebind", "delete-remove-dependents", "delete-cascade"]) {
       expect(within(dialog).getByTestId(id)).toBeInTheDocument();
     }
-    // The rebind targets come from the open draft.
-    expect(within(dialog).getByTestId("delete-rebind-target")).toHaveAttribute(
-      "data-candidate-count",
-      "3",
-    );
+    // The reference has its picker, and the rebind targets come from the open
+    // draft: the other products the catalog lists. No JSON is typed.
+    const target = within(dialog).getByTestId("delete-rebind-target");
+    expect(within(dialog).getByLabelText(`rebind ${GIFT_LINK_PATH} to`)).toBe(target);
+    expect(target).toHaveAttribute("data-entries", "3");
+    expect(dialog.querySelector("textarea")).toBeNull();
     // Nothing was removed.
     expect(graphNodeIds()).toContain(GIFT_NODE);
     expect(service.callsTo("POST", "/apply")).toHaveLength(0);
@@ -395,10 +425,8 @@ describe("guided delete: rebind (criterion 19)", () => {
     const before = yamlText();
 
     // A target typed by hand that the draft does not have.
-    const missing = { [GIFT_LINK_PATH]: { vendor_id: "vendor_alpha", product_id: "prod_missing" } };
-    const map = within(dialog).getByTestId("delete-rebind-map");
-    await user.click(map);
-    await user.paste(JSON.stringify(missing));
+    const missing = { [GIFT_LINK_PATH]: { product_id: "prod_missing" } };
+    await user.type(rebindPicker(), "prod_missing");
     await user.click(within(dialog).getByTestId("delete-rebind"));
 
     const error = await screen.findByTestId("delete-attempt-error");
@@ -421,18 +449,15 @@ describe("guided delete: rebind (criterion 19)", () => {
     expect(screen.getByTestId("session-dirty")).toHaveAttribute("data-dirty", "false");
     expect(screen.getByTestId("btn-undo")).toBeDisabled();
     // What the author typed is still there to correct.
-    expect(JSON.parse((screen.getByTestId("delete-rebind-map") as HTMLTextAreaElement).value)).toEqual(
-      missing,
-    );
+    expect(rebindPicker()).toHaveValue("prod_missing");
   });
 
   it("a picked target builds the rebind map; a refused one can be changed, and the rebind is previewed", async () => {
     const { service, user, dialog } = await refusedDeleteOfGift();
     const before = yamlText();
-    const target = within(dialog).getByTestId("delete-rebind-target");
 
     // The Pop already links to this product: the service refuses the target.
-    await user.selectOptions(target, "vendor_alpha/prod_prepaid_alpha (RetailPayment-Card-Prepaid)");
+    await chooseFrom(user, rebindPicker(), "prod_prepaid_alpha");
     await user.click(within(dialog).getByTestId("delete-rebind"));
     const error = await screen.findByTestId("delete-attempt-error");
     expect(previewBodies(service)[1].operations[0].args).toEqual({
@@ -445,10 +470,8 @@ describe("guided delete: rebind (criterion 19)", () => {
     expect(yamlText()).toBe(before);
 
     // Choose again: a product nothing links to.
-    await user.selectOptions(
-      screen.getByTestId("delete-rebind-target"),
-      "vendor_alpha/prod_travel_alpha (RetailPayment-Card-Prepaid)",
-    );
+    expect(rebindPicker()).toHaveValue("prod_prepaid_alpha");
+    await chooseFrom(user, rebindPicker(), "prod_travel_alpha");
     await user.click(screen.getByTestId("delete-rebind"));
     await waitFor(() => expect(service.callsTo("POST", "/preview")).toHaveLength(3));
     expect(previewBodies(service)[2].operations[0].args).toEqual({
@@ -468,6 +491,166 @@ describe("guided delete: rebind (criterion 19)", () => {
     // Still only a preview: Cancel leaves the session unchanged.
     await user.click(screen.getByTestId("preview-cancel"));
     expect(screen.queryByTestId("preview-dialog")).toBeNull();
+    expect(service.callsTo("POST", "/apply")).toHaveLength(0);
+    expect(yamlText()).toBe(before);
+    expect(screen.getByTestId("session-revision")).toHaveTextContent("rev 0");
+  });
+});
+
+/* Spec 97 §Delete: the paths of a refusal hold for the batch the delete is
+ * in. The tray holds the delete of a vendor's last product and the
+ * `create_product` that gives the vendor another one. Alone, that delete
+ * offers only the cascade (the tests above); in this batch the vendor stands,
+ * so the dependents can be removed, and a cascade would delete the vendor the
+ * later operation adds the product to. */
+describe("guided delete inside a batch of two operations", () => {
+  const CHANNEL_NODE = "product:vendor_merchants_row/prod_card_acceptance";
+  const SECOND_NODE = "product:vendor_merchants_row/prod_second_row";
+  const MERCHANTS_NODE = "vendor:vendor_merchants_row";
+  const [DELETE_LAST, CREATE_SECOND] = LAST_PRODUCT_THEN_ANOTHER;
+
+  function trayOps(): string[] {
+    return screen.queryAllByTestId("batch-item").map((item) => item.getAttribute("data-op") ?? "");
+  }
+
+  /** Edit mode, with the two operations queued in the tray from their forms. */
+  async function queuedBatch() {
+    const ctx = await openWorld("channelBatch");
+    const { user } = ctx;
+    await editMode(user);
+
+    await openForm(user, "delete_product");
+    await chooseFrom(user, screen.getByTestId("arg-product_id"), "prod_card_acceptance");
+    await user.click(screen.getByTestId("operation-form-add-to-batch"));
+    await waitFor(() => expect(screen.queryByTestId("operation-form")).toBeNull());
+
+    await openForm(user, "create_product");
+    await chooseFrom(user, screen.getByTestId("arg-vendor_id"), "vendor_merchants_row");
+    await user.type(screen.getByTestId("arg-product_id"), "prod_second_row");
+    await user.type(screen.getByTestId("arg-product_label"), "Second product");
+    await user.selectOptions(screen.getByTestId("arg-product_class"), "GenericProduct");
+    await user.click(screen.getByTestId("operation-form-add-to-batch"));
+    await waitFor(() => expect(screen.queryByTestId("operation-form")).toBeNull());
+    return ctx;
+  }
+
+  it("offers the paths true for the batch; the chosen path previews the whole batch, Confirm applies both and Undo restores both", async () => {
+    const { service, user } = await queuedBatch();
+    const before = yamlText();
+    // Queuing previews nothing.
+    expect(trayOps()).toEqual(["delete_product", "create_product"]);
+    expect(service.callsTo("POST", "/preview")).toHaveLength(0);
+
+    // The tray is previewed as one batch, and the delete in it is refused.
+    await user.click(screen.getByTestId("batch-preview"));
+    const dialog = await screen.findByTestId("delete-dialog");
+    expect(previewBodies(service)).toEqual([{ operations: [DELETE_LAST, CREATE_SECOND] }]);
+    expect(screen.getByTestId("preview-refusal")).toHaveAttribute("data-reason", "references_remain");
+    expect(dialog).toHaveAttribute("data-op", "delete_product");
+    expect(within(dialog).getByTestId("delete-reference")).toHaveAttribute("data-path", CHANNEL_LINK_PATH);
+
+    // The paths are those of the batch. The vendor stands in it, so the
+    // dependents can be removed; a cascade is ruled out by the later
+    // operation, and the dialog says where the batch would be refused.
+    const refusal = deleteCaptured.channelBatchRefused().body.refusal!;
+    const reasonsOfBatch = (refusal.details as { unavailable: Record<string, string> }).unavailable;
+    expect(refusal.details.choices).toEqual(["cancel", "remove_dependents"]);
+    const remove = within(dialog).getByTestId("delete-remove-dependents");
+    expect(remove).toBeEnabled();
+    expect(remove).toHaveAttribute("data-unavailable", "false");
+    const cascade = within(dialog).getByTestId("delete-cascade");
+    expect(cascade).toBeDisabled();
+    expect(cascade).toHaveAttribute("data-unavailable", "true");
+    // The button still names what a cascade deletes: the vendor the later
+    // operation needs.
+    expect(cascade).toHaveTextContent("Cascade: also delete vendor 'vendor_merchants_row'");
+    expect(within(dialog).queryByTestId("delete-cascade-also")).toBeNull();
+    expect(within(dialog).getByTestId("delete-rebind")).toBeDisabled();
+    const reasons = within(dialog).getAllByTestId("delete-unavailable-reason");
+    expect(reasons.map((r) => r.getAttribute("data-path"))).toEqual(["rebind", "cascade"]);
+    expect(reasons[0].textContent).toContain(reasonsOfBatch.rebind);
+    expect(reasons[1].textContent).toContain(reasonsOfBatch.cascade);
+    expect(reasons[1].textContent).toContain("the batch is refused at operation 2 (create_product)");
+    expect(within(dialog).queryByTestId("delete-rebind-target")).toBeNull();
+    // Alone, the same delete offers the cascade and nothing else.
+    expect(deleteCaptured.channelRefused().body.refusal!.details.choices).toEqual(["cancel", "cascade"]);
+    // A path that cannot be used chooses nothing.
+    await user.click(cascade);
+    expect(service.callsTo("POST", "/preview")).toHaveLength(1);
+    // Nothing is applied, and the tray keeps the batch.
+    expect(trayOps()).toEqual(["delete_product", "create_product"]);
+    expect(service.callsTo("POST", "/apply")).toHaveLength(0);
+    expect(yamlText()).toBe(before);
+
+    // The chosen path previews the whole batch: the delete with its path,
+    // then the other operation, unchanged.
+    await user.click(remove);
+    await waitFor(() => expect(service.callsTo("POST", "/preview")).toHaveLength(2));
+    expect(previewBodies(service)[1]).toEqual({
+      operations: [
+        { op: DELETE_LAST.op, args: { ...DELETE_LAST.args, on_reference: "remove_dependents" } },
+        CREATE_SECOND,
+      ],
+    });
+    const removed = await screen.findAllByTestId("removed-row");
+    expect(screen.queryByTestId("delete-dialog")).toBeNull();
+    const preview = deleteCaptured.channelBatchRemoveDependents().body;
+    expect(preview.operations.map((call) => call.op)).toEqual(["delete_product", "create_product"]);
+    expect(removed).toHaveLength(preview.removed.length);
+    const listed = removed.map((r) => r.textContent).join(" | ");
+    expect(listed).toContain(CHANNEL_LINK_PATH);
+    expect(listed).toContain("world.vendor_agents[vendor_merchants_row].products[prod_card_acceptance]");
+    // The vendor is not among what is removed.
+    expect(removed.find((r) => r.textContent?.startsWith("vendor "))).toBeUndefined();
+    // Still a preview: the graph, the document and the tray are as they were.
+    expect(service.callsTo("POST", "/apply")).toHaveLength(0);
+    expect(graphNodeIds()).toContain(CHANNEL_NODE);
+    expect(graphNodeIds()).not.toContain(SECOND_NODE);
+    expect(yamlText()).toBe(before);
+    expect(trayOps()).toEqual(["delete_product", "create_product"]);
+
+    // Confirm applies both operations as one batch, and the tray empties.
+    await user.click(screen.getByTestId("preview-confirm"));
+    await waitFor(() => expect(screen.queryByTestId("preview-dialog")).toBeNull());
+    expect(service.callsTo("POST", "/apply").map((c) => c.body)).toEqual([{ preview_id: preview.preview_id }]);
+    const applied = deleteCaptured.channelBatchApplied().body;
+    await waitFor(() => expect(graphNodeIds()).not.toContain(CHANNEL_NODE));
+    expect(graphNodeIds()).toEqual(expect.arrayContaining([SECOND_NODE, MERCHANTS_NODE]));
+    expect(yamlText()).toBe(applied.document.yaml_text);
+    expect(yamlText()).not.toContain("prod_card_acceptance");
+    expect(yamlText()).toContain("product_id: prod_second_row");
+    expect(screen.queryByTestId("batch-tray")).toBeNull();
+    expect(screen.getByTestId("session-revision")).toHaveTextContent("rev 1");
+    expect(applied.undo_depth).toBe(1);
+    const undo = screen.getByTestId("btn-undo");
+    expect(undo).toBeEnabled();
+    expect(undo).toHaveAttribute("title", `Undo: ${applied.undo_label}`);
+    expect(applied.undo_label).toContain("delete_product");
+    expect(applied.undo_label).toContain("create_product");
+
+    // One undo restores both: the deleted product and its link are back, and
+    // the product the batch created is gone.
+    await user.click(undo);
+    await waitFor(() => expect(graphNodeIds()).toContain(CHANNEL_NODE));
+    expect(service.callsTo("POST", "/undo")).toHaveLength(1);
+    expect(graphNodeIds()).not.toContain(SECOND_NODE);
+    expect(graphNodeIds()).toContain(MERCHANTS_NODE);
+    expect(yamlText()).toBe(before);
+    expect(yamlText()).toContain("prod_card_acceptance");
+    expect(yamlText()).not.toContain("prod_second_row");
+    expect(diagnosticCodes()).toEqual(codesOf(deleteCaptured.openChannelBatch().body));
+  });
+
+  it("Cancel in the dialog leaves the draft unchanged and the batch in the tray", async () => {
+    const { service, user } = await queuedBatch();
+    const before = yamlText();
+    await user.click(screen.getByTestId("batch-preview"));
+    const dialog = await screen.findByTestId("delete-dialog");
+    await user.click(within(dialog).getByTestId("delete-cancel"));
+    expect(screen.queryByTestId("delete-dialog")).toBeNull();
+    expect(screen.queryByTestId("preview-dialog")).toBeNull();
+    expect(trayOps()).toEqual(["delete_product", "create_product"]);
+    expect(service.callsTo("POST", "/preview")).toHaveLength(1);
     expect(service.callsTo("POST", "/apply")).toHaveLength(0);
     expect(yamlText()).toBe(before);
     expect(screen.getByTestId("session-revision")).toHaveTextContent("rev 0");

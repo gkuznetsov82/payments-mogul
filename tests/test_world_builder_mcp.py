@@ -1317,7 +1317,8 @@ def test_preview_operations_returns_route_mismatches_and_companion_fixes_in_full
             "pipeline_profile_id": "profile_rail", "demand_id": "sd_load_pop_to_rail", "debtor_role": "load_payer"}}],
     }
     monkeypatch.setattr(routes_mod, "route_mismatches", lambda before, after: [dict(mismatch)])
-    monkeypatch.setattr(companion_fixes_mod, "companion_fixes", lambda before, after, validation: [dict(fix)])
+    monkeypatch.setattr(companion_fixes_mod, "companion_fixes",
+                        lambda before, after, validation, renames: [dict(fix)])
 
     opened, _ = tool_host.call("open_session", {"template": TEMPLATE})
     session = tool_host.store.get(opened["session_id"])
@@ -1348,7 +1349,7 @@ def test_preview_operations_returns_route_mismatches_and_companion_fixes_in_full
 
     # With no finding the lists are there and empty, and nothing is asked.
     monkeypatch.setattr(routes_mod, "route_mismatches", lambda before, after: [])
-    monkeypatch.setattr(companion_fixes_mod, "companion_fixes", lambda before, after, validation: [])
+    monkeypatch.setattr(companion_fixes_mod, "companion_fixes", lambda before, after, validation, renames: [])
     plain, _ = tool_host.call("preview_operations", {"session_id": session.session_id, "operations": _seed(10)})
     assert plain["route_mismatches"] == [] and plain["companion_fixes"] == []
     assert "route_mismatches" not in plain["next"] and "companion_fixes" not in plain["next"]
@@ -1665,6 +1666,15 @@ def test_prompts_and_tool_descriptions_carry_the_workflow_of_the_brief(tool_host
         assert re.search(r"Leave a kit's .*intent ids out of a proposal unless the user named them or "
                          r"the kit asked for a choice", flat), name
         assert "When a kit refusal lists candidates" in flat and "ask which one to use" in flat, name
+        assert "instrument_roles names a selector only where the world gives several" in flat, name
+        assert "declares the Onboard intent" in flat, name
+        # A fix may leave a side unrepaired; arguments that name an entity come from the world.
+        assert "Its text may name a contract side it does not repair" in flat, name
+        assert "Take such a value from the world" in flat and "Do not invent one" in flat, name
+        # Delete: the paths of a refusal, the last product of a vendor, a Pop.
+        assert "the paths that can be used, and the reason for each path that cannot" in flat, name
+        assert "For the last product of a vendor only cascade can be used, and it deletes the vendor too" in flat, name
+        assert "delete_pop offers no rebind" in flat, name
         # Still no edit by YAML, and no rate.
         assert "replacement YAML" in flat, name
         assert not re.search(r"\d\s*%|\bbps\b|\d+\.\d+|[$€£]\s*\d|\b(USD|EUR|GBP)\b", flat), name
@@ -1741,6 +1751,13 @@ def test_world_builder_readme_describes_undo_export_and_the_preview_findings() -
                   "settles purchases and refunds at the scheme", "`scheme.settlement_opening_amount`",
                   "`cascade` also deletes the vendor", "does not offer `rebind`",
                   "generated from the operation catalog", "`fees[].filter`"):
+        assert words in readme, words
+    # What a companion fix does and where it offers none; the delete that answers in a batch.
+    for words in ("A fix changes who is named on a contract. It opens no money.",
+                  "No new role on an instrument for another product",
+                  "Such a side gets no fix, and the text of the fix names it",
+                  "the debtor of `sd_load_pop_to_rail` becomes `load_payer`",
+                  "the refusal is raised for the delete that leaves the vendor empty"):
         assert words in readme, words
     assert "No tool writes YAML" not in readme
     _names_no_world_id([readme])

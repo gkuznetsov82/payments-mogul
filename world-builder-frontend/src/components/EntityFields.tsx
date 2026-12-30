@@ -6,8 +6,29 @@
 // options and the operation that changes it; this file only turns that into
 // text, an input and a value. The only checks are that what was typed can be
 // read as the declared type; every world rule is the service's.
+//
+// A field whose value is an object or a list (a friction range, the
+// destinations of an intent, a role selector, a coding table) is edited with
+// the generated controls of the operation forms (components/forms/
+// SchemaFields.tsx): its shape is the schema the catalog publishes for the
+// argument its edit hint names (`edit.op`, `edit.arg`). Forms are structured
+// at every depth (ADR-0012 decision 26): a raw JSON input is rendered only
+// for a schema the catalog marks `x-open-shape`. A field the catalog
+// publishes no shape for has no input here: it is shown as it is, with a
+// button that opens the operation's form.
 
-import type { InspectField } from "../lib/editorTypes";
+import { controlOf } from "../lib/catalogSchema";
+import type { ArgumentSchema, Catalog, InspectField, ReferenceIndex } from "../lib/editorTypes";
+import {
+  groupFrame,
+  groupFromValue,
+  readField,
+  stateFromValue,
+  type FieldState,
+  type FormReport,
+  type RuntimeFrame,
+} from "../lib/formState";
+import { Field, FormEnvContext, type FormEnv } from "./forms/SchemaFields";
 
 // ------------------------------------------------------------------ helpers
 
@@ -201,21 +222,77 @@ export type InputKind =
   | "money"
   | "select"
   | "multi"
-  | "json";
+  /** The generated controls of the argument's schema: groups, rows, pickers. */
+  | "structured"
+  /** A raw JSON input: only for a schema marked `x-open-shape`. */
+  | "json"
+  /** No input in the pane: the value, and a button that opens the form. */
+  | "form";
 
 /** What the user has typed for one field; `text` holds `true` / `false` for a
  *  checkbox, the option index for a select, and the chosen values as JSON for
- *  a list with options. */
+ *  a list with options. A structured field holds the state of its generated
+ *  controls instead. */
 export interface FieldDraft {
   text: string;
   currency: string;
+  state?: FieldState;
 }
 
 function optionsOf(field: InspectField): unknown[] {
   return Array.isArray(field.options) ? field.options : [];
 }
 
-export function inputKind(field: InspectField): InputKind {
+/** What the catalog says about the argument a field's edit hint names: the
+ *  schema of the argument, and the operation's other arguments as the hint
+ *  gives them (the ids that address the entity), which the pickers and the
+ *  conditions of the schema read. */
+export interface FieldContext {
+  schema: ArgumentSchema;
+  /** The schema as the pane shows it: the pane has the field's own help. */
+  shown: ArgumentSchema;
+  frames: RuntimeFrame[];
+  references: ReferenceIndex | null;
+  suggestedIds: Record<string, string> | null;
+}
+
+const contexts = new WeakMap<InspectField, { catalog: Catalog; context: FieldContext | null }>();
+
+/** The catalog's shape for a field, or null when it publishes none (no
+ *  catalog yet, a field with no edit hint, an operation or an argument the
+ *  catalog does not have). */
+export function fieldContext(field: InspectField, catalog: Catalog | null | undefined): FieldContext | null {
+  if (!catalog || !field.edit) return null;
+  const cached = contexts.get(field);
+  if (cached && cached.catalog === catalog) return cached.context;
+  const { op, arg, args } = field.edit;
+  const entry = [...catalog.operations, ...catalog.kits].find((e) => e.name === op);
+  const schema = entry?.arguments.properties?.[arg];
+  let context: FieldContext | null = null;
+  if (entry && schema) {
+    const { description: _description, ...shown } = schema;
+    context = {
+      schema,
+      shown,
+      frames: [groupFrame(entry.arguments, groupFromValue(entry.arguments, args ?? {}, true))],
+      references: catalog.helpers?.references ?? null,
+      suggestedIds: catalog.helpers?.suggested_ids ?? null,
+    };
+  }
+  contexts.set(field, { catalog, context });
+  return context;
+}
+
+/** The input of a field whose value is an object or a list: the generated
+ *  controls of its schema, the raw input of an open shape, or none. */
+function nestedKind(context: FieldContext | null | undefined): InputKind {
+  if (!context) return "form";
+  const control = controlOf(context.schema);
+  if (control === "json") return "json";
+  return control === "?" ? "form" : "structured";
+}
+
+export function inputKind(field: InspectField, context?: FieldContext | null): InputKind {
   switch (field.type) {
     case "boolean":
       return "boolean";
@@ -229,20 +306,34 @@ export function inputKind(field: InspectField): InputKind {
     case "ref":
       return optionsOf(field).length > 0 ? "select" : "text";
     case "list": {
-      // A list of declared values is a set of checkboxes; any other list is JSON.
+      // A list of declared values is a set of checkboxes; any other list
+      // takes the controls of its schema.
       const scalarItems =
         field.value === null ||
         field.value === undefined ||
         (Array.isArray(field.value) && field.value.every((item) => !isPlainObject(item) && !Array.isArray(item)));
-      return optionsOf(field).length > 0 && scalarItems ? "multi" : "json";
+      return optionsOf(field).length > 0 && scalarItems ? "multi" : nestedKind(context);
     }
     case "object":
-      return "json";
+      return nestedKind(context);
     case "string":
       return "text";
     default:
-      return isPlainObject(field.value) || Array.isArray(field.value) ? "json" : "text";
+      return isPlainObject(field.value) || Array.isArray(field.value) ? nestedKind(context) : "text";
   }
+}
+
+const initialStates = new WeakMap<InspectField, { schema: ArgumentSchema; state: FieldState }>();
+
+/** The state of a structured field's controls as authored. One state per
+ *  field and schema: its rows keep their identity from one render to the next. */
+export function structuredInitial(field: InspectField, context: FieldContext): FieldState {
+  const cached = initialStates.get(field);
+  if (cached && cached.schema === context.schema) return cached.state;
+  // A group that is not authored starts as not added.
+  const state = stateFromValue(context.schema, field.value, !isUnset(field.value));
+  initialStates.set(field, { schema: context.schema, state });
+  return state;
 }
 
 /** The options of a select: the declared ones, and the authored value first
@@ -256,9 +347,13 @@ export function selectOptions(field: InspectField): unknown[] {
 
 const isUnset = (value: unknown) => value === null || value === undefined;
 
-export function initialDraft(field: InspectField): FieldDraft {
+export function initialDraft(field: InspectField, context?: FieldContext | null): FieldDraft {
   const { value } = field;
-  switch (inputKind(field)) {
+  switch (inputKind(field, context)) {
+    case "structured":
+      return { text: "", currency: "", state: structuredInitial(field, context as FieldContext) };
+    case "form":
+      return { text: "", currency: "" };
     case "boolean":
       return { text: value === true ? "true" : "false", currency: "" };
     case "money":
@@ -307,18 +402,53 @@ export function isLongText(text: string): boolean {
 export type DraftReading =
   | { state: "unchanged" }
   | { state: "changed"; value: unknown }
-  | { state: "invalid"; error: string };
+  /** `errors`: for a structured field, why each of its controls cannot be
+   *  read, by the path of the control. */
+  | { state: "invalid"; error: string; errors?: Record<string, string> };
 
 const EMPTY_HINT = "Give a value. An empty field is not sent; Reset keeps the authored value.";
 
+/** What the generated controls of a structured field hold, against the
+ *  authored value. */
+function readStructured(field: InspectField, draft: FieldDraft, context: FieldContext): DraftReading {
+  const initial = structuredInitial(field, context);
+  const state = draft.state ?? initial;
+  if (state === initial) return { state: "unchanged" };
+  const path = field.edit?.arg ?? field.key;
+  const report: FormReport = { errors: {}, warnings: [] };
+  const result = readField(context.schema, state, context.frames, path, report);
+  const errors = Object.entries(report.errors);
+  if (errors.length > 0) {
+    const [at, why] = errors[0];
+    const more = errors.length > 1 ? ` (and ${errors.length - 1} more)` : "";
+    return { state: "invalid", error: `${at}: ${why}${more}`, errors: report.errors };
+  }
+  const original = field.value;
+  if (!result.given) return isUnset(original) ? { state: "unchanged" } : { state: "invalid", error: EMPTY_HINT };
+  // What the controls read back for the authored value is the authored
+  // value, also where the document holds a number as text reads it.
+  const quiet: FormReport = { errors: {}, warnings: [] };
+  const authored = readField(context.schema, initial, context.frames, path, quiet);
+  if (sameValue(result.value, original) || (authored.given && sameValue(result.value, authored.value))) {
+    return { state: "unchanged" };
+  }
+  return { state: "changed", value: result.value };
+}
+
 /** What a draft means against the authored value: nothing, a new value, or
  *  text that cannot be read as the field's type. */
-export function readDraft(field: InspectField, draft: FieldDraft | undefined): DraftReading {
+export function readDraft(
+  field: InspectField,
+  draft: FieldDraft | undefined,
+  context?: FieldContext | null,
+): DraftReading {
   if (!draft) return { state: "unchanged" };
   const original = field.value;
-  const start = initialDraft(field);
+  const kind = inputKind(field, context);
+  if (kind === "form") return { state: "unchanged" };
+  if (kind === "structured") return readStructured(field, draft, context as FieldContext);
+  const start = initialDraft(field, context);
   if (draft.text === start.text && draft.currency === start.currency) return { state: "unchanged" };
-  const kind = inputKind(field);
   const raw = draft.text.trim();
   let value: unknown;
 
@@ -402,15 +532,75 @@ export interface FieldInputProps {
   /** `id` of the main input, for the label's `htmlFor`. */
   inputId: string;
   onChange: (draft: FieldDraft) => void;
+  /** The catalog's shape for the field (`fieldContext`). */
+  context?: FieldContext | null;
+  /** A structured field: why each control cannot be read, by its path. */
+  errors?: Record<string, string>;
+  /** A field with no input here: open the form of its operation. */
+  onOpenForm?: () => void;
 }
 
+const NO_IDS: ReadonlySet<string> = new Set();
+
 /** The input of one editable field. `data-testid` is `entity-input-<key>`;
- *  the currency of a money field is `entity-input-<key>-currency`. */
-export function FieldInput({ field, draft, inputId, onChange }: FieldInputProps) {
+ *  the currency of a money field is `entity-input-<key>-currency`. A
+ *  structured field is a block with that test id (`data-control=
+ *  "structured"`) that holds the generated controls, each named by its path
+ *  from the argument (`destinations.0.destination_role`). */
+export function FieldInput({ field, draft, inputId, onChange, context, errors, onOpenForm }: FieldInputProps) {
   const testId = `entity-input-${field.key}`;
-  const kind = inputKind(field);
+  const kind = inputKind(field, context);
   const set = (text: string) => onChange({ ...draft, text });
   switch (kind) {
+    case "structured": {
+      const shape = context as FieldContext;
+      const path = field.edit?.arg ?? field.key;
+      const env: FormEnv = {
+        formId: inputId,
+        references: shape.references,
+        suggestedIds: shape.suggestedIds,
+        taken: NO_IDS,
+        errors: errors ?? {},
+        asked: {},
+        touch: () => {},
+        chooseCandidate: () => {},
+      };
+      const authored = field.value !== null && field.value !== undefined;
+      return (
+        <div className="wb-entity-structured" data-testid={testId} data-control="structured" data-arg={path}>
+          <FormEnvContext.Provider value={env}>
+            <Field
+              name={path}
+              path={path}
+              uid="v"
+              schema={shape.shown}
+              state={draft.state ?? structuredInitial(field, shape)}
+              frames={shape.frames}
+              required={null}
+              // An authored group cannot be taken away here (that is the
+              // operation's `clear`); one that is not authored can be added.
+              fixed={authored}
+              onChange={(next) => onChange({ ...draft, state: next })}
+            />
+          </FormEnvContext.Provider>
+        </div>
+      );
+    }
+    case "form":
+      return (
+        <span className="wb-entity-inform" data-testid={testId} data-control="form">
+          <FieldValue field={field} />
+          <button
+            type="button"
+            className="wb-entity-open-form"
+            data-testid={`${testId}-open`}
+            title={`${field.edit?.op ?? "the operation"}: opens the form; the preview shows the change`}
+            onClick={() => onOpenForm?.()}
+          >
+            Edit in the operation form
+          </button>
+        </span>
+      );
     case "boolean":
       return (
         <label className="wb-entity-check">
@@ -500,10 +690,12 @@ export function FieldInput({ field, draft, inputId, onChange }: FieldInputProps)
       );
     }
     case "json":
+      // The one raw input: a value whose shape chapter 40 leaves open.
       return (
         <textarea
           id={inputId}
           data-testid={testId}
+          data-open-shape="true"
           spellCheck={false}
           rows={Math.min(12, Math.max(2, draft.text.split("\n").length))}
           value={draft.text}

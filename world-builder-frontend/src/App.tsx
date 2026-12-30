@@ -29,6 +29,7 @@ import {
   type DeleteFlow,
   type PendingChoice,
 } from "./lib/deleteFlow";
+import { textsOf } from "./lib/catalogSchema";
 import type { OpenSource } from "./lib/editorApi";
 import { downloadText, exportFileName } from "./lib/editorFormat";
 import type {
@@ -129,6 +130,9 @@ interface FormState {
   /** The refusal of the form's last preview, when the form takes it back on
    *  the arguments it names. */
   refusal: Refusal | null;
+  /** The place in the batch tray the form was opened from: its result goes
+   *  back there. Null for a form that is not a queued operation. */
+  traySlot: number | null;
 }
 
 /** The reasons of a refused preview that ask the author for an argument of
@@ -147,6 +151,18 @@ function namesArguments(refusal: Refusal | null): refusal is Refusal {
     (Array.isArray(details.fields) && details.fields.length > 0) ||
     typeof details.argument === "string"
   );
+}
+
+/** The operation of a refused batch whose form takes the refusal back: the
+ *  refusal asks for an argument (a missing argument or money fact, with the
+ *  candidates it lists) of the operation at `refusal.index`. Null when the
+ *  refusal is the preview dialog's. */
+function refusedSlot(refusal: Refusal | null | undefined, operations: OperationCall[]): number | null {
+  if (!refusal || !FORM_REFUSAL_REASONS.has(refusal.reason) || !namesArguments(refusal)) return null;
+  const index =
+    typeof refusal.index === "number" ? refusal.index : operations.length === 1 ? 0 : null;
+  if (index === null || !Number.isInteger(index) || index < 0 || index >= operations.length) return null;
+  return index;
 }
 
 /** A dirty session was about to be closed: what for, and what to do once it is. */
@@ -1194,7 +1210,12 @@ export default function App() {
   /** Open the form for one operation of the catalog (the generic path every
    *  graph action, kit and entity form goes through). */
   const openOperation = useCallback(
-    (op: string, args?: Record<string, unknown>, refusal?: Refusal | null) => {
+    (
+      op: string,
+      args?: Record<string, unknown>,
+      refusal?: Refusal | null,
+      traySlot?: number | null,
+    ) => {
       const catalog = editor.catalog;
       const entry = catalog
         ? [...catalog.operations, ...catalog.kits].find((e) => e.name === op)
@@ -1206,6 +1227,7 @@ export default function App() {
         initialValues: args ?? {},
         nonce: formNonceRef.current,
         refusal: refusal ?? null,
+        traySlot: traySlot ?? null,
       });
     },
     [editor.catalog],
@@ -1227,15 +1249,10 @@ export default function App() {
   async function previewFromForm(call: OperationCall) {
     setTrayPreviewOpen(false);
     const result = await editor.preview([call], {
-      holdRefusal: (refused) =>
-        FORM_REFUSAL_REASONS.has(refused.refusal?.reason ?? "") && namesArguments(refused.refusal),
+      holdRefusal: (refused) => refusedSlot(refused.refusal, [call]) !== null,
     });
     if (!result) return;
-    if (
-      result.kind === "refused" &&
-      FORM_REFUSAL_REASONS.has(result.refusal?.reason ?? "") &&
-      namesArguments(result.refusal)
-    ) {
+    if (result.kind === "refused" && refusedSlot(result.refusal, [call]) !== null) {
       const refusal = result.refusal;
       setFormState((open) => (open && open.entry.name === call.op ? { ...open, refusal } : open));
       return;
@@ -1243,11 +1260,53 @@ export default function App() {
     setFormState(null);
   }
 
-  /** Preview the queued operations as one batch, in the order of the tray. */
-  async function previewBatch() {
-    if (batch.length === 0) return;
-    const result = await editor.preview(batch);
-    setTrayPreviewOpen(result !== null);
+  /** The place of a refused batch whose form can take the refusal back: the
+   *  operation there is one the catalog has a form for. */
+  function formSlotOf(refusal: Refusal | null | undefined, operations: OperationCall[]): number | null {
+    const slot = refusedSlot(refusal, operations);
+    if (slot === null) return null;
+    const known = editor.catalog
+      ? [...editor.catalog.operations, ...editor.catalog.kits].some((e) => e.name === operations[slot].op)
+      : false;
+    return known ? slot : null;
+  }
+
+  /** Preview the queued operations as one batch, in the order of the tray.
+   *  A proposal, and any refusal about the batch as a whole, opens in the
+   *  preview dialog. A refusal that asks for an argument of one queued
+   *  operation (a missing argument or money fact, with the candidates that
+   *  exist at that point of the batch) opens that operation's form on the
+   *  fields it names; the form writes the answer back into the same place of
+   *  the tray (spec 97 §Editor UI, §Fitting kits to existing routes). */
+  async function previewBatch(operations: OperationCall[] = batch) {
+    if (operations.length === 0) return;
+    const result = await editor.preview(operations, {
+      holdRefusal: (refused) => formSlotOf(refused.refusal, operations) !== null,
+    });
+    if (!result) return;
+    const slot = result.kind === "refused" ? formSlotOf(result.refusal, operations) : null;
+    if (result.kind === "refused" && slot !== null) {
+      const call = operations[slot];
+      const refusal = result.refusal;
+      setTrayPreviewOpen(false);
+      if (formState && formState.traySlot === slot && formState.entry.name === call.op) {
+        // The form the batch was previewed from stays open with what was typed.
+        setFormState((open) => (open && open.traySlot === slot ? { ...open, refusal } : open));
+      } else {
+        openOperation(call.op, call.args ?? {}, refusal, slot);
+      }
+      return;
+    }
+    setFormState(null);
+    setTrayPreviewOpen(true);
+  }
+
+  /** The form of a queued operation was submitted: its result replaces the
+   *  operation in the tray. */
+  function writeTraySlot(slot: number, call: OperationCall): OperationCall[] {
+    const next = batch.map((queued, i) => (i === slot ? call : queued));
+    setBatch(next);
+    return next;
   }
 
   /** Confirm the open preview. The tray empties when the preview was its own. */
@@ -1376,8 +1435,10 @@ export default function App() {
     // A refusal that names arguments of the call goes with it: the form marks
     // those fields and says what was refused.
     const refusal = open.kind === "refused" && namesArguments(open.refusal) ? open.refusal : null;
+    // The one operation of the tray is edited in its place of the tray.
+    const slot = trayPreviewOpen && batch.length === 1 ? 0 : null;
     cancelPreview();
-    openOperation(call.op, call.args ?? {}, refusal);
+    openOperation(call.op, call.args ?? {}, refusal, slot);
   }
 
   /** A delete was refused while references remain, and the author chose how
@@ -1473,7 +1534,6 @@ export default function App() {
       : null;
   const canEditArguments =
     currentPreview !== null &&
-    !trayPreviewOpen &&
     currentPreview.operations.length === 1 &&
     (currentPreview.kind === "refused" || currentPreview.body.origin === "ui") &&
     Boolean(
@@ -1482,6 +1542,17 @@ export default function App() {
           (e) => e.name === currentPreview.operations[0].op,
         ),
     );
+
+  // The ids the other queued operations name: an unused id a form offers is
+  // none of them, or the batch would be refused for an id used twice.
+  const formSlot = formState?.traySlot ?? null;
+  const reservedIds = useMemo(() => {
+    const ids = new Set<string>();
+    batch.forEach((call, index) => {
+      if (index !== formSlot) textsOf(call.args ?? {}, ids);
+    });
+    return ids;
+  }, [batch, formSlot]);
 
   const catalogNames = useMemo(
     () =>
@@ -1755,6 +1826,10 @@ export default function App() {
         <BatchTray
           operations={batch}
           busy={editor.busy}
+          onEdit={(index) => {
+            const call = batch[index];
+            if (call) openOperation(call.op, call.args ?? {}, null, index);
+          }}
           onRemove={(index) => setBatch((queued) => queued.filter((_, i) => i !== index))}
           onClear={() => setBatch([])}
           onPreview={() => void previewBatch()}
@@ -2090,6 +2165,7 @@ export default function App() {
                 onSelectNode={(nodeId) => navigateToNode(nodeId, null)}
                 onPreview={(operations) => void previewOperations(operations)}
                 onOpenOperation={openOperation}
+                catalog={editor.catalog}
               />
             </FieldFocusScope>
           </FieldFocusProvider>
@@ -2152,9 +2228,14 @@ export default function App() {
 
       {formState && (
         <Modal
-          title="Operation"
+          title={
+            formState.traySlot === null
+              ? "Operation"
+              : `Operation ${formState.traySlot + 1} of the batch (${batch.length})`
+          }
           testId="operation-form-dialog"
           onDismiss={() => setFormState(null)}
+          fill
         >
           <OperationForm
             key={`${formState.entry.name}-${formState.nonce}`}
@@ -2163,12 +2244,22 @@ export default function App() {
             references={editor.catalog?.helpers.references ?? null}
             suggestedIds={editor.catalog?.helpers.suggested_ids ?? null}
             refusal={formState.refusal}
+            reserved={reservedIds}
             busy={editor.busy}
-            onSubmit={(call) => void previewFromForm(call)}
+            submitLabel={formState.traySlot === null ? undefined : `Preview batch (${batch.length})`}
+            batchLabel={formState.traySlot === null ? undefined : "Update in batch"}
+            onSubmit={(call) => {
+              const slot = formState.traySlot;
+              // A queued operation is previewed with the batch it is part of.
+              if (slot === null) void previewFromForm(call);
+              else void previewBatch(writeTraySlot(slot, call));
+            }}
             onAddToBatch={
               editorMode === "edit"
                 ? (call) => {
-                    setBatch((queued) => [...queued, call]);
+                    const slot = formState.traySlot;
+                    if (slot === null) setBatch((queued) => [...queued, call]);
+                    else writeTraySlot(slot, call);
                     setFormState(null);
                   }
                 : undefined
@@ -2198,7 +2289,7 @@ export default function App() {
                 operation={activeDeleteFlow.operations[activeDeleteFlow.index] ?? null}
                 choices={activeDeleteFlow.offered}
                 references={activeDeleteFlow.references}
-                document={session?.document.parsed ?? null}
+                catalog={editor.catalog}
                 attempt={activeDeleteFlow.attempt}
                 unavailable={activeDeleteFlow.unavailable}
                 busy={editor.busy}

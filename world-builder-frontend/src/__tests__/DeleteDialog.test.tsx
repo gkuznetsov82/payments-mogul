@@ -1,10 +1,12 @@
 /* The guided delete dialog (spec 97 §Delete and §Editor UI; ADR-0012
- * decisions 22, 27 and 29; acceptance criteria 28 and 30, UI side): it lists
- * the remaining references and offers cancel, rebind, remove dependents and
- * cascade. A path that cannot be used is shown disabled with its reason;
- * rebind is hidden for `delete_pop`; for a vendor's last product the cascade
- * says that it also deletes the vendor. A choice is handed to the page to
- * preview; the dialog deletes nothing.
+ * decisions 22, 26, 27 and 29; acceptance criteria 28 and 30, UI side): it
+ * lists the remaining references and offers cancel, rebind, remove dependents
+ * and cascade. A path that cannot be used is shown disabled with its reason,
+ * for every operation that opens the dialog; rebind is hidden for
+ * `delete_pop`; for a vendor's last product the cascade says that it also
+ * deletes the vendor. Each reference a rebind must settle has its own labeled
+ * picker of the targets the draft holds, and the dialog has no raw input. A
+ * choice is handed to the page to preview; the dialog deletes nothing.
  */
 
 import { render, screen, within } from "@testing-library/react";
@@ -13,16 +15,33 @@ import { describe, expect, it, vi } from "vitest";
 
 import { DeleteDialog, type DeleteDialogProps } from "../components/DeleteDialog";
 import { offeredPaths, referencesOf, type DeleteAttempt } from "../lib/deleteFlow";
-import type { Refusal } from "../lib/editorTypes";
-import { BATCH_OF_TWO, deleteCaptured, GIFT_LINK_PATH, LAST_PRODUCT_THEN_ANOTHER } from "./deleteHarness";
-import { DELETE_BETA, DELETE_POP, lastProductCaptured } from "./lastProductHarness";
+import type { Catalog, Refusal } from "../lib/editorTypes";
+import {
+  BATCH_OF_TWO,
+  deleteCaptured,
+  GIFT_LINK_PATH,
+  LAST_PRODUCT_THEN_ANOTHER,
+  PREPAID_LINK_PATH,
+} from "./deleteHarness";
+import {
+  CLEAR_CLAIM,
+  DELETE_BETA,
+  DELETE_ISSUER_PROFILE,
+  DELETE_LEDGER,
+  DELETE_POP,
+  lastProductCaptured,
+} from "./lastProductHarness";
+
+type User = ReturnType<typeof userEvent.setup>;
 
 const refusal = deleteCaptured.productRefused().body.refusal!;
 const operation = {
   op: "delete_product",
   args: { product_id: "prod_gift_alpha", vendor_id: "vendor_alpha" },
 };
-const draft = deleteCaptured.open().body.document.parsed;
+/** The catalog of the open draft: the shape of `rebind_map` of each delete
+ *  and the entries of the draft (`helpers.references`). */
+const draftCatalog = deleteCaptured.catalog().body;
 
 function setup(props: Partial<DeleteDialogProps> = {}) {
   const onChoose = vi.fn();
@@ -32,13 +51,67 @@ function setup(props: Partial<DeleteDialogProps> = {}) {
     <DeleteDialog
       refusal={refusal}
       operation={operation}
-      document={draft}
+      catalog={draftCatalog}
       onChoose={onChoose}
       onCancel={onCancel}
       {...props}
     />,
   );
   return { onChoose, onCancel, user, ...view };
+}
+
+/** The picker of one reference's new target. */
+function picker(path: string = GIFT_LINK_PATH): HTMLInputElement {
+  const found = screen
+    .getAllByTestId("delete-rebind-target")
+    .find((el) => el.getAttribute("data-path") === path);
+  if (!found) throw new Error(`no picker for the reference '${path}'`);
+  return found as HTMLInputElement;
+}
+
+/** The picker that gives a target to every reference that takes `field`. */
+function pickerForAll(field: string): HTMLInputElement {
+  const found = screen
+    .getAllByTestId("delete-rebind-all")
+    .find((el) => el.getAttribute("data-field") === field);
+  if (!found) throw new Error(`no picker for every reference that takes '${field}'`);
+  return found as HTMLInputElement;
+}
+
+function listOf(input: HTMLElement): HTMLElement {
+  const list = document.getElementById(input.getAttribute("aria-controls") ?? "");
+  if (!list) throw new Error("the picker shows no list");
+  return list;
+}
+
+/** The ids a picker offers, in order. */
+async function offeredBy(user: User, input: HTMLElement): Promise<string[]> {
+  if (input.getAttribute("role") !== "combobox") return [];
+  await user.click(input);
+  const ids = within(listOf(input))
+    .getAllByRole("option")
+    .map((el) => el.getAttribute("data-value") ?? "");
+  await user.keyboard("{Escape}");
+  return ids;
+}
+
+/** Open a picker and choose the entry with this id from its list. */
+async function choose(user: User, input: HTMLElement, id: string): Promise<void> {
+  await user.click(input);
+  const option = within(listOf(input))
+    .getAllByRole("option")
+    .find((el) => el.getAttribute("data-value") === id);
+  if (!option) throw new Error(`the picker does not offer '${id}'`);
+  await user.click(option);
+}
+
+/** Where each listed reference takes its target from: own, all or none. */
+function targetSources(): Record<string, string | null> {
+  const out: Record<string, string | null> = {};
+  for (const row of screen.getAllByTestId("delete-rebind-target-field")) {
+    out[row.getAttribute("data-path") ?? ""] = row.getAttribute("data-target");
+  }
+  return out;
 }
 
 /** The refusal with a second reference to the same product, from another Pop. */
@@ -52,10 +125,6 @@ function twoReferences(): Refusal {
     owner: { kind: "pop", id: "pop_other" },
   });
   return copy;
-}
-
-function options(select: HTMLElement): string[] {
-  return Array.from((select as HTMLSelectElement).options).map((o) => o.textContent ?? "");
 }
 
 /** The reasons the dialog shows, by path. */
@@ -99,125 +168,199 @@ describe("DeleteDialog", () => {
     expect(screen.getByTestId("delete-rebind")).toBeDisabled();
   });
 
-  it("offers the other products of the open draft as rebind targets, same class first", () => {
-    setup();
-    const select = screen.getByTestId("delete-rebind-target");
-    expect(select).toHaveAttribute("data-path", GIFT_LINK_PATH);
-    expect(options(select)).toEqual([
-      "choose a target…",
-      "vendor_alpha/prod_prepaid_alpha (RetailPayment-Card-Prepaid)",
-      "vendor_alpha/prod_travel_alpha (RetailPayment-Card-Prepaid)",
-      "vendor_merchants_row/prod_card_acceptance (SinkChannelProduct)",
+  it("gives the reference its own labeled picker of the other products of the draft, and no raw input", async () => {
+    const { user } = setup();
+    const input = picker();
+    // One labeled control: the label names the reference it rebinds.
+    expect(screen.getByLabelText(`rebind ${GIFT_LINK_PATH} to`)).toBe(input);
+    expect(input).toHaveAttribute("role", "combobox");
+    expect(input).toHaveAttribute("data-field", "product_id");
+    // The path of the entry of rebind_map it writes.
+    expect(input).toHaveAttribute("data-arg-path", `rebind_map.${GIFT_LINK_PATH}.product_id`);
+    expect(screen.getByTestId("delete-rebind-target-field").textContent).toContain("picker: product");
+    // The valid targets are the entries the catalog lists for that kind,
+    // without the product being deleted.
+    expect(input).toHaveAttribute("data-entries", "3");
+    expect(await offeredBy(user, input)).toEqual([
+      "prod_prepaid_alpha",
+      "prod_travel_alpha",
+      "prod_card_acceptance",
     ]);
-    const groups = Array.from(select.querySelectorAll("optgroup")).map((g) => g.label);
-    expect(groups).toEqual(["same class (RetailPayment-Card-Prepaid)", "other classes"]);
-    // One reference: no picker for all.
+    expect(draftCatalog.helpers.references!.product.map((e) => e.id)).toContain("prod_gift_alpha");
+    // Each entry says what tells it apart: its vendor and its class.
+    await user.click(input);
+    const shown = within(listOf(input)).getAllByRole("option").map((o) => o.textContent ?? "");
+    expect(shown[0]).toContain("vendor_alpha");
+    expect(shown[0]).toContain("RetailPayment-Card-Prepaid");
+    expect(shown[2]).toContain("SinkChannelProduct");
+    // One reference: no picker for all. And no JSON is typed anywhere.
     expect(screen.queryByTestId("delete-rebind-all")).toBeNull();
+    expect(screen.queryByTestId("delete-rebind-map")).toBeNull();
+    expect(screen.getByTestId("delete-dialog").querySelector("textarea")).toBeNull();
+    expect(screen.getByTestId("delete-dialog").textContent).not.toMatch(/JSON/);
   });
 
-  it("a picked target builds the rebind map, which Rebind sends", async () => {
+  it("a chosen target is sent as the closed group of the catalog, with the vendor of the product", async () => {
     const { onChoose, user } = setup();
-    await user.selectOptions(
-      screen.getByTestId("delete-rebind-target"),
-      "vendor_alpha/prod_travel_alpha (RetailPayment-Card-Prepaid)",
-    );
-    const expected = {
-      [GIFT_LINK_PATH]: { vendor_id: "vendor_alpha", product_id: "prod_travel_alpha" },
-    };
-    expect(JSON.parse((screen.getByTestId("delete-rebind-map") as HTMLTextAreaElement).value)).toEqual(
-      expected,
-    );
+    expect(targetSources()).toEqual({ [GIFT_LINK_PATH]: "none" });
+    expect(screen.getByTestId("delete-rebind-status")).toHaveTextContent("no target yet");
+    await choose(user, picker(), "prod_travel_alpha");
+    expect(picker()).toHaveValue("prod_travel_alpha");
+    expect(targetSources()).toEqual({ [GIFT_LINK_PATH]: "own" });
+    expect(screen.queryByTestId("delete-rebind-status")).toBeNull();
+    expect(screen.getByTestId("delete-rebind-target-filled")).toHaveTextContent("with vendor_id vendor_alpha");
     const rebind = screen.getByTestId("delete-rebind");
     expect(rebind).toBeEnabled();
     await user.click(rebind);
+    const expected = {
+      [GIFT_LINK_PATH]: { vendor_id: "vendor_alpha", product_id: "prod_travel_alpha" },
+    };
     expect(onChoose).toHaveBeenCalledWith("rebind", expected);
+    // Every entry is a group of the fields the catalog declares for a target.
+    const group = draftCatalog.operations.find((e) => e.name === "delete_product")!.arguments.properties
+      .rebind_map.additionalProperties as { properties: Record<string, unknown> };
+    for (const key of Object.keys(expected[GIFT_LINK_PATH])) expect(Object.keys(group.properties)).toContain(key);
 
-    // Clearing the pick clears the entry, and Rebind waits for a target again.
-    await user.selectOptions(screen.getByTestId("delete-rebind-target"), "");
-    expect((screen.getByTestId("delete-rebind-map") as HTMLTextAreaElement).value).toBe("");
+    // Clearing the picker clears the entry, and Rebind waits for a target again.
+    await user.clear(picker());
     expect(screen.getByTestId("delete-rebind")).toBeDisabled();
+    expect(screen.getByTestId("delete-rebind")).toHaveAttribute("title", "Choose a target first");
+    expect(targetSources()).toEqual({ [GIFT_LINK_PATH]: "none" });
   });
 
-  it("with several references offers one target for all, and one per reference", async () => {
-    const two = twoReferences();
-    const { onChoose, user } = setup({ refusal: two });
+  it("with several references each has its picker, and one more gives a target to all", async () => {
+    // The Pop links to two products of the vendor being deleted.
+    const vendor = deleteCaptured.vendorRefused().body.refusal!;
+    const { onChoose, user } = setup({
+      refusal: vendor,
+      operation: { op: "delete_vendor", args: { vendor_id: "vendor_alpha" } },
+    });
     expect(screen.getByTestId("delete-dialog").textContent).toContain("2 references remain");
-    expect(screen.getAllByTestId("delete-reference")).toHaveLength(2);
-    const all = screen.getByTestId("delete-rebind-all");
-    await user.selectOptions(all, "vendor_alpha/prod_travel_alpha (RetailPayment-Card-Prepaid)");
-    const travel = { vendor_id: "vendor_alpha", product_id: "prod_travel_alpha" };
-    expect(JSON.parse((screen.getByTestId("delete-rebind-map") as HTMLTextAreaElement).value)).toEqual({
-      "*": travel,
-    });
+    expect(screen.getAllByTestId("delete-rebind-target").map((el) => el.getAttribute("data-path"))).toEqual([
+      PREPAID_LINK_PATH,
+      GIFT_LINK_PATH,
+    ]);
+    // A deleted vendor takes its products with it: none of them is a target.
+    for (const path of [PREPAID_LINK_PATH, GIFT_LINK_PATH]) {
+      expect(await offeredBy(user, picker(path))).toEqual(["prod_card_acceptance"]);
+    }
+    expect(screen.getByTestId("delete-rebind")).toBeDisabled();
+
+    // One reference chosen: the other is marked, and the dialog says so.
+    await choose(user, picker(GIFT_LINK_PATH), "prod_card_acceptance");
+    expect(targetSources()).toEqual({ [PREPAID_LINK_PATH]: "none", [GIFT_LINK_PATH]: "own" });
+    expect(screen.getByTestId("delete-rebind-missing")).toHaveTextContent("1 reference has no target yet");
+    await user.clear(picker(GIFT_LINK_PATH));
+    expect(screen.queryByTestId("delete-rebind-missing")).toBeNull();
+
+    // One target for all.
+    const all = pickerForAll("product_id");
+    expect(screen.getByLabelText("rebind every product reference to")).toBe(all);
+    expect(all).toHaveAttribute("data-arg-path", "rebind_map.*.product_id");
+    expect(screen.getByTestId("delete-rebind-all-field").textContent).toContain("2 references");
+    await choose(user, all, "prod_card_acceptance");
+    const channel = { vendor_id: "vendor_merchants_row", product_id: "prod_card_acceptance" };
     // A reference without its own target shows that it takes the one for all.
-    const perReference = screen.getAllByTestId("delete-rebind-target");
-    expect(options(perReference[1])[0]).toBe("the target for all (vendor_alpha/prod_travel_alpha)");
-    // One reference gets its own target; the others keep the one for all.
-    const prepaid = { vendor_id: "vendor_alpha", product_id: "prod_prepaid_alpha" };
-    await user.selectOptions(
-      perReference[1],
-      "vendor_alpha/prod_prepaid_alpha (RetailPayment-Card-Prepaid)",
-    );
+    expect(targetSources()).toEqual({ [PREPAID_LINK_PATH]: "all", [GIFT_LINK_PATH]: "all" });
+    expect(picker(GIFT_LINK_PATH)).toHaveAttribute("placeholder", "the target for all: prod_card_acceptance");
+    expect(screen.queryByTestId("delete-rebind-missing")).toBeNull();
     await user.click(screen.getByTestId("delete-rebind"));
-    expect(onChoose).toHaveBeenCalledWith("rebind", {
-      "*": travel,
-      "world.pops[pop_other].product_links[vendor_alpha/prod_gift_alpha]": prepaid,
+    expect(onChoose).toHaveBeenLastCalledWith("rebind", { "*": channel });
+
+    // One reference gets its own target; the other keeps the one for all.
+    await user.type(picker(GIFT_LINK_PATH), "prod_made_in_this_batch");
+    expect(targetSources()).toEqual({ [PREPAID_LINK_PATH]: "all", [GIFT_LINK_PATH]: "own" });
+    await user.click(screen.getByTestId("delete-rebind"));
+    expect(onChoose).toHaveBeenLastCalledWith("rebind", {
+      "*": channel,
+      [GIFT_LINK_PATH]: { product_id: "prod_made_in_this_batch" },
     });
   });
 
-  it("takes a target typed by hand, and shows it on the reference it is for", async () => {
+  it("takes an id typed by hand, says that it is not among the entries, and does not judge it", async () => {
     const { onChoose, user } = setup();
-    const map = screen.getByTestId("delete-rebind-map");
-    await user.click(map);
-    await user.paste(
-      JSON.stringify({ [GIFT_LINK_PATH]: { vendor_id: "vendor_alpha", product_id: "prod_missing" } }),
-    );
-    const select = screen.getByTestId("delete-rebind-target") as HTMLSelectElement;
-    expect(select.selectedOptions[0].textContent).toBe("as typed: vendor_alpha/prod_missing");
+    await user.type(picker(), "prod_missing");
+    expect(picker()).toHaveAttribute("data-listed", "false");
+    expect(screen.getByTestId("delete-dialog").textContent).toContain("sent as typed");
     await user.click(screen.getByTestId("delete-rebind"));
     // The dialog does not judge the target: the service does.
+    expect(onChoose).toHaveBeenCalledWith("rebind", { [GIFT_LINK_PATH]: { product_id: "prod_missing" } });
+  });
+
+  it("gives each kind of reference the field of the target group that takes it", async () => {
+    // The issuers' profile: two products bind it, two fees trigger on its
+    // intents and a settlement demand on one of its demands.
+    const defaultCatalog = lastProductCaptured.catalog().body;
+    const profile = lastProductCaptured.profileRefused().body.refusal!;
+    const refs = referencesOf(profile);
+    const { onChoose, user } = setup({
+      refusal: profile,
+      operation: DELETE_ISSUER_PROFILE,
+      catalog: defaultCatalog,
+      choices: offeredPaths(defaultCatalog, "delete_profile")!,
+    });
+    const fieldOf = (kind: string) =>
+      refs.filter((r) => r.targetKind === kind).map((r) => picker(r.path).getAttribute("data-field"));
+    expect(fieldOf("profile")).toEqual(["pipeline_profile_id", "pipeline_profile_id"]);
+    expect(fieldOf("intent")).toEqual(["intent_id", "intent_id"]);
+    expect(fieldOf("demand")).toEqual(["settlement_demand_id"]);
+
+    // Each picker offers entries of its own kind, without those of the profile.
+    const demandRef = refs.find((r) => r.targetKind === "demand")!;
+    const demands = await offeredBy(user, picker(demandRef.path));
+    expect(demands).toContain("sd_load_pop_to_rail");
+    expect(demands).not.toContain("sd_withdraw_issuer_to_rail");
+    const profiles = await offeredBy(user, picker(refs[0].path));
+    expect(profiles).toContain("funding_rail_pipeline");
+    expect(profiles).not.toContain("prepaid_card_pipeline");
+
+    // One picker for all per field that several references take.
+    expect(screen.getAllByTestId("delete-rebind-all").map((el) => el.getAttribute("data-field"))).toEqual([
+      "pipeline_profile_id",
+      "intent_id",
+    ]);
+    await choose(user, pickerForAll("pipeline_profile_id"), "funding_rail_pipeline");
+    await choose(user, pickerForAll("intent_id"), "Load");
+    expect(screen.getByTestId("delete-rebind-missing")).toHaveTextContent("1 reference has no target yet");
+    expect(targetSources()[demandRef.path]).toBe("none");
+    await choose(user, picker(demandRef.path), "sd_load_pop_to_rail");
+    expect(screen.queryByTestId("delete-rebind-missing")).toBeNull();
+    await user.click(screen.getByTestId("delete-rebind"));
     expect(onChoose).toHaveBeenCalledWith("rebind", {
-      [GIFT_LINK_PATH]: { vendor_id: "vendor_alpha", product_id: "prod_missing" },
+      "*": { pipeline_profile_id: "funding_rail_pipeline", intent_id: "Load" },
+      [demandRef.path]: { settlement_demand_id: "sd_load_pop_to_rail" },
     });
   });
 
-  it("does not send a map whose target is a bare id: a target is the group of ids", async () => {
-    const { onChoose, user } = setup();
-    const map = screen.getByTestId("delete-rebind-map");
-    await user.click(map);
-    await user.paste(JSON.stringify({ "*": "prod_travel_alpha" }));
+  it("narrows a picker by the arguments of the delete: the other ledgers of the same profile", async () => {
+    const defaultCatalog = lastProductCaptured.catalog().body;
+    const ledger = lastProductCaptured.ledgerRefused().body.refusal!;
+    const refs = referencesOf(ledger);
+    const { onChoose, user } = setup({
+      refusal: ledger,
+      operation: DELETE_LEDGER,
+      catalog: defaultCatalog,
+      choices: offeredPaths(defaultCatalog, "delete_ledger")!,
+    });
+    const inProfile = defaultCatalog.helpers
+      .references!.ledger.filter((e) => e.profile === DELETE_LEDGER.args.pipeline_profile_id)
+      .map((e) => e.id)
+      .filter((id) => id !== DELETE_LEDGER.args.ledger_ref);
+    expect(inProfile.length).toBeGreaterThan(0);
+    expect(inProfile.length).toBeLessThan(defaultCatalog.helpers.references!.ledger.length - 1);
+    expect(await offeredBy(user, picker(refs[0].path))).toEqual(inProfile);
+    expect(refs.length).toBeGreaterThan(1);
+    expect(await offeredBy(user, pickerForAll("ledger_ref"))).toEqual(inProfile);
+    await choose(user, pickerForAll("ledger_ref"), inProfile[0]);
     await user.click(screen.getByTestId("delete-rebind"));
-    expect(onChoose).not.toHaveBeenCalled();
-    expect(screen.getByTestId("delete-rebind-error")).toHaveTextContent("a bare id is not a target");
-    await user.clear(map);
-    await user.paste(JSON.stringify({ "*": { product_id: "prod_travel_alpha" } }));
-    await user.click(screen.getByTestId("delete-rebind"));
-    expect(onChoose).toHaveBeenCalledWith("rebind", { "*": { product_id: "prod_travel_alpha" } });
-  });
-
-  it("does not send text that is not a JSON object", async () => {
-    const { onChoose, user } = setup();
-    const map = screen.getByTestId("delete-rebind-map");
-    await user.click(map);
-    await user.paste("{oops");
-    await user.click(screen.getByTestId("delete-rebind"));
-    expect(onChoose).not.toHaveBeenCalled();
-    expect(screen.getByTestId("delete-rebind-error")).toHaveTextContent("not valid JSON");
-    // A pick replaces the unreadable text.
-    await user.selectOptions(
-      screen.getByTestId("delete-rebind-target"),
-      "vendor_alpha/prod_travel_alpha (RetailPayment-Card-Prepaid)",
-    );
-    expect(screen.queryByTestId("delete-rebind-error")).toBeNull();
-    await user.click(screen.getByTestId("delete-rebind"));
-    expect(onChoose).toHaveBeenCalledTimes(1);
+    expect(onChoose).toHaveBeenCalledWith("rebind", { "*": { ledger_ref: inProfile[0] } });
   });
 
   it("shows the refusal of the chosen path with its message, and the author can choose again", async () => {
     const answer = deleteCaptured.productRebindMissing().body.refusal!;
     const attempt: DeleteAttempt = {
       onReference: "rebind",
-      rebindMap: { [GIFT_LINK_PATH]: { vendor_id: "vendor_alpha", product_id: "prod_missing" } },
+      rebindMap: { [GIFT_LINK_PATH]: { product_id: "prod_missing" } },
       status: 422,
       reason: answer.reason,
       message: answer.message,
@@ -262,7 +405,7 @@ describe("DeleteDialog", () => {
     expect(shownReasons().remove_dependents).toContain("no dependent row to remove");
     expect(shownReasons().rebind).toContain("Rebind cannot be used.");
     expect(shownReasons().rebind).toContain("regions[region_home].calendar_id");
-    // No picker and no map for a rebind that has no target.
+    // No picker for a rebind that has no target.
     expect(screen.queryByTestId("delete-rebind-section")).toBeNull();
     expect(screen.queryByTestId("delete-rebind-target")).toBeNull();
     // A click on a disabled path chooses nothing.
@@ -344,15 +487,45 @@ describe("DeleteDialog", () => {
     expect(screen.getByTestId("delete-dialog")).toHaveAttribute("data-reference-count", "2");
     expect(screen.getByTestId("delete-remove-dependents")).toBeDisabled();
     expect(screen.getByTestId("delete-cascade")).toBeDisabled();
+    for (const input of screen.getAllByTestId("delete-rebind-target")) expect(input).toBeDisabled();
     // Cancel never waits.
     expect(screen.getByTestId("delete-cancel")).toBeEnabled();
   });
 
-  it("works without a draft to pick from", () => {
-    setup({ document: null });
-    expect(options(screen.getByTestId("delete-rebind-target"))).toEqual([
-      "no other target in the draft",
-    ]);
+  it("is a text field when the draft holds no other target, and still sends the closed group", async () => {
+    const bare = JSON.parse(JSON.stringify(draftCatalog)) as Catalog;
+    bare.helpers.references = { ...bare.helpers.references, product: [] };
+    const { onChoose, user } = setup({ catalog: bare });
+    const input = picker();
+    expect(input).not.toHaveAttribute("role", "combobox");
+    expect(input).toHaveAttribute("data-entries", "0");
+    expect(input).toHaveAttribute("placeholder", "no other target in the draft; type an id");
+    await user.type(input, "prod_made_in_this_batch");
+    await user.click(screen.getByTestId("delete-rebind"));
+    expect(onChoose).toHaveBeenCalledWith("rebind", {
+      [GIFT_LINK_PATH]: { product_id: "prod_made_in_this_batch" },
+    });
+  });
+
+  it("without the catalog's shape of rebind_map there is nothing to build a map from, and it says so", () => {
+    setup({ catalog: null });
+    expect(screen.queryByTestId("delete-rebind-target")).toBeNull();
+    expect(screen.getByTestId("delete-rebind-no-shape")).toHaveTextContent("no rebind_map shape");
+    expect(screen.getByTestId("delete-rebind")).toBeDisabled();
+    // The other paths do not depend on it.
+    expect(screen.getByTestId("delete-remove-dependents")).toBeEnabled();
+    expect(screen.getByTestId("delete-cascade")).toBeEnabled();
+  });
+
+  it("says so when the target group has no field for a kind of reference", () => {
+    const odd = JSON.parse(JSON.stringify(refusal)) as Refusal;
+    (odd.details.references as Record<string, unknown>[])[0].target_kind = "calendar";
+    setup({ refusal: odd });
+    expect(screen.queryByTestId("delete-rebind-target")).toBeNull();
+    expect(screen.getByTestId("delete-rebind-no-field")).toHaveTextContent(
+      "no target field for a reference to a calendar",
+    );
+    expect(screen.getByTestId("delete-rebind")).toBeDisabled();
   });
 });
 
@@ -390,21 +563,18 @@ describe("DeleteDialog: a delete inside a batch", () => {
     expect(onChoose).toHaveBeenCalledWith("remove_dependents");
   });
 
-  it("starts again for the question of another delete: its references, its paths, no rebind text carried over", async () => {
+  it("starts again for the question of another delete: its references, its paths, no target carried over", async () => {
     const first = deleteCaptured.batchRefused().body.refusal!;
     const second = deleteCaptured.batchCalendarQuestion().body.refusal!;
     const { user, rerender, onChoose, onCancel } = setup({ refusal: first, operation: BATCH_OF_TWO[0] });
-    await user.selectOptions(
-      screen.getByTestId("delete-rebind-target"),
-      "vendor_alpha/prod_travel_alpha (RetailPayment-Card-Prepaid)",
-    );
-    expect((screen.getByTestId("delete-rebind-map") as HTMLTextAreaElement).value).toContain("prod_travel_alpha");
+    await choose(user, picker(), "prod_travel_alpha");
+    expect(picker()).toHaveValue("prod_travel_alpha");
     rerender(
       <DeleteDialog
         refusal={second}
         operation={BATCH_OF_TWO[1]}
         choices={offeredPaths(catalog, "delete_calendar")!}
-        document={draft}
+        catalog={catalog}
         onChoose={onChoose}
         onCancel={onCancel}
       />,
@@ -414,24 +584,34 @@ describe("DeleteDialog: a delete inside a batch", () => {
     expect(screen.getAllByTestId("delete-reference").map((r) => r.getAttribute("data-path"))).toEqual([
       "regions[region_home].calendar_id",
     ]);
-    // Rebind cannot be used for the calendar, so its map is not shown at all.
-    expect(screen.queryByTestId("delete-rebind-map")).toBeNull();
+    // Rebind cannot be used for the calendar, so it has no picker at all.
+    expect(screen.queryByTestId("delete-rebind-target")).toBeNull();
     expect(screen.getByTestId("delete-rebind")).toBeDisabled();
     expect(screen.getByTestId("delete-remove-dependents")).toBeDisabled();
     await user.click(screen.getByTestId("delete-cascade"));
     expect(onChoose).toHaveBeenLastCalledWith("cascade");
+    // Back on the first question: it starts again, with nothing chosen.
+    rerender(
+      <DeleteDialog
+        refusal={first}
+        operation={BATCH_OF_TWO[0]}
+        catalog={catalog}
+        onChoose={onChoose}
+        onCancel={onCancel}
+      />,
+    );
+    expect(picker()).toHaveValue("");
+    expect(screen.getByTestId("delete-rebind")).toBeDisabled();
   });
 
   it("keeps what the author typed while the same question is shown again", async () => {
     const { user, rerender, onChoose, onCancel } = setup();
-    await user.selectOptions(
-      screen.getByTestId("delete-rebind-target"),
-      "vendor_alpha/prod_travel_alpha (RetailPayment-Card-Prepaid)",
-    );
+    await choose(user, picker(), "prod_travel_alpha");
     rerender(
-      <DeleteDialog refusal={refusal} operation={operation} document={draft} busy onChoose={onChoose} onCancel={onCancel} />,
+      <DeleteDialog refusal={refusal} operation={operation} catalog={catalog} busy onChoose={onChoose} onCancel={onCancel} />,
     );
-    expect((screen.getByTestId("delete-rebind-map") as HTMLTextAreaElement).value).toContain("prod_travel_alpha");
+    expect(picker()).toHaveValue("prod_travel_alpha");
+    expect(screen.getByTestId("delete-rebind-target-filled")).toHaveTextContent("with vendor_id vendor_alpha");
   });
 });
 
@@ -449,7 +629,7 @@ describe("DeleteDialog: a vendor's last product (criterion 28)", () => {
       refusal: lastProduct,
       operation: DELETE_BETA,
       choices: offeredPaths(catalog, "delete_product")!,
-      document: null,
+      catalog,
       ...props,
     });
   }
@@ -520,7 +700,7 @@ describe("DeleteDialog: a vendor's last product (criterion 28)", () => {
     expect(screen.getByTestId("delete-cascade")).toBeEnabled();
     expect(screen.getByTestId("delete-cascade")).toHaveTextContent("Cascade: also delete vendor 'vendor_beta'");
     expect(screen.getByTestId("delete-rebind")).toBeDisabled();
-    expect(screen.queryByTestId("delete-rebind-map")).toBeNull();
+    expect(screen.queryByTestId("delete-rebind-target")).toBeNull();
     const reasons = shownReasons();
     expect(reasons.rebind).toContain(LAST);
     expect(reasons.remove_dependents).toContain(LAST);
@@ -584,7 +764,7 @@ describe("DeleteDialog: delete_pop (criterion 30)", () => {
       refusal: popRefusal,
       operation: DELETE_POP,
       choices: offeredPaths(catalog, "delete_pop")!,
-      document: null,
+      catalog,
     });
     expect(screen.getByTestId("delete-dialog")).toHaveAttribute("data-op", "delete_pop");
     const row = screen.getByTestId("delete-reference");
@@ -592,7 +772,7 @@ describe("DeleteDialog: delete_pop (criterion 30)", () => {
     expect(screen.queryByTestId("delete-rebind")).toBeNull();
     expect(screen.queryByTestId("delete-rebind-section")).toBeNull();
     expect(screen.queryByTestId("delete-rebind-target")).toBeNull();
-    expect(screen.queryByTestId("delete-rebind-map")).toBeNull();
+    expect(screen.queryByRole("combobox")).toBeNull();
     expect(screen.queryByTestId("delete-unavailable")).toBeNull();
     expect(screen.getByTestId("delete-dialog").textContent).not.toMatch(/rebind/i);
     // The paths that settle it are there.
@@ -603,7 +783,7 @@ describe("DeleteDialog: delete_pop (criterion 30)", () => {
 
   it("hides rebind on the refusal alone, whatever the page offers", () => {
     // Every `on_reference` value offered: the refusal still names no rebind.
-    setup({ refusal: popRefusal, operation: DELETE_POP, document: null });
+    setup({ refusal: popRefusal, operation: DELETE_POP, catalog });
     expect(screen.queryByTestId("delete-rebind")).toBeNull();
     expect(screen.queryByTestId("delete-rebind-section")).toBeNull();
     expect(screen.getByTestId("delete-remove-dependents")).toBeEnabled();
@@ -617,10 +797,72 @@ describe("DeleteDialog: delete_pop (criterion 30)", () => {
       refusal: bare,
       operation: DELETE_POP,
       choices: offeredPaths(catalog, "delete_pop")!,
-      document: null,
+      catalog,
     });
     expect(screen.queryByTestId("delete-rebind")).toBeNull();
     expect(screen.getByTestId("delete-remove-dependents")).toBeEnabled();
     expect(screen.getByTestId("delete-cascade")).toBeEnabled();
+  });
+});
+
+/* Spec 97 §Editor UI: a path that cannot be used is shown disabled with its
+ * reason, for every operation that opens the dialog. `clear_product_claim`
+ * takes two paths; its refusal says why the two others are none of its own. */
+describe("DeleteDialog: clear_product_claim", () => {
+  const catalog = lastProductCaptured.catalog().body;
+  const claimRefusal = lastProductCaptured.claimRefused().body.refusal!;
+  const taken = offeredPaths(catalog, "clear_product_claim")!;
+
+  it("shows rebind and cascade disabled with the reason the refusal gives, and offers remove dependents", async () => {
+    expect(taken).toEqual(["refuse", "remove_dependents"]);
+    const { onChoose, user } = setup({
+      refusal: claimRefusal,
+      operation: CLEAR_CLAIM,
+      choices: taken,
+      catalog,
+    });
+    expect(screen.getByTestId("delete-dialog")).toHaveAttribute("data-op", "clear_product_claim");
+    expect(screen.getAllByTestId("delete-reference").map((r) => r.getAttribute("data-kind"))).toEqual([
+      "settlement_claim_ref",
+      "deposit_opening",
+    ]);
+    const details = claimRefusal.details as { unavailable: Record<string, string> };
+    for (const [id, path, label] of [
+      ["delete-rebind", "rebind", "Rebind"],
+      ["delete-cascade", "cascade", "Cascade"],
+    ]) {
+      const button = screen.getByTestId(id);
+      expect(button).toBeDisabled();
+      expect(button).toHaveAttribute("data-unavailable", "true");
+      expect(button).toHaveAttribute("title", `Cannot be used: ${details.unavailable[path]}`);
+      const why = document.getElementById(button.getAttribute("aria-describedby")!)!;
+      expect(why).toHaveAttribute("data-path", path);
+      expect(why.textContent).toContain(`${label} cannot be used.`);
+      expect(why.textContent).toContain(details.unavailable[path]);
+      await user.click(button);
+    }
+    expect(onChoose).not.toHaveBeenCalled();
+    expect(Object.keys(shownReasons()).sort()).toEqual(["cascade", "rebind"]);
+    expect(shownReasons().rebind).toContain("set_settlement_claim_ref");
+    // A path that cannot be used has no picker and promises nothing.
+    expect(screen.queryByTestId("delete-rebind-section")).toBeNull();
+    expect(screen.queryByTestId("delete-rebind-target")).toBeNull();
+    expect(screen.queryByTestId("delete-cascade-also")).toBeNull();
+    expect(screen.getByTestId("delete-cascade")).toHaveTextContent(/^Cascade$/);
+    expect(screen.getByTestId("delete-dialog").textContent).not.toContain("and rebinds");
+    // The path of its own.
+    const remove = screen.getByTestId("delete-remove-dependents");
+    expect(remove).toBeEnabled();
+    await user.click(remove);
+    expect(onChoose).toHaveBeenCalledWith("remove_dependents");
+  });
+
+  it("shows the same whatever the page says the operation takes", () => {
+    // Every `on_reference` value offered: the reasons of the refusal still hold.
+    setup({ refusal: claimRefusal, operation: CLEAR_CLAIM, catalog });
+    expect(screen.getByTestId("delete-rebind")).toBeDisabled();
+    expect(screen.getByTestId("delete-cascade")).toBeDisabled();
+    expect(screen.getByTestId("delete-remove-dependents")).toBeEnabled();
+    expect(Object.keys(shownReasons()).sort()).toEqual(["cascade", "rebind"]);
   });
 });

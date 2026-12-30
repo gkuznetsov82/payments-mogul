@@ -66,15 +66,24 @@ export const deleteCaptured = {
   /** `LAST_PRODUCT_THEN_ANOTHER`: the delete of the merchants vendor's last
    *  product, then a `create_product` on that vendor. The vendor stands in
    *  this batch, and a cascade would remove it before the later operation. */
+  openChannelBatch: () => cap<SessionState>("open_channel_batch"),
   channelBatchRefused: () => cap<RefusalBody>("channel_batch_refused"),
+  /** The whole batch with `remove_dependents` on the delete. */
   channelBatchRemoveDependents: () => cap<PreviewBody>("channel_batch_remove_dependents"),
   /** The cascade the refusal called unusable, asked for all the same. */
   channelBatchCascadeRefused: () => cap<RefusalBody>("channel_batch_cascade_refused"),
+  /** That batch confirmed: both operations applied as one batch. */
+  channelBatchApplied: () => cap<SessionState>("channel_batch_applied"),
+  /** One undo: both taken back. */
+  channelBatchUndone: () => cap<SessionState>("channel_batch_undone"),
+  /** `delete_vendor` of the issuer: the Pop links to two of its products. */
+  vendorRefused: () => cap<RefusalBody>("vendor_refused"),
   /** The same world with a Pop link to a product that does not exist. */
   openBroken: () => cap<SessionState>("open_broken"),
 };
 
 export const GIFT_LINK_PATH = "world.pops[pop_main].product_links[vendor_alpha/prod_gift_alpha]";
+export const PREPAID_LINK_PATH = "world.pops[pop_main].product_links[vendor_alpha/prod_prepaid_alpha]";
 export const CHANNEL_LINK_PATH =
   "world.pops[pop_main].channel_links[vendor_merchants_row/prod_card_acceptance]";
 
@@ -100,8 +109,10 @@ export const LAST_PRODUCT_THEN_ANOTHER = [
 
 type Call = { op: string; args: Record<string, unknown> };
 
-/** Which captured session the fake opens and moves through. */
-export type DeleteFamily = "product" | "calendar" | "channel" | "broken";
+/** Which captured session the fake opens and moves through. `channelBatch`
+ *  is the session of `LAST_PRODUCT_THEN_ANOTHER`: it answers previews of that
+ *  batch of two operations and no other. */
+export type DeleteFamily = "product" | "calendar" | "channel" | "channelBatch" | "broken";
 
 const ok = <T,>(body: T): Captured<T> => ({ status: 200, body });
 
@@ -115,7 +126,8 @@ function answerProductPreview(call: Call): Captured | undefined {
     const target = map[GIFT_LINK_PATH] ?? map["*"];
     if (target?.product_id === "prod_travel_alpha") return deleteCaptured.productRebindOk();
     if (target?.product_id === "prod_prepaid_alpha") return deleteCaptured.productRebindDuplicate();
-    return deleteCaptured.productRebindMissing();
+    if (target?.product_id === "prod_missing") return deleteCaptured.productRebindMissing();
+    return undefined;
   }
   return undefined;
 }
@@ -137,7 +149,26 @@ function answerChannelPreview(call: Call): Captured | undefined {
   return undefined;
 }
 
-const PREVIEW_ANSWER: Record<Exclude<DeleteFamily, "broken">, (call: Call) => Captured | undefined> = {
+/** The batch of `LAST_PRODUCT_THEN_ANOTHER`, with the path asked for on the
+ *  delete. */
+function answerChannelBatchPreview(operations: Call[]): Captured | undefined {
+  if (operations.length !== LAST_PRODUCT_THEN_ANOTHER.length) return undefined;
+  const same = operations.every(
+    (call, i) =>
+      call.op === LAST_PRODUCT_THEN_ANOTHER[i].op &&
+      call.args.product_id === LAST_PRODUCT_THEN_ANOTHER[i].args.product_id,
+  );
+  if (!same) return undefined;
+  const mode = operations[0].args.on_reference;
+  if (mode === undefined || mode === "refuse") return deleteCaptured.channelBatchRefused();
+  if (mode === "remove_dependents") return deleteCaptured.channelBatchRemoveDependents();
+  if (mode === "cascade") return deleteCaptured.channelBatchCascadeRefused();
+  return undefined;
+}
+
+type SingleFamily = Exclude<DeleteFamily, "broken" | "channelBatch">;
+
+const PREVIEW_ANSWER: Record<SingleFamily, (call: Call) => Captured | undefined> = {
   product: answerProductPreview,
   calendar: answerCalendarPreview,
   channel: answerChannelPreview,
@@ -150,6 +181,9 @@ const PREVIEW_ANSWER: Record<Exclude<DeleteFamily, "broken">, (call: Call) => Ca
  *   preview         -> the captured answer for that delete and that path
  *   apply           -> rev 1, the delete applied, dirty, undo 1
  *   undo            -> rev 2, the world again, redo 1
+ *
+ * In the `channelBatch` family the preview is the batch of two operations,
+ * apply puts both in the document and one undo takes both back.
  *
  * A preview the captures do not hold answers 404, so a test cannot pass on a
  * request the service was never asked.
@@ -165,7 +199,9 @@ export function deleteService(family: DeleteFamily = "product", extra?: Route) {
         ? deleteCaptured.openCalendar().body
         : family === "channel"
           ? deleteCaptured.openChannel().body
-          : deleteCaptured.open().body;
+          : family === "channelBatch"
+            ? deleteCaptured.openChannelBatch().body
+            : deleteCaptured.open().body;
 
   const route: Route = (call: RecordedCall) => {
     const first = extra?.(call);
@@ -187,9 +223,11 @@ export function deleteService(family: DeleteFamily = "product", extra?: Route) {
       case "POST /preview": {
         const operations = body.operations as Call[];
         const answer =
-          operations.length === 1
-            ? PREVIEW_ANSWER[family === "broken" ? "product" : family](operations[0])
-            : undefined;
+          family === "channelBatch"
+            ? answerChannelBatchPreview(operations)
+            : operations.length === 1
+              ? PREVIEW_ANSWER[family === "broken" ? "product" : family](operations[0])
+              : undefined;
         if (answer && answer.status === 200) {
           lastPreviewId = (answer.body as PreviewBody).preview_id;
         }
@@ -199,6 +237,10 @@ export function deleteService(family: DeleteFamily = "product", extra?: Route) {
         if (!lastPreviewId || body?.preview_id !== lastPreviewId) return captured.applyStale();
         if (family === "calendar") state = deleteCaptured.calendarApplied().body;
         else if (family === "channel") state = deleteCaptured.channelApplied().body;
+        else if (family === "channelBatch") {
+          if (lastPreviewId !== deleteCaptured.channelBatchRemoveDependents().body.preview_id) return undefined;
+          state = deleteCaptured.channelBatchApplied().body;
+        }
         else if (lastPreviewId === deleteCaptured.productRemoveDependents().body.preview_id) {
           state = deleteCaptured.productApplied().body;
         } else return undefined;
@@ -210,7 +252,9 @@ export function deleteService(family: DeleteFamily = "product", extra?: Route) {
             ? deleteCaptured.calendarUndone().body
             : family === "channel"
               ? deleteCaptured.channelUndone().body
-              : deleteCaptured.productUndone().body;
+              : family === "channelBatch"
+                ? deleteCaptured.channelBatchUndone().body
+                : deleteCaptured.productUndone().body;
         return ok(state);
       default:
         return undefined;
