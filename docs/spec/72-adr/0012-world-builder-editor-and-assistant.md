@@ -3,7 +3,7 @@
 - **Status:** Accepted
 - **Date:** 2026-12-29
 - **Builds on:** ADR-0008 (money storage), ADR-0009 (World Builder remains a separate app)
-- **Acceptance:** Opened by the owner on 2026-12-29. The owner asked for a `world-builder` branch, for the next World Builder to edit configs rather than only visualize them, for the create and modify actions that proper world building needs, and for a recommendation on how World Builder talks to an LLM when the user brings their own credentials. The same day the owner named the assistant use case: give it a processor contract or billing sample and ask for that agent's fee schedule; give it a Mastercard MCBS manual and ask for scheme fees. Those documents are confidential, stay on local instances, and do not enter the public repository. On 2026-12-29 the owner ruled that interchange is outside this ADR. The owner then reviewed the draft ADR and left four comments, ruled below as decisions 20–23. The owner asked the same day to finalize the ADR and specs for handover to Claude.
+- **Acceptance:** Opened by the owner on 2026-12-29. The owner asked for a `world-builder` branch, for the next World Builder to edit configs rather than only visualize them, for the create and modify actions that proper world building needs, and for a recommendation on how World Builder talks to an LLM when the user brings their own credentials. The same day the owner named the assistant use case: give it a processor contract or billing sample and ask for that agent's fee schedule; give it a Mastercard MCBS manual and ask for scheme fees. Those documents are confidential, stay on local instances, and do not enter the public repository. On 2026-12-29 the owner ruled that interchange is outside this ADR. The owner then reviewed the draft ADR and left four comments. After the architect review, the owner agreed to the recommendations for comments 1–3 and accepted the recommendation for comment 4. Those rulings are decisions 20–23. The owner asked the same day for the final Claude kickoff prompt.
 
 ## Context
 
@@ -46,10 +46,12 @@ A free-form YAML editor would repeat the same failure: the author can write a do
 
 ### Owner review of the draft ADR (2026-12-29)
 
-20. **A draft can be saved and reopened.** Save writes the current document, including an invalid draft, to a local draft file. Reopen restores that draft, its diagnostics, and the ability to keep editing. Export of a runnable world stays refused until the loader accepts the document. Closing the process does not discard an unsaved draft without asking.
-21. **Inspect and Edit both show structured widgets.** The details pane shows labeled fields for the selected party, product, Pop, link, profile, fee, or demand. The raw analysis payload stays available as a collapsed secondary view. It is not the main content of the pane. Kits appear in Inspect as named party shapes the author can recognise on the graph, and in Edit as the actions that create those shapes.
-22. **Delete offers ways to settle references.** When references remain, the author may cancel, rebind each reference to another valid target, remove the dependent links and openings, or cascade-delete dependents that cannot stand without the target. The chosen path is previewed as one batch. Nothing is deleted silently.
-23. **Other AI tools learn Payments Mogul from the MCP server and a short repo brief.** The host is not asked to ingest the whole GitHub repository. The MCP server exposes the brief, the operation catalog, and workflow prompts as resources and prompts. The brief lives in the repository at `102-world-builder-learning-path.md` and contains no confidential rates.
+The owner agreed to these four rulings after the architect review.
+
+20. **A draft can be saved and reopened.** Owner agreed. Save writes the current document, including an invalid draft, to a local draft file. Reopen restores that draft, its diagnostics, and the ability to keep editing. Export of a runnable world stays refused until the loader accepts the document. Closing the process does not discard an unsaved draft without asking.
+21. **Inspect and Edit both show structured widgets.** Owner agreed. The details pane shows labeled fields for the selected party, product, Pop, link, profile, fee, or demand. The raw analysis payload stays available as a collapsed secondary view. It is not the main content of the pane. Kits appear in Inspect as named party shapes the author can recognise on the graph, and in Edit as the actions that create those shapes.
+22. **Delete offers ways to settle references.** Owner agreed. When references remain, the author may cancel, rebind each reference to another valid target, remove the dependent links and openings, or cascade-delete dependents that cannot stand without the target. The chosen path is previewed as one batch. Nothing is deleted silently.
+23. **Other AI tools learn Payments Mogul from the MCP server and a short repo brief.** Owner accepted. The host is not asked to ingest the whole GitHub repository. The MCP server exposes the brief, the operation catalog, and workflow prompts as resources and prompts. The brief lives in the repository at `102-world-builder-learning-path.md` and contains no confidential rates.
 
 Normative wording lives in `74-world-builder-config-designer.md`, `97-world-builder-editor.md`, `99-world-builder-fee-documents.md`, `101-world-builder-mcp.md`, and `102-world-builder-learning-path.md`. The editor handoff is `98-world-builder-editor-handoff.md`. The document-tool handoff is `100-world-builder-fee-documents-handoff.md`. Both are ready.
 
@@ -87,7 +89,7 @@ The no-branching rule in `CLAUDE.md` is lifted for this workstream on branch `wo
 
 | # | Follow-up | Owner | Status |
 |---|---|---|---|
-| 1 | Owner review of decisions 4–23 | Owner | Closed 2026-12-29. Decisions 20–23 rule the four owner comments. |
+| 1 | Owner review of decisions 4–23 | Owner | Closed 2026-12-29. Owner agreed to decisions 20–22 and accepted decision 23. |
 | 2 | Numbered chapters `97`, `99`, `101`, `102` and handoffs `98`, `100` | Architect | Ready 2026-12-29. |
 | 3 | Implementation of the editor, MCP, and in-app assistant | Claude | Handoff `98` ready. |
 | 4 | Local fee-document tools | Claude | Handoff `100` ready. Starts after `98` can `add_fee` and `set_fee_price`. |
