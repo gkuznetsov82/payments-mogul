@@ -3,7 +3,7 @@
 - **Status:** Proposed
 - **Date:** 2026-12-29
 - **Builds on:** ADR-0008 (money storage), ADR-0009 (World Builder remains a separate app)
-- **Acceptance:** Opened by the owner on 2026-12-29. The owner asked for a `world-builder` branch, for the next World Builder to edit configs rather than only visualize them, for the create and modify actions that proper world building needs, and for a recommendation on how World Builder talks to an LLM when the user brings their own credentials. The same day the owner named the assistant use case: give it a processor contract or billing sample and ask for that agent's fee schedule; give it a Mastercard MCBS manual or an IRF manual and ask for scheme fees or interchange pricing. Those documents are confidential, stay on local instances, and do not enter the public repository. Owner decisions below are recorded from that request. Architect-derived decisions are recommendations until the owner rules them.
+- **Acceptance:** Opened by the owner on 2026-12-29. The owner asked for a `world-builder` branch, for the next World Builder to edit configs rather than only visualize them, for the create and modify actions that proper world building needs, and for a recommendation on how World Builder talks to an LLM when the user brings their own credentials. The same day the owner named the assistant use case: give it a processor contract or billing sample and ask for that agent's fee schedule; give it a Mastercard MCBS manual and ask for scheme fees. Those documents are confidential, stay on local instances, and do not enter the public repository. On 2026-12-29 the owner ruled that interchange is outside this ADR. Owner decisions below are recorded from that request. Architect-derived decisions are recommendations until the owner rules them.
 
 ## Context
 
@@ -20,7 +20,7 @@ A free-form YAML editor would repeat the same failure: the author can write a do
 1. **The next World Builder edits worlds.** Visualization stays. Creation and modification of the config are in scope.
 2. **The work lives on branch `world-builder`.** Specs and later implementation for this workstream are committed there. They are not merged to `main` until the owner says so.
 3. **The user may bring their own model credentials.** World Builder does not require a project-owned model account.
-3a. **The assistant's fee use case is document-to-schedule.** The user supplies a processor contract or billing sample, an MCBS pricing guide or manual, or an IRF manual, and asks World Builder to turn it into the fee schedule of the matching agent.
+3a. **The assistant's fee use case is document-to-schedule.** The user supplies a processor contract or billing sample, or an MCBS pricing guide or manual, and asks World Builder to turn it into the fee schedule of the matching agent. Interchange is outside this ADR.
 3b. **Confidential source documents stay local.** They are not committed, not shipped, and not uploaded to the public repository. The product ships parsers and mapping tools. The user who holds the documents runs them on a local instance.
 
 ### Architect-derived decisions (recommended)
@@ -31,7 +31,7 @@ A free-form YAML editor would repeat the same failure: the author can write a do
 7. **Composite kits sit on top of primitive operations.** Creating a prepaid issuer, a custodian bank, a channel, a funding rail, or a four-party card path is one kit. The kit expands to primitives that set every required field, including opening amounts and payment sources. A primitive that would leave a required companion unset is refused, and the diagnostic names the missing companion.
 8. **Rename rewrites references.** Changing a `vendor_id`, `product_id`, `pop_id`, profile id, fee id, demand id, ledger ref, or container ref updates every reference the loader would otherwise report as missing.
 9. **Delete is refused while references remain,** except inside a named kit delete that lists every dependent it will remove. The refusal lists the references.
-10. **World Builder exposes an MCP server** whose tools are the read and edit operations of this ADR. Cursor, Claude Desktop, and any other MCP client can drive the open draft. The user's existing client subscription is the credential. The model never receives a write path that bypasses preview and validation.
+10. **World Builder exposes an MCP server** whose tools are the read and edit operations of this ADR. Cursor, Claude Code, Claude Desktop, and any other MCP host can drive the open draft. The user's existing client subscription is the credential. The model never receives a write path that bypasses preview and validation. The host may attach other MCP servers in the same session. World Builder does not call those servers. The model may read another server and then propose World Builder operations.
 11. **World Builder also offers an in-app assistant with bring-your-own key,** for use without an MCP client. The key is held by the local World Builder process for the session. It is not written into the world YAML, the export, logs, or the browser's persistent storage. The assistant may call only the same operations. It proposes a batch; the user confirms.
 12. **The assistant is given a structured world summary, the operation catalog, and the current diagnostics.** It is not given a license to invent validation. When a request is incomplete, it asks for the missing money facts: profile, field, holder, opening amount, payment source, and how runtime resolves them.
 13. **This ADR adds no simulation rule and no money movement.** Every amount the editor writes is a field chapter `40` already defines. Runtime resolution stays the contract of ADR-0005, ADR-0007, and ADR-0008.
@@ -39,10 +39,10 @@ A free-form YAML editor would repeat the same failure: the author can write a do
 15. **Parsing is a local tool, not a model guess.** Each supported document family has a parser that writes a structured local catalogue. The assistant calls those tools. It does not treat a PDF paste as the fee schedule.
 16. **The local vault lives outside the repository.** Source files, catalogues, billing extracts, and fee templates derived from them stay in a user-local directory. Git ignores that directory. Shipped fixtures are synthetic and contain no real rates, event ids, or customer identifiers.
 17. **The model sees structured rows the user selected, by default.** Raw document text is not sent to an MCP client or to the in-app provider unless the user opts in for that session. A hosted model reading a confidential manual is the user's licence choice, made explicitly.
-18. **Mapping produces a fee template in World Builder terms.** Each extracted line becomes either a runnable fee operation (`count_cost` and/or `amount_percentage`, with parties, triggers, and payment dates) or a parked line the current runtime cannot execute. The preview names which lines are parked and why. A single selected interchange rate is a fee and may be runnable when creditor, debtor, trigger, and payment sources resolve. The editor does not invent tier or filter runtime that chapters `21` and `40` have not made binding.
+18. **Mapping produces a fee template in World Builder terms.** Each extracted line becomes either a runnable fee operation (`count_cost` and/or `amount_percentage`, with parties, triggers, and payment dates) or a parked line the current runtime cannot execute. The preview names which lines are parked and why. The editor does not invent tier or filter runtime that chapters `21` and `40` have not made binding.
 19. **Import binds slots, then uses the ordinary preview path.** A template names roles and trigger slots. Import binds those slots to the open world's intents and products, previews `add_fee` / `set_fee_price` operations, and waits for confirm.
 
-Normative wording lives in `74-world-builder-config-designer.md`, `97-world-builder-editor.md`, and `99-world-builder-fee-documents.md`. The editor handoff is `98-world-builder-editor-handoff.md`. The document-tool handoff is `100-world-builder-fee-documents-handoff.md`. Both stay not ready until the owner accepts this ADR.
+Normative wording lives in `74-world-builder-config-designer.md`, `97-world-builder-editor.md`, `99-world-builder-fee-documents.md`, and `101-world-builder-mcp.md`. The editor handoff is `98-world-builder-editor-handoff.md`. The document-tool handoff is `100-world-builder-fee-documents-handoff.md`. Both stay not ready until the owner accepts this ADR.
 
 ## Alternatives considered
 
@@ -52,7 +52,8 @@ Normative wording lives in `74-world-builder-config-designer.md`, `97-world-buil
 - **MCP only, with no in-app assistant.** Viable, and the better path when the user already works in Cursor. Rejected as the only path, because World Builder is also used as a standalone page.
 - **In-app assistant only, with a project API key.** Rejected. The owner asked for user-supplied credentials, and a shared project key is a different product.
 - **Store the user's API key in the browser.** Rejected. The local World Builder process is the only holder, and only for the session.
-- **Ship real MCBS, IRF, or processor schedules in the repository.** Rejected by the owner (decision 3b).
+- **Ship real MCBS or processor schedules in the repository.** Rejected by the owner (decision 3b).
+- **Specify interchange or IRF pass-through in this ADR.** Rejected by the owner on 2026-12-29. That work belongs to chapter `21` and the roadmap.
 - **Ask the model to read the confidential PDF and write fees.** Rejected. Extraction is a local parser. The model maps structured rows onto World Builder operations.
 - **Send the full manual to the model by default.** Rejected. The default payload is the selected catalogue rows.
 
@@ -76,4 +77,5 @@ The no-branching rule in `CLAUDE.md` is lifted for this workstream on branch `wo
 | 2 | Numbered chapter `97` and handoff `98` | Architect | Drafted on `world-builder` 2026-12-29. Handoff not ready. |
 | 3 | Numbered chapter `99` and handoff `100` for local fee documents | Architect | Drafted on `world-builder` 2026-12-29. Handoff not ready. |
 | 4 | Implementation of the editor | Claude | Waits for an accepted ADR and a ready handoff. |
-| 5 | Fee-runtime gaps: tiers, periodic triggers, IRF filters | Architect | Separate from this ADR. Parked lines stay parked until `21` and `40` make those drivers binding. |
+| 5 | Fee-runtime gaps: tiers, periodic triggers, fee filters | Architect | Separate from this ADR. Parked lines stay parked until `21` and `40` make those drivers binding. |
+| 6 | Interchange and scheme pass-through | Architect | Roadmap item under fee economics. Outside ADR-0012. |

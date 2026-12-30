@@ -83,3 +83,4 @@ Specs in this folder define *what* to build; implementation should match these d
 | `98-world-builder-editor-handoff.md` | World Builder editor handoff (not ready) |
 | `99-world-builder-fee-documents.md` | Local fee-document parsers and templates (ADR-0012; draft on `world-builder`) |
 | `100-world-builder-fee-documents-handoff.md` | World Builder fee-document handoff (not ready) |
+| `101-world-builder-mcp.md` | World Builder MCP interoperability contract (ADR-0012; draft on `world-builder`) |

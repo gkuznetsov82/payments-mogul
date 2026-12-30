@@ -112,8 +112,9 @@ _Still to add: MDR, interchange and other fee terms, with **`21-fee-economics.md
 - **`75-world-builder-handoff.md`** — RACI boundaries and prioritized implementation handoff backlog for World Builder delivery.
 - **`97-world-builder-editor.md`** — World Builder `v0.5_editor`: operation catalog, kits, and design assistant. Draft on branch `world-builder`.
 - **`98-world-builder-editor-handoff.md`** — Editor handoff. Not ready until ADR-0012 is accepted.
-- **`99-world-builder-fee-documents.md`** — Local parsers and fee templates for confidential processor, MCBS, and IRF documents. Draft on branch `world-builder`.
+- **`99-world-builder-fee-documents.md`** — Local parsers and fee templates for confidential processor and MCBS documents. Draft on branch `world-builder`.
 - **`100-world-builder-fee-documents-handoff.md`** — Fee-document handoff. Not ready until ADR-0012 is accepted.
+- **`101-world-builder-mcp.md`** — MCP interoperability contract so other AI hosts can add World Builder. Draft on branch `world-builder`.
 - **`76-tui-reconnect-handoff.md`** — Implementation handoff for the TUI manual reconnect action.
 - **`77-channel-routing-stage1-handoff.md`** — Implementation handoff for channel-directed spend, Stage 1 (ADR-0005; ready for implementation).
 - **`78-message-patterns-stage2-handoff.md`** — Implementation handoff for Stage 2 of ADR-0005: authorization and clearing as channel message patterns (after `77`).

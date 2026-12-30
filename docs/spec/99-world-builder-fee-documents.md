@@ -10,7 +10,9 @@ Specify the tools that parse confidential pricing documents on a local World Bui
 The owner named the use case on 2026-12-29:
 
 - Give the assistant a processor contract or billing sample, and ask it to turn that into the fee schedule of that processor agent.
-- Give the assistant a Mastercard MCBS manual or pricing guide, or an IRF manual, and ask it to generate scheme fees or interchange pricing.
+- Give the assistant a Mastercard MCBS manual or pricing guide, and ask it to generate scheme fees.
+
+Interchange and IRF pass-through are outside this chapter and outside ADR-0012. They belong to chapter `21` and the roadmap.
 
 Those documents are confidential. They stay on the local instance. They do not enter the public repository. The product ships the tools. The user who holds the documents supplies the files.
 
@@ -20,7 +22,7 @@ Those documents are confidential. They stay on the local instance. They do not e
 
 ## Problem
 
-A scheme pricing guide, an interchange manual, and a processor bill are long, regular, and confidential. Pasting them into a chat and asking for YAML skips both the parser and the fee contract. The model can invent a rate, drop a tier, or write a driver the runtime does not execute. The files also cannot be committed so that every clone of the repository holds them.
+A scheme pricing guide and a processor bill are long, regular, and confidential. Pasting them into a chat and asking for YAML skips both the parser and the fee contract. The model can invent a rate, drop a tier, or write a driver the runtime does not execute. The files also cannot be committed so that every clone of the repository holds them.
 
 ---
 
@@ -39,8 +41,9 @@ A scheme pricing guide, an interchange manual, and a processor bill are long, re
 
 ### Non-goals
 
-- Shipping any real MCBS, IRF, Visa, or processor document or rate.
-- Changing fee runtime in this chapter. Tiers, period minima, IRF filters, and interchange settlement stay with `21` and `40` until those chapters make them binding.
+- Shipping any real MCBS, Visa, or processor document or rate.
+- Interchange, IRF manuals, and scheme pass-through.
+- Changing fee runtime in this chapter. Tiers, period minima, and fee filters stay with `21` and `40` until those chapters make them binding.
 - OCR of a scan with no text layer, in the first delivery. The tool reports that the document has no usable text.
 - Sending a confidential file to a hosted model by default.
 - A public catalogue of scheme prices.
@@ -66,13 +69,10 @@ Each family has one adapter. An unknown family is refused. The user may still at
 |---|---|---|
 | `mcbs_pricing_guide` | Mastercard MCBS pricing guide, machine-generated PDF with a text layer | Edition, country, service id, event id, name, description, rate basis, flat rate rows, tier tables, minimum or maximum charge, tier event id, page |
 | `mcbs_billing_extract` | Raw delimited MCBS billing export | Event id, service code, UOM, quantity, amount, rate, charge, currency, cycle dates. Free-text explanatory columns are stored locally and omitted from templates. |
-| `irf_manual` | Interchange reimbursement fee manual | Program or product, geography, presence, MCC or MCC group, rate, fixed amount, caps, effective dates, as the manual's tables state them |
 | `processor_contract` | Processor pricing schedule or contract exhibit | Fee name, payer, payee, basis (count, amount, periodic), rate, currency, billing cadence |
 | `processor_billing_sample` | Processor invoice or billing sample | The same fields as the contract, plus observed quantity, volume, and charge |
 
 The MCBS pricing-guide adapter is specified against the public structure of that document family: text layer, service sections, event entries, flat rate tables, and tier tables. It does not depend on a real event id or a real rate. A narrative MCBS manual that is not the pricing guide is a separate family and is refused until its own adapter is specified.
-
-The IRF adapter is specified against table structure: dimensions and rates. It does not assume one scheme's column names. The adapter records the column map it used.
 
 A processor contract that is prose rather than a table is parsed into candidate lines with a confidence mark. Low-confidence lines stay unmapped until the user confirms them.
 
@@ -86,7 +86,7 @@ Each entry carries:
 
 - stable local `entry_id`
 - source family, edition, page
-- external code when the document has one (event id, IRF program code, processor fee name)
+- external code when the document has one (event id, processor fee name)
 - name and description
 - rate basis: `quantity`, `amount`, `periodic`, `tiered`, `variable`, or `unknown`
 - rate rows, each with the dimensions the source stated and either a currency amount, a percentage, or `variable`
@@ -137,24 +137,7 @@ The current fee runtime executes `count_cost` times count and `amount_percentage
 - the parties resolve to roles the target product binds,
 - no tier, period minimum, or MCC filter is required to state the price.
 
-A domestic purchase assessment billed as a percent of amount, triggered by the scheme's purchase clearing intent, is the kind of line that can be runnable. A tiered event, a weekly card-count fee, or an IRF rate that depends on MCC is parked until the runtime can execute that driver.
-
-### Interchange
-
-Interchange is a fee. The fee engine already computes `count_cost` and `amount_percentage` and can name any resolved creditor and debtor. Chapter `21` still has to finish the interchange taxonomy, caps, and pass-through rules. That unfinished chapter does not stop a single selected IRF rate from running as a fee.
-
-A purchase IRF line is runnable when the user has selected one rate, and when the open world can name:
-
-- creditor: the issuer instrument, which must already have a fee receipt,
-- debtor: the acquirer product, which must already have a fee payment source,
-- trigger: the clearing intent on the profile that authors the fee,
-- profile: the scheme profile, or the issuer profile, as the author chooses. The scheme sets the rate. The scheme is the creditor of its own assessment fees. It is the creditor of interchange only when the world authors the scheme as a pass-through party.
-
-The shipped default world does not yet bind those interchange parties or give the acquirer a fee payment source. Import of a runnable IRF line therefore previews the fee and any missing role binding. If the acquirer has no fee payment source, or the issuer has no fee receipt, the line is `parked` with reason `missing_party`, and the preview names the missing receipt or payment source. Import does not invent a container.
-
-An IRF row whose rate depends on MCC, product, geography, or presence is `parked` with reason `filter_required`. The channel already writes `mcc` on the intent. The fee executor does not read `filter`, and it does not select a rate from `mcc`.
-
-Refund interchange, and any line whose creditor and debtor reverse, is runnable only when the template states that direction explicitly. The runtime does not infer a reversal from the words "interchange".
+A domestic purchase assessment billed as a percent of amount, triggered by the scheme's purchase clearing intent, is the kind of line that can be runnable. A tiered event or a weekly card-count fee is parked until the runtime can execute that driver.
 
 ### Scheme fees and processor fees
 
@@ -228,15 +211,14 @@ Default model payload is the tool results: catalogue rows, coverage, template li
 1. A synthetic MCBS-shaped pricing guide in the test fixture parses into a catalogue with service id, event id, rate basis, and rate rows. The fixture contains no real rate.
 2. A synthetic billing extract links to that catalogue. An unknown code is `unresolved`. A shared tier id is `ambiguous`.
 3. A synthetic processor schedule becomes a template whose flat lines are `runnable` and whose tiered line is `parked` with reason `tiered`.
-4. A synthetic IRF table with one unfiltered rate, imported into a world whose issuer has a fee receipt and whose acquirer has a fee payment source, previews a runnable fee. The same table imported into the shipped default world parks that line with reason `missing_party`. A row that needs an MCC filter is parked with reason `filter_required`.
-5. Import of a runnable processor line previews `add_fee` on the bound processor product. Confirm adds that fee. Undo removes it.
-6. Import onto a creditor with no fee receipt fails preview with `E_CREDITOR_RECEIPT_MISSING`.
-7. `ingest_local_document` on a file outside the vault is refused. A vault file is not copied into the repository.
-8. Service logs from ingest and import contain no rate, event description, or invoice number.
-9. MCP `search_catalogue` returns structured entries and does not return source PDF text.
-10. With the session opt-in off, the in-app assistant request body contains no raw manual text.
-11. Export of a world after a confirmed import loads in the simulation loader when every imported line was runnable and the rest of the world was already valid.
-12. No real MCBS, IRF, or processor document is added to the repository.
+4. Import of a runnable processor line previews `add_fee` on the bound processor product. Confirm adds that fee. Undo removes it.
+5. Import onto a creditor with no fee receipt fails preview with `E_CREDITOR_RECEIPT_MISSING`.
+6. `ingest_local_document` on a file outside the vault is refused. A vault file is not copied into the repository.
+7. Service logs from ingest and import contain no rate, event description, or invoice number.
+8. MCP `search_catalogue` returns structured entries and does not return source PDF text.
+9. With the session opt-in off, the in-app assistant request body contains no raw manual text.
+10. Export of a world after a confirmed import loads in the simulation loader when every imported line was runnable and the rest of the world was already valid.
+11. No real MCBS or processor document is added to the repository.
 
 ---
 
@@ -249,16 +231,15 @@ This slice starts after the editor can `add_fee` and `set_fee_price` (`97` deliv
 3. Processor contract and billing-sample adapters.
 4. Billing link and coverage.
 5. Fee template, parking rules, and import preview.
-6. IRF adapter and interchange templates, with runnable single-rate lines and parked filtered lines.
-7. MCP tools and assistant workflow.
-8. Documents and Template panels.
+6. MCP tools and assistant workflow.
+7. Documents and Template panels.
 
 ---
 
 ## Deferred
 
 - Runtime for tiers, minima, periodic triggers, and fee filters.
-- Runtime interchange and merchant discount (`21`).
+- Interchange, IRF manuals, and scheme pass-through (`21`, roadmap).
 - Visa and other scheme adapters, after the catalogue schema is in use.
 - OCR.
 - Narrative manuals that are not tables or the MCBS pricing-guide grammar.

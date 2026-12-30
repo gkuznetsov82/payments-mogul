@@ -75,6 +75,17 @@ Not on this track: interchange and merchant discount (**`21-fee-economics.md`**)
 
 ---
 
+## Fee economics (chapter `21`)
+
+This track is separate from World Builder. Interchange is not part of ADR-0012.
+
+| Step | Delivers | Handoff | Starts when |
+|---|---|---|---|
+| Interchange and scheme pass-through | Interchange as a fee between acquirer and issuer; scheme pass-through of that fee; merchant discount when specified | later handoff | Not started. Chapter `21` is still a stub. |
+| Scheme and processor fee schedules | Runtime for tiers, periodic triggers, and fee filters, if chapter `21` makes those drivers binding | later handoff | After the interchange contract, or earlier if the owner splits the work. |
+
+---
+
 ## Client history track (ADR-0006)
 
 This track bounds what the TUI holds and moves recent history to the server. It is separate from the consumer payment flow track. Stages are delivered in order.
@@ -161,4 +172,5 @@ This track is separate from the main pipeline. Specs and later implementation la
 | Step | Delivers | Handoff | Starts when |
 |---|---|---|---|
 | Editor, kits, MCP, and in-app assistant | Create and modify a world through named operations; preview and undo; assistant limited to those operations | `98-world-builder-editor-handoff.md` | Not ready. Waits for owner acceptance of ADR-0012. |
-| Local fee documents | Parse confidential processor, MCBS, and IRF documents on a local instance and import runnable fee lines, including a single selected interchange rate when parties and payment sources resolve | `100-world-builder-fee-documents-handoff.md` | Not ready. Waits for ADR-0012 and for the editor fee operations. |
+| Local fee documents | Parse confidential processor and MCBS documents on a local instance and import runnable fee lines | `100-world-builder-fee-documents-handoff.md` | Not ready. Waits for ADR-0012 and for the editor fee operations. |
+| MCP interoperability | Stdio MCP server addable to Claude Code, Cursor, and other hosts | part of handoff `98`, contract `101` | Not ready. Waits for ADR-0012. |

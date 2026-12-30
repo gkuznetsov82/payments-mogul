@@ -14,7 +14,7 @@ When this handoff is marked ready, it delivers `v0.5_editor` as chapter `97` sta
 - Session, preview, apply, undo, redo, and an export gate.
 - The operation catalog, rename and delete rules, and kits.
 - Editor forms and graph actions on the existing World Builder UI.
-- MCP tools over the same operations.
+- MCP tools over the same operations, on the stdio contract in `101`.
 - An in-app assistant with a session-only user key and an OpenAI-compatible adapter.
 - Tests and release notes.
 
@@ -24,6 +24,7 @@ Read first:
 
 - `72-adr/0012-world-builder-editor-and-assistant.md`
 - `97-world-builder-editor.md`
+- `101-world-builder-mcp.md`
 - `74-world-builder-config-designer.md`
 - `40-yaml-config.md`
 - `50-validation-rules.md`
