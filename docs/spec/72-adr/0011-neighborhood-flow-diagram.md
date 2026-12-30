@@ -43,4 +43,4 @@ Normative wording lives in `12-ui-ux-spec.md`, `52-realtime-ui-protocol.md`, `60
 | # | Follow-up | Owner | Status |
 |---|---|---|---|
 | 1 | Numbered-spec update and handoff `95` | Architect | Closed 2026-12-29: chapters updated; handoff ready |
-| 2 | Deliver handoff `95` on `web-client` | Claude | Not started |
+| 2 | Deliver handoff `95` on `web-client` | Claude | Delivered 2026-12-30 (`65819ce`, `4a1f1a9`, `b5b6473`). Not merged. Review accepted. |

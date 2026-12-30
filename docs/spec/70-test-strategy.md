@@ -15,7 +15,8 @@ What to automate where: economics properties, API contracts, UI smoke.
 - A pytest asserts that `GET /` serves the built UI or the missing-build page, and that existing API routes still answer.
 - The existing Python suite still passes for every test this handoff can affect. This handoff does not edit the TUI. Pre-existing TUI failures that also fail on the handoff's base commit stay outside this handoff.
 - Handoff `94`: frontend tests cover each new filter, Clear filters, closed obligations from history, disabled actions on a closed row, the merged World / Agents gates, and the in-app links from Ledgers, Balances, World and the detail panes. The TUI is unchanged. Delivered on `web-client` 2026-12-29.
-- Handoff `95`: frontend tests cover key `8`, the hop control from `0` through `8`, the hop-`0` and hop-`1` sets, refocus, the default layers, a money-flow sum for the committed tick, and the message when that tick's flows are not held. A pytest asserts `bound_products` on the default world and an empty array on a product that binds no product. The TUI is unchanged. Simulation outcomes are unchanged.
+- Handoff `95`: frontend tests cover key `8`, the hop control from `0` through `8`, the hop-`0` and hop-`1` sets, refocus, the default layers, a money-flow sum for the committed tick, and the message when that tick's flows are not held. A pytest asserts `bound_products` on the default world and an empty array on a product that binds no product. The TUI is unchanged. Simulation outcomes are unchanged. Delivered on `web-client` 2026-12-30.
+- Handoff `96`: frontend tests cover the two gate groups, the disabled current action, each container kind on the default world, and the links from a claim row, cash in hand, bank claim and instrument balance. The TUI is unchanged.
 
 ## Contents (to complete)
 

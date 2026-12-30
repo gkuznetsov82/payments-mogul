@@ -145,7 +145,8 @@ This track is separate from the main pipeline. Specs land on `main`. Implementat
 |---|---|---|---|
 | TUI parity | Serve the React UI; session; run controls; World, Pipeline, Books, Accounts, Obligations, Messages, Logs | `93-web-client-handoff.md` | Delivered and merged 2026-12-28 (`3825345`). |
 | Filters and World layout | Web filters, closed obligations, merged World / Agents, in-app links | `94-web-client-filters-handoff.md` | Delivered on `web-client` 2026-12-29 (`e88236f`, `b91f2de`). Not merged. |
-| Neighborhood flows | Web Flows section, adjustable hop count, snapshot `bound_products` | `95-neighborhood-flows-handoff.md` | Ready. Starts after `web-client` has absorbed `main` and kept handoff `94`. |
+| Neighborhood flows | Web Flows section, adjustable hop count, snapshot `bound_products` | `95-neighborhood-flows-handoff.md` | Delivered on `web-client` 2026-12-30 (`65819ce`, `4a1f1a9`, `b5b6473`). Not merged. Review accepted. |
+| Gate labels and container kinds | Web gate groups that name every counterparty or one counterparty; Balances rows that say cash in hand or claim, with links | `96-web-gates-and-container-kinds-handoff.md` | Ready. Starts from `web-client` after it has absorbed `main`. |
 | Slim TUI | TUI reduced to world-level controls, status, a short live log and a world summary | later handoff | Unblocked. Handoff not written. |
 
 Done when every acceptance criterion of the handoff is met and covered by tests. Time-series charts stay after this track. The neighborhood diagram is handoff `95`. Filters, the merged World pane and the in-app links are handoff `94`.
