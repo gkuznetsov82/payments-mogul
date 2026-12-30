@@ -391,12 +391,12 @@ Additional behavior:
 - Holds (state) - Per Pop, the amount reserved on this product.
   - An accepted `Spend` authorization adds its authorized amount. That hold stays until the clearing is accepted, or until the authorization is released by a zero clearing.
   - An accepted `Spend` clearing ends that authorization hold. It places no pending-debit hold. The cleared amount leaves that Pop's `customer_funds` ledger in the same tick (ADR-0008 decision 93).
-  - An accepted `Withdraw` adds its accepted amount plus every fee that withdrawal will take from the same balance row. That hold stays until each of those debits has left the row, or until that debit is terminally rejected.
+  - An accepted `Withdraw` places no hold. The accepted amount leaves that Pop's `customer_funds` ledger in the same tick and is posted to `settlement_funds` (ADR-0008 decision 94).
   - An accepted single-message `Spend` places no hold. The spent amount leaves that Pop's `customer_funds` ledger in the same tick.
   - A `Return` opens no hold.
   - The product reports `held_amount` (total over Pops) in its snapshot.
 - Holds are product state. They are not a value container and have no ledger postings.
-- Available balance is that Pop's `customer_funds` ledger balance minus that Pop's open authorization holds. A `Spend` that has been accepted has already left that ledger, so it needs no further hold. A `Withdraw` hold still reduces available balance until its own ruling.
+- Available balance is that Pop's `customer_funds` ledger balance minus that Pop's open authorization holds. An accepted `Spend` and an accepted `Withdraw` have already left that ledger, so neither needs a further hold.
 - The `customer_funds` ledger of an instrument is kept per holder. Its path contains `{ctx.holder}`. A link `opening_balance` opens that holder's ledger row at the same amount as the balance-container row.
 
 #### `GenericPop`
@@ -548,7 +548,7 @@ Owner, 2026-12-26: spending needs decide what people pay for. They do not depend
 - Own funds are the balance of the Pop's own-funds container. Income credits that container.
 - `Load` is addressed to the funding-rail product bound as `funding_rail_product` on the instrument. The instrument is named in the intent context. The Pop is debtor to the rail for the accepted amount. An accepted `Load` does not raise the instrument balance. The `Load` is rejected when the issuer is not operational, the instrument is not accepting transact, or the instrument has no balance container.
 - Load pass: requests are scaled to own funds not reserved by unpaid demands of which the Pop is debtor, and not reserved by unpaid banked `Load` demands of that Pop. The gap still uses the available balance as it stands.
-- `Withdraw` stays addressed to the issuer. An accepted `Withdraw` does not itself move the balance or own funds.
+- `Withdraw` stays addressed to the issuer. An accepted `Withdraw` posts that Pop's `customer_funds` ledger to `settlement_funds` in the acceptance tick. It does not itself move the balance-container row or own funds. The row moves when the issuer has paid the rail. Own funds rise when the rail has paid the Pop.
 - The Pop's own-funds container and its payment policy are built in. The world does not author a Pop pipeline profile.
 - `Spend` reads the instrument balance as it stands. A `Load` whose settlement has not been paid does not raise that balance.
 - `daily_transact_amount` remains the Pop's spend amount per active person per tick. `daily_transact_count` is retired; the count of a need is its amount divided by `avg_ticket`.
@@ -658,7 +658,7 @@ Additional Stage 5 config:
 - Ordinary vendor product. Gates: vendor `operational`, product `accepting_transact`, and the per-counterparty gate of ADR-0007.
 - Accepts a Pop `Load`, forwards `Load-Funding` to the instrument's `funding_rail_product`, and pays the rail from that Pop's deposit row. If the claim is short, the Pop pays the remainder from `pop_cash` in the same demand. An unpaid banked `Load` demand reserves that Pop's own funds for the unpaid amount.
 - Holds issuer claims when an issuer binds it as `correspondent_product`. Deposit opening rows are authored on this product, keyed by `holder_id` and `claim_ref`. The custodian cash container pays every claim instruction.
-- A closed, non-operational or counterparty-disabled custodian fails every claim movement, including a payment, an asset-transfer claim end, and a creditor credit. The claim does not change. The failed movement is retried under the existing settlement retry rule. While a customer-funds debit waits on that retry, the instrument keeps the hold of the `Spend` or `Withdraw` that instructed it.
+- A closed, non-operational or counterparty-disabled custodian fails every claim movement, including a payment, an asset-transfer claim end, and a creditor credit. The claim does not change. The failed movement is retried under the existing settlement retry rule. A waiting customer-funds debit does not restore the `customer_funds` ledger. An accepted `Spend` or `Withdraw` has already left that ledger.
 - A banked `Load` fails entirely when the bank is closed.
 - The shipped default bank is an ordinary vendor. The engine does not special-case its ids.
 
@@ -666,7 +666,7 @@ Additional Stage 5 config:
 
 - Settlement cash and fee cash are claims at `correspondent_product`. The issuer declares those claims as `claims[]` and names `settlement_claim_ref` and `fee_claim_ref`, each `{custodian_role, claim_ref}` matching an entry of `claims[]`. The issuer profile does not declare the correspondent's deposit containers. Payment policies pay from those claims with `source_claim` `{custodian_role, claim_ref}`. The holder of each claim is the issuer instrument `product_id`. `custodian_role` is a bound role.
 - Customer-funds cash stays at the issuer in `customer_funds_cash_container`. The issuer is custodian of those claims. Opening cash is authored on the issuer product and covers `opening_balance` on links to that instrument.
-- The customer-funds credit still runs only when the rail has paid the issuer. The rail payment credits that instrument's `settlement_claim_ref` and the correspondent cash. The rail payment is not `paid` when the correspondent cannot make that credit. The credit then moves cash from the correspondent to `customer_funds_cash_container`, lowers the settlement claim, and raises the customer-funds row. A spend moves cash from the issuer to the correspondent and raises the settlement claim. A withdraw debit moves cash the same way as a spend, and the issuer then pays the rail from the settlement claim.
+- The customer-funds credit still runs only when the rail has paid the issuer. The rail payment credits that instrument's `settlement_claim_ref` and the correspondent cash. The rail payment is not `paid` when the correspondent cannot make that credit. The credit then moves cash from the correspondent to `customer_funds_cash_container`, lowers the settlement claim, and raises the customer-funds row. A spend moves cash from the issuer to the correspondent and raises the settlement claim. An accepted `Withdraw` posts that holder's `customer_funds` to `settlement_funds` in the acceptance tick. When the issuer pays the rail, `settlement_funds` is posted to `withdrawn_funds`, the customer-funds debit moves cash the same way as a spend, and the issuer pays the rail from the settlement claim. If payment to the rail fails for good, the acceptance posting is reversed to that holder's `customer_funds`.
 
 ---
 

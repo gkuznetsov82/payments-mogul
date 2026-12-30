@@ -369,7 +369,7 @@ This section formalizes transaction-pipeline config contracts. Binding depends o
   - `path_pattern` (`string`) - ledger path template that may include role placeholders, e.g. `{product_role}` / `{counterparty_role}`
   - optional `normal_side` (`string`) - `debit` or `credit`
   - `posting_rules` (`array[object]`) - dual-entry posting generation contracts:
-  - `trigger_id` (`string`) - transaction intent ID or fee ID
+  - `trigger_id` (`string`) - transaction intent ID, fee ID, or settlement demand ID. A settlement demand ID runs the posting when that demand is `paid`.
   - `source_ledger_ref` (`string`) - reference to `ledger_construction[].ledger_ref`
   - `destination_ledger_ref` (`string`) - reference to `ledger_construction[].ledger_ref`
   - `amount_basis` (`string`)
@@ -1240,11 +1240,11 @@ All amounts in this fragment are placeholders. Calibration notes are in **`41-ba
 - Each Pop has one built-in own-funds container and a built-in payment policy sourced from it. The world does not author a Pop profile. `ctx.pop.own_funds` is retired.
 - An instrument with a `balance_container_ref` binds `funding_rail_product` in its `entity_roles`.
 - The funding-rail profile declares a settlement container, a payment policy sourced from it, `sd_load_pop_to_rail`, and `sd_withdraw_rail_to_pop`. `Load` is addressed to the rail. The issuer no longer forwards `Load`.
-- The issuer profile declares `sd_load_rail_to_issuer`, triggered by `sd_load_pop_to_rail`, and `sd_withdraw_issuer_to_rail`. Asset-transfer rules may use those demand ids as triggers. The customer-funds credit runs when `sd_load_rail_to_issuer` is `paid`. The customer-funds debit runs when `sd_withdraw_issuer_to_rail` is `paid`.
+- The issuer profile declares `sd_load_rail_to_issuer`, triggered by `sd_load_pop_to_rail`, and `sd_withdraw_issuer_to_rail`. Asset-transfer rules and posting rules may use those demand ids as triggers. The customer-funds credit runs when `sd_load_rail_to_issuer` is `paid`. The customer-funds debit runs when `sd_withdraw_issuer_to_rail` is `paid`. The `settlement_funds` to `withdrawn_funds` posting also runs when `sd_withdraw_issuer_to_rail` is `paid`.
 - The issuer still forwards `Withdraw` to the rail. The rail may bill the issuer on that leg.
 - `MAL` has one built-in sink container. The world does not author it.
 - The stand-in rail's load and withdrawal demands, and `sd_mal_absorb`, use `same_day` dates and `netting` false.
-- A settlement demand id may appear in `trigger_ids` of a later settlement demand and of an asset-transfer rule. The later item runs when that demand is `paid`.
+- A settlement demand id may appear in `trigger_ids` of a later settlement demand, in the `trigger_id` of an asset-transfer rule, and in the `trigger_id` of a posting rule. The later item runs when that demand is `paid`.
 - Opening `opening_balance` on a link is already settled customer funds. The issuer's opening settlement-container balance must be at least the sum of those opening balances on its instruments.
 
 ### Non-payment consequences (ADR-0007)
@@ -1272,6 +1272,7 @@ This section replaces the Stage 3 path placeholder `{ctx.pop}`, the Stage 3 and 
 - An issuer instrument product binds `correspondent_product` in `entity_roles`.
 - The issuer profile declares `customer_funds_container` with `{ctx.holder}` and local cash container `customer_funds_cash_container`. It does not declare the correspondent's deposit containers.
 - The issuer `customer_funds` ledger path contains `{ctx.holder}`. An accepted purchase posts that holder's `customer_funds` to `settlement_funds` in the tick the money-moving message is accepted. An accepted refund posts the reverse. The load credit posts to that ledger when `sd_load_rail_to_issuer` is paid. A link `opening_balance` opens the ledger row. Available balance reads that ledger row.
+- An accepted `Withdraw` posts that holder's `customer_funds` to `settlement_funds` in the acceptance tick and places no hold. The issuer profile declares `withdrawn_funds`, product-wide, opening at `0`. When `sd_withdraw_issuer_to_rail` is `paid`, the profile posts that amount from `settlement_funds` to `withdrawn_funds`. If that payment fails for good, the engine reverses the acceptance posting to that holder's `customer_funds`. The shipped issuer profile authors these two posting rules.
 - `world.vendor_agents[].products[]` additions for an issuer instrument:
   - `claims[]` - each entry `claim_ref` and `custodian_role`. `claim_ref` is unique for that product at that custodian.
   - `settlement_claim_ref` and `fee_claim_ref` - each is an object `{custodian_role, claim_ref}` that matches an entry of `claims[]`.

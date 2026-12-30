@@ -274,6 +274,7 @@ Static route walk, replaced for `Load`:
 - When the Pop binds no custodian, the `Load` walk starts at the instrument's `funding_rail_product` with incoming intent `Load`.
 - `Onboard` and `Withdraw` still start at the instrument.
 - `Load-Funding` is not a reserved outgoing id.
+- A posting rule may name a settlement demand id as its `trigger_id`. That id is a known trigger. The static walk of `Load` includes the posting triggered by `sd_load_rail_to_issuer`. The static walk of `Withdraw` includes the posting triggered by `sd_withdraw_issuer_to_rail`. The ledger refs of those postings must resolve, including `withdrawn_funds` on the issuer profile.
 
 ---
 
