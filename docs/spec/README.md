@@ -81,3 +81,5 @@ Specs in this folder define *what* to build; implementation should match these d
 | `96-web-gates-and-container-kinds-handoff.md` | Web gate labels and container kinds handoff (ADR-0009; ready) |
 | `97-world-builder-editor.md` | World Builder editor, kits, and design assistant (ADR-0012; draft on `world-builder`) |
 | `98-world-builder-editor-handoff.md` | World Builder editor handoff (not ready) |
+| `99-world-builder-fee-documents.md` | Local fee-document parsers and templates (ADR-0012; draft on `world-builder`) |
+| `100-world-builder-fee-documents-handoff.md` | World Builder fee-document handoff (not ready) |

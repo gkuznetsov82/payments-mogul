@@ -45,4 +45,4 @@ The criteria are those of `97` §Acceptance criteria (`v0.5_editor`), items 1–
 
 ## Out of scope
 
-Server upload of a world. Multi-user editing. A formula language. Cohort vintages. Merging `world-builder` to `main`.
+Server upload of a world. Multi-user editing. A formula language. Cohort vintages. Confidential fee-document parsing, which is handoff `100`. Merging `world-builder` to `main`.

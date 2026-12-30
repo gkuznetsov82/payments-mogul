@@ -29,6 +29,7 @@ Specify how World Builder creates and modifies a world config. Chapter `74` rema
 - Diagnostics that stay live after every confirmed batch.
 - Export of a loader-accepted document, as `74` already requires.
 - An MCP server and an optional in-app assistant, both limited to the same operations.
+- Local fee-document tools, specified in `99`, that turn a confidential processor, MCBS, or IRF document into a fee template and then into the fee operations of this chapter.
 
 ### Non-goals
 
@@ -276,7 +277,7 @@ The UI calls the session API. It does not apply validation rules of its own beyo
 
 ### What the user asked for
 
-The user wants to describe a world in ordinary language and have a model guide the completion, using credentials the user supplies.
+The user wants to describe a world in ordinary language and have a model guide the completion, using credentials the user supplies. The owner also named a fee use case: supply a processor contract or billing sample, an MCBS manual, or an IRF manual, and ask for that agent's fee schedule. That flow is specified in `99`. The documents stay in a local vault. The assistant calls parser and catalogue tools. It does not treat a pasted PDF as the schedule.
 
 ### Recommended integration
 
@@ -289,6 +290,7 @@ World Builder runs a local MCP server beside the editor service. The tools are:
 - read: `get_world_summary`, `get_entity`, `list_diagnostics`, `list_operations`, `explain_diagnostic`
 - propose: `preview_operations`
 - commit: `apply_preview`, only with a confirmation token the editor UI issued, or with an explicit `confirm: true` that the MCP client is configured to require from the user
+- fee documents, after chapter `99`: `ingest_local_document`, `list_catalogues`, `search_catalogue`, `get_catalogue_entry`, `link_billing_extract`, `propose_fee_template`, `preview_fee_template_import`
 
 The user adds that MCP server to Cursor, Claude Desktop, or another MCP client. The user talks to the model in that client. The model calls World Builder tools. The user's existing client login is the credential. World Builder does not see that credential.
 
@@ -354,6 +356,7 @@ The first delivery uses one OpenAI-compatible adapter because several providers 
 5. Editor UI on the existing graph.
 6. MCP server.
 7. In-app assistant with the OpenAI-compatible adapter.
+8. Local fee-document tools of chapter `99`, after `add_fee` and `set_fee_price` exist.
 
 Each step keeps `v0_viewer` working. The assistant steps may ship after the editor if the owner wants the forms first.
 
