@@ -1,0 +1,469 @@
+"""Operation registry of the World Builder editor (spec 97 §Operation catalog).
+
+Every edit is a named operation. An operation the registry does not name is
+rejected. A family module registers its operations with the `operation`
+decorator; `catalog()` is what `GET /session/{id}/operations`, the MCP tool
+`list_operations` and the in-app assistant all read, so there is one catalog.
+
+A handler receives an `OpContext` and the validated argument mapping. It
+mutates `ctx.doc` (the working copy of the parsed document) in place and
+raises `OperationError` when it cannot. It never validates the world: the
+loader does that after the batch.
+
+A kit is an operation whose handler applies primitives through
+`ctx.apply(name, args)`. Each primitive it applies is recorded in
+`ctx.expanded`, so the preview shows the expanded batch (spec 97 §Kits).
+"""
+
+from __future__ import annotations
+
+import copy
+from dataclasses import dataclass, field
+from typing import Any, Callable, Optional
+
+from engine.world_builder.editor.errors import OperationError
+
+
+# ----------------------------------------------------------------- param schemas
+#
+# Parameters are JSON Schema property objects, so the same declaration feeds
+# the REST catalog, the MCP tool schema and the UI form. Only the subset below
+# is used: type (string | number | integer | boolean | object | array, or a
+# list of those), enum, items, properties, required, anyOf, description,
+# default (documentation only; a handler applies its own defaults).
+
+STRING = {"type": "string"}
+NUMBER = {"type": "number"}
+INTEGER = {"type": "integer"}
+BOOLEAN = {"type": "boolean"}
+OBJECT = {"type": "object"}
+
+#: A money-typed field (spec 40): a scalar in `money.default_currency` or a
+#: money object. The editor writes the form the document already uses.
+MONEY = {
+    "anyOf": [
+        {"type": "number"},
+        {
+            "type": "object",
+            "properties": {"amount": {"type": "number"}, "currency": {"type": "string"}},
+            "required": ["amount", "currency"],
+        },
+    ],
+    "description": "Amount: a number in money.default_currency, or {amount, currency}.",
+}
+
+#: The `on_reference` argument of every delete operation (spec 97 §Delete).
+ON_REFERENCE = {
+    "type": "string",
+    "enum": ["refuse", "rebind", "remove_dependents", "cascade"],
+    "default": "refuse",
+    "description": (
+        "What to do while references remain: refuse (default, lists them), rebind "
+        "(needs rebind_map), remove_dependents, or cascade."
+    ),
+}
+REBIND_MAP = {
+    "type": "object",
+    "description": (
+        "For on_reference=rebind: the replacement target. Either one target for every "
+        "reference ({\"*\": <target>}) or one per reference path ({<reference path>: <target>}). "
+        "A target has the same shape as the id arguments of the deleted entity."
+    ),
+}
+
+
+def described(schema: dict[str, Any], description: str, **extra: Any) -> dict[str, Any]:
+    """A copy of a schema fragment with a description (and other keys) set."""
+    out = copy.deepcopy(schema)
+    out["description"] = description
+    out.update(extra)
+    return out
+
+
+def enum(values: Any, description: str = "") -> dict[str, Any]:
+    out: dict[str, Any] = {"type": "string", "enum": list(values)}
+    if description:
+        out["description"] = description
+    return out
+
+
+def array_of(item: dict[str, Any], description: str = "") -> dict[str, Any]:
+    out: dict[str, Any] = {"type": "array", "items": copy.deepcopy(item)}
+    if description:
+        out["description"] = description
+    return out
+
+
+# ----------------------------------------------------------------------- spec
+
+
+Handler = Callable[["OpContext", dict[str, Any]], None]
+
+
+@dataclass(frozen=True)
+class OperationSpec:
+    name: str
+    group: str
+    summary: str
+    params: dict[str, dict[str, Any]]
+    required: tuple[str, ...]
+    #: Required companions: what the same batch (or the document) must also
+    #: hold for the result to stand (spec 97 §Session API, ADR-0012 decision 7).
+    companions: tuple[str, ...]
+    #: Validation codes the operation is written to satisfy (spec 50).
+    codes: tuple[str, ...]
+    handler: Handler = field(repr=False, compare=False)
+    kit: bool = False
+    #: For a kit: the party shape it creates, as Inspect names it.
+    shape: Optional[str] = None
+    #: For a kit: what it authors, in words (spec 97 §Kits table).
+    authors: Optional[str] = None
+
+    def input_schema(self) -> dict[str, Any]:
+        return {
+            "type": "object",
+            "properties": copy.deepcopy(self.params),
+            "required": list(self.required),
+            "additionalProperties": False,
+        }
+
+    def to_catalog(self) -> dict[str, Any]:
+        entry: dict[str, Any] = {
+            "name": self.name,
+            "group": self.group,
+            "summary": self.summary,
+            "kit": self.kit,
+            "arguments": self.input_schema(),
+            "required_companions": list(self.companions),
+            "validation_codes": list(self.codes),
+        }
+        if self.kit:
+            entry["shape"] = self.shape
+            entry["authors"] = self.authors
+        return entry
+
+
+_REGISTRY: dict[str, OperationSpec] = {}
+
+#: Display order of the groups in the catalog (spec 97 §Operation catalog).
+GROUPS = (
+    "document",
+    "calendars_regions",
+    "vendors_products",
+    "pops",
+    "pipeline",
+    "pricing",
+    "rename",
+    "kits",
+)
+
+
+def operation(
+    name: str,
+    *,
+    group: str,
+    summary: str,
+    params: Optional[dict[str, dict[str, Any]]] = None,
+    required: tuple[str, ...] | list[str] = (),
+    companions: tuple[str, ...] | list[str] = (),
+    codes: tuple[str, ...] | list[str] = (),
+    kit: bool = False,
+    shape: Optional[str] = None,
+    authors: Optional[str] = None,
+) -> Callable[[Handler], Handler]:
+    """Register `handler` as the operation `name`."""
+    if group not in GROUPS:
+        raise ValueError(f"unknown operation group '{group}' for '{name}'")
+    params = dict(params or {})
+    missing = [r for r in required if r not in params]
+    if missing:
+        raise ValueError(f"operation '{name}' requires undeclared argument(s) {missing}")
+
+    def register(handler: Handler) -> Handler:
+        if name in _REGISTRY:
+            raise ValueError(f"operation '{name}' is registered twice")
+        _REGISTRY[name] = OperationSpec(
+            name=name, group=group, summary=summary, params=params,
+            required=tuple(required), companions=tuple(companions), codes=tuple(codes),
+            handler=handler, kit=kit, shape=shape, authors=authors,
+        )
+        return handler
+
+    return register
+
+
+def get_spec(name: str) -> Optional[OperationSpec]:
+    _load_families()
+    return _REGISTRY.get(name)
+
+
+def all_specs() -> list[OperationSpec]:
+    _load_families()
+    order = {g: i for i, g in enumerate(GROUPS)}
+    return sorted(_REGISTRY.values(), key=lambda s: (order[s.group], s.name))
+
+
+def catalog() -> list[dict[str, Any]]:
+    """The operation catalog: name, arguments, required companions, and the
+    validation codes each operation is written to satisfy."""
+    return [s.to_catalog() for s in all_specs()]
+
+
+_FAMILIES_LOADED = False
+
+
+def _load_families() -> None:
+    global _FAMILIES_LOADED
+    if _FAMILIES_LOADED:
+        return
+    _FAMILIES_LOADED = True
+    # Imported for their registration side effect.
+    from engine.world_builder.editor import operations  # noqa: F401
+
+
+# ------------------------------------------------------------ argument checks
+
+
+_JSON_TYPES: dict[str, tuple[type, ...]] = {
+    "string": (str,),
+    "number": (int, float),
+    "integer": (int,),
+    "boolean": (bool,),
+    "object": (dict,),
+    "array": (list,),
+    "null": (type(None),),
+}
+
+
+def _matches(schema: dict[str, Any], value: Any) -> Optional[str]:
+    """Return None when `value` fits `schema`, else a short reason."""
+    if "anyOf" in schema:
+        reasons = [_matches(option, value) for option in schema["anyOf"]]
+        if any(r is None for r in reasons):
+            return None
+        return "matches none of the accepted forms (" + "; ".join(r for r in reasons if r) + ")"
+    declared = schema.get("type")
+    if declared is not None:
+        names = declared if isinstance(declared, list) else [declared]
+        ok = False
+        for type_name in names:
+            py = _JSON_TYPES.get(type_name, ())
+            if isinstance(value, bool) and type_name in ("number", "integer"):
+                continue  # a boolean is not a number here
+            if isinstance(value, py):
+                ok = True
+                break
+        if not ok:
+            return f"expected {' or '.join(names)}, got {type(value).__name__}"
+    if "enum" in schema and value not in schema["enum"]:
+        return f"must be one of {schema['enum']}, got {value!r}"
+    if isinstance(value, dict):
+        for key in schema.get("required", ()):
+            if key not in value:
+                return f"is missing '{key}'"
+        for key, sub in (schema.get("properties") or {}).items():
+            if key in value and value[key] is not None:
+                reason = _matches(sub, value[key])
+                if reason:
+                    return f"{key}: {reason}"
+    if isinstance(value, list) and isinstance(schema.get("items"), dict):
+        for i, item in enumerate(value):
+            reason = _matches(schema["items"], item)
+            if reason:
+                return f"[{i}]: {reason}"
+    return None
+
+
+def check_arguments(spec: OperationSpec, args: Any) -> dict[str, Any]:
+    """Check a submitted argument mapping against the operation's declaration.
+
+    Unknown arguments are refused, so a caller that misnames a field is told
+    instead of having the value silently dropped. A `null` value means "not
+    given" for an optional argument.
+    """
+    if args is None:
+        args = {}
+    if not isinstance(args, dict):
+        raise OperationError(
+            "invalid_argument", f"{spec.name}: arguments must be a mapping, got {type(args).__name__}")
+    unknown = sorted(k for k in args if k not in spec.params)
+    if unknown:
+        raise OperationError(
+            "unknown_argument",
+            f"{spec.name}: unknown argument(s) {unknown}; it takes {sorted(spec.params)}",
+            details={"unknown": unknown, "accepted": sorted(spec.params)},
+        )
+    missing = [k for k in spec.required if args.get(k) is None]
+    if missing:
+        raise OperationError(
+            "missing_argument",
+            f"{spec.name}: missing required argument(s) {missing}",
+            details={"missing": missing},
+        )
+    for key, value in args.items():
+        if value is None:
+            continue
+        reason = _matches(spec.params[key], value)
+        if reason:
+            raise OperationError(
+                "invalid_argument", f"{spec.name}: argument '{key}' {reason}",
+                details={"argument": key},
+            )
+    return dict(args)
+
+
+# -------------------------------------------------------------------- context
+
+
+class OpContext:
+    """What a handler works with while one batch is applied to a copy."""
+
+    def __init__(self, doc: dict[str, Any], batch: list[dict[str, Any]]) -> None:
+        #: The working copy of the parsed document. Handlers mutate it in place.
+        self.doc = doc
+        #: The submitted batch, as given (read-only for handlers).
+        self.batch = batch
+        #: Index in `batch` of the operation being applied.
+        self.index = 0
+        #: Every primitive applied, in order: {"op", "args", "from_kit"}.
+        self.expanded: list[dict[str, Any]] = []
+        #: Money facts named by kits and money-writing operations (spec 97
+        #: §Money facts the editor must be able to name).
+        self.money_facts: list[dict[str, Any]] = []
+        #: Free notes for the preview (suggested defaults used, and the like).
+        self.notes: list[dict[str, Any]] = []
+        #: Entities and rows a delete removes: {"kind", "id", "path", "why"}.
+        self.removed: list[dict[str, Any]] = []
+        #: References a delete rebinds: {"path", "from", "to"}.
+        self.rebound: list[dict[str, Any]] = []
+        self._deferred: list[tuple[str, int, Optional[str], Callable[[dict[str, Any]], None]]] = []
+        self._kit_stack: list[str] = []
+        self._current_op: Optional[str] = None
+
+    # -- kits -----------------------------------------------------------------
+
+    def apply(self, name: str, args: dict[str, Any]) -> None:
+        """Apply one operation from inside a kit (or a composite operation)."""
+        _dispatch(self, name, args)
+
+    @property
+    def in_kit(self) -> Optional[str]:
+        return self._kit_stack[-1] if self._kit_stack else None
+
+    # -- post-batch checks ----------------------------------------------------
+
+    def defer(self, check: Callable[[dict[str, Any]], None]) -> None:
+        """Run `check(doc)` after every operation of the batch has been applied.
+
+        Use it for a required companion that another operation of the same
+        batch may supply (spec 97: `bind_pop_custodian` and its opening row,
+        `delete_product` and the vendor's last product, need shares that must
+        sum to 1 after the batch). `check` raises `OperationError`.
+        """
+        self._deferred.append((self._current_op or "?", self.index, self.in_kit, check))
+
+    # -- preview annotations --------------------------------------------------
+
+    def note(self, kind: str, message: str, **data: Any) -> None:
+        self.notes.append({"kind": kind, "message": message, "operation": self._current_op, **data})
+
+    def money_fact(
+        self,
+        *,
+        amount: str,
+        profile_and_field: str,
+        holder: str,
+        opening_amount: Any,
+        payment_source: str,
+        runtime_resolution: str,
+        **extra: Any,
+    ) -> None:
+        """Name one amount the batch writes (spec 97 §Kits: profile and field,
+        holder, opening amount, payment source, runtime resolution)."""
+        self.money_facts.append({
+            "amount": amount,
+            "profile_and_field": profile_and_field,
+            "holder": holder,
+            "opening_amount": opening_amount,
+            "payment_source": payment_source,
+            "runtime_resolution": runtime_resolution,
+            "operation": self._current_op,
+            "from_kit": self.in_kit,
+            **extra,
+        })
+
+    def will_remove(self, kind: str, entity_id: str, path: str, why: str) -> None:
+        self.removed.append({"kind": kind, "id": entity_id, "path": path, "why": why,
+                             "operation": self._current_op})
+
+    def will_rebind(self, path: str, old: Any, new: Any) -> None:
+        self.rebound.append({"path": path, "from": old, "to": new, "operation": self._current_op})
+
+
+def _dispatch(ctx: OpContext, name: Any, args: Any) -> None:
+    if not isinstance(name, str) or not name:
+        raise OperationError("invalid_operation", "an operation needs a name ('op')")
+    spec = get_spec(name)
+    if spec is None:
+        raise OperationError(
+            "unknown_operation", f"'{name}' is not an operation of the catalog",
+            details={"operation": name},
+        )
+    checked = check_arguments(spec, args)
+    previous = ctx._current_op
+    ctx._current_op = name
+    if spec.kit:
+        ctx._kit_stack.append(name)
+    else:
+        ctx.expanded.append({"op": name, "args": copy.deepcopy(checked), "from_kit": ctx.in_kit})
+    try:
+        spec.handler(ctx, checked)
+    except OperationError as exc:
+        if exc.from_kit is None:
+            exc.from_kit = ctx.in_kit if not spec.kit else (
+                ctx._kit_stack[-2] if len(ctx._kit_stack) > 1 else None)
+        if exc.operation is None:
+            exc.operation = name
+        raise
+    finally:
+        if spec.kit:
+            ctx._kit_stack.pop()
+        ctx._current_op = previous
+
+
+def run_batch(doc: dict[str, Any], operations: Any) -> OpContext:
+    """Apply `operations` to a deep copy of `doc`. Atomic: the first operation
+    that cannot be applied raises `OperationError` and nothing is kept.
+
+    `operations` is a list of `{"op": <name>, "args": {...}}`.
+    Returns the context; `ctx.doc` is the proposed document.
+    """
+    if not isinstance(operations, list) or not operations:
+        raise OperationError("empty_batch", "a batch is a non-empty list of operations")
+    ctx = OpContext(copy.deepcopy(doc), operations)
+    for index, entry in enumerate(operations):
+        ctx.index = index
+        try:
+            if not isinstance(entry, dict):
+                raise OperationError(
+                    "invalid_operation", "each operation is a mapping {op, args}")
+            extra = sorted(k for k in entry if k not in ("op", "args"))
+            if extra:
+                raise OperationError(
+                    "invalid_operation",
+                    f"an operation is {{op, args}}; unexpected key(s) {extra}")
+            _dispatch(ctx, entry.get("op"), entry.get("args"))
+        except OperationError as exc:
+            exc.index = index
+            if exc.operation is None:
+                exc.operation = entry.get("op") if isinstance(entry, dict) else None
+            raise
+    for op_name, index, kit, check in ctx._deferred:
+        try:
+            check(ctx.doc)
+        except OperationError as exc:
+            exc.index = index
+            exc.operation = exc.operation or op_name
+            exc.from_kit = exc.from_kit or kit
+            raise
+    return ctx
