@@ -1,0 +1,1467 @@
+"""World Builder editor: references, rename and guided delete.
+
+Spec 97 §Rename, §Delete and acceptance criteria 2, 6, 7 and 19; ADR-0012
+decisions 8, 9 and 22.
+
+Every test applies a batch with `registry.run_batch` to a parsed document
+(the shipped default config or the hermetic pipeline fixture, read and never
+written) and, where the edit is meant to keep the world loadable, validates
+the result with the loader through `validate_yaml_string`.
+"""
+
+from __future__ import annotations
+
+import copy
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from engine.world_builder.editor import document as d
+from engine.world_builder.editor import references as refs
+from engine.world_builder.editor import registry
+from engine.world_builder.editor.errors import OperationError
+from engine.world_builder.validation import validate_yaml_string
+
+
+REPO_ROOT = Path(__file__).parent.parent
+DEFAULT = REPO_ROOT / "configs" / "prototype_v3_runtime_example.yaml"
+FIXTURE = REPO_ROOT / "tests" / "fixtures" / "v3_pipeline_full.yaml"
+
+# The bank of each document: (path, vendor_id, product_id).
+BANKS = {
+    "default": ("vendor_proto_bank", "prod_proto_bank_deposits"),
+    "fixture": ("vendor_bank", "prod_bank_deposits"),
+}
+
+
+def _load(path: Path) -> dict[str, Any]:
+    return d.parse_yaml(path.read_text(encoding="utf-8"))
+
+
+@pytest.fixture
+def default_doc() -> dict[str, Any]:
+    return _load(DEFAULT)
+
+
+@pytest.fixture
+def fixture_doc() -> dict[str, Any]:
+    return _load(FIXTURE)
+
+
+@pytest.fixture(params=["default", "fixture"])
+def any_doc(request) -> tuple[str, dict[str, Any]]:
+    return request.param, _load(DEFAULT if request.param == "default" else FIXTURE)
+
+
+def apply(doc: dict[str, Any], op: str, **args: Any) -> registry.OpContext:
+    return registry.run_batch(doc, [{"op": op, "args": args}])
+
+
+def refused(doc: dict[str, Any], op: str, **args: Any) -> OperationError:
+    """The refusal of one operation; the input document must be untouched."""
+    before = copy.deepcopy(doc)
+    with pytest.raises(OperationError) as info:
+        registry.run_batch(doc, [{"op": op, "args": args}])
+    assert doc == before, "a refused batch changed the input document"
+    return info.value
+
+
+def report(ctx_or_doc: Any):
+    doc = ctx_or_doc.doc if isinstance(ctx_or_doc, registry.OpContext) else ctx_or_doc
+    return validate_yaml_string(d.dump_yaml(doc))
+
+
+def assert_valid(ctx_or_doc: Any) -> None:
+    rep = report(ctx_or_doc)
+    assert rep.valid, [(e.code, e.message) for e in rep.errors]
+
+
+def error_codes(ctx_or_doc: Any) -> list[str]:
+    return [e.code for e in report(ctx_or_doc).errors]
+
+
+def removed(ctx: registry.OpContext) -> set[tuple[str, str]]:
+    return {(r["kind"], r["id"]) for r in ctx.removed}
+
+
+def rebound_paths(ctx: registry.OpContext) -> set[str]:
+    return {r["path"] for r in ctx.rebound}
+
+
+def reference_paths(error: OperationError) -> set[str]:
+    return {r["path"] for r in error.details["references"]}
+
+
+def with_spare_product(doc: dict[str, Any], vendor_id: str) -> dict[str, Any]:
+    """A copy of `doc` whose vendor owns a second, unreferenced product, so a
+    delete of its first product does not empty it."""
+    doc = copy.deepcopy(doc)
+    d.products_of(d.require_vendor(doc, vendor_id)).append(
+        {"product_id": "prod_spare", "product_label": "Spare", "product_class": "GenericProduct"})
+    return doc
+
+
+def with_calendars(doc: dict[str, Any]) -> dict[str, Any]:
+    """A copy of `doc` with two calendars, two regions, and the first vendor
+    and the first Pop in the first region."""
+    doc = copy.deepcopy(doc)
+    doc["calendars"] = [
+        {"calendar_id": "cal_a", "weekend_profile": "sat_sun"},
+        {"calendar_id": "cal_b", "weekend_profile": "fri_sat"},
+    ]
+    doc["regions"] = [
+        {"region_id": "reg_a", "calendar_id": "cal_a", "label": "A"},
+        {"region_id": "reg_b", "calendar_id": "cal_b"},
+    ]
+    d.vendors(doc)[0]["region_id"] = "reg_a"
+    d.pops(doc)[0]["region_id"] = "reg_a"
+    return doc
+
+
+def with_second_bank(doc: dict[str, Any], vendor_id: str, product_id: str) -> dict[str, Any]:
+    """A copy of `doc` with a second custodian that holds no claim yet."""
+    doc = copy.deepcopy(doc)
+    bank = copy.deepcopy(d.require_vendor(doc, vendor_id))
+    bank["vendor_id"] = "vendor_bank_two"
+    product = bank["products"][0]
+    product["product_id"] = "prod_bank_two"
+    product["deposit_opening_balances"] = []
+    for selector in d.entity_roles(product).values():
+        if selector.get("agent_id") == vendor_id:
+            selector["agent_id"] = "vendor_bank_two"
+        if selector.get("product_id") == product_id:
+            selector["product_id"] = "prod_bank_two"
+    d.vendors(doc).append(bank)
+    return doc
+
+
+# ================================================================ references
+
+
+def test_find_references_to_an_instrument(any_doc):
+    name, doc = any_doc
+    bank_vendor, bank_product = BANKS[name]
+    found = refs.find_references(doc, "product", {"product_id": "prod_prepaid_alpha"})
+    by_kind: dict[str, list[refs.Reference]] = {}
+    for ref in found:
+        by_kind.setdefault(ref.kind, []).append(ref)
+    # Held outside the product: Pop links and the custodian rows that open
+    # its claims. Its own `product_role` selector goes with it.
+    assert set(by_kind) == {"product_link", "deposit_opening_holder"}
+    assert "world.pops[pop_main].product_links[vendor_alpha/prod_prepaid_alpha]" in {
+        r.path for r in by_kind["product_link"]}
+    assert {r.path for r in by_kind["deposit_opening_holder"]} == {
+        f"world.vendor_agents[{bank_vendor}].products[{bank_product}]"
+        f".deposit_opening_balances[prod_prepaid_alpha/{claim}]" for claim in ("settlement", "fees")}
+    link = by_kind["product_link"][0].to_dict()
+    assert link["owner"] == {"kind": "pop", "id": "pop_main"}
+    assert link["target"] == {"vendor_id": "vendor_alpha", "product_id": "prod_prepaid_alpha"}
+    assert link["description"]
+
+
+def test_references_to_includes_the_products_own_selectors(default_doc):
+    entity = refs.locate(default_doc, "product", {"product_id": "prod_prepaid_alpha"})
+    own = [r for r in refs.references_to(default_doc, entity) if r.kind == "role_selector"]
+    assert [r.extra["role"] for r in own] == ["product_role"]
+    assert own[0].held_by({id(entity.obj)})
+
+
+def test_find_references_unknown_entity_is_not_found(default_doc):
+    with pytest.raises(OperationError) as info:
+        refs.find_references(default_doc, "product", {"product_id": "prod_nowhere"})
+    assert info.value.reason == "not_found"
+
+
+def test_find_references_to_a_custodian(default_doc):
+    found = refs.find_references(default_doc, "product", {"product_id": "prod_proto_bank_deposits"})
+    assert sorted((r.kind, r.owner["id"]) for r in found) == [
+        ("pop_custodian", "pop_main"),
+        ("role_selector", "vendor_alpha/prod_prepaid_alpha"),
+        ("role_selector", "vendor_beta/prod_prepaid_beta"),
+    ]
+
+
+def test_deposit_row_holder_tells_a_product_from_a_pop(default_doc):
+    vendor, bank = d.require_product(default_doc, "prod_proto_bank_deposits")
+    kinds = {row["holder_id"]: refs.deposit_row_holder(default_doc, vendor, bank, row)[0]
+             for row in bank["deposit_opening_balances"]}
+    assert kinds == {"prod_prepaid_alpha": "product", "prod_prepaid_beta": "product", "pop_main": "pop"}
+
+
+def test_demand_trigger_in_another_profile_is_a_reference(default_doc):
+    found = refs.find_references(default_doc, "demand", {
+        "pipeline_profile_id": "prepaid_card_pipeline",
+        "settlement_demand_id": "sd_withdraw_issuer_to_rail"})
+    assert sorted((r.kind, r.owner["id"]) for r in found) == [
+        ("asset_transfer_trigger", "prepaid_card_pipeline"),
+        ("demand_trigger", "funding_rail_pipeline/sd_withdraw_rail_to_pop"),
+        ("posting_rule_trigger", "prepaid_card_pipeline"),
+    ]
+
+
+def test_intent_trigger_that_stays_known_is_not_a_reference(default_doc):
+    # The bank forwards Load-Funding to the rail, so the rail's own entry is
+    # not what makes the id known: its triggers keep standing without it.
+    assert refs.find_references(default_doc, "intent", {
+        "pipeline_profile_id": "funding_rail_pipeline", "intent_id": "Load-Funding"}) == []
+    # Withdraw is declared by the issuer profile alone, and forwards
+    # Withdraw-Payout, which a fee of the rail profile is triggered by.
+    found = refs.find_references(default_doc, "intent", {
+        "pipeline_profile_id": "prepaid_card_pipeline", "intent_id": "Withdraw"})
+    assert sorted((r.kind, r.current, r.owner["id"]) for r in found) == [
+        ("demand_trigger", "Withdraw", "prepaid_card_pipeline/sd_withdraw_issuer_to_rail"),
+        ("fee_trigger", "Withdraw-Payout", "funding_rail_pipeline/fee_funding_rail_withdraw"),
+        ("posting_rule_trigger", "Withdraw", "prepaid_card_pipeline"),
+    ]
+
+
+# ==================================================================== rename
+
+
+def test_rename_product_on_an_instrument_rewrites_links_bindings_and_holder_rows(any_doc):
+    """Spec 97 acceptance criterion 6."""
+    name, doc = any_doc
+    _bank_vendor, bank_product = BANKS[name]
+    before = copy.deepcopy(doc)
+    ctx = apply(doc, "rename_product", product_id="prod_prepaid_alpha", new_product_id="prod_card_one")
+    assert doc == before  # the batch runs on a copy
+
+    out = ctx.doc
+    assert d.find_product(out, "prod_prepaid_alpha") is None
+    _vendor, product = d.require_product(out, "prod_card_one", "vendor_alpha")
+    # Pop links.
+    for pop in d.pops(out):
+        linked = [(l["vendor_id"], l["product_id"]) for l in pop["product_links"]]
+        assert ("vendor_alpha", "prod_prepaid_alpha") not in linked
+    assert ("vendor_alpha", "prod_card_one") in [
+        (l["vendor_id"], l["product_id"]) for l in d.require_pop(out, "pop_main")["product_links"]]
+    # Role bindings that named it (its own self reference).
+    assert d.entity_roles(product)["product_role"] == {"product_id": "prod_card_one"}
+    # Custodian opening rows whose holder it is.
+    _v, bank = d.require_product(out, bank_product)
+    holders = [(r["holder_id"], r["claim_ref"]) for r in bank["deposit_opening_balances"]]
+    assert ("prod_card_one", "settlement") in holders and ("prod_card_one", "fees") in holders
+    assert "prod_prepaid_alpha" not in {h for h, _c in holders}
+    assert "prod_prepaid_alpha" not in d.dump_yaml(out)
+    # Every rewritten field is listed.
+    assert "world.pops[pop_main].product_links[vendor_alpha/prod_prepaid_alpha]" in rebound_paths(ctx)
+    assert "world.vendor_agents[vendor_alpha].products[prod_prepaid_alpha].product_id" in rebound_paths(ctx)
+    assert_valid(ctx)
+
+
+def test_rename_product_rewrites_roles_other_products_bind(any_doc):
+    _name, doc = any_doc
+    ctx = apply(doc, "rename_product", product_id="prod_bank_transfer", new_product_id="prod_rail")
+    _v, issuer = d.require_product(ctx.doc, "prod_prepaid_alpha")
+    assert d.entity_roles(issuer)["funding_rail_product"] == {"product_id": "prod_rail"}
+    _v, rail = d.require_product(ctx.doc, "prod_rail")
+    assert d.entity_roles(rail)["self_product"] == {"product_id": "prod_rail"}
+    assert_valid(ctx)
+
+
+def test_rename_product_on_a_custodian_rewrites_pop_custodian_and_correspondents(default_doc):
+    ctx = apply(default_doc, "rename_product", product_id="prod_proto_bank_deposits",
+                new_product_id="prod_bank")
+    pop = d.require_pop(ctx.doc, "pop_main")
+    assert pop["own_funds"]["custodian_product"] == {
+        "vendor_id": "vendor_proto_bank", "product_id": "prod_bank"}
+    for product_id in ("prod_prepaid_alpha", "prod_prepaid_beta"):
+        _v, issuer = d.require_product(ctx.doc, product_id)
+        assert d.entity_roles(issuer)["correspondent_product"] == {"product_id": "prod_bank"}
+    assert "world.pops[pop_main].own_funds.custodian_product" in rebound_paths(ctx)
+    assert_valid(ctx)
+
+
+def test_rename_product_collision_and_missing(default_doc):
+    assert refused(default_doc, "rename_product", product_id="prod_prepaid_alpha",
+                   new_product_id="prod_prepaid_beta").reason == "id_in_use"
+    assert refused(default_doc, "rename_product", product_id="prod_nowhere",
+                   new_product_id="prod_x").reason == "not_found"
+    assert refused(default_doc, "rename_product", product_id="prod_prepaid_alpha",
+                   new_product_id="prod_prepaid_alpha").reason == "nothing_to_change"
+    assert refused(default_doc, "rename_product", product_id="prod_prepaid_alpha",
+                   vendor_id="vendor_beta", new_product_id="prod_x").reason == "not_found"
+
+
+def test_rename_vendor_rewrites_links_selectors_and_custodian(any_doc):
+    name, doc = any_doc
+    bank_vendor, bank_product = BANKS[name]
+    ctx = apply(doc, "rename_vendor", vendor_id="vendor_alpha", new_vendor_id="vendor_one")
+    out = ctx.doc
+    assert d.find_vendor(out, "vendor_alpha") is None
+    _vendor, issuer = d.require_product(out, "prod_prepaid_alpha", "vendor_one")
+    roles = d.entity_roles(issuer)
+    assert roles["self_agent"] == {"agent_id": "vendor_one"}
+    assert roles["cardholder_counterparty"] == {"agent_id": "vendor_one"}
+    assert ("vendor_one", "prod_prepaid_alpha") in [
+        (l["vendor_id"], l["product_id"]) for l in d.require_pop(out, "pop_main")["product_links"]]
+    assert "vendor_alpha" not in d.dump_yaml(out)
+    assert "world.pops[pop_main].product_links[vendor_alpha/prod_prepaid_alpha].vendor_id" in rebound_paths(ctx)
+    assert_valid(ctx)
+
+    ctx = apply(doc, "rename_vendor", vendor_id="vendor_merchants_row", new_vendor_id="vendor_shops")
+    assert ("vendor_shops", "prod_card_acceptance") in [
+        (l["vendor_id"], l["product_id"]) for l in d.require_pop(ctx.doc, "pop_main")["channel_links"]]
+    assert_valid(ctx)
+
+    if name == "default":
+        ctx = apply(doc, "rename_vendor", vendor_id=bank_vendor, new_vendor_id="vendor_bank_renamed")
+        assert d.require_pop(ctx.doc, "pop_main")["own_funds"]["custodian_product"] == {
+            "vendor_id": "vendor_bank_renamed", "product_id": bank_product}
+        assert_valid(ctx)
+
+
+def test_rename_vendor_to_a_taken_id_or_to_the_mal_id_is_refused(default_doc):
+    error = refused(default_doc, "rename_vendor", vendor_id="vendor_alpha", new_vendor_id="vendor_beta")
+    assert error.reason == "id_in_use"
+    # MAL is not authored in the default world: its id is the built-in default.
+    error = refused(default_doc, "rename_vendor", vendor_id="vendor_alpha", new_vendor_id=d.mal_id(default_doc))
+    assert error.reason == "id_in_use"
+    assert error.details["codes"] == ["E_MAL_ID_INVALID"]
+    renamed_mal = apply(default_doc, "set_mal", mal_id="market_rest").doc
+    assert refused(renamed_mal, "rename_vendor", vendor_id="vendor_alpha",
+                   new_vendor_id="market_rest").reason == "id_in_use"
+    assert refused(default_doc, "rename_vendor", vendor_id="vendor_nowhere",
+                   new_vendor_id="vendor_x").reason == "not_found"
+
+
+def test_rename_pop_rewrites_its_custodian_opening_row(default_doc):
+    ctx = apply(default_doc, "rename_pop", pop_id="pop_main", new_pop_id="pop_city")
+    assert d.find_pop(ctx.doc, "pop_main") is None and d.find_pop(ctx.doc, "pop_city") is not None
+    _v, bank = d.require_product(ctx.doc, "prod_proto_bank_deposits")
+    holders = [r["holder_id"] for r in bank["deposit_opening_balances"]]
+    assert "pop_city" in holders and "pop_main" not in holders
+    # The issuers' rows are not the Pop's.
+    assert holders.count("prod_prepaid_alpha") == 2
+    assert_valid(ctx)
+
+
+def test_rename_pop_collision_is_refused(fixture_doc):
+    assert refused(fixture_doc, "rename_pop", pop_id="pop_main", new_pop_id="pop_qr").reason == "id_in_use"
+    ctx = apply(fixture_doc, "rename_pop", pop_id="pop_qr", new_pop_id="pop_wallets")
+    assert_valid(ctx)
+
+
+def test_rename_profile_rewrites_every_product_binding(any_doc):
+    _name, doc = any_doc
+    ctx = apply(doc, "rename_profile", pipeline_profile_id="prepaid_card_pipeline",
+                new_pipeline_profile_id="issuer_pipeline")
+    bound = [p["product_id"] for _v, p in d.iter_products(ctx.doc)
+             if p.get("pipeline_profile_id") == "issuer_pipeline"]
+    assert "prod_prepaid_alpha" in bound
+    assert not refs.products_bound_to(ctx.doc, "prepaid_card_pipeline")
+    assert d.find_profile(ctx.doc, "prepaid_card_pipeline") is None
+    assert_valid(ctx)
+    assert refused(doc, "rename_profile", pipeline_profile_id="prepaid_card_pipeline",
+                   new_pipeline_profile_id="funding_rail_pipeline").reason == "id_in_use"
+
+
+def test_rename_fee_rewrites_triggers_of_the_same_profile(any_doc):
+    _name, doc = any_doc
+    ctx = apply(doc, "rename_fee", pipeline_profile_id="scheme_access_pipeline",
+                fee_id="fee_scheme_access", new_fee_id="fee_scheme_volume")
+    profile = d.require_profile(ctx.doc, "scheme_access_pipeline")
+    assert d.find_fee(profile, "fee_scheme_access") is None
+    assert d.find_fee(profile, "fee_scheme_volume") is not None
+    triggers = [r["trigger_id"] for r in profile["posting_rules"]]
+    assert "fee_scheme_volume" in triggers and "fee_scheme_access" not in triggers
+    assert "pipeline.pipeline_profiles[scheme_access_pipeline].posting_rules[0].trigger_id" in rebound_paths(ctx)
+    assert_valid(ctx)
+
+
+def test_rename_fee_rewrites_a_later_fee_and_an_asset_transfer(default_doc):
+    doc = copy.deepcopy(default_doc)
+    profile = d.require_profile(doc, "prepaid_card_pipeline")
+    # A second fee of the same sequence, triggered by the first.
+    seq, fee = d.find_fee(profile, "fee_issuer_cardholder_2pct")
+    later = copy.deepcopy(fee)
+    later.update({"fee_id": "fee_on_fee", "trigger_ids": ["fee_issuer_cardholder_2pct"]})
+    seq["fees"].append(later)
+    ctx = apply(doc, "rename_fee", pipeline_profile_id="prepaid_card_pipeline",
+                fee_id="fee_issuer_cardholder_2pct", new_fee_id="fee_cardholder")
+    profile = d.require_profile(ctx.doc, "prepaid_card_pipeline")
+    assert d.require_fee(profile, "fee_on_fee")["trigger_ids"] == ["fee_cardholder"]
+    assert "fee_cardholder" in [r["trigger_id"] for r in profile["posting_rules"]]
+    assert "fee_cardholder" in [r["trigger_id"] for r in profile["asset_transfer_rules"]]
+    assert "fee_issuer_cardholder_2pct" not in d.dump_yaml(ctx.doc)
+    assert_valid(ctx)
+
+
+def test_rename_fee_collisions_are_refused(default_doc):
+    scheme = {"pipeline_profile_id": "scheme_access_pipeline", "fee_id": "fee_scheme_access"}
+    for taken in ("fee_scheme_access_refund",            # another fee
+                  "sd_scheme_purchase_clearing",         # a settlement demand of the profile
+                  "fee_scheme_missed_settlement"):       # a penalty_fee_id of the profile
+        error = refused(default_doc, "rename_fee", **scheme, new_fee_id=taken)
+        assert error.reason == "id_in_use", taken
+    assert refused(default_doc, "rename_fee", pipeline_profile_id="scheme_access_pipeline",
+                   fee_id="fee_nowhere", new_fee_id="fee_x").reason == "not_found"
+    assert refused(default_doc, "rename_fee", pipeline_profile_id="pipeline_nowhere",
+                   fee_id="fee_scheme_access", new_fee_id="fee_x").reason == "not_found"
+
+
+def test_rename_demand_rewrites_triggers_in_every_profile(any_doc):
+    _name, doc = any_doc
+    ctx = apply(doc, "rename_demand", pipeline_profile_id="prepaid_card_pipeline",
+                settlement_demand_id="sd_withdraw_issuer_to_rail",
+                new_settlement_demand_id="sd_issuer_pays_rail")
+    issuer = d.require_profile(ctx.doc, "prepaid_card_pipeline")
+    rail = d.require_profile(ctx.doc, "funding_rail_pipeline")
+    assert d.find_demand(issuer, "sd_issuer_pays_rail") is not None
+    # The later demand of another profile, the posting and the transfer.
+    assert d.require_demand(rail, "sd_withdraw_rail_to_pop")["trigger_ids"] == ["sd_issuer_pays_rail"]
+    assert "sd_issuer_pays_rail" in [r["trigger_id"] for r in issuer["posting_rules"]]
+    assert "sd_issuer_pays_rail" in [r["trigger_id"] for r in issuer["asset_transfer_rules"]]
+    assert "sd_withdraw_issuer_to_rail" not in d.dump_yaml(ctx.doc)
+    # The id is one the contract fixes for a funding demand: the rename is
+    # written and the loader says what the world now lacks.
+    assert error_codes(ctx) == ["E_POP_SETTLEMENT_INVALID"]
+
+
+def test_rename_demand_keeps_the_world_valid_when_the_id_is_free(any_doc):
+    _name, doc = any_doc
+    ctx = apply(doc, "rename_demand", pipeline_profile_id="scheme_access_pipeline",
+                settlement_demand_id="sd_scheme_refund_clearing",
+                new_settlement_demand_id="sd_scheme_refunds")
+    assert d.find_demand(d.require_profile(ctx.doc, "scheme_access_pipeline"), "sd_scheme_refunds")
+    assert_valid(ctx)
+    assert refused(doc, "rename_demand", pipeline_profile_id="scheme_access_pipeline",
+                   settlement_demand_id="sd_scheme_refund_clearing",
+                   new_settlement_demand_id="sd_scheme_purchase_clearing").reason == "id_in_use"
+    assert refused(doc, "rename_demand", pipeline_profile_id="scheme_access_pipeline",
+                   settlement_demand_id="sd_scheme_refund_clearing",
+                   new_settlement_demand_id="fee_scheme_access").reason == "id_in_use"
+
+
+def test_rename_demand_leaves_triggers_alone_when_another_profile_declares_the_id(default_doc):
+    doc = copy.deepcopy(default_doc)
+    # A second rail profile that declares the same contract demand ids.
+    second = copy.deepcopy(d.require_profile(doc, "funding_rail_pipeline"))
+    second["pipeline_profile_id"] = "second_rail_pipeline"
+    d.profiles(doc).append(second)
+    ctx = apply(doc, "rename_demand", pipeline_profile_id="funding_rail_pipeline",
+                settlement_demand_id="sd_load_pop_to_rail", new_settlement_demand_id="sd_load_first_rail")
+    issuer = d.require_profile(ctx.doc, "prepaid_card_pipeline")
+    # The issuer's trigger still names an id a profile declares.
+    assert d.require_demand(issuer, "sd_load_rail_to_issuer")["trigger_ids"] == ["sd_load_pop_to_rail"]
+    assert d.find_demand(d.require_profile(ctx.doc, "second_rail_pipeline"), "sd_load_pop_to_rail")
+    notes = [n for n in ctx.notes if n["kind"] == "rename"]
+    assert len(notes) == 1 and any("sd_load_rail_to_issuer" in p for p in notes[0]["paths"])
+
+
+def test_rename_ledger_rewrites_posting_rules_and_ledger_maps(any_doc):
+    _name, doc = any_doc
+    ctx = apply(doc, "rename_ledger", pipeline_profile_id="prepaid_card_pipeline",
+                ledger_ref="withdrawn_funds", new_ledger_ref="paid_out_funds")
+    profile = d.require_profile(ctx.doc, "prepaid_card_pipeline")
+    assert "paid_out_funds" in [l["ledger_ref"] for l in profile["ledger_construction"]]
+    ends = [(r["source_ledger_ref"], r["destination_ledger_ref"]) for r in profile["posting_rules"]]
+    assert ("settlement_funds", "paid_out_funds") in ends
+    assert "withdrawn_funds" not in d.dump_yaml(ctx.doc)
+    assert_valid(ctx)
+    assert refused(doc, "rename_ledger", pipeline_profile_id="prepaid_card_pipeline",
+                   ledger_ref="withdrawn_funds", new_ledger_ref="customer_funds").reason == "id_in_use"
+
+
+def test_rename_ledger_rewrites_a_ledger_map(default_doc):
+    doc = copy.deepcopy(default_doc)
+    profile = d.require_profile(doc, "scheme_access_pipeline")
+    profile["ledger_value_container_map"] = [{
+        "ledger_ref": "scheme_fee_receivable", "container_ref": "scheme_settlement_container",
+        "mapping_mode": "aggregate"}]
+    assert_valid(doc)
+    ctx = apply(doc, "rename_ledger", pipeline_profile_id="scheme_access_pipeline",
+                ledger_ref="scheme_fee_receivable", new_ledger_ref="scheme_receivable")
+    profile = d.require_profile(ctx.doc, "scheme_access_pipeline")
+    assert profile["ledger_value_container_map"][0]["ledger_ref"] == "scheme_receivable"
+    assert {(r["source_ledger_ref"], r["destination_ledger_ref"]) for r in profile["posting_rules"]} == {
+        ("scheme_receivable", "scheme_receivable")}
+    assert_valid(ctx)
+
+    ctx = apply(doc, "rename_container", pipeline_profile_id="scheme_access_pipeline",
+                container_ref="scheme_settlement_container", new_container_ref="scheme_vault")
+    profile = d.require_profile(ctx.doc, "scheme_access_pipeline")
+    assert profile["ledger_value_container_map"][0]["container_ref"] == "scheme_vault"
+    assert {p["source_container_ref"] for p in profile["settlement_payment_policies"]} == {"scheme_vault"}
+    assert_valid(ctx)
+
+
+def test_rename_container_rewrites_rules_openings_and_balance_container_ref(any_doc):
+    _name, doc = any_doc
+    ctx = apply(doc, "rename_container", pipeline_profile_id="prepaid_card_pipeline",
+                container_ref="customer_funds_container", new_container_ref="balances")
+    profile = d.require_profile(ctx.doc, "prepaid_card_pipeline")
+    assert "balances" in [c["container_ref"] for c in profile["value_container_construction"]]
+    ends = [r.get(side) for r in profile["asset_transfer_rules"]
+            for side in ("source_container_ref", "destination_container_ref")]
+    assert "balances" in ends and "customer_funds_container" not in ends
+    for _vendor, product in refs.products_bound_to(ctx.doc, "prepaid_card_pipeline"):
+        assert product["balance_container_ref"] == "balances"
+    assert "world.vendor_agents[vendor_alpha].products[prod_prepaid_alpha].balance_container_ref" in rebound_paths(ctx)
+    assert_valid(ctx)
+    assert refused(doc, "rename_container", pipeline_profile_id="prepaid_card_pipeline",
+                   container_ref="customer_funds_container",
+                   new_container_ref="customer_funds_cash_container").reason == "id_in_use"
+
+
+def test_rename_container_rewrites_opening_rows_and_payment_policies(any_doc):
+    name, doc = any_doc
+    _bank_vendor, bank_product = BANKS[name]
+    _v, bank = d.require_product(doc, bank_product)
+    profile_id = bank["pipeline_profile_id"]
+    cash_ref = d.container_openings(bank)[0]["container_ref"]
+    ctx = apply(doc, "rename_container", pipeline_profile_id=profile_id,
+                container_ref=cash_ref, new_container_ref="bank_cash")
+    _v, bank = d.require_product(ctx.doc, bank_product)
+    assert [row["container_ref"] for row in d.container_openings(bank)] == ["bank_cash"]
+    profile = d.require_profile(ctx.doc, profile_id)
+    assert {p["source_container_ref"] for p in profile["settlement_payment_policies"]} == {"bank_cash"}
+    assert_valid(ctx)
+
+
+#: (operation, arguments, the id that must be gone afterwards).
+RENAMES_THAT_KEEP_THE_DEFAULT_VALID = [
+    ("rename_vendor", {"vendor_id": "vendor_scheme", "new_vendor_id": "vendor_network"}, "vendor_scheme"),
+    ("rename_product", {"product_id": "prod_scheme_access", "new_product_id": "prod_network"},
+     "prod_scheme_access"),
+    ("rename_pop", {"pop_id": "pop_main", "new_pop_id": "pop_everyone"}, "pop_main"),
+    ("rename_profile", {"pipeline_profile_id": "custodian_deposit_pipeline",
+                        "new_pipeline_profile_id": "bank_pipeline"}, "custodian_deposit_pipeline"),
+    ("rename_fee", {"pipeline_profile_id": "processor_services_pipeline",
+                    "fee_id": "fee_processor_services", "new_fee_id": "fee_processing"},
+     "fee_processor_services"),
+    ("rename_demand", {"pipeline_profile_id": "scheme_access_pipeline",
+                       "settlement_demand_id": "sd_scheme_purchase_clearing",
+                       "new_settlement_demand_id": "sd_scheme_purchases"}, "sd_scheme_purchase_clearing"),
+    ("rename_ledger", {"pipeline_profile_id": "funding_rail_pipeline",
+                       "ledger_ref": "rail_fee_receivable", "new_ledger_ref": "rail_receivable"},
+     "rail_fee_receivable"),
+    ("rename_container", {"pipeline_profile_id": "funding_rail_pipeline",
+                          "container_ref": "rail_settlement_container", "new_container_ref": "rail_vault"},
+     "rail_settlement_container"),
+]
+
+
+@pytest.mark.parametrize("op,args,old_id", RENAMES_THAT_KEEP_THE_DEFAULT_VALID,
+                         ids=[row[0] for row in RENAMES_THAT_KEEP_THE_DEFAULT_VALID])
+def test_every_rename_keeps_the_default_config_valid(default_doc, op, args, old_id):
+    assert old_id in d.dump_yaml(default_doc)
+    ctx = apply(default_doc, op, **args)
+    # No field still holds the old id. A longer id that merely starts with it
+    # (a penalty_fee_id built on the fee id) is another id and stays.
+    assert old_id not in d.dump_yaml(ctx.doc).replace(f"{old_id}_", "")
+    assert ctx.rebound, "a rename lists what it rewrote"
+    assert_valid(ctx)
+
+
+def test_renames_chain_in_one_batch(default_doc):
+    ctx = registry.run_batch(default_doc, [
+        {"op": "rename_vendor", "args": {"vendor_id": "vendor_alpha", "new_vendor_id": "vendor_one"}},
+        {"op": "rename_product", "args": {"product_id": "prod_prepaid_alpha", "vendor_id": "vendor_one",
+                                           "new_product_id": "prod_one"}},
+        {"op": "rename_pop", "args": {"pop_id": "pop_main", "new_pop_id": "pop_one"}},
+    ])
+    link = d.require_pop(ctx.doc, "pop_one")["product_links"][0]
+    assert (link["vendor_id"], link["product_id"]) == ("vendor_one", "prod_one")
+    assert_valid(ctx)
+
+
+# ============================================================ delete: products
+
+
+def test_delete_product_is_refused_while_a_pop_link_names_it(any_doc):
+    """Spec 97 acceptance criterion 7, first half: the default `on_reference`
+    refuses and the refusal lists the link."""
+    _name, doc = any_doc
+    error = refused(doc, "delete_product", product_id="prod_prepaid_alpha")
+    assert error.reason == "references_remain"
+    assert error.operation == "delete_product"
+    link = next(r for r in error.details["references"] if r["kind"] == "product_link"
+                and r["owner"] == {"kind": "pop", "id": "pop_main"})
+    assert link["path"] == "world.pops[pop_main].product_links[vendor_alpha/prod_prepaid_alpha]"
+    assert link["description"]
+    assert error.details["choices"] == ["cancel", "rebind", "remove_dependents", "cascade"]
+    assert error.details["target"] == {
+        "kind": "product", "vendor_id": "vendor_alpha", "product_id": "prod_prepaid_alpha"}
+    # The same with the default spelled out.
+    assert refused(doc, "delete_product", product_id="prod_prepaid_alpha",
+                   on_reference="refuse").reason == "references_remain"
+
+
+def test_delete_product_with_remove_dependents_lists_the_link_it_removes(any_doc):
+    """Spec 97 acceptance criterion 7, second half."""
+    name, doc = any_doc
+    _bank_vendor, bank_product = BANKS[name]
+    doc = with_spare_product(doc, "vendor_alpha")
+    before = copy.deepcopy(doc)
+    ctx = apply(doc, "delete_product", product_id="prod_prepaid_alpha", on_reference="remove_dependents")
+    assert doc == before
+
+    listed = removed(ctx)
+    assert ("product", "vendor_alpha/prod_prepaid_alpha") in listed
+    assert ("product_link", "pop_main -> vendor_alpha/prod_prepaid_alpha") in listed
+    link = next(r for r in ctx.removed if r["kind"] == "product_link" and r["id"].startswith("pop_main"))
+    assert link["path"] == "world.pops[pop_main].product_links[vendor_alpha/prod_prepaid_alpha]"
+    assert link["why"] and link["operation"] == "delete_product"
+    # The custodian rows that opened its claims are dependents too.
+    assert ("deposit_opening", "prod_prepaid_alpha/settlement") in listed
+    assert ("deposit_opening", "prod_prepaid_alpha/fees") in listed
+
+    out = ctx.doc
+    assert d.find_product(out, "prod_prepaid_alpha") is None
+    assert d.find_product(out, "prod_spare") is not None  # the vendor stands
+    for pop in d.pops(out):
+        assert all(l["product_id"] != "prod_prepaid_alpha" for l in pop["product_links"])
+    _v, bank = d.require_product(out, bank_product)
+    assert all(r["holder_id"] != "prod_prepaid_alpha" for r in bank["deposit_opening_balances"])
+    # Nothing was removed that the preview does not list: the document only
+    # lost what `removed` names.
+    assert "prod_prepaid_alpha" not in d.dump_yaml(out)
+
+
+def test_delete_product_with_remove_dependents_can_leave_a_loadable_world(default_doc):
+    doc = with_spare_product(default_doc, "vendor_beta")
+    ctx = apply(doc, "delete_product", product_id="prod_prepaid_beta", on_reference="remove_dependents")
+    assert ("product_link", "pop_main -> vendor_beta/prod_prepaid_beta") in removed(ctx)
+    assert_valid(ctx)
+
+
+def test_delete_of_the_last_product_is_refused(any_doc):
+    _name, doc = any_doc
+    error = refused(doc, "delete_product", product_id="prod_prepaid_alpha", on_reference="remove_dependents")
+    assert error.reason == "would_leave_vendor_without_product"
+    assert error.details["vendor_id"] == "vendor_alpha"
+    assert error.operation == "delete_product" and error.index == 0
+    assert refused(doc, "delete_product", product_id="prod_prepaid_alpha",
+                   on_reference="cascade").reason == "would_leave_vendor_without_product"
+
+
+def test_delete_of_the_last_product_passes_when_the_batch_deletes_the_vendor(default_doc):
+    ctx = registry.run_batch(default_doc, [
+        {"op": "delete_product", "args": {"product_id": "prod_prepaid_beta",
+                                           "on_reference": "remove_dependents"}},
+        {"op": "delete_vendor", "args": {"vendor_id": "vendor_beta"}},
+    ])
+    assert d.find_vendor(ctx.doc, "vendor_beta") is None
+    assert {("product", "vendor_beta/prod_prepaid_beta"), ("vendor", "vendor_beta")} <= removed(ctx)
+    assert_valid(ctx)
+
+
+def test_delete_product_unknown_is_not_found(default_doc):
+    assert refused(default_doc, "delete_product", product_id="prod_nowhere").reason == "not_found"
+    assert refused(default_doc, "delete_product", product_id="prod_prepaid_alpha",
+                   on_reference="sometimes").reason == "invalid_argument"
+
+
+# ============================================================== delete: rebind
+
+
+def test_delete_with_rebind_to_a_missing_target_fails_and_changes_nothing(any_doc):
+    """Spec 97 acceptance criterion 19."""
+    _name, doc = any_doc
+    doc = with_spare_product(doc, "vendor_alpha")
+    before = copy.deepcopy(doc)
+    with pytest.raises(OperationError) as info:
+        apply(doc, "delete_product", product_id="prod_prepaid_alpha", on_reference="rebind",
+              rebind_map={"*": {"product_id": "prod_nowhere"}})
+    assert info.value.reason == "rebind_target_invalid"
+    assert info.value.details["target"] == {"product_id": "prod_nowhere"}
+    assert info.value.details["references"]
+    assert doc == before
+
+
+def test_delete_with_rebind_refuses_other_invalid_targets(default_doc):
+    doc = with_spare_product(default_doc, "vendor_alpha")
+    delete = {"product_id": "prod_prepaid_alpha", "on_reference": "rebind"}
+    # The entity being deleted.
+    assert refused(doc, "delete_product", **delete,
+                   rebind_map={"*": "prod_prepaid_alpha"}).reason == "rebind_target_invalid"
+    # A link the Pop already has.
+    error = refused(doc, "delete_product", **delete, rebind_map={"*": "prod_prepaid_beta"})
+    assert error.reason == "rebind_target_invalid" and "already links" in error.message
+    # No map at all, and a map that covers only some references.
+    error = refused(doc, "delete_product", **delete)
+    assert error.reason == "missing_argument" and error.details["missing"] == ["rebind_map"]
+    link_path = "world.pops[pop_main].product_links[vendor_alpha/prod_prepaid_alpha]"
+    error = refused(doc, "delete_product", **delete, rebind_map={link_path: "prod_spare"})
+    assert error.reason == "rebind_target_invalid" and "no target" in error.message
+    # A path that is not a remaining reference.
+    error = refused(doc, "delete_product", **delete,
+                    rebind_map={"*": "prod_spare", "world.pops[pop_main].nothing": "prod_spare"})
+    assert error.reason == "rebind_target_invalid"
+    assert error.details["unknown_paths"] == ["world.pops[pop_main].nothing"]
+    # A target that is not an id.
+    assert refused(doc, "delete_product", **delete,
+                   rebind_map={"*": {"vendor_id": "vendor_alpha"}}).reason == "rebind_target_invalid"
+
+
+def test_delete_with_rebind_refuses_a_target_of_the_wrong_class(default_doc):
+    # A Pop's custodian and a correspondent are custodians.
+    error = refused(default_doc, "delete_vendor", vendor_id="vendor_proto_bank", on_reference="rebind",
+                    rebind_map={"*": {"product_id": "prod_bank_transfer"}})
+    assert error.reason == "rebind_target_invalid"
+    assert error.details["codes"] == ["E_CUSTODIAN_INVALID"]
+    # A channel link names a channel.
+    error = refused(default_doc, "delete_vendor", vendor_id="vendor_merchants_row", on_reference="rebind",
+                    rebind_map={"*": {"product_id": "prod_acquiring"}})
+    assert error.reason == "rebind_target_invalid"
+    assert error.details["codes"] == ["E_CHANNEL_LINK_CLASS_INVALID"]
+
+
+def test_delete_product_with_rebind_points_every_reference_at_the_target(default_doc):
+    doc = with_spare_product(default_doc, "vendor_alpha")
+    paths = sorted(reference_paths(refused(doc, "delete_product", product_id="prod_prepaid_alpha")))
+    ctx = apply(doc, "delete_product", product_id="prod_prepaid_alpha", on_reference="rebind",
+                rebind_map={path: {"product_id": "prod_spare", "vendor_id": "vendor_alpha"} for path in paths})
+    assert rebound_paths(ctx) == set(paths)
+    assert all(r["to"] in ("vendor_alpha/prod_spare", "prod_spare") for r in ctx.rebound)
+    out = ctx.doc
+    assert d.find_product(out, "prod_prepaid_alpha") is None
+    assert ("vendor_alpha", "prod_spare") in [
+        (l["vendor_id"], l["product_id"]) for l in d.require_pop(out, "pop_main")["product_links"]]
+    _v, bank = d.require_product(out, "prod_proto_bank_deposits")
+    assert [r["holder_id"] for r in bank["deposit_opening_balances"]].count("prod_spare") == 2
+    assert removed(ctx) == {("product", "vendor_alpha/prod_prepaid_alpha")}
+    # The opening rows now open another holder's claims: each amount is named.
+    assert sorted((f["amount"], f["holder"], f["opening_amount"]) for f in ctx.money_facts) == [
+        ("Opening claim at a custodian", "holder_id 'prod_spare', claim_ref 'fees'", 15000.0),
+        ("Opening claim at a custodian", "holder_id 'prod_spare', claim_ref 'settlement'", 10000000.0)]
+    assert all(f["profile_and_field"] and f["payment_source"] and f["runtime_resolution"]
+               for f in ctx.money_facts)
+
+
+def test_delete_vendor_with_rebind_moves_a_channel_link_and_stays_valid(fixture_doc):
+    ctx = apply(fixture_doc, "delete_vendor", vendor_id="vendor_qr_row", on_reference="rebind",
+                rebind_map={"*": {"product_id": "prod_card_acceptance", "vendor_id": "vendor_merchants_row"}})
+    link = d.require_pop(ctx.doc, "pop_qr")["channel_links"][0]
+    assert (link["vendor_id"], link["product_id"]) == ("vendor_merchants_row", "prod_card_acceptance")
+    assert ctx.rebound == [{
+        "path": "world.pops[pop_qr].channel_links[vendor_qr_row/prod_qr_acceptance]",
+        "from": "vendor_qr_row/prod_qr_acceptance", "to": "vendor_merchants_row/prod_card_acceptance",
+        "operation": "delete_vendor"}]
+    assert removed(ctx) == {("vendor", "vendor_qr_row"), ("product", "vendor_qr_row/prod_qr_acceptance")}
+    assert_valid(ctx)
+
+
+def test_delete_custodian_with_rebind_names_the_opening_rows_still_to_author(any_doc):
+    name, doc = any_doc
+    bank_vendor, bank_product = BANKS[name]
+    doc = with_second_bank(doc, bank_vendor, bank_product)
+    ctx = apply(doc, "delete_vendor", vendor_id=bank_vendor, on_reference="rebind",
+                rebind_map={"*": {"product_id": "prod_bank_two"}})
+    _v, issuer = d.require_product(ctx.doc, "prod_prepaid_alpha")
+    assert d.entity_roles(issuer)["correspondent_product"] == {"product_id": "prod_bank_two"}
+    if name == "default":
+        assert d.require_pop(ctx.doc, "pop_main")["own_funds"]["custodian_product"] == {
+            "vendor_id": "vendor_bank_two", "product_id": "prod_bank_two"}
+    # The claims' opening rows were rows of the deleted custodian: listed as
+    # removed, and the preview says what is still to author.
+    assert ("deposit_opening", "prod_prepaid_alpha/settlement") in removed(ctx)
+    notes = [n for n in ctx.notes if n["kind"] == "rebind"]
+    assert notes and all(n["companion"] == "set_deposit_opening" for n in notes)
+    if name == "default":
+        # The banked Pop's claim has no opening row at the new custodian yet.
+        assert error_codes(ctx) == ["E_POP_CLAIM_OPENING_INVALID"]
+    else:
+        assert_valid(ctx)  # unbanked Pops; the issuer's claims open at nothing
+
+
+# ============================================================= delete: cascade
+
+
+def test_cascade_lists_everything_it_removes(default_doc):
+    ctx = apply(default_doc, "delete_profile", pipeline_profile_id="funding_rail_pipeline",
+                on_reference="cascade")
+    assert removed(ctx) == {
+        ("profile", "funding_rail_pipeline"),
+        # The product cannot stand without its profile, nor the vendor without a product.
+        ("product", "vendor_funding_row/prod_bank_transfer"),
+        ("vendor", "vendor_funding_row"),
+        # The issuer demand whose only trigger was a demand of the deleted profile.
+        ("demand", "prepaid_card_pipeline/sd_load_rail_to_issuer"),
+        # Rules that demand triggered, and the roles that named the product.
+        ("posting_rule", "prepaid_card_pipeline/posting_rules[2] <- sd_load_rail_to_issuer"),
+        ("asset_transfer", "prepaid_card_pipeline/asset_transfer_rules[0] <- sd_load_rail_to_issuer"),
+        ("role_binding", "vendor_alpha/prod_prepaid_alpha.funding_rail_product"),
+        ("role_binding", "vendor_beta/prod_prepaid_beta.funding_rail_product"),
+    }
+    assert all(r["why"] and r["path"] for r in ctx.removed)
+    out = ctx.doc
+    assert d.find_profile(out, "funding_rail_pipeline") is None
+    assert d.find_vendor(out, "vendor_funding_row") is None
+    issuer = d.require_profile(out, "prepaid_card_pipeline")
+    assert d.find_demand(issuer, "sd_load_rail_to_issuer") is None
+    assert "sd_load_rail_to_issuer" not in d.dump_yaml(out)
+    # What still stands is what remove_dependents would also have left.
+    assert d.find_demand(issuer, "sd_withdraw_issuer_to_rail") is not None
+
+
+def test_cascade_removes_what_the_document_loses_and_nothing_else(default_doc):
+    """Every entity that is gone after a cascade is named in `removed`."""
+    ctx = apply(default_doc, "delete_profile", pipeline_profile_id="processor_services_pipeline",
+                on_reference="cascade")
+    listed = removed(ctx)
+
+    def ids(doc):
+        out = {("vendor", v["vendor_id"]) for v in d.vendors(doc)}
+        out |= {("product", f"{v['vendor_id']}/{p['product_id']}") for v, p in d.iter_products(doc)}
+        out |= {("pop", p["pop_id"]) for p in d.pops(doc)}
+        for profile in d.profiles(doc):
+            pid = profile["pipeline_profile_id"]
+            out.add(("profile", pid))
+            out |= {("fee", f"{pid}/{f['fee_id']}") for _s, f in d.iter_fees(profile)}
+            out |= {("demand", f"{pid}/{x['settlement_demand_id']}") for _s, x in d.iter_demands(profile)}
+        return out
+
+    gone = ids(default_doc) - ids(ctx.doc)
+    # The profile's own fees go with the profile; everything else is listed.
+    gone = {g for g in gone if not g[1].startswith("processor_services_pipeline/")}
+    assert gone <= listed
+    assert ("fee", "prepaid_card_pipeline/fee_issuer_cardholder_2pct") in gone
+    assert ("vendor", "vendor_processor") in gone
+
+
+def test_cascade_deletes_a_fee_only_when_no_trigger_is_left_to_it(default_doc):
+    delete = {"pipeline_profile_id": "processor_services_pipeline",
+              "intent_id": "Purchase-Clearing-Processor", "on_reference": "cascade"}
+    # The issuer's cardholder fee is triggered only by the intent the deleted
+    # entry forwarded to the issuer.
+    ctx = apply(default_doc, "delete_intent", **delete)
+    issuer = d.require_profile(ctx.doc, "prepaid_card_pipeline")
+    assert d.find_fee(issuer, "fee_issuer_cardholder_2pct") is None
+    assert ("fee", "prepaid_card_pipeline/fee_issuer_cardholder_2pct") in removed(ctx)
+    # The posting and the transfer that fee triggered fall with it.
+    assert ("posting_rule", "prepaid_card_pipeline/posting_rules[5] <- fee_issuer_cardholder_2pct") in removed(ctx)
+    # The processor's own fee keeps its trigger: the scheme still forwards that
+    # intent to the processor, so the loader still knows the id.
+    processor = d.require_profile(ctx.doc, "processor_services_pipeline")
+    assert d.require_fee(processor, "fee_processor_services")["trigger_ids"] == [
+        "Purchase-Clearing-Processor", "Refund-Clearing-Processor"]
+
+    # With a second trigger the fee stands and only loses the entry.
+    doc = copy.deepcopy(default_doc)
+    fee = d.require_fee(d.require_profile(doc, "prepaid_card_pipeline"), "fee_issuer_cardholder_2pct")
+    fee["trigger_ids"].append("Refund-Clearing-Issuer")
+    ctx = apply(doc, "delete_intent", **delete)
+    issuer = d.require_profile(ctx.doc, "prepaid_card_pipeline")
+    assert d.require_fee(issuer, "fee_issuer_cardholder_2pct")["trigger_ids"] == ["Refund-Clearing-Issuer"]
+    assert ("fee_trigger", "prepaid_card_pipeline/fee_issuer_cardholder_2pct <- Purchase-Clearing-Issuer") in removed(ctx)
+    assert not any(kind == "fee" for kind, _id in removed(ctx))
+
+
+# ============================================================== delete: vendor
+
+
+def test_delete_vendor_counts_the_references_of_its_products(any_doc):
+    name, doc = any_doc
+    bank_vendor, bank_product = BANKS[name]
+    error = refused(doc, "delete_vendor", vendor_id="vendor_alpha")
+    assert error.reason == "references_remain"
+    paths = reference_paths(error)
+    assert "world.pops[pop_main].product_links[vendor_alpha/prod_prepaid_alpha]" in paths
+    assert (f"world.vendor_agents[{bank_vendor}].products[{bank_product}]"
+            ".deposit_opening_balances[prod_prepaid_alpha/settlement]") in paths
+
+    ctx = apply(doc, "delete_vendor", vendor_id="vendor_alpha", on_reference="remove_dependents")
+    listed = removed(ctx)
+    assert {("vendor", "vendor_alpha"), ("product", "vendor_alpha/prod_prepaid_alpha"),
+            ("product_link", "pop_main -> vendor_alpha/prod_prepaid_alpha"),
+            ("deposit_opening", "prod_prepaid_alpha/settlement"),
+            ("deposit_opening", "prod_prepaid_alpha/fees")} <= listed
+    assert "vendor_alpha" not in d.dump_yaml(ctx.doc)
+    if name == "default":
+        assert_valid(ctx)  # the other issuer still serves the Pop
+
+
+def test_delete_vendor_of_a_custodian_unbinds_the_pop_and_the_correspondents(default_doc):
+    ctx = apply(default_doc, "delete_vendor", vendor_id="vendor_proto_bank", on_reference="remove_dependents")
+    own = d.require_pop(ctx.doc, "pop_main")["own_funds"]
+    # As unbind_pop_custodian leaves it: no custodian, everything cash.
+    assert "custodian_product" not in own and own["cash_share"] == 1.0
+    for product_id in ("prod_prepaid_alpha", "prod_prepaid_beta"):
+        _v, issuer = d.require_product(ctx.doc, product_id)
+        assert "correspondent_product" not in d.entity_roles(issuer)
+    listed = removed(ctx)
+    assert ("pop_custodian", "pop_main -> vendor_proto_bank/prod_proto_bank_deposits") in listed
+    assert ("role_binding", "vendor_alpha/prod_prepaid_alpha.correspondent_product") in listed
+    # Every opening claim row that went with the custodian is named.
+    assert ("deposit_opening", "pop_main/own_funds") in listed
+    assert ("deposit_opening", "prod_prepaid_beta/fees") in listed
+    assert "vendor_proto_bank" not in d.dump_yaml(ctx.doc)
+    # cash_share is an amount field the delete wrote: the Pop cash is named.
+    assert [(f["amount"], f["holder"], f["opening_amount"], f["operation"]) for f in ctx.money_facts] == [
+        ("Pop cash", "Pop 'pop_main'", 2000000.0, "delete_vendor")]
+    fact = ctx.money_facts[0]
+    assert fact["profile_and_field"] and fact["payment_source"] and fact["runtime_resolution"]
+
+
+def test_delete_vendor_removes_a_role_that_names_it_by_agent_id(default_doc):
+    doc = copy.deepcopy(default_doc)
+    _v, acquirer = d.require_product(doc, "prod_acquiring")
+    d.entity_roles(acquirer)["scheme_party"] = {"agent_id": "vendor_scheme"}
+    error = refused(doc, "delete_vendor", vendor_id="vendor_scheme")
+    agent_path = ("world.vendor_agents[vendor_acquirer_row].products[prod_acquiring]"
+                  ".pipeline_role_bindings.entity_roles.scheme_party.agent_id")
+    assert agent_path in reference_paths(error)
+    ctx = apply(doc, "delete_vendor", vendor_id="vendor_scheme", on_reference="remove_dependents")
+    _v, acquirer = d.require_product(ctx.doc, "prod_acquiring")
+    assert "scheme_party" not in d.entity_roles(acquirer)
+    assert ("role_binding", "vendor_acquirer_row/prod_acquiring.scheme_party") in removed(ctx)
+    # Rebind: the role is pointed at another vendor, product references at a product.
+    ctx = apply(doc, "delete_vendor", vendor_id="vendor_scheme", on_reference="rebind",
+                rebind_map={"*": {"vendor_id": "vendor_processor", "product_id": "prod_processor_services"}})
+    _v, acquirer = d.require_product(ctx.doc, "prod_acquiring")
+    assert d.entity_roles(acquirer)["scheme_party"] == {"agent_id": "vendor_processor"}
+
+
+def test_delete_vendor_unknown_is_not_found(default_doc):
+    assert refused(default_doc, "delete_vendor", vendor_id="vendor_nowhere").reason == "not_found"
+    # MAL is not a vendor.
+    assert refused(default_doc, "delete_vendor", vendor_id=d.mal_id(default_doc)).reason == "not_found"
+
+
+# ================================================================= delete: pop
+
+
+def test_delete_pop_follows_the_guided_delete_while_an_opening_row_names_it(default_doc):
+    error = refused(default_doc, "delete_pop", pop_id="pop_main")
+    assert error.reason == "references_remain"
+    assert reference_paths(error) == {(
+        "world.vendor_agents[vendor_proto_bank].products[prod_proto_bank_deposits]"
+        ".deposit_opening_balances[pop_main/own_funds]")}
+    assert error.details["references"][0]["kind"] == "deposit_opening_holder"
+
+    doc = copy.deepcopy(default_doc)
+    second = copy.deepcopy(d.require_pop(doc, "pop_main"))
+    second.update({"pop_id": "pop_second", "pop_label": "Second"})
+    second["own_funds"]["cash_share"] = 1.0  # banked, and opens with no claim
+    d.pops(doc).append(second)
+    assert_valid(doc)
+    ctx = apply(doc, "delete_pop", pop_id="pop_main", on_reference="remove_dependents")
+    assert removed(ctx) == {("pop", "pop_main"), ("deposit_opening", "pop_main/own_funds")}
+    assert d.find_pop(ctx.doc, "pop_main") is None
+    assert_valid(ctx)
+    # Rebind hands the opening row to another Pop.
+    ctx = apply(doc, "delete_pop", pop_id="pop_main", on_reference="rebind", rebind_map={"*": "pop_second"})
+    _v, bank = d.require_product(ctx.doc, "prod_proto_bank_deposits")
+    assert "pop_second" in [r["holder_id"] for r in bank["deposit_opening_balances"]]
+    assert refused(doc, "delete_pop", pop_id="pop_main", on_reference="rebind",
+                   rebind_map={"*": "pop_nowhere"}).reason == "rebind_target_invalid"
+
+
+def test_delete_pop_without_an_opening_row_is_a_plain_delete(fixture_doc):
+    ctx = apply(fixture_doc, "delete_pop", pop_id="pop_qr")
+    assert removed(ctx) == {("pop", "pop_qr")}
+    assert [p["pop_id"] for p in d.pops(ctx.doc)] == ["pop_main"]
+    assert_valid(ctx)
+    assert refused(fixture_doc, "delete_pop", pop_id="pop_nowhere").reason == "not_found"
+
+
+# ============================================================ delete: pipeline
+
+
+def test_delete_profile_refused_then_remove_dependents(any_doc):
+    _name, doc = any_doc
+    error = refused(doc, "delete_profile", pipeline_profile_id="scheme_access_pipeline")
+    assert error.reason == "references_remain"
+    binding = "world.vendor_agents[vendor_scheme].products[prod_scheme_access].pipeline_profile_id"
+    assert binding in reference_paths(error)
+    # The intents the scheme forwards are declared by the processor profile
+    # too, so no trigger there is left unknown: the binding is the one reference.
+    assert reference_paths(error) == {binding}
+
+    ctx = apply(doc, "delete_profile", pipeline_profile_id="scheme_access_pipeline",
+                on_reference="remove_dependents")
+    assert d.find_profile(ctx.doc, "scheme_access_pipeline") is None
+    _v, product = d.require_product(ctx.doc, "prod_scheme_access")
+    assert "pipeline_profile_id" not in product  # unbound; the product stands
+    assert removed(ctx) == {
+        ("profile", "scheme_access_pipeline"),
+        ("profile_binding", "vendor_scheme/prod_scheme_access -> scheme_access_pipeline")}
+
+
+def test_delete_profile_counts_triggers_on_what_only_it_declares_or_forwards(default_doc):
+    # The processor forwards the clearing to the issuer; the issuer profile
+    # declares no such intent, so its rules on it would be left unknown.
+    error = refused(default_doc, "delete_profile", pipeline_profile_id="processor_services_pipeline")
+    kinds = sorted(r["kind"] for r in error.details["references"])
+    assert kinds == ["asset_transfer_trigger", "asset_transfer_trigger", "fee_trigger",
+                     "posting_rule_trigger", "posting_rule_trigger", "profile_binding"]
+    assert all(r["owner"]["id"].startswith("prepaid_card_pipeline") for r in error.details["references"]
+               if r["kind"] != "profile_binding")
+    # And a settlement demand of the profile that a demand of another profile is triggered by.
+    error = refused(default_doc, "delete_profile", pipeline_profile_id="funding_rail_pipeline")
+    assert any(r["kind"] == "demand_trigger" and r["current"] == "sd_load_pop_to_rail"
+               for r in error.details["references"])
+    ctx = apply(default_doc, "delete_profile", pipeline_profile_id="processor_services_pipeline",
+                on_reference="rebind", rebind_map={"*": {
+                    "pipeline_profile_id": "acquiring_pipeline", "intent_id": "Purchase-Presentment"}})
+    _v, product = d.require_product(ctx.doc, "prod_processor_services")
+    assert product["pipeline_profile_id"] == "acquiring_pipeline"
+    issuer = d.require_profile(ctx.doc, "prepaid_card_pipeline")
+    assert d.require_fee(issuer, "fee_issuer_cardholder_2pct")["trigger_ids"] == ["Purchase-Presentment"]
+
+
+def test_delete_profile_remove_dependents_also_drops_what_only_the_profile_resolves(default_doc):
+    ctx = apply(default_doc, "delete_profile", pipeline_profile_id="prepaid_card_pipeline",
+                on_reference="remove_dependents")
+    _v, issuer = d.require_product(ctx.doc, "prod_prepaid_alpha")
+    assert "balance_container_ref" not in issuer
+    assert "value_container_balances" not in d.bindings(issuer)
+    listed = removed(ctx)
+    assert ("container_opening", "vendor_alpha/prod_prepaid_alpha.customer_funds_cash_container") in listed
+    assert ("balance_container", "vendor_alpha/prod_prepaid_alpha.customer_funds_container") in listed
+
+
+def test_delete_profile_with_rebind(default_doc):
+    doc = copy.deepcopy(default_doc)
+    clone = copy.deepcopy(d.require_profile(doc, "acquiring_pipeline"))
+    clone["pipeline_profile_id"] = "acquiring_pipeline_two"
+    d.profiles(doc).append(clone)
+    ctx = apply(doc, "delete_profile", pipeline_profile_id="acquiring_pipeline", on_reference="rebind",
+                rebind_map={"*": {"pipeline_profile_id": "acquiring_pipeline_two"}})
+    _v, product = d.require_product(ctx.doc, "prod_acquiring")
+    assert product["pipeline_profile_id"] == "acquiring_pipeline_two"
+    assert_valid(ctx)
+    assert refused(doc, "delete_profile", pipeline_profile_id="acquiring_pipeline", on_reference="rebind",
+                   rebind_map={"*": "pipeline_nowhere"}).reason == "rebind_target_invalid"
+    assert refused(default_doc, "delete_profile", pipeline_profile_id="pipeline_nowhere").reason == "not_found"
+
+
+def test_delete_intent_refused_then_remove_dependents(any_doc):
+    _name, doc = any_doc
+    key = {"pipeline_profile_id": "prepaid_card_pipeline", "intent_id": "Withdraw"}
+    error = refused(doc, "delete_intent", **key)
+    assert error.reason == "references_remain"
+    kinds = sorted(r["kind"] for r in error.details["references"])
+    assert kinds == ["demand_trigger", "fee_trigger", "posting_rule_trigger"]
+
+    ctx = apply(doc, "delete_intent", **key, on_reference="remove_dependents")
+    issuer = d.require_profile(ctx.doc, "prepaid_card_pipeline")
+    assert "Withdraw" not in [i["intent_id"] for i in issuer["transaction_intents"]]
+    assert "Withdraw" not in [r["trigger_id"] for r in issuer["posting_rules"]]
+    # The demand and the rail's fee stand, with no trigger left.
+    assert d.require_demand(issuer, "sd_withdraw_issuer_to_rail")["trigger_ids"] == []
+    rail = d.require_profile(ctx.doc, "funding_rail_pipeline")
+    assert d.require_fee(rail, "fee_funding_rail_withdraw")["trigger_ids"] == []
+    listed = removed(ctx)
+    assert ("intent", "prepaid_card_pipeline/Withdraw") in listed
+    assert ("demand_trigger", "prepaid_card_pipeline/sd_withdraw_issuer_to_rail <- Withdraw") in listed
+    assert ("fee_trigger", "funding_rail_pipeline/fee_funding_rail_withdraw <- Withdraw-Payout") in listed
+    assert any(kind == "posting_rule" for kind, _id in listed)
+    assert "E_FEE_TRIGGER_UNKNOWN" not in error_codes(ctx)
+
+    # Rebind: the triggers move to an intent the loader still knows.
+    ctx = apply(doc, "delete_intent", **key, on_reference="rebind", rebind_map={"*": "Onboard"})
+    issuer = d.require_profile(ctx.doc, "prepaid_card_pipeline")
+    assert d.require_demand(issuer, "sd_withdraw_issuer_to_rail")["trigger_ids"] == ["Onboard"]
+    assert refused(doc, "delete_intent", **key, on_reference="rebind",
+                   rebind_map={"*": "Withdraw-Payout"}).reason == "rebind_target_invalid"
+    assert refused(doc, "delete_intent", pipeline_profile_id="prepaid_card_pipeline",
+                   intent_id="Nowhere").reason == "not_found"
+
+
+def test_delete_ledger_refused_then_remove_dependents(any_doc):
+    _name, doc = any_doc
+    key = {"pipeline_profile_id": "prepaid_card_pipeline", "ledger_ref": "withdrawn_funds"}
+    error = refused(doc, "delete_ledger", **key)
+    assert error.reason == "references_remain"
+    assert [r["kind"] for r in error.details["references"]] == ["posting_rule_ledger"]
+    assert error.details["references"][0]["path"].endswith(".destination_ledger_ref")
+
+    ctx = apply(doc, "delete_ledger", **key, on_reference="remove_dependents")
+    profile = d.require_profile(ctx.doc, "prepaid_card_pipeline")
+    assert "withdrawn_funds" not in d.dump_yaml(ctx.doc)
+    assert len(profile["posting_rules"]) == len(
+        d.require_profile(doc, "prepaid_card_pipeline")["posting_rules"]) - 1
+    assert {kind for kind, _id in removed(ctx)} == {"ledger", "posting_rule"}
+    assert_valid(ctx)
+
+    ctx = apply(doc, "delete_ledger", **key, on_reference="rebind", rebind_map={"*": "settlement_funds"})
+    assert "withdrawn_funds" not in d.dump_yaml(ctx.doc)
+    assert refused(doc, "delete_ledger", **key, on_reference="rebind",
+                   rebind_map={"*": "ledger_nowhere"}).reason == "rebind_target_invalid"
+    assert refused(doc, "delete_ledger", pipeline_profile_id="prepaid_card_pipeline",
+                   ledger_ref="ledger_nowhere").reason == "not_found"
+
+
+def test_delete_ledger_removes_a_rule_that_names_it_twice_once(default_doc):
+    key = {"pipeline_profile_id": "scheme_access_pipeline", "ledger_ref": "scheme_fee_receivable"}
+    error = refused(default_doc, "delete_ledger", **key)
+    assert len(error.details["references"]) == 4  # two rules, both ends each
+    ctx = apply(default_doc, "delete_ledger", **key, on_reference="remove_dependents")
+    assert d.require_profile(ctx.doc, "scheme_access_pipeline")["posting_rules"] == []
+    assert sorted(kind for kind, _id in removed(ctx)) == ["ledger", "posting_rule", "posting_rule"]
+    assert_valid(ctx)
+
+
+def test_delete_container_refused_then_remove_dependents(any_doc):
+    _name, doc = any_doc
+    key = {"pipeline_profile_id": "prepaid_card_pipeline", "container_ref": "customer_funds_container"}
+    error = refused(doc, "delete_container", **key)
+    assert error.reason == "references_remain"
+    kinds = {r["kind"] for r in error.details["references"]}
+    assert kinds == {"asset_transfer_container", "balance_container"}
+    assert "world.vendor_agents[vendor_alpha].products[prod_prepaid_alpha].balance_container_ref" in reference_paths(error)
+
+    ctx = apply(doc, "delete_container", **key, on_reference="remove_dependents")
+    assert "customer_funds_container" not in d.dump_yaml(ctx.doc)
+    listed = removed(ctx)
+    assert ("container", "prepaid_card_pipeline/customer_funds_container") in listed
+    assert ("balance_container", "vendor_alpha/prod_prepaid_alpha.customer_funds_container") in listed
+    assert any(kind == "asset_transfer" for kind, _id in listed)
+    assert refused(doc, "delete_container", pipeline_profile_id="prepaid_card_pipeline",
+                   container_ref="container_nowhere").reason == "not_found"
+
+
+def test_delete_container_settles_opening_rows_and_payment_policies(default_doc):
+    key = {"pipeline_profile_id": "custodian_deposit_pipeline", "container_ref": "custodian_cash_container"}
+    error = refused(default_doc, "delete_container", **key)
+    assert sorted(r["kind"] for r in error.details["references"]) == [
+        "container_opening", "payment_policy_source", "payment_policy_source"]
+    ctx = apply(default_doc, "delete_container", **key, on_reference="remove_dependents")
+    _v, bank = d.require_product(ctx.doc, "prod_proto_bank_deposits")
+    assert d.container_openings(bank) == []
+    assert d.require_profile(ctx.doc, "custodian_deposit_pipeline")["settlement_payment_policies"] == []
+    assert ("container_opening", "vendor_proto_bank/prod_proto_bank_deposits.custodian_cash_container") in removed(ctx)
+    # Rebind inside the profile; a container of another profile is not a target.
+    ctx = apply(default_doc, "delete_container", **key, on_reference="rebind",
+                rebind_map={"*": {"container_ref": "deposit_container"}})
+    _v, bank = d.require_product(ctx.doc, "prod_proto_bank_deposits")
+    assert [r["container_ref"] for r in d.container_openings(bank)] == ["deposit_container"]
+    assert [(f["amount"], f["opening_amount"], f["payment_source"]) for f in ctx.money_facts] == [
+        ("Container opening balance", 21630000.0, "container 'deposit_container' of that product")]
+    assert refused(default_doc, "delete_container", **key, on_reference="rebind",
+                   rebind_map={"*": "rail_settlement_container"}).reason == "rebind_target_invalid"
+
+
+def test_delete_fee_refused_then_remove_dependents(any_doc):
+    _name, doc = any_doc
+    key = {"pipeline_profile_id": "scheme_access_pipeline", "fee_id": "fee_scheme_access"}
+    error = refused(doc, "delete_fee", **key)
+    assert error.reason == "references_remain"
+    assert reference_paths(error) == {
+        "pipeline.pipeline_profiles[scheme_access_pipeline].posting_rules[0].trigger_id"}
+
+    ctx = apply(doc, "delete_fee", **key, on_reference="remove_dependents")
+    profile = d.require_profile(ctx.doc, "scheme_access_pipeline")
+    assert d.find_fee(profile, "fee_scheme_access") is None
+    assert "fee_scheme_access" not in [r["trigger_id"] for r in profile["posting_rules"]]
+    assert removed(ctx) == {
+        ("fee", "scheme_access_pipeline/fee_scheme_access"),
+        ("posting_rule", "scheme_access_pipeline/posting_rules[0] <- fee_scheme_access")}
+    assert_valid(ctx)
+    assert refused(doc, "delete_fee", pipeline_profile_id="scheme_access_pipeline",
+                   fee_id="fee_nowhere").reason == "not_found"
+
+
+def test_delete_fee_with_rebind_stays_in_the_profile(default_doc):
+    key = {"pipeline_profile_id": "scheme_access_pipeline", "fee_id": "fee_scheme_access"}
+    ctx = apply(default_doc, "delete_fee", **key, on_reference="rebind",
+                rebind_map={"*": {"fee_id": "fee_scheme_access_refund"}})
+    profile = d.require_profile(ctx.doc, "scheme_access_pipeline")
+    assert [r["trigger_id"] for r in profile["posting_rules"]] == ["fee_scheme_access_refund"] * 2
+    assert_valid(ctx)
+    # A fee of another profile is not a target.
+    assert refused(default_doc, "delete_fee", **key, on_reference="rebind",
+                   rebind_map={"*": "fee_processor_services"}).reason == "rebind_target_invalid"
+
+
+def test_delete_settlement_demand_refused_then_remove_dependents(any_doc):
+    _name, doc = any_doc
+    key = {"pipeline_profile_id": "funding_rail_pipeline", "settlement_demand_id": "sd_load_pop_to_rail"}
+    error = refused(doc, "delete_settlement_demand", **key)
+    assert error.reason == "references_remain"
+    # A later demand of another profile.
+    assert reference_paths(error) == {(
+        "pipeline.pipeline_profiles[prepaid_card_pipeline].settlement_demand_sequences"
+        "[issuer_funding_settlement_sequence].settlement_demands[sd_load_rail_to_issuer]"
+        ".trigger_ids[sd_load_pop_to_rail]")}
+
+    ctx = apply(doc, "delete_settlement_demand", **key, on_reference="remove_dependents")
+    rail = d.require_profile(ctx.doc, "funding_rail_pipeline")
+    assert d.find_demand(rail, "sd_load_pop_to_rail") is None
+    issuer = d.require_profile(ctx.doc, "prepaid_card_pipeline")
+    assert d.require_demand(issuer, "sd_load_rail_to_issuer")["trigger_ids"] == []
+    assert removed(ctx) == {
+        ("demand", "funding_rail_pipeline/sd_load_pop_to_rail"),
+        ("demand_trigger", "prepaid_card_pipeline/sd_load_rail_to_issuer <- sd_load_pop_to_rail")}
+    # The contract needs that demand: the loader says so.
+    assert error_codes(ctx) == ["E_POP_SETTLEMENT_INVALID"]
+
+    ctx = apply(doc, "delete_settlement_demand", **key, on_reference="rebind",
+                rebind_map={"*": "sd_withdraw_rail_to_pop"})
+    issuer = d.require_profile(ctx.doc, "prepaid_card_pipeline")
+    assert d.require_demand(issuer, "sd_load_rail_to_issuer")["trigger_ids"] == ["sd_withdraw_rail_to_pop"]
+    assert refused(doc, "delete_settlement_demand", **key, on_reference="rebind",
+                   rebind_map={"*": "sd_nowhere"}).reason == "rebind_target_invalid"
+    assert refused(doc, "delete_settlement_demand", pipeline_profile_id="funding_rail_pipeline",
+                   settlement_demand_id="sd_nowhere").reason == "not_found"
+
+
+def test_delete_settlement_demand_keeps_valid_when_nothing_needs_it(any_doc):
+    _name, doc = any_doc
+    ctx = apply(doc, "delete_settlement_demand", pipeline_profile_id="scheme_access_pipeline",
+                settlement_demand_id="sd_scheme_refund_clearing")
+    assert removed(ctx) == {("demand", "scheme_access_pipeline/sd_scheme_refund_clearing")}
+    assert_valid(ctx)
+
+
+def test_delete_fee_sequence_refused_then_remove_dependents(any_doc):
+    _name, doc = any_doc
+    key = {"pipeline_profile_id": "scheme_access_pipeline", "sequence_id": "scheme_fee_sequence"}
+    error = refused(doc, "delete_fee_sequence", **key)
+    assert error.reason == "references_remain"
+    assert all(r["kind"] == "posting_rule_trigger" for r in error.details["references"])
+
+    ctx = apply(doc, "delete_fee_sequence", **key, on_reference="remove_dependents")
+    profile = d.require_profile(ctx.doc, "scheme_access_pipeline")
+    assert profile["fee_sequences"] == [] and profile["posting_rules"] == []
+    listed = removed(ctx)
+    assert ("fee_sequence", "scheme_access_pipeline/scheme_fee_sequence") in listed
+    assert ("fee", "scheme_access_pipeline/fee_scheme_access") in listed  # the fees go with it
+    assert_valid(ctx)
+    assert refused(doc, "delete_fee_sequence", pipeline_profile_id="scheme_access_pipeline",
+                   sequence_id="sequence_nowhere").reason == "not_found"
+
+
+def test_delete_settlement_demand_sequence_refused_then_remove_dependents(any_doc):
+    _name, doc = any_doc
+    key = {"pipeline_profile_id": "prepaid_card_pipeline",
+           "sequence_id": "issuer_funding_settlement_sequence"}
+    error = refused(doc, "delete_settlement_demand_sequence", **key)
+    assert error.reason == "references_remain"
+    owners = {r["owner"]["id"] for r in error.details["references"]}
+    assert owners == {"prepaid_card_pipeline", "funding_rail_pipeline/sd_withdraw_rail_to_pop"}
+
+    ctx = apply(doc, "delete_settlement_demand_sequence", **key, on_reference="remove_dependents")
+    issuer = d.require_profile(ctx.doc, "prepaid_card_pipeline")
+    assert issuer["settlement_demand_sequences"] == []
+    rail = d.require_profile(ctx.doc, "funding_rail_pipeline")
+    assert d.require_demand(rail, "sd_withdraw_rail_to_pop")["trigger_ids"] == []
+    listed = removed(ctx)
+    assert ("demand_sequence", "prepaid_card_pipeline/issuer_funding_settlement_sequence") in listed
+    assert ("demand", "prepaid_card_pipeline/sd_load_rail_to_issuer") in listed
+    assert ("demand", "prepaid_card_pipeline/sd_withdraw_issuer_to_rail") in listed
+    assert "sd_load_rail_to_issuer" not in d.dump_yaml(ctx.doc)
+
+    # A sequence nothing outside it names is a plain delete.
+    ctx = apply(doc, "delete_settlement_demand_sequence", pipeline_profile_id="scheme_access_pipeline",
+                sequence_id="scheme_settlement_demand_sequence")
+    assert d.require_profile(ctx.doc, "scheme_access_pipeline")["settlement_demand_sequences"] == []
+    assert_valid(ctx)
+    assert refused(doc, "delete_settlement_demand_sequence", pipeline_profile_id="scheme_access_pipeline",
+                   sequence_id="sequence_nowhere").reason == "not_found"
+
+
+def test_a_delete_with_no_reference_is_the_same_for_every_on_reference(default_doc):
+    """A leaf delete accepts `on_reference` and behaves the same for each value."""
+    results = []
+    for mode in (None, "refuse", "rebind", "remove_dependents", "cascade"):
+        args = {"pipeline_profile_id": "funding_rail_pipeline", "intent_id": "Load-Funding"}
+        if mode is not None:
+            args["on_reference"] = mode
+        ctx = apply(default_doc, "delete_intent", **args)
+        assert removed(ctx) == {("intent", "funding_rail_pipeline/Load-Funding")}
+        results.append(ctx.doc)
+    assert all(doc == results[0] for doc in results)
+    assert results[0] != default_doc
+    assert_valid(results[0])
+
+
+# ================================================ delete: calendars and regions
+
+
+def test_delete_calendar_follows_the_guided_delete(default_doc):
+    doc = with_calendars(default_doc)
+    assert_valid(doc)
+    error = refused(doc, "delete_calendar", calendar_id="cal_a")
+    assert error.reason == "references_remain"
+    assert error.details["references"] == [{
+        "path": "regions[reg_a].calendar_id", "kind": "region_calendar",
+        "description": "region 'reg_a' uses calendar 'cal_a'",
+        "owner": {"kind": "region", "id": "reg_a"}, "target_kind": "calendar",
+        "target": {"calendar_id": "cal_a"}, "current": "cal_a"}]
+
+    # A region cannot stand without a calendar: there is no dependent row to remove.
+    error = refused(doc, "delete_calendar", calendar_id="cal_a", on_reference="remove_dependents")
+    assert error.reason == "references_remain"
+    assert error.details["choices"] == ["cancel", "rebind", "cascade"]
+    assert error.details["blocked"] == "remove_dependents"
+
+    ctx = apply(doc, "delete_calendar", calendar_id="cal_a", on_reference="rebind",
+                rebind_map={"regions[reg_a].calendar_id": {"calendar_id": "cal_b"}})
+    assert [r["calendar_id"] for r in ctx.doc["regions"]] == ["cal_b", "cal_b"]
+    assert [c["calendar_id"] for c in ctx.doc["calendars"]] == ["cal_b"]
+    assert_valid(ctx)
+    assert refused(doc, "delete_calendar", calendar_id="cal_a", on_reference="rebind",
+                   rebind_map={"*": "cal_nowhere"}).reason == "rebind_target_invalid"
+    assert refused(doc, "delete_calendar", calendar_id="cal_a", on_reference="rebind",
+                   rebind_map={"*": "cal_a"}).reason == "rebind_target_invalid"
+
+    # Cascade deletes the region, and the region_id of the vendor and the Pop in it.
+    ctx = apply(doc, "delete_calendar", calendar_id="cal_a", on_reference="cascade")
+    assert removed(ctx) == {
+        ("calendar", "cal_a"), ("region", "reg_a"),
+        ("vendor_region", "vendor_alpha -> reg_a"), ("pop_region", "pop_main -> reg_a")}
+    assert [r["region_id"] for r in ctx.doc["regions"]] == ["reg_b"]
+    assert "region_id" not in d.vendors(ctx.doc)[0] and "region_id" not in d.pops(ctx.doc)[0]
+    assert_valid(ctx)
+
+    # An unused calendar is a plain delete.
+    ctx = apply(apply(doc, "delete_region", region_id="reg_b").doc, "delete_calendar", calendar_id="cal_b")
+    assert removed(ctx) == {("calendar", "cal_b")}
+    assert_valid(ctx)
+
+
+def test_delete_region_follows_the_guided_delete(default_doc):
+    doc = with_calendars(default_doc)
+    error = refused(doc, "delete_region", region_id="reg_a")
+    assert error.reason == "references_remain"
+    assert reference_paths(error) == {
+        "world.vendor_agents[vendor_alpha].region_id", "world.pops[pop_main].region_id"}
+
+    ctx = apply(doc, "delete_region", region_id="reg_a", on_reference="remove_dependents")
+    assert removed(ctx) == {
+        ("region", "reg_a"), ("vendor_region", "vendor_alpha -> reg_a"), ("pop_region", "pop_main -> reg_a")}
+    assert "region_id" not in d.vendors(ctx.doc)[0]
+    assert_valid(ctx)
+
+    ctx = apply(doc, "delete_region", region_id="reg_a", on_reference="rebind", rebind_map={"*": "reg_b"})
+    assert d.vendors(ctx.doc)[0]["region_id"] == "reg_b" and d.pops(ctx.doc)[0]["region_id"] == "reg_b"
+    assert rebound_paths(ctx) == {
+        "world.vendor_agents[vendor_alpha].region_id", "world.pops[pop_main].region_id"}
+    assert_valid(ctx)
+    assert refused(doc, "delete_region", region_id="reg_a", on_reference="rebind",
+                   rebind_map={"*": "reg_nowhere"}).reason == "rebind_target_invalid"
+
+    # The last region and the last calendar leave no empty section behind.
+    ctx = registry.run_batch(doc, [
+        {"op": "delete_region", "args": {"region_id": "reg_a", "on_reference": "remove_dependents"}},
+        {"op": "delete_region", "args": {"region_id": "reg_b"}},
+        {"op": "delete_calendar", "args": {"calendar_id": "cal_a"}},
+        {"op": "delete_calendar", "args": {"calendar_id": "cal_b"}},
+    ])
+    assert "regions" not in ctx.doc and "calendars" not in ctx.doc
+    assert ctx.doc == {k: v for k, v in _strip_regions(doc).items()}
+    assert_valid(ctx)
+
+
+def _strip_regions(doc: dict[str, Any]) -> dict[str, Any]:
+    doc = copy.deepcopy(doc)
+    doc.pop("calendars"), doc.pop("regions")
+    d.vendors(doc)[0].pop("region_id"), d.pops(doc)[0].pop("region_id")
+    return doc
+
+
+# =================================================================== catalog
+
+
+MY_MODULES = ("rename_ops", "delete_ops")
+
+#: Spec 97 acceptance criterion 2: one run of every operation of these two
+#: families on the default config. `True`: it applies. A string: it is refused
+#: with that reason.
+DEFAULT_RUNS: dict[str, tuple[dict[str, Any], Any]] = {
+    "rename_vendor": ({"vendor_id": "vendor_alpha", "new_vendor_id": "vendor_one"}, True),
+    "rename_product": ({"product_id": "prod_prepaid_alpha", "new_product_id": "prod_one"}, True),
+    "rename_pop": ({"pop_id": "pop_main", "new_pop_id": "pop_one"}, True),
+    "rename_profile": ({"pipeline_profile_id": "prepaid_card_pipeline",
+                        "new_pipeline_profile_id": "issuer_pipeline"}, True),
+    "rename_fee": ({"pipeline_profile_id": "scheme_access_pipeline", "fee_id": "fee_scheme_access",
+                    "new_fee_id": "fee_scheme"}, True),
+    "rename_demand": ({"pipeline_profile_id": "scheme_access_pipeline",
+                       "settlement_demand_id": "sd_scheme_purchase_clearing",
+                       "new_settlement_demand_id": "sd_scheme_purchases"}, True),
+    "rename_ledger": ({"pipeline_profile_id": "scheme_access_pipeline",
+                       "ledger_ref": "scheme_fee_receivable", "new_ledger_ref": "scheme_receivable"}, True),
+    "rename_container": ({"pipeline_profile_id": "scheme_access_pipeline",
+                          "container_ref": "scheme_settlement_container",
+                          "new_container_ref": "scheme_vault"}, True),
+    # The default world authors no calendar and no region.
+    "delete_calendar": ({"calendar_id": "cal_a"}, "not_found"),
+    "delete_region": ({"region_id": "reg_a"}, "not_found"),
+    "delete_vendor": ({"vendor_id": "vendor_beta"}, "references_remain"),
+    "delete_product": ({"product_id": "prod_prepaid_beta"}, "references_remain"),
+    "delete_pop": ({"pop_id": "pop_main"}, "references_remain"),
+    "delete_profile": ({"pipeline_profile_id": "acquiring_pipeline"}, "references_remain"),
+    "delete_intent": ({"pipeline_profile_id": "prepaid_card_pipeline", "intent_id": "Onboard"},
+                      "references_remain"),
+    "delete_ledger": ({"pipeline_profile_id": "prepaid_card_pipeline", "ledger_ref": "customer_funds"},
+                      "references_remain"),
+    "delete_container": ({"pipeline_profile_id": "funding_rail_pipeline",
+                          "container_ref": "rail_settlement_container"}, "references_remain"),
+    "delete_fee": ({"pipeline_profile_id": "funding_rail_pipeline", "fee_id": "fee_funding_rail_load"},
+                   "references_remain"),
+    "delete_settlement_demand": ({"pipeline_profile_id": "scheme_access_pipeline",
+                                  "settlement_demand_id": "sd_scheme_refund_clearing"}, True),
+    "delete_fee_sequence": ({"pipeline_profile_id": "processor_services_pipeline",
+                             "sequence_id": "processor_fee_sequence"}, "references_remain"),
+    "delete_settlement_demand_sequence": ({"pipeline_profile_id": "scheme_access_pipeline",
+                                           "sequence_id": "scheme_settlement_demand_sequence"}, True),
+}
+
+
+def _my_specs() -> list[registry.OperationSpec]:
+    return [s for s in registry.all_specs() if s.handler.__module__.rsplit(".", 1)[-1] in MY_MODULES]
+
+
+def test_every_operation_of_the_two_families_has_a_run_on_the_default_config():
+    assert {s.name for s in _my_specs()} == set(DEFAULT_RUNS)
+
+
+@pytest.mark.parametrize("name", sorted(DEFAULT_RUNS))
+def test_operation_runs_on_the_default_config(default_doc, name):
+    """Spec 97 acceptance criterion 2 for the rename and delete operations."""
+    args, expected = DEFAULT_RUNS[name]
+    if expected is True:
+        ctx = apply(default_doc, name, **args)
+        assert ctx.doc != default_doc
+        assert_valid(ctx)
+    else:
+        error = refused(default_doc, name, **args)
+        assert error.reason == expected
+        assert error.message and error.operation == name
+
+
+@pytest.mark.parametrize("name", sorted(n for n in DEFAULT_RUNS if n.startswith("delete_")))
+def test_every_delete_that_is_refused_can_be_settled_on_the_default_config(default_doc, name):
+    """Every delete of the default world that is refused for its references
+    is applied by `remove_dependents` or by `cascade`, and lists what it
+    removes, the entity itself first."""
+    args, expected = DEFAULT_RUNS[name]
+    if expected != "references_remain" or name == "delete_product":
+        return  # nothing to settle; a last product is refused whatever the path
+    for mode in ("remove_dependents", "cascade"):
+        ctx = apply(default_doc, name, **args, on_reference=mode)
+        assert len(ctx.removed) >= 2
+        assert ctx.removed[0]["operation"] == name
+        assert ctx.removed[0]["why"] == f"deleted by {name}"
+
+
+def test_catalog_declares_the_operations(default_doc):
+    by_name = {entry["name"]: entry for entry in registry.catalog()}
+    for spec in _my_specs():
+        entry = by_name[spec.name]
+        assert entry["summary"]
+        assert entry["group"] == ("rename" if spec.name.startswith("rename_") else spec.group)
+        properties = entry["arguments"]["properties"]
+        assert all(p.get("description") for p in properties.values()), spec.name
+        assert entry["validation_codes"], spec.name
+        if spec.name.startswith("delete_"):
+            assert properties["on_reference"]["enum"] == ["refuse", "rebind", "remove_dependents", "cascade"]
+            assert properties["on_reference"]["default"] == "refuse"
+            assert "rebind_map" in properties
+            assert "on_reference" not in entry["arguments"]["required"]
+    groups = {s.name: s.group for s in _my_specs()}
+    assert groups["delete_calendar"] == groups["delete_region"] == "calendars_regions"
+    assert groups["delete_vendor"] == groups["delete_product"] == "vendors_products"
+    assert groups["delete_pop"] == "pops"
+    assert {groups[n] for n in groups if n.startswith("delete_") and n not in (
+        "delete_calendar", "delete_region", "delete_vendor", "delete_product", "delete_pop")} == {"pipeline"}
+
+
+def test_unknown_argument_is_refused_before_the_handler(default_doc):
+    assert refused(default_doc, "delete_pop", pop_id="pop_main", force=True).reason == "unknown_argument"
+    assert refused(default_doc, "rename_pop", pop_id="pop_main").reason == "missing_argument"

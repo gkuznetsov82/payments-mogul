@@ -1,0 +1,132 @@
+# World Builder
+
+World Builder is a local app, separate from the simulation. It loads a world config, validates it with the simulation loader, draws it, edits it through named operations, and exports a YAML the loader accepts. It does not run the simulation.
+
+Specs: `docs/spec/74-world-builder-config-designer.md` (viewer), `docs/spec/97-world-builder-editor.md` (editor), `docs/spec/101-world-builder-mcp.md` (MCP), `docs/spec/102-world-builder-learning-path.md` (brief).
+
+## Run the app
+
+From the Payments Mogul checkout:
+
+```text
+uvicorn engine.world_builder.service:app --port 8090
+```
+
+The UI is at `http://127.0.0.1:8090/`. The same process serves the viewer endpoints (`/validate`, `/normalize`, `/analyze`) and the editor session API (`/session/...`, `/drafts`, `/operations`).
+
+## Drafts
+
+**Save draft** writes the current document, valid or not, to a local draft file. A saved draft is not an export. Export is refused while the draft has a hard error.
+
+- Default directory: `~/.payments-mogul/world-builder/drafts/`
+- Another directory: set `PAYMENTS_MOGUL_WB_DRAFTS_DIR`
+
+The directory is outside the repository. When the process stops with unsaved changes, each such draft is written there as an autosave draft.
+
+## MCP server
+
+World Builder is an MCP server over stdio. An MCP host (Claude Code, Cursor, Claude Desktop, or another) launches it and its model calls the tools below. The server uses the standard library only.
+
+Launch command:
+
+```text
+python -m engine.world_builder.mcp
+```
+
+Stdout carries only MCP messages. Logs go to stderr. The process binds no port.
+
+### Host config
+
+Claude Code, Cursor, and Claude Desktop take this shape. The file differs by host.
+
+```json
+{
+  "mcpServers": {
+    "payments-mogul-world-builder": {
+      "command": "python",
+      "args": ["-m", "engine.world_builder.mcp"]
+    }
+  }
+}
+```
+
+Python must be able to import `engine`. Use one of these:
+
+- **Checkout as working directory.** The host starts the command in the Payments Mogul checkout. Add `"cwd": "/path/to/payments-mogul"` where the host config has that key, or start the host from the checkout.
+- **Installed module path.** The host starts the command anywhere, and the command finds the module by path. Add `"env": {"PYTHONPATH": "/path/to/payments-mogul"}`, or name the interpreter of an environment where the checkout is on the path, for example `"command": "/path/to/venv/bin/python"`.
+
+The resource `payments-mogul://brief` is read from `docs/spec/102-world-builder-learning-path.md` of the checkout the module is in.
+
+### Watch in the browser
+
+```text
+python -m engine.world_builder.mcp --with-ui [--port 8090]
+```
+
+`--with-ui` also serves the World Builder app from the same process, on `127.0.0.1` only. The default port is `8090`. The host and the browser then share sessions:
+
+- `open_session` with no source attaches to the draft the UI has open.
+- If the UI has no draft open, the session the host opens becomes the draft the UI shows.
+- A preview the host creates is listed in that session. The user confirms it in the UI.
+
+Without `--with-ui` the MCP process has its own sessions. It is not attached to a World Builder started separately. `open_session` says which case applies. Move a draft between two processes with `save_draft` and Reopen draft.
+
+### Tools
+
+| Tool | Changes | Arguments |
+|---|---|---|
+| `open_session` | opens a session | one of `yaml_text`, `template`, `draft_id`, or none; optional `label` |
+| `get_world_summary` | nothing | `session_id` |
+| `get_entity` | nothing | `session_id`, `kind`, `id`, optional `profile_id` |
+| `list_diagnostics` | nothing | `session_id` |
+| `list_operations` | nothing | `session_id`, optional `group`, `names`, `detail` |
+| `explain_diagnostic` | nothing | `session_id`, `code` |
+| `preview_operations` | nothing | `session_id`, `operations` (a list of `{op, args}`) |
+| `apply_preview` | the draft, after confirm | `session_id`, `preview_id`, `confirm` or `confirm_token` |
+| `save_draft` | a local draft file | `session_id`, optional `label` |
+| `list_drafts` | nothing | none |
+
+Every result is JSON. It includes `session_id`, and a preview includes `preview_id`. A refusal has `isError: true`, a `reason`, and a `message`.
+
+`list_operations` with only `session_id` returns an index of names and argument names. Give `group` or `names` for the argument schemas. The whole catalog is the resource `payments-mogul://operations`.
+
+No tool writes YAML. The fee-document tools of chapter `99` are not in this delivery.
+
+### Confirmation
+
+A change is always a preview first. `preview_operations` does not change the draft.
+
+`apply_preview` is refused unless one of these holds:
+
+- `confirm` is the boolean `true`. The model sets it only after the user confirmed that preview. Configure the host to ask the user before this tool runs.
+- `confirm_token` is the token the editor UI issued for that preview.
+
+Any other value is refused with reason `confirmation_required`. A stale preview is refused; preview again.
+
+### Resources
+
+| URI | Content |
+|---|---|
+| `payments-mogul://brief` | The text of `docs/spec/102-world-builder-learning-path.md` |
+| `payments-mogul://operations` | The operation catalog of the open session, or the blank catalog when no session is open |
+| `payments-mogul://session/{session_id}/summary` | The same summary `get_world_summary` returns |
+
+### Prompts
+
+| Prompt | Purpose |
+|---|---|
+| `design_world` | Start from the brief, read the summary, propose operations, wait for confirm |
+| `add_party` | Create one kit party and name any missing money facts. Argument: `kind` |
+| `fee_from_document` | The local fee-document workflow of chapter `99`. Its tools arrive with a later delivery |
+
+No resource or prompt contains a rate or a file from a local vault.
+
+### Check a host
+
+`tests/test_world_builder_mcp.py` drives the server with raw JSON-RPC and with the official MCP Python SDK client. `tools/wb_mcp_node_host_check.mjs` drives it with the official TypeScript SDK client. That SDK is not a dependency of this repository. Install it in a scratch directory and run the script from there:
+
+```text
+mkdir /tmp/wb-mcp-host && cd /tmp/wb-mcp-host
+npm init -y && npm install @modelcontextprotocol/sdk
+node /path/to/payments-mogul/tools/wb_mcp_node_host_check.mjs
+```

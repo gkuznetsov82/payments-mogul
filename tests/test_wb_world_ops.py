@@ -1,0 +1,1358 @@
+"""World Builder editor: calendars, regions, vendors and products (handoff 98,
+spec 97 §Calendars and regions, §Vendors and products).
+
+Every operation of `engine/world_builder/editor/operations/world_ops.py` is run
+on `configs/prototype_v3_runtime_example.yaml` (spec 97 acceptance criterion 2):
+it applies, and where the edit is meant to keep the world valid the loader
+accepts the result, or it is refused with a named reason. The table
+`EXAMPLE_RUNS` is that record; the tests below it cover each rule.
+"""
+
+from __future__ import annotations
+
+import copy
+import re
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from engine.world_builder.editor import document as d
+from engine.world_builder.editor import registry
+from engine.world_builder.editor.errors import OperationError
+from engine.world_builder.editor.templates import BLANK_V3
+from engine.world_builder.validation import validate_yaml_string
+
+ROOT = Path(__file__).resolve().parents[1]
+
+CALENDAR_REGION_OPS = (
+    "create_calendar", "update_calendar", "create_region", "update_region",
+    "set_vendor_region", "set_pop_region",
+)
+VENDOR_PRODUCT_OPS = (
+    "create_vendor", "update_vendor", "clone_vendor", "create_product", "update_product",
+    "clone_product", "bind_pipeline_profile", "set_role_binding", "clear_role_binding",
+    "set_default_product_role", "set_container_opening", "clear_container_opening",
+    "set_product_claim", "clear_product_claim", "set_settlement_claim_ref", "set_fee_claim_ref",
+    "set_deposit_opening", "clear_deposit_opening",
+)
+ALL_OPS = CALENDAR_REGION_OPS + VENDOR_PRODUCT_OPS
+
+
+def _load(relative: str) -> dict[str, Any]:
+    return d.parse_yaml((ROOT / relative).read_text(encoding="utf-8"))
+
+
+@pytest.fixture()
+def example() -> dict[str, Any]:
+    return _load("configs/prototype_v3_runtime_example.yaml")
+
+
+@pytest.fixture()
+def fixture_world() -> dict[str, Any]:
+    return _load("tests/fixtures/v3_pipeline_full.yaml")
+
+
+@pytest.fixture()
+def v0_world() -> dict[str, Any]:
+    return _load("configs/prototype_v0.yaml")
+
+
+@pytest.fixture()
+def blank() -> dict[str, Any]:
+    return d.parse_yaml(BLANK_V3)
+
+
+def run(doc: dict[str, Any], *ops: tuple[str, dict[str, Any]]) -> registry.OpContext:
+    return registry.run_batch(doc, [{"op": name, "args": args} for name, args in ops])
+
+
+def refused(doc: dict[str, Any], *ops: tuple[str, dict[str, Any]]) -> OperationError:
+    before = copy.deepcopy(doc)
+    with pytest.raises(OperationError) as caught:
+        run(doc, *ops)
+    assert doc == before, "a refused batch must leave the document unchanged"
+    return caught.value
+
+
+def report(ctx: registry.OpContext):
+    return validate_yaml_string(d.dump_yaml(ctx.doc))
+
+
+def assert_valid(ctx: registry.OpContext) -> None:
+    result = report(ctx)
+    assert result.valid, [(e.code, e.message) for e in result.errors]
+
+
+def error_codes(ctx: registry.OpContext) -> list[str]:
+    result = report(ctx)
+    assert not result.valid
+    return [e.code for e in result.errors]
+
+
+def product(ctx_or_doc: Any, product_id: str) -> dict[str, Any]:
+    doc = ctx_or_doc.doc if isinstance(ctx_or_doc, registry.OpContext) else ctx_or_doc
+    return d.require_product(doc, product_id)[1]
+
+
+def roles(ctx: registry.OpContext, product_id: str) -> dict[str, Any]:
+    return d.entity_roles(product(ctx, product_id))
+
+
+def facts(ctx: registry.OpContext, amount: str) -> list[dict[str, Any]]:
+    return [f for f in ctx.money_facts if f["amount"] == amount]
+
+
+def note_kinds(ctx: registry.OpContext) -> list[str]:
+    return [n["kind"] for n in ctx.notes]
+
+
+# Ids of the shipped example world. A test may use the ids of the world it loads.
+ALPHA, ALPHA_CARD = "vendor_alpha", "prod_prepaid_alpha"
+BANK, BANK_DEPOSITS = "vendor_proto_bank", "prod_proto_bank_deposits"
+ACQUIRER, ACQUIRING = "vendor_acquirer_row", "prod_acquiring"
+SCHEME, SCHEME_ACCESS = "vendor_scheme", "prod_scheme_access"
+MERCHANTS, CARD_CHANNEL = "vendor_merchants_row", "prod_card_acceptance"
+POP = "pop_main"
+
+SINK_PRODUCT = {
+    "product_id": "prod_acquiring_two", "product_label": "Second Acquiring",
+    "product_class": "SinkProduct", "pipeline_profile_id": "acquiring_pipeline",
+    "entity_roles": {"self_agent": {"agent_id": "vendor_acquirer_two"},
+                     "self_product": {"product_id": "prod_acquiring_two"}},
+    "default_product_role": "self_product",
+}
+CHANNEL_PRODUCT = {
+    "vendor_id": MERCHANTS, "product_id": "prod_card_acceptance_two", "product_label": "Second Channel",
+    "product_class": "SinkChannelProduct",
+    "accepted_instrument_classes": ["RetailPayment-Card-Prepaid"], "message_pattern": "single_message",
+    "served_needs": [{"geography": "domestic", "category": "grocery", "presence": "in_person"}],
+    "coding_table": {"default": {"mcc": "5999", "threeds_rate": 0.1}},
+    "pipeline_profile_id": "card_acceptance_pipeline",
+    "entity_roles": {"self_agent": {"agent_id": MERCHANTS},
+                     "self_product": {"product_id": "prod_card_acceptance_two"},
+                     "acquirer_product": {"product_id": ACQUIRING}},
+    "default_product_role": "self_product",
+}
+ISSUER_PRODUCT = {
+    "product_id": "prod_prepaid_gamma", "product_label": "Gamma Prepaid Card",
+    "product_class": "RetailPayment-Card-Prepaid",
+    "onboarding_friction": {"min": 0.1, "max": 0.2}, "transaction_friction": {"min": 0.0, "max": 0.1},
+    "balance_container_ref": "customer_funds_container", "pipeline_profile_id": "prepaid_card_pipeline",
+    "entity_roles": {
+        "product_role": {"product_id": "prod_prepaid_gamma"},
+        "self_agent": {"agent_id": "vendor_gamma"},
+        "scheme_access_product": {"product_id": SCHEME_ACCESS},
+        "processor_services_product": {"product_id": "prod_processor_services"},
+        "funding_rail_product": {"product_id": "prod_bank_transfer"},
+        "correspondent_product": {"product_id": BANK_DEPOSITS},
+        "cardholder_counterparty": {"agent_id": "vendor_gamma"},
+    },
+    "default_product_role": "product_role",
+    "value_container_balances": [{"container_ref": "customer_funds_cash_container", "opening_amount": 250.0}],
+    "claims": [{"claim_ref": "settlement", "custodian_role": "correspondent_product"},
+               {"claim_ref": "fees", "custodian_role": "correspondent_product"}],
+    "settlement_claim_ref": {"custodian_role": "correspondent_product", "claim_ref": "settlement"},
+    "fee_claim_ref": {"custodian_role": "correspondent_product", "claim_ref": "fees"},
+}
+
+
+# ------------------------------------------------- criterion 2: every operation
+#
+# One run of each operation on the shipped example world. `outcome` is "valid"
+# (applied, and the loader accepts the proposed document), a loader code
+# (applied; the edit leaves that hard error for the author, as a draft may),
+# or "refused:<reason>".
+
+# The example world ships no calendar and no region; the runs that need one
+# create it in the same batch.
+_REGION_SETUP: list[tuple[str, dict[str, Any]]] = [
+    ("create_calendar", {"calendar_id": "cal_main", "weekend_profile": "fri_sat"}),
+    ("create_region", {"region_id": "region_main", "calendar_id": "cal_main"}),
+]
+
+EXAMPLE_RUNS: dict[str, tuple[list[tuple[str, dict[str, Any]]], str]] = {
+    "create_calendar": ([("create_calendar", {"calendar_id": "cal_main", "weekend_profile": "fri_sat"})], "valid"),
+    "update_calendar": (_REGION_SETUP[:1] + [
+        ("update_calendar", {"calendar_id": "cal_main", "weekend_profile": "sat_sun",
+                             "non_working_overrides": ["2026-01-01"]})], "valid"),
+    "create_region": (_REGION_SETUP, "valid"),
+    "update_region": (_REGION_SETUP + [("update_region", {"region_id": "region_main", "label": "Main"})], "valid"),
+    "set_vendor_region": (_REGION_SETUP + [
+        ("set_vendor_region", {"vendor_id": ALPHA, "region_id": "region_main"})], "valid"),
+    "set_pop_region": (_REGION_SETUP + [("set_pop_region", {"pop_id": POP, "region_id": "region_main"})], "valid"),
+    "create_vendor": ([("create_vendor", {"vendor_id": "vendor_acquirer_two", "vendor_label": "Second Acquirer",
+                                          "product": SINK_PRODUCT})], "valid"),
+    "update_vendor": ([("update_vendor", {"vendor_id": ALPHA, "vendor_label": "Alpha", "operational": False})],
+                      "valid"),
+    "clone_vendor": ([("clone_vendor", {"vendor_id": ALPHA, "new_vendor_id": "vendor_gamma",
+                                        "product_id_map": {ALPHA_CARD: "prod_prepaid_gamma"}})], "valid"),
+    "create_product": ([("create_product", CHANNEL_PRODUCT)], "valid"),
+    "update_product": ([("update_product", {"product_id": ALPHA_CARD, "product_label": "Alpha Card",
+                                            "onboarding_friction": {"min": 0.0, "max": 0.5}})], "valid"),
+    "clone_product": ([("clone_product", {"product_id": ACQUIRING, "new_product_id": "prod_acquiring_two"})],
+                      "valid"),
+    "bind_pipeline_profile": ([("bind_pipeline_profile", {"product_id": ACQUIRING,
+                                                          "pipeline_profile_id": "processor_services_pipeline"})],
+                              "valid"),
+    "set_role_binding": ([("set_role_binding", {"product_id": ACQUIRING, "role": "scheme_partner",
+                                                "selector": {"agent_id": SCHEME, "product_id": SCHEME_ACCESS}})],
+                         "valid"),
+    "clear_role_binding": ([("clear_role_binding", {"product_id": ALPHA_CARD, "role": "funding_rail_product"})],
+                           "E_FUNDING_RAIL_UNBOUND"),
+    "set_default_product_role": ([("set_default_product_role", {"product_id": ALPHA_CARD,
+                                                                "default_product_role": "self_agent"})], "valid"),
+    "set_container_opening": ([("set_container_opening", {"product_id": SCHEME_ACCESS,
+                                                          "container_ref": "scheme_settlement_container",
+                                                          "opening_amount": 500.0})], "valid"),
+    "clear_container_opening": ([("clear_container_opening", {"product_id": ALPHA_CARD,
+                                                              "container_ref": "customer_funds_cash_container"})],
+                                "valid"),
+    "set_product_claim": ([("set_product_claim", {"product_id": ALPHA_CARD, "claim_ref": "reserve",
+                                                  "custodian_role": "correspondent_product"})], "valid"),
+    "clear_product_claim": ([("clear_product_claim", {"product_id": ALPHA_CARD, "claim_ref": "settlement",
+                                                      "custodian_role": "correspondent_product"})],
+                            "refused:references_remain"),
+    "set_settlement_claim_ref": ([("set_settlement_claim_ref", {"product_id": ALPHA_CARD,
+                                                                "custodian_role": "correspondent_product",
+                                                                "claim_ref": "missing_claim"})],
+                                 "refused:missing_companion"),
+    "set_fee_claim_ref": ([("set_fee_claim_ref", {"product_id": ALPHA_CARD,
+                                                  "custodian_role": "correspondent_product",
+                                                  "claim_ref": "settlement"})], "valid"),
+    "set_deposit_opening": ([("set_deposit_opening", {"product_id": BANK_DEPOSITS, "holder_id": ALPHA_CARD,
+                                                      "claim_ref": "fees", "opening_amount": 14000.0})],
+                            "valid"),
+    "clear_deposit_opening": ([("clear_deposit_opening", {"product_id": BANK_DEPOSITS, "holder_id": ALPHA_CARD,
+                                                          "claim_ref": "fees"})], "valid"),
+}
+
+
+def test_example_runs_cover_every_operation_of_the_family():
+    assert set(EXAMPLE_RUNS) == set(ALL_OPS)
+    assert len(ALL_OPS) == 24
+
+
+@pytest.mark.parametrize("name", ALL_OPS)
+def test_every_operation_previews_or_is_refused_on_the_example_world(example, name):
+    batch, outcome = EXAMPLE_RUNS[name]
+    assert any(op == name for op, _ in batch)
+    if outcome.startswith("refused:"):
+        assert refused(example, *batch).reason == outcome.split(":", 1)[1]
+        return
+    before = copy.deepcopy(example)
+    ctx = run(example, *batch)
+    assert example == before, "a preview works on a copy"
+    assert ctx.doc != before
+    if outcome == "valid":
+        assert_valid(ctx)
+    else:
+        assert error_codes(ctx) == [outcome]
+
+
+# --------------------------------------------------------------------- catalog
+
+
+def test_catalog_declares_the_family():
+    by_name = {entry["name"]: entry for entry in registry.catalog()}
+    for name in ALL_OPS:
+        entry = by_name[name]
+        assert entry["group"] == ("calendars_regions" if name in CALENDAR_REGION_OPS else "vendors_products")
+        assert entry["summary"].strip()
+        assert not entry["kit"]
+        properties = entry["arguments"]["properties"]
+        assert properties, name
+        for argument, schema in properties.items():
+            assert schema.get("description"), f"{name}.{argument} has no description"
+    # The deletes and renames of these entities belong to other families.
+    mine = registry.get_spec("create_vendor").handler.__module__
+    for name in ("delete_calendar", "delete_region", "delete_vendor", "delete_product",
+                 "rename_vendor", "rename_product"):
+        spec = registry.get_spec(name)
+        assert spec is None or spec.handler.__module__ != mine
+
+
+def test_create_vendor_product_takes_the_arguments_of_create_product():
+    create_product = registry.get_spec("create_product").params
+    nested = registry.get_spec("create_vendor").params["product"]
+    assert set(nested["properties"]) == set(create_product) - {"vendor_id"}
+    for field in ("product_label", "product_class", "onboarding_friction", "transaction_friction",
+                  "pipeline_profile_id", "entity_roles", "default_product_role",
+                  "value_container_balances", "accepted_instrument_classes", "message_pattern",
+                  "capture_delay_days", "capture_rate", "balance_container_ref", "served_needs",
+                  "coding_table", "claims", "settlement_claim_ref", "fee_claim_ref",
+                  "deposit_opening_balances"):
+        assert field in create_product
+
+
+# --------------------------------------------------------- calendars and regions
+
+
+def test_calendar_region_and_bindings_in_one_batch(example):
+    ctx = run(
+        example,
+        ("create_calendar", {"calendar_id": "cal_gulf", "weekend_profile": "fri_sat",
+                             "holiday_source_policy": "local_only",
+                             "non_working_overrides": ["2026-01-01"]}),
+        ("create_region", {"region_id": "region_gulf", "calendar_id": "cal_gulf", "label": "Gulf"}),
+        ("set_vendor_region", {"vendor_id": ALPHA, "region_id": "region_gulf"}),
+        ("set_pop_region", {"pop_id": POP, "region_id": "region_gulf"}),
+        ("update_calendar", {"calendar_id": "cal_gulf", "non_working_overrides": ["2026-01-01", "2026-12-02"],
+                             "holiday_sources": {"nager_date": {"enabled": False, "country_code": "AE"}},
+                             "clear": ["holiday_source_policy"]}),
+        ("update_region", {"region_id": "region_gulf", "label": "Gulf region"}),
+    )
+    assert_valid(ctx)
+    assert ctx.doc["calendars"] == [{
+        "calendar_id": "cal_gulf", "weekend_profile": "fri_sat",
+        "non_working_overrides": ["2026-01-01", "2026-12-02"],
+        "holiday_sources": {"nager_date": {"enabled": False, "country_code": "AE"}},
+    }]
+    assert ctx.doc["regions"] == [{"region_id": "region_gulf", "calendar_id": "cal_gulf", "label": "Gulf region"}]
+    assert d.require_vendor(ctx.doc, ALPHA)["region_id"] == "region_gulf"
+    assert d.require_pop(ctx.doc, POP)["region_id"] == "region_gulf"
+    assert "calendars" not in example and "regions" not in example
+
+
+def test_calendar_refusals(example):
+    assert refused(example, ("create_calendar", {"calendar_id": "c"}),
+                   ("create_calendar", {"calendar_id": "c"})).reason == "id_in_use"
+    assert refused(example, ("update_calendar", {"calendar_id": "c", "weekend_profile": "sat_sun"})
+                   ).reason == "not_found"
+    err = refused(example, ("create_calendar", {"calendar_id": "c"}), ("update_calendar", {"calendar_id": "c"}))
+    assert (err.reason, err.index) == ("nothing_to_change", 1)
+    assert refused(example, ("create_calendar", {"calendar_id": "c", "weekend_profile": "sun_mon"})
+                   ).reason == "invalid_argument"
+    err = refused(example, ("create_calendar", {"calendar_id": "c"}),
+                  ("update_calendar", {"calendar_id": "c", "weekend_profile": "fri_sat",
+                                       "clear": ["weekend_profile"]}))
+    assert err.reason == "invalid_argument"
+
+
+def test_a_value_the_loader_rejects_is_written_and_reported(example):
+    ctx = run(example, ("create_calendar", {"calendar_id": "c", "non_working_overrides": ["2026-13-45"]}))
+    assert error_codes(ctx) == ["E_NON_WORKING_DATE_INVALID"]
+
+
+def test_region_needs_its_calendar_after_the_batch(example):
+    err = refused(example, ("create_region", {"region_id": "r", "calendar_id": "c"}))
+    assert err.reason == "not_found"
+    assert err.details["codes"] == ["E_CALENDAR_NOT_FOUND"]
+    assert err.details["companion"] == "create_calendar"
+    # The calendar may come later in the same batch.
+    ctx = run(example, ("create_region", {"region_id": "r", "calendar_id": "c"}),
+              ("create_calendar", {"calendar_id": "c"}))
+    assert_valid(ctx)
+    assert refused(ctx.doc, ("create_region", {"region_id": "r", "calendar_id": "c"})).reason == "id_in_use"
+    assert refused(ctx.doc, ("update_region", {"region_id": "r", "calendar_id": "other"})).reason == "not_found"
+    assert refused(ctx.doc, ("update_region", {"region_id": "r"})).reason == "nothing_to_change"
+    assert refused(ctx.doc, ("update_region", {"region_id": "zz", "label": "x"})).reason == "not_found"
+    labelled = run(ctx.doc, ("update_region", {"region_id": "r", "label": "North"}))
+    cleared = run(labelled.doc, ("update_region", {"region_id": "r", "clear": ["label"]}))
+    assert cleared.doc["regions"] == [{"region_id": "r", "calendar_id": "c"}]
+
+
+def test_region_on_a_vendor_and_a_pop(example):
+    err = refused(example, ("set_vendor_region", {"vendor_id": ALPHA, "region_id": "r"}))
+    assert (err.reason, err.details["codes"]) == ("not_found", ["E_REGION_NOT_FOUND"])
+    err = refused(example, ("set_pop_region", {"pop_id": POP, "region_id": "r"}))
+    assert (err.reason, err.details["codes"]) == ("not_found", ["E_REGION_NOT_FOUND"])
+    assert refused(example, ("set_vendor_region", {"vendor_id": "ghost", "region_id": "r"})).reason == "not_found"
+    assert refused(example, ("set_pop_region", {"pop_id": "ghost", "region_id": "r"})).reason == "not_found"
+    assert refused(example, ("set_vendor_region", {"vendor_id": ALPHA})).reason == "nothing_to_change"
+    assert refused(example, ("set_vendor_region", {"vendor_id": ALPHA, "clear": True})).reason == "nothing_to_change"
+    assert refused(example, ("set_pop_region", {"pop_id": POP, "clear": True})).reason == "nothing_to_change"
+    assert refused(example, ("set_pop_region", {"pop_id": POP, "region_id": "r", "clear": True})
+                   ).reason == "invalid_argument"
+    with_region = run(
+        example, ("create_calendar", {"calendar_id": "c"}),
+        ("create_region", {"region_id": "r", "calendar_id": "c"}),
+        ("set_vendor_region", {"vendor_id": ALPHA, "region_id": "r"}),
+        ("set_pop_region", {"pop_id": POP, "region_id": "r"}))
+    assert_valid(with_region)
+    cleared = run(with_region.doc, ("set_vendor_region", {"vendor_id": ALPHA, "clear": True}),
+                  ("set_pop_region", {"pop_id": POP, "clear": True}))
+    assert_valid(cleared)
+    assert "region_id" not in d.require_vendor(cleared.doc, ALPHA)
+    assert "region_id" not in d.require_pop(cleared.doc, POP)
+
+
+# --------------------------------------------------------------------- vendors
+
+
+def test_create_vendor_on_the_blank_skeleton(blank):
+    """Criterion 1: on the blank skeleton a vendor can be previewed. The
+    skeleton has a pipeline section and no profile, so the first product is of
+    a class that needs none, or names a profile the batch also holds."""
+    ctx = run(blank, ("create_vendor", {
+        "vendor_id": "vendor_one", "vendor_label": "One",
+        "product": {"product_id": "prod_one", "product_label": "Card",
+                    "product_class": "RetailPayment-Card-Prepaid"}}))
+    assert ctx.doc["world"]["vendor_agents"] == [{
+        "vendor_id": "vendor_one", "vendor_label": "One", "operational": True,
+        "products": [{"product_id": "prod_one", "product_label": "Card",
+                      "product_class": "RetailPayment-Card-Prepaid"}]}]
+    assert blank["world"]["vendor_agents"] == []
+    # A draft may be invalid: the world still has no Pop.
+    assert "E_WORLD_MISSING_POP" in error_codes(ctx)
+
+    generic = {"vendor_id": "vendor_two", "vendor_label": "Two",
+               "product": {"product_id": "prod_two", "product_label": "Generic",
+                           "product_class": "GenericProduct"}}
+    err = refused(blank, ("create_vendor", generic))
+    assert err.reason == "missing_required_field"
+    assert err.details["missing"] == ["pipeline_profile_id"]
+    assert err.details["companion"] == "create_profile"
+
+    generic["product"]["pipeline_profile_id"] = "plain_profile"
+    err = refused(blank, ("create_vendor", generic))
+    assert (err.reason, err.details["codes"]) == ("not_found", ["E_PIPELINE_PROFILE_NOT_FOUND"])
+    with_profile = copy.deepcopy(blank)
+    with_profile["pipeline"]["pipeline_profiles"].append({"pipeline_profile_id": "plain_profile"})
+    ctx = run(with_profile, ("create_vendor", generic))
+    assert product(ctx, "prod_two")["pipeline_profile_id"] == "plain_profile"
+
+
+def test_a_world_without_a_pipeline_needs_no_profile(v0_world):
+    vendor_id = v0_world["world"]["vendor_agents"][0]["vendor_id"]
+    ctx = run(v0_world, ("create_product", {"vendor_id": vendor_id, "product_id": "prod_plain",
+                                            "product_label": "Plain", "product_class": "GenericProduct"}),
+              ("create_vendor", {"vendor_id": "vendor_sink", "vendor_label": "Sink", "operational": False,
+                                 "product": {"product_id": "prod_sink", "product_label": "Sink",
+                                             "product_class": "SinkProduct"}}))
+    assert_valid(ctx)
+    assert d.require_vendor(ctx.doc, "vendor_sink")["operational"] is False
+
+
+def test_create_vendor_refusals(example):
+    args = {"vendor_id": "vendor_acquirer_two", "vendor_label": "Second Acquirer", "product": SINK_PRODUCT}
+    assert refused(example, ("create_vendor", {**args, "vendor_id": ALPHA})).reason == "id_in_use"
+    err = refused(example, ("create_vendor", {**args, "vendor_id": d.mal_id(example)}))
+    assert (err.reason, err.details["codes"]) == ("id_in_use", ["E_MAL_ID_INVALID"])
+    taken = {**SINK_PRODUCT, "product_id": ACQUIRING}
+    assert refused(example, ("create_vendor", {**args, "product": taken})).reason == "id_in_use"
+    assert refused(example, ("create_vendor", {"vendor_id": "v", "vendor_label": "V"})).reason == "missing_argument"
+    err = refused(example, ("create_vendor", {**args, "product": {**SINK_PRODUCT, "daily_load": 1}}))
+    assert err.reason == "unknown_argument"
+    err = refused(example, ("create_vendor", {**args, "product": {**SINK_PRODUCT, "vendor_id": ALPHA}}))
+    assert err.reason == "unknown_argument"
+    err = refused(example, ("create_vendor", {**args, "product": {"product_id": "p", "product_label": "P"}}))
+    assert err.reason == "invalid_argument"
+    err = refused(example, ("create_vendor", {**args, "region_id": "nowhere"}))
+    assert (err.reason, err.details["codes"]) == ("not_found", ["E_REGION_NOT_FOUND"])
+
+
+def test_update_vendor(example):
+    ctx = run(example, ("create_calendar", {"calendar_id": "c"}),
+              ("create_region", {"region_id": "r", "calendar_id": "c"}),
+              ("update_vendor", {"vendor_id": ALPHA, "vendor_label": "Alpha Bank", "operational": False,
+                                 "region_id": "r"}))
+    assert_valid(ctx)
+    vendor = d.require_vendor(ctx.doc, ALPHA)
+    assert (vendor["vendor_label"], vendor["operational"], vendor["region_id"]) == ("Alpha Bank", False, "r")
+    cleared = run(ctx.doc, ("update_vendor", {"vendor_id": ALPHA, "clear": ["region_id"]}))
+    assert "region_id" not in d.require_vendor(cleared.doc, ALPHA)
+    assert refused(example, ("update_vendor", {"vendor_id": ALPHA})).reason == "nothing_to_change"
+    assert refused(example, ("update_vendor", {"vendor_id": "ghost", "vendor_label": "x"})).reason == "not_found"
+    assert refused(example, ("update_vendor", {"vendor_id": ALPHA, "region_id": "nowhere"})).reason == "not_found"
+    assert refused(example, ("update_vendor", {"vendor_id": ALPHA, "vendor_id_new": "x"})).reason == "unknown_argument"
+
+
+def test_clone_vendor_rewrites_bindings_to_the_copies(example):
+    ctx = run(example, ("clone_vendor", {
+        "vendor_id": ALPHA, "new_vendor_id": "vendor_gamma", "new_vendor_label": "Vendor Gamma",
+        "product_id_map": {ALPHA_CARD: "prod_prepaid_gamma"}}))
+    assert_valid(ctx)
+    clone = d.require_vendor(ctx.doc, "vendor_gamma")
+    assert clone["vendor_label"] == "Vendor Gamma"
+    assert [p["product_id"] for p in clone["products"]] == ["prod_prepaid_gamma"]
+    bound = roles(ctx, "prod_prepaid_gamma")
+    # Bindings that pointed at the source vendor or its product point at the copies.
+    assert bound["product_role"] == {"product_id": "prod_prepaid_gamma"}
+    assert bound["self_agent"] == {"agent_id": "vendor_gamma"}
+    assert bound["cardholder_counterparty"] == {"agent_id": "vendor_gamma"}
+    # Bindings that pointed outside the vendor stay pointed outside.
+    source_roles = roles(ctx, ALPHA_CARD)
+    for role in ("scheme_access_product", "processor_services_product", "funding_rail_product",
+                 "correspondent_product"):
+        assert bound[role] == source_roles[role]
+    # The source is untouched.
+    assert d.require_vendor(ctx.doc, ALPHA) == d.require_vendor(example, ALPHA)
+    # The copied opening is named; the claim openings that were not copied are noted.
+    [fact] = facts(ctx, "Issuer customer-funds cash")
+    assert fact["operation"] == "clone_vendor" and fact["product_id"] == "prod_prepaid_gamma"
+    assert "claim_openings_not_copied" in note_kinds(ctx)
+    assert not any(row["holder_id"] == "prod_prepaid_gamma"
+                   for row in product(ctx, BANK_DEPOSITS)["deposit_opening_balances"])
+
+
+def test_clone_vendor_of_a_custodian_keeps_rows_only_for_holders_copied_with_it(example):
+    ctx = run(example, ("clone_vendor", {"vendor_id": BANK, "new_vendor_id": "vendor_bank_two",
+                                         "product_id_map": {BANK_DEPOSITS: "prod_bank_two"}}))
+    assert_valid(ctx)
+    copy_ = product(ctx, "prod_bank_two")
+    assert copy_["deposit_opening_balances"] == []
+    assert len(product(ctx, BANK_DEPOSITS)["deposit_opening_balances"]) == 5
+    assert "opening_rows_not_copied" in note_kinds(ctx)
+    [fact] = facts(ctx, "Custodian cash")
+    assert fact["opening_amount"]["amount"] == 21630000.0 and fact["opening_amount"]["at_least"] == 0
+
+    # A holder that lives in the same vendor is copied with its custodian, so
+    # its opening row follows it.
+    world = copy.deepcopy(example)
+    bank = d.require_vendor(world, BANK)
+    bank["products"].append({
+        "product_id": "prod_treasury", "product_label": "Treasury", "product_class": "GenericProduct",
+        "pipeline_profile_id": "acquiring_pipeline",
+        "pipeline_role_bindings": {"entity_roles": {"house_bank": {"agent_id": BANK, "product_id": BANK_DEPOSITS}}},
+        "claims": [{"claim_ref": "float", "custodian_role": "house_bank"}]})
+    bank["products"][0]["deposit_opening_balances"].append(
+        {"holder_id": "prod_treasury", "claim_ref": "float", "opening_amount": 7.0, "currency": "USD"})
+    ctx = run(world, ("clone_vendor", {
+        "vendor_id": BANK, "new_vendor_id": "vendor_bank_two",
+        "product_id_map": {BANK_DEPOSITS: "prod_bank_two", "prod_treasury": "prod_treasury_two"}}))
+    assert product(ctx, "prod_bank_two")["deposit_opening_balances"] == [
+        {"holder_id": "prod_treasury_two", "claim_ref": "float", "opening_amount": 7.0, "currency": "USD"}]
+    assert roles(ctx, "prod_treasury_two")["house_bank"] == {
+        "agent_id": "vendor_bank_two", "product_id": "prod_bank_two"}
+    [fact] = facts(ctx, "Product claim")
+    assert fact["holder_id"] == "prod_treasury_two" and fact["opening_amount"]["amount"] == 7.0
+
+
+def test_clone_vendor_refusals(example):
+    base = {"vendor_id": ALPHA, "new_vendor_id": "vendor_gamma", "product_id_map": {ALPHA_CARD: "prod_gamma"}}
+    assert refused(example, ("clone_vendor", {**base, "vendor_id": "ghost"})).reason == "not_found"
+    assert refused(example, ("clone_vendor", {**base, "new_vendor_id": BANK})).reason == "id_in_use"
+    err = refused(example, ("clone_vendor", {**base, "product_id_map": {}}))
+    assert (err.reason, err.details["missing"]) == ("missing_argument", [f"product_id_map.{ALPHA_CARD}"])
+    err = refused(example, ("clone_vendor", {**base, "product_id_map": {ALPHA_CARD: "p", ACQUIRING: "q"}}))
+    assert err.reason == "invalid_argument"
+    assert refused(example, ("clone_vendor", {**base, "product_id_map": {ALPHA_CARD: ACQUIRING}})
+                   ).reason == "id_in_use"
+    assert refused(example, ("clone_vendor", {**base, "product_id_map": {ALPHA_CARD: ""}})
+                   ).reason == "invalid_argument"
+
+
+# -------------------------------------------------------------------- products
+
+
+def test_create_channel_product(example):
+    ctx = run(example, ("create_product", CHANNEL_PRODUCT))
+    assert_valid(ctx)
+    created = product(ctx, "prod_card_acceptance_two")
+    assert list(created)[:3] == ["product_id", "product_label", "product_class"]
+    assert created["message_pattern"] == "single_message"
+    assert created["pipeline_role_bindings"]["default_product_role"] == "self_product"
+    assert d.find_product(ctx.doc, "prod_card_acceptance_two", MERCHANTS) is not None
+
+
+def test_channel_class_rules_name_what_is_missing(example):
+    bare = {"vendor_id": MERCHANTS, "product_id": "prod_x", "product_label": "X",
+            "product_class": "SinkChannelProduct", "message_pattern": "dual_message"}
+    err = refused(example, ("create_product", bare))
+    assert err.reason == "missing_required_field"
+    assert err.details["missing"] == [
+        "accepted_instrument_classes", "served_needs", "coding_table", "capture_delay_days"]
+    assert err.details["product_class"] == "SinkChannelProduct"
+    assert set(err.details["codes"]) == {
+        "E_CHANNEL_ACCEPTANCE_INVALID", "E_CHANNEL_NEEDS_INVALID", "E_CHANNEL_CAPTURE_PARAM_INVALID"}
+    err = refused(example, ("create_product", {**CHANNEL_PRODUCT, "message_pattern": None}))
+    assert err.details["missing"] == ["message_pattern"]
+    err = refused(example, ("create_product", {**CHANNEL_PRODUCT,
+                                               "coding_table": {"grocery": {"mcc": "5411", "threeds_rate": 0}}}))
+    assert err.details["missing"] == ["coding_table.default"]
+    # An empty served_needs list is a channel that serves no need; the loader accepts it.
+    assert_valid(run(example, ("create_product", {**CHANNEL_PRODUCT, "served_needs": []})))
+
+
+def test_keys_of_another_class_are_refused(example):
+    sink = {"vendor_id": ACQUIRER, "product_id": "prod_x", "product_label": "X", "product_class": "SinkProduct",
+            "pipeline_profile_id": "acquiring_pipeline"}
+    for key, value in (("accepted_instrument_classes", ["GenericProduct"]), ("message_pattern", "single_message"),
+                       ("capture_delay_days", 1), ("capture_rate", 0.5), ("served_needs", []),
+                       ("coding_table", {"default": {"mcc": "5999", "threeds_rate": 0.0}})):
+        err = refused(example, ("create_product", {**sink, key: value}))
+        assert (err.reason, err.details["fields"]) == ("not_allowed", [key]), key
+    err = refused(example, ("create_product", {**sink, "deposit_opening_balances": []}))
+    assert (err.reason, err.details["codes"]) == ("not_allowed", ["E_DEPOSIT_OPENING_INVALID"])
+    err = refused(example, ("update_product", {"product_id": ACQUIRING, "message_pattern": "single_message"}))
+    assert (err.reason, err.details["codes"]) == ("not_allowed", ["E_CHANNEL_MESSAGE_PATTERN_INVALID"])
+    assert refused(example, ("create_product", {**sink, "product_class": "Wallet"})).reason == "invalid_argument"
+
+
+def test_a_class_that_needs_a_profile_is_refused_until_the_profile_exists(example):
+    for product_class in ("GenericProduct", "SinkProduct", "CustodianProduct"):
+        err = refused(example, ("create_product", {"vendor_id": SCHEME, "product_id": "prod_x",
+                                                   "product_label": "X", "product_class": product_class}))
+        assert err.reason == "missing_required_field", product_class
+        assert err.details["missing"] == ["pipeline_profile_id"]
+    err = refused(example, ("create_product", {"vendor_id": SCHEME, "product_id": "prod_x", "product_label": "X",
+                                               "product_class": "SinkProduct",
+                                               "pipeline_profile_id": "no_such_profile"}))
+    assert err.reason == "not_found"
+    assert err.details["codes"] == ["E_PIPELINE_PROFILE_NOT_FOUND"]
+    assert err.details["companion"] == "create_profile"
+    assert refused(example, ("create_product", {"vendor_id": "ghost", "product_id": "prod_x", "product_label": "X",
+                                                "product_class": "SinkProduct"})).reason == "not_found"
+    assert refused(example, ("create_product", {"vendor_id": SCHEME, "product_id": ACQUIRING,
+                                                "product_label": "X", "product_class": "SinkProduct"})
+                   ).reason == "id_in_use"
+
+
+def test_custodian_class_rules(example):
+    custodian = {"product_id": "prod_bank_two", "product_label": "Second Bank Deposits",
+                 "product_class": "CustodianProduct", "pipeline_profile_id": "custodian_deposit_pipeline",
+                 "entity_roles": {"product_role": {"product_id": "prod_bank_two"},
+                                  "self_agent": {"agent_id": "vendor_bank_two"}},
+                 "default_product_role": "product_role",
+                 "value_container_balances": [{"container_ref": "custodian_cash_container",
+                                               "opening_amount": 1000.0, "currency": "USD"}]}
+    vendor = {"vendor_id": "vendor_bank_two", "vendor_label": "Second Bank"}
+    ctx = run(example, ("create_vendor", {**vendor, "product": custodian}))
+    assert_valid(ctx)
+    [fact] = facts(ctx, "Custodian cash")
+    assert fact["operation"] == "create_vendor"
+    assert fact["holder"] == "product 'prod_bank_two' of vendor 'vendor_bank_two'"
+    assert fact["opening_amount"] == {"amount": 1000.0, "currency": "USD", "at_least": 0}
+    assert "custodian_cash_container" in fact["payment_source"]
+    assert "E_CUSTODIAN_CASH_SHORT" in fact["runtime_resolution"]
+
+    # A profile with no deposit container and no cash container is named as what is missing.
+    bad = {**custodian, "pipeline_profile_id": "acquiring_pipeline", "value_container_balances": None}
+    err = refused(example, ("create_vendor", {**vendor, "product": bad}))
+    assert err.reason == "missing_required_field"
+    assert err.details["missing"] == [
+        "pipeline_profile.value_container_construction[deposit container]",
+        "pipeline_profile.value_container_construction[cash container]"]
+    assert err.details["companion"] == "add_container"
+    assert set(err.details["codes"]) == {"E_CUSTODIAN_DEPOSIT_CONTAINER_INVALID", "E_CUSTODIAN_CASH_MISSING"}
+
+
+def test_a_new_custodian_may_open_claim_rows_for_holders_that_declare_them(example):
+    custodian = {"product_id": "prod_bank_two", "product_label": "Second Bank Deposits",
+                 "product_class": "CustodianProduct", "pipeline_profile_id": "custodian_deposit_pipeline",
+                 "entity_roles": {"product_role": {"product_id": "prod_bank_two"},
+                                  "self_agent": {"agent_id": "vendor_bank_two"}},
+                 "default_product_role": "product_role",
+                 "value_container_balances": [{"container_ref": "custodian_cash_container", "opening_amount": 10.0}],
+                 "deposit_opening_balances": [{"holder_id": ALPHA_CARD, "claim_ref": "reserve",
+                                               "opening_amount": 5.0}]}
+    create = ("create_vendor", {"vendor_id": "vendor_bank_two", "vendor_label": "Second Bank",
+                                "product": custodian})
+    err = refused(example, create)
+    assert (err.reason, err.operation) == ("missing_companion", "create_vendor")
+    assert err.details["companion"] == "set_product_claim"
+    ctx = run(
+        example, create,
+        ("set_role_binding", {"product_id": ALPHA_CARD, "role": "second_bank",
+                              "selector": {"product_id": "prod_bank_two"}}),
+        ("set_product_claim", {"product_id": ALPHA_CARD, "claim_ref": "reserve", "custodian_role": "second_bank"}),
+    )
+    assert_valid(ctx)
+    assert product(ctx, "prod_bank_two")["deposit_opening_balances"] == [
+        {"holder_id": ALPHA_CARD, "claim_ref": "reserve", "opening_amount": 5.0, "currency": "USD"}]
+    assert sorted(f["amount"] for f in ctx.money_facts) == ["Custodian cash", "Product claim"]
+    [cash] = facts(ctx, "Custodian cash")
+    assert cash["opening_amount"] == {"amount": 10.0, "currency": "USD", "at_least": 5.0}
+    assert ctx.notes == []
+
+
+def test_a_balance_container_needs_its_rail_correspondent_and_claims(example):
+    vendor = {"vendor_id": "vendor_gamma", "vendor_label": "Vendor Gamma"}
+    bare = {k: v for k, v in ISSUER_PRODUCT.items()
+            if k not in ("claims", "settlement_claim_ref", "fee_claim_ref")}
+    bare["entity_roles"] = {k: v for k, v in ISSUER_PRODUCT["entity_roles"].items()
+                            if k not in ("funding_rail_product", "correspondent_product")}
+    err = refused(example, ("create_vendor", {**vendor, "product": bare}))
+    assert err.reason == "missing_required_field"
+    assert err.details["missing"] == [
+        "pipeline_role_bindings.entity_roles.funding_rail_product",
+        "pipeline_role_bindings.entity_roles.correspondent_product",
+        "claims", "settlement_claim_ref", "fee_claim_ref"]
+    assert {"E_FUNDING_RAIL_UNBOUND", "E_CORRESPONDENT_UNBOUND"} <= set(err.details["codes"])
+
+    # The companions may come from other operations of the same batch, in any order.
+    ctx = run(
+        example,
+        ("create_vendor", {**vendor, "product": bare}),
+        ("set_settlement_claim_ref", {"product_id": "prod_prepaid_gamma",
+                                      "custodian_role": "correspondent_product", "claim_ref": "settlement"}),
+        ("set_fee_claim_ref", {"product_id": "prod_prepaid_gamma",
+                               "custodian_role": "correspondent_product", "claim_ref": "fees"}),
+        ("set_product_claim", {"product_id": "prod_prepaid_gamma", "claim_ref": "settlement",
+                               "custodian_role": "correspondent_product"}),
+        ("set_product_claim", {"product_id": "prod_prepaid_gamma", "claim_ref": "fees",
+                               "custodian_role": "correspondent_product"}),
+        ("set_role_binding", {"product_id": "prod_prepaid_gamma", "role": "funding_rail_product",
+                              "selector": {"product_id": "prod_bank_transfer"}}),
+        ("set_role_binding", {"product_id": "prod_prepaid_gamma", "role": "correspondent_product",
+                              "selector": {"product_id": BANK_DEPOSITS}}),
+    )
+    assert_valid(ctx)
+
+
+def test_create_issuer_names_every_amount_it_writes(example):
+    ctx = run(
+        example,
+        ("create_vendor", {"vendor_id": "vendor_gamma", "vendor_label": "Vendor Gamma", "product": ISSUER_PRODUCT}),
+        ("set_deposit_opening", {"product_id": BANK_DEPOSITS, "holder_id": "prod_prepaid_gamma",
+                                 "claim_ref": "settlement", "opening_amount": 1000.0}),
+        ("set_deposit_opening", {"product_id": BANK_DEPOSITS, "holder_id": "prod_prepaid_gamma",
+                                 "claim_ref": "fees", "opening_amount": 500.0}),
+        ("set_container_opening", {"product_id": BANK_DEPOSITS, "container_ref": "custodian_cash_container",
+                                   "opening_amount": 21631500.0}),
+    )
+    assert_valid(ctx)
+    created = product(ctx, "prod_prepaid_gamma")
+    assert created["pipeline_role_bindings"]["value_container_balances"] == [
+        {"container_ref": "customer_funds_cash_container", "opening_amount": 250.0, "currency": "USD"}]
+    assert list(created) == [
+        "product_id", "product_label", "product_class", "onboarding_friction", "transaction_friction",
+        "balance_container_ref", "pipeline_profile_id", "pipeline_role_bindings", "claims",
+        "settlement_claim_ref", "fee_claim_ref"]
+
+    for fact in ctx.money_facts:
+        for key in ("amount", "profile_and_field", "holder", "opening_amount", "payment_source",
+                    "runtime_resolution", "operation"):
+            assert fact[key] not in (None, ""), (fact["amount"], key)
+    [cash] = facts(ctx, "Issuer customer-funds cash")
+    assert cash["operation"] == "create_vendor"
+    assert cash["holder"] == "product 'prod_prepaid_gamma' of vendor 'vendor_gamma'"
+    assert cash["opening_amount"] == {"amount": 250.0, "currency": "USD", "at_least": 0}
+    assert "prepaid_card_pipeline" in cash["profile_and_field"]
+    assert "E_OPENING_CASH_SHORT" in cash["runtime_resolution"]
+    [settlement] = facts(ctx, "Issuer settlement claim")
+    assert settlement["operation"] == "set_deposit_opening"
+    assert settlement["opening_amount"] == {"amount": 1000.0, "currency": "USD"}
+    assert settlement["holder"].startswith("product 'prod_prepaid_gamma' of vendor 'vendor_gamma'")
+    assert "correspondent cash" in settlement["payment_source"]
+    assert "custodian_cash_container" in settlement["payment_source"]
+    assert "deposit_container" in settlement["profile_and_field"]
+    [fee] = facts(ctx, "Issuer fee claim")
+    assert fee["opening_amount"]["amount"] == 500.0 and "fee payments" in fee["runtime_resolution"]
+    [bank_cash] = facts(ctx, "Custodian cash")
+    assert bank_cash["opening_amount"]["amount"] == 21631500.0
+    assert bank_cash["opening_amount"]["at_least"] == 21631500.0
+
+
+def test_claims_and_claim_refs_need_their_companions(example):
+    vendor = {"vendor_id": "vendor_gamma", "vendor_label": "Vendor Gamma"}
+    unmatched = {**ISSUER_PRODUCT,
+                 "fee_claim_ref": {"custodian_role": "correspondent_product", "claim_ref": "charges"}}
+    err = refused(example, ("create_vendor", {**vendor, "product": unmatched}))
+    assert err.reason == "missing_companion"
+    assert err.details["companion"] == "set_product_claim"
+    assert err.details["codes"] == ["E_CLAIM_REF_INVALID"]
+
+    unbound = {**ISSUER_PRODUCT,
+               "claims": ISSUER_PRODUCT["claims"] + [{"claim_ref": "float", "custodian_role": "house_bank"}]}
+    err = refused(example, ("create_vendor", {**vendor, "product": unbound}))
+    assert err.reason == "missing_companion"
+    assert (err.details["companion"], err.details["role"]) == ("set_role_binding", "house_bank")
+
+    twice = {**ISSUER_PRODUCT, "value_container_balances": ISSUER_PRODUCT["value_container_balances"] * 2}
+    assert refused(example, ("create_vendor", {**vendor, "product": twice})).reason == "invalid_argument"
+
+
+def test_update_product(example):
+    ctx = run(example, ("update_product", {
+        "product_id": ALPHA_CARD, "vendor_id": ALPHA, "product_label": "Alpha Card",
+        "onboarding_friction": {"min": 0.0, "max": 0.5}, "clear": ["transaction_friction"]}))
+    assert_valid(ctx)
+    updated = product(ctx, ALPHA_CARD)
+    assert updated["product_label"] == "Alpha Card"
+    assert updated["onboarding_friction"] == {"min": 0.0, "max": 0.5}
+    assert "transaction_friction" not in updated
+
+    single = run(example, ("update_product", {"product_id": CARD_CHANNEL, "message_pattern": "single_message",
+                                              "clear": ["capture_delay_days", "capture_rate"]}))
+    assert_valid(single)
+    assert product(single, CARD_CHANNEL)["message_pattern"] == "single_message"
+    # Left to the loader: capture keys on a single_message channel are not in the class table.
+    kept = run(example, ("update_product", {"product_id": CARD_CHANNEL, "message_pattern": "single_message"}))
+    assert error_codes(kept) == ["E_CHANNEL_CAPTURE_PARAM_INVALID"]
+    wider = run(example, ("update_product", {
+        "product_id": CARD_CHANNEL, "accepted_instrument_classes": ["RetailPayment-Card-Prepaid", "GenericProduct"],
+        "capture_delay_days": 2, "capture_rate": 0.9,
+        "served_needs": [{"geography": "overseas", "category": "travel", "presence": "e_com"}],
+        "coding_table": {"default": {"mcc": "4722", "threeds_rate": 0.5}}}))
+    assert_valid(wider)
+
+    assert refused(example, ("update_product", {"product_id": ALPHA_CARD})).reason == "nothing_to_change"
+    assert refused(example, ("update_product", {"product_id": "ghost", "product_label": "x"})).reason == "not_found"
+    assert refused(example, ("update_product", {"product_id": ALPHA_CARD, "vendor_id": BANK,
+                                                "product_label": "x"})).reason == "not_found"
+    assert refused(example, ("update_product", {"product_id": ALPHA_CARD, "product_class": "SinkProduct"})
+                   ).reason == "unknown_argument"
+    assert refused(example, ("update_product", {"product_id": ALPHA_CARD,
+                                                "onboarding_friction": {"min": 0.1}})).reason == "invalid_argument"
+
+
+def test_update_product_may_not_open_a_class_gap(example):
+    err = refused(example, ("update_product", {"product_id": CARD_CHANNEL, "clear": ["served_needs"]}))
+    assert (err.reason, err.details["missing"]) == ("missing_required_field", ["served_needs"])
+    err = refused(example, ("update_product", {"product_id": CARD_CHANNEL, "clear": ["capture_delay_days"]}))
+    assert err.details["missing"] == ["capture_delay_days"]
+
+    # A balance container on an instrument that lacks the rail, the correspondent and the claims.
+    world = copy.deepcopy(example)
+    card = product(world, ALPHA_CARD)
+    for key in ("balance_container_ref", "claims", "settlement_claim_ref", "fee_claim_ref"):
+        del card[key]
+    del card["pipeline_role_bindings"]["entity_roles"]["funding_rail_product"]
+    err = refused(world, ("update_product", {"product_id": ALPHA_CARD,
+                                             "balance_container_ref": "customer_funds_container"}))
+    assert err.reason == "missing_required_field"
+    assert err.details["missing"] == [
+        "pipeline_role_bindings.entity_roles.funding_rail_product", "claims", "settlement_claim_ref",
+        "fee_claim_ref"]
+
+    # A gap the product already had does not block an unrelated repair step.
+    broken = copy.deepcopy(example)
+    del product(broken, CARD_CHANNEL)["coding_table"]
+    ctx = run(broken, ("update_product", {"product_id": CARD_CHANNEL, "product_label": "Cards"}))
+    assert error_codes(ctx) == ["E_CHANNEL_NEEDS_INVALID"]
+    repaired = run(ctx.doc, ("update_product", {
+        "product_id": CARD_CHANNEL, "coding_table": {"default": {"mcc": "5999", "threeds_rate": 0.2}}}))
+    assert_valid(repaired)
+
+
+def test_update_product_clears_a_stray_deposit_key_only_off_a_custodian(example):
+    err = refused(example, ("update_product", {"product_id": BANK_DEPOSITS, "clear": ["deposit_opening_balances"]}))
+    assert err.reason == "not_allowed"
+    broken = copy.deepcopy(example)
+    product(broken, ACQUIRING)["deposit_opening_balances"] = []
+    assert validate_yaml_string(d.dump_yaml(broken)).errors[0].code == "E_DEPOSIT_OPENING_INVALID"
+    ctx = run(broken, ("update_product", {"product_id": ACQUIRING, "clear": ["deposit_opening_balances"]}))
+    assert_valid(ctx)
+
+
+def test_clone_product_on_the_same_vendor(example):
+    ctx = run(example, ("clone_product", {"product_id": ACQUIRING, "new_product_id": "prod_acquiring_two",
+                                          "new_product_label": "Second Acquiring"}))
+    assert_valid(ctx)
+    owner, clone = d.require_product(ctx.doc, "prod_acquiring_two")
+    assert owner["vendor_id"] == ACQUIRER and clone["product_label"] == "Second Acquiring"
+    assert roles(ctx, "prod_acquiring_two") == {
+        "self_agent": {"agent_id": ACQUIRER}, "self_product": {"product_id": "prod_acquiring_two"}}
+    assert roles(ctx, ACQUIRING)["self_product"] == {"product_id": ACQUIRING}
+    assert ctx.notes == []
+
+
+def test_clone_product_onto_another_vendor(example):
+    ctx = run(example, ("clone_product", {"product_id": ACQUIRING, "vendor_id": ACQUIRER,
+                                          "new_product_id": "prod_acquiring_two", "target_vendor_id": SCHEME}))
+    owner, _ = d.require_product(ctx.doc, "prod_acquiring_two")
+    assert owner["vendor_id"] == SCHEME
+    bound = roles(ctx, "prod_acquiring_two")
+    assert bound["self_product"] == {"product_id": "prod_acquiring_two"}
+    # A role that named the source vendor alone is not guessed at: it stays, and the preview says so.
+    assert bound["self_agent"] == {"agent_id": ACQUIRER}
+    [note] = [n for n in ctx.notes if n["kind"] == "role_names_source_vendor"]
+    assert note["roles"] == ["self_agent"] and note["operation"] == "clone_product"
+
+    # A selector that names the source product together with its vendor follows the copy.
+    world = copy.deepcopy(example)
+    d.entity_roles(product(world, ACQUIRING))["self_product"] = {"agent_id": ACQUIRER, "product_id": ACQUIRING}
+    ctx = run(world, ("clone_product", {"product_id": ACQUIRING, "new_product_id": "prod_acquiring_two",
+                                        "target_vendor_id": SCHEME}))
+    assert roles(ctx, "prod_acquiring_two")["self_product"] == {
+        "agent_id": SCHEME, "product_id": "prod_acquiring_two"}
+
+
+def test_clone_product_of_a_custodian_and_of_an_issuer(example):
+    ctx = run(example, ("clone_product", {"product_id": BANK_DEPOSITS, "new_product_id": "prod_bank_two"}))
+    assert_valid(ctx)
+    assert product(ctx, "prod_bank_two")["deposit_opening_balances"] == []
+    assert roles(ctx, "prod_bank_two")["product_role"] == {"product_id": "prod_bank_two"}
+    assert "opening_rows_not_copied" in note_kinds(ctx)
+    assert [f["product_id"] for f in facts(ctx, "Custodian cash")] == ["prod_bank_two"]
+
+    issuer = run(example, ("clone_product", {"product_id": ALPHA_CARD, "new_product_id": "prod_prepaid_alpha_two"}))
+    assert roles(issuer, "prod_prepaid_alpha_two")["product_role"] == {"product_id": "prod_prepaid_alpha_two"}
+    assert "claim_openings_not_copied" in note_kinds(issuer)
+    assert [f["product_id"] for f in facts(issuer, "Issuer customer-funds cash")] == ["prod_prepaid_alpha_two"]
+    # The vendor now owns two products; the loader asks each invoice side to name its product.
+    assert error_codes(issuer) == ["E_INVOICE_PARTY_PRODUCT_MISSING"]
+
+    assert refused(example, ("clone_product", {"product_id": "ghost", "new_product_id": "p"})).reason == "not_found"
+    assert refused(example, ("clone_product", {"product_id": ACQUIRING, "new_product_id": ALPHA_CARD})
+                   ).reason == "id_in_use"
+    assert refused(example, ("clone_product", {"product_id": ACQUIRING, "new_product_id": "p",
+                                               "target_vendor_id": "ghost"})).reason == "not_found"
+
+
+def test_bind_pipeline_profile(example):
+    ctx = run(example, ("bind_pipeline_profile", {"product_id": ACQUIRING, "vendor_id": ACQUIRER,
+                                                  "pipeline_profile_id": "processor_services_pipeline"}))
+    assert_valid(ctx)
+    assert product(ctx, ACQUIRING)["pipeline_profile_id"] == "processor_services_pipeline"
+    err = refused(example, ("bind_pipeline_profile", {"product_id": ACQUIRING, "pipeline_profile_id": "ghost"}))
+    assert (err.reason, err.details["codes"]) == ("not_found", ["E_PIPELINE_PROFILE_NOT_FOUND"])
+    assert refused(example, ("bind_pipeline_profile", {"product_id": ACQUIRING})).reason == "nothing_to_change"
+    assert refused(example, ("bind_pipeline_profile", {"product_id": ACQUIRING, "unbind": True,
+                                                       "pipeline_profile_id": "acquiring_pipeline"})
+                   ).reason == "invalid_argument"
+    assert refused(example, ("bind_pipeline_profile", {"product_id": "ghost", "unbind": True})).reason == "not_found"
+    # A class that needs a profile keeps one.
+    for product_id in (ACQUIRING, BANK_DEPOSITS):
+        err = refused(example, ("bind_pipeline_profile", {"product_id": product_id, "unbind": True}))
+        assert (err.reason, err.details["missing"]) == ("missing_required_field", ["pipeline_profile_id"])
+    # A class the table does not ask a profile of may lose it; the loader reports what then dangles.
+    ctx = run(example, ("bind_pipeline_profile", {"product_id": ALPHA_CARD, "unbind": True}))
+    assert "pipeline_profile_id" not in product(ctx, ALPHA_CARD)
+    assert error_codes(ctx) == ["E_BALANCE_CONTAINER_INVALID"]
+    # Rebinding a custodian to a profile without its containers is refused, naming them.
+    err = refused(example, ("bind_pipeline_profile", {"product_id": BANK_DEPOSITS,
+                                                      "pipeline_profile_id": "acquiring_pipeline"}))
+    assert err.reason == "missing_required_field" and err.details["companion"] == "add_container"
+
+
+def test_bind_pipeline_profile_in_a_world_without_a_pipeline(v0_world):
+    product_id = v0_world["world"]["vendor_agents"][0]["products"][0]["product_id"]
+    err = refused(v0_world, ("bind_pipeline_profile", {"product_id": product_id, "pipeline_profile_id": "p"}))
+    assert (err.reason, err.details["companion"]) == ("not_found", "create_pipeline")
+
+
+def test_set_role_binding(example):
+    ctx = run(
+        example,
+        ("set_role_binding", {"product_id": ACQUIRING, "role": "scheme_partner",
+                              "selector": {"agent_id": SCHEME, "product_id": SCHEME_ACCESS}}),
+        ("set_role_binding", {"product_id": ACQUIRING, "role": "scheme_agent", "selector": {"agent_id": SCHEME}}),
+        ("set_role_binding", {"product_id": ACQUIRING, "role": "scheme_product",
+                              "selector": {"product_id": SCHEME_ACCESS}}),
+        ("set_role_binding", {"product_id": ACQUIRING, "role": "house", "selector": {"local": True}}),
+        ("set_role_binding", {"product_id": ACQUIRING, "role": "self_product",
+                              "selector": {"agent_id": ACQUIRER, "product_id": ACQUIRING}}),
+    )
+    assert_valid(ctx)
+    assert roles(ctx, ACQUIRING) == {
+        "self_agent": {"agent_id": ACQUIRER},
+        "self_product": {"agent_id": ACQUIRER, "product_id": ACQUIRING},
+        "scheme_partner": {"agent_id": SCHEME, "product_id": SCHEME_ACCESS},
+        "scheme_agent": {"agent_id": SCHEME},
+        "scheme_product": {"product_id": SCHEME_ACCESS},
+        "house": {"local": True},
+    }
+    assert ctx.notes == []
+
+
+def test_set_role_binding_refusals(example):
+    base = {"product_id": ACQUIRING, "role": "partner"}
+    err = refused(example, ("set_role_binding", {**base, "role": "ctx.instrument", "selector": {"agent_id": SCHEME}}))
+    assert (err.reason, err.details["codes"]) == ("reserved_id", ["E_PIPELINE_ROLE_NAME_RESERVED"])
+    for selector in ({}, {"local": False}, {"local": True, "product_id": SCHEME_ACCESS},
+                     {"local": True, "agent_id": SCHEME}, {"agent_id": ""}, {"vendor_id": SCHEME}):
+        err = refused(example, ("set_role_binding", {**base, "selector": selector}))
+        assert err.reason == "invalid_argument", selector
+        assert err.details["codes"] == ["E_PIPELINE_ROLE_SELECTOR_INVALID"]
+    assert refused(example, ("set_role_binding", {**base, "selector": {"agent_id": 7}})).reason == "invalid_argument"
+    assert refused(example, ("set_role_binding", base)).reason == "missing_argument"
+    assert refused(example, ("set_role_binding", {**base, "product_id": "ghost",
+                                                  "selector": {"agent_id": SCHEME}})).reason == "not_found"
+    # The same rule holds for the roles of a new product.
+    err = refused(example, ("create_product", {**CHANNEL_PRODUCT, "entity_roles": {"ctx.pop": {"agent_id": SCHEME}}}))
+    assert err.reason == "reserved_id"
+    err = refused(example, ("create_product", {**CHANNEL_PRODUCT, "entity_roles": {"partner": {}}}))
+    assert err.reason == "invalid_argument"
+
+
+def test_a_role_that_names_a_missing_party_is_written_and_noted(example):
+    ctx = run(example, ("set_role_binding", {"product_id": ACQUIRING, "role": "partner",
+                                             "selector": {"agent_id": "vendor_ghost", "product_id": "prod_ghost"}}))
+    [note] = ctx.notes
+    assert (note["kind"], note["operation"], note["role"]) == ("role_target_missing", "set_role_binding", "partner")
+    assert roles(ctx, ACQUIRING)["partner"] == {"agent_id": "vendor_ghost", "product_id": "prod_ghost"}
+
+
+def test_clear_role_binding(example):
+    added = run(example, ("set_role_binding", {"product_id": ACQUIRING, "role": "partner",
+                                               "selector": {"agent_id": SCHEME}}))
+    ctx = run(added.doc, ("clear_role_binding", {"product_id": ACQUIRING, "role": "partner"}))
+    assert_valid(ctx)
+    assert roles(ctx, ACQUIRING) == roles(run(example, ("update_vendor", {"vendor_id": ALPHA, "vendor_label": "A"})),
+                                          ACQUIRING)
+    assert ctx.notes == []
+    assert refused(example, ("clear_role_binding", {"product_id": ACQUIRING, "role": "partner"})).reason == "not_found"
+    assert refused(example, ("clear_role_binding", {"product_id": "ghost", "role": "self_agent"})).reason == "not_found"
+    # Removing a role other fields still name is the author's call; the preview names them.
+    ctx = run(example, ("clear_role_binding", {"product_id": ALPHA_CARD, "role": "correspondent_product"}))
+    [note] = ctx.notes
+    assert note["kind"] == "role_still_named"
+    assert note["fields"] == [
+        "claims[settlement].custodian_role", "claims[fees].custodian_role",
+        "settlement_claim_ref.custodian_role", "fee_claim_ref.custodian_role",
+        "balance_container_ref (the role is required while it is set)"]
+    assert error_codes(ctx) == ["E_CORRESPONDENT_UNBOUND"]
+
+
+def test_set_default_product_role(example):
+    ctx = run(example, ("set_default_product_role", {"product_id": ALPHA_CARD, "default_product_role": "product_role"}))
+    assert_valid(ctx)
+    assert ctx.notes == []
+    cleared = run(example, ("set_default_product_role", {"product_id": ACQUIRING, "clear": True}))
+    assert "default_product_role" not in product(cleared, ACQUIRING)["pipeline_role_bindings"]
+    unbound = run(example, ("set_default_product_role", {"product_id": ACQUIRING, "default_product_role": "partner"}))
+    assert product(unbound, ACQUIRING)["pipeline_role_bindings"]["default_product_role"] == "partner"
+    assert note_kinds(unbound) == ["default_role_unbound"]
+    assert refused(example, ("set_default_product_role", {"product_id": ACQUIRING})).reason == "nothing_to_change"
+    assert refused(cleared.doc, ("set_default_product_role", {"product_id": ACQUIRING, "clear": True})
+                   ).reason == "nothing_to_change"
+    assert refused(example, ("set_default_product_role", {"product_id": ACQUIRING, "clear": True,
+                                                          "default_product_role": "x"})).reason == "invalid_argument"
+    assert refused(example, ("set_default_product_role", {"product_id": "ghost", "clear": True})).reason == "not_found"
+
+
+# -------------------------------------------------------------------- openings
+
+
+def test_set_container_opening_names_the_amount(example):
+    ctx = run(example, ("set_container_opening", {"product_id": SCHEME_ACCESS, "vendor_id": SCHEME,
+                                                  "container_ref": "scheme_settlement_container",
+                                                  "opening_amount": 500.0}))
+    assert_valid(ctx)
+    assert product(ctx, SCHEME_ACCESS)["pipeline_role_bindings"]["value_container_balances"] == [
+        {"container_ref": "scheme_settlement_container", "opening_amount": 500.0, "currency": "USD"}]
+    [fact] = ctx.money_facts
+    assert fact["amount"] == "Path-sink or rail vault"
+    assert fact["operation"] == "set_container_opening" and fact["from_kit"] is None
+    assert "scheme_access_pipeline" in fact["profile_and_field"]
+    assert "value_container_balances[container_ref=scheme_settlement_container].opening_amount" in fact["profile_and_field"]
+    assert fact["holder"] == f"product '{SCHEME_ACCESS}' of vendor '{SCHEME}'"
+    assert fact["opening_amount"] == {"amount": 500.0, "currency": "USD"}
+    assert "fee and settlement_demand payments" in fact["payment_source"]
+    assert "existing settlement rules" in fact["runtime_resolution"]
+
+    # An existing row is replaced, and keeps its currency.
+    ctx = run(example, ("set_container_opening", {"product_id": ALPHA_CARD,
+                                                  "container_ref": "customer_funds_cash_container",
+                                                  "opening_amount": 10.0}))
+    assert_valid(ctx)
+    assert product(ctx, ALPHA_CARD)["pipeline_role_bindings"]["value_container_balances"] == [
+        {"container_ref": "customer_funds_cash_container", "opening_amount": 10.0, "currency": "USD"}]
+    [fact] = ctx.money_facts
+    assert fact["amount"] == "Issuer customer-funds cash"
+    assert fact["payment_source"] == f"that cash container ('customer_funds_cash_container' of product '{ALPHA_CARD}')"
+
+    ctx = run(example, ("set_container_opening", {"product_id": BANK_DEPOSITS,
+                                                  "container_ref": "custodian_cash_container",
+                                                  "opening_amount": 30000000.0, "currency": "USD"}))
+    assert_valid(ctx)
+    [fact] = ctx.money_facts
+    assert fact["amount"] == "Custodian cash" and fact["opening_amount"]["at_least"] == 21630000.0
+
+
+def test_the_custodian_cash_container_is_found_by_its_policy_not_its_name(fixture_world):
+    ctx = run(fixture_world, ("set_container_opening", {"product_id": "prod_bank_deposits", "container_ref": "vault",
+                                                        "opening_amount": 10015000.0}))
+    assert_valid(ctx)
+    assert [f["amount"] for f in ctx.money_facts] == ["Custodian cash"]
+    err = refused(fixture_world, ("set_container_opening", {"product_id": "prod_bank_deposits",
+                                                            "container_ref": "accounts", "opening_amount": 1.0}))
+    assert err.reason == "not_allowed"
+
+
+def test_set_container_opening_refusals(example, v0_world):
+    base = {"product_id": ALPHA_CARD, "opening_amount": 10.0}
+    err = refused(example, ("set_container_opening", {**base, "container_ref": "customer_funds_container"}))
+    assert (err.reason, err.details["codes"]) == ("not_allowed", ["E_CONTEXT_CONTAINER_MISUSE"])
+    err = refused(example, ("set_container_opening", {**base, "container_ref": "no_such_container"}))
+    assert (err.reason, err.details["codes"]) == ("not_found", ["E_CONTAINER_REF_NOT_FOUND"])
+    assert err.details["companion"] == "add_container"
+    assert refused(example, ("set_container_opening", {**base, "product_id": "ghost", "container_ref": "c"})
+                   ).reason == "not_found"
+    assert refused(example, ("set_container_opening", {"product_id": ALPHA_CARD, "container_ref": "c"})
+                   ).reason == "missing_argument"
+    assert refused(example, ("set_container_opening", {**base, "container_ref": "c", "opening_amount": "ten"})
+                   ).reason == "invalid_argument"
+    # A product with no profile owns no container; a world with no money section has no default currency.
+    product_id = v0_world["world"]["vendor_agents"][0]["products"][0]["product_id"]
+    err = refused(v0_world, ("set_container_opening", {"product_id": product_id, "container_ref": "c",
+                                                       "opening_amount": 1.0}))
+    assert (err.reason, err.details["missing"]) == ("missing_money_fact", ["currency"])
+    err = refused(v0_world, ("set_container_opening", {"product_id": product_id, "container_ref": "c",
+                                                       "opening_amount": 1.0, "currency": "USD"}))
+    assert (err.reason, err.details["companion"]) == ("missing_companion", "bind_pipeline_profile")
+    # The loader, not the operation, judges the amount.
+    ctx = run(example, ("set_container_opening", {**base, "container_ref": "customer_funds_cash_container",
+                                                  "opening_amount": -1.0}))
+    assert error_codes(ctx) == ["E_OPENING_BALANCE_NEGATIVE_FOR_NON_SINK"]
+
+
+def test_clear_container_opening(example):
+    ctx = run(example, ("clear_container_opening", {"product_id": ALPHA_CARD,
+                                                    "container_ref": "customer_funds_cash_container"}))
+    assert_valid(ctx)
+    assert "value_container_balances" not in product(ctx, ALPHA_CARD)["pipeline_role_bindings"]
+    assert ctx.money_facts == []
+    assert refused(example, ("clear_container_opening", {"product_id": ACQUIRING, "container_ref": "c"})
+                   ).reason == "not_found"
+    assert refused(example, ("clear_container_opening", {"product_id": "ghost", "container_ref": "c"})
+                   ).reason == "not_found"
+    # Set and cleared in one batch: no row is left, so no amount is named and no check runs.
+    ctx = run(example, ("set_container_opening", {"product_id": ACQUIRING, "container_ref": "c", "opening_amount": 1.0}),
+              ("clear_container_opening", {"product_id": ACQUIRING, "container_ref": "c"}))
+    assert_valid(ctx)
+    assert ctx.money_facts == []
+
+
+# ---------------------------------------------------------------------- claims
+
+
+def test_set_product_claim(example):
+    ctx = run(example, ("set_product_claim", {"product_id": ALPHA_CARD, "claim_ref": "reserve",
+                                              "custodian_role": "correspondent_product"}))
+    assert_valid(ctx)
+    assert product(ctx, ALPHA_CARD)["claims"][-1] == {"claim_ref": "reserve", "custodian_role": "correspondent_product"}
+    assert refused(example, ("set_product_claim", {"product_id": ALPHA_CARD, "claim_ref": "fees",
+                                                   "custodian_role": "correspondent_product"})
+                   ).reason == "nothing_to_change"
+    err = refused(example, ("set_product_claim", {"product_id": ALPHA_CARD, "claim_ref": " ",
+                                                  "custodian_role": "correspondent_product"}))
+    assert (err.reason, err.details["codes"]) == ("invalid_argument", ["E_CLAIM_REF_INVALID"])
+    assert refused(example, ("set_product_claim", {"product_id": "ghost", "claim_ref": "a",
+                                                   "custodian_role": "b"})).reason == "not_found"
+    # The role a claim names must be bound once the batch is done.
+    claim = ("set_product_claim", {"product_id": ACQUIRING, "claim_ref": "float", "custodian_role": "house_bank"})
+    err = refused(example, claim)
+    assert (err.reason, err.details["companion"]) == ("missing_companion", "set_role_binding")
+    assert err.details["codes"] == ["E_CLAIM_CUSTODIAN_INVALID"]
+    ctx = run(example, claim, ("set_role_binding", {"product_id": ACQUIRING, "role": "house_bank",
+                                                    "selector": {"product_id": BANK_DEPOSITS}}))
+    assert_valid(ctx)
+    assert product(ctx, ACQUIRING)["claims"] == [{"claim_ref": "float", "custodian_role": "house_bank"}]
+
+
+def test_clear_product_claim_refuses_while_references_remain(example):
+    args = {"product_id": ALPHA_CARD, "claim_ref": "settlement", "custodian_role": "correspondent_product"}
+    err = refused(example, ("clear_product_claim", args))
+    assert err.reason == "references_remain"
+    assert [(r["kind"], r["path"]) for r in err.details["references"]] == [
+        ("settlement_claim_ref",
+         f"world.vendor_agents[{ALPHA}].products[{ALPHA_CARD}].settlement_claim_ref"),
+        ("deposit_opening",
+         f"world.vendor_agents[{BANK}].products[{BANK_DEPOSITS}].deposit_opening_balances[{ALPHA_CARD},settlement]"),
+    ]
+    ctx = run(example, ("clear_product_claim", {**args, "on_reference": "remove_dependents"}))
+    card = product(ctx, ALPHA_CARD)
+    assert card["claims"] == [{"claim_ref": "fees", "custodian_role": "correspondent_product"}]
+    assert "settlement_claim_ref" not in card and "fee_claim_ref" in card
+    assert not any(r["holder_id"] == ALPHA_CARD and r["claim_ref"] == "settlement"
+                   for r in product(ctx, BANK_DEPOSITS)["deposit_opening_balances"])
+    assert [(r["kind"], r["path"]) for r in ctx.removed] == [
+        (r["kind"], r["path"]) for r in err.details["references"]]
+    assert all(r["operation"] == "clear_product_claim" for r in ctx.removed)
+    # The profile still pays its settlement demands from that claim: the loader says so.
+    assert error_codes(ctx) == ["E_CLAIM_SOURCE_INVALID"]
+
+
+def test_clear_product_claim_without_references(example):
+    added = run(example, ("set_product_claim", {"product_id": ALPHA_CARD, "claim_ref": "reserve",
+                                                "custodian_role": "correspondent_product"}))
+    ctx = run(added.doc, ("clear_product_claim", {"product_id": ALPHA_CARD, "claim_ref": "reserve",
+                                                  "custodian_role": "correspondent_product"}))
+    assert_valid(ctx)
+    assert product(ctx, ALPHA_CARD)["claims"] == product(example, ALPHA_CARD)["claims"]
+    assert ctx.removed == []
+    assert refused(example, ("clear_product_claim", {"product_id": ALPHA_CARD, "claim_ref": "reserve",
+                                                     "custodian_role": "correspondent_product"})).reason == "not_found"
+    assert refused(example, ("clear_product_claim", {"product_id": ALPHA_CARD, "claim_ref": "fees",
+                                                     "custodian_role": "correspondent_product",
+                                                     "on_reference": "cascade"})).reason == "invalid_argument"
+    # The last claim of a product takes the key with it.
+    one = run(example, ("set_role_binding", {"product_id": ACQUIRING, "role": "house_bank",
+                                             "selector": {"product_id": BANK_DEPOSITS}}),
+              ("set_product_claim", {"product_id": ACQUIRING, "claim_ref": "float", "custodian_role": "house_bank"}))
+    gone = run(one.doc, ("clear_product_claim", {"product_id": ACQUIRING, "claim_ref": "float",
+                                                 "custodian_role": "house_bank"}))
+    assert "claims" not in product(gone, ACQUIRING)
+
+
+@pytest.mark.parametrize("op,key,other", [
+    ("set_settlement_claim_ref", "settlement_claim_ref", "fees"),
+    ("set_fee_claim_ref", "fee_claim_ref", "settlement"),
+])
+def test_claim_refs_match_a_claim_of_the_product(example, op, key, other):
+    ctx = run(example, (op, {"product_id": ALPHA_CARD, "custodian_role": "correspondent_product", "claim_ref": other}))
+    assert_valid(ctx)
+    assert product(ctx, ALPHA_CARD)[key] == {"custodian_role": "correspondent_product", "claim_ref": other}
+
+    missing = (op, {"product_id": ALPHA_CARD, "custodian_role": "correspondent_product", "claim_ref": "reserve"})
+    err = refused(example, missing)
+    assert (err.reason, err.operation, err.index) == ("missing_companion", op, 0)
+    assert err.details["companion"] == "set_product_claim"
+    assert err.details["codes"] == ["E_CLAIM_REF_INVALID"]
+    # The same batch may add the claim, before or after.
+    ctx = run(example, missing, ("set_product_claim", {"product_id": ALPHA_CARD, "claim_ref": "reserve",
+                                                       "custodian_role": "correspondent_product"}))
+    assert_valid(ctx)
+    assert product(ctx, ALPHA_CARD)[key]["claim_ref"] == "reserve"
+
+    cleared = run(example, (op, {"product_id": ALPHA_CARD, "clear": True}))
+    assert key not in product(cleared, ALPHA_CARD)
+    assert note_kinds(cleared) == ["claim_ref_required"]
+    assert refused(cleared.doc, (op, {"product_id": ALPHA_CARD, "clear": True})).reason == "nothing_to_change"
+    err = refused(example, (op, {"product_id": ALPHA_CARD, "claim_ref": "fees"}))
+    assert (err.reason, err.details["missing"]) == ("missing_argument", ["custodian_role"])
+    assert refused(example, (op, {"product_id": ALPHA_CARD, "clear": True, "claim_ref": "fees"})
+                   ).reason == "invalid_argument"
+    assert refused(example, (op, {"product_id": "ghost", "custodian_role": "a", "claim_ref": "b"})
+                   ).reason == "not_found"
+
+
+# ------------------------------------------------------------ deposit openings
+
+
+def test_set_deposit_opening_names_the_claim(example):
+    ctx = run(
+        example,
+        ("set_deposit_opening", {"product_id": BANK_DEPOSITS, "vendor_id": BANK, "holder_id": ALPHA_CARD,
+                                 "claim_ref": "fees", "opening_amount": 20000.0}),
+        ("set_container_opening", {"product_id": BANK_DEPOSITS, "container_ref": "custodian_cash_container",
+                                   "opening_amount": 21635000.0}),
+    )
+    assert_valid(ctx)
+    rows = product(ctx, BANK_DEPOSITS)["deposit_opening_balances"]
+    assert {"holder_id": ALPHA_CARD, "claim_ref": "fees", "opening_amount": 20000.0, "currency": "USD"} in rows
+    assert len(rows) == 5
+    [fee] = facts(ctx, "Issuer fee claim")
+    assert fee["operation"] == "set_deposit_opening"
+    assert fee["holder"] == f"product '{ALPHA_CARD}' of vendor '{ALPHA}', claim_ref 'fees'"
+    assert fee["opening_amount"] == {"amount": 20000.0, "currency": "USD"}
+    assert f"deposit_opening_balances[holder_id={ALPHA_CARD}, claim_ref=fees].opening_amount" in fee["profile_and_field"]
+    assert "fee_claim_ref" in fee["profile_and_field"]
+    [cash] = facts(ctx, "Custodian cash")
+    assert cash["opening_amount"]["at_least"] == 21635000.0
+
+    # Without more cash behind it the loader reports the shortfall; the row is still written.
+    short = run(example, ("set_deposit_opening", {"product_id": BANK_DEPOSITS, "holder_id": ALPHA_CARD,
+                                                  "claim_ref": "settlement", "opening_amount": 10000001.0}))
+    assert error_codes(short) == ["E_CUSTODIAN_CASH_SHORT"]
+    assert [f["amount"] for f in short.money_facts] == ["Issuer settlement claim"]
+
+
+def test_set_deposit_opening_for_a_pop(example):
+    ctx = run(example, ("set_deposit_opening", {"product_id": BANK_DEPOSITS, "holder_id": POP,
+                                                "claim_ref": "own_funds", "opening_amount": 1600000.0}))
+    assert_valid(ctx)
+    [fact] = ctx.money_facts
+    assert fact["amount"] == "Pop bank claim"
+    assert fact["holder"] == f"Pop '{POP}', claim_ref 'own_funds' (own_funds.claim_ref)"
+    # (1 - cash_share) x opening_amount x pop_count = 0.8 x 200 x 10000.
+    assert fact["opening_amount"] == {"amount": 1600000.0, "currency": "USD", "expected": pytest.approx(1600000.0)}
+    assert "custodian cash behind that row" in fact["payment_source"]
+    assert "claim first, then cash" in fact["runtime_resolution"]
+    wrong = run(example, ("set_deposit_opening", {"product_id": BANK_DEPOSITS, "holder_id": POP,
+                                                  "claim_ref": "own_funds", "opening_amount": 5.0}))
+    assert error_codes(wrong) == ["E_POP_CLAIM_OPENING_INVALID"]
+
+
+def test_set_deposit_opening_refusals(example, fixture_world):
+    base = {"product_id": BANK_DEPOSITS, "holder_id": ALPHA_CARD, "claim_ref": "fees", "opening_amount": 1.0}
+    err = refused(example, ("set_deposit_opening", {**base, "product_id": ALPHA_CARD}))
+    assert (err.reason, err.details["codes"]) == ("not_allowed", ["E_DEPOSIT_OPENING_INVALID"])
+    assert refused(example, ("set_deposit_opening", {**base, "product_id": "ghost"})).reason == "not_found"
+    assert refused(example, ("set_deposit_opening", {k: v for k, v in base.items() if k != "opening_amount"})
+                   ).reason == "missing_argument"
+    # The holder must declare the claim at this custodian once the batch is done.
+    err = refused(example, ("set_deposit_opening", {**base, "claim_ref": "reserve"}))
+    assert (err.reason, err.details["companion"]) == ("missing_companion", "set_product_claim")
+    assert err.details["codes"] == ["E_CLAIM_REF_INVALID"]
+    ctx = run(example, ("set_deposit_opening", {**base, "claim_ref": "reserve", "opening_amount": 0.0}),
+              ("set_product_claim", {"product_id": ALPHA_CARD, "claim_ref": "reserve",
+                                     "custodian_role": "correspondent_product"}))
+    assert_valid(ctx)
+    assert [f["amount"] for f in ctx.money_facts] == ["Product claim"]
+    err = refused(example, ("set_deposit_opening", {**base, "holder_id": "nobody"}))
+    assert (err.reason, err.details["kind"]) == ("not_found", "claim holder")
+    # A Pop that keeps cash only holds no claim at the bank of the fixture.
+    err = refused(fixture_world, ("set_deposit_opening", {"product_id": "prod_bank_deposits", "holder_id": "pop_main",
+                                                          "claim_ref": "own_funds", "opening_amount": 5.0}))
+    assert (err.reason, err.details["companion"]) == ("missing_companion", "bind_pop_custodian")
+
+
+def test_deposit_opening_needs_a_currency(example):
+    world = copy.deepcopy(example)
+    del world["money"]
+    for row in product(world, BANK_DEPOSITS)["deposit_opening_balances"]:
+        row.pop("currency")
+    err = refused(world, ("set_deposit_opening", {"product_id": BANK_DEPOSITS, "holder_id": ALPHA_CARD,
+                                                  "claim_ref": "fees", "opening_amount": 1.0}))
+    assert (err.reason, err.details["missing"]) == ("missing_money_fact", ["currency"])
+
+
+def test_clear_deposit_opening(example, fixture_world):
+    args = {"product_id": BANK_DEPOSITS, "holder_id": ALPHA_CARD, "claim_ref": "fees"}
+    ctx = run(example, ("clear_deposit_opening", args))
+    assert_valid(ctx)
+    assert len(product(ctx, BANK_DEPOSITS)["deposit_opening_balances"]) == 4
+    assert refused(ctx.doc, ("clear_deposit_opening", args)).reason == "not_found"
+    assert refused(example, ("clear_deposit_opening", {**args, "product_id": ACQUIRING})).reason == "not_found"
+    assert refused(example, ("clear_deposit_opening", {**args, "product_id": "ghost"})).reason == "not_found"
+    # A banked Pop's row is required by the loader; removing it is written and reported.
+    ctx = run(example, ("clear_deposit_opening", {"product_id": BANK_DEPOSITS, "holder_id": POP,
+                                                  "claim_ref": "own_funds"}))
+    assert error_codes(ctx) == ["E_POP_CLAIM_OPENING_INVALID"]
+    # A custodian keeps the key as a list when its last row goes.
+    ctx = run(fixture_world,
+              ("clear_deposit_opening", {"product_id": "prod_bank_deposits", "holder_id": "prod_prepaid_alpha",
+                                         "claim_ref": "settlement"}),
+              ("clear_deposit_opening", {"product_id": "prod_bank_deposits", "holder_id": "prod_prepaid_alpha",
+                                         "claim_ref": "fees"}))
+    assert_valid(ctx)
+    assert product(ctx, "prod_bank_deposits")["deposit_opening_balances"] == []
+    # On any other class the key itself is the error, so the last row takes it away.
+    broken = copy.deepcopy(example)
+    product(broken, ACQUIRING)["deposit_opening_balances"] = [
+        {"holder_id": "x", "claim_ref": "y", "opening_amount": 1.0, "currency": "USD"}]
+    ctx = run(broken, ("clear_deposit_opening", {"product_id": ACQUIRING, "holder_id": "x", "claim_ref": "y"}))
+    assert "deposit_opening_balances" not in product(ctx, ACQUIRING)
+    assert_valid(ctx)
+
+
+# ---------------------------------------------------------------------- batches
+
+
+def test_a_failed_operation_fails_the_whole_batch(example):
+    err = refused(
+        example,
+        ("update_vendor", {"vendor_id": ALPHA, "vendor_label": "Changed"}),
+        ("set_container_opening", {"product_id": SCHEME_ACCESS, "container_ref": "scheme_settlement_container",
+                                   "opening_amount": 5.0}),
+        ("clear_role_binding", {"product_id": ACQUIRING, "role": "no_such_role"}),
+    )
+    assert (err.reason, err.operation, err.index) == ("not_found", "clear_role_binding", 2)
+    assert d.require_vendor(example, ALPHA)["vendor_label"] == "Vendor Alpha"
+
+
+def test_a_check_after_the_batch_names_the_operation_that_asked_for_it(example):
+    err = refused(
+        example,
+        ("update_vendor", {"vendor_id": ALPHA, "vendor_label": "Changed"}),
+        ("set_container_opening", {"product_id": SCHEME_ACCESS, "container_ref": "no_such_container",
+                                   "opening_amount": 5.0}),
+        ("update_vendor", {"vendor_id": ALPHA, "operational": False}),
+    )
+    assert (err.reason, err.operation, err.index) == ("not_found", "set_container_opening", 1)
+
+
+def test_operations_do_not_carry_ids_of_a_shipped_world():
+    """No rule of the family names a party, a product or a container of a
+    shipped world (CLAUDE.md, no hardcoding of world behavior)."""
+    source = (ROOT / "engine/world_builder/editor/operations/world_ops.py").read_text(encoding="utf-8")
+    shipped: set[str] = set()
+    for relative in ("configs/prototype_v3_runtime_example.yaml", "tests/fixtures/v3_pipeline_full.yaml"):
+        world = _load(relative)
+        for vendor, item in d.iter_products(world):
+            shipped |= {vendor["vendor_id"], item["product_id"]}
+        shipped |= {pop["pop_id"] for pop in d.pops(world)}
+        for profile in d.profiles(world):
+            shipped.add(profile["pipeline_profile_id"])
+            shipped |= {c["container_ref"] for c in profile.get("value_container_construction", [])}
+            shipped |= {fee["fee_id"] for _, fee in d.iter_fees(profile)}
+    # `customer_funds_cash_container` is a contract token of chapter 40 and is
+    # imported from engine.config.models, never spelled in the module.
+    assert "customer_funds_cash_container" in shipped and "vault" in shipped
+    for name in sorted(shipped):
+        assert not re.search(rf"""["']{re.escape(name)}["']""", source), name

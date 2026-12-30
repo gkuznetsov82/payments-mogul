@@ -1,13 +1,37 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Edge, Node } from "@xyflow/react";
 
+import { AssistantPanel } from "./components/AssistantPanel";
+import { DeleteDialog } from "./components/DeleteDialog";
 import { DiagnosticsList } from "./components/DiagnosticsList";
 import { DetailsPane, type DetailsTarget } from "./components/DetailsPane";
+import { DirtyDialog } from "./components/DirtyDialog";
+import { DraftsDialog } from "./components/DraftsDialog";
 import { EdgeFilters } from "./components/EdgeFilters";
+import { EntityPanel } from "./components/EntityPanel";
+import { GraphActions } from "./components/GraphActions";
 import { GraphCanvas, type GraphCanvasHandle } from "./components/GraphCanvas";
+import { KitMenu } from "./components/KitMenu";
+import { Modal } from "./components/Modal";
+import { OperationForm } from "./components/OperationForm";
+import { OperationsMenu } from "./components/OperationsMenu";
 import { PipelineScopeControl } from "./components/PipelineScopeControl";
+import { PreviewDialog } from "./components/PreviewDialog";
 import { SectionNav } from "./components/SectionNav";
+import { useEditorSession, type ExportOutcome } from "./hooks/useEditorSession";
 import { api } from "./lib/api";
+import type { OpenSource } from "./lib/editorApi";
+import { downloadText, exportFileName, knownValuesByKey } from "./lib/editorFormat";
+import type {
+  Catalog,
+  CatalogEntry,
+  DirtyChoice,
+  DraftListing,
+  EditorMode,
+  OnReference,
+  OperationCall,
+  SaveResult,
+} from "./lib/editorTypes";
 import { elkLayoutGraph, layoutGraph, neighborhood } from "./lib/layout";
 import {
   diagnosticBelongsToSection,
@@ -64,6 +88,23 @@ function emptyState(): RunState {
   };
 }
 
+/** The template `New world` opens: the blank `v3_runtime` skeleton (spec 97 §Session API). */
+const BLANK_TEMPLATE = "blank_v3";
+
+/** The operation form that is open: a catalog entry and the values it starts from. */
+interface FormState {
+  entry: CatalogEntry;
+  initialValues: Record<string, unknown>;
+  /** Remounts the form when the same operation is opened again. */
+  nonce: number;
+}
+
+/** A dirty session was about to be closed: what for, and what to do once it is. */
+interface DirtyPrompt {
+  reason: string;
+  next: (() => void | Promise<void>) | null;
+}
+
 interface ManualOverrides {
   topology: Record<string, { x: number; y: number }>;
   // Per-scope overrides; keyed by scope (`__aggregate__` or profile_id).
@@ -111,6 +152,23 @@ export default function App() {
     new Set(["structural", "cross_pipeline"]),
   );
 
+  // ------------------------------------------------------------ editor state
+  // The editor session of spec 97. While one is open, the graph, the
+  // diagnostics, the VALID / INVALID badge and the YAML pane show what the
+  // service returned for the session; the page derives no validity itself.
+  const editor = useEditorSession();
+  const session = editor.session;
+  const [editorMode, setEditorMode] = useState<EditorMode>("inspect");
+  const [formState, setFormState] = useState<FormState | null>(null);
+  const [dirtyPrompt, setDirtyPrompt] = useState<DirtyPrompt | null>(null);
+  const [draftsState, setDraftsState] = useState<
+    { drafts: DraftListing[] | null; directory: string | null } | null
+  >(null);
+  const [exportOutcome, setExportOutcome] = useState<ExportOutcome | null>(null);
+  const [savedDraft, setSavedDraft] = useState<SaveResult | null>(null);
+  const [labelDraft, setLabelDraft] = useState<string>("");
+  const formNonceRef = useRef(0);
+
   const graphRef = useRef<GraphCanvasHandle>(null);
   // Mental-map continuity (spec 74 §Mental-map continuity): cache positions
   // by node id so unchanged nodes stay put across scope switches, filter
@@ -118,7 +176,11 @@ export default function App() {
   // for nodes the cache doesn't already cover. Manual drag updates the cache.
   const positionCacheRef = useRef<Record<string, { x: number; y: number }>>({});
 
-  const analysis = run.analysis;
+  // The viewer of spec 74 shows what Validate / Normalize / Analyze returned
+  // for the pasted text; an open session replaces that with its own reports.
+  const analysis = session ? session.analysis : run.analysis;
+  const validation = session ? session.validation : run.validation;
+  const effectiveYaml = session ? session.document.yaml_text : yamlText;
   const topologyNodes = analysis?.graph.nodes ?? [];
   const topologyEdges = analysis?.graph.edges ?? [];
   const pipelineViews = analysis?.pipeline_views ?? [];
@@ -338,6 +400,31 @@ export default function App() {
 
   const laidOut = elkOverlay ?? baseLayout;
 
+  // Fit the view when a draft is opened, and when an empty graph gets its
+  // first node. A confirmed edit otherwise leaves the viewport where it is
+  // (mental-map continuity).
+  const pendingFitRef = useRef(false);
+  const lastNodeCountRef = useRef(0);
+  const laidOutCount = laidOut.nodes.length;
+  useEffect(() => {
+    const grewFromEmpty = lastNodeCountRef.current === 0 && laidOutCount > 0;
+    lastNodeCountRef.current = laidOutCount;
+    if (!session || laidOutCount === 0) return;
+    if (!pendingFitRef.current && !grewFromEmpty) return;
+    pendingFitRef.current = false;
+    // Twice: once the nodes are measured, and once the ELK pass has landed.
+    const timers = [80, 600].map((ms) => setTimeout(() => graphRef.current?.fitView(), ms));
+    return () => timers.forEach(clearTimeout);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [laidOutCount, session?.session_id]);
+
+  // -------------------------------------------------- diagnostics source
+  // Live after every confirm, undo and redo: they are the session state's.
+  const allDiagnostics = useMemo(
+    () => collectDiagnostics(analysis, validation, Boolean(session)),
+    [analysis, validation, session],
+  );
+
   // -------------------------------------------------- counts for nav
   const sectionCounts = useMemo(() => {
     const counts: Record<string, { nodes: number; diagnostics: number }> = {};
@@ -347,8 +434,7 @@ export default function App() {
       counts[sec] = counts[sec] ?? { nodes: 0, diagnostics: 0 };
       counts[sec].nodes += 1;
     }
-    const allDiags = collectDiagnostics(run);
-    for (const d of allDiags) {
+    for (const d of allDiagnostics) {
       const sec = d.section;
       if (!sec) continue;
       counts[sec] = counts[sec] ?? { nodes: 0, diagnostics: 0 };
@@ -357,18 +443,17 @@ export default function App() {
     return counts as Partial<
       Record<Section, { nodes: number; diagnostics: number }>
     >;
-  }, [topologyNodes, run]);
+  }, [topologyNodes, allDiagnostics]);
 
   const totals = {
     nodes: topologyNodes.length,
-    diagnostics: collectDiagnostics(run).length,
+    diagnostics: allDiagnostics.length,
   };
 
   // -------------------------------------------------- diagnostics filtered
   const diagnostics = useMemo(() => {
-    const all = collectDiagnostics(run);
-    return all.filter((d) => diagnosticBelongsToSection(d, activeSection));
-  }, [run, activeSection]);
+    return allDiagnostics.filter((d) => diagnosticBelongsToSection(d, activeSection));
+  }, [allDiagnostics, activeSection]);
 
   // -------------------------------------------------- details target
   const detailsTarget: DetailsTarget = useMemo(() => {
@@ -575,6 +660,7 @@ export default function App() {
 
   // -------------------------------------------------- run handlers
   async function runOp(op: Mode) {
+    const yamlText = effectiveYaml;
     if (!yamlText.trim()) {
       setRun((r) => ({ ...r, serverError: "No YAML to send" }));
       return;
@@ -604,7 +690,191 @@ export default function App() {
     const file = e.target.files?.[0];
     if (!file) return;
     const text = await file.text();
-    setYamlText(text);
+    // Loading a file opens it as a draft (spec 97 §Document model). The text
+    // also stays in the YAML pane, so the viewer flow of spec 74 works on it
+    // whether or not the session opens.
+    await closeSessionThen(`Loading ${file.name} replaces it.`, async () => {
+      setYamlText(text);
+      await openSource({ yaml_text: text, label: file.name }, text);
+    });
+  }
+
+  // -------------------------------------------------- editor session handlers
+  function resetGraphState() {
+    setSelectedNodeId(null);
+    setSelectedEdgeId(null);
+    setFocusedNodeId(null);
+    setFocusedEdgeId(null);
+    setFocusedDiagIndex(null);
+    setNoTargetFallback(null);
+    setActiveSection(null);
+    setPipelineScope(PIPELINE_SCOPE_AGGREGATE);
+    setExpandedProfiles(new Set());
+    setOverrides({ topology: {}, pipeline: {} });
+    positionCacheRef.current = {};
+    setLayoutNonce((n) => n + 1);
+  }
+
+  /** Open a draft. A session that is already open must be closed first
+   *  (`closeSessionThen`), so nothing is discarded without asking. */
+  async function openSource(source: OpenSource, fallbackText?: string) {
+    const state = await editor.open(source);
+    if (state) {
+      pendingFitRef.current = true;
+      resetGraphState();
+      setYamlText(state.document.yaml_text);
+    } else if (fallbackText !== undefined) {
+      setYamlText(fallbackText);
+    }
+    return state;
+  }
+
+  /** Close the open session, asking save / discard / cancel while it is dirty,
+   *  then run `next`. With no session `next` runs at once. */
+  async function closeSessionThen(reason: string, next: DirtyPrompt["next"]) {
+    const open = editor.session;
+    if (!open) {
+      await next?.();
+      return;
+    }
+    const outcome = await editor.close();
+    if (outcome.needsChoice) {
+      setDirtyPrompt({ reason, next });
+      return;
+    }
+    if (outcome.closed) {
+      afterSessionClosed(open.document.yaml_text);
+      await next?.();
+    }
+  }
+
+  function afterSessionClosed(lastText: string) {
+    // The text stays in the YAML pane, so the viewer can still work on it.
+    setYamlText(lastText);
+    setFormState(null);
+    setExportOutcome(null);
+    setSavedDraft(null);
+  }
+
+  async function handleDirtyChoice(choice: DirtyChoice) {
+    const prompt = dirtyPrompt;
+    const open = editor.session;
+    if (choice === "cancel" || !open) {
+      // Cancel leaves the session open and drops what was about to happen.
+      setDirtyPrompt(null);
+      return;
+    }
+    const outcome = await editor.close(choice);
+    if (!outcome.closed) return;
+    setDirtyPrompt(null);
+    afterSessionClosed(open.document.yaml_text);
+    await prompt?.next?.();
+  }
+
+  function handleNewWorld() {
+    void closeSessionThen("A new world replaces it.", async () => {
+      await openSource({ template: BLANK_TEMPLATE });
+    });
+  }
+
+  function handleOpenTemplate(template: string) {
+    if (!template) return;
+    void closeSessionThen(`Opening ${template} replaces it.`, async () => {
+      await openSource({ template });
+    });
+  }
+
+  function handleOpenText() {
+    const text = yamlText;
+    if (session || !text.trim()) return;
+    void openSource({ yaml_text: text });
+  }
+
+  async function handleSaveDraft() {
+    if (!session) return;
+    const label = labelDraft.trim();
+    const saved = await editor.saveDraft(label && label !== session.label ? label : undefined);
+    setSavedDraft(saved);
+    setExportOutcome(null);
+  }
+
+  async function handleReopenDraft() {
+    setDraftsState({ drafts: null, directory: null });
+    const listing = await editor.listDrafts();
+    setDraftsState(
+      listing ? { drafts: listing.drafts, directory: listing.directory } : null,
+    );
+  }
+
+  function handleChooseDraft(draftId: string) {
+    setDraftsState(null);
+    void closeSessionThen("Reopening a draft replaces it.", async () => {
+      await openSource({ draft_id: draftId });
+    });
+  }
+
+  async function handleExport() {
+    if (!session) return;
+    const label = session.label;
+    const outcome = await editor.exportYaml();
+    setSavedDraft(null);
+    setExportOutcome(outcome);
+    if (outcome?.ok) downloadText(exportFileName(label), outcome.result.normalized_yaml);
+  }
+
+  function handleCloseSession() {
+    void closeSessionThen("", null);
+  }
+
+  /** Open the form for one operation of the catalog (the generic path every
+   *  graph action, kit and entity form goes through). */
+  const openOperation = useCallback(
+    (op: string, args?: Record<string, unknown>) => {
+      const catalog = editor.catalog;
+      const entry = catalog
+        ? [...catalog.operations, ...catalog.kits].find((e) => e.name === op)
+        : undefined;
+      if (!entry) return;
+      formNonceRef.current += 1;
+      setFormState({ entry, initialValues: args ?? {}, nonce: formNonceRef.current });
+    },
+    [editor.catalog],
+  );
+
+  /** Preview a batch. The preview dialog opens on the result or the refusal;
+   *  the session document is unchanged until Confirm. */
+  async function previewOperations(operations: OperationCall[]) {
+    const result = await editor.preview(operations);
+    if (result) setFormState(null);
+  }
+
+  function handleEditArguments() {
+    const open = editor.currentPreview;
+    if (!open || open.operations.length !== 1) return;
+    const call = open.operations[0];
+    editor.cancelPreview();
+    openOperation(call.op, call.args ?? {});
+  }
+
+  /** A delete was refused while references remain: preview the same batch
+   *  again with the path the author chose (spec 97 §Delete). */
+  function handleDeleteChoice(onReference: OnReference, rebindMap?: Record<string, unknown>) {
+    const open = editor.currentPreview;
+    if (!open || open.kind !== "refused" || !open.refusal) return;
+    const index = open.refusal.index ?? 0;
+    const operations = open.operations.map((call, i) =>
+      i === index
+        ? {
+            ...call,
+            args: {
+              ...(call.args ?? {}),
+              on_reference: onReference,
+              ...(rebindMap ? { rebind_map: rebindMap } : {}),
+            },
+          }
+        : call,
+    );
+    void editor.preview(operations);
   }
 
   function downloadNormalized() {
@@ -619,22 +889,333 @@ export default function App() {
     URL.revokeObjectURL(url);
   }
 
-  const validBadge = renderValidBadge(run);
+  // The label field follows the session; Save draft sends it when it differs.
+  useEffect(() => {
+    setLabelDraft(session?.label ?? "");
+  }, [session?.session_id, session?.label]);
+
+  // A viewer run and an export result describe one document; they are stale
+  // once the session document changes.
+  useEffect(() => {
+    setRun(emptyState());
+    setExportOutcome(null);
+  }, [session?.session_id, session?.revision]);
+
+  // The browser's own prompt when the page is left with unsaved changes.
+  const sessionDirty = Boolean(session?.dirty);
+  useEffect(() => {
+    if (!sessionDirty) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [sessionDirty]);
+
+  // The assistant or an MCP host may have changed the draft while the page
+  // was in the background.
+  const sessionId = session?.session_id ?? null;
+  const refreshSession = editor.refresh;
+  useEffect(() => {
+    if (!sessionId) return;
+    const onFocus = () => void refreshSession();
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [sessionId, refreshSession]);
+
+  // Ids and refs already in the draft, offered as suggestions in the forms.
+  const knownValues = useMemo(
+    () => knownValuesByKey(session?.document.parsed ?? null),
+    [session?.document.parsed],
+  );
+
+  // Proposals of the assistant or an MCP host that wait for the user.
+  const waitingPreviews = (session?.pending_previews ?? []).filter(
+    (p) => p.origin !== "ui" && p.base_revision === session?.revision,
+  );
+
+  const hardErrorCount = session ? session.validation.errors.length : 0;
+  const currentPreview = editor.currentPreview;
+  const refusedDelete =
+    currentPreview &&
+    currentPreview.kind === "refused" &&
+    currentPreview.refusal?.reason === "references_remain" &&
+    !currentPreview.refusal.from_kit
+      ? currentPreview
+      : null;
+  const refusedCall =
+    refusedDelete?.refusal && refusedDelete.operations[refusedDelete.refusal.index ?? 0]
+      ? refusedDelete.operations[refusedDelete.refusal.index ?? 0]
+      : null;
+  const canEditArguments =
+    currentPreview !== null &&
+    currentPreview.operations.length === 1 &&
+    (currentPreview.kind === "refused" || currentPreview.body.origin === "ui") &&
+    Boolean(
+      editor.catalog &&
+        [...editor.catalog.operations, ...editor.catalog.kits].some(
+          (e) => e.name === currentPreview.operations[0].op,
+        ),
+    );
+
+  const validBadge = renderValidBadge(session ? session.validation : null, run);
 
   return (
     <div className="wb-app" data-testid="wb-app" data-view-mode={viewMode}>
       <header className="wb-header">
-        <h1>WORLD BUILDER · v0_viewer</h1>
+        <h1>WORLD BUILDER · v0.5_editor</h1>
         <span className="wb-meta">
-          {run.busy ? "running…" : run.mode ? `last: ${run.mode}` : "idle"}
+          {run.busy || editor.busy ? "running…" : run.mode ? `last: ${run.mode}` : "idle"}
           {run.serverError && (
             <span className="wb-error" data-testid="server-error">
               {" "}
               · {run.serverError}
             </span>
           )}
+          {editor.error && (
+            <span className="wb-error" data-testid="editor-error">
+              {" "}
+              · {editor.error}{" "}
+              <button
+                type="button"
+                className="wb-link-btn"
+                data-testid="editor-error-dismiss"
+                onClick={editor.clearError}
+              >
+                dismiss
+              </button>
+            </span>
+          )}
         </span>
       </header>
+
+      <div className="wb-toolbar wb-editor-toolbar" data-testid="editor-toolbar">
+        <button data-testid="btn-new-world" onClick={handleNewWorld} disabled={editor.busy}>
+          New world
+        </button>
+        <label className="wb-inline-label">
+          <span>Open</span>
+          <select
+            data-testid="select-template"
+            aria-label="Open a template"
+            value=""
+            disabled={editor.busy}
+            onChange={(e) => handleOpenTemplate(e.target.value)}
+          >
+            <option value="">template…</option>
+            {editor.templates.map((t) => (
+              <option key={t} value={t}>
+                {t}
+              </option>
+            ))}
+          </select>
+        </label>
+        <button
+          data-testid="btn-open-text"
+          title="Open the YAML text of the pane as a draft"
+          disabled={Boolean(session) || !yamlText.trim() || editor.busy}
+          onClick={handleOpenText}
+        >
+          Edit YAML text
+        </button>
+        <button
+          data-testid="btn-save-draft"
+          title="Write the draft, valid or not, to the local drafts directory"
+          disabled={!session || editor.busy}
+          onClick={() => void handleSaveDraft()}
+        >
+          Save draft
+        </button>
+        <button
+          data-testid="btn-reopen-draft"
+          disabled={editor.busy}
+          onClick={() => void handleReopenDraft()}
+        >
+          Reopen draft
+        </button>
+        <button
+          data-testid="btn-export"
+          title="Download the normalized YAML. Refused while the draft has hard errors."
+          disabled={!session || editor.busy}
+          onClick={() => void handleExport()}
+        >
+          Export
+        </button>
+        <button
+          data-testid="btn-close-session"
+          disabled={!session || editor.busy}
+          onClick={handleCloseSession}
+        >
+          Close
+        </button>
+
+        <span className="wb-toolbar-sep" />
+
+        <button
+          data-testid="btn-undo"
+          disabled={!session || session.undo_depth === 0 || editor.busy}
+          title={session?.undo_label ? `Undo: ${session.undo_label}` : "Nothing to undo"}
+          onClick={() => void editor.undo()}
+        >
+          Undo
+        </button>
+        <button
+          data-testid="btn-redo"
+          disabled={!session || session.redo_depth === 0 || editor.busy}
+          title={session?.redo_label ? `Redo: ${session.redo_label}` : "Nothing to redo"}
+          onClick={() => void editor.redo()}
+        >
+          Redo
+        </button>
+
+        <span className="wb-toolbar-sep" />
+
+        <span className="wb-mode-switch" role="group" aria-label="Mode" data-testid="mode-switch" data-mode={editorMode}>
+          <button
+            data-testid="mode-inspect"
+            data-active={editorMode === "inspect" ? "true" : "false"}
+            aria-pressed={editorMode === "inspect"}
+            className={editorMode === "inspect" ? "wb-btn-active" : ""}
+            onClick={() => setEditorMode("inspect")}
+          >
+            Inspect
+          </button>
+          <button
+            data-testid="mode-edit"
+            data-active={editorMode === "edit" ? "true" : "false"}
+            aria-pressed={editorMode === "edit"}
+            className={editorMode === "edit" ? "wb-btn-active" : ""}
+            onClick={() => setEditorMode("edit")}
+          >
+            Edit
+          </button>
+        </span>
+
+        {session ? (
+          <span
+            className="wb-session-status"
+            data-testid="session-status"
+            data-session-id={session.session_id}
+          >
+            <input
+              type="text"
+              className="wb-session-label"
+              data-testid="session-label"
+              aria-label="Draft label"
+              title="The label Save draft writes"
+              value={labelDraft}
+              onChange={(e) => setLabelDraft(e.target.value)}
+            />
+            <span data-testid="session-revision">rev {session.revision}</span>
+            <span
+              className={session.dirty ? "wb-dirty" : "wb-clean"}
+              data-testid="session-dirty"
+              data-dirty={session.dirty ? "true" : "false"}
+            >
+              {session.dirty ? "● unsaved changes" : "saved"}
+            </span>
+            <span data-testid="session-undo-depth">undo {session.undo_depth}</span>
+            <button
+              type="button"
+              className="wb-link-btn"
+              data-testid="btn-refresh-session"
+              title="Read the draft again (after the assistant or an MCP host changed it)"
+              onClick={() => void editor.refresh()}
+            >
+              refresh
+            </button>
+          </span>
+        ) : (
+          <span className="wb-session-status wb-muted" data-testid="session-none">
+            no draft open
+          </span>
+        )}
+      </div>
+
+      {session && !session.validation.valid && (
+        <div
+          className="wb-notice wb-notice-warn wb-banner"
+          role="status"
+          data-testid="draft-banner"
+          data-error-count={hardErrorCount}
+        >
+          <strong>Draft with hard errors</strong> ({hardErrorCount}). The world can be edited,
+          saved and visualized. It cannot be exported until the loader accepts it.
+          {!session.document.parses && (
+            <>
+              {" "}
+              The draft text is not a YAML mapping, so no operation applies to it: close the
+              draft, correct the text, and open it again.
+            </>
+          )}
+        </div>
+      )}
+
+      {session && waitingPreviews.length > 0 && (
+        <div className="wb-notice wb-banner" data-testid="pending-previews">
+          Proposed batches waiting for you:
+          {waitingPreviews.map((p) => (
+            <button
+              key={p.preview_id}
+              type="button"
+              data-testid="pending-preview"
+              data-preview-id={p.preview_id}
+              onClick={() => void editor.openPendingPreview(p.preview_id)}
+            >
+              Review {p.operations.join(", ")} ({p.origin})
+            </button>
+          ))}
+        </div>
+      )}
+
+      {savedDraft && (
+        <div className="wb-notice wb-banner" role="status" data-testid="save-result" data-valid={savedDraft.valid ? "true" : "false"}>
+          Saved draft <strong>{savedDraft.label}</strong> ({savedDraft.draft_id}) to{" "}
+          <code>{savedDraft.path}</code>
+          {!savedDraft.valid && (
+            <> with its hard errors ({[...new Set(savedDraft.error_codes)].join(", ")}). A saved draft is not an export.</>
+          )}{" "}
+          <button type="button" className="wb-link-btn" onClick={() => setSavedDraft(null)}>
+            dismiss
+          </button>
+        </div>
+      )}
+
+      {exportOutcome && exportOutcome.ok && (
+        <div className="wb-notice wb-banner" role="status" data-testid="export-result">
+          Exported the normalized YAML ({exportOutcome.result.normalized_yaml.length} characters
+          {exportOutcome.result.warnings.length > 0 &&
+            `, ${exportOutcome.result.warnings.length} warning(s)`}
+          ).{" "}
+          <button type="button" className="wb-link-btn" onClick={() => setExportOutcome(null)}>
+            dismiss
+          </button>
+        </div>
+      )}
+      {exportOutcome && !exportOutcome.ok && (
+        <div
+          className="wb-notice wb-notice-error wb-banner"
+          role="alert"
+          data-testid="export-refusal"
+          data-reason={exportOutcome.reason ?? ""}
+        >
+          <strong>Export refused.</strong> {exportOutcome.message}
+          {exportOutcome.errors.length > 0 && (
+            <ul className="wb-diag-codes">
+              {exportOutcome.errors.map((d, idx) => (
+                <li key={idx} data-testid="export-error" data-code={d.code}>
+                  <code className="wb-code">{d.code}</code> {d.message}
+                  {d.path && <span className="wb-diag-path"> @ {d.path}</span>}
+                </li>
+              ))}
+            </ul>
+          )}
+          <button type="button" className="wb-link-btn" onClick={() => setExportOutcome(null)}>
+            dismiss
+          </button>
+        </div>
+      )}
 
       <div className="wb-toolbar">
         <input
@@ -847,12 +1428,42 @@ export default function App() {
               </div>
             </>
           )}
+          {/* Extension slots of the editor (spec 97 §Editor UI): graph actions
+              and the operation catalog in Edit, the kit catalogue in both modes. */}
+          {session && editorMode === "edit" && (
+            <aside className="wb-slot" data-testid="slot-operations">
+              <h2>Operations</h2>
+              <GraphActions
+                mode={editorMode}
+                catalog={editor.catalog}
+                selectedNodeId={selectedNodeId}
+                analysis={session.analysis}
+                onOpenOperation={openOperation}
+              />
+              <OperationsMenu catalog={editor.catalog} onOpenOperation={openOperation} />
+            </aside>
+          )}
+          {session && (
+            <aside className="wb-slot" data-testid="slot-kits">
+              <h2>Kits</h2>
+              <KitMenu catalog={editor.catalog} mode={editorMode} onOpenOperation={openOperation} />
+            </aside>
+          )}
           <h2>YAML Input</h2>
+          {session && (
+            <p className="wb-muted" data-testid="yaml-readonly-hint">
+              The draft's YAML. It changes through operations; close the draft to edit the
+              text by hand.
+            </p>
+          )}
           <textarea
             data-testid="yaml-input"
             spellCheck={false}
-            value={yamlText}
-            onChange={(e) => setYamlText(e.target.value)}
+            value={effectiveYaml}
+            readOnly={Boolean(session)}
+            onChange={(e) => {
+              if (!session) setYamlText(e.target.value);
+            }}
             placeholder="Paste YAML or use Load YAML…"
           />
         </aside>
@@ -932,6 +1543,17 @@ export default function App() {
               navigateToNode(nodeId, null);
             }}
           />
+          {/* Extension slot: labeled fields of the selected entity (Inspect:
+              read-only; Edit: a form that previews operations). */}
+          <aside className="wb-slot" data-testid="slot-entity">
+            <EntityPanel
+              session={session}
+              mode={editorMode}
+              nodeId={selectedNodeId}
+              onPreview={(operations) => void previewOperations(operations)}
+              onOpenOperation={openOperation}
+            />
+          </aside>
           <h2>Diagnostics</h2>
           <DiagnosticsList
             diagnostics={diagnostics}
@@ -952,29 +1574,150 @@ export default function App() {
               </pre>
             </>
           )}
+          {/* Extension slot: the design assistant of the open draft. */}
+          {session && (
+            <aside className="wb-slot" data-testid="slot-assistant">
+              <h2>Assistant</h2>
+              <AssistantPanel
+                sessionId={session.session_id}
+                assistant={session.assistant}
+                onProposal={editor.showPreview}
+                onChanged={() => void editor.refresh()}
+              />
+            </aside>
+          )}
         </aside>
       </main>
+
+      {formState && (
+        <Modal
+          title="Operation"
+          testId="operation-form-dialog"
+          onDismiss={() => setFormState(null)}
+        >
+          <OperationForm
+            key={`${formState.entry.name}-${formState.nonce}`}
+            entry={formState.entry}
+            initialValues={formState.initialValues}
+            knownValues={knownValues}
+            suggestedIds={
+              formState.entry.name.startsWith("create_")
+                ? editor.catalog?.helpers.suggested_ids
+                : undefined
+            }
+            busy={editor.busy}
+            onSubmit={(call) => void previewOperations([call])}
+            onCancel={() => setFormState(null)}
+          />
+        </Modal>
+      )}
+
+      {currentPreview && (
+        <PreviewDialog
+          preview={currentPreview}
+          currentValidation={session?.validation ?? null}
+          busy={editor.busy}
+          onConfirm={() => void editor.apply()}
+          onCancel={editor.cancelPreview}
+          onPreviewAgain={() => void editor.preview(currentPreview.operations)}
+          onEditArguments={canEditArguments ? handleEditArguments : undefined}
+          onIssueConfirmToken={editor.issueConfirmToken}
+          refusalActions={
+            refusedDelete?.refusal &&
+            refusedCall &&
+            hasOnReference(editor.catalog, refusedCall.op) ? (
+              <DeleteDialog
+                refusal={refusedDelete.refusal}
+                operation={refusedCall}
+                choices={editor.catalog?.helpers.on_reference}
+                busy={editor.busy}
+                onChoose={handleDeleteChoice}
+                onCancel={editor.cancelPreview}
+              />
+            ) : undefined
+          }
+        />
+      )}
+
+      {draftsState && (
+        <DraftsDialog
+          drafts={draftsState.drafts}
+          directory={draftsState.directory}
+          busy={editor.busy}
+          onOpen={handleChooseDraft}
+          onCancel={() => setDraftsState(null)}
+        />
+      )}
+
+      {dirtyPrompt && session && (
+        <DirtyDialog
+          label={session.label}
+          reason={dirtyPrompt.reason}
+          busy={editor.busy}
+          onChoose={(choice) => void handleDirtyChoice(choice)}
+        />
+      )}
     </div>
   );
 }
 
 // --------------------------------------------------------------------------- helpers
 
-function collectDiagnostics(run: RunState): Diagnostic[] {
+function collectDiagnostics(
+  analysis: AnalysisReport | null,
+  validation: ValidationReport | null,
+  mergeValidation: boolean,
+): Diagnostic[] {
   const out: Diagnostic[] = [];
-  if (run.analysis) {
-    out.push(...run.analysis.errors, ...run.analysis.warnings, ...run.analysis.unresolved_refs);
-  } else if (run.validation) {
-    out.push(...run.validation.errors, ...run.validation.warnings);
+  if (analysis) {
+    out.push(...analysis.errors, ...analysis.warnings, ...analysis.unresolved_refs);
+    if (mergeValidation && validation) {
+      // A session carries both reports. Whatever the loader reported is listed,
+      // also when the analysis did not repeat it.
+      const seen = new Set(out.map(diagnosticKey));
+      for (const d of [...validation.errors, ...validation.warnings]) {
+        if (!seen.has(diagnosticKey(d))) out.push(d);
+      }
+    }
+  } else if (validation) {
+    out.push(...validation.errors, ...validation.warnings);
   }
   return out;
 }
 
-function renderValidBadge(run: RunState) {
-  const v = run.analysis ?? run.validation ?? run.normalization;
-  if (!v) return <span className="wb-badge wb-badge-muted">no run</span>;
-  if (v.valid) return <span className="wb-badge wb-badge-ok">VALID</span>;
-  return <span className="wb-badge wb-badge-fail">INVALID</span>;
+function diagnosticKey(d: Diagnostic): string {
+  return `${d.severity}|${d.code}|${d.path ?? ""}|${d.message}`;
+}
+
+/** The verdict shown is the service's. With a session open it is the
+ *  session's validation report and nothing else (spec 97 criterion 9). */
+function renderValidBadge(sessionValidation: ValidationReport | null, run: RunState) {
+  const v = sessionValidation ?? run.analysis ?? run.validation ?? run.normalization;
+  if (!v) {
+    return (
+      <span className="wb-badge wb-badge-muted" data-testid="valid-badge" data-valid="unknown">
+        no run
+      </span>
+    );
+  }
+  if (v.valid) {
+    return (
+      <span className="wb-badge wb-badge-ok" data-testid="valid-badge" data-valid="true">
+        VALID
+      </span>
+    );
+  }
+  return (
+    <span className="wb-badge wb-badge-fail" data-testid="valid-badge" data-valid="false">
+      INVALID
+    </span>
+  );
+}
+
+function hasOnReference(catalog: Catalog | null, op: string): boolean {
+  if (!catalog) return false;
+  const entry = [...catalog.operations, ...catalog.kits].find((e) => e.name === op);
+  return Boolean(entry && "on_reference" in entry.arguments.properties);
 }
 
 function parseSyntheticEdgeIndex(syntheticId: string): number | null {
