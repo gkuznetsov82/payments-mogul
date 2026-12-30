@@ -224,7 +224,7 @@ Default model payload is the tool results: catalogue rows, coverage, template li
 
 ## Delivery order
 
-This slice starts after the editor can `add_fee` and `set_fee_price` (`97` delivery steps 1–3).
+This slice starts after the review fixes of handoff `98` (`97` delivery step 8).
 
 1. Vault, git ignore, synthetic fixtures.
 2. MCBS pricing-guide adapter and catalogue.

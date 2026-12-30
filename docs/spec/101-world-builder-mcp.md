@@ -1,6 +1,6 @@
 # World Builder MCP
 
-**Status:** Ready. Binding with accepted ADR-0012.
+**Status:** Ready. Binding with accepted ADR-0012. Amended 2026-12-30 by decisions 28 and 30–31.
 **Binding level:** Interoperability contract for the World Builder MCP server. Tool behavior stays in chapters `97` and `99`. The learning-path brief is `102`.
 
 ## Purpose
@@ -50,7 +50,7 @@ The process talks MCP on stdin/stdout. Logs go to stderr. Stdout carries only MC
 
 - Tools that read or change a world take `session_id`.
 - `open_session` creates a session from YAML, a named template, a saved draft id, or the draft already open in the editor UI.
-- If the editor UI has a draft open, stdio MCP attaches to that draft when the user starts MCP from the same World Builder process. A second process opens its own session and says so.
+- With `--with-ui`, the MCP process also serves the editor page on `127.0.0.1`, and `open_session` with no source attaches to the draft that page has open. Without that flag the process opens its own session and says so.
 - A tool result is JSON. It includes `session_id`, and for a mutation `preview_id` when a preview was created.
 
 ---
@@ -71,8 +71,10 @@ Every tool has a description a host can show the model, and a JSON Schema for it
 | `explain_diagnostic` | no | `session_id`, `code` |
 | `preview_operations` | no | `session_id`, `operations[]` |
 | `apply_preview` | yes, after confirm | `session_id`, `preview_id`, `confirm` |
+| `undo_last` | yes, after confirm | `session_id`, `revision`, `confirm` |
 | `save_draft` | local draft only | `session_id`, optional `label` |
 | `list_drafts` | no | none |
+| `export_world` | no | `session_id` |
 
 ### Fee-document tools (`99`)
 
@@ -87,6 +89,12 @@ Every tool has a description a host can show the model, and a JSON Schema for it
 | `preview_fee_template_import` | no | `session_id`, `template_id`, `bindings` |
 
 `apply_preview` with `confirm` other than `true` is refused. The editor UI confirm token is accepted in place of `confirm: true` when the UI issued it.
+
+`preview_operations` returns the `route_mismatches[]` and `companion_fixes[]` of `97`.
+
+`undo_last` reverses the last applied batch, as `POST /session/{id}/undo` does. It is refused unless `confirm` is `true` and `revision` is the session's current revision, so a repeated call or a change made in the page cannot undo the wrong batch. The result names the operations undone.
+
+`export_world` returns the normalized YAML in the tool result under the export gate of `POST /session/{id}/export`. A refusal lists the blocking errors. The tool writes no file.
 
 ---
 
@@ -159,11 +167,14 @@ The working directory is the Payments Mogul checkout, or the command uses the in
 6. World Builder MCP starts and serves tools when no other MCP server is present.
 7. `resources/list` returns `payments-mogul://brief`, and reading it returns the learning-path brief.
 8. `prompts/list` returns `design_world`, `add_party`, and `fee_from_document`.
+9. `undo_last` without confirm, or with a stale `revision`, is refused. With both correct it restores the document before the last batch.
+10. `export_world` is refused on a draft with a hard error and returns loadable YAML for a valid one.
 
 ---
 
 ## Deferred
 
 - Streamable HTTP transport.
-- A resource that returns the full open YAML or a confidential catalogue source.
+- A resource that returns the full open YAML or a confidential catalogue source. `export_world` returns only exportable YAML.
+- Redo over MCP.
 - Any World Builder tool that queries an enterprise database. That remains a separate MCP server owned by that environment.

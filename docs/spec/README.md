@@ -80,8 +80,8 @@ Specs in this folder define *what* to build; implementation should match these d
 | `95-neighborhood-flows-handoff.md` | Neighborhood flow diagram handoff (ADR-0011; delivered on `web-client`, not merged) |
 | `96-web-gates-and-container-kinds-handoff.md` | Web gate labels and container kinds handoff (ADR-0009; ready) |
 | `97-world-builder-editor.md` | World Builder editor, kits, and design assistant (ADR-0012; ready on `world-builder`) |
-| `98-world-builder-editor-handoff.md` | World Builder editor handoff (ready) |
+| `98-world-builder-editor-handoff.md` | World Builder editor handoff (review fixes ready) |
 | `99-world-builder-fee-documents.md` | Local fee-document parsers and templates (ADR-0012; ready on `world-builder`) |
-| `100-world-builder-fee-documents-handoff.md` | World Builder fee-document handoff (ready; after editor fee operations) |
+| `100-world-builder-fee-documents-handoff.md` | World Builder fee-document handoff (ready; after the review fixes of `98`) |
 | `101-world-builder-mcp.md` | World Builder MCP interoperability contract (ADR-0012; ready on `world-builder`) |
 | `102-world-builder-learning-path.md` | Brief other AI tools read before calling World Builder (ADR-0012) |

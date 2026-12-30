@@ -3,7 +3,7 @@
 - **Status:** Accepted
 - **Date:** 2026-12-29
 - **Builds on:** ADR-0008 (money storage), ADR-0009 (World Builder remains a separate app)
-- **Acceptance:** Opened by the owner on 2026-12-29. The owner asked for a `world-builder` branch, for the next World Builder to edit configs rather than only visualize them, for the create and modify actions that proper world building needs, and for a recommendation on how World Builder talks to an LLM when the user brings their own credentials. The same day the owner named the assistant use case: give it a processor contract or billing sample and ask for that agent's fee schedule; give it a Mastercard MCBS manual and ask for scheme fees. Those documents are confidential, stay on local instances, and do not enter the public repository. On 2026-12-29 the owner ruled that interchange is outside this ADR. The owner then reviewed the draft ADR and left four comments. After the architect review, the owner agreed to the recommendations for comments 1–3 and accepted the recommendation for comment 4. Those rulings are decisions 20–23. The owner asked the same day for the final Claude kickoff prompt.
+- **Acceptance:** Opened by the owner on 2026-12-29. The owner asked for a `world-builder` branch, for the next World Builder to edit configs rather than only visualize them, for the create and modify actions that proper world building needs, and for a recommendation on how World Builder talks to an LLM when the user brings their own credentials. The same day the owner named the assistant use case: give it a processor contract or billing sample and ask for that agent's fee schedule; give it a Mastercard MCBS manual and ask for scheme fees. Those documents are confidential, stay on local instances, and do not enter the public repository. On 2026-12-29 the owner ruled that interchange is outside this ADR. The owner then reviewed the draft ADR and left four comments. After the architect review, the owner agreed to the recommendations for comments 1–3 and accepted the recommendation for comment 4. Those rulings are decisions 20–23. The owner asked the same day for the final Claude kickoff prompt. Handoff `98` was delivered on 2026-12-30 (`a5c41a1`). The delivery review did not accept it. The owner agreed the same day to decisions 24–27 and asked for the review to be wrapped up; decisions 28–31 settle the remaining points with the recommendations of that review.
 
 ## Context
 
@@ -53,7 +53,18 @@ The owner agreed to these four rulings after the architect review.
 22. **Delete offers ways to settle references.** Owner agreed. When references remain, the author may cancel, rebind each reference to another valid target, remove the dependent links and openings, or cascade-delete dependents that cannot stand without the target. The chosen path is previewed as one batch. Nothing is deleted silently.
 23. **Other AI tools learn Payments Mogul from the MCP server and a short repo brief.** Owner accepted. The host is not asked to ingest the whole GitHub repository. The MCP server exposes the brief, the operation catalog, and workflow prompts as resources and prompts. The brief lives in the repository at `102-world-builder-learning-path.md` and contains no confidential rates.
 
-Normative wording lives in `74-world-builder-config-designer.md`, `97-world-builder-editor.md`, `99-world-builder-fee-documents.md`, `101-world-builder-mcp.md`, and `102-world-builder-learning-path.md`. The editor handoff is `98-world-builder-editor-handoff.md`. The document-tool handoff is `100-world-builder-fee-documents-handoff.md`. Both are ready.
+### Delivery review of handoff `98` (2026-12-30)
+
+24. **Kits fit the routes a world already has.** Owner agreed. A kit that omits a purchase or refund intent id takes it from the routes and issuer profiles already in the document when they give one answer, and asks the author when they give several. `kit_prepaid_issuer` also binds the roles that existing routes read through `ctx.instrument.<role>`. A purchase or refund that still reaches an instrument under an id that instrument does not post on is reported prominently in the preview. The mismatch is not a refusal, and the loader gains no code.
+25. **The four-party kit settles purchases and refunds.** Owner agreed. `kit_four_party_card_path` authors, on the scheme's profile, a purchase settlement demand from `ctx.instrument` to the scheme and the reverse refund demand, both for the full amount and netted. The scheme gets one settlement container, whose opening amount the author gives. `kit_prepaid_issuer` declares the `Onboard` intent, so an onboarding fee can be attached. `kit_channel` and `kit_path_sink` used alone author no settlement.
+26. **Forms are structured at every depth.** Owner agreed. Nested objects, lists, and maps are edited with generated fields, repeatable rows, and pickers of the parties already in the draft. A raw JSON input remains only for a value whose shape chapter `40` leaves open. Money facts a kit requires are marked required before the author submits.
+27. **Cascade may remove the vendor of a last product.** Owner agreed. `delete_product` with `cascade` on a vendor's last product also deletes that vendor and lists it. The other paths stay refused, and the dialog says so before the author chooses.
+28. **The preview offers companion fixes.** When a batch leaves `E_INVOICE_PARTY_PRODUCT_MISSING` because a second product was added to a vendor, or leaves the debtor of `sd_load_pop_to_rail` out of step with whether any Pop is banked, the preview offers the operations that repair it. The author adds them to the same batch. The editor does not apply them unasked. `kit_bank_pop` keeps making its own switch.
+29. **`delete_pop` does not offer `rebind`.** A Pop's opening claim row follows from that Pop's own funds. `remove_dependents` is the path that settles it.
+30. **MCP can undo and export.** `undo_last` reverses the last applied batch after confirmation. `export_world` returns the normalized YAML under the same export gate as the page.
+31. **The delivered readings stand.** A process that stops autosaves dirty drafts. The page and an MCP host share a draft when the MCP process serves the page (`--with-ui`). A profile container may carry the name of a built-in container, as the loader allows. The other readings recorded for `a5c41a1` are accepted. The test that compares simulation paths with `main` is removed. Documenting the loader codes missing from chapter `50` is separate work.
+
+Normative wording lives in `74-world-builder-config-designer.md`, `97-world-builder-editor.md`, `99-world-builder-fee-documents.md`, `101-world-builder-mcp.md`, and `102-world-builder-learning-path.md`. The editor handoff is `98-world-builder-editor-handoff.md`. The document-tool handoff is `100-world-builder-fee-documents-handoff.md`. The review fixes of `98` are ready. `100` follows them.
 
 ## Alternatives considered
 
@@ -69,6 +80,9 @@ Normative wording lives in `74-world-builder-config-designer.md`, `97-world-buil
 - **Send the full manual to the model by default.** Rejected. The default payload is the selected catalogue rows.
 - **Keep the details pane as a raw `attrs` dump.** Rejected by the owner (decision 21).
 - **Refuse every referenced delete, with no rebind or cascade.** Rejected by the owner (decision 22).
+- **Refuse every intent mismatch, or add a loader warning for it.** Rejected by the owner (decision 24). A refusal blocks building parties in separate batches, and a loader warning is outside this work.
+- **A separate settlement kit, or settlement by hand.** Rejected by the owner (decision 25).
+- **Hand-built forms for kits only.** Rejected by the owner (decision 26).
 - **Teach other tools by handing them the whole repository.** Rejected by the owner (decision 23). The MCP server and the learning-path brief are the teaching surface.
 
 ## Consequences
@@ -91,7 +105,8 @@ The no-branching rule in `CLAUDE.md` is lifted for this workstream on branch `wo
 |---|---|---|---|
 | 1 | Owner review of decisions 4–23 | Owner | Closed 2026-12-29. Owner agreed to decisions 20–22 and accepted decision 23. |
 | 2 | Numbered chapters `97`, `99`, `101`, `102` and handoffs `98`, `100` | Architect | Ready 2026-12-29. |
-| 3 | Implementation of the editor, MCP, and in-app assistant | Claude | Handoff `98` ready. |
-| 4 | Local fee-document tools | Claude | Handoff `100` ready. Starts after `98` can `add_fee` and `set_fee_price`. |
+| 3 | Implementation of the editor, MCP, and in-app assistant | Claude | Delivered 2026-12-30 (`a5c41a1`), not accepted. Review fixes in `98` are ready. |
+| 4 | Local fee-document tools | Claude | Handoff `100` ready. Starts after the review fixes of `98` are delivered. |
 | 5 | Fee-runtime gaps: tiers, periodic triggers, fee filters | Architect | Separate from this ADR. Parked lines stay parked until `21` and `40` make those drivers binding. |
 | 6 | Interchange and scheme pass-through | Architect | Roadmap item under fee economics. Outside ADR-0012. |
+| 7 | Document in chapter `50` the loader codes it lacks | Architect | Open. Separate from this ADR. |

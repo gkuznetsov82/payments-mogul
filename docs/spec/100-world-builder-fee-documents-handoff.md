@@ -1,6 +1,6 @@
 # World Builder Fee Documents Handoff
 
-**Status:** Ready for implementation. Starts after handoff `98` can `add_fee` and `set_fee_price`.
+**Status:** Ready for implementation. Starts after the review fixes of handoff `98` are delivered.
 **Binding level:** Process-binding handoff; behavior is governed by ADR-0012 and chapter `99`.
 
 ## Problem

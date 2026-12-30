@@ -171,6 +171,6 @@ This track is separate from the main pipeline. Specs and later implementation la
 
 | Step | Delivers | Handoff | Starts when |
 |---|---|---|---|
-| Editor, kits, MCP, and in-app assistant | Create and modify a world through named operations; preview, undo, and saved drafts; structured widgets; guided delete; assistant limited to those operations | `98-world-builder-editor-handoff.md` | Ready. ADR-0012 accepted 2026-12-29. |
-| Local fee documents | Parse confidential processor and MCBS documents on a local instance and import runnable fee lines | `100-world-builder-fee-documents-handoff.md` | Ready. Starts after handoff `98` can `add_fee` and `set_fee_price`. |
-| MCP interoperability | Stdio MCP server addable to Claude Code, Cursor, and other hosts, with learning-path resources and prompts | part of handoff `98`, contracts `101` and `102` | Ready, with handoff `98`. |
+| Editor, kits, MCP, and in-app assistant | Create and modify a world through named operations; preview, undo, and saved drafts; structured widgets; guided delete; assistant limited to those operations | `98-world-builder-editor-handoff.md` | Delivered 2026-12-30, not accepted. Review fixes (decisions 24–31) ready. |
+| Local fee documents | Parse confidential processor and MCBS documents on a local instance and import runnable fee lines | `100-world-builder-fee-documents-handoff.md` | Ready. Starts after the review fixes of handoff `98`. |
+| MCP interoperability | Stdio MCP server addable to Claude Code, Cursor, and other hosts, with learning-path resources and prompts | part of handoff `98`, contracts `101` and `102` | Delivered with handoff `98`. Undo and export are in its review fixes. |

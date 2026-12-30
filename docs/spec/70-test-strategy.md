@@ -20,6 +20,7 @@ What to automate where: economics properties, API contracts, UI smoke.
 - Handoff `98`: World Builder tests cover preview without mutation, confirm, undo, save and reopen of an invalid draft, rename rewrite, default delete refusal, guided delete with `remove_dependents`, kit expansion, structured inspect fields, export refusal on hard errors, MCP confirm, MCP brief resource, and that an assistant key is absent from export and logs. `v0_viewer` load, validate, and export still pass.
 - Handoff `100`: synthetic MCBS and processor fixtures parse locally; billing link marks unresolved and ambiguous codes; runnable lines import through preview; logs and default assistant payloads contain no source rates or raw manual text. No real confidential document is a fixture.
 - Handoff `98`, MCP: a stdio host can list and call World Builder tools, resources, and prompts; preview does not mutate; apply without confirm is refused.
+- Handoff `98`, review fixes: kits added to the default world are run in the simulation and move `customer_funds`; a kit-built four-party world settles purchases and refunds; tests also cover route mismatches, structured forms, cascade of a last product, companion fixes, and MCP undo and export.
 
 ## Contents (to complete)
 

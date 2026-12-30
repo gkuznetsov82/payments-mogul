@@ -25,7 +25,9 @@ World Builder is a separate local app. It loads a world, validates it, draws top
 2. Read `get_world_summary` and `list_diagnostics`.
 3. Propose changes with `preview_operations`. Do not send a replacement YAML document as the edit.
 4. Ask the user to confirm. `apply_preview` without confirm is refused.
-5. Save the draft if the session will continue later. Export only when diagnostics have no hard error.
+5. Tell the user about any route mismatch or companion fix in the preview. A valid world can still have a purchase that does not lower a balance.
+6. `undo_last` reverses the last applied batch after the user confirms.
+7. Save the draft if the session will continue later. `export_world` works only when diagnostics have no hard error.
 
 A draft may be invalid while the author finishes a multi-step change. Export may not.
 
@@ -42,7 +44,7 @@ A draft may be invalid while the author finishes a multi-step change. Export may
 | Custodian | A `CustodianProduct`. Holds deposit claims. The shipped world includes a default bank by naming convention only. |
 | `MAL` | Market At Large. Built in. Rename only. |
 
-Kits create a usable party in one batch: custodian bank, prepaid issuer, funding rail, path sink, channel, four-party card path, banked Pop, instrument link, channel link.
+Kits create a usable party in one batch: custodian bank, prepaid issuer, funding rail, path sink, channel, four-party card path, banked Pop, instrument link, channel link. The four-party card path also settles purchases and refunds at the scheme. Leave a kit's intent ids out unless the user named them or the kit asks for a choice; the kit reads them from the world.
 
 ---
 

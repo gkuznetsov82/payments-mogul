@@ -210,7 +210,7 @@ Failure behavior:
 - Validation and normalization are server-authoritative.
 - Topology and pipeline relationships are inspectable.
 
-### `v0.5_editor` (specified in `97`, handoff `98` ready)
+### `v0.5_editor` (specified in `97`, handoff `98` review fixes ready)
 
 - Named create, modify, rename, clone, and guided delete operations for the authorable config.
 - Kits for a custodian, an issuer, a funding rail, a channel, a four-party card path, and Pop links.
