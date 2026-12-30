@@ -382,6 +382,12 @@ export interface FlowEdge {
   count: number
   /** Messages layer: the `intent_id` of the summed intents. */
   intentId?: string
+  /** Money layer: whether the `from` end, and the `to` end, is the node the
+   *  transfer's own product id of that side names, on every transfer the
+   *  figure sums. False once one summed transfer reaches that end through a
+   *  holder id only: a list filtered to that product would then miss it. */
+  fromByProduct?: boolean
+  toByProduct?: boolean
 }
 
 export interface TickFlows {
@@ -450,10 +456,10 @@ class AmountSum {
 
 type EdgeSums = Map<string, { edge: FlowEdge; sum: AmountSum }>
 
-/** Adds one event to the edge of its two ends, currency and intent id. An
- *  amount with no numeric part adds nothing to the figure; the event still
- *  counts. */
-function sumInto(edges: EdgeSums, edge: Omit<FlowEdge, 'count' | 'amount'>, amount: unknown): void {
+/** Adds one event to the edge of its two ends, currency and intent id, and
+ *  returns that edge. An amount with no numeric part adds nothing to the
+ *  figure; the event still counts. */
+function sumInto(edges: EdgeSums, edge: Omit<FlowEdge, 'count' | 'amount'>, amount: unknown): FlowEdge {
   const key = [edge.from, edge.to, edge.currency ?? '', edge.intentId ?? ''].join('\u0000')
   let held = edges.get(key)
   if (!held) {
@@ -462,6 +468,7 @@ function sumInto(edges: EdgeSums, edge: Omit<FlowEdge, 'count' | 'amount'>, amou
   }
   held.sum.add(amount)
   held.edge.count += 1
+  return held.edge
 }
 
 function summed(edges: EdgeSums): FlowEdge[] {
@@ -474,7 +481,8 @@ function summed(edges: EdgeSums): FlowEdge[] {
  *
  * - Money: every `value_transfer_event` whose status is not `failed`. An end
  *   is its holder when that holder is a shown Pop or product, else its
- *   product. Both ends must be shown.
+ *   product. Both ends must be shown. The edge records whether each end is
+ *   the transfer's own product on every transfer it sums.
  * - Settlement: every `settlement_resolution_event` with `final_status`
  *   `paid`, from the payer product when shown, else the debtor agent, to the
  *   beneficiary product when shown, else the creditor agent.
@@ -498,11 +506,19 @@ export function tickFlows(graph: FlowGraph, shown: ReadonlySet<string>, tick: nu
   for (const data of ofTick(events.accounts, 'value_transfer_event')) {
     if (data.status === 'failed') continue
     if (amountNumber(data.amount) === null) continue
-    const from = shownKey(holderNodeKey(graph, data.source_holder_id)) ?? shownKey(productNodeKey(graph, data.source_product_id))
-    const to =
-      shownKey(holderNodeKey(graph, data.destination_holder_id)) ?? shownKey(productNodeKey(graph, data.destination_product_id))
+    const fromProduct = productNodeKey(graph, data.source_product_id)
+    const toProduct = productNodeKey(graph, data.destination_product_id)
+    const from = shownKey(holderNodeKey(graph, data.source_holder_id)) ?? shownKey(fromProduct)
+    const to = shownKey(holderNodeKey(graph, data.destination_holder_id)) ?? shownKey(toProduct)
     if (from === null || to === null || from === to) continue
-    sumInto(money, { layer: 'money', from, to, currency: currencyOf(data.amount) }, data.amount)
+    const edge = sumInto(
+      money,
+      { layer: 'money', from, to, currency: currencyOf(data.amount), fromByProduct: true, toByProduct: true },
+      data.amount,
+    )
+    // An end reached through a holder id is not that transfer's product.
+    if (from !== fromProduct) edge.fromByProduct = false
+    if (to !== toProduct) edge.toByProduct = false
   }
 
   const settlement: EdgeSums = new Map()

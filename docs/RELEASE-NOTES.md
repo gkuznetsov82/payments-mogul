@@ -6,6 +6,207 @@ a stage is not delivered while any audit check fails.
 
 ---
 
+## Neighborhood flows: the web section Flows (handoff 95, ADR-0011)
+
+**Handoff:** `docs/spec/95-neighborhood-flows-handoff.md` (ADR-0011; spec 60 §Neighborhood
+flows; spec 52 §Neighborhood flows; spec 12 §Web client; spec 61 §Neighborhood diagram;
+spec 62 §Web client tokens; spec 70 §Web client).
+**Delivered:** 2026-12-30 on branch `web-client`, not merged to `main`. `origin/main` at
+`823b29c` (the handoff 95 specs and the money-storage delivery fixes) was merged into
+`web-client` first (`dc0a90c`); the handoff 94 behaviour on the branch is kept. Files:
+`engine/agents/product.py` (one snapshot field), `tests/test_neighborhood_flows.py`,
+`frontend/`. `client/` (the TUI), `configs/` and `docs/spec/` are unchanged.
+
+### What changed
+
+- **`bound_products`** (spec 52 §Neighborhood flows). Every product entry of the snapshot
+  carries the role and product id of each `pipeline_role_bindings` entry that names a
+  product, ordered by role. A role that names only an agent, a local sink or a context
+  reference is left out. A product that binds no product carries an empty array. Nothing
+  in the engine reads the field. It is the only API change.
+- **Flows**, key `8` (`frontend/src/sections/Flows.tsx`, `frontend/src/flows.ts`). The
+  operator focuses one vendor, product, Pop or `MAL` and sees the nodes within the hop
+  count. The first focus is the first vendor in snapshot order. A vendor's hop `0` holds
+  the vendor and its products.
+- **Hops.** The control shows the count and has a decrease and an increase button. The
+  range is `0` through `8`, the default `1`. A change redraws at once, keeps the focus
+  and sends nothing. It works paused, running and with no live stream. When a higher
+  count would add no node, the view says the neighborhood is complete.
+- **Structure** comes from the snapshot alone: vendor and product, Pop and instrument, Pop
+  and channel, Pop and custodian, product and bound product, a container's holder and its
+  product, `MAL` and every Pop.
+- **Stocks** are the latest snapshot fields, shown as carried: a Pop's `cash_in_hand`,
+  `bank_claim` and each link's `instrument_balance` and `held_amount`; each `containers[]`
+  row of a product and the product's `held_amount`; `mal.container_balance`.
+- **Flows** are sums of the held events whose `tick_id` is the snapshot's tick. Money: every
+  `value_transfer_event` that is not `failed`, between the two ends spec 60 names.
+  Settlement: every `settlement_resolution_event` with `final_status` `paid`. Population
+  (off at first): a link's `onboarded_count` and `active_count`, and a Pop's absorbed
+  amount of the tick. Messages (off at first): intents between two shown products.
+  Nothing is summed across ticks and nothing is drawn between ticks. Pause leaves the
+  frame; Next Day replaces it.
+- **Not held.** When the client does not hold the events of the snapshot's tick, stocks
+  and structure still show, the flows of that layer are not drawn, and the view says so.
+- **Clicks.** A node header focuses that node. A product or container stock opens Accounts
+  / Balances for that product; a Pop stock World / Pops; the `MAL` stock World / Agents. A
+  money flow opens Accounts / Movements with the tick range set to that tick; a
+  settlement flow Books / Movements; a message flow Pipeline with the text set to its
+  `intent_id`.
+- **Session** (`frontend/src/session/session.ts`): `state.flows` (focus, hop count,
+  layers) with `setFlowFocus`, `setFlowHops`, `setFlowLayer` and `openFlow`. They are
+  client state, never a command. A world reload keeps the focus when the new snapshot
+  carries it, and keeps the hop count.
+
+### Money
+
+This handoff moves no money. Every figure is read, none is computed anew:
+
+| Figure | Source |
+|---|---|
+| Stock | The snapshot field, formatted with `amount_scale_dp` and its currency |
+| Money flow | Sum of `value_transfer_event` `amount` of the tick, status not `failed`, per ordered pair of ends and currency |
+| Settlement flow | Sum of `settled_amount` of the tick's `paid` resolutions, per ordered pair of ends and currency |
+| Absorbed | Sum of `successful_total_amount` of the tick's `action_outcome` with `intent_kind` `Absorb`, per Pop |
+
+Sums are exact decimal sums of the amounts as the events carry them.
+
+### Decisions where the specs are silent
+
+Recorded so the spec agent can confirm or change each.
+
+- **Messages: "status accepted".** Spec 60 says an intent with `status` accepted draws an
+  edge. The engine emits `executed`, `pending` and `rejected`, never `accepted`. Every
+  intent that is not `rejected` is drawn.
+- **Messages are summed per `intent_id`.** One tick emits many intents with the same
+  `intent_id` between the same two products. They are one line with their summed amount
+  and their count. The click target (Pipeline, that tick, that `intent_id`) is the same
+  for all of them.
+- **Backing-cash movements count in a money flow,** as the handoff's Money table reads
+  ("every held `value_transfer_event` whose status is not `failed`"). A transfer end the
+  event does not name resolves to no node, so that transfer is not drawn.
+- **A flow whose two ends are the same node is not drawn.** It joins nothing. This
+  happens when a claim moves between two rows of one holder.
+- **Direction.** Money and settlement flows are directed and are summed per ordered pair:
+  A to B and B to A are two figures.
+- **One line per pair of nodes.** Every flow between two nodes is listed in one label box
+  on one line. The box marks its line and its two ends on hover and on keyboard focus.
+- **A product id that equals a Pop id is that Pop,** and one that equals `mal_id` is
+  `MAL`, wherever a product id is resolved: flow ends, structure and stocks. Spec 60
+  states it for transfer ends only.
+- **Node identity is kind plus id.** A vendor and a product may carry the same id. Two
+  vendors that list one product id share one product node.
+- **"Held".** The client keeps the lowest tick whose events it holds in full. It is set
+  when a fill or a join has read the window, and cleared after a fill and a join that
+  both failed and after a world reset, until one tick opens on the stream. It is withheld
+  while a snapshot read with `GET /snapshot` is ahead of the events of its tick. On top
+  of that, each layer's list must still hold the whole tick: the line cap drops the
+  oldest lines first.
+- **Before the first commit** the view says that no tick has committed and shows no
+  not-held statement.
+- **Layers on a world reload** return to their defaults. Spec 60 names only the focus and
+  the hop count as kept.
+- **The hop buttons use `aria-disabled` at `0` and at `8`,** not the native attribute, so
+  a keyboard operator keeps focus on the button. A press at the bound does nothing.
+- **Colours not named by spec 62:** a message line uses the accent colour, a structural
+  line the border colour, Population figures the muted colour.
+- **Key `8`** follows the rule of keys `1`–`7`: it is ignored while a selector or a filter
+  box has focus. `Shift+Left` / `Shift+Right` do nothing in Flows.
+- **A paid resolution or a transfer of amount zero** is drawn with the figure zero.
+- **Snapshot order.** JavaScript lists object keys that are digit-only strings first, so
+  a world whose ids are digit-only is not in snapshot order. No shipped config has such
+  ids.
+- **Self-bindings and unknown ids in `bound_products`** are carried as authored. The
+  client draws no edge for a product bound to itself or to an id the snapshot lacks.
+
+Further points the review raised that the specs do not decide:
+
+- **A money flow whose focus end is a holder.** Spec 60 §Clicks sets Product to the focus
+  "when the focus is a product end of that edge". An end may be a product through a
+  holder id, for example an issuer's claim at its custodian, and the Accounts / Movements
+  product filter matches product ids only. Product is therefore set only when the focus
+  is the transfer's own product id on every transfer the figure sums. Otherwise it stays
+  `All`, and the tick range lists every summed transfer.
+- **A stock that is one Pop's row** opens Accounts / Balances for its product, as spec 60
+  states. Balances then shows its default Pop, so in a world with several Pops the
+  clicked row may be hidden until the Pop selector is changed.
+- **Population while flows are not held.** The link counts are snapshot figures and still
+  show. The absorbed amount is a tick figure and does not. The not-held statement names
+  Population.
+- **Scrolling.** The diagram brings a control into view when keyboard focus reaches it,
+  and brings the focus node into view after a refocus. A new tick, a hop change and a
+  layer toggle do not move it.
+- **Negative zero.** The engine emits `-0.0` for a sink container that nets to zero.
+  Flows shows `-0.00`, as Accounts / Balances already does.
+- **A world with no `money` block** carries bare numbers for Pop and `MAL` amounts, so
+  those stocks show no currency while the transfers between the same nodes carry one.
+- **`bound_products` ordering** is plain string order, so an upper-case role sorts before
+  a lower-case one. A `local` selector is omitted.
+
+### Agency Boundary Audit (ADR-0003)
+
+| # | Check | Result | Evidence |
+|---|---|---|---|
+| 1 | **Static boundary**: no pipeline module contains intent-generation behavior rules. | Pass | No pipeline module changed. `engine/agents/product.py` gains a read-only method that lists authored role bindings. |
+| 2 | **Contract**: Pop contract sections remain the sole authority for intent generation. | Pass | `engine/agents/pop.py` is unchanged. The client still emits no root intent. |
+| 3 | **Config**: behavior-generation knobs sit under Pop config; pipeline config carries no behavior coefficients. | Pass | No config or config model changed. `bound_products` repeats what `pipeline_role_bindings` already authors. |
+| 4 | **Test**: tests demonstrate Pop-originated intent generation and pipeline non-generation. | Pass | Engine suites unchanged and green. `tests/test_neighborhood_flows.py` asserts nothing in the engine reads the field. Frontend tests assert that focus, hop count, layers and every diagram click send no request. |
+| 5 | **Regression**: no new event implies pipeline-authored economic intent creation. | Pass | No event added or changed. Five ticks on four worlds give the same event stream as the parent commit once the new field is set aside. |
+
+### Known limits
+
+- With several layers on at two or more hops, many pairs share one gap between columns.
+  Their label boxes stack and can sit away from their line. Hovering or focusing a label
+  box marks its line and its two end nodes. A wider layout needs a spec word on density.
+- A long container label or `intent_id` is cut with an ellipsis in its box. Its tooltip
+  and its accessible name carry it in full.
+
+### Test commands and results
+
+Run on 2026-12-30 with Node 22.24 and Python 3.13.
+
+| Command | Where | Result |
+|---|---|---|
+| `python -m pytest tests/test_neighborhood_flows.py -q -p no:cacheprovider` | repository root | 13 passed |
+| `python -m pytest -q --ignore=tests/test_tui.py -p no:cacheprovider` | repository root | 959 passed |
+| `python -m pytest tests/test_tui.py -q -p no:cacheprovider` | repository root | 107 passed, 6 failed: the same six that fail before this handoff (four `test_selectable_log_*`, two `test_h84_older_and_live_*`). `client/` is unchanged |
+| `npm test` | `frontend/` | 1508 passed in 27 files |
+| `npx tsc -b` | `frontend/` | clean |
+| `npx eslint .` | `frontend/` | clean |
+| `npm run build` | `frontend/` | succeeds |
+
+Tests the handoff names (criterion 14):
+
+- `tests/test_neighborhood_flows.py`: `bound_products` on every product entry of the
+  default world, equal to what its role bindings author and ordered by role; an empty
+  array on a product with no bindings (`configs/prototype_v0.yaml`) and on one whose
+  bindings name only agents; the field in `GET /snapshot` and in `state_snapshot`.
+- `frontend/src/flows.test.ts` (119 tests): the seven structural rules, the hop-`0` and
+  hop-`1` sets, rings, reach and "complete", stocks, the sums of one tick.
+- `frontend/src/sections/Flows.test.tsx` (72 tests): the hop control and its bounds,
+  refocus, the default layers, a money-flow sum, the not-held statement, the clicks.
+- `frontend/src/session/session.flows.test.ts` (79 tests): the Flows state, the world
+  reload rule, the held-tick mark, `openFlow`.
+- `frontend/src/App.test.tsx`: key `8`, eight sections, keys `1`–`7` unchanged.
+
+Checks beyond the suites:
+
+- **Against the engine.** An oracle written from the spec text alone computed, from
+  `GET /snapshot` and `GET /history/events`, the node set, every stock and every flow
+  figure for each node as focus at each hop count. The built page was compared with it
+  in headless Chromium over more than 2,000 frames on four worlds, paused and running at
+  3×, across reloads and with failed transfers present: no mismatch.
+- **No simulation change.** Five ticks on four worlds give the same event stream on this
+  commit and on the commit before the work, once `bound_products` and wall-clock fields
+  are set aside. `GET /snapshot` differs only by that field.
+- **Review.** Each piece was reviewed against its criteria, then the whole delivery by a
+  three-part audit whose findings were each verified. Four defects were confirmed and
+  fixed with tests: a Population figure cut off from 10,000 onboarded; a control reached
+  by Tab staying out of view; the focus node out of view after a refocus; a money-flow
+  click that set a product filter hiding the transfers it summed. A browser pass on the
+  fixed build confirmed all four.
+
+---
+
 ## Web client filters, closed obligations, World layout and in-app links (handoff 94)
 
 **Handoff:** `docs/spec/94-web-client-filters-handoff.md` (spec 60 §Web client filters and

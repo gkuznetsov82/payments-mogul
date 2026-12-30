@@ -391,11 +391,26 @@ const flowButtons = (layer?: string) =>
 /** The spoken names of the flows drawn, sorted. */
 const flowNames = (layer?: string) => sorted(flowButtons(layer).map((el) => el.getAttribute('aria-label') ?? ''))
 const flow = (name: string) => screen.getByRole('button', { name })
-const populationLines = () => sorted([...document.querySelectorAll('span[data-flow="population"]')].map((el) => el.textContent ?? ''))
+/** The lines of one entry of a label box, in order. */
+const linesOf = (item: Element) => [...item.querySelectorAll('.flow-line')].map((el) => el.textContent ?? '')
+/** Every line of every Population figure drawn, sorted. */
+const populationLines = () => sorted([...document.querySelectorAll('span[data-flow="population"]')].flatMap(linesOf))
+/** The Population figure of one label box. */
+const populationItem = (box: HTMLElement | null) => {
+  const item = box?.querySelector<HTMLElement>('span[data-flow="population"]')
+  if (!item) throw new Error('the label box lists no Population figure')
+  return item
+}
 /** The label box of one pair of nodes, whichever end the layout put first. */
 const labelOf = (x: string, y: string) =>
   document.querySelector<HTMLElement>(`[data-edge-label="${x}|${y}"]`) ?? document.querySelector<HTMLElement>(`[data-edge-label="${y}|${x}"]`)
 const edgeRanks = () => [...document.querySelectorAll('path[data-edge]')].map((el) => el.getAttribute('data-edge'))
+
+const region = () => screen.getByRole('region', { name: 'Neighborhood diagram' })
+/** What the section passes when it brings an element into view. */
+const NEAREST = { block: 'nearest', inline: 'nearest' }
+/** jsdom has no layout: the calls are recorded, with the element each was made on. */
+const stubScroll = () => vi.spyOn(Element.prototype, 'scrollIntoView').mockImplementation(() => {})
 
 const name = {
   popToRailUsd: 'Money flow of tick 5 from Pop A (pop_a) to Rail One (p_rail): 180.25 USD (3 transfers)',
@@ -697,6 +712,48 @@ describe('Flows: refocus (handoff 95 criterion 7)', () => {
     expect(focusText()).toBe('Focus product · Card One (p_card)')
     session.stop()
   })
+
+  it('brings the new focus node into view once; a new tick, another hop count and a layer toggle leave the scroll alone', async () => {
+    const scroll = stubScroll()
+    const { session, es, user } = await mount()
+    await user.click(increase())
+    // The first render and a hop change do not scroll.
+    expect(scroll).not.toHaveBeenCalled()
+    // A node two columns to the right of the focus.
+    expect(nodeEl('mal:MAL_X').dataset.distance).toBe('2')
+    await user.click(head('mal:MAL_X'))
+    expect(focusedNodes()).toEqual(['mal:MAL_X'])
+    expect(nodeEl('mal:MAL_X').dataset.distance).toBe('0')
+    // The node that now carries data-focus, not the header the mouse pressed.
+    expect(scroll).toHaveBeenCalledTimes(1)
+    expect(scroll.mock.contexts[0]).toBe(nodeEl('mal:MAL_X'))
+    expect(scroll).toHaveBeenLastCalledWith(NEAREST)
+    expect(head('mal:MAL_X')).toHaveFocus()
+
+    // Pressing the focus again is no refocus.
+    await user.click(head('mal:MAL_X'))
+    // A new tick.
+    await emit(es, { event: 'state_snapshot', seq: LAST_SEQ + 1, data: world({ tick_id: 6, simulation_date: '2030-03-07', last_event_seq: LAST_SEQ }) })
+    expect(screen.getByTestId('flows-frame')).toHaveTextContent('tick 6')
+    // Another hop count, down and up.
+    await user.click(decrease())
+    await user.click(increase())
+    await user.click(increase())
+    expect(hopCount()).toBe('3')
+    // Every layer, off and on.
+    for (const layer of ['Money', 'Settlement', 'Population', 'Messages', 'Money', 'Settlement', 'Population', 'Messages']) {
+      await user.click(layerButton(layer))
+    }
+    expect(focusedNodes()).toEqual(['mal:MAL_X'])
+    expect(scroll).toHaveBeenCalledTimes(1)
+
+    // The next refocus scrolls again, to that node.
+    await user.click(head('pop:pop_b'))
+    expect(scroll).toHaveBeenCalledTimes(2)
+    expect(scroll.mock.contexts[1]).toBe(nodeEl('pop:pop_b'))
+    expect(scroll).toHaveBeenLastCalledWith(NEAREST)
+    session.stop()
+  })
 })
 
 // ---------------------------------------------------------------- criterion 8
@@ -759,14 +816,14 @@ describe('Flows: layers (handoff 95 criterion 8)', () => {
     expect(populationLines()).toEqual([])
     await user.click(layerButton('Population'))
     expect(populationLines()).toEqual(
-      sorted(['onboarded 420 · active 400', 'onboarded 77 · active 70', 'absorbed 325.50 USD', 'absorbed 40.00 USD']),
+      sorted(['onboarded 420', 'active 400', 'onboarded 77', 'active 70', 'absorbed 325.50 USD', 'absorbed 40.00 USD']),
     )
-    // Each figure sits on the edge it belongs to.
-    expect(labelOf('pop:pop_a', 'product:p_card')).toHaveTextContent('onboarded 420 · active 400')
-    expect(labelOf('pop:pop_b', 'product:p_card')).toHaveTextContent('onboarded 77 · active 70')
+    // Each figure sits on the edge it belongs to: the two counts of a link on a line each.
+    expect(linesOf(populationItem(labelOf('pop:pop_a', 'product:p_card')))).toEqual(['onboarded 420', 'active 400'])
+    expect(linesOf(populationItem(labelOf('pop:pop_b', 'product:p_card')))).toEqual(['onboarded 77', 'active 70'])
     // 300.00 + 25.50 of tick 5: not the 9999.00 of tick 4, not the Spend outcome.
-    expect(labelOf('pop:pop_a', 'mal:MAL_X')).toHaveTextContent('absorbed 325.50 USD')
-    expect(labelOf('pop:pop_b', 'mal:MAL_X')).toHaveTextContent('absorbed 40.00 USD')
+    expect(linesOf(populationItem(labelOf('pop:pop_a', 'mal:MAL_X')))).toEqual(['absorbed 325.50 USD'])
+    expect(linesOf(populationItem(labelOf('pop:pop_b', 'mal:MAL_X')))).toEqual(['absorbed 40.00 USD'])
     // A Pop's edge to its channel or its custodian is not an instrument link.
     expect(labelOf('pop:pop_a', 'product:p_shop')).toBeNull()
     expect(labelOf('pop:pop_a', 'product:p_bank')).toBeNull()
@@ -775,6 +832,49 @@ describe('Flows: layers (handoff 95 criterion 8)', () => {
     expect(within(box).getAllByRole('button').map((b) => b.getAttribute('aria-label'))).toEqual([name.popToMal])
     await user.click(layerButton('Population'))
     expect(populationLines()).toEqual([])
+    session.stop()
+  })
+
+  it('shows both counts of a link in full from five digits on, each on its own line, and names every Population figure', async () => {
+    const snapshot = world()
+    const link = (popId: 'pop_a' | 'pop_b', onboarded: number, active: number) => {
+      const pop = snapshot.pops![popId]
+      pop.pop_count = onboarded
+      pop.product_links = [{ ...pop.product_links![0], onboarded_count: onboarded, active_count: active, dormant_count: onboarded - active }]
+    }
+    link('pop_a', 10000, 8336)
+    link('pop_b', 1234567, 1034567)
+    const { session, user } = await mount({ snapshot })
+    await user.click(increase())
+    await user.click(layerButton('Population'))
+
+    const five = populationItem(labelOf('pop:pop_a', 'product:p_card'))
+    expect(linesOf(five)).toEqual(['onboarded 10,000', 'active 8,336'])
+    const fiveName = 'Population of Pop A (pop_a) on Card One (p_card): onboarded 10,000 · active 8,336'
+    expect(five).toHaveAttribute('title', fiveName)
+    expect(five).toHaveAccessibleName(fiveName)
+
+    const seven = populationItem(labelOf('pop:pop_b', 'product:p_card'))
+    expect(linesOf(seven)).toEqual(['onboarded 1,234,567', 'active 1,034,567'])
+    const sevenName = 'Population of Pop B (pop_b) on Card One (p_card): onboarded 1,234,567 · active 1,034,567'
+    expect(seven).toHaveAttribute('title', sevenName)
+    expect(seven).toHaveAccessibleName(sevenName)
+
+    // The absorbed amount is one line, named with the tick and its two ends.
+    const absorbed = populationItem(labelOf('pop:pop_a', 'mal:MAL_X'))
+    expect(linesOf(absorbed)).toEqual(['absorbed 325.50 USD'])
+    const absorbedName = 'Absorbed amount of tick 5 from Pop A (pop_a) to Market At Large (MAL_X): 325.50 USD'
+    expect(absorbed).toHaveAttribute('title', absorbedName)
+    expect(absorbed).toHaveAccessibleName(absorbedName)
+
+    // A line of the label box is cut with an ellipsis past its width: 30
+    // characters of the diagram's type fit, and no Population line is longer.
+    const all = populationLines()
+    expect(all).toHaveLength(6)
+    for (const line of all) expect(line.length).toBeLessThanOrEqual(30)
+    // A figure is still text, not a control, and each box is as tall as its lines.
+    for (const item of [five, seven, absorbed]) expect(item.tagName).toBe('SPAN')
+    expectCleanLayout()
     session.stop()
   })
 
@@ -1003,7 +1103,7 @@ describe('Flows: failed transfers and flows that are not held (handoff 95 criter
     await user.click(layerButton('Population'))
     await user.click(increase())
     expect(screen.getByTestId('flows-not-held')).toHaveTextContent('(Population)')
-    expect(populationLines()).toEqual(sorted(['onboarded 420 · active 400', 'onboarded 77 · active 70']))
+    expect(populationLines()).toEqual(sorted(['onboarded 420', 'active 400', 'onboarded 77', 'active 70']))
     await user.click(layerButton('Money'))
     await user.click(layerButton('Settlement'))
 
@@ -1062,7 +1162,7 @@ describe('Flows: failed transfers and flows that are not held (handoff 95 criter
     expect(stocksOf('pop:pop_a')).toHaveLength(4)
     expect(new Set(edgeRanks())).toEqual(new Set(['structure']))
     // The counts of a link are snapshot figures.
-    expect(populationLines()).toEqual(sorted(['onboarded 420 · active 400', 'onboarded 77 · active 70']))
+    expect(populationLines()).toEqual(sorted(['onboarded 420', 'active 400', 'onboarded 77', 'active 70']))
     session.stop()
   })
 })
@@ -1237,6 +1337,65 @@ describe('Flows: clicks open the list behind a figure (handoff 95 criterion 12)'
     session.stop()
   })
 
+  it('a money flow leaves product at All when the focus is an end of it only as a holder, so every summed transfer is listed', async () => {
+    const records = tickRecords()
+    const add = (data: Payload) => records.push(rec(records.length + 1, 5, 'value_transfer_event', data))
+    // The card's claim at the bank pays the scheme: the card is the holder of
+    // the row, the bank its product. No field of the transfer names the card
+    // as a product.
+    add(transfer(5, 'xfer_claim_fee', { product: 'p_bank', holder: 'p_card' }, { product: 'p_scheme' }, money('3.25')))
+    // Two transfers of one edge: the card's claim at the bank, and the card's
+    // own container, both pay the rail.
+    add(transfer(5, 'xfer_claim_rail', { product: 'p_bank', holder: 'p_card' }, { product: 'p_rail' }, money('12.50')))
+    add(transfer(5, 'xfer_own_rail', { product: 'p_card' }, { product: 'p_rail' }, money('0.50')))
+    const { session, user } = await mountApp({ records })
+    await user.click(head('product:p_card'))
+    expect(focusText()).toBe('Focus product · Card One (p_card)')
+    const listed = (id: string) => lines(screen.getByRole('listbox', { name: 'Accounts movements' })).some((line) => line.includes(`id=${id} `))
+    const expectAllProducts = () => {
+      expect(ui(session)).toMatchObject({ section: 'accounts', subtab: { accounts: 'movements' } })
+      expect(screen.getByRole('listbox', { name: 'Accounts movements' })).toHaveFocus()
+      expect(tickFrom().value).toBe('5')
+      expect(tickTo().value).toBe('5')
+      expect(movementFilter('Product').value).toBe(SCOPE_ALL)
+      expect(ui(session).scope[filterKey('accounts', 'product')]).toBeUndefined()
+    }
+
+    // The focus is the paying end only as a holder.
+    await user.click(flow('Money flow of tick 5 from Card One (p_card) to Scheme One (p_scheme): 3.25 USD (1 transfer)'))
+    await screen.findByRole('listbox', { name: 'Accounts movements' })
+    expectAllProducts()
+    expect(listed('xfer_claim_fee')).toBe(true)
+    expect(listed('xfer_old')).toBe(false)
+
+    // One of the two summed transfers reaches the focus through a holder id:
+    // the product filter would list the other one alone.
+    await user.keyboard('8')
+    expect(focusText()).toBe('Focus product · Card One (p_card)')
+    await user.click(flow('Money flow of tick 5 from Card One (p_card) to Rail One (p_rail): 13.00 USD (2 transfers)'))
+    expectAllProducts()
+    expect(listed('xfer_claim_rail')).toBe(true)
+    expect(listed('xfer_own_rail')).toBe(true)
+
+    // Holder rows at both ends: the card's claim to the Pop's row at the card.
+    await user.keyboard('8')
+    await user.click(flow(name.cardToPop))
+    expectAllProducts()
+    expect(listed('xfer_5')).toBe(true)
+
+    // The focus is the receiving end by its own product id: product is the focus.
+    await user.keyboard('8')
+    await user.click(flow(name.bankToCard))
+    expect(movementFilter('Product').value).toBe('p_card')
+    expect(ui(session).scope[filterKey('accounts', 'product')]).toBe('p_card')
+    expect(tickFrom().value).toBe('5')
+    expect(tickTo().value).toBe('5')
+    expect(listed('xfer_5_cash')).toBe(true)
+    // The filter is real: a transfer that names the card only as a holder is not in this list.
+    expect(listed('xfer_claim_fee')).toBe(false)
+    session.stop()
+  })
+
   it('a settlement flow opens Books / Movements with the tick range set to that tick', async () => {
     const { session, user } = await mountApp()
     await user.click(head('product:p_card'))
@@ -1384,6 +1543,140 @@ describe('Flows: a world reload (spec 60 §Focus and hops)', () => {
     expect(focusText()).toBe('Focus vendor · Mid Bank (v_mid)')
     expect(focusedNodes()).toEqual(['vendor:v_mid'])
     expect(hopCount()).toBe('2')
+    session.stop()
+  })
+})
+
+// ---------------------------------------------------------------- keyboard focus is brought into view
+
+describe('Flows: a control the keyboard reaches is scrolled into view (spec 62 web.focus.ring)', () => {
+  it('brings every node header, stock and flow the Tab key reaches into view, and not the region itself', async () => {
+    const { session, user } = await mount()
+    const scroll = stubScroll()
+    // Into the diagram from the control before it: the region is a Tab stop
+    // of its own and is not scrolled to.
+    act(() => layerButton('Messages').focus())
+    await user.tab()
+    expect(region()).toHaveFocus()
+    expect(scroll).not.toHaveBeenCalled()
+
+    const controls = region().querySelectorAll('button').length
+    const visited: Element[] = []
+    for (let step = 1; step <= controls; step++) {
+      await user.tab()
+      const reached = document.activeElement as Element
+      expect(screen.getByTestId('flows-canvas').contains(reached)).toBe(true)
+      visited.push(reached)
+      // Once per move, on the control that took focus.
+      expect(scroll).toHaveBeenCalledTimes(step)
+      expect(scroll.mock.contexts[step - 1]).toBe(reached)
+      expect(scroll).toHaveBeenLastCalledWith(NEAREST)
+    }
+    expect(new Set(visited).size).toBe(controls)
+    for (const control of [
+      head('vendor:v_zeta'),
+      stock('product:p_card', 'container0'),
+      stock('pop:pop_a', 'bank_claim'),
+      flow(name.popToRailUsd),
+      flow(name.settledCardToScheme),
+    ]) {
+      expect(visited).toContain(control)
+    }
+    // Back with Shift+Tab: the control before the last one.
+    await user.tab({ shift: true })
+    expect(document.activeElement).toBe(visited[controls - 2])
+    expect(scroll).toHaveBeenCalledTimes(controls + 1)
+    expect(scroll.mock.contexts[controls]).toBe(visited[controls - 2])
+
+    // Focus put on the region itself scrolls nothing.
+    act(() => region().focus())
+    expect(region()).toHaveFocus()
+    expect(scroll).toHaveBeenCalledTimes(controls + 1)
+    session.stop()
+  })
+
+  it('a mouse click does not shift the diagram; the keyboard brings a control into view again after one', async () => {
+    const { session, user } = await mount()
+    const scroll = stubScroll()
+    // The focus node already: nothing is redrawn.
+    await user.click(head('vendor:v_zeta'))
+    expect(head('vendor:v_zeta')).toHaveFocus()
+    await user.click(flow(name.popToRailUsd))
+    expect(flow(name.popToRailUsd)).toHaveFocus()
+    await user.click(stock('product:p_card', 'container0'))
+    expect(stock('product:p_card', 'container0')).toHaveFocus()
+    expect(scroll).not.toHaveBeenCalled()
+
+    // Tab from the control the mouse pressed.
+    await user.tab()
+    expect(stock('product:p_card', 'container1')).toHaveFocus()
+    expect(scroll).toHaveBeenCalledTimes(1)
+    expect(scroll.mock.contexts[0]).toBe(stock('product:p_card', 'container1'))
+    expect(scroll).toHaveBeenLastCalledWith(NEAREST)
+
+    // A press on the empty canvas gives focus to the region, and Tab goes on from there.
+    await user.click(screen.getByTestId('flows-canvas'))
+    expect(region()).toHaveFocus()
+    expect(scroll).toHaveBeenCalledTimes(1)
+    await user.tab()
+    expect(head('vendor:v_zeta')).toHaveFocus()
+    expect(scroll).toHaveBeenCalledTimes(2)
+    expect(scroll.mock.contexts[1]).toBe(head('vendor:v_zeta'))
+
+    // The mouse presses a control, focus leaves the diagram, and Shift+Tab
+    // comes back in at its last control: that move is the keyboard's.
+    await user.click(stock('product:p_card', 'container0'))
+    expect(scroll).toHaveBeenCalledTimes(2)
+    act(() => (document.activeElement as HTMLElement).blur())
+    await user.tab({ shift: true })
+    const buttons = region().querySelectorAll('button')
+    const last = buttons[buttons.length - 1]
+    expect(last).toHaveFocus()
+    expect(scroll).toHaveBeenCalledTimes(3)
+    expect(scroll.mock.contexts[2]).toBe(last)
+    session.stop()
+  })
+
+  it('leaves the diagram where it is when the browser says the focus is not the keyboard\'s', async () => {
+    const { session, user } = await mount()
+    const scroll = stubScroll()
+    // jsdom matches :focus-visible on every focused element. A browser does
+    // not match it on a button a pointer focused: that answer is honoured.
+    const matches = Element.prototype.matches
+    const seen: Element[] = []
+    vi.spyOn(Element.prototype, 'matches').mockImplementation(function (this: Element, selectors: string) {
+      if (selectors !== ':focus-visible') return matches.call(this, selectors)
+      seen.push(this)
+      return false
+    })
+    act(() => region().focus())
+    await user.tab()
+    await user.tab()
+    expect(head('product:p_card')).toHaveFocus()
+    // The section asked about each control that took focus, and did not scroll.
+    expect(seen).toHaveLength(2)
+    expect(seen[0]).toBe(head('vendor:v_zeta'))
+    expect(seen[1]).toBe(head('product:p_card'))
+    expect(scroll).not.toHaveBeenCalled()
+    session.stop()
+  })
+
+  it('moves focus and refocuses where the environment has no scrollIntoView', async () => {
+    const { session, user } = await mount()
+    const prototype = Element.prototype as { scrollIntoView?: unknown }
+    const original = prototype.scrollIntoView
+    prototype.scrollIntoView = undefined
+    try {
+      act(() => region().focus())
+      await user.tab()
+      expect(head('vendor:v_zeta')).toHaveFocus()
+      await user.tab()
+      await user.keyboard('{Enter}')
+      expect(focusText()).toBe('Focus product · Card One (p_card)')
+      expect(head('product:p_card')).toHaveFocus()
+    } finally {
+      prototype.scrollIntoView = original
+    }
     session.stop()
   })
 })

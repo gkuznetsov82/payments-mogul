@@ -108,6 +108,8 @@ body {
      and border, the focus node the accent border; a money edge is text, a
      settlement edge muted. Nothing is drawn in the alert colour. */
   .flow-node {
+    /* Brought into view after a refocus, the node keeps the canvas pad. */
+    scroll-margin: 12px;
     position: absolute;
     display: flex;
     flex-direction: column;

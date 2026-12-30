@@ -1264,10 +1264,74 @@ describe('tickFlows (spec 60 §Layers, spec 52 §Neighborhood flows)', () => {
         transfer(TICK, usd('0.70'), { sp: 'p_rail', dp: 'p_card' }),
       ])
       expect(edges).toEqual([
-        { layer: 'money', from: P('p_rail'), to: P('p_card'), amount: 31, currency: 'USD', count: 3 },
+        { layer: 'money', from: P('p_rail'), to: P('p_card'), amount: 31, currency: 'USD', count: 3, fromByProduct: true, toByProduct: true },
         // The other direction is an edge of its own.
-        { layer: 'money', from: P('p_card'), to: P('p_rail'), amount: 5, currency: 'USD', count: 1 },
+        { layer: 'money', from: P('p_card'), to: P('p_rail'), amount: 5, currency: 'USD', count: 1, fromByProduct: true, toByProduct: true },
       ])
+    })
+
+    it('records for each end whether it is the product of that side on every transfer the figure sums', () => {
+      const ends = (edges: FlowEdge[]) => edges.map((edge) => [edge.from, edge.to, edge.amount, edge.count, edge.fromByProduct, edge.toByProduct])
+      // Both ends by product id.
+      expect(ends(money([transfer(TICK, usd('1.00'), { sp: 'p_card', dp: 'p_rail' })]))).toEqual([[P('p_card'), P('p_rail'), 1, 1, true, true]])
+      // The paying end by holder id: the card's claim at the bank pays the rail.
+      // No field of the transfer names the card as a product.
+      expect(ends(money([transfer(TICK, usd('2.00'), { sh: 'p_card', sp: 'p_bank', dp: 'p_rail' })]))).toEqual([
+        [P('p_card'), P('p_rail'), 2, 1, false, true],
+      ])
+      // The receiving end by holder id: the rail pays into that claim.
+      expect(ends(money([transfer(TICK, usd('3.00'), { sp: 'p_rail', dh: 'p_card', dp: 'p_bank' })]))).toEqual([
+        [P('p_rail'), P('p_card'), 3, 1, true, false],
+      ])
+      // Holder rows at both ends, a Pop's among them.
+      expect(ends(money([transfer(TICK, usd('4.00'), { sh: 'p_card', sp: 'p_bank', dh: 'pop_m', dp: 'p_card' })]))).toEqual([
+        [P('p_card'), POP('pop_m'), 4, 1, false, false],
+      ])
+      // A mix on one edge: one transfer through a holder id is enough, whichever comes first.
+      const byProduct = () => transfer(TICK, usd('0.50'), { sp: 'p_card', dp: 'p_rail' })
+      const byHolder = () => transfer(TICK, usd('12.50'), { sh: 'p_card', sp: 'p_bank', dp: 'p_rail' })
+      expect(ends(money([byProduct(), byHolder(), byProduct()]))).toEqual([[P('p_card'), P('p_rail'), 13.5, 3, false, true]])
+      expect(ends(money([byHolder(), byProduct()]))).toEqual([[P('p_card'), P('p_rail'), 13, 2, false, true]])
+      // Each direction and each currency is an edge of its own, with its own answer.
+      expect(
+        ends(
+          money([
+            byHolder(),
+            transfer(TICK, usd('7.00'), { sp: 'p_rail', dp: 'p_card' }),
+            transfer(TICK, { amount: '9.00', currency: 'EUR' }, { sp: 'p_card', dp: 'p_rail' }),
+          ]),
+        ),
+      ).toEqual([
+        [P('p_card'), P('p_rail'), 12.5, 1, false, true],
+        [P('p_rail'), P('p_card'), 7, 1, true, true],
+        [P('p_card'), P('p_rail'), 9, 1, true, true],
+      ])
+      // A holder that is not shown leaves the end at the row's product: by product id.
+      expect(ends(money([transfer(TICK, usd('5.00'), { sh: 'pop_m', sp: 'p_bank', dp: 'p_rail' })], without(POP('pop_m'))))).toEqual([
+        [P('p_bank'), P('p_rail'), 5, 1, true, true],
+      ])
+      // A failed transfer through a holder id is not summed and decides nothing.
+      expect(ends(money([byProduct(), transfer(TICK, usd('99.00'), { sh: 'p_card', sp: 'p_bank', dp: 'p_rail' }, { status: 'failed' })]))).toEqual([
+        [P('p_card'), P('p_rail'), 0.5, 1, true, true],
+      ])
+      // A holder id that is the row's own product id names the product all the same.
+      expect(ends(money([transfer(TICK, usd('6.00'), { sh: 'p_card', sp: 'p_card', dp: 'p_rail' })]))).toEqual([
+        [P('p_card'), P('p_rail'), 6, 1, true, true],
+      ])
+    })
+
+    it('only a money edge says whether its ends are products of its transfers', () => {
+      const flows = tickFlows(graph, everything, TICK, {
+        ...NONE,
+        books: [resolution(TICK, usd('1.00'), { payer: 'p_card', beneficiary: 'p_rail' })],
+        pipeline: [intent(TICK, 'p_card', 'p_rail', 'Load', usd('1.00'))],
+      })
+      for (const edge of [...flows.settlement, ...flows.messages]) {
+        expect(edge).not.toHaveProperty('fromByProduct')
+        expect(edge).not.toHaveProperty('toByProduct')
+      }
+      expect(flows.settlement).toHaveLength(1)
+      expect(flows.messages).toHaveLength(1)
     })
 
     it('reads only the events of the given tick', () => {

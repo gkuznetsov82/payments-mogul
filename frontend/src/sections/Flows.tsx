@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   COLUMN_GAP,
   FLOW_LAYERS,
@@ -49,9 +49,13 @@ const LABEL_GAP = 2
 interface EdgeItem {
   key: string
   layer: FlowLayer
-  /** One line, or two for a message: its `intent_id`, then its amount, so a
-   *  long id never pushes the figure out of the box. */
+  /** One line, or two: a message is its `intent_id`, then its amount, and a
+   *  link is its onboarded count, then its active count, so that no figure is
+   *  pushed out of the box. */
   lines: string[]
+  /** A Population figure in full, with the two nodes it lies between: its
+   *  title and its spoken name. */
+  figure?: string
   /** A flow: its spoken name, with both ends spelled out, and the list it opens. */
   flow?: { name: string; kind: FlowKind; product?: string; intentId?: string }
 }
@@ -156,14 +160,20 @@ function buildScene(input: {
       if (other.kind === 'product') {
         // The link of that Pop to that instrument: its counts, when carried.
         const link = popLink(snapshot, pop.id, other.id)
-        const parts: string[] = []
-        if (typeof link?.onboarded_count === 'number') parts.push(`onboarded ${fmtCount(link.onboarded_count)}`)
-        if (typeof link?.active_count === 'number') parts.push(`active ${fmtCount(link.active_count)}`)
-        if (parts.length) pair.items.push({ key: 'population', layer: 'population', lines: [parts.join(' · ')] })
+        // A line each: side by side, the second count is cut from five digits on.
+        const lines: string[] = []
+        if (typeof link?.onboarded_count === 'number') lines.push(`onboarded ${fmtCount(link.onboarded_count)}`)
+        if (typeof link?.active_count === 'number') lines.push(`active ${fmtCount(link.active_count)}`)
+        if (lines.length) {
+          const figure = `Population of ${nodeName(pop)} on ${nodeName(other)}: ${lines.join(' · ')}`
+          pair.items.push({ key: 'population', layer: 'population', lines, figure })
+        }
       } else if (other.kind === 'mal') {
         const absorbed = flows.absorbed.get(pop.key)
         if (absorbed) {
-          pair.items.push({ key: 'absorbed', layer: 'population', lines: [`absorbed ${fmtAmount(absorbed.amount, dp, absorbed.currency)}`] })
+          const amount = fmtAmount(absorbed.amount, dp, absorbed.currency)
+          const figure = `Absorbed amount of tick ${tick} from ${nodeName(pop)} to ${nodeName(other)}: ${amount}`
+          pair.items.push({ key: 'absorbed', layer: 'population', lines: [`absorbed ${amount}`], figure })
         }
       }
     }
@@ -189,8 +199,16 @@ function buildScene(input: {
         flow: {
           name: `${word.name} flow of tick ${tick} from ${nodeName(node(edge.from))} to ${nodeName(node(edge.to))}: ${what} (${summed})`,
           kind,
-          // A money edge keeps the product filter when the focus is a product end of it.
-          product: kind === 'money' && focus.kind === 'product' && (edge.from === focus.key || edge.to === focus.key) ? focus.id : undefined,
+          // A money edge keeps the product filter when the focus is a product
+          // end of it: the product of that side on every transfer it sums. An
+          // end the focus is only as a holder is not one, since the product
+          // filter of Accounts / Movements would leave those transfers out.
+          product:
+            kind === 'money' &&
+            focus.kind === 'product' &&
+            ((edge.from === focus.key && edge.fromByProduct) || (edge.to === focus.key && edge.toByProduct))
+              ? focus.id
+              : undefined,
           intentId: edge.intentId,
         },
       })
@@ -233,6 +251,11 @@ function buildScene(input: {
   }
 }
 
+/** Scrolls the least that shows `el` whole. Nothing where there is no layout to scroll. */
+function bringIntoView(el: Element | null | undefined): void {
+  if (el && typeof el.scrollIntoView === 'function') el.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+}
+
 /**
  * Flows (spec 60 §Neighborhood flows, ADR-0011). The operator focuses one
  * node and sees the neighborhood within the hop count: structure and stocks
@@ -258,6 +281,26 @@ export function Flows() {
     const focus = focusKey === null ? undefined : graph.nodes.get(focusKey)
     return focus ? neighborhood(graph, focus, hops) : null
   }, [graph, focusKey, hops])
+
+  const canvas = useRef<HTMLDivElement>(null)
+  // A refocus redraws with the new focus in the first column, wherever the
+  // diagram was scrolled to: the focus node is brought into view. Only a
+  // change of focus does this; a new tick, another hop count or a layer
+  // toggle leaves the scroll where the operator put it.
+  const focusShown = useRef(focusKey)
+  useLayoutEffect(() => {
+    const was = focusShown.current
+    focusShown.current = focusKey
+    if (was !== null && focusKey !== null && was !== focusKey) bringIntoView(canvas.current?.querySelector('[data-focus]'))
+  }, [focusKey])
+  // Whether the last press in the diagram was a pointer's, not a key's. A
+  // control the keyboard reaches is scrolled into view (a browser leaves a
+  // focused control that is partly visible where it is); a click never
+  // shifts the diagram.
+  const pointerPress = useRef(false)
+  const pointerDown = () => {
+    pointerPress.current = true
+  }
 
   // The frame: the latest snapshot and the events of its tick (spec 60 §Tick
   // and missing history). Before the first commit there is no committed tick,
@@ -402,8 +445,33 @@ export function Flows() {
           {committed && ` Flow figures are those of tick ${fmtCount(tick)}, the last tick held.`}
         </p>
       )}
-      <section role="region" aria-label="Neighborhood diagram" tabIndex={0} className="panel min-h-32 flex-1 overflow-auto text-xs">
-        <div className="relative" style={{ width, height }} data-testid="flows-canvas">
+      <section
+        role="region"
+        aria-label="Neighborhood diagram"
+        tabIndex={0}
+        className="panel min-h-32 flex-1 overflow-auto text-xs"
+        onPointerDownCapture={pointerDown}
+        onMouseDownCapture={pointerDown}
+        onKeyDownCapture={() => {
+          pointerPress.current = false
+        }}
+        onBlur={(event) => {
+          // Focus left the diagram: the next focus in it is not this press's.
+          if (!event.currentTarget.contains(event.relatedTarget)) pointerPress.current = false
+        }}
+      >
+        <div
+          ref={canvas}
+          className="relative"
+          style={{ width, height }}
+          data-testid="flows-canvas"
+          onFocus={(event) => {
+            // `:focus-visible` is the browser's own word on keyboard focus; the
+            // press flag covers an environment that matches it on every focus.
+            const control: Element = event.target
+            if (!pointerPress.current && control.matches(':focus-visible')) bringIntoView(control)
+          }}
+        >
           <svg className="absolute left-0 top-0" width={width} height={height} aria-hidden="true">
             <g transform={`translate(${PAD} ${PAD})`}>
               {drawn.map(({ id, path, rank }) => (
@@ -497,7 +565,16 @@ export function Flows() {
                       {lines}
                     </button>
                   ) : (
-                    <span key={item.key} className="flow-item tone-muted" data-flow={item.layer}>
+                    // A figure, not a control: named in full like the flows
+                    // beside it, so that a line the box cuts can still be read.
+                    <span
+                      key={item.key}
+                      role="img"
+                      className="flow-item tone-muted"
+                      data-flow={item.layer}
+                      aria-label={item.figure}
+                      title={item.figure}
+                    >
                       {lines}
                     </span>
                   )
