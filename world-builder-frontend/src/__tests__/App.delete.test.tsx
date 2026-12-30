@@ -1,7 +1,7 @@
 /* The guided delete, the graph actions and the diagnostics of the World
- * Builder page, end to end (spec 97 §Delete, §Editor UI; ADR-0012 decision
- * 22; acceptance criteria 7 and 19, UI side). The service is a mocked `fetch`
- * that answers with payloads captured from the real service
+ * Builder page, end to end (spec 97 §Delete, §Editor UI; ADR-0012 decisions
+ * 22 and 27; acceptance criteria 7, 19 and 28, UI side). The service is a
+ * mocked `fetch` that answers with payloads captured from the real service
  * (deleteHarness.ts).
  */
 
@@ -12,6 +12,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import App from "../App";
 import type { SessionState } from "../lib/editorTypes";
 import {
+  CHANNEL_LINK_PATH,
   deleteCaptured,
   deleteService,
   GIFT_LINK_PATH,
@@ -235,7 +236,7 @@ describe("guided delete (criterion 7)", () => {
 });
 
 describe("guided delete: cascade", () => {
-  it("a path the service refuses is shown in the dialog; Cascade is previewed, confirmed and undone", async () => {
+  it("paths that cannot be used are shown disabled with the reason; Cascade is previewed, confirmed and undone", async () => {
     const { service, user } = await openWorld("calendar");
     await editMode(user);
     await selectNode("calendar:cal_main");
@@ -248,25 +249,27 @@ describe("guided delete: cascade", () => {
     );
     expect(within(dialog).queryByTestId("delete-attempt-error")).toBeNull();
 
-    // A region cannot stand without its calendar: remove dependents is refused.
-    await user.click(within(dialog).getByTestId("delete-remove-dependents"));
-    const error = await screen.findByTestId("delete-attempt-error");
-    expect(error).toHaveAttribute("data-on-reference", "remove_dependents");
-    expect(error.textContent).toContain("cannot settle 1 reference(s)");
-    expect(error.textContent).toContain("The draft is unchanged");
-    expect(previewBodies(service)[1]).toEqual({
-      operations: [{ op: "delete_calendar", args: { calendar_id: "cal_main", on_reference: "remove_dependents" } }],
-    });
-    // The dialog is still open on the same reference, and that path is closed.
-    expect(screen.getAllByTestId("delete-reference")).toHaveLength(1);
-    expect(screen.getByTestId("delete-remove-dependents")).toBeDisabled();
+    // A region cannot stand without its calendar and the draft has no other
+    // calendar: the dialog says so before the author chooses.
+    const removeDependents = within(dialog).getByTestId("delete-remove-dependents");
+    expect(removeDependents).toBeDisabled();
+    expect(removeDependents).toHaveAttribute("data-unavailable", "true");
+    expect(within(dialog).getByTestId("delete-rebind")).toBeDisabled();
+    const reasons = within(dialog).getAllByTestId("delete-unavailable-reason");
+    expect(reasons.map((r) => r.getAttribute("data-path"))).toEqual(["rebind", "remove_dependents"]);
+    expect(reasons[1].textContent).toContain("no dependent row to remove");
+    await user.click(removeDependents);
+    expect(service.callsTo("POST", "/preview")).toHaveLength(1);
     expect(service.callsTo("POST", "/apply")).toHaveLength(0);
     expect(yamlText()).toBe(before);
 
-    // The author chooses again.
+    // The cascade can be used, and says what else it deletes.
+    expect(within(dialog).getByTestId("delete-cascade")).toHaveTextContent(
+      "Cascade: also delete region 'region_home'",
+    );
     await user.click(screen.getByTestId("delete-cascade"));
-    await waitFor(() => expect(service.callsTo("POST", "/preview")).toHaveLength(3));
-    expect(previewBodies(service)[2]).toEqual({
+    await waitFor(() => expect(service.callsTo("POST", "/preview")).toHaveLength(2));
+    expect(previewBodies(service)[1]).toEqual({
       operations: [{ op: "delete_calendar", args: { calendar_id: "cal_main", on_reference: "cascade" } }],
     });
     const removed = await screen.findAllByTestId("removed-row");
@@ -291,6 +294,96 @@ describe("guided delete: cascade", () => {
     await user.click(screen.getByTestId("btn-undo"));
     await waitFor(() =>
       expect(graphNodeIds()).toEqual(expect.arrayContaining(["calendar:cal_main", "region:region_home"])),
+    );
+    expect(yamlText()).toBe(before);
+  });
+});
+
+describe("guided delete: a vendor's last product (criterion 28)", () => {
+  const CHANNEL_NODE = "product:vendor_merchants_row/prod_card_acceptance";
+  const MERCHANTS_NODE = "vendor:vendor_merchants_row";
+  const DELETE_CHANNEL = { product_id: "prod_card_acceptance", vendor_id: "vendor_merchants_row" };
+
+  it("the dialog offers the cascade, which also deletes the vendor, and shows the other paths as unavailable", async () => {
+    const { service, user } = await openWorld("channel");
+    await editMode(user);
+    await selectNode(CHANNEL_NODE);
+    await user.click(graphAction("delete_product"));
+    const dialog = await screen.findByTestId("delete-dialog");
+    expect(previewBodies(service)).toEqual([
+      { operations: [{ op: "delete_product", args: DELETE_CHANNEL }] },
+    ]);
+    expect(within(dialog).getByTestId("delete-reference")).toHaveAttribute("data-path", CHANNEL_LINK_PATH);
+
+    // Rebind and remove dependents are there, disabled, each with the reason.
+    for (const id of ["delete-rebind", "delete-remove-dependents"]) {
+      const button = within(dialog).getByTestId(id);
+      expect(button).toBeDisabled();
+      expect(button).toHaveAttribute("data-unavailable", "true");
+    }
+    const reasons = within(dialog).getAllByTestId("delete-unavailable-reason");
+    expect(reasons.map((r) => r.getAttribute("data-path"))).toEqual(["rebind", "remove_dependents"]);
+    for (const reason of reasons) {
+      expect(reason.textContent).toContain(
+        "'prod_card_acceptance' is the last product of vendor 'vendor_merchants_row'",
+      );
+    }
+    expect(within(dialog).queryByTestId("delete-rebind-target")).toBeNull();
+    // The cascade says that it also deletes the vendor.
+    const cascade = within(dialog).getByTestId("delete-cascade");
+    expect(cascade).toBeEnabled();
+    expect(cascade).toHaveTextContent("Cascade: also delete vendor 'vendor_merchants_row'");
+    // Nothing was removed.
+    expect(graphNodeIds()).toEqual(expect.arrayContaining([CHANNEL_NODE, MERCHANTS_NODE]));
+    expect(service.callsTo("POST", "/apply")).toHaveLength(0);
+    expect(screen.queryByTestId("preview-confirm")).toBeNull();
+  });
+
+  it("the cascade preview lists the vendor; Confirm removes both and Undo restores both", async () => {
+    const { service, user } = await openWorld("channel");
+    await editMode(user);
+    await selectNode(CHANNEL_NODE);
+    const before = yamlText();
+    await user.click(graphAction("delete_product"));
+    const dialog = await screen.findByTestId("delete-dialog");
+
+    // The chosen path is previewed before any confirm.
+    await user.click(within(dialog).getByTestId("delete-cascade"));
+    await waitFor(() => expect(service.callsTo("POST", "/preview")).toHaveLength(2));
+    expect(previewBodies(service)[1]).toEqual({
+      operations: [{ op: "delete_product", args: { ...DELETE_CHANNEL, on_reference: "cascade" } }],
+    });
+    const removed = await screen.findAllByTestId("removed-row");
+    expect(screen.queryByTestId("delete-dialog")).toBeNull();
+    const listed = removed.map((r) => r.textContent).join(" | ");
+    expect(listed).toContain("world.vendor_agents[vendor_merchants_row].products[prod_card_acceptance]");
+    const vendorRow = removed.find((r) => r.textContent?.startsWith("vendor "))!;
+    expect(vendorRow.textContent).toContain("world.vendor_agents[vendor_merchants_row]");
+    expect(vendorRow.textContent).toContain("the delete leaves it with no product");
+    expect(listed).toContain(CHANNEL_LINK_PATH);
+    expect(removed).toHaveLength(deleteCaptured.channelCascade().body.removed.length);
+    expect(service.callsTo("POST", "/apply")).toHaveLength(0);
+    expect(graphNodeIds()).toEqual(expect.arrayContaining([CHANNEL_NODE, MERCHANTS_NODE]));
+    expect(yamlText()).toBe(before);
+
+    // Confirm removes both.
+    await user.click(screen.getByTestId("preview-confirm"));
+    await waitFor(() => expect(screen.queryByTestId("preview-dialog")).toBeNull());
+    expect(service.callsTo("POST", "/apply")[0].body).toEqual({
+      preview_id: deleteCaptured.channelCascade().body.preview_id,
+    });
+    await waitFor(() => expect(graphNodeIds()).not.toContain(CHANNEL_NODE));
+    expect(graphNodeIds()).not.toContain(MERCHANTS_NODE);
+    expect(yamlText()).toBe(deleteCaptured.channelApplied().body.document.yaml_text);
+    expect(yamlText()).not.toContain("vendor_merchants_row");
+    expect(yamlText()).not.toContain("prod_card_acceptance");
+    const undo = screen.getByTestId("btn-undo");
+    expect(undo).toHaveAttribute("title", "Undo: delete_product");
+
+    // Undo restores both, and the link.
+    await user.click(undo);
+    await waitFor(() =>
+      expect(graphNodeIds()).toEqual(expect.arrayContaining([CHANNEL_NODE, MERCHANTS_NODE])),
     );
     expect(yamlText()).toBe(before);
   });

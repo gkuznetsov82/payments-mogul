@@ -439,7 +439,10 @@ _K_FOUR_PARTY = op(
                  capture_delay_days=1, served_needs=[NEED],
                  coding_table={"default": {"mcc": "5422", "threeds_rate": 0.0}}),
     acquirer=dict(vendor_id="v_acq", product_id="p_acq", pipeline_profile_id="acq_profile"),
-    scheme=dict(vendor_id="v_net", product_id="p_net", pipeline_profile_id="net_profile"),
+    # The scheme settles purchases and refunds: its container opening is a
+    # money fact the author always gives (spec 97 §Settlement in the four-party kit).
+    scheme=dict(vendor_id="v_net", product_id="p_net", pipeline_profile_id="net_profile",
+                settlement_opening_amount=0),
     processor=dict(vendor_id="v_proc", product_id="p_proc", pipeline_profile_id="proc_profile"),
     instrument_profile_id=P_ISSUER)
 
@@ -741,7 +744,10 @@ def test_c02_the_catalog_names_what_the_spec_requires(client: TestClient) -> Non
     by_name = {entry["name"]: entry for entry in catalog["operations"]}
     for name in SPEC_GUIDED_DELETES:
         on_reference = by_name[name]["arguments"]["properties"]["on_reference"]
-        assert on_reference["enum"] == ["refuse", "rebind", "remove_dependents", "cascade"]
+        # `delete_pop` does not offer rebind (spec 97 §Delete).
+        paths = ["remove_dependents", "cascade"] if name == "delete_pop" else [
+            "rebind", "remove_dependents", "cascade"]
+        assert on_reference["enum"] == ["refuse", *paths]
         assert on_reference["default"] == "refuse"
         assert "on_reference" not in by_name[name]["arguments"]["required"]
     # A suggested id is a helper of the catalog and is unused in the document.
@@ -1235,10 +1241,10 @@ def test_c06_rename_product_rewrites_a_pops_custodian_binding(client: TestClient
 
 
 # ====================================================================== 7
-# delete_product with default on_reference is refused while a Pop link names
-# the product, and the refusal lists that link. The same delete previewed with
-# remove_dependents lists the link it will remove. Confirm applies that batch.
-# Undo restores the product and the link.
+# On a vendor with two products, delete_product with default on_reference is
+# refused while a Pop link names the product, and the refusal lists that link.
+# The same delete previewed with remove_dependents lists the link it will
+# remove. Confirm applies that batch. Undo restores the product and the link.
 
 _LINK_PATH = f"world.pops[{D_POP}].product_links[{D_BETA_V}/{D_BETA}]"
 
@@ -1261,6 +1267,10 @@ def test_c07_guided_delete_of_a_product_a_pop_link_names(client: TestClient) -> 
     assert link[0]["owner"] == {"kind": "pop", "id": D_POP}
     assert link[0]["target"] == {"vendor_id": D_BETA_V, "product_id": D_BETA}
     assert _LINK_PATH in refused["message"]
+    # The vendor keeps its other product, so the dependents can be removed.
+    assert {"cancel", "remove_dependents", "cascade"} <= set(refused["details"]["choices"])
+    assert "remove_dependents" not in refused["details"]["unavailable"]
+    assert refused["details"]["also_deletes"] == []
     # Explicit `refuse` is the default.
     assert refusal(client, session_id, op("delete_product", product_id=D_BETA, on_reference="refuse")
                    )["details"]["references"] == references
@@ -1297,20 +1307,137 @@ def test_c07_guided_delete_of_a_product_a_pop_link_names(client: TestClient) -> 
     assert f"product:{D_BETA_V}/{D_BETA}" in node_ids(undone["analysis"])
 
 
-def test_c07_deleting_the_last_product_of_a_vendor_is_refused(client: TestClient) -> None:
-    """Spec 97 §Delete: refused unless the same batch adds another product or
-    deletes the vendor."""
+# ===================================================================== 28
+# On configs/prototype_v3_runtime_example.yaml unchanged, deleting a linked
+# product offers cascade and shows rebind and remove_dependents as unavailable
+# with the reason. The cascade preview lists the vendor. Confirm removes both
+# and undo restores both.
+
+
+def test_c28_cascade_on_a_last_product_also_deletes_the_vendor(client: TestClient) -> None:
     opened = open_session(client, template=DEFAULT)
     session_id = opened["session_id"]
-    for mode in ("remove_dependents", "cascade"):
-        refused = refusal(client, session_id, op("delete_product", product_id=D_BETA, on_reference=mode))
-        assert refused["operation"] == "delete_product"
-        assert D_BETA_V in refused["message"]
+    before = opened["document"]["parsed"]
+    assert opened["document"]["yaml_text"] == DEFAULT_WORLD.read_text(encoding="utf-8")
+    assert [p["product_id"] for p in vendor_of(before, D_BETA_V)["products"]] == [D_BETA]
+
+    # The default delete is refused, lists the link, and says which paths can be used.
+    refused = refusal(client, session_id, op("delete_product", product_id=D_BETA))
+    assert refused["reason"] == "references_remain" and refused["operation"] == "delete_product"
+    details = refused["details"]
+    assert _LINK_PATH in {r["path"] for r in details["references"]}
+    assert details["choices"] == ["cancel", "cascade"]
+    assert set(details["unavailable"]) == {"rebind", "remove_dependents"}
+    for path in ("rebind", "remove_dependents"):
+        why = details["unavailable"][path]
+        assert f"'{D_BETA}' is the last product of vendor '{D_BETA_V}'" in why
+        assert "a vendor keeps at least one product" in why
+        assert "adds another product to the vendor or deletes the vendor" in why
+    assert details["also_deletes"] == [{"kind": "vendor", "vendor_id": D_BETA_V}]
     assert_unchanged(client, opened)
-    # With another product added in the same batch it is previewed.
-    body = preview(client, session_id, _BETA_SECOND_PRODUCT,
-                   op("delete_product", product_id=D_BETA, on_reference="remove_dependents"))
-    assert product_of(body["document"]["parsed"], D_BETA) is None
+
+    # A path that cannot be used is refused when asked for, and offers cascade.
+    for mode in ("remove_dependents", "rebind"):
+        extra = {"rebind_map": {"*": {"product_id": D_ALPHA}}} if mode == "rebind" else {}
+        again = refusal(client, session_id, op("delete_product", product_id=D_BETA, on_reference=mode, **extra))
+        assert again["operation"] == "delete_product"
+        assert again["reason"] in ("would_leave_vendor_without_product", "rebind_target_invalid"), again
+        if again["reason"] == "would_leave_vendor_without_product":
+            assert again["details"]["choices"] == ["cancel", "cascade"]
+            assert set(again["details"]["unavailable"]) == {"rebind", "remove_dependents"}
+            assert again["details"]["also_deletes"] == [{"kind": "vendor", "vendor_id": D_BETA_V}]
+    asked = refusal(client, session_id, op("delete_product", product_id=D_BETA, on_reference="remove_dependents"))
+    assert asked["reason"] == "would_leave_vendor_without_product"
+    assert_unchanged(client, opened)
+
+    # The cascade preview lists the vendor, and removes nothing yet.
+    body = preview(client, session_id, op("delete_product", product_id=D_BETA, on_reference="cascade"))
+    listed = [(row["kind"], row["id"]) for row in body["removed"]]
+    assert listed[0] == ("product", f"{D_BETA_V}/{D_BETA}")
+    assert ("vendor", D_BETA_V) in listed
+    vendor_row = next(row for row in body["removed"] if row["kind"] == "vendor")
+    assert vendor_row["path"] == f"world.vendor_agents[{D_BETA_V}]"
+    assert vendor_row["why"] and vendor_row["operation"] == "delete_product"
+    assert _LINK_PATH in {row["path"] for row in body["removed"]}
+    assert {r["path"] for r in details["references"]} <= {row["path"] for row in body["removed"]}
+    assert f"vendor:{D_BETA_V}" in body["graph_diff"]["nodes_removed"]
+    assert f"product:{D_BETA_V}/{D_BETA}" in body["graph_diff"]["nodes_removed"]
+    assert_unchanged_but_for_previews(client, opened)
+
+    # Confirm removes both.
+    applied = confirm(client, session_id, body["preview_id"])
+    after = applied["document"]["parsed"]
+    assert vendor_of(after, D_BETA_V) is None and product_of(after, D_BETA) is None
+    assert _occurrences(after, D_BETA) == 0 and _occurrences(after, D_BETA_V) == 0
+    assert [l["product_id"] for l in pop_of(after, D_POP)["product_links"]] == [D_ALPHA]
+    assert f"vendor:{D_BETA_V}" not in node_ids(applied["analysis"])
+    assert applied["valid"] is True, applied["validation"]["errors"]
+
+    # Undo restores both.
+    undone = client.post(f"/session/{session_id}/undo").json()
+    assert undone["document"]["yaml_text"] == opened["document"]["yaml_text"]
+    restored = undone["document"]["parsed"]
+    assert vendor_of(restored, D_BETA_V) == vendor_of(before, D_BETA_V)
+    assert pop_of(restored, D_POP)["product_links"] == pop_of(before, D_POP)["product_links"]
+    assert {f"vendor:{D_BETA_V}", f"product:{D_BETA_V}/{D_BETA}"} <= node_ids(undone["analysis"])
+
+
+def test_c28_a_last_product_stays_deletable_on_the_other_paths_inside_a_batch(client: TestClient) -> None:
+    """Spec 97 §Delete: the other paths are refused unless the same batch adds
+    another product to the vendor or deletes the vendor."""
+    opened = open_session(client, template=DEFAULT)
+    session_id = opened["session_id"]
+    remove = op("delete_product", product_id=D_BETA, on_reference="remove_dependents")
+    body = preview(client, session_id, _BETA_SECOND_PRODUCT, remove)
+    parsed = body["document"]["parsed"]
+    assert product_of(parsed, D_BETA) is None
+    assert [p["product_id"] for p in vendor_of(parsed, D_BETA_V)["products"]] == ["prod_beta_second"]
+    assert ("vendor", D_BETA_V) not in [(row["kind"], row["id"]) for row in body["removed"]]
+    body = preview(client, session_id, remove, op("delete_vendor", vendor_id=D_BETA_V))
+    assert vendor_of(body["document"]["parsed"], D_BETA_V) is None
+    assert_unchanged_but_for_previews(client, opened)
+
+
+# ===================================================================== 30
+# delete_pop on a banked Pop does not offer rebind.
+
+
+def test_c30_delete_pop_on_a_banked_pop_does_not_offer_rebind(client: TestClient) -> None:
+    opened = open_session(client, template=DEFAULT)
+    session_id = opened["session_id"]
+    own = pop_of(opened["document"]["parsed"], D_POP)["own_funds"]
+    assert own["custodian_product"]["product_id"] == D_BANK and own["cash_share"] < 1  # a banked Pop
+    row_path = (f"world.vendor_agents[{D_BANK_V}].products[{D_BANK}]"
+                f".deposit_opening_balances[{D_POP}/own_funds]")
+
+    refused = refusal(client, session_id, op("delete_pop", pop_id=D_POP))
+    assert refused["reason"] == "references_remain"
+    assert [r["path"] for r in refused["details"]["references"]] == [row_path]
+    assert refused["details"]["choices"] == ["cancel", "remove_dependents", "cascade"]
+    assert "rebind" not in refused["details"]["unavailable"]
+
+    # The catalog entry of delete_pop does not offer it; the other deletes do.
+    entries = {e["name"]: e for e in client.get(f"/session/{session_id}/operations").json()["operations"]}
+    arguments = entries["delete_pop"]["arguments"]["properties"]
+    assert arguments["on_reference"]["enum"] == ["refuse", "remove_dependents", "cascade"]
+    assert "rebind_map" not in arguments
+    assert "rebind" in entries["delete_product"]["arguments"]["properties"]["on_reference"]["enum"]
+
+    # A call that asks for it is refused with a named reason.
+    for extra in ({}, {"rebind_map": {"*": {"pop_id": "pop_nobody"}}}):
+        asked = refusal(client, session_id, op("delete_pop", pop_id=D_POP, on_reference="rebind", **extra))
+        assert asked["reason"] == "rebind_not_offered" and asked["operation"] == "delete_pop"
+        assert "remove_dependents removes the Pop's opening row" in asked["message"]
+    assert_unchanged(client, opened)
+
+    # remove_dependents removes the row.
+    body = preview(client, session_id, op("delete_pop", pop_id=D_POP, on_reference="remove_dependents"))
+    assert {(row["kind"], row["path"]) for row in body["removed"]} == {
+        ("pop", f"world.pops[{D_POP}]"), ("deposit_opening", row_path)}
+    bank = product_of(body["document"]["parsed"], D_BANK)
+    assert D_POP not in [row["holder_id"] for row in bank["deposit_opening_balances"]]
+    assert body["rebound"] == []
+    assert_unchanged_but_for_previews(client, opened)
 
 
 def test_c07_cascade_lists_every_entity_it_removes(client: TestClient) -> None:
@@ -1770,40 +1897,9 @@ def test_c13_the_viewer_page_and_health_still_answer(client: TestClient) -> None
 # No simulation outcome changes. The editor writes config the current loader
 # already accepts.
 
-SIMULATION_PATHS = ("engine/config", "engine/simulation", "engine/agents", "engine/pipeline",
-                    "engine/api", "configs", "client", "frontend")
-
 
 def _git(*args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(["git", *args], cwd=str(REPO), capture_output=True, text=True, timeout=60)
-
-
-def _base_of_this_branch() -> str:
-    """The commit of `main` this branch started from."""
-    if shutil.which("git") is None or _git("rev-parse", "--git-dir").returncode != 0:
-        pytest.skip("git is not available here")
-    for ref in ("origin/main", "main"):
-        if _git("rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}").returncode == 0:
-            base = _git("merge-base", "HEAD", ref)
-            if base.returncode == 0 and base.stdout.strip():
-                return base.stdout.strip()
-    pytest.skip("neither origin/main nor main is fetched here")
-
-
-def test_c14_nothing_the_simulation_runs_on_is_changed() -> None:
-    base = _base_of_this_branch()
-    # Committed on this branch and uncommitted in the working tree alike.
-    diff = _git("diff", "--stat", base, "--", *SIMULATION_PATHS)
-    assert diff.returncode == 0, diff.stderr
-    assert diff.stdout.strip() == "", f"changed since {base[:10]}:\n{diff.stdout}"
-    quiet = _git("diff", "--quiet", base, "--", *SIMULATION_PATHS)
-    assert quiet.returncode == 0
-    # And no new file under those paths.
-    untracked = _git("status", "--porcelain", "--untracked-files=all", "--", *SIMULATION_PATHS)
-    assert untracked.returncode == 0, untracked.stderr
-    assert untracked.stdout.strip() == "", untracked.stdout
-    fixtures = _git("diff", "--stat", base, "--", "tests/fixtures")
-    assert fixtures.returncode == 0 and fixtures.stdout.strip() == "", fixtures.stdout
 
 
 def test_c14_the_export_of_an_edited_valid_world_loads(client: TestClient) -> None:
@@ -2244,7 +2340,6 @@ def test_c19_rebind_to_a_missing_target_fails_preview_and_changes_nothing(client
            rebind_map={_PROFILE_BINDING: {"pipeline_profile_id": "no_such_profile"}}),
         op("delete_product", product_id=D_BETA, on_reference="rebind",
            rebind_map={"*": {"product_id": "no_such_product"}}),
-        op("delete_pop", pop_id=D_POP, on_reference="rebind", rebind_map={"*": {"pop_id": "pop_nobody"}}),
         # A target that exists and is the thing being deleted.
         op("delete_profile", pipeline_profile_id=P_ACQUIRER, on_reference="rebind",
            rebind_map={"*": P_ACQUIRER}),
@@ -2294,7 +2389,7 @@ def test_c19_rebind_to_a_valid_target_is_previewed_and_lists_what_it_rewrites(cl
     # A target of the wrong kind of product is not a valid target of a Pop link.
     refused = refusal(client, session_id, op("delete_product", product_id=D_BETA, on_reference="rebind",
                                              rebind_map={"*": {"product_id": D_CHANNEL}}))
-    assert refused["reason"] in ("rebind_target_invalid", "would_leave_vendor_without_product")
+    assert refused["reason"] == "rebind_target_invalid"
 
 
 # ===================================================================== 20

@@ -30,7 +30,8 @@ from engine.config import models as m
 from engine.world_builder.editor import document as d
 from engine.world_builder.editor.errors import OperationError
 from engine.world_builder.editor.registry import (
-    BOOLEAN, INTEGER, MONEY, NUMBER, STRING, OpContext, array_of, described, enum, operation,
+    BOOLEAN, INTEGER, MONEY, NUMBER, STRING, OpContext, array_of, choice, described, enum,
+    new_id, operation, option, ref, required_when, when,
 )
 
 _DRIVERS = ("count_cost", "amount_percentage", "formula_ref")
@@ -57,9 +58,20 @@ _MONEY = {**MONEY, "anyOf": [
     {**form, "additionalProperties": False} if form.get("type") == "object" else form
     for form in MONEY["anyOf"]]}
 
-_PROFILE_ID = described(STRING, "pipeline_profile_id of the profile that authors the contract")
-_FEE_ID = described(STRING, "fee_id of one fee of that profile")
-_DEMAND_ID = described(STRING, "settlement_demand_id of one settlement demand of that profile")
+_PROFILE_ID = ref("profile", "pipeline_profile_id of the profile that authors the contract")
+# A fee, a demand or a role of a contract is named inside that profile.
+_IN_PROFILE = {"profile": "pipeline_profile_id"}
+_FEE_ID = ref("fee", "fee_id of one fee of that profile", **_IN_PROFILE)
+_DEMAND_ID = ref("demand", "settlement_demand_id of one settlement demand of that profile", **_IN_PROFILE)
+# An operation on one contract names a fee or a settlement demand.
+_ONE_CONTRACT = choice(
+    option("fee", "fee_id"), option("settlement demand", "settlement_demand_id"), required=True)
+
+
+def _role(description: str, *, also: Any = None) -> dict[str, Any]:
+    """A party of a contract: a role the products that run the profile bind,
+    or a `ctx.` context reference."""
+    return ref("role", description, context=True, also=also, **_IN_PROFILE)
 
 
 # -------------------------------------------------------------------- helpers
@@ -250,10 +262,9 @@ _ROLE_HELP = "a role bound on the product, or a context reference (ctx.instrumen
     params={
         "pipeline_profile_id": _PROFILE_ID,
         "fee_id": _FEE_ID,
-        "beneficiary_role": described(STRING, f"The creditor of the fee: {_ROLE_HELP}"),
-        "payer_role": described(STRING, f"The debtor of the fee: {_ROLE_HELP}"),
-        "beneficiary_product_role": described(
-            STRING,
+        "beneficiary_role": _role(f"The creditor of the fee: {_ROLE_HELP}"),
+        "payer_role": _role(f"The debtor of the fee: {_ROLE_HELP}"),
+        "beneficiary_product_role": _role(
             "The role naming which product of the beneficiary owns the fee contract; needed "
             "when the beneficiary vendor owns more than one product"),
         "clear": array_of(
@@ -293,11 +304,10 @@ _DEMAND_PARTIES = ("creditor_role", "debtor_role")
     params={
         "pipeline_profile_id": _PROFILE_ID,
         "settlement_demand_id": _DEMAND_ID,
-        "creditor_role": described(STRING, f"Who is owed: {_ROLE_HELP}"),
-        "debtor_role": described(
-            STRING,
+        "creditor_role": _role(f"Who is owed: {_ROLE_HELP}"),
+        "debtor_role": _role(
             f"Who owes: {_ROLE_HELP}. '{m.LOAD_PAYER_ROLE}' is allowed only as the debtor of "
-            f"'{m.SD_LOAD_POP_TO_RAIL}'"),
+            f"'{m.SD_LOAD_POP_TO_RAIL}'", also=(m.LOAD_PAYER_ROLE,)),
     },
     required=("pipeline_profile_id", "settlement_demand_id"),
     codes=(
@@ -367,9 +377,9 @@ _DEMAND_TERMS_CLEARABLE = (_ISSUE[1], _DUE[1])
     ),
     params={
         "pipeline_profile_id": _PROFILE_ID,
-        "fee_id": described(STRING, "The fee to change. Give exactly one of fee_id / settlement_demand_id"),
+        "fee_id": described(_FEE_ID, "The fee to change. Give exactly one of fee_id / settlement_demand_id"),
         "settlement_demand_id": described(
-            STRING, "The settlement demand to change. Give exactly one of fee_id / settlement_demand_id"),
+            _DEMAND_ID, "The settlement demand to change. Give exactly one of fee_id / settlement_demand_id"),
         "invoice_issue_date_policy": enum(_DATE_POLICIES, "When the invoice is issued"),
         "invoice_issue_date_offset_days": described(
             INTEGER, "Offset of the issue date (>= 0); required when its policy contains plus_x"),
@@ -389,6 +399,7 @@ _DEMAND_TERMS_CLEARABLE = (_ISSUE[1], _DUE[1])
             "falls back to the settlement date; on a demand only the two offsets are optional"),
     },
     required=("pipeline_profile_id",),
+    choices=(_ONE_CONTRACT,),
     companions=(
         "a date policy that contains plus_x needs its _offset_days in the same operation or "
         "already on the contract",
@@ -439,6 +450,8 @@ def set_payment_terms(ctx: OpContext, args: dict[str, Any]) -> None:
 # ------------------------------------------------------- non-payment sequence
 
 
+_PENALTY_ONLY = {"event_type": "penalty"}
+_RECURRING_ONLY = {"event_type": "penalty", "continue_while_unpaid": True}
 _STEP_PROPERTIES: dict[str, dict[str, Any]] = {
     "event_type": enum(m.NON_PAYMENT_EVENT_TYPES, "What the step does"),
     "date_policy": enum(
@@ -450,24 +463,32 @@ _STEP_PROPERTIES: dict[str, dict[str, Any]] = {
         _MONEY,
         "Optional: the step also needs the unpaid aggregate to be above this amount (> 0): "
         "a number, or {amount, currency}. Written as given"),
-    "penalty_fee_id": described(
-        STRING, "Penalty step: id of the fee invoice it issues; not a fee or demand id of the profile"),
-    "amount_percentage": described(
-        NUMBER, "Penalty step: fraction of the unpaid aggregate (> 0)"),
-    "fixed_amount": described(
+    "penalty_fee_id": when(required_when(new_id(
+        "fee", "Penalty step: id of the fee invoice it issues; not a fee or demand id of the profile"),
+        **_PENALTY_ONLY), **_PENALTY_ONLY),
+    "amount_percentage": when(described(
+        NUMBER, "Penalty step: fraction of the unpaid aggregate (> 0)"), **_PENALTY_ONLY),
+    "fixed_amount": when(described(
         {"type": "object",
-         "properties": {"amount": NUMBER, "currency": STRING},
+         "properties": {
+             "amount": described(NUMBER, "The amount charged"),
+             "currency": described(STRING, "ISO 4217 alpha-3 code"),
+         },
          "required": ["amount", "currency"],
          "additionalProperties": False},
-        "Penalty step: a fixed charge {amount, currency}"),
-    "continue_while_unpaid": described(
+        "Penalty step: a fixed charge {amount, currency}"), **_PENALTY_ONLY),
+    "continue_while_unpaid": when(described(
         BOOLEAN, "Penalty step: true repeats the penalty while the aggregate stays unpaid"),
-    "recurrence_date_policy": enum(
+        **_PENALTY_ONLY),
+    "recurrence_date_policy": when(required_when(enum(
         _DATE_POLICIES, "Penalty step with continue_while_unpaid: when it repeats"),
-    "recurrence_date_offset_days": described(
+        **_RECURRING_ONLY), **_RECURRING_ONLY),
+    "recurrence_date_offset_days": when(described(
         INTEGER, "Offset of the recurrence (>= 0); required when its policy contains plus_x"),
-    "recurrence_anchor": enum(
+        **_RECURRING_ONLY),
+    "recurrence_anchor": when(required_when(enum(
         m.NON_PAYMENT_RECURRENCE_ANCHORS, "What the recurrence is counted from"),
+        **_RECURRING_ONLY), **_RECURRING_ONLY),
 }
 _STEP = {
     "type": "object",
@@ -492,9 +513,9 @@ def _sequence_summary(sequence: Any) -> Optional[list[dict[str, Any]]]:
     ),
     params={
         "pipeline_profile_id": _PROFILE_ID,
-        "fee_id": described(STRING, "The fee to change. Give exactly one of fee_id / settlement_demand_id"),
+        "fee_id": described(_FEE_ID, "The fee to change. Give exactly one of fee_id / settlement_demand_id"),
         "settlement_demand_id": described(
-            STRING, "The settlement demand to change. Give exactly one of fee_id / settlement_demand_id"),
+            _DEMAND_ID, "The settlement demand to change. Give exactly one of fee_id / settlement_demand_id"),
         "steps": array_of(
             _STEP,
             "The new sequence, in order; it replaces every step the contract has. [] removes "
@@ -502,6 +523,10 @@ def _sequence_summary(sequence: Any) -> Optional[list[dict[str, Any]]]:
         "remove": described(BOOLEAN, "true removes non_payment_sequence from the contract"),
     },
     required=("pipeline_profile_id",),
+    choices=(
+        _ONE_CONTRACT,
+        choice(option("replace", "steps"), option("remove", "remove"), required=True),
+    ),
     codes=(
         "E_NON_PAYMENT_EVENT_TYPE_INVALID", "E_NON_PAYMENT_STEP_INVALID",
         "E_NON_PAYMENT_PENALTY_INVALID", "E_NON_PAYMENT_PENALTY_ID_INVALID",

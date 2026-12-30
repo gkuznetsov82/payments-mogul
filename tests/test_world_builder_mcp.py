@@ -1,10 +1,10 @@
-"""World Builder MCP server (spec 101 acceptance criteria 1-8; spec 97
-criteria 10 and 20; ADR-0012 decisions 10, 12, 23).
+"""World Builder MCP server (spec 101 acceptance criteria 1-10; spec 97
+criteria 10 and 20; ADR-0012 decisions 10, 12, 23, 28, 30).
 
 Three ways in:
 
 - raw newline-delimited JSON-RPC over the stdio of a spawned
-  `python -m engine.world_builder.mcp` (criteria 1, 2, 3, 5, 6, 7, 8);
+  `python -m engine.world_builder.mcp` (criteria 1, 2, 3, 5, 6, 7, 8, 9, 10);
 - the official MCP Python SDK client over the same stdio (the first of the
   two hosts of criterion 4);
 - the official TypeScript SDK client, through
@@ -41,7 +41,12 @@ from typing import Any, Optional
 import pytest
 import yaml
 
+from engine.config.loader import load_config_from_string
+from engine.world_builder.editor import companion_fixes as companion_fixes_mod
 from engine.world_builder.editor import drafts as drafts_store
+from engine.world_builder.editor import registry
+from engine.world_builder.editor import routes as routes_mod
+from engine.world_builder.editor.errors import OperationError
 from engine.world_builder.editor.session import SessionStore
 from engine.world_builder.mcp import SERVER_NAME, content
 from engine.world_builder.mcp.protocol import (
@@ -59,9 +64,11 @@ BRIEF_FILE = REPO / "docs" / "spec" / "102-world-builder-learning-path.md"
 DEFAULT_WORLD = REPO / "configs" / "prototype_v3_runtime_example.yaml"
 TEMPLATE = "prototype_v3_runtime_example"
 
+# Spec 101 §Editor tools, in the order of its table.
 EDITOR_TOOLS = [
     "open_session", "get_world_summary", "get_entity", "list_diagnostics", "list_operations",
-    "explain_diagnostic", "preview_operations", "apply_preview", "save_draft", "list_drafts",
+    "explain_diagnostic", "preview_operations", "apply_preview", "undo_last", "save_draft",
+    "list_drafts", "export_world",
 ]
 # Spec 101 §Fee-document tools: handoff 100, not this delivery.
 FEE_DOCUMENT_TOOLS = [
@@ -94,6 +101,10 @@ def _find_key(obj: Any, key: str) -> Any:
             if found is not None:
                 return found
     return None
+
+
+def _codes_and_messages(diagnostics: list[dict[str, Any]]) -> list[tuple[str, str]]:
+    return [(d["code"], d["message"]) for d in diagnostics]
 
 
 def _strict_json(line: Any) -> Any:
@@ -263,6 +274,10 @@ def test_stdio_host_reads_previews_and_applies_only_after_confirm(host: RawHost)
     assert set(by_name["preview_operations"]["inputSchema"]["required"]) == {"session_id", "operations"}
     assert set(by_name["apply_preview"]["inputSchema"]["required"]) == {"session_id", "preview_id"}
     assert by_name["apply_preview"]["inputSchema"]["properties"]["confirm"]["type"] == "boolean"
+    assert set(by_name["undo_last"]["inputSchema"]["required"]) == {"session_id", "revision", "confirm"}
+    assert by_name["undo_last"]["inputSchema"]["properties"]["confirm"]["type"] == "boolean"
+    assert by_name["undo_last"]["inputSchema"]["properties"]["revision"]["type"] == "integer"
+    assert by_name["export_world"]["inputSchema"]["required"] == ["session_id"]
     assert by_name["list_drafts"]["inputSchema"]["required"] == []
 
     # -- open, read ---------------------------------------------------------
@@ -309,6 +324,9 @@ def test_stdio_host_reads_previews_and_applies_only_after_confirm(host: RawHost)
         {"path": "scenario.seed", "change": "changed", "before": ORIGINAL_SEED, "after": 7}]
     for key in ("expanded_operations", "money_facts", "notes", "removed", "rebound", "graph_diff"):
         assert key in preview
+    # Spec 101: the route mismatches and companion fixes of the preview. A
+    # change of the seed leaves neither.
+    assert preview["route_mismatches"] == [] and preview["companion_fixes"] == []
     # Compact: no proposed document, no analysis graph.
     assert "document" not in preview and "analysis" not in preview
 
@@ -393,6 +411,99 @@ def test_stdio_host_reads_previews_and_applies_only_after_confirm(host: RawHost)
         assert "payments-mogul://brief" in prompt["messages"][0]["content"]["text"]
 
     # -- criterion 5 ---------------------------------------------------------
+    assert host.close() == 0
+    host.assert_stdout_is_only_mcp()
+
+
+def test_stdio_host_undoes_only_after_confirm_and_exports_under_the_gate(host: RawHost) -> None:
+    """Spec 101 criteria 9 and 10 over stdio."""
+    host.initialize()
+    opened, _ = host.call("open_session", {"template": TEMPLATE})
+    session_id = opened["session_id"]
+    assert opened["revision"] == 0 and opened["undo_depth"] == 0
+
+    # -- criterion 10: a valid draft exports YAML the simulation loader loads
+    exported, result = host.call("export_world", {"session_id": session_id})
+    assert result["isError"] is False
+    assert exported["session_id"] == session_id and exported["exported"] is True
+    original_yaml = exported["yaml_text"]
+    config, _ = load_config_from_string(original_yaml)
+    assert config.scenario.seed == ORIGINAL_SEED
+
+    preview, _ = host.call("preview_operations", {
+        "session_id": session_id, "operations": [{"op": "set_scenario", "args": {"seed": 7}}]})
+    applied, _ = host.call("apply_preview", {
+        "session_id": session_id, "preview_id": preview["preview_id"], "confirm": True})
+    assert applied["revision"] == 1 and applied["undo_depth"] == 1
+    edited, _ = host.call("export_world", {"session_id": session_id})
+    edited_yaml = edited["yaml_text"]
+    assert load_config_from_string(edited_yaml)[0].scenario.seed == 7
+
+    def unchanged() -> None:
+        diagnostics, _ = host.call("list_diagnostics", {"session_id": session_id})
+        assert diagnostics["revision"] == 1
+        now, _ = host.call("export_world", {"session_id": session_id})
+        assert now["yaml_text"] == edited_yaml
+
+    # -- criterion 9: without confirm it is refused and changes nothing -----
+    for arguments in (
+        {"session_id": session_id, "revision": 1},
+        {"session_id": session_id, "revision": 1, "confirm": False},
+        {"session_id": session_id, "revision": 1, "confirm": "true"},
+        {"session_id": session_id, "revision": 1, "confirm": 1},
+        {"session_id": session_id},
+    ):
+        refused, result = host.call("undo_last", arguments)
+        assert result["isError"] is True, arguments
+        assert refused["reason"] == "confirmation_required", arguments
+        assert "ask" in refused["message"].lower()
+        assert refused["undone"] is None
+        unchanged()
+
+    # -- criterion 9: with a stale revision it is refused and changes nothing
+    for arguments in (
+        {"session_id": session_id, "revision": 0, "confirm": True},
+        {"session_id": session_id, "revision": 2, "confirm": True},
+        {"session_id": session_id, "revision": "1", "confirm": True},
+        {"session_id": session_id, "revision": True, "confirm": True},
+        {"session_id": session_id, "confirm": True},
+    ):
+        refused, result = host.call("undo_last", arguments)
+        assert result["isError"] is True, arguments
+        assert refused["reason"] == "stale_revision", arguments
+        assert refused["revision"] == 1 and refused["undone"] is None
+        unchanged()
+
+    # -- criterion 9: with both correct, the document before the last batch -
+    undone, result = host.call("undo_last", {"session_id": session_id, "revision": 1, "confirm": True})
+    assert result["isError"] is False
+    assert undone["session_id"] == session_id
+    assert undone["undone"]["operations"] == [{"op": "set_scenario", "args": {"seed": 7}}]
+    assert undone["revision"] == 2 and undone["undo_depth"] == 0 and undone["redo_depth"] == 1
+    restored, _ = host.call("export_world", {"session_id": session_id})
+    assert restored["yaml_text"] == original_yaml
+    summary, _ = host.call("get_world_summary", {"session_id": session_id})
+    assert _find_key(summary, "seed") == ORIGINAL_SEED
+
+    # The same call again is stale; with the current revision nothing is left.
+    again, result = host.call("undo_last", {"session_id": session_id, "revision": 1, "confirm": True})
+    assert result["isError"] is True and again["reason"] == "stale_revision"
+    empty, result = host.call("undo_last", {"session_id": session_id, "revision": 2, "confirm": True})
+    assert result["isError"] is True and empty["reason"] == "nothing_to_undo"
+
+    # -- criterion 10: a draft with a hard error is refused, with the errors
+    blank, _ = host.call("open_session", {"template": "blank_v3"})
+    diagnostics, _ = host.call("list_diagnostics", {"session_id": blank["session_id"]})
+    assert diagnostics["valid"] is False and diagnostics["errors"]
+    refused, result = host.call("export_world", {"session_id": blank["session_id"]})
+    assert result["isError"] is True
+    assert refused["reason"] == "export_refused" and refused["exported"] is False
+    assert _codes_and_messages(refused["errors"]) == _codes_and_messages(diagnostics["errors"])
+    assert refused["error_count"] == len(diagnostics["errors"])
+    assert "yaml_text" not in refused
+
+    # The tool wrote no file.
+    assert not host.drafts_dir.exists() or not list(host.drafts_dir.iterdir())
     assert host.close() == 0
     host.assert_stdout_is_only_mcp()
 
@@ -585,6 +696,36 @@ def test_with_ui_attaches_to_the_draft_the_editor_ui_has_open(tmp_path: Path) ->
         assert state["revision"] == 1
         assert state["document"]["parsed"]["scenario"]["seed"] == 21
 
+        # Spec 101: a change made in the page cannot make the host undo the
+        # wrong batch. The user applies a batch of their own in the page.
+        paged = _http("POST", f"{base}/session/{ui_session_id}/preview",
+                      {"operations": [{"op": "set_scenario", "args": {"seed": 22}}]})
+        assert _http("POST", f"{base}/session/{ui_session_id}/apply",
+                     {"preview_id": paged["preview_id"]})["revision"] == 2
+        stale, result = host.call("undo_last", {
+            "session_id": ui_session_id, "revision": applied["revision"], "confirm": True})
+        assert result["isError"] is True and stale["reason"] == "stale_revision"
+        assert stale["last_applied"]["operations"] == [{"op": "set_scenario", "args": {"seed": 22}}]
+        state = _http("GET", f"{base}/session/{ui_session_id}")
+        assert state["revision"] == 2 and state["document"]["parsed"]["scenario"]["seed"] == 22
+
+        # With the revision the draft is at, the host undoes the page's batch,
+        # and the page sees it.
+        undone, result = host.call("undo_last", {
+            "session_id": ui_session_id, "revision": 2, "confirm": True})
+        assert result["isError"] is False
+        assert undone["undone"]["operations"] == [{"op": "set_scenario", "args": {"seed": 22}}]
+        state = _http("GET", f"{base}/session/{ui_session_id}")
+        assert state["revision"] == undone["revision"] == 3
+        assert state["document"]["parsed"]["scenario"]["seed"] == 21
+        assert state["undo_depth"] == 1 and state["redo_depth"] == 1
+
+        # export_world is the export of the page.
+        exported, result = host.call("export_world", {"session_id": ui_session_id})
+        assert result["isError"] is False
+        assert exported["yaml_text"] == _http(
+            "POST", f"{base}/session/{ui_session_id}/export")["normalized_yaml"]
+
         assert host.close() == 0
         host.assert_stdout_is_only_mcp()
     finally:
@@ -678,6 +819,13 @@ def test_official_python_sdk_client_drives_the_server(tmp_path: Path) -> None:
                     seen["applied"] = (is_error(applied), text_of(applied)["applied"])
                     seen["summary_after_apply"] = text_of(
                         await session.call_tool("get_world_summary", {"session_id": session_id}))
+                    unconfirmed = await session.call_tool("undo_last", {"session_id": session_id, "revision": 1})
+                    seen["undo_refused"] = (is_error(unconfirmed), text_of(unconfirmed)["reason"])
+                    undone = await session.call_tool("undo_last", {
+                        "session_id": session_id, "revision": 1, "confirm": True})
+                    seen["undone"] = (is_error(undone), text_of(undone)["undone"]["operations"])
+                    exported = await session.call_tool("export_world", {"session_id": session_id})
+                    seen["exported"] = (is_error(exported), text_of(exported)["yaml_text"])
 
                     seen["resources"] = [str(r.uri) for r in (await session.list_resources()).resources]
                     brief = await session.read_resource("payments-mogul://brief")
@@ -703,6 +851,10 @@ def test_official_python_sdk_client_drives_the_server(tmp_path: Path) -> None:
     assert seen["refused"] == (True, "confirmation_required")
     assert seen["applied"] == (False, True)
     assert _find_key(seen["summary_after_apply"], "seed") == 7
+    assert seen["undo_refused"] == (True, "confirmation_required")
+    assert seen["undone"] == (False, [{"op": "set_scenario", "args": {"seed": 7}}])
+    assert seen["exported"][0] is False
+    assert load_config_from_string(seen["exported"][1])[0].scenario.seed == ORIGINAL_SEED
     assert "payments-mogul://brief" in seen["resources"]
     assert seen["brief"] == BRIEF_FILE.read_bytes().decode("utf-8")
     assert seen["prompts"] == PROMPTS
@@ -731,6 +883,11 @@ def test_official_typescript_sdk_client_drives_the_server() -> None:
     assert report["ok"] is True and report["failures"] == []
     assert report["checks"]["tools_list"]["tools"] == EDITOR_TOOLS
     assert report["checks"]["apply_without_confirm_refused"]["reason"] == "confirmation_required"
+    assert report["checks"]["undo_without_confirm_refused"]["reason"] == "confirmation_required"
+    assert report["checks"]["undo_stale_revision_refused"]["reason"] == "stale_revision"
+    assert report["checks"]["undo_with_confirm"]["passed"] is True
+    assert report["checks"]["export_world"]["passed"] is True
+    assert report["checks"]["export_refused_on_hard_error"]["reason"] == "export_refused"
     assert report["checks"]["brief_resource"]["passed"] is True
     assert report["checks"]["prompts_list"]["prompts"] == PROMPTS
 
@@ -827,9 +984,17 @@ def test_tool_schemas_carry_no_host_specific_field(tool_host: ToolHost) -> None:
     by_name = {t["name"]: t for t in tools}
     read_only = {n for n, t in by_name.items() if t["annotations"]["readOnlyHint"]}
     assert read_only == {"get_world_summary", "get_entity", "list_diagnostics", "list_operations",
-                         "explain_diagnostic", "preview_operations", "list_drafts"}
-    # No tool writes YAML or bypasses the preview.
-    assert not [n for n in by_name if "yaml" in n or "write" in n or "export" in n]
+                         "explain_diagnostic", "preview_operations", "list_drafts", "export_world"}
+    # The two tools that change the draft say so, and neither can be repeated blindly.
+    for name in ("apply_preview", "undo_last"):
+        annotations = by_name[name]["annotations"]
+        assert annotations["destructiveHint"] is True and annotations["idempotentHint"] is False
+        assert "confirm" in by_name[name]["inputSchema"]["properties"]
+    # No tool takes YAML as an edit or bypasses the preview: only open_session
+    # reads a YAML text, and no tool is named for writing one. Redo is deferred.
+    takes_yaml = [n for n, t in by_name.items() if "yaml_text" in t["inputSchema"]["properties"]]
+    assert takes_yaml == ["open_session"]
+    assert not [n for n in by_name if "yaml" in n or "write" in n or "redo" in n]
 
 
 def test_preview_is_compact_and_leaves_the_session_unchanged(tool_host: ToolHost) -> None:
@@ -843,7 +1008,9 @@ def test_preview_is_compact_and_leaves_the_session_unchanged(tool_host: ToolHost
     assert session.yaml_text == before_text and session.revision == before_revision
     assert session.doc["scenario"]["seed"] == ORIGINAL_SEED
     assert set(preview) >= {"session_id", "preview_id", "valid", "validation", "diff", "expanded_operations",
-                            "money_facts", "notes", "removed", "rebound", "graph_diff"}
+                            "money_facts", "notes", "removed", "rebound", "graph_diff",
+                            "route_mismatches", "companion_fixes"}
+    assert preview["route_mismatches"] == [] and preview["companion_fixes"] == []
     assert not {"document", "analysis", "yaml_text"} & set(preview)
     assert set(preview["validation"]) == {"valid", "error_count", "warning_count", "errors", "warnings"}
     assert session.previews[preview["preview_id"]].origin == "mcp"
@@ -897,6 +1064,316 @@ def test_confirm_token_of_the_editor_ui_is_accepted_in_place_of_confirm(tool_hos
         "session_id": session.session_id, "preview_id": other["preview_id"], "confirm": True})
     assert is_error and stale["reason"] == "stale_preview"
     assert session.doc["scenario"]["seed"] == 7
+
+
+# ------------------------------------------- undo and export (decision 30)
+
+
+def _seed(value: int) -> list[dict[str, Any]]:
+    return [{"op": "set_scenario", "args": {"seed": value}}]
+
+
+def _apply(tool_host: ToolHost, session_id: str, operations: list[dict[str, Any]]) -> dict[str, Any]:
+    preview, is_error = tool_host.call("preview_operations", {"session_id": session_id, "operations": operations})
+    assert not is_error, preview
+    applied, is_error = tool_host.call("apply_preview", {
+        "session_id": session_id, "preview_id": preview["preview_id"], "confirm": True})
+    assert not is_error, applied
+    return applied
+
+
+def test_c09_undo_last_is_refused_without_confirm_or_with_a_stale_revision(tool_host: ToolHost) -> None:
+    """Spec 101 criterion 9: `undo_last` without confirm, or with a stale
+    `revision`, is refused and changes nothing. With both correct it restores
+    the document before the last batch, and names the operations undone."""
+    opened, _ = tool_host.call("open_session", {"template": TEMPLATE})
+    session = tool_host.store.get(opened["session_id"])
+    session_id = session.session_id
+    original_text = session.yaml_text
+    _apply(tool_host, session_id, _seed(7))
+    after_first = session.yaml_text
+    second_batch = [*_seed(8), {"op": "set_mal", "args": {"mal_label": "Everyone else"}}]
+    applied = _apply(tool_host, session_id, second_batch)
+    assert applied["revision"] == 2 and applied["undo_label"] == "set_scenario, set_mal"
+    after_second = session.yaml_text
+    pending, _ = tool_host.call("preview_operations", {"session_id": session_id, "operations": _seed(9)})
+
+    def state() -> tuple[Any, ...]:
+        return (session.yaml_text, session.revision, len(session.undo), len(session.redo),
+                list(session.previews), session.dirty)
+
+    before = state()
+    assert before[:4] == (after_second, 2, 2, 0)
+
+    # Only the boolean true confirms.
+    for confirm in ({}, {"confirm": False}, {"confirm": "true"}, {"confirm": "yes"}, {"confirm": 1},
+                    {"confirm": None}, {"confirm": [True]}):
+        refused, is_error = tool_host.call("undo_last", {"session_id": session_id, "revision": 2, **confirm})
+        assert is_error, confirm
+        assert refused["reason"] == "confirmation_required", (confirm, refused)
+        assert refused["undone"] is None
+        # The refusal says what the user is asked to confirm.
+        assert refused["last_applied"]["operations"] == second_batch
+        assert state() == before, confirm
+    # Confirmation is asked first, whatever the revision is.
+    refused, is_error = tool_host.call("undo_last", {"session_id": session_id})
+    assert is_error and refused["reason"] == "confirmation_required"
+    refused, is_error = tool_host.call("undo_last", {"session_id": session_id, "revision": 0})
+    assert is_error and refused["reason"] == "confirmation_required"
+
+    # Only the revision the draft is at now is accepted.
+    for revision in ({}, {"revision": 1}, {"revision": 0}, {"revision": 3}, {"revision": -1},
+                     {"revision": "2"}, {"revision": 2.0}, {"revision": True}, {"revision": None}):
+        refused, is_error = tool_host.call("undo_last", {"session_id": session_id, "confirm": True, **revision})
+        assert is_error, revision
+        assert refused["reason"] == "stale_revision", (revision, refused)
+        assert refused["revision"] == 2 and refused["undone"] is None
+        assert refused["last_applied"]["operations"] == second_batch
+        assert state() == before, revision
+
+    # Both correct: the document before the last batch, and what was undone.
+    undone, is_error = tool_host.call("undo_last", {"session_id": session_id, "revision": 2, "confirm": True})
+    assert not is_error, undone
+    assert session.yaml_text == after_first
+    assert undone["undone"] == {"label": "set_scenario, set_mal", "operations": second_batch}
+    assert undone["session_id"] == session_id and undone["revision"] == session.revision == 3
+    assert undone["undo_depth"] == 1 and undone["redo_depth"] == 1
+    assert undone["undo_label"] == "set_scenario"
+    assert undone["valid"] is True and undone["validation"]["errors"] == []
+    assert "yaml_text" not in json.dumps(undone)
+
+    # A repeated call does not undo the batch before it.
+    again, is_error = tool_host.call("undo_last", {"session_id": session_id, "revision": 2, "confirm": True})
+    assert is_error and again["reason"] == "stale_revision"
+    assert again["last_applied"]["operations"] == _seed(7)
+    assert session.yaml_text == after_first and session.revision == 3
+
+    # A preview made before the undo is stale.
+    stale, is_error = tool_host.call("apply_preview", {
+        "session_id": session_id, "preview_id": pending["preview_id"], "confirm": True})
+    assert is_error and stale["reason"] == "stale_preview"
+
+    # After a new confirmation the next batch is undone; then nothing is left.
+    undone, is_error = tool_host.call("undo_last", {"session_id": session_id, "revision": 3, "confirm": True})
+    assert not is_error and undone["undone"]["operations"] == _seed(7)
+    assert session.yaml_text == original_text and undone["undo_depth"] == 0 and undone["undo_label"] is None
+    assert undone["dirty"] is False
+    empty, is_error = tool_host.call("undo_last", {"session_id": session_id, "revision": 4, "confirm": True})
+    assert is_error and empty["reason"] == "nothing_to_undo"
+    assert session.yaml_text == original_text and session.revision == 4
+
+    # The tool is the undo of the session: redo in the page brings the batch back.
+    assert session.redo_last()["document"]["yaml_text"] == after_first
+
+    refused, is_error = tool_host.call("undo_last", {"session_id": "sess_missing", "revision": 0, "confirm": True})
+    assert is_error and refused["reason"] == "session_not_found"
+    refused, is_error = tool_host.call("undo_last", {"revision": 0, "confirm": True})
+    assert is_error and refused["reason"] == "invalid_arguments"
+    refused, is_error = tool_host.call("undo_last", {
+        "session_id": session_id, "revision": session.revision, "confirm": True, "steps": 2})
+    assert is_error and refused["reason"] == "invalid_arguments"
+
+
+def test_undo_last_cannot_undo_what_the_page_changed_since(tool_host: ToolHost) -> None:
+    """Spec 101: a change made in the page moves the revision, so the host's
+    call for the revision it read is refused."""
+    opened, _ = tool_host.call("open_session", {"template": TEMPLATE})
+    session = tool_host.store.get(opened["session_id"])
+    applied = _apply(tool_host, session.session_id, _seed(7))
+    read_revision = applied["revision"]
+
+    # The user applies a batch in the page.
+    session.apply(session.preview(_seed(8), origin="ui")["preview_id"])
+    refused, is_error = tool_host.call("undo_last", {
+        "session_id": session.session_id, "revision": read_revision, "confirm": True})
+    assert is_error and refused["reason"] == "stale_revision"
+    assert refused["last_applied"]["operations"] == _seed(8)
+    assert session.doc["scenario"]["seed"] == 8 and len(session.undo) == 2
+
+    # The user undoes it in the page: the host's revision is stale again.
+    session.undo_last()
+    refused, is_error = tool_host.call("undo_last", {
+        "session_id": session.session_id, "revision": refused["revision"], "confirm": True})
+    assert is_error and refused["reason"] == "stale_revision"
+    assert session.doc["scenario"]["seed"] == 7 and len(session.undo) == 1
+
+
+def test_undo_last_reverses_a_batch_of_a_reopened_draft(tool_host: ToolHost) -> None:
+    """A saved draft keeps its applied batches; the reopened session undoes
+    the last one and names its operations."""
+    opened, _ = tool_host.call("open_session", {"template": TEMPLATE})
+    _apply(tool_host, opened["session_id"], _seed(7))
+    saved, _ = tool_host.call("save_draft", {"session_id": opened["session_id"], "label": "seed seven"})
+    reopened, _ = tool_host.call("open_session", {"draft_id": saved["draft_id"]})
+    assert reopened["revision"] == 0 and reopened["undo_depth"] == 1
+    assert reopened["undo_label"] == "set_scenario"
+    undone, is_error = tool_host.call("undo_last", {
+        "session_id": reopened["session_id"], "revision": 0, "confirm": True})
+    assert not is_error and undone["undone"]["operations"] == _seed(7)
+    assert tool_host.store.get(reopened["session_id"]).doc["scenario"]["seed"] == ORIGINAL_SEED
+    assert undone["dirty"] is True  # differs from the saved draft until it is saved again
+
+
+def test_c10_export_world_is_refused_on_a_hard_error_and_returns_loadable_yaml(
+        tool_host: ToolHost, drafts_dir: Path) -> None:
+    """Spec 101 criterion 10: `export_world` is refused on a draft with a hard
+    error and returns loadable YAML for a valid one. The gate is the one of
+    `POST /session/{id}/export`; the tool writes no file."""
+    opened, _ = tool_host.call("open_session", {"template": TEMPLATE})
+    session = tool_host.store.get(opened["session_id"])
+    session_id = session.session_id
+
+    exported, is_error = tool_host.call("export_world", {"session_id": session_id})
+    assert not is_error, exported
+    assert exported["exported"] is True and exported["session_id"] == session_id
+    assert exported["yaml_text"] == session.export()["normalized_yaml"]
+    config, _ = load_config_from_string(exported["yaml_text"])
+    assert config.scenario.seed == ORIGINAL_SEED
+    assert [w["code"] for w in exported["warnings"]] == [w["code"] for w in session.export()["warnings"]]
+    # An export is not a save and changes nothing.
+    assert exported["dirty"] is False and session.revision == 0 and session.draft_id is None
+
+    # An edited world exports what was edited.
+    _apply(tool_host, session_id, _seed(7))
+    exported, _ = tool_host.call("export_world", {"session_id": session_id})
+    assert load_config_from_string(exported["yaml_text"])[0].scenario.seed == 7
+    assert exported["dirty"] is True and exported["revision"] == 1
+
+    # A batch that leaves a hard error can be applied, and cannot be exported.
+    applied = _apply(tool_host, session_id, [{"op": "set_scenario", "args": {"start_date": "soon"}}])
+    assert applied["valid"] is False and applied["exportable"] is False
+    before = (session.yaml_text, session.revision, session.dirty)
+    refused, is_error = tool_host.call("export_world", {"session_id": session_id})
+    assert is_error
+    assert refused["reason"] == "export_refused" and refused["exported"] is False
+    assert refused["valid"] is False
+    assert [e["code"] for e in refused["errors"]] == ["E_START_DATE_INVALID"]
+    assert refused["error_count"] == 1 and refused["errors"][0]["message"]
+    diagnostics, _ = tool_host.call("list_diagnostics", {"session_id": session_id})
+    assert _codes_and_messages(refused["errors"]) == _codes_and_messages(diagnostics["errors"])
+    assert "yaml_text" not in refused and "normalized_yaml" not in refused
+    assert (session.yaml_text, session.revision, session.dirty) == before
+    with pytest.raises(Exception):
+        load_config_from_string(session.yaml_text)
+
+    # Closing the error (here by undoing the batch) opens the gate again.
+    undone, is_error = tool_host.call("undo_last", {"session_id": session_id, "revision": 2, "confirm": True})
+    assert not is_error and undone["exportable"] is True
+    exported, is_error = tool_host.call("export_world", {"session_id": session_id})
+    assert not is_error and load_config_from_string(exported["yaml_text"])[0].scenario.seed == 7
+
+    # A draft that is invalid from the start, and one that does not parse.
+    blank, _ = tool_host.call("open_session", {"template": "blank_v3"})
+    refused, is_error = tool_host.call("export_world", {"session_id": blank["session_id"]})
+    assert is_error and refused["reason"] == "export_refused"
+    assert {e["code"] for e in refused["errors"]} == set(blank["error_codes"])
+    broken, _ = tool_host.call("open_session", {"yaml_text": "world: [unclosed"})
+    refused, is_error = tool_host.call("export_world", {"session_id": broken["session_id"]})
+    assert is_error and refused["reason"] == "export_refused" and refused["errors"]
+
+    refused, is_error = tool_host.call("export_world", {"session_id": "sess_missing"})
+    assert is_error and refused["reason"] == "session_not_found"
+    refused, is_error = tool_host.call("export_world", {"session_id": session_id, "path": "/tmp/world.yaml"})
+    assert is_error and refused["reason"] == "invalid_arguments"
+
+    # No export wrote a file: not a draft, and not anywhere a path could name.
+    assert not drafts_dir.exists() or not list(drafts_dir.iterdir())
+    export_tool = McpServer(tool_host).host.find("export_world")
+    assert list(export_tool.properties) == ["session_id"] and export_tool.read_only is True
+
+
+def test_export_world_names_what_blocks_a_valid_draft_that_cannot_be_written(tool_host: ToolHost) -> None:
+    """The gate of the session: a draft the loader accepts and the export
+    cannot write is refused with the editor's own entries, as in the page."""
+    opened, _ = tool_host.call("open_session", {"yaml_text": _huge_seed_world()})
+    assert opened["valid"] is True and opened["exportable"] is False
+    session = tool_host.store.get(opened["session_id"])
+    refused, is_error = tool_host.call("export_world", {"session_id": session.session_id})
+    assert is_error and refused["reason"] == "export_refused"
+    assert refused["valid"] is True  # no hard error: it is the export that cannot be written
+    assert [e["code"] for e in refused["errors"]] == [e["code"] for e in session.export_blockers]
+    assert refused["errors"][0]["path"] == "scenario.seed"
+    assert result_text(refused)  # the refusal is strict JSON
+
+
+def test_preview_operations_returns_route_mismatches_and_companion_fixes_in_full(
+        tool_host: ToolHost, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Spec 101: `preview_operations` returns the `route_mismatches[]` and
+    `companion_fixes[]` of spec 97. The tool passes on what the session's
+    preview holds; the entries here stand in for the editor's findings."""
+    mismatch = {
+        "channel": {"vendor_id": "v_channel", "product_id": "p_channel"},
+        "instrument": {"vendor_id": "v_issuer", "product_id": "p_card"},
+        "message": "Spend-Clearing", "direction": "purchase",
+        "arriving_ids": ["Buy-Forwarded"], "pipeline_profile_id": "profile_issuer",
+        "posted_ids": ["Buy-Posted"], "consequence": "the purchase does not lower the balance",
+        "text": "Spend-Clearing from p_channel reaches p_card as Buy-Forwarded; profile_issuer posts on Buy-Posted.",
+    }
+    fix = {
+        "fix_id": "E_POP_SETTLEMENT_INVALID:profile_rail",
+        "code": "E_POP_SETTLEMENT_INVALID",
+        "text": "Make load_payer the debtor of the load demand of profile_rail.",
+        "operations": [{"op": "set_demand_parties", "args": {
+            "pipeline_profile_id": "profile_rail", "demand_id": "sd_load_pop_to_rail", "debtor_role": "load_payer"}}],
+    }
+    monkeypatch.setattr(routes_mod, "route_mismatches", lambda before, after: [dict(mismatch)])
+    monkeypatch.setattr(companion_fixes_mod, "companion_fixes", lambda before, after, validation: [dict(fix)])
+
+    opened, _ = tool_host.call("open_session", {"template": TEMPLATE})
+    session = tool_host.store.get(opened["session_id"])
+    preview, is_error = tool_host.call("preview_operations", {
+        "session_id": session.session_id, "operations": _seed(7)})
+    assert not is_error
+    assert preview["route_mismatches"] == [mismatch]
+    assert preview["companion_fixes"] == [fix]
+    # They are what the page shows for the same preview.
+    body = session.previews[preview["preview_id"]].body
+    assert body["route_mismatches"] == [mismatch] and body["companion_fixes"] == [fix]
+    # Editor findings, not diagnostics: the loader's answer is unchanged and
+    # the preview can be applied.
+    assert preview["valid"] is True and preview["validation"]["errors"] == []
+    assert "tell the user" in preview["next"]
+    assert "route_mismatches" in preview["next"] and "companion_fixes" in preview["next"]
+    applied, is_error = tool_host.call("apply_preview", {
+        "session_id": session.session_id, "preview_id": preview["preview_id"], "confirm": True})
+    assert not is_error and applied["applied"] is True
+
+    # Over the protocol they are in the text and in the structured content.
+    server = McpServer(tool_host)
+    result = _rpc(server, "tools/call", {"name": "preview_operations", "arguments": {
+        "session_id": session.session_id, "operations": _seed(9)}})["result"]
+    assert result["isError"] is False
+    assert json.loads(result["content"][0]["text"])["route_mismatches"] == [mismatch]
+    assert result["structuredContent"]["companion_fixes"] == [fix]
+
+    # With no finding the lists are there and empty, and nothing is asked.
+    monkeypatch.setattr(routes_mod, "route_mismatches", lambda before, after: [])
+    monkeypatch.setattr(companion_fixes_mod, "companion_fixes", lambda before, after, validation: [])
+    plain, _ = tool_host.call("preview_operations", {"session_id": session.session_id, "operations": _seed(10)})
+    assert plain["route_mismatches"] == [] and plain["companion_fixes"] == []
+    assert "route_mismatches" not in plain["next"] and "companion_fixes" not in plain["next"]
+
+
+def test_a_kit_refusal_that_asks_for_a_choice_reaches_the_host_with_its_candidates(
+        tool_host: ToolHost, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Spec 97 §Fitting kits to existing routes: several candidates fail the
+    preview with `missing_argument`, naming the argument and listing them.
+    The tool result carries the refusal whole, so the model can ask the user."""
+    def refuse(doc: Any, operations: Any) -> Any:
+        raise OperationError(
+            "missing_argument", "the routes of the world deliver purchases under two ids; choose one",
+            details={"missing": ["spend_intent_id"],
+                     "candidates": {"spend_intent_id": ["Buy-One", "Buy-Two"]}})
+
+    monkeypatch.setattr(registry, "run_batch", refuse)
+    opened, _ = tool_host.call("open_session", {"template": TEMPLATE})
+    refused, is_error = tool_host.call("preview_operations", {
+        "session_id": opened["session_id"], "operations": [{"op": "kit_prepaid_issuer", "args": {}}]})
+    assert is_error and refused["reason"] == "operation_refused"
+    assert refused["refusal"]["reason"] == "missing_argument"
+    assert refused["refusal"]["details"]["missing"] == ["spend_intent_id"]
+    assert refused["refusal"]["details"]["candidates"] == {"spend_intent_id": ["Buy-One", "Buy-Two"]}
+    assert tool_host.store.get(opened["session_id"]).previews == {}
 
 
 def test_open_session_attaches_to_the_editor_ui_session(tool_host: ToolHost) -> None:
@@ -1048,13 +1525,55 @@ def test_resources_serve_the_brief_the_catalog_and_the_summary(tool_host: ToolHo
     assert not [u for u in uris if "yaml" in u or "document" in u]
 
 
+#: Intent ids the specs name as the contract itself; every other intent id of
+#: a shipped world is that world's own.
+CONTRACT_INTENT_IDS = {
+    "Spend", "Return", "Onboard", "Load", "Withdraw", "Load-Funding",
+    "Spend-Authorization", "Spend-Clearing", "Return-Authorization", "Return-Clearing",
+}
+
+
 def _world_ids() -> set[str]:
-    world = _default_world()["world"]
-    ids = {p["pop_id"] for p in world["pops"]}
-    for vendor in world["vendor_agents"]:
-        ids.add(vendor["vendor_id"])
-        ids.update(p["product_id"] for p in vendor["products"])
+    """The authored ids of the shipped worlds: vendors, products, Pops,
+    pipeline profiles, and the intent ids their profiles forward under."""
+    ids: set[str] = set()
+    for path in (DEFAULT_WORLD, REPO / "tests" / "fixtures" / "v3_pipeline_full.yaml"):
+        document = yaml.safe_load(path.read_text(encoding="utf-8"))
+        world = document["world"]
+        ids.update(p["pop_id"] for p in world["pops"])
+        for vendor in world["vendor_agents"]:
+            ids.add(vendor["vendor_id"])
+            ids.update(p["product_id"] for p in vendor["products"])
+        for profile in document["pipeline"]["pipeline_profiles"]:
+            ids.add(profile["pipeline_profile_id"])
+            for intent in profile.get("transaction_intents") or []:
+                ids.add(intent["intent_id"])
+                ids.update(_all_values(intent, "outgoing_intent_id"))
+    ids -= CONTRACT_INTENT_IDS
+    assert {"vendor_scheme", "prod_prepaid_alpha", "pop_main", "prepaid_card_pipeline",
+            "Purchase-Clearing-Processor", "Refund-Presentment"} <= ids
     return ids
+
+
+def _all_values(obj: Any, key: str) -> list[str]:
+    """Every string under `key`, at any depth."""
+    found: list[str] = []
+    if isinstance(obj, dict):
+        for name, value in obj.items():
+            if name == key and isinstance(value, str):
+                found.append(value)
+            found.extend(_all_values(value, key))
+    elif isinstance(obj, list):
+        for value in obj:
+            found.extend(_all_values(value, key))
+    return found
+
+
+def _names_no_world_id(texts: list[str]) -> None:
+    for world_id in _world_ids():
+        pattern = re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(world_id)}(?![A-Za-z0-9_-])")
+        for text in texts:
+            assert not pattern.search(text), world_id
 
 
 def test_prompts_follow_the_assistant_rules_and_carry_no_rate_or_world_id(tool_host: ToolHost) -> None:
@@ -1103,10 +1622,7 @@ def test_prompts_follow_the_assistant_rules_and_carry_no_rate_or_world_id(tool_h
     taught.append(json.dumps(prompts))
     taught.append(json.dumps(_rpc(server, "resources/list")["result"]))
     taught.append(_rpc(server, "initialize", {"protocolVersion": LATEST_PROTOCOL_VERSION})["result"]["instructions"])
-    for world_id in _world_ids():
-        pattern = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(world_id)}(?![A-Za-z0-9_])")
-        for text in taught:
-            assert not pattern.search(text), world_id
+    _names_no_world_id(taught)
 
     # add_party names the kits the catalog has, by name, when it knows them.
     kits = [e["name"] for e in tool_host.store.operations(None)["kits"]]
@@ -1115,6 +1631,78 @@ def test_prompts_follow_the_assistant_rules_and_carry_no_rate_or_world_id(tool_h
         assert kit in unknown["messages"][0]["content"]["text"]
     assert _rpc(server, "prompts/get", {"name": "add_party", "arguments": {}})["error"]["code"] == INVALID_PARAMS
     assert _rpc(server, "prompts/get", {"name": "design_world", "arguments": {"rate": "1"}})["error"]["code"] == INVALID_PARAMS
+
+
+def test_prompts_and_tool_descriptions_carry_the_workflow_of_the_brief(tool_host: ToolHost) -> None:
+    """Spec 102 §How to work, steps 5-7, and §Parties; spec 97 §Assistant
+    rules: route mismatches and companion fixes are told to the user,
+    `undo_last` follows a confirmation, `export_world` works only without a
+    hard error, the four-party card path settles at the scheme, and a kit's
+    intent ids are left out unless the user named them or the kit asks."""
+    server = McpServer(tool_host)
+    texts = {
+        name: _rpc(server, "prompts/get", {"name": name, "arguments": arguments})["result"]["messages"][0]["content"]["text"]
+        for name, arguments in (("design_world", {}), ("add_party", {"kind": "issuer"}), ("fee_from_document", {}))
+    }
+    for name, text in texts.items():
+        flat = " ".join(text.split())
+        # Step 5: route mismatches and companion fixes.
+        assert "route_mismatches" in flat and "companion_fixes" in flat, name
+        assert re.search(r"Tell the user about every entry of route_mismatches and companion_fixes", flat), name
+        assert "a purchase does not lower the balance, or a refund does not raise it" in flat, name
+        assert "a valid world can still have one" in flat, name
+        assert "Nothing applies a fix unasked" in flat, name
+        assert "preview the same batch again with the fix's operations added" in flat, name
+        # Step 6: undo after confirmation, for the revision that was read.
+        assert "undo_last" in flat and "only after the user confirmed the undo" in flat, name
+        assert "the revision the session reported last" in flat, name
+        # Step 7: export only without a hard error.
+        assert "export_world returns the normalized YAML only when the diagnostics have no hard error" in flat, name
+        assert "Export happens in the World Builder UI" not in flat, name
+        # Parties: settlement at the scheme, and intent ids read from the world.
+        assert "settles purchases and refunds at the scheme" in flat, name
+        assert "settlement container is a money fact the user must name" in flat, name
+        assert re.search(r"Leave a kit's .*intent ids out of a proposal unless the user named them or "
+                         r"the kit asked for a choice", flat), name
+        assert "When a kit refusal lists candidates" in flat and "ask which one to use" in flat, name
+        # Still no edit by YAML, and no rate.
+        assert "replacement YAML" in flat, name
+        assert not re.search(r"\d\s*%|\bbps\b|\d+\.\d+|[$€£]\s*\d|\b(USD|EUR|GBP)\b", flat), name
+    add_party = " ".join(texts["add_party"].split())
+    assert "Leave the kit's intent ids out unless I named them" in add_party
+    assert "list them and ask me which one to use" in add_party
+    assert "every route mismatch and every companion fix" in add_party
+    design = " ".join(texts["design_world"].split())
+    assert "offer to undo it" in design and "call export_world" in design
+    listed = {p["name"]: p for p in _rpc(server, "prompts/list")["result"]["prompts"]}
+    assert "four-party card path" in listed["add_party"]["description"]
+    assert "route mismatches and companion fixes" in listed["design_world"]["description"]
+
+    # The tools say the same to a host that shows only their descriptions.
+    tools = {t["name"]: t for t in _rpc(server, "tools/list")["result"]["tools"]}
+    preview = tools["preview_operations"]["description"]
+    assert "route_mismatches" in preview and "companion_fixes" in preview and "Tell the user" in preview
+    assert "no fix is applied unasked" in preview and "candidates" in preview
+    undo = tools["undo_last"]["description"]
+    for words in ("confirmation_required", "stale_revision", "nothing_to_undo", "names the operations undone"):
+        assert words in undo, words
+    assert "only after the user told you to undo" in undo
+    export = tools["export_world"]["description"]
+    for words in ("no hard error", "export_refused", "lists the errors", "writes no file"):
+        assert words in export, words
+    assert "undo_last" in tools["apply_preview"]["description"]
+    instructions = _rpc(server, "initialize", {"protocolVersion": LATEST_PROTOCOL_VERSION})["result"]["instructions"]
+    for words in ("route mismatch", "companion fix", "undo_last only after the user confirmed the undo",
+                  "export_world", "no hard error", "Leave a kit's intent ids out"):
+        assert words in instructions, words
+
+    # The brief is chapter 102 as it is now, and every tool it names is served.
+    brief = _rpc(server, "resources/read", {"uri": "payments-mogul://brief"})["result"]["contents"][0]["text"]
+    assert brief == BRIEF_FILE.read_bytes().decode("utf-8")
+    named = set(re.findall(r"`([a-z]+(?:_[a-z]+)+)`", brief)) & set(EDITOR_TOOLS)
+    assert {"preview_operations", "apply_preview", "undo_last", "export_world"} <= named <= set(tools)
+
+    _names_no_world_id([*texts.values(), json.dumps(list(tools.values())), instructions])
 
 
 def test_world_builder_readme_names_the_launch_and_both_working_directory_forms() -> None:
@@ -1131,6 +1719,31 @@ def test_world_builder_readme_names_the_launch_and_both_working_directory_forms(
         assert f"`{tool}`" in readme
     for name in PROMPTS + ["payments-mogul://brief", "payments-mogul://operations"]:
         assert name in readme
+
+
+def test_world_builder_readme_describes_undo_export_and_the_preview_findings() -> None:
+    """ADR-0012 decisions 24-30 as the README tells them to an author."""
+    readme = (REPO / "engine" / "world_builder" / "README.md").read_text(encoding="utf-8")
+    tool_rows = re.findall(r"^\| `([a-z_]+)` \|", readme, flags=re.MULTILINE)
+    assert [name for name in tool_rows if name in EDITOR_TOOLS] == EDITOR_TOOLS
+    assert "twelve editor tools" in readme and len(EDITOR_TOOLS) == 12
+    # Undo and export over MCP.
+    for words in ("`confirmation_required`", "`stale_revision`", "`nothing_to_undo`", "`undone.operations`",
+                  "`export_refused`", "`yaml_text`", "writes no file", "there is no redo tool"):
+        assert words in readme, words
+    # What a preview reports.
+    for words in ("`route_mismatches`", "`companion_fixes`", "`E_INVOICE_PARTY_PRODUCT_MISSING`",
+                  "`E_POP_SETTLEMENT_INVALID`", "never applies a fix unasked",
+                  "neither blocks Confirm or Export"):
+        assert words in readme, words
+    # Kits, delete and forms.
+    for words in ("`missing_argument`", "`instrument_roles`", "`ctx.instrument.<role>`", "`Onboard`",
+                  "settles purchases and refunds at the scheme", "`scheme.settlement_opening_amount`",
+                  "`cascade` also deletes the vendor", "does not offer `rebind`",
+                  "generated from the operation catalog", "`fees[].filter`"):
+        assert words in readme, words
+    assert "No tool writes YAML" not in readme
+    _names_no_world_id([readme])
 
 
 # ------------------------------------- review findings: the stream stays JSON-RPC

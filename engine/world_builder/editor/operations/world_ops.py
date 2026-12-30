@@ -53,8 +53,8 @@ from engine.config.models import (
 from engine.world_builder.editor import document as d
 from engine.world_builder.editor.errors import OperationError
 from engine.world_builder.editor.registry import (
-    BOOLEAN, INTEGER, NUMBER, STRING, OpContext, array_of, check_arguments, described, enum,
-    get_spec, operation,
+    BOOLEAN, INTEGER, NUMBER, STRING, OpContext, array_of, check_arguments, choice, described,
+    enum, get_spec, mapping_of, new_id, operation, option, ref, required_when, role_selector, when,
 )
 
 # Product classes (spec 31 §Product classes): contract tokens of chapter 40.
@@ -158,17 +158,22 @@ _HOLIDAY_SOURCES = {
     "properties": {
         "local_file": {
             "type": "object",
-            "properties": {"enabled": BOOLEAN, "path": STRING},
+            "description": "Holidays read from a local file",
+            "properties": {
+                "enabled": described(BOOLEAN, "Whether the source is read"),
+                "path": described(STRING, "Path of the holiday file"),
+            },
             "required": ["path"],
             "additionalProperties": False,
         },
         "nager_date": {
             "type": "object",
+            "description": "Holidays read from the Nager.Date service",
             "properties": {
-                "enabled": BOOLEAN,
-                "base_url": STRING,
+                "enabled": described(BOOLEAN, "Whether the source is read"),
+                "base_url": described(STRING, "Base URL of the service"),
                 "country_code": described(STRING, "ISO 3166-1 alpha-2"),
-                "types": array_of(STRING),
+                "types": array_of(STRING, "Holiday types to read"),
             },
             "additionalProperties": False,
         },
@@ -181,7 +186,8 @@ _CALENDAR_PARAMS = {
     "holiday_source_policy": enum(
         _HOLIDAY_SOURCE_POLICIES, "calendars[].holiday_source_policy (loader default local_only)"),
     "non_working_overrides": array_of(
-        STRING, "calendars[].non_working_overrides: YYYY-MM-DD dates (replaces the whole list)"),
+        {"type": "string", "format": "date"},
+        "calendars[].non_working_overrides: YYYY-MM-DD dates (replaces the whole list)"),
     "holiday_sources": described(
         _HOLIDAY_SOURCES, "calendars[].holiday_sources: local_file and/or nager_date (replaces the object)"),
 }
@@ -199,7 +205,7 @@ _CALENDAR_CODES = (
         "non-working overrides. Calendar runtime is deferred; the loader validates the fields."
     ),
     params={
-        "calendar_id": described(STRING, "calendars[].calendar_id; must be unused"),
+        "calendar_id": new_id("calendar", "calendars[].calendar_id; must be unused"),
         **_CALENDAR_PARAMS,
     },
     required=("calendar_id",),
@@ -220,7 +226,7 @@ def create_calendar(ctx: OpContext, args: dict[str, Any]) -> None:
     group="calendars_regions",
     summary="Change a calendar's weekend profile, holiday source policy and sources, or non-working overrides.",
     params={
-        "calendar_id": described(STRING, "The calendar to change"),
+        "calendar_id": ref("calendar", "The calendar to change"),
         **_CALENDAR_PARAMS,
         "clear": array_of(
             enum(_CALENDAR_FIELDS), "Fields to remove from the calendar (the loader default then applies)"),
@@ -242,8 +248,8 @@ def update_calendar(ctx: OpContext, args: dict[str, Any]) -> None:
     group="calendars_regions",
     summary="Add a region: region_id, the calendar it uses, and a label.",
     params={
-        "region_id": described(STRING, "regions[].region_id; must be unused"),
-        "calendar_id": described(STRING, "regions[].calendar_id; a calendar of the document"),
+        "region_id": new_id("region", "regions[].region_id; must be unused"),
+        "calendar_id": ref("calendar", "regions[].calendar_id; a calendar of the document"),
         "label": described(STRING, "regions[].label"),
     },
     required=("region_id", "calendar_id"),
@@ -266,8 +272,8 @@ def create_region(ctx: OpContext, args: dict[str, Any]) -> None:
     group="calendars_regions",
     summary="Change a region's calendar or label.",
     params={
-        "region_id": described(STRING, "The region to change"),
-        "calendar_id": described(STRING, "regions[].calendar_id; a calendar of the document"),
+        "region_id": ref("region", "The region to change"),
+        "calendar_id": ref("calendar", "regions[].calendar_id; a calendar of the document"),
         "label": described(STRING, "regions[].label"),
         "clear": array_of(enum(("label",)), "Fields to remove from the region"),
     },
@@ -283,6 +289,9 @@ def update_region(ctx: OpContext, args: dict[str, Any]) -> None:
     _clear_fields(region, args, "update_region")
     d.set_fields(region, args, ("calendar_id", "label"))
     _defer_calendar_check(ctx, region)
+
+
+_SET_OR_CLEAR_REGION = choice(option("set", "region_id"), option("remove", "clear"), required=True)
 
 
 def _set_region(ctx: OpContext, entity: dict[str, Any], kind: str, args: dict[str, Any], op: str) -> None:
@@ -310,11 +319,12 @@ def _set_region(ctx: OpContext, entity: dict[str, Any], kind: str, args: dict[st
     group="calendars_regions",
     summary="Set or remove region_id on a vendor.",
     params={
-        "vendor_id": described(STRING, "The vendor"),
-        "region_id": described(STRING, "world.vendor_agents[].region_id; a region of the document"),
+        "vendor_id": ref("vendor", "The vendor"),
+        "region_id": ref("region", "world.vendor_agents[].region_id; a region of the document"),
         "clear": described(BOOLEAN, "true removes region_id from the vendor"),
     },
     required=("vendor_id",),
+    choices=(_SET_OR_CLEAR_REGION,),
     companions=("create_region: the region must exist after the batch",),
     codes=("E_REGION_NOT_FOUND",),
 )
@@ -328,11 +338,12 @@ def set_vendor_region(ctx: OpContext, args: dict[str, Any]) -> None:
     group="calendars_regions",
     summary="Set or remove region_id on a Pop.",
     params={
-        "pop_id": described(STRING, "The Pop"),
-        "region_id": described(STRING, "world.pops[].region_id; a region of the document"),
+        "pop_id": ref("pop", "The Pop"),
+        "region_id": ref("region", "world.pops[].region_id; a region of the document"),
         "clear": described(BOOLEAN, "true removes region_id from the Pop"),
     },
     required=("pop_id",),
+    choices=(_SET_OR_CLEAR_REGION,),
     companions=("create_region: the region must exist after the batch",),
     codes=("E_REGION_NOT_FOUND",),
 )
@@ -927,39 +938,42 @@ def _defer_deposit_check(ctx: OpContext, custodian: dict[str, Any], operated_hol
 # loader would ignore.
 _FRICTION = {
     "type": "object",
-    "properties": {"min": NUMBER, "max": NUMBER},
+    "properties": {
+        "min": described(NUMBER, "Lower bound, in [0, 1]"),
+        "max": described(NUMBER, "Upper bound, in [0, 1], not below min"),
+    },
     "required": ["min", "max"],
     "additionalProperties": False,
 }
-_SELECTOR = {
-    "type": "object",
-    "properties": {
-        "agent_id": described(STRING, "A vendor_id; alone, or with product_id to name that vendor's product"),
-        "product_id": described(STRING, "A product_id"),
-        "local": described(BOOLEAN, "true: the local sink; not combined with agent_id or product_id"),
-    },
-    "additionalProperties": False,
-}
+_SELECTOR = role_selector()
+# A role named inside create_product / create_vendor: the product is new, so
+# the roles on offer are the keys the same call gives in entity_roles.
+_NEW_PRODUCT_ROLE = {"keys_of": "entity_roles"}
 _CLAIM = {
     "type": "object",
     "properties": {
-        "claim_ref": described(STRING, "The product's own name for the claim"),
-        "custodian_role": described(STRING, "A role the product binds to a CustodianProduct"),
+        "claim_ref": new_id("claim", "The product's own name for the claim"),
+        "custodian_role": ref("role", "A role the product binds to a CustodianProduct", **_NEW_PRODUCT_ROLE),
     },
     "required": ["claim_ref", "custodian_role"],
     "additionalProperties": False,
 }
 _CLAIM_END = {
     "type": "object",
-    "properties": {"custodian_role": STRING, "claim_ref": STRING},
+    "properties": {
+        "custodian_role": ref("role", "custodian_role of an entry of claims", **_NEW_PRODUCT_ROLE),
+        "claim_ref": described(STRING, "claim_ref of that entry of claims"),
+    },
     "required": ["custodian_role", "claim_ref"],
     "additionalProperties": False,
 }
 _CONTAINER_OPENING = {
     "type": "object",
     "properties": {
-        "container_ref": described(STRING, "A container of the bound profile that is not context-scoped"),
-        "opening_amount": NUMBER,
+        "container_ref": ref(
+            "container", "A container of the bound profile that is not context-scoped",
+            profile="pipeline_profile_id", where={"context_scoped": False}),
+        "opening_amount": described(NUMBER, "The opening amount; below zero only on a sink class"),
         "currency": described(STRING, "ISO 4217 alpha-3; defaults to money.default_currency"),
     },
     "required": ["container_ref", "opening_amount"],
@@ -968,9 +982,9 @@ _CONTAINER_OPENING = {
 _DEPOSIT_OPENING = {
     "type": "object",
     "properties": {
-        "holder_id": described(STRING, "The product_id or pop_id that holds the claim"),
-        "claim_ref": described(STRING, "The holder's claim_ref"),
-        "opening_amount": NUMBER,
+        "holder_id": ref("holder", "The product_id or pop_id that holds the claim"),
+        "claim_ref": ref("claim", "The holder's claim_ref", holder="holder_id"),
+        "opening_amount": described(NUMBER, "The opening amount of the claim"),
         "currency": described(STRING, "Defaults to money.default_currency, which it must equal"),
     },
     "required": ["holder_id", "claim_ref", "opening_amount"],
@@ -979,9 +993,9 @@ _DEPOSIT_OPENING = {
 _SERVED_NEED = {
     "type": "object",
     "properties": {
-        "geography": enum(NEED_GEOGRAPHIES),
-        "category": STRING,
-        "presence": enum(NEED_PRESENCES),
+        "geography": enum(NEED_GEOGRAPHIES, "Where the need is spent"),
+        "category": described(STRING, "The need category (free text)"),
+        "presence": enum(NEED_PRESENCES, "How the need is spent"),
     },
     "required": ["geography", "category", "presence"],
     "additionalProperties": False,
@@ -990,59 +1004,85 @@ _SERVED_NEED = {
 # category the author names to an entry, so its keys are open and its entries
 # are checked by `_check_coding_table`.
 _CODING_ENTRY_KEYS = ("mcc", "threeds_rate")
-_CODING_TABLE = {
+_CODING_ENTRY = {
     "type": "object",
-    "description": (
-        "coding_table: category -> {mcc (four digits), threeds_rate in [0, 1]}; needs a 'default' "
-        "entry. SinkChannelProduct only (replaces the whole table)"
-    ),
+    "properties": {
+        "mcc": described(STRING, "Merchant category code: four digits"),
+        "threeds_rate": described(NUMBER, "3DS rate in [0, 1]"),
+    },
+    "required": list(_CODING_ENTRY_KEYS),
+    "additionalProperties": False,
 }
+_CODING_TABLE = mapping_of(
+    _CODING_ENTRY,
+    "coding_table: category -> {mcc (four digits), threeds_rate in [0, 1]}; needs a 'default' "
+    "entry. SinkChannelProduct only (replaces the whole table)",
+    key=described(STRING, "A need category the channel codes on its own"),
+    fixed={"default": required_when(described(
+        _CODING_ENTRY, "The entry of every category the table does not name"))},
+)
+_CHANNEL_ONLY = {"product_class": _CHANNEL_CLASS}
+_DUAL_MESSAGE_ONLY = {"product_class": _CHANNEL_CLASS, "message_pattern": "dual_message"}
+
+
+def _on_channel(schema: dict[str, Any], *, required: bool = True, **conditions: Any) -> dict[str, Any]:
+    """A channel-only field of create_product: shown for that class, and
+    marked required there when the class table requires it."""
+    conditions = conditions or _CHANNEL_ONLY
+    marked = required_when(schema, **conditions) if required else schema
+    return when(marked, **conditions)
 
 # The fields a product authors beside its ids, label and class (spec 40
 # §world.vendor_agents[].products[]). `create_product` takes all of them.
 _PRODUCT_OPTIONAL_PARAMS: dict[str, dict[str, Any]] = {
     "onboarding_friction": described(_FRICTION, "onboarding_friction {min, max}, each in [0, 1]"),
     "transaction_friction": described(_FRICTION, "transaction_friction {min, max}, each in [0, 1]"),
-    "pipeline_profile_id": described(
-        STRING,
+    "pipeline_profile_id": required_when(ref(
+        "profile",
         "The pipeline profile the product binds; it must exist after the batch. Required for a "
         "CustodianProduct, and for a GenericProduct or SinkProduct when the document has a pipeline section"),
-    "entity_roles": {
-        "type": "object",
-        "description": (
-            "pipeline_role_bindings.entity_roles: role name -> selector {agent_id} | {product_id} | "
-            "{agent_id, product_id} | {local: true}. A role name may not begin with 'ctx.'"
-        ),
-    },
-    "default_product_role": described(STRING, "pipeline_role_bindings.default_product_role"),
+        product_class=CUSTODIAN_PRODUCT_CLASS),
+    "entity_roles": mapping_of(
+        _SELECTOR,
+        "pipeline_role_bindings.entity_roles: role name -> selector {agent_id} | {product_id} | "
+        "{agent_id, product_id} | {local: true}. A role name may not begin with 'ctx.'",
+        key=new_id("role", "The role name; it may not begin with 'ctx.'")),
+    "default_product_role": ref(
+        "role", "pipeline_role_bindings.default_product_role", **_NEW_PRODUCT_ROLE),
     "value_container_balances": array_of(
         _CONTAINER_OPENING,
         "pipeline_role_bindings.value_container_balances: opening amounts of containers the bound "
         "profile declares"),
-    "accepted_instrument_classes": array_of(
-        enum(_PRODUCT_CLASSES), "Instrument classes the channel accepts. SinkChannelProduct only, required there"),
-    "message_pattern": enum(
-        CHANNEL_MESSAGE_PATTERNS, "SinkChannelProduct only, required there; there is no default pattern"),
-    "capture_delay_days": described(INTEGER, "Integer >= 1. dual_message channel only, required there"),
-    "capture_rate": described(NUMBER, "In [0, 1]; loader default 1. dual_message channel only"),
-    "balance_container_ref": described(
-        STRING,
+    "accepted_instrument_classes": _on_channel(array_of(
+        enum(_PRODUCT_CLASSES), "Instrument classes the channel accepts. SinkChannelProduct only, required there")),
+    "message_pattern": _on_channel(enum(
+        CHANNEL_MESSAGE_PATTERNS, "SinkChannelProduct only, required there; there is no default pattern")),
+    "capture_delay_days": _on_channel(
+        described(INTEGER, "Integer >= 1. dual_message channel only, required there"), **_DUAL_MESSAGE_ONLY),
+    "capture_rate": _on_channel(
+        described(NUMBER, "In [0, 1]; loader default 1. dual_message channel only"),
+        required=False, **_DUAL_MESSAGE_ONLY),
+    "balance_container_ref": when(ref(
+        "container",
         "The context-scoped container of the bound profile that holds Pop balances. Instrument "
         f"classes only. It needs the roles {FUNDING_RAIL_ROLE} and {CORRESPONDENT_ROLE}, claims, "
-        "settlement_claim_ref and fee_claim_ref"),
-    "served_needs": array_of(
-        _SERVED_NEED, "Needs the channel serves. SinkChannelProduct only, required there (may be empty)"),
-    "coding_table": _CODING_TABLE,
+        "settlement_claim_ref and fee_claim_ref",
+        profile="pipeline_profile_id", where={"context_scoped": True}),
+        product_class=INSTRUMENT_PRODUCT_CLASSES),
+    "served_needs": _on_channel(array_of(
+        _SERVED_NEED, "Needs the channel serves. SinkChannelProduct only, required there (may be empty)")),
+    "coding_table": _on_channel(_CODING_TABLE),
     "claims": array_of(_CLAIM, "claims[]: the claims the product holds at custodians"),
     "settlement_claim_ref": described(
         _CLAIM_END, "{custodian_role, claim_ref}: the claims[] entry that receives settlement payments"),
     "fee_claim_ref": described(
         _CLAIM_END, "{custodian_role, claim_ref}: the claims[] entry that receives and pays fees"),
-    "deposit_opening_balances": array_of(
+    "deposit_opening_balances": when(array_of(
         _DEPOSIT_OPENING, "Opening claim rows. CustodianProduct only"),
+        product_class=CUSTODIAN_PRODUCT_CLASS),
 }
 _PRODUCT_ID_PARAMS: dict[str, dict[str, Any]] = {
-    "product_id": described(STRING, "products[].product_id; must be unused in the document"),
+    "product_id": new_id("product", "products[].product_id; must be unused in the document"),
     "product_label": described(STRING, "products[].product_label"),
     "product_class": enum(_PRODUCT_CLASSES, "products[].product_class"),
 }
@@ -1231,10 +1271,10 @@ def _add_product(ctx: OpContext, vendor: dict[str, Any], args: dict[str, Any], o
         "takes the arguments of create_product, without vendor_id."
     ),
     params={
-        "vendor_id": described(STRING, "world.vendor_agents[].vendor_id; must be unused and not the id of MAL"),
+        "vendor_id": new_id("vendor", "world.vendor_agents[].vendor_id; must be unused and not the id of MAL"),
         "vendor_label": described(STRING, "world.vendor_agents[].vendor_label"),
         "operational": described(BOOLEAN, "world.vendor_agents[].operational; true when omitted", default=True),
-        "region_id": described(STRING, "Optional region of the document"),
+        "region_id": ref("region", "Optional region of the document"),
         "product": {
             "type": "object",
             "description": "The vendor's first product: the arguments of create_product, without vendor_id",
@@ -1274,10 +1314,10 @@ def create_vendor(ctx: OpContext, args: dict[str, Any]) -> None:
     group="vendors_products",
     summary="Change a vendor's label, operational flag or region.",
     params={
-        "vendor_id": described(STRING, "The vendor to change"),
+        "vendor_id": ref("vendor", "The vendor to change"),
         "vendor_label": described(STRING, "world.vendor_agents[].vendor_label"),
         "operational": described(BOOLEAN, "world.vendor_agents[].operational"),
-        "region_id": described(STRING, "A region of the document"),
+        "region_id": ref("region", "A region of the document"),
         "clear": array_of(enum(("region_id",)), "Fields to remove from the vendor"),
     },
     required=("vendor_id",),
@@ -1371,16 +1411,14 @@ def _finish_copy(ctx: OpContext, product: dict[str, Any], id_map: dict[str, str]
         "are not copied."
     ),
     params={
-        "vendor_id": described(STRING, "The vendor to copy"),
-        "new_vendor_id": described(STRING, "vendor_id of the copy; must be unused"),
+        "vendor_id": ref("vendor", "The vendor to copy"),
+        "new_vendor_id": new_id("vendor", "vendor_id of the copy; must be unused"),
         "new_vendor_label": described(STRING, "vendor_label of the copy; the source label when omitted"),
-        "product_id_map": {
-            "type": "object",
-            "description": (
-                "Source product_id -> product_id of its copy. It covers every product of the "
-                "vendor; each new id must be unused"
-            ),
-        },
+        "product_id_map": mapping_of(
+            new_id("product", "product_id of the copy; must be unused"),
+            "Source product_id -> product_id of its copy. It covers every product of the "
+            "vendor; each new id must be unused",
+            key=ref("product", "A product of the vendor that is copied", vendor="vendor_id")),
     },
     required=("vendor_id", "new_vendor_id", "product_id_map"),
     companions=(
@@ -1455,7 +1493,7 @@ def clone_vendor(ctx: OpContext, args: dict[str, Any]) -> None:
         "correspondent and claims."
     ),
     params={
-        "vendor_id": described(STRING, "The vendor that will own the product"),
+        "vendor_id": ref("vendor", "The vendor that will own the product"),
         **_PRODUCT_ID_PARAMS,
         **_PRODUCT_OPTIONAL_PARAMS,
     },
@@ -1476,12 +1514,29 @@ _UPDATE_FIELDS = (
 _UPDATE_CLEARABLE = tuple(f for f in _UPDATE_FIELDS if f != "product_label") + ("deposit_opening_balances",)
 
 
-def _product_address(extra: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+def _product_address(extra: dict[str, dict[str, Any]], *, classes: Any = None) -> dict[str, dict[str, Any]]:
     return {
-        "product_id": described(STRING, "The product"),
-        "vendor_id": described(STRING, "Optional: the vendor that owns it, to narrow the lookup"),
+        "product_id": ref("product", "The product", classes=classes, vendor="vendor_id"),
+        "vendor_id": ref(
+            "vendor", "Optional: the vendor that owns it, to narrow the lookup", of="product_id"),
         **extra,
     }
+
+
+# A role or a container named on an existing product: those of that product.
+_OF_PRODUCT = {"product": "product_id"}
+
+
+def _update_field(name: str) -> dict[str, Any]:
+    """A create_product field as update_product takes it. The class is the
+    product's own, not an argument, so the class marks do not apply; the
+    balance container is one of the profile the product already binds."""
+    schema = copy.deepcopy({**_PRODUCT_ID_PARAMS, **_PRODUCT_OPTIONAL_PARAMS}[name])
+    schema.pop("x-when", None)
+    schema.pop("x-required", None)
+    if name == "balance_container_ref":
+        schema = ref("container", schema["description"], where={"context_scoped": True}, **_OF_PRODUCT)
+    return schema
 
 
 def _addressed(ctx: OpContext, args: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -1497,7 +1552,7 @@ def _addressed(ctx: OpContext, args: dict[str, Any]) -> tuple[dict[str, Any], di
         "itself, the profile, roles, claims and openings have their own operations."
     ),
     params=_product_address({
-        **{k: v for k, v in {**_PRODUCT_ID_PARAMS, **_PRODUCT_OPTIONAL_PARAMS}.items()
+        **{k: _update_field(k) for k in {**_PRODUCT_ID_PARAMS, **_PRODUCT_OPTIONAL_PARAMS}
            if k in _UPDATE_FIELDS},
         "clear": array_of(
             enum(_UPDATE_CLEARABLE),
@@ -1545,11 +1600,12 @@ def update_product(ctx: OpContext, args: dict[str, Any]) -> None:
         "that named the source product (self_product, for one) names the copy. Pop links are not copied."
     ),
     params={
-        "product_id": described(STRING, "The product to copy"),
-        "vendor_id": described(STRING, "Optional: the vendor that owns it, to narrow the lookup"),
-        "new_product_id": described(STRING, "product_id of the copy; must be unused in the document"),
+        "product_id": ref("product", "The product to copy", vendor="vendor_id"),
+        "vendor_id": ref(
+            "vendor", "Optional: the vendor that owns it, to narrow the lookup", of="product_id"),
+        "new_product_id": new_id("product", "product_id of the copy; must be unused in the document"),
         "new_product_label": described(STRING, "product_label of the copy; the source label when omitted"),
-        "target_vendor_id": described(STRING, "The vendor that will own the copy; the source vendor when omitted"),
+        "target_vendor_id": ref("vendor", "The vendor that will own the copy; the source vendor when omitted"),
     },
     required=("product_id", "new_product_id"),
     companions=(
@@ -1595,10 +1651,11 @@ def clone_product(ctx: OpContext, args: dict[str, Any]) -> None:
     group="vendors_products",
     summary="Bind a product to a pipeline profile (pipeline_profile_id), or remove the binding.",
     params=_product_address({
-        "pipeline_profile_id": described(STRING, "A profile of the document; it must exist after the batch"),
+        "pipeline_profile_id": ref("profile", "A profile of the document; it must exist after the batch"),
         "unbind": described(BOOLEAN, "true removes pipeline_profile_id from the product"),
     }),
     required=("product_id",),
+    choices=(choice(option("bind", "pipeline_profile_id"), option("remove", "unbind"), required=True),),
     companions=("create_profile: the profile must exist after the batch",),
     codes=(
         "E_PIPELINE_PROFILE_NOT_FOUND", "E_PIPELINE_ROLE_UNRESOLVED", "E_BALANCE_CONTAINER_INVALID",
@@ -1640,7 +1697,8 @@ def bind_pipeline_profile(ctx: OpContext, args: dict[str, Any]) -> None:
         "exactly one selector."
     ),
     params=_product_address({
-        "role": described(STRING, "The role name; it may not begin with 'ctx.'"),
+        "role": ref(
+            "role", "The role name, new or already bound; it may not begin with 'ctx.'", **_OF_PRODUCT),
         "selector": described(
             _SELECTOR,
             "Exactly one of: {agent_id}, {product_id} (agent_id may accompany it), {local: true}"),
@@ -1663,7 +1721,7 @@ def set_role_binding(ctx: OpContext, args: dict[str, Any]) -> None:
     "clear_role_binding",
     group="vendors_products",
     summary="Remove one role from a product's entity_roles.",
-    params=_product_address({"role": described(STRING, "The role to remove")}),
+    params=_product_address({"role": ref("role", "The role to remove", **_OF_PRODUCT)}),
     required=("product_id", "role"),
     codes=("E_PIPELINE_ROLE_UNRESOLVED",),
 )
@@ -1696,11 +1754,12 @@ def clear_role_binding(ctx: OpContext, args: dict[str, Any]) -> None:
     group="vendors_products",
     summary="Set or remove pipeline_role_bindings.default_product_role of a product.",
     params=_product_address({
-        "default_product_role": described(
-            STRING, "The role a path pattern uses when it asks for the product role"),
+        "default_product_role": ref(
+            "role", "The role a path pattern uses when it asks for the product role", **_OF_PRODUCT),
         "clear": described(BOOLEAN, "true removes default_product_role"),
     }),
     required=("product_id",),
+    choices=(choice(option("set", "default_product_role"), option("remove", "clear"), required=True),),
 )
 def set_default_product_role(ctx: OpContext, args: dict[str, Any]) -> None:
     role, clear = args.get("default_product_role"), bool(args.get("clear"))
@@ -1743,7 +1802,9 @@ def set_default_product_role(ctx: OpContext, args: dict[str, Any]) -> None:
         "Refused for a context-scoped container and for a container the bound profile does not declare."
     ),
     params=_product_address({
-        "container_ref": described(STRING, "A container of the product's profile that is not context-scoped"),
+        "container_ref": ref(
+            "container", "A container of the product's profile that is not context-scoped",
+            where={"context_scoped": False}, **_OF_PRODUCT),
         "opening_amount": described(NUMBER, "The opening amount; below zero only on a sink class"),
         "currency": described(
             STRING, "ISO 4217 alpha-3; the row's current currency or money.default_currency when omitted"),
@@ -1778,7 +1839,8 @@ def set_container_opening(ctx: OpContext, args: dict[str, Any]) -> None:
     "clear_container_opening",
     group="vendors_products",
     summary="Remove the opening row of one container of a product; the container then opens at zero.",
-    params=_product_address({"container_ref": described(STRING, "The container whose opening row is removed")}),
+    params=_product_address({
+        "container_ref": ref("container", "The container whose opening row is removed", **_OF_PRODUCT)}),
     required=("product_id", "container_ref"),
     codes=("E_CONTAINER_REF_NOT_FOUND", "E_CONTEXT_CONTAINER_MISUSE"),
 )
@@ -1801,8 +1863,8 @@ def clear_container_opening(ctx: OpContext, args: dict[str, Any]) -> None:
     group="vendors_products",
     summary="Declare one claim a product holds at a custodian (one claims[] entry).",
     params=_product_address({
-        "claim_ref": described(STRING, "The product's own name for the claim; not empty"),
-        "custodian_role": described(STRING, "A role the product binds to a CustodianProduct"),
+        "claim_ref": new_id("claim", "The product's own name for the claim; not empty"),
+        "custodian_role": ref("role", "A role the product binds to a CustodianProduct", **_OF_PRODUCT),
     }),
     required=("product_id", "claim_ref", "custodian_role"),
     companions=("set_role_binding: the product must bind custodian_role after the batch",),
@@ -1864,8 +1926,8 @@ def _claim_references(doc: dict[str, Any], vendor: dict[str, Any], product: dict
         "remove_dependents."
     ),
     params=_product_address({
-        "claim_ref": described(STRING, "claim_ref of the entry to remove"),
-        "custodian_role": described(STRING, "custodian_role of the entry to remove"),
+        "claim_ref": ref("claim", "claim_ref of the entry to remove", **_OF_PRODUCT),
+        "custodian_role": ref("role", "custodian_role of the entry to remove", **_OF_PRODUCT),
         "on_reference": enum(
             ("refuse", "remove_dependents"),
             "While references remain: refuse (default, lists them), or remove_dependents (also "
@@ -1953,10 +2015,16 @@ def _set_claim_ref(ctx: OpContext, args: dict[str, Any], key: str, op: str) -> N
 
 def _claim_ref_params(key: str) -> dict[str, dict[str, Any]]:
     return _product_address({
-        "custodian_role": described(STRING, f"{key}.custodian_role: the role of the claims[] entry"),
-        "claim_ref": described(STRING, f"{key}.claim_ref: the claim_ref of the claims[] entry"),
+        "custodian_role": ref(
+            "role", f"{key}.custodian_role: the role of the claims[] entry", **_OF_PRODUCT),
+        "claim_ref": ref(
+            "claim", f"{key}.claim_ref: the claim_ref of the claims[] entry", **_OF_PRODUCT),
         "clear": described(BOOLEAN, f"true removes {key} from the product"),
     })
+
+
+_SET_OR_CLEAR_CLAIM_REF = choice(
+    option("set", "custodian_role", "claim_ref"), option("remove", "clear"), required=True)
 
 
 @operation(
@@ -1968,6 +2036,7 @@ def _claim_ref_params(key: str) -> dict[str, dict[str, Any]]:
     ),
     params=_claim_ref_params("settlement_claim_ref"),
     required=("product_id",),
+    choices=(_SET_OR_CLEAR_CLAIM_REF,),
     companions=("set_product_claim: claims[] must hold the entry after the batch",),
     codes=("E_CLAIM_REF_INVALID", "E_CREDITOR_RECEIPT_MISSING"),
 )
@@ -1984,6 +2053,7 @@ def set_settlement_claim_ref(ctx: OpContext, args: dict[str, Any]) -> None:
     ),
     params=_claim_ref_params("fee_claim_ref"),
     required=("product_id",),
+    choices=(_SET_OR_CLEAR_CLAIM_REF,),
     companions=("set_product_claim: claims[] must hold the entry after the batch",),
     codes=("E_CLAIM_REF_INVALID", "E_CREDITOR_RECEIPT_MISSING"),
 )
@@ -2011,14 +2081,15 @@ def _require_custodian(product: dict[str, Any], op: str) -> None:
         "deposit_opening_balances row): the claim a product or a Pop holds there."
     ),
     params=_product_address({
-        "holder_id": described(STRING, "The product_id or pop_id that holds the claim"),
-        "claim_ref": described(STRING, "The holder's claim_ref (a Pop's is own_funds.claim_ref)"),
+        "holder_id": ref("holder", "The product_id or pop_id that holds the claim"),
+        "claim_ref": ref(
+            "claim", "The holder's claim_ref (a Pop's is own_funds.claim_ref)", holder="holder_id"),
         "opening_amount": described(
             NUMBER,
             "The opening amount of the claim. For a Pop: (1 - cash_share) x own_funds.opening_amount x pop_count"),
         "currency": described(
             STRING, "The row's current currency or money.default_currency when omitted; it must equal the latter"),
-    }),
+    }, classes=(CUSTODIAN_PRODUCT_CLASS,)),
     required=("product_id", "holder_id", "claim_ref", "opening_amount"),
     companions=(
         "set_product_claim (a product holder) or bind_pop_custodian (a Pop holder): the holder "
@@ -2058,9 +2129,9 @@ def set_deposit_opening(ctx: OpContext, args: dict[str, Any]) -> None:
         "opens at zero. The custodian's cash is not changed."
     ),
     params=_product_address({
-        "holder_id": described(STRING, "holder_id of the row to remove"),
-        "claim_ref": described(STRING, "claim_ref of the row to remove"),
-    }),
+        "holder_id": ref("holder", "holder_id of the row to remove"),
+        "claim_ref": ref("claim", "claim_ref of the row to remove", holder="holder_id"),
+    }, classes=(CUSTODIAN_PRODUCT_CLASS,)),
     required=("product_id", "holder_id", "claim_ref"),
     codes=("E_CLAIM_REF_INVALID", "E_POP_CLAIM_OPENING_INVALID", "E_DEPOSIT_OPENING_INVALID"),
 )

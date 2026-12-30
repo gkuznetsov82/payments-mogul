@@ -150,10 +150,11 @@ def fee_contract(profile_id: str, sequence_id: str, fee_id: str, *, trigger_ids:
     })
 
 
-def _funding_demand(profile_id: str, sequence_id: str, demand_id: str, trigger_ids: list[str],
-                    creditor_role: str, debtor_role: str) -> Op:
-    """A funding settlement demand: the whole amount, `same_day` dates,
-    `netting` false (spec 40 §Stage 5; ADR-0005 decision 45)."""
+def _whole_amount_demand(profile_id: str, sequence_id: str, demand_id: str, trigger_ids: list[str],
+                         creditor_role: str, debtor_role: str, *, netting: bool,
+                         terms: Optional[dict[str, Any]] = None) -> Op:
+    """A settlement demand for the whole amount of its trigger. `terms` holds
+    the issue and due date policies and their offsets; `same_day` without."""
     return ("add_settlement_demand", {
         "pipeline_profile_id": profile_id,
         "sequence_id": sequence_id,
@@ -161,11 +162,19 @@ def _funding_demand(profile_id: str, sequence_id: str, demand_id: str, trigger_i
         "trigger_ids": trigger_ids,
         "creditor_role": creditor_role,
         "debtor_role": debtor_role,
-        "invoice_issue_date_policy": SAME_DAY,
-        "payment_due_date_policy": SAME_DAY,
-        "netting": False,
+        **(terms if terms is not None else {"invoice_issue_date_policy": SAME_DAY,
+                                            "payment_due_date_policy": SAME_DAY}),
+        "netting": netting,
         "amount_percentage": 1.0,
     })
+
+
+def _funding_demand(profile_id: str, sequence_id: str, demand_id: str, trigger_ids: list[str],
+                    creditor_role: str, debtor_role: str) -> Op:
+    """A funding settlement demand: the whole amount, `same_day` dates,
+    `netting` false (spec 40 §Stage 5; ADR-0005 decision 45)."""
+    return _whole_amount_demand(profile_id, sequence_id, demand_id, trigger_ids, creditor_role,
+                                debtor_role, netting=False)
 
 
 def custodian_profile(profile_id: str, *, self_product_role: str, cash_container_ref: str,
@@ -229,8 +238,10 @@ def issuer_profile(profile_id: str, *, self_product_role: str, balance_container
     per-holder `customer_funds` ledger and balance container, the local
     customer-funds cash, the load and withdraw demands with the postings and
     transfers they trigger when paid, the spend and refund postings and
-    transfers, and `Withdraw` forwarded to the funding rail. Settlement and
-    fee payments are sourced from the two claims at the correspondent."""
+    transfers, `Withdraw` forwarded to the funding rail, and a terminal
+    `Onboard` intent, so that a fee may be triggered by it (spec 97 §Kits).
+    Settlement and fee payments are sourced from the two claims at the
+    correspondent."""
     own = _role(self_product_role)
     holder = _role(CTX_HOLDER_PLACEHOLDER)
     settlement_claim = {"custodian_role": CORRESPONDENT_ROLE, "claim_ref": settlement_claim_ref}
@@ -263,6 +274,7 @@ def issuer_profile(profile_id: str, *, self_product_role: str, balance_container
         create_profile(profile_id),
         *forwarding_intents(profile_id, [(WITHDRAW_ROOT, withdraw_payout_intent_id)],
                             FUNDING_RAIL_ROLE),
+        terminal_intent(profile_id, ONBOARD_ROOT),
         ledger(customer, "Customer", holder),
         ledger(settlement, "Settlement"),
         ledger(WITHDRAWN_FUNDS_LEDGER_REF, "Withdrawn"),
@@ -306,6 +318,36 @@ def receipt_container(profile_id: str, *, self_product_role: str, container_ref:
                            "path_pattern": _path("Container", _role(self_product_role), "Settlement")}),
         ("add_payment_policy", {"pipeline_profile_id": profile_id, "applies_to_category": FEE_CATEGORY,
                                 "source_container_ref": container_ref}),
+    ]
+
+
+def scheme_settlement(profile_id: str, *, self_product_role: str, container_ref: str,
+                      demand_sequence_id: str, purchase_demand_id: str, refund_demand_id: str,
+                      purchase_trigger_id: str, refund_trigger_id: str,
+                      terms: dict[str, Any]) -> list[Op]:
+    """Spec 97 §Settlement in the four-party kit: on the scheme's profile, one
+    container that is not context-scoped, the `settlement_demand` and `fee`
+    payment policies sourced from it, and the two demands. The purchase demand
+    is owed by the instrument to the scheme's product, the refund demand the
+    reverse; both are for the whole amount, netted, and share `terms`, so
+    that they net (ADR-0005 decision 45). No non-payment sequence."""
+    return [
+        ("add_container", {"pipeline_profile_id": profile_id, "container_ref": container_ref,
+                           "path_pattern": _path("Container", _role(self_product_role), "Settlement")}),
+        ("add_payment_policy", {"pipeline_profile_id": profile_id,
+                                "applies_to_category": DEMAND_CATEGORY,
+                                "source_container_ref": container_ref}),
+        # ADR-0008 decision 81: the receipt of a scheme fee and of a penalty fee.
+        ("add_payment_policy", {"pipeline_profile_id": profile_id, "applies_to_category": FEE_CATEGORY,
+                                "source_container_ref": container_ref}),
+        ("add_settlement_demand_sequence", {"pipeline_profile_id": profile_id,
+                                            "sequence_id": demand_sequence_id}),
+        _whole_amount_demand(profile_id, demand_sequence_id, purchase_demand_id,
+                             [purchase_trigger_id], self_product_role, CTX_INSTRUMENT,
+                             netting=True, terms=terms),
+        _whole_amount_demand(profile_id, demand_sequence_id, refund_demand_id,
+                             [refund_trigger_id], CTX_INSTRUMENT, self_product_role,
+                             netting=True, terms=terms),
     ]
 
 

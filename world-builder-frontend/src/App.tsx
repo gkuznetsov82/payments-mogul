@@ -2137,11 +2137,11 @@ export default function App() {
               <DeleteDialog
                 refusal={activeDeleteFlow.refusal}
                 operation={activeDeleteFlow.operations[activeDeleteFlow.index] ?? null}
-                choices={editor.catalog?.helpers.on_reference}
+                choices={activeDeleteFlow.offered}
                 references={activeDeleteFlow.references}
                 document={session?.document.parsed ?? null}
                 attempt={activeDeleteFlow.attempt}
-                blocked={activeDeleteFlow.blocked}
+                unavailable={activeDeleteFlow.unavailable}
                 busy={editor.busy}
                 onChoose={(onReference, rebindMap) =>
                   void handleDeleteChoice(onReference, rebindMap)

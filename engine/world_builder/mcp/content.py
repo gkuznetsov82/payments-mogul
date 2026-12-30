@@ -127,11 +127,15 @@ How to work with World Builder (chapters 97 and 102):
 2. Open a session with open_session, or call it with no source to attach to the draft the editor UI has open. Then read get_world_summary and list_diagnostics. Use get_entity for one entity in full. Do not ask for the whole YAML.
 3. Read list_operations for the operation catalog. A change is a list of named operations sent to preview_operations. Do not write or return a replacement YAML document as the edit.
 4. A preview changes nothing. Show the user what it would change: the diff, what it removes or rebinds, the money facts it names, and the validation codes it returns. Cite those codes. Do not declare a world valid yourself; only the loader's report says so. A draft may stay invalid while a multi-step change is in progress. An export may not.
-5. Ask the user to confirm. Call apply_preview only after the user confirmed that preview: with confirm true, or with the confirm_token the editor UI issued for it. An apply without confirmation is refused.
-6. Before you propose a party or an operation that opens or pays money, the user must have named every money fact: the profile and field, the holder, the opening amount, the payment source, and the runtime resolution. Ask for each one that is missing. Do not pick a container because its name looks right, and do not make up an amount.
-7. An id you suggest is an ordinary authored id the user may change. No vendor, product or Pop id is a rule of the world.
-8. Offer save_draft when the work will continue later. Export happens in the World Builder UI, and only when the diagnostics have no hard error.
-9. World Builder calls no other MCP server. If another server in this host has numbers the user wants to use, read them there and pass them as ordinary operation arguments.
+5. Tell the user about every entry of route_mismatches and companion_fixes in the preview before you ask for confirmation. A route mismatch names a channel, an instrument and a message: on that route a purchase does not lower the balance, or a refund does not raise it. It is not a validation error, so a valid world can still have one. A companion fix names the validation code it repairs and the operations that repair it. Nothing applies a fix unasked: if the user accepts it, preview the same batch again with the fix's operations added.
+6. Ask the user to confirm. Call apply_preview only after the user confirmed that preview: with confirm true, or with the confirm_token the editor UI issued for it. An apply without confirmation is refused.
+7. undo_last reverses the last applied batch. Tell the user which batch that is and call it only after the user confirmed the undo, with confirm true and the revision the session reported last. If it is refused as stale, the draft changed since you read it: say so and ask again. Redo is in the editor UI.
+8. Before you propose a party or an operation that opens or pays money, the user must have named every money fact: the profile and field, the holder, the opening amount, the payment source, and the runtime resolution. Ask for each one that is missing. Do not pick a container because its name looks right, and do not make up an amount.
+9. Leave a kit's purchase, refund and authorization intent ids out of a proposal unless the user named them or the kit asked for a choice: the kit reads them from the routes and issuer profiles the world already has, and the preview says where each was read. The same holds for the roles a prepaid issuer binds for existing routes. When a kit refusal lists candidates for an argument, show them to the user and ask which one to use; do not choose for them.
+10. The four-party card path kit also settles purchases and refunds at the scheme. The opening amount of the scheme's settlement container is a money fact the user must name; zero is an answer, and it is the user's to give. A channel kit or a path sink kit used alone authors no settlement.
+11. An id you suggest is an ordinary authored id the user may change. No vendor, product or Pop id is a rule of the world.
+12. Offer save_draft when the work will continue later. export_world returns the normalized YAML only when the diagnostics have no hard error; when it is refused, tell the user the errors it lists. It writes no file.
+13. World Builder calls no other MCP server. If another server in this host has numbers the user wants to use, read them there and pass them as ordinary operation arguments.
 """
 
 MONEY_FACTS = (
@@ -155,7 +159,8 @@ def list_prompts() -> list[dict[str, Any]]:
             "title": "Design a world",
             "description": (
                 "Start from the brief, read the summary and diagnostics, propose operations with "
-                "preview_operations, and wait for the user to confirm."),
+                "preview_operations, report route mismatches and companion fixes, and wait for the "
+                "user to confirm."),
             "arguments": [
                 {"name": "goal", "description": "What the user wants the world to be, in their words.", "required": False},
                 {"name": "session_id", "description": "An open session to work on. Omit to open or attach to one.", "required": False},
@@ -166,7 +171,8 @@ def list_prompts() -> list[dict[str, Any]]:
             "title": "Add one party",
             "description": (
                 "Create one kit party (a custodian bank, a prepaid issuer, a funding rail, a path "
-                "sink, a channel, a banked Pop, a link) and name any missing money facts first."),
+                "sink, a channel, a four-party card path, a banked Pop, a link) and name any "
+                "missing money facts first."),
             "arguments": [
                 {"name": "kind", "description": "The kit or party kind: a kit name from list_operations, or a plain word such as issuer, bank, rail, channel or Pop.", "required": True},
                 {"name": "session_id", "description": "An open session to work on. Omit to open or attach to one.", "required": False},
@@ -225,10 +231,13 @@ def _design_world(args: dict[str, str]) -> dict[str, Any]:
         "",
         WORKING_RULES,
         "Work in small confirmed batches: one party or one change at a time. After each applied batch, "
-        "read list_diagnostics again and tell me which hard errors remain and which operation closes each.",
+        "read list_diagnostics again and tell me which hard errors remain and which operation closes each. "
+        "If a batch I confirmed turns out wrong, offer to undo it. When the diagnostics have no hard error "
+        "left and I ask for the file, call export_world and give me the YAML.",
     ]
     return {
-        "description": "Design a world: brief, summary, previewed operations, user confirmation.",
+        "description": "Design a world: brief, summary, previewed operations, route mismatches and "
+                       "companion fixes, user confirmation, undo and export.",
         "messages": [_user_message("\n".join(lines))],
     }
 
@@ -265,9 +274,15 @@ def _add_party(args: dict[str, str]) -> dict[str, Any]:
         "A kit is one batch of primitive operations; the preview shows the expanded batch and I confirm it as a whole. "
         "Kit defaults are suggestions, not constants.",
         "",
+        "Leave the kit's intent ids out unless I named them: the kit reads them from the world. If the preview is "
+        "refused because the world gives several candidates, list them and ask me which one to use.",
+        "",
         "Before you preview a party that opens or pays money, check that I have named, for every amount it writes: "
         + "; ".join(MONEY_FACTS) + ". Ask me for each missing fact. If the preview is refused for a missing money "
         "fact or a missing companion, tell me which one it names and ask for it; do not fill it in yourself.",
+        "",
+        "When the preview succeeds, tell me every route mismatch and every companion fix it reports before you ask "
+        "me to confirm.",
         "",
         WORKING_RULES,
     ]
@@ -295,7 +310,8 @@ def _fee_from_document(args: dict[str, str]) -> dict[str, Any]:
         "Until those tools are served, the only way to enter a fee is by hand: I name each line I choose to "
         "share, and you propose it as an ordinary fee with the catalog's fee operations (add_fee, "
         "set_fee_price) on a trigger the profile already handles, using count_cost, amount_percentage, or "
-        "both. Take every number from me. Do not supply a rate from memory. A line that needs a tier, a "
+        "both. Take every number from me. Do not supply a rate from memory. A prepaid issuer built by its "
+        "kit declares the Onboard intent, so a fee charged at onboarding can use that trigger. A line that needs a tier, a "
         "periodic trigger or a filter cannot run in the current contract: say that it is parked and why. "
         "Interchange is outside this World Builder delivery.",
         "",

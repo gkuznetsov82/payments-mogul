@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Second-host check of the World Builder MCP server (spec 101 acceptance
 // criterion 4): the official TypeScript SDK client drives the same launch
-// command a host config names, with no host-specific tool name.
+// command a host config names, with no host-specific tool name. It also
+// undoes a batch and exports through that host (criteria 9 and 10).
 //
 // The SDK is not a dependency of this repository. Install it in a scratch
 // directory and run this script from there:
@@ -79,7 +80,7 @@ async function main() {
     const toolNames = tools.map((t) => t.name);
     const expected = ['open_session', 'get_world_summary', 'get_entity', 'list_diagnostics',
       'list_operations', 'explain_diagnostic', 'preview_operations', 'apply_preview',
-      'save_draft', 'list_drafts'];
+      'undo_last', 'save_draft', 'list_drafts', 'export_world'];
     check('tools_list', expected.every((n) => toolNames.includes(n))
       && tools.every((t) => t.inputSchema?.type === 'object'), { tools: toolNames });
 
@@ -95,7 +96,9 @@ async function main() {
     });
     const preview = body(previewed);
     check('preview_operations', !previewed.isError && typeof preview.preview_id === 'string'
-      && preview.applied === false, { preview_id: preview.preview_id, valid: preview.valid, diff: preview.diff });
+      && preview.applied === false && Array.isArray(preview.route_mismatches)
+      && Array.isArray(preview.companion_fixes),
+      { preview_id: preview.preview_id, valid: preview.valid, diff: preview.diff });
 
     const unconfirmed = await client.callTool({
       name: 'apply_preview', arguments: { session_id: session.session_id, preview_id: preview.preview_id } });
@@ -106,8 +109,42 @@ async function main() {
       name: 'apply_preview',
       arguments: { session_id: session.session_id, preview_id: preview.preview_id, confirm: true },
     });
-    check('apply_with_confirm', !confirmed.isError && body(confirmed).applied === true,
-      { revision: body(confirmed).revision });
+    const revision = body(confirmed).revision;
+    check('apply_with_confirm', !confirmed.isError && body(confirmed).applied === true, { revision });
+
+    const edited = await client.callTool({
+      name: 'export_world', arguments: { session_id: session.session_id } });
+
+    const undoUnconfirmed = await client.callTool({
+      name: 'undo_last', arguments: { session_id: session.session_id, revision } });
+    check('undo_without_confirm_refused', undoUnconfirmed.isError === true
+      && body(undoUnconfirmed).reason === 'confirmation_required', { reason: body(undoUnconfirmed).reason });
+
+    const undoStale = await client.callTool({
+      name: 'undo_last', arguments: { session_id: session.session_id, revision: revision - 1, confirm: true } });
+    check('undo_stale_revision_refused', undoStale.isError === true
+      && body(undoStale).reason === 'stale_revision', { reason: body(undoStale).reason });
+
+    const undone = await client.callTool({
+      name: 'undo_last', arguments: { session_id: session.session_id, revision, confirm: true } });
+    const undoneOps = body(undone).undone?.operations ?? [];
+    check('undo_with_confirm', !undone.isError && undoneOps.length === 1
+      && undoneOps[0].op === 'set_scenario' && undoneOps[0].args.seed === 7
+      && body(undone).revision === revision + 1, { revision: body(undone).revision, undone: undoneOps });
+
+    const exported = await client.callTool({
+      name: 'export_world', arguments: { session_id: session.session_id } });
+    const yamlText = body(exported).yaml_text;
+    check('export_world', !edited.isError && !exported.isError && typeof yamlText === 'string'
+      && yamlText.length > 0 && /^\s*seed: 7\s*$/m.test(body(edited).yaml_text)
+      && !/^\s*seed: 7\s*$/m.test(yamlText), { yaml_chars: yamlText?.length ?? 0 });
+
+    const blank = await client.callTool({ name: 'open_session', arguments: { template: 'blank_v3' } });
+    const refusedExport = await client.callTool({
+      name: 'export_world', arguments: { session_id: body(blank).session_id } });
+    check('export_refused_on_hard_error', refusedExport.isError === true
+      && body(refusedExport).reason === 'export_refused' && body(refusedExport).errors.length > 0,
+      { reason: body(refusedExport).reason, errors: (body(refusedExport).errors ?? []).map((e) => e.code) });
 
     const { resources } = await client.listResources();
     const uris = resources.map((r) => r.uri);

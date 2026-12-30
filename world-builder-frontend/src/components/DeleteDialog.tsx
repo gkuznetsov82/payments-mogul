@@ -1,17 +1,27 @@
 // The guided delete dialog (spec 97 §Delete and §Editor UI "A delete dialog";
-// ADR-0012 decision 22).
+// ADR-0012 decisions 22, 27 and 29).
 //
 // App.tsx renders it inside the preview dialog when a previewed delete was
-// refused with `references_remain`, and keeps it there while the author
-// chooses. It lists every remaining reference (path, kind, description) and
-// offers the four ways to settle them: Cancel, Rebind, Remove dependents and
-// Cascade. Nothing is deleted here. A choice calls `onChoose`; App.tsx
-// previews the same delete with that `on_reference` (and `rebind_map`), and
-// the result opens in the ordinary preview dialog, which lists what will be
-// removed and rebound before Confirm. When the service refuses the chosen
-// path (a rebind target that is missing or invalid, a dependent that cannot
-// be removed), the refusal is shown here with its message and the author
-// chooses again. Cancel leaves the draft unchanged.
+// refused with `references_remain` (or, for a vendor's last product that
+// nothing references, `would_leave_vendor_without_product`), and keeps it
+// there while the author chooses. It lists every remaining reference (path,
+// kind, description) and offers the ways to settle them: Cancel, Rebind,
+// Remove dependents and Cascade. Nothing is deleted here. A choice calls
+// `onChoose`; App.tsx previews the same delete with that `on_reference` (and
+// `rebind_map`), and the result opens in the ordinary preview dialog, which
+// lists what will be removed and rebound before Confirm. When the service
+// refuses the chosen path (a rebind target that is missing or invalid), the
+// refusal is shown here with its message and the author chooses again.
+// Cancel leaves the draft unchanged.
+//
+// Which paths. The service says it, before the author chooses:
+//   - a path among the refusal's `details.choices` can be used;
+//   - a path in `details.unavailable` cannot: its button is shown disabled,
+//     with the reason beside it;
+//   - a path in neither, or one the operation does not offer (`choices`), is
+//     not shown: `delete_pop` has no Rebind.
+// When the cascade deletes more than the target (`details.also_deletes`: the
+// vendor of a last product), the Cascade button says so.
 //
 // Rebind: each reference has a picker of other targets of the same kind that
 // the open draft holds (`document`), and, when every reference can take the
@@ -21,14 +31,15 @@
 // whether a target is valid.
 //
 // PROPS
-//   refusal     the `references_remain` refusal of the delete
+//   refusal     the refusal of the delete
 //   operation   the refused operation as submitted (`{op, args}`), or null
-//   choices     the `on_reference` values the catalog offers
-//               (`catalog.helpers.on_reference`); "refuse" is the refusal itself
+//   choices     the `on_reference` values the operation offers (its catalog
+//               entry); "refuse" is the refusal itself
 //   references  the references to list; defaults to `refusal.details.references`
 //   document    the open draft (`session.document.parsed`), for the pickers
 //   attempt     the last chosen path, when the service refused it
-//   blocked     paths the service said cannot settle these references
+//   unavailable paths the service said cannot be used, each with its reason;
+//               defaults to `refusal.details.unavailable`
 //   busy        disables the buttons while the next preview runs
 //   onChoose    (on_reference, rebind_map?) => void
 //   onCancel    close the dialog; the draft is unchanged
@@ -36,13 +47,17 @@
 import { useMemo, useState } from "react";
 
 import {
+  DELETE_PATHS,
+  alsoDeletesOf,
   choicesOf,
   commonCandidates,
+  describeDeleted,
   parseRebindMap,
   rebindCandidates,
   rebindMapText,
   referencesOf,
   targetKey,
+  unavailableOf,
   type DeleteAttempt,
   type DeleteReference,
   type RebindCandidate,
@@ -59,7 +74,7 @@ export interface DeleteDialogProps {
   references?: DeleteReference[];
   document?: Record<string, unknown> | null;
   attempt?: DeleteAttempt | null;
-  blocked?: string[];
+  unavailable?: Record<string, string>;
   busy?: boolean;
   onChoose: (onReference: OnReference, rebindMap?: Record<string, unknown>) => void;
   onCancel: () => void;
@@ -79,6 +94,20 @@ const CHOICE_LABEL: Record<string, string> = {
   cascade: "Cascade",
 };
 
+/** What a usable path does, as the button's tooltip. */
+const CHOICE_TITLE: Record<string, string> = {
+  rebind: "Preview the delete with every reference pointed at its new target",
+  remove_dependents:
+    "Preview: remove the links, openings and bindings that name the target, then delete it",
+  cascade: "Preview: also delete the dependents that cannot stand without the target",
+};
+
+const PATH_TEST_ID: Record<string, string> = {
+  rebind: "delete-rebind",
+  remove_dependents: "delete-remove-dependents",
+  cascade: "delete-cascade",
+};
+
 export function DeleteDialog({
   refusal,
   operation,
@@ -86,7 +115,7 @@ export function DeleteDialog({
   references,
   document: draft = null,
   attempt = null,
-  blocked = [],
+  unavailable,
   busy = false,
   onChoose,
   onCancel,
@@ -101,11 +130,28 @@ export function DeleteDialog({
       ? (refusal.details.target as Record<string, unknown>)
       : null;
 
-  // Offered: what the catalog names and the refusal did not withdraw.
+  // A path the operation offers is usable when the refusal names it among its
+  // choices (or names none), shown disabled when the service gave a reason it
+  // cannot be used, and not shown otherwise.
   const stillOffered = choicesOf(refusal);
+  const reasons = useMemo(() => unavailable ?? unavailableOf(refusal), [unavailable, refusal]);
+  const reasonOf = (value: OnReference): string | null => reasons[value] ?? null;
   const offers = (value: OnReference) =>
-    choices.includes(value) && (stillOffered === null || stillOffered.includes(value));
-  const isBlocked = (value: OnReference) => blocked.includes(value);
+    choices.includes(value) &&
+    reasonOf(value) === null &&
+    (stillOffered === null || stillOffered.includes(value));
+  const shows = (value: OnReference) =>
+    choices.includes(value) && (offers(value) || reasonOf(value) !== null);
+  const notAvailable = DELETE_PATHS.filter((value) => shows(value) && reasonOf(value) !== null);
+
+  // What the cascade deletes beyond the target: the vendor of a last product.
+  const alsoDeleted = useMemo(() => alsoDeletesOf(refusal).map(describeDeleted), [refusal]);
+  const cascadeLabel =
+    alsoDeleted.length === 0
+      ? "Cascade"
+      : alsoDeleted.length <= 2
+        ? `Cascade: also delete ${alsoDeleted.join(" and ")}`
+        : `Cascade: also delete ${alsoDeleted.length} more entities`;
 
   const candidates = useMemo(
     () => refs.map((ref) => rebindCandidates(draft, ref, deleted)),
@@ -147,15 +193,18 @@ export function DeleteDialog({
       data-op={operation?.op ?? refusal.operation ?? ""}
       data-reference-count={refs.length}
     >
-      <h3>
-        {count !== null
-          ? `${count} reference${count === 1 ? " remains" : "s remain"}`
-          : "References remain"}
-        . Choose how to settle {count === 1 ? "it" : "them"}
+      <h3 data-testid="delete-heading">
+        {count === 0
+          ? "No reference remains. Choose how to delete it"
+          : `${
+              count !== null
+                ? `${count} reference${count === 1 ? " remains" : "s remain"}`
+                : "References remain"
+            }. Choose how to settle ${count === 1 ? "it" : "them"}`}
       </h3>
       <p className="wb-muted">
         Nothing is deleted yet. Each choice is previewed as one batch, and the preview lists
-        what it removes and rebinds before you confirm.
+        what it removes{shows("rebind") ? " and rebinds" : ""} before you confirm.
       </p>
 
       {attempt && (
@@ -246,47 +295,48 @@ export function DeleteDialog({
         </div>
       )}
 
+      {notAvailable.length > 0 && (
+        <div className="wb-notice wb-delete-unavailable" data-testid="delete-unavailable">
+          {notAvailable.map((value) => (
+            <p
+              key={value}
+              id={`wb-delete-why-${value}`}
+              data-testid="delete-unavailable-reason"
+              data-path={value}
+            >
+              <strong>{CHOICE_LABEL[value]} cannot be used.</strong> {reasonOf(value)}
+            </p>
+          ))}
+        </div>
+      )}
+
+      {offers("cascade") && alsoDeleted.length > 0 && (
+        <p className="wb-field-help" data-testid="delete-cascade-also">
+          Cascade also deletes {alsoDeleted.join(", ")}.
+        </p>
+      )}
+
       <div className="wb-delete-choices" data-testid="delete-choices">
-        {offers("rebind") && (
-          <button
-            type="button"
-            data-testid="delete-rebind"
-            disabled={busy || rebindText.trim() === ""}
-            title="Preview the delete with every reference pointed at its new target"
-            onClick={chooseRebind}
-          >
-            Rebind
-          </button>
-        )}
-        {offers("remove_dependents") && (
-          <button
-            type="button"
-            data-testid="delete-remove-dependents"
-            data-blocked={isBlocked("remove_dependents") ? "true" : "false"}
-            disabled={busy || isBlocked("remove_dependents")}
-            title={
-              isBlocked("remove_dependents")
-                ? "The service refused this path: a reference has no dependent row to remove"
-                : "Preview: remove the links, openings and bindings that name the target, then delete it"
-            }
-            onClick={() => onChoose("remove_dependents")}
-          >
-            Remove dependents
-          </button>
-        )}
-        {offers("cascade") && (
-          <button
-            type="button"
-            className="wb-btn-danger"
-            data-testid="delete-cascade"
-            data-blocked={isBlocked("cascade") ? "true" : "false"}
-            disabled={busy || isBlocked("cascade")}
-            title="Preview: also delete the dependents that cannot stand without the target"
-            onClick={() => onChoose("cascade")}
-          >
-            Cascade
-          </button>
-        )}
+        {DELETE_PATHS.filter((value) => shows(value)).map((value) => {
+            const why = reasonOf(value);
+            const waitsForTarget = value === "rebind" && rebindText.trim() === "";
+            return (
+              <button
+                key={value}
+                type="button"
+                className={value === "cascade" ? "wb-btn-danger" : undefined}
+                data-testid={PATH_TEST_ID[value]}
+                data-unavailable={why !== null ? "true" : "false"}
+                aria-describedby={why !== null ? `wb-delete-why-${value}` : undefined}
+                style={why !== null ? { textDecoration: "line-through" } : undefined}
+                disabled={busy || why !== null || waitsForTarget}
+                title={why !== null ? `Cannot be used: ${why}` : CHOICE_TITLE[value]}
+                onClick={value === "rebind" ? chooseRebind : () => onChoose(value)}
+              >
+                {value === "cascade" ? cascadeLabel : CHOICE_LABEL[value]}
+              </button>
+            );
+          })}
         <button
           type="button"
           data-testid="delete-cancel"

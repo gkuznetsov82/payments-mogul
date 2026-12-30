@@ -32,9 +32,12 @@ from typing import Any, Optional
 import yaml
 
 from engine.world_builder.analyze import AnalysisReport, analyze_yaml_string
+from engine.world_builder.editor import catalog_refs
+from engine.world_builder.editor import companion_fixes
 from engine.world_builder.editor import diagnostic_targets
 from engine.world_builder.editor import drafts as drafts_store
 from engine.world_builder.editor import registry
+from engine.world_builder.editor import routes
 from engine.world_builder.editor.diff import diff_documents, diff_graphs
 from engine.world_builder.editor.document import dump_yaml, parse_yaml
 from engine.world_builder.editor.errors import EditorError, OperationError
@@ -432,6 +435,8 @@ class EditorSession:
                 "open the corrected text as a new session",
                 session_id=self.session_id)
         validation, analysis = _evaluate(text, ctx.doc)
+        route_mismatches = _editor_finding(routes.route_mismatches, self.doc, ctx.doc)
+        fixes = _editor_finding(companion_fixes.companion_fixes, self.doc, ctx.doc, validation)
         preview_id = "prev_" + uuid.uuid4().hex[:12]
         body = {
             "ok": True,
@@ -445,6 +450,11 @@ class EditorSession:
             "notes": ctx.notes,
             "removed": ctx.removed,
             "rebound": ctx.rebound,
+            # Editor findings on the document the whole batch leaves (spec 97
+            # §Mismatch report, §Companion fixes). Neither is a validation
+            # code, changes `valid`, or blocks confirm or export.
+            "route_mismatches": route_mismatches,
+            "companion_fixes": fixes,
             "document": {"yaml_text": text, "parses": True, "parsed": ctx.doc},
             "valid": bool(validation.get("valid")),
             "validation": validation,
@@ -773,10 +783,23 @@ class SessionStore:
             "groups": list(registry.GROUPS),
             "helpers": {
                 "suggested_ids": suggested_ids(doc),
+                "references": catalog_refs.reference_index(doc),
                 "templates": list(TEMPLATE_NAMES),
                 "on_reference": ["refuse", "rebind", "remove_dependents", "cascade"],
             },
         }
+
+
+def _editor_finding(finder: Any, *args: Any) -> list[dict[str, Any]]:
+    """An editor finding of a preview. A draft may hold anything, so a finder
+    that fails on it reports nothing and the preview stands."""
+    try:
+        found = finder(*args)
+    except Exception as exc:  # noqa: BLE001 - a finding never fails a preview
+        logger.warning("%s failed on a draft (%s: %s); the preview reports none",
+                    getattr(finder, "__name__", "finder"), type(exc).__name__, exc)
+        return []
+    return found if isinstance(found, list) else []
 
 
 def suggested_ids(doc: dict[str, Any]) -> dict[str, str]:

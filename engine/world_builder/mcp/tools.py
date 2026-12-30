@@ -2,9 +2,12 @@
 spec 97 §Design assistant).
 
 Every tool goes through the process-wide session store and the summary
-module, the same code the REST routes and the in-app assistant call. There is
-no tool that writes YAML: a change is `preview_operations`, then
-`apply_preview` after the user confirmed (ADR-0012 decisions 6 and 10).
+module, the same code the REST routes and the in-app assistant call. No tool
+takes YAML as an edit: a change is `preview_operations`, then `apply_preview`
+after the user confirmed (ADR-0012 decisions 6 and 10). `undo_last` reverses
+the last applied batch after the user confirmed, and `export_world` returns
+the normalized YAML under the export gate of the session (decision 30). No
+tool writes a world file.
 
 A tool result is one JSON object. `ToolHost.call` returns it with a flag that
 says whether it is a refusal; the server wraps it as MCP content. A refusal
@@ -69,8 +72,9 @@ class ToolSpec:
     read_only: bool = True
     destructive: bool = False
     idempotent: bool = True
-    #: Arguments whose JSON type is judged by the handler, not by the schema
-    #: check (`confirm`: anything but the boolean true is "not confirmed").
+    #: Arguments the handler judges, not the schema check (`confirm`: left
+    #: out, or anything but the boolean true, is "not confirmed"; the
+    #: `revision` of an undo: anything but the current one is stale).
     handler_typed: tuple[str, ...] = ()
 
     def input_schema(self) -> dict[str, Any]:
@@ -138,7 +142,8 @@ def check_arguments(spec: ToolSpec, arguments: dict[str, Any]) -> None:
             "invalid_arguments",
             f"{spec.name} does not take {unknown}; its arguments are {sorted(spec.properties)}",
             tool=spec.name, unknown=unknown, arguments=sorted(spec.properties))
-    missing = [k for k in spec.required if arguments.get(k) is None]
+    missing = [k for k in spec.required
+               if arguments.get(k) is None and k not in spec.handler_typed]
     if missing:
         raise ToolRefusal(
             "invalid_arguments", f"{spec.name} requires {missing}",
@@ -199,6 +204,8 @@ def session_brief(session: EditorSession) -> dict[str, Any]:
         "error_codes": sorted({str(e.get("code")) for e in errors if isinstance(e, dict)}),
         "undo_depth": len(session.undo),
         "redo_depth": len(session.redo),
+        # What undo_last would reverse now, by the names of its operations.
+        "undo_label": session.undo[-1].get("label") if session.undo else None,
         "pending_previews": [p.listing() for p in session.previews.values()],
     }
 
@@ -441,6 +448,8 @@ def _preview_operations(host: ToolHost, args: dict[str, Any]) -> dict[str, Any]:
     session = host.session(args["session_id"])
     preview = session.preview(args["operations"], origin=ORIGIN)
     validation = diagnostics_of(preview.get("validation"))
+    route_mismatches = _findings(preview.get("route_mismatches"))
+    fixes = _findings(preview.get("companion_fixes"))
     # Compact on purpose: the proposed document and the analysis graph stay in
     # the session (the editor UI shows them); a model reads the difference.
     return {
@@ -458,11 +467,35 @@ def _preview_operations(host: ToolHost, args: dict[str, Any]) -> dict[str, Any]:
         "removed": preview.get("removed"),
         "rebound": preview.get("rebound"),
         "graph_diff": preview.get("graph_diff"),
-        "next": (
-            "Nothing has changed yet. Show the user this preview and ask them to confirm. Call "
-            "apply_preview with confirm true only after the user confirmed this preview, or with "
-            "the confirm_token the editor UI issued for it."),
+        # Editor findings on the document the batch leaves, in full. Neither
+        # is a validation code or blocks the apply.
+        "route_mismatches": route_mismatches,
+        "companion_fixes": fixes,
+        "next": _preview_next(route_mismatches, fixes),
     }
+
+
+def _findings(value: Any) -> list[Any]:
+    return list(value) if isinstance(value, list) else []
+
+
+def _preview_next(route_mismatches: list[Any], fixes: list[Any]) -> str:
+    """What the model does with a preview, naming the findings it must pass on."""
+    text = (
+        "Nothing has changed yet. Show the user this preview and ask them to confirm. Call "
+        "apply_preview with confirm true only after the user confirmed this preview, or with "
+        "the confirm_token the editor UI issued for it.")
+    if route_mismatches:
+        text += (
+            f" route_mismatches is not empty ({len(route_mismatches)}): tell the user each entry "
+            "before you ask. On such a route a purchase does not lower the balance, or a refund "
+            "does not raise it. A mismatch is not a validation error and does not block the apply.")
+    if fixes:
+        text += (
+            f" companion_fixes is not empty ({len(fixes)}): tell the user what each entry repairs. "
+            "Nothing applies a fix unasked: to accept one, preview the same batch again with the "
+            "fix's operations added.")
+    return text
 
 
 def _apply_preview(host: ToolHost, args: dict[str, Any]) -> dict[str, Any]:
@@ -496,10 +529,81 @@ def _apply_preview(host: ToolHost, args: dict[str, Any]) -> dict[str, Any]:
         applied_operations=state.get("applied_operations"),
         validation=diagnostics_of(session.validation),
         undo_label=state.get("undo_label"),
-        note="Applied to the draft. The user can undo it in the editor UI. A draft is not an export: "
-             "save_draft keeps it, and export needs a draft with no hard error.",
+        note="Applied to the draft. undo_last reverses it after the user confirms (pass the revision "
+             "of this result); the user can also undo it in the editor UI. A draft is not an export: "
+             "save_draft keeps it, and export_world needs a draft with no hard error.",
     )
     return body
+
+
+def _batch_of(entry: dict[str, Any]) -> dict[str, Any]:
+    """An applied batch as a result names it: its label and its calls."""
+    operations = entry.get("operations")
+    return {"label": entry.get("label"),
+            "operations": list(operations) if isinstance(operations, list) else []}
+
+
+def _undo_last(host: ToolHost, args: dict[str, Any]) -> dict[str, Any]:
+    session = host.session(args["session_id"])
+    last = _batch_of(session.undo[-1]) if session.undo else None
+    # Only the boolean true confirms. A string, a number or false does not.
+    if args.get("confirm") is not True:
+        raise ToolRefusal(
+            "confirmation_required",
+            "undo_last is refused without confirmation. Tell the user which batch would be undone "
+            "(last_applied) and ask them to confirm; then call undo_last with confirm set to the "
+            "boolean true and the revision of the session. Nothing was undone.",
+            session_id=session.session_id, undone=None,
+            revision=session.revision, last_applied=last)
+    given = args.get("revision")
+    # The revision the caller last read must be the one the draft is at now:
+    # an undo it already made, or a change made in the page, moved it.
+    if isinstance(given, bool) or not isinstance(given, int) or given != session.revision:
+        raise ToolRefusal(
+            "stale_revision",
+            "undo_last is refused: revision is not the revision the draft is at now "
+            f"({session.revision}). The draft changed since you read it (a batch was applied or "
+            "undone, here or in the editor UI), or no revision was given. Nothing was undone. Tell "
+            "the user what the last applied batch is now (last_applied) and ask again before you "
+            "call undo_last with the current revision.",
+            session_id=session.session_id, undone=None,
+            revision=session.revision, last_applied=last)
+    session.undo_last()     # an empty stack is the session's refusal
+    body = session_brief(session)
+    body.update(
+        undone=last,
+        validation=diagnostics_of(session.validation),
+        note="The draft is the document before that batch. Every preview made before this undo "
+             "is stale; preview again. The user can redo the batch in the editor UI.",
+    )
+    return body
+
+
+def _export_world(host: ToolHost, args: dict[str, Any]) -> dict[str, Any]:
+    session = host.session(args["session_id"])
+    try:
+        exported = session.export()
+    except EditorError as exc:
+        if exc.reason != "export_refused":
+            raise
+        errors = [_compact(e) for e in exc.extra.get("errors") or []]
+        raise ToolRefusal(
+            "export_refused",
+            f"export_world is refused: {exc.message}. errors lists what blocks it; nothing was "
+            "returned or written.",
+            session_id=session.session_id, status=exc.status, exported=False,
+            valid=session.valid, error_count=len(errors), errors=errors)
+    return {
+        "ok": True,
+        "session_id": session.session_id,
+        "revision": session.revision,
+        "exported": True,
+        "yaml_text": exported["normalized_yaml"],
+        "warnings": [_compact(w) for w in exported.get("warnings") or []],
+        "dirty": session.dirty,
+        "note": "This is the normalized YAML the loader accepts. No file was written, here or in "
+                "the drafts directory; the draft is unchanged and an export is not a save.",
+    }
 
 
 def _save_draft(host: ToolHost, args: dict[str, Any]) -> dict[str, Any]:
@@ -632,10 +736,15 @@ def _build_specs() -> tuple[ToolSpec, ...]:
                 "Apply a batch of named operations to a copy of the draft and return the preview: "
                 "preview_id, the loader's validation of the result, the field-level diff, the "
                 "expanded primitive operations of any kit, the money facts the batch names, what a "
-                "delete removes or rebinds, and the graph difference. The session document is NOT "
-                "changed. The batch is atomic: if one operation cannot be applied the preview is "
-                "refused with a named reason. A preview that still has hard errors is allowed (a "
-                "draft may be invalid). This is the only way to propose a change; do not send YAML."),
+                "delete removes or rebinds, the graph difference, route_mismatches and "
+                "companion_fixes. A route mismatch is a route on which a purchase would not lower "
+                "the balance or a refund would not raise it; a companion fix is a list of operations "
+                "that repairs a named validation code when added to the same batch. Tell the user "
+                "about both; neither blocks the apply, and no fix is applied unasked. The session "
+                "document is NOT changed. The batch is atomic: if one operation cannot be applied "
+                "the preview is refused with a named reason; a kit that needs a choice lists the "
+                "candidates, and the user chooses. A preview that still has hard errors is allowed "
+                "(a draft may be invalid). This is the only way to propose a change; do not send YAML."),
             handler=_preview_operations,
             properties={
                 "session_id": _SESSION_ID,
@@ -663,7 +772,7 @@ def _build_specs() -> tuple[ToolSpec, ...]:
                 "to apply it, or pass the confirm_token the editor UI issued for this preview. Any "
                 "other value of confirm is refused with reason confirmation_required; then ask the "
                 "user. A stale preview (the draft changed since) is refused; preview again. The "
-                "applied batch can be undone in the editor UI. It writes no file."),
+                "applied batch can be undone with undo_last or in the editor UI. It writes no file."),
             handler=_apply_preview,
             properties={
                 "session_id": _SESSION_ID,
@@ -674,6 +783,29 @@ def _build_specs() -> tuple[ToolSpec, ...]:
             required=("session_id", "preview_id"),
             read_only=False, destructive=True, idempotent=False,
             handler_typed=("confirm",),
+        ),
+        ToolSpec(
+            name="undo_last",
+            title="Undo the last applied batch",
+            description=(
+                "Reverse the last applied batch of the session, as Undo in the editor UI does: the "
+                "draft becomes the document before that batch. Refused unless the user confirmed and "
+                "the draft has not changed since you read it: pass confirm as the boolean true only "
+                "after the user told you to undo, and revision as the revision the session reported "
+                "last (open_session, apply_preview, list_diagnostics and this tool return it). Any "
+                "other confirm is refused with reason confirmation_required; a revision that is not "
+                "the current one with stale_revision, so a repeated call or a change made in the "
+                "editor UI cannot undo the wrong batch; nothing_to_undo when no batch was applied. "
+                "The result names the operations undone. It writes no file."),
+            handler=_undo_last,
+            properties={
+                "session_id": _SESSION_ID,
+                "revision": {"type": "integer", "description": "The session's current revision, as the last result reported it."},
+                "confirm": {"type": "boolean", "description": "true only after the user confirmed the undo."},
+            },
+            required=("session_id", "revision", "confirm"),
+            read_only=False, destructive=True, idempotent=False,
+            handler_typed=("confirm", "revision"),
         ),
         ToolSpec(
             name="save_draft",
@@ -695,6 +827,19 @@ def _build_specs() -> tuple[ToolSpec, ...]:
             title="List saved drafts",
             description="The saved local drafts: id, label, saved-at and valid flag. It changes nothing.",
             handler=_list_drafts,
+        ),
+        ToolSpec(
+            name="export_world",
+            title="Export the world as YAML",
+            description=(
+                "The normalized YAML of the session's draft, in the result as yaml_text, under the "
+                "same gate as Export in the editor UI: it is returned only when the loader's report "
+                "has no hard error. A refusal has reason export_refused and lists the errors that "
+                "block it; close them with operations and call again. The tool writes no file and "
+                "changes nothing; give the text to the user or write it where they ask."),
+            handler=_export_world,
+            properties={"session_id": _SESSION_ID},
+            required=("session_id",),
         ),
     )
 

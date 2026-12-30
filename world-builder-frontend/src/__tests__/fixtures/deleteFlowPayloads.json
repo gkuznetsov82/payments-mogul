@@ -1,10 +1,10 @@
 {
- "_note": "Captured from engine.world_builder.service (python -m uvicorn engine.world_builder.service:app) on 2026-12-30 by the guided-delete tests. Each entry is {status, body} exactly as the service answered; `catalog` keeps a subset of the operations. The world is configs/prototype_v0.yaml with two more products on the issuer, a Pop link to one of them, a calendar, a region and the issuer in that region. Regenerate with capture_delete_flow.py rather than edit by hand.",
+ "_note": "Captured from engine.world_builder.service (python -m uvicorn engine.world_builder.service:app) on 2026-12-30 by the guided-delete tests. Each entry is {status, body} exactly as the service answered; `catalog` keeps a subset of the operations. The world is configs/prototype_v0.yaml with two more products on the issuer, a Pop link to one of them, a calendar, a region and the issuer in that region. The merchants vendor keeps its one product, the channel the Pop links to. Regenerate with capture_delete_flow.py rather than edit by hand.",
  "catalog": {
   "status": 200,
   "body": {
    "ok": true,
-   "session_id": "sess_289591d97e9b",
+   "session_id": "sess_ff53615d05f7",
    "operations": [
     {
      "name": "delete_calendar",
@@ -41,7 +41,7 @@
      },
      "required_companions": [
       "rebind_map, when on_reference is rebind and references remain",
-      "a region cannot stand without a calendar: remove_dependents is refused while a region uses the calendar; rebind the region or cascade (which deletes it)"
+      "a region cannot stand without a calendar: remove_dependents is refused while a region uses the calendar; rebind the region (when the document holds another calendar) or cascade (which deletes it)"
      ],
      "validation_codes": [
       "E_CALENDAR_NOT_FOUND"
@@ -97,10 +97,14 @@
       "properties": {
        "vendor_id": {
         "type": "string",
+        "x-ref": {
+         "kind": "vendor"
+        },
         "description": "The vendor that will own the product"
        },
        "product_id": {
         "type": "string",
+        "x-new-id": "product",
         "description": "products[].product_id; must be unused in the document"
        },
        "product_label": {
@@ -122,44 +126,120 @@
         "type": "object",
         "properties": {
          "min": {
-          "type": "number"
+          "type": "number",
+          "description": "Lower bound, in [0, 1]"
          },
          "max": {
-          "type": "number"
+          "type": "number",
+          "description": "Upper bound, in [0, 1], not below min"
          }
         },
         "required": [
          "min",
          "max"
         ],
+        "additionalProperties": false,
         "description": "onboarding_friction {min, max}, each in [0, 1]"
        },
        "transaction_friction": {
         "type": "object",
         "properties": {
          "min": {
-          "type": "number"
+          "type": "number",
+          "description": "Lower bound, in [0, 1]"
          },
          "max": {
-          "type": "number"
+          "type": "number",
+          "description": "Upper bound, in [0, 1], not below min"
          }
         },
         "required": [
          "min",
          "max"
         ],
+        "additionalProperties": false,
         "description": "transaction_friction {min, max}, each in [0, 1]"
        },
        "pipeline_profile_id": {
         "type": "string",
-        "description": "The pipeline profile the product binds; it must exist after the batch. Required for a CustodianProduct, and for a GenericProduct or SinkProduct when the document has a pipeline section"
+        "x-ref": {
+         "kind": "profile"
+        },
+        "description": "The pipeline profile the product binds; it must exist after the batch. Required for a CustodianProduct, and for a GenericProduct or SinkProduct when the document has a pipeline section",
+        "x-required": {
+         "product_class": [
+          "CustodianProduct"
+         ]
+        }
        },
        "entity_roles": {
         "type": "object",
+        "propertyNames": {
+         "type": "string",
+         "x-new-id": "role",
+         "description": "The role name; it may not begin with 'ctx.'"
+        },
+        "additionalProperties": {
+         "type": "object",
+         "properties": {
+          "agent_id": {
+           "type": "string",
+           "x-ref": {
+            "kind": "vendor"
+           },
+           "description": "A vendor_id; alone, or with product_id to name that vendor's product"
+          },
+          "product_id": {
+           "type": "string",
+           "x-ref": {
+            "kind": "product"
+           },
+           "description": "A product_id"
+          },
+          "local": {
+           "type": "boolean",
+           "description": "true: the local sink; not combined with agent_id or product_id"
+          }
+         },
+         "additionalProperties": false,
+         "x-shape": "role_selector",
+         "x-choice": [
+          {
+           "options": [
+            {
+             "label": "vendor",
+             "keys": [
+              "agent_id"
+             ]
+            },
+            {
+             "label": "product",
+             "keys": [
+              "product_id"
+             ],
+             "with": [
+              "agent_id"
+             ]
+            },
+            {
+             "label": "local sink",
+             "keys": [
+              "local"
+             ]
+            }
+           ],
+           "required": true
+          }
+         ]
+        },
         "description": "pipeline_role_bindings.entity_roles: role name -> selector {agent_id} | {product_id} | {agent_id, product_id} | {local: true}. A role name may not begin with 'ctx.'"
        },
        "default_product_role": {
         "type": "string",
+        "x-ref": {
+         "kind": "role",
+         "keys_of": "entity_roles"
+        },
         "description": "pipeline_role_bindings.default_product_role"
        },
        "value_container_balances": {
@@ -169,10 +249,18 @@
          "properties": {
           "container_ref": {
            "type": "string",
+           "x-ref": {
+            "kind": "container",
+            "where": {
+             "context_scoped": false
+            },
+            "profile": "pipeline_profile_id"
+           },
            "description": "A container of the bound profile that is not context-scoped"
           },
           "opening_amount": {
-           "type": "number"
+           "type": "number",
+           "description": "The opening amount; below zero only on a sink class"
           },
           "currency": {
            "type": "string",
@@ -182,7 +270,8 @@
          "required": [
           "container_ref",
           "opening_amount"
-         ]
+         ],
+         "additionalProperties": false
         },
         "description": "pipeline_role_bindings.value_container_balances: opening amounts of containers the bound profile declares"
        },
@@ -198,7 +287,17 @@
           "CustodianProduct"
          ]
         },
-        "description": "Instrument classes the channel accepts. SinkChannelProduct only, required there"
+        "description": "Instrument classes the channel accepts. SinkChannelProduct only, required there",
+        "x-required": {
+         "product_class": [
+          "SinkChannelProduct"
+         ]
+        },
+        "x-when": {
+         "product_class": [
+          "SinkChannelProduct"
+         ]
+        }
        },
        "message_pattern": {
         "type": "string",
@@ -206,19 +305,66 @@
          "single_message",
          "dual_message"
         ],
-        "description": "SinkChannelProduct only, required there; there is no default pattern"
+        "description": "SinkChannelProduct only, required there; there is no default pattern",
+        "x-required": {
+         "product_class": [
+          "SinkChannelProduct"
+         ]
+        },
+        "x-when": {
+         "product_class": [
+          "SinkChannelProduct"
+         ]
+        }
        },
        "capture_delay_days": {
         "type": "integer",
-        "description": "Integer >= 1. dual_message channel only, required there"
+        "description": "Integer >= 1. dual_message channel only, required there",
+        "x-required": {
+         "product_class": [
+          "SinkChannelProduct"
+         ],
+         "message_pattern": [
+          "dual_message"
+         ]
+        },
+        "x-when": {
+         "product_class": [
+          "SinkChannelProduct"
+         ],
+         "message_pattern": [
+          "dual_message"
+         ]
+        }
        },
        "capture_rate": {
         "type": "number",
-        "description": "In [0, 1]; loader default 1. dual_message channel only"
+        "description": "In [0, 1]; loader default 1. dual_message channel only",
+        "x-when": {
+         "product_class": [
+          "SinkChannelProduct"
+         ],
+         "message_pattern": [
+          "dual_message"
+         ]
+        }
        },
        "balance_container_ref": {
         "type": "string",
-        "description": "The context-scoped container of the bound profile that holds Pop balances. Instrument classes only. It needs the roles funding_rail_product and correspondent_product, claims, settlement_claim_ref and fee_claim_ref"
+        "x-ref": {
+         "kind": "container",
+         "where": {
+          "context_scoped": true
+         },
+         "profile": "pipeline_profile_id"
+        },
+        "description": "The context-scoped container of the bound profile that holds Pop balances. Instrument classes only. It needs the roles funding_rail_product and correspondent_product, claims, settlement_claim_ref and fee_claim_ref",
+        "x-when": {
+         "product_class": [
+          "GenericProduct",
+          "RetailPayment-Card-Prepaid"
+         ]
+        }
        },
        "served_needs": {
         "type": "array",
@@ -230,30 +376,98 @@
            "enum": [
             "domestic",
             "overseas"
-           ]
+           ],
+           "description": "Where the need is spent"
           },
           "category": {
-           "type": "string"
+           "type": "string",
+           "description": "The need category (free text)"
           },
           "presence": {
            "type": "string",
            "enum": [
             "in_person",
             "e_com"
-           ]
+           ],
+           "description": "How the need is spent"
           }
          },
          "required": [
           "geography",
           "category",
           "presence"
+         ],
+         "additionalProperties": false
+        },
+        "description": "Needs the channel serves. SinkChannelProduct only, required there (may be empty)",
+        "x-required": {
+         "product_class": [
+          "SinkChannelProduct"
          ]
         },
-        "description": "Needs the channel serves. SinkChannelProduct only, required there (may be empty)"
+        "x-when": {
+         "product_class": [
+          "SinkChannelProduct"
+         ]
+        }
        },
        "coding_table": {
         "type": "object",
-        "description": "coding_table: category -> {mcc (four digits), threeds_rate in [0, 1]}; needs a 'default' entry. SinkChannelProduct only (replaces the whole table)"
+        "propertyNames": {
+         "type": "string",
+         "description": "A need category the channel codes on its own"
+        },
+        "additionalProperties": {
+         "type": "object",
+         "properties": {
+          "mcc": {
+           "type": "string",
+           "description": "Merchant category code: four digits"
+          },
+          "threeds_rate": {
+           "type": "number",
+           "description": "3DS rate in [0, 1]"
+          }
+         },
+         "required": [
+          "mcc",
+          "threeds_rate"
+         ],
+         "additionalProperties": false
+        },
+        "properties": {
+         "default": {
+          "type": "object",
+          "properties": {
+           "mcc": {
+            "type": "string",
+            "description": "Merchant category code: four digits"
+           },
+           "threeds_rate": {
+            "type": "number",
+            "description": "3DS rate in [0, 1]"
+           }
+          },
+          "required": [
+           "mcc",
+           "threeds_rate"
+          ],
+          "additionalProperties": false,
+          "description": "The entry of every category the table does not name",
+          "x-required": true
+         }
+        },
+        "description": "coding_table: category -> {mcc (four digits), threeds_rate in [0, 1]}; needs a 'default' entry. SinkChannelProduct only (replaces the whole table)",
+        "x-required": {
+         "product_class": [
+          "SinkChannelProduct"
+         ]
+        },
+        "x-when": {
+         "product_class": [
+          "SinkChannelProduct"
+         ]
+        }
        },
        "claims": {
         "type": "array",
@@ -262,17 +476,23 @@
          "properties": {
           "claim_ref": {
            "type": "string",
+           "x-new-id": "claim",
            "description": "The product's own name for the claim"
           },
           "custodian_role": {
            "type": "string",
+           "x-ref": {
+            "kind": "role",
+            "keys_of": "entity_roles"
+           },
            "description": "A role the product binds to a CustodianProduct"
           }
          },
          "required": [
           "claim_ref",
           "custodian_role"
-         ]
+         ],
+         "additionalProperties": false
         },
         "description": "claims[]: the claims the product holds at custodians"
        },
@@ -280,32 +500,46 @@
         "type": "object",
         "properties": {
          "custodian_role": {
-          "type": "string"
+          "type": "string",
+          "x-ref": {
+           "kind": "role",
+           "keys_of": "entity_roles"
+          },
+          "description": "custodian_role of an entry of claims"
          },
          "claim_ref": {
-          "type": "string"
+          "type": "string",
+          "description": "claim_ref of that entry of claims"
          }
         },
         "required": [
          "custodian_role",
          "claim_ref"
         ],
+        "additionalProperties": false,
         "description": "{custodian_role, claim_ref}: the claims[] entry that receives settlement payments"
        },
        "fee_claim_ref": {
         "type": "object",
         "properties": {
          "custodian_role": {
-          "type": "string"
+          "type": "string",
+          "x-ref": {
+           "kind": "role",
+           "keys_of": "entity_roles"
+          },
+          "description": "custodian_role of an entry of claims"
          },
          "claim_ref": {
-          "type": "string"
+          "type": "string",
+          "description": "claim_ref of that entry of claims"
          }
         },
         "required": [
          "custodian_role",
          "claim_ref"
         ],
+        "additionalProperties": false,
         "description": "{custodian_role, claim_ref}: the claims[] entry that receives and pays fees"
        },
        "deposit_opening_balances": {
@@ -315,14 +549,22 @@
          "properties": {
           "holder_id": {
            "type": "string",
+           "x-ref": {
+            "kind": "holder"
+           },
            "description": "The product_id or pop_id that holds the claim"
           },
           "claim_ref": {
            "type": "string",
+           "x-ref": {
+            "kind": "claim",
+            "holder": "holder_id"
+           },
            "description": "The holder's claim_ref"
           },
           "opening_amount": {
-           "type": "number"
+           "type": "number",
+           "description": "The opening amount of the claim"
           },
           "currency": {
            "type": "string",
@@ -333,9 +575,15 @@
           "holder_id",
           "claim_ref",
           "opening_amount"
-         ]
+         ],
+         "additionalProperties": false
         },
-        "description": "Opening claim rows. CustodianProduct only"
+        "description": "Opening claim rows. CustodianProduct only",
+        "x-when": {
+         "product_class": [
+          "CustodianProduct"
+         ]
+        }
        }
       },
       "required": [
@@ -386,6 +634,7 @@
       "properties": {
        "vendor_id": {
         "type": "string",
+        "x-new-id": "vendor",
         "description": "world.vendor_agents[].vendor_id; must be unused and not the id of MAL"
        },
        "vendor_label": {
@@ -399,6 +648,9 @@
        },
        "region_id": {
         "type": "string",
+        "x-ref": {
+         "kind": "region"
+        },
         "description": "Optional region of the document"
        },
        "product": {
@@ -407,6 +659,7 @@
         "properties": {
          "product_id": {
           "type": "string",
+          "x-new-id": "product",
           "description": "products[].product_id; must be unused in the document"
          },
          "product_label": {
@@ -428,44 +681,120 @@
           "type": "object",
           "properties": {
            "min": {
-            "type": "number"
+            "type": "number",
+            "description": "Lower bound, in [0, 1]"
            },
            "max": {
-            "type": "number"
+            "type": "number",
+            "description": "Upper bound, in [0, 1], not below min"
            }
           },
           "required": [
            "min",
            "max"
           ],
+          "additionalProperties": false,
           "description": "onboarding_friction {min, max}, each in [0, 1]"
          },
          "transaction_friction": {
           "type": "object",
           "properties": {
            "min": {
-            "type": "number"
+            "type": "number",
+            "description": "Lower bound, in [0, 1]"
            },
            "max": {
-            "type": "number"
+            "type": "number",
+            "description": "Upper bound, in [0, 1], not below min"
            }
           },
           "required": [
            "min",
            "max"
           ],
+          "additionalProperties": false,
           "description": "transaction_friction {min, max}, each in [0, 1]"
          },
          "pipeline_profile_id": {
           "type": "string",
-          "description": "The pipeline profile the product binds; it must exist after the batch. Required for a CustodianProduct, and for a GenericProduct or SinkProduct when the document has a pipeline section"
+          "x-ref": {
+           "kind": "profile"
+          },
+          "description": "The pipeline profile the product binds; it must exist after the batch. Required for a CustodianProduct, and for a GenericProduct or SinkProduct when the document has a pipeline section",
+          "x-required": {
+           "product_class": [
+            "CustodianProduct"
+           ]
+          }
          },
          "entity_roles": {
           "type": "object",
+          "propertyNames": {
+           "type": "string",
+           "x-new-id": "role",
+           "description": "The role name; it may not begin with 'ctx.'"
+          },
+          "additionalProperties": {
+           "type": "object",
+           "properties": {
+            "agent_id": {
+             "type": "string",
+             "x-ref": {
+              "kind": "vendor"
+             },
+             "description": "A vendor_id; alone, or with product_id to name that vendor's product"
+            },
+            "product_id": {
+             "type": "string",
+             "x-ref": {
+              "kind": "product"
+             },
+             "description": "A product_id"
+            },
+            "local": {
+             "type": "boolean",
+             "description": "true: the local sink; not combined with agent_id or product_id"
+            }
+           },
+           "additionalProperties": false,
+           "x-shape": "role_selector",
+           "x-choice": [
+            {
+             "options": [
+              {
+               "label": "vendor",
+               "keys": [
+                "agent_id"
+               ]
+              },
+              {
+               "label": "product",
+               "keys": [
+                "product_id"
+               ],
+               "with": [
+                "agent_id"
+               ]
+              },
+              {
+               "label": "local sink",
+               "keys": [
+                "local"
+               ]
+              }
+             ],
+             "required": true
+            }
+           ]
+          },
           "description": "pipeline_role_bindings.entity_roles: role name -> selector {agent_id} | {product_id} | {agent_id, product_id} | {local: true}. A role name may not begin with 'ctx.'"
          },
          "default_product_role": {
           "type": "string",
+          "x-ref": {
+           "kind": "role",
+           "keys_of": "entity_roles"
+          },
           "description": "pipeline_role_bindings.default_product_role"
          },
          "value_container_balances": {
@@ -475,10 +804,18 @@
            "properties": {
             "container_ref": {
              "type": "string",
+             "x-ref": {
+              "kind": "container",
+              "where": {
+               "context_scoped": false
+              },
+              "profile": "pipeline_profile_id"
+             },
              "description": "A container of the bound profile that is not context-scoped"
             },
             "opening_amount": {
-             "type": "number"
+             "type": "number",
+             "description": "The opening amount; below zero only on a sink class"
             },
             "currency": {
              "type": "string",
@@ -488,7 +825,8 @@
            "required": [
             "container_ref",
             "opening_amount"
-           ]
+           ],
+           "additionalProperties": false
           },
           "description": "pipeline_role_bindings.value_container_balances: opening amounts of containers the bound profile declares"
          },
@@ -504,7 +842,17 @@
             "CustodianProduct"
            ]
           },
-          "description": "Instrument classes the channel accepts. SinkChannelProduct only, required there"
+          "description": "Instrument classes the channel accepts. SinkChannelProduct only, required there",
+          "x-required": {
+           "product_class": [
+            "SinkChannelProduct"
+           ]
+          },
+          "x-when": {
+           "product_class": [
+            "SinkChannelProduct"
+           ]
+          }
          },
          "message_pattern": {
           "type": "string",
@@ -512,19 +860,66 @@
            "single_message",
            "dual_message"
           ],
-          "description": "SinkChannelProduct only, required there; there is no default pattern"
+          "description": "SinkChannelProduct only, required there; there is no default pattern",
+          "x-required": {
+           "product_class": [
+            "SinkChannelProduct"
+           ]
+          },
+          "x-when": {
+           "product_class": [
+            "SinkChannelProduct"
+           ]
+          }
          },
          "capture_delay_days": {
           "type": "integer",
-          "description": "Integer >= 1. dual_message channel only, required there"
+          "description": "Integer >= 1. dual_message channel only, required there",
+          "x-required": {
+           "product_class": [
+            "SinkChannelProduct"
+           ],
+           "message_pattern": [
+            "dual_message"
+           ]
+          },
+          "x-when": {
+           "product_class": [
+            "SinkChannelProduct"
+           ],
+           "message_pattern": [
+            "dual_message"
+           ]
+          }
          },
          "capture_rate": {
           "type": "number",
-          "description": "In [0, 1]; loader default 1. dual_message channel only"
+          "description": "In [0, 1]; loader default 1. dual_message channel only",
+          "x-when": {
+           "product_class": [
+            "SinkChannelProduct"
+           ],
+           "message_pattern": [
+            "dual_message"
+           ]
+          }
          },
          "balance_container_ref": {
           "type": "string",
-          "description": "The context-scoped container of the bound profile that holds Pop balances. Instrument classes only. It needs the roles funding_rail_product and correspondent_product, claims, settlement_claim_ref and fee_claim_ref"
+          "x-ref": {
+           "kind": "container",
+           "where": {
+            "context_scoped": true
+           },
+           "profile": "pipeline_profile_id"
+          },
+          "description": "The context-scoped container of the bound profile that holds Pop balances. Instrument classes only. It needs the roles funding_rail_product and correspondent_product, claims, settlement_claim_ref and fee_claim_ref",
+          "x-when": {
+           "product_class": [
+            "GenericProduct",
+            "RetailPayment-Card-Prepaid"
+           ]
+          }
          },
          "served_needs": {
           "type": "array",
@@ -536,30 +931,98 @@
              "enum": [
               "domestic",
               "overseas"
-             ]
+             ],
+             "description": "Where the need is spent"
             },
             "category": {
-             "type": "string"
+             "type": "string",
+             "description": "The need category (free text)"
             },
             "presence": {
              "type": "string",
              "enum": [
               "in_person",
               "e_com"
-             ]
+             ],
+             "description": "How the need is spent"
             }
            },
            "required": [
             "geography",
             "category",
             "presence"
+           ],
+           "additionalProperties": false
+          },
+          "description": "Needs the channel serves. SinkChannelProduct only, required there (may be empty)",
+          "x-required": {
+           "product_class": [
+            "SinkChannelProduct"
            ]
           },
-          "description": "Needs the channel serves. SinkChannelProduct only, required there (may be empty)"
+          "x-when": {
+           "product_class": [
+            "SinkChannelProduct"
+           ]
+          }
          },
          "coding_table": {
           "type": "object",
-          "description": "coding_table: category -> {mcc (four digits), threeds_rate in [0, 1]}; needs a 'default' entry. SinkChannelProduct only (replaces the whole table)"
+          "propertyNames": {
+           "type": "string",
+           "description": "A need category the channel codes on its own"
+          },
+          "additionalProperties": {
+           "type": "object",
+           "properties": {
+            "mcc": {
+             "type": "string",
+             "description": "Merchant category code: four digits"
+            },
+            "threeds_rate": {
+             "type": "number",
+             "description": "3DS rate in [0, 1]"
+            }
+           },
+           "required": [
+            "mcc",
+            "threeds_rate"
+           ],
+           "additionalProperties": false
+          },
+          "properties": {
+           "default": {
+            "type": "object",
+            "properties": {
+             "mcc": {
+              "type": "string",
+              "description": "Merchant category code: four digits"
+             },
+             "threeds_rate": {
+              "type": "number",
+              "description": "3DS rate in [0, 1]"
+             }
+            },
+            "required": [
+             "mcc",
+             "threeds_rate"
+            ],
+            "additionalProperties": false,
+            "description": "The entry of every category the table does not name",
+            "x-required": true
+           }
+          },
+          "description": "coding_table: category -> {mcc (four digits), threeds_rate in [0, 1]}; needs a 'default' entry. SinkChannelProduct only (replaces the whole table)",
+          "x-required": {
+           "product_class": [
+            "SinkChannelProduct"
+           ]
+          },
+          "x-when": {
+           "product_class": [
+            "SinkChannelProduct"
+           ]
+          }
          },
          "claims": {
           "type": "array",
@@ -568,17 +1031,23 @@
            "properties": {
             "claim_ref": {
              "type": "string",
+             "x-new-id": "claim",
              "description": "The product's own name for the claim"
             },
             "custodian_role": {
              "type": "string",
+             "x-ref": {
+              "kind": "role",
+              "keys_of": "entity_roles"
+             },
              "description": "A role the product binds to a CustodianProduct"
             }
            },
            "required": [
             "claim_ref",
             "custodian_role"
-           ]
+           ],
+           "additionalProperties": false
           },
           "description": "claims[]: the claims the product holds at custodians"
          },
@@ -586,32 +1055,46 @@
           "type": "object",
           "properties": {
            "custodian_role": {
-            "type": "string"
+            "type": "string",
+            "x-ref": {
+             "kind": "role",
+             "keys_of": "entity_roles"
+            },
+            "description": "custodian_role of an entry of claims"
            },
            "claim_ref": {
-            "type": "string"
+            "type": "string",
+            "description": "claim_ref of that entry of claims"
            }
           },
           "required": [
            "custodian_role",
            "claim_ref"
           ],
+          "additionalProperties": false,
           "description": "{custodian_role, claim_ref}: the claims[] entry that receives settlement payments"
          },
          "fee_claim_ref": {
           "type": "object",
           "properties": {
            "custodian_role": {
-            "type": "string"
+            "type": "string",
+            "x-ref": {
+             "kind": "role",
+             "keys_of": "entity_roles"
+            },
+            "description": "custodian_role of an entry of claims"
            },
            "claim_ref": {
-            "type": "string"
+            "type": "string",
+            "description": "claim_ref of that entry of claims"
            }
           },
           "required": [
            "custodian_role",
            "claim_ref"
           ],
+          "additionalProperties": false,
           "description": "{custodian_role, claim_ref}: the claims[] entry that receives and pays fees"
          },
          "deposit_opening_balances": {
@@ -621,14 +1104,22 @@
            "properties": {
             "holder_id": {
              "type": "string",
+             "x-ref": {
+              "kind": "holder"
+             },
              "description": "The product_id or pop_id that holds the claim"
             },
             "claim_ref": {
              "type": "string",
+             "x-ref": {
+              "kind": "claim",
+              "holder": "holder_id"
+             },
              "description": "The holder's claim_ref"
             },
             "opening_amount": {
-             "type": "number"
+             "type": "number",
+             "description": "The opening amount of the claim"
             },
             "currency": {
              "type": "string",
@@ -639,16 +1130,23 @@
             "holder_id",
             "claim_ref",
             "opening_amount"
-           ]
+           ],
+           "additionalProperties": false
           },
-          "description": "Opening claim rows. CustodianProduct only"
+          "description": "Opening claim rows. CustodianProduct only",
+          "x-when": {
+           "product_class": [
+            "CustodianProduct"
+           ]
+          }
          }
         },
         "required": [
          "product_id",
          "product_label",
          "product_class"
-        ]
+        ],
+        "additionalProperties": false
        }
       },
       "required": [
@@ -694,7 +1192,7 @@
     {
      "name": "delete_product",
      "group": "vendors_products",
-     "summary": "Delete a product. Follows the guided delete while a link, a role binding, a claim opening row or a custodian reference names it. Refused when it would leave its vendor with no product.",
+     "summary": "Delete a product. Follows the guided delete while a link, a role binding, a claim opening row or a custodian reference names it. When it is the vendor's last product, cascade also deletes the vendor and every other path is refused.",
      "kit": false,
      "arguments": {
       "type": "object",
@@ -730,7 +1228,7 @@
      },
      "required_companions": [
       "rebind_map, when on_reference is rebind and references remain",
-      "when it is the vendor's last product: create_product on the same vendor, or delete_vendor, in the same batch"
+      "when it is the vendor's last product: on_reference cascade, which also deletes the vendor; or create_product on the same vendor, or delete_vendor, in the same batch"
      ],
      "validation_codes": [
       "E_LINK_TARGET_MISSING",
@@ -804,25 +1302,43 @@
       "properties": {
        "product_id": {
         "type": "string",
+        "x-ref": {
+         "kind": "product",
+         "vendor": "vendor_id"
+        },
         "description": "The product"
        },
        "vendor_id": {
         "type": "string",
+        "x-ref": {
+         "kind": "vendor",
+         "of": "product_id"
+        },
         "description": "Optional: the vendor that owns it, to narrow the lookup"
        },
        "role": {
         "type": "string",
-        "description": "The role name; it may not begin with 'ctx.'"
+        "x-ref": {
+         "kind": "role",
+         "product": "product_id"
+        },
+        "description": "The role name, new or already bound; it may not begin with 'ctx.'"
        },
        "selector": {
         "type": "object",
         "properties": {
          "agent_id": {
           "type": "string",
+          "x-ref": {
+           "kind": "vendor"
+          },
           "description": "A vendor_id; alone, or with product_id to name that vendor's product"
          },
          "product_id": {
           "type": "string",
+          "x-ref": {
+           "kind": "product"
+          },
           "description": "A product_id"
          },
          "local": {
@@ -830,6 +1346,36 @@
           "description": "true: the local sink; not combined with agent_id or product_id"
          }
         },
+        "additionalProperties": false,
+        "x-shape": "role_selector",
+        "x-choice": [
+         {
+          "options": [
+           {
+            "label": "vendor",
+            "keys": [
+             "agent_id"
+            ]
+           },
+           {
+            "label": "product",
+            "keys": [
+             "product_id"
+            ],
+            "with": [
+             "agent_id"
+            ]
+           },
+           {
+            "label": "local sink",
+            "keys": [
+             "local"
+            ]
+           }
+          ],
+          "required": true
+         }
+        ],
         "description": "Exactly one of: {agent_id}, {product_id} (agent_id may accompany it), {local: true}"
        }
       },
@@ -861,14 +1407,28 @@
       "properties": {
        "pop_id": {
         "type": "string",
+        "x-ref": {
+         "kind": "pop"
+        },
         "description": "world.pops[].pop_id of the Pop to change"
        },
        "vendor_id": {
         "type": "string",
+        "x-ref": {
+         "kind": "vendor",
+         "of": "product_id"
+        },
         "description": "vendor_id of the linked product (optional: narrows product_id)"
        },
        "product_id": {
         "type": "string",
+        "x-ref": {
+         "kind": "product",
+         "classes": [
+          "SinkChannelProduct"
+         ],
+         "vendor": "vendor_id"
+        },
         "description": "product_id of the channel; an existing SinkChannelProduct"
        },
        "known": {
@@ -907,6 +1467,7 @@
       "properties": {
        "pop_id": {
         "type": "string",
+        "x-new-id": "pop",
         "description": "world.pops[].pop_id; unused in the document"
        },
        "pop_label": {
@@ -934,19 +1495,23 @@
           "type": "object",
           "properties": {
            "amount": {
-            "type": "number"
+            "type": "number",
+            "description": "The amount"
            },
            "currency": {
-            "type": "string"
+            "type": "string",
+            "description": "ISO 4217 alpha-3 code"
            }
           },
           "required": [
            "amount",
            "currency"
-          ]
+          ],
+          "additionalProperties": false
          }
         ],
-        "description": "world.pops[].daily_transact_amount: spend per active person per tick (>= 0)"
+        "description": "world.pops[].daily_transact_amount: spend per active person per tick (>= 0)",
+        "x-shape": "money"
        },
        "refund_to_purchase_ratio": {
         "type": "number",
@@ -954,6 +1519,9 @@
        },
        "region_id": {
         "type": "string",
+        "x-ref": {
+         "kind": "region"
+        },
         "description": "world.pops[].region_id of an authored region"
        },
        "own_funds": {
@@ -968,19 +1536,23 @@
             "type": "object",
             "properties": {
              "amount": {
-              "type": "number"
+              "type": "number",
+              "description": "The amount"
              },
              "currency": {
-              "type": "string"
+              "type": "string",
+              "description": "ISO 4217 alpha-3 code"
              }
             },
             "required": [
              "amount",
              "currency"
-            ]
+            ],
+            "additionalProperties": false
            }
           ],
-          "description": "own_funds.opening_amount: own money per unit of pop_count at world start"
+          "description": "own_funds.opening_amount: own money per unit of pop_count at world start",
+          "x-shape": "money"
          },
          "daily_income": {
           "anyOf": [
@@ -991,35 +1563,51 @@
             "type": "object",
             "properties": {
              "amount": {
-              "type": "number"
+              "type": "number",
+              "description": "The amount"
              },
              "currency": {
-              "type": "string"
+              "type": "string",
+              "description": "ISO 4217 alpha-3 code"
              }
             },
             "required": [
              "amount",
              "currency"
-            ]
+            ],
+            "additionalProperties": false
            }
           ],
-          "description": "own_funds.daily_income: income per unit of pop_count per tick"
+          "description": "own_funds.daily_income: income per unit of pop_count per tick",
+          "x-shape": "money"
          },
          "custodian_product": {
           "type": "object",
           "properties": {
            "vendor_id": {
             "type": "string",
+            "x-ref": {
+             "kind": "vendor",
+             "of": "product_id"
+            },
             "description": "vendor that owns the custodian product (optional: narrows product_id)"
            },
            "product_id": {
             "type": "string",
+            "x-ref": {
+             "kind": "product",
+             "classes": [
+              "CustodianProduct"
+             ],
+             "vendor": "vendor_id"
+            },
             "description": "product_id of a CustodianProduct"
            }
           },
           "required": [
            "product_id"
           ],
+          "additionalProperties": false,
           "description": "own_funds.custodian_product: the CustodianProduct that holds the Pop's claim"
          },
          "cash_share": {
@@ -1028,6 +1616,7 @@
          },
          "claim_ref": {
           "type": "string",
+          "x-new-id": "claim",
           "description": "own_funds.claim_ref: the Pop's reference for its claim at the custodian (default 'own_funds')"
          }
         },
@@ -1035,6 +1624,7 @@
          "opening_amount",
          "daily_income"
         ],
+        "additionalProperties": false,
         "description": "world.pops[].own_funds"
        },
        "spending_needs": {
@@ -1075,19 +1665,23 @@
              "type": "object",
              "properties": {
               "amount": {
-               "type": "number"
+               "type": "number",
+               "description": "The amount"
               },
               "currency": {
-               "type": "string"
+               "type": "string",
+               "description": "ISO 4217 alpha-3 code"
               }
              },
              "required": [
               "amount",
               "currency"
-             ]
+             ],
+             "additionalProperties": false
             }
            ],
-           "description": "spending_needs[].avg_ticket (> 0)"
+           "description": "spending_needs[].avg_ticket (> 0)",
+           "x-shape": "money"
           }
          },
          "required": [
@@ -1096,7 +1690,8 @@
           "presence",
           "share",
           "avg_ticket"
-         ]
+         ],
+         "additionalProperties": false
         },
         "description": "world.pops[].spending_needs: at least one need; shares sum to 1"
        },
@@ -1107,10 +1702,22 @@
          "properties": {
           "vendor_id": {
            "type": "string",
+           "x-ref": {
+            "kind": "vendor",
+            "of": "product_id"
+           },
            "description": "vendor_id of the linked product (optional: narrows product_id)"
           },
           "product_id": {
            "type": "string",
+           "x-ref": {
+            "kind": "product",
+            "classes": [
+             "GenericProduct",
+             "RetailPayment-Card-Prepaid"
+            ],
+            "vendor": "vendor_id"
+           },
            "description": "product_id of the instrument"
           },
           "known": {
@@ -1130,19 +1737,23 @@
              "type": "object",
              "properties": {
               "amount": {
-               "type": "number"
+               "type": "number",
+               "description": "The amount"
               },
               "currency": {
-               "type": "string"
+               "type": "string",
+               "description": "ISO 4217 alpha-3 code"
               }
              },
              "required": [
               "amount",
               "currency"
-             ]
+             ],
+             "additionalProperties": false
             }
            ],
-           "description": "product_links[].load_target_amount: target balance per onboarded unit"
+           "description": "product_links[].load_target_amount: target balance per onboarded unit",
+           "x-shape": "money"
           },
           "loads_per_month": {
            "type": "number",
@@ -1161,19 +1772,23 @@
              "type": "object",
              "properties": {
               "amount": {
-               "type": "number"
+               "type": "number",
+               "description": "The amount"
               },
               "currency": {
-               "type": "string"
+               "type": "string",
+               "description": "ISO 4217 alpha-3 code"
               }
              },
              "required": [
               "amount",
               "currency"
-             ]
+             ],
+             "additionalProperties": false
             }
            ],
-           "description": "product_links[].opening_balance: the Pop's already settled balance at the instrument at world start, covered by the issuer's opening customer_funds_cash_container"
+           "description": "product_links[].opening_balance: the Pop's already settled balance at the instrument at world start, covered by the issuer's opening customer_funds_cash_container",
+           "x-shape": "money"
           },
           "daily_attrition": {
            "type": "number",
@@ -1182,7 +1797,8 @@
          },
          "required": [
           "product_id"
-         ]
+         ],
+         "additionalProperties": false
         },
         "description": "world.pops[].product_links: instruments held (may be empty)"
        },
@@ -1193,10 +1809,21 @@
          "properties": {
           "vendor_id": {
            "type": "string",
+           "x-ref": {
+            "kind": "vendor",
+            "of": "product_id"
+           },
            "description": "vendor_id of the linked product (optional: narrows product_id)"
           },
           "product_id": {
            "type": "string",
+           "x-ref": {
+            "kind": "product",
+            "classes": [
+             "SinkChannelProduct"
+            ],
+            "vendor": "vendor_id"
+           },
            "description": "product_id of the SinkChannelProduct"
           },
           "known": {
@@ -1211,7 +1838,8 @@
          "required": [
           "product_id",
           "spend_share"
-         ]
+         ],
+         "additionalProperties": false
         },
         "description": "world.pops[].channel_links: channels used (may be empty)"
        }
@@ -1268,14 +1896,29 @@
       "properties": {
        "pop_id": {
         "type": "string",
+        "x-ref": {
+         "kind": "pop"
+        },
         "description": "world.pops[].pop_id of the Pop to change"
        },
        "vendor_id": {
         "type": "string",
+        "x-ref": {
+         "kind": "vendor",
+         "of": "product_id"
+        },
         "description": "vendor_id of the linked product (optional: narrows product_id)"
        },
        "product_id": {
         "type": "string",
+        "x-ref": {
+         "kind": "product",
+         "classes": [
+          "GenericProduct",
+          "RetailPayment-Card-Prepaid"
+         ],
+         "vendor": "vendor_id"
+        },
         "description": "product_id of the instrument; the product exists"
        },
        "known": {
@@ -1295,19 +1938,23 @@
           "type": "object",
           "properties": {
            "amount": {
-            "type": "number"
+            "type": "number",
+            "description": "The amount"
            },
            "currency": {
-            "type": "string"
+            "type": "string",
+            "description": "ISO 4217 alpha-3 code"
            }
           },
           "required": [
            "amount",
            "currency"
-          ]
+          ],
+          "additionalProperties": false
          }
         ],
-        "description": "product_links[].load_target_amount: target balance per onboarded unit"
+        "description": "product_links[].load_target_amount: target balance per onboarded unit",
+        "x-shape": "money"
        },
        "loads_per_month": {
         "type": "number",
@@ -1326,19 +1973,23 @@
           "type": "object",
           "properties": {
            "amount": {
-            "type": "number"
+            "type": "number",
+            "description": "The amount"
            },
            "currency": {
-            "type": "string"
+            "type": "string",
+            "description": "ISO 4217 alpha-3 code"
            }
           },
           "required": [
            "amount",
            "currency"
-          ]
+          ],
+          "additionalProperties": false
          }
         ],
-        "description": "product_links[].opening_balance: the Pop's already settled balance at the instrument at world start, covered by the issuer's opening customer_funds_cash_container"
+        "description": "product_links[].opening_balance: the Pop's already settled balance at the instrument at world start, covered by the issuer's opening customer_funds_cash_container",
+        "x-shape": "money"
        },
        "daily_attrition": {
         "type": "number",
@@ -1370,7 +2021,7 @@
     {
      "name": "delete_pop",
      "group": "pops",
-     "summary": "Delete a Pop. Follows the guided delete while a custodian opening row names the Pop.",
+     "summary": "Delete a Pop. Follows the guided delete while a custodian opening row names the Pop. rebind is not offered: remove_dependents removes the row.",
      "kit": false,
      "arguments": {
       "type": "object",
@@ -1383,16 +2034,11 @@
         "type": "string",
         "enum": [
          "refuse",
-         "rebind",
          "remove_dependents",
          "cascade"
         ],
         "default": "refuse",
-        "description": "What to do while references remain: refuse (default, lists them), rebind (needs rebind_map), remove_dependents, or cascade."
-       },
-       "rebind_map": {
-        "type": "object",
-        "description": "For on_reference=rebind: the replacement target. Either one target for every reference ({\"*\": <target>}) or one per reference path ({<reference path>: <target>}). A target has the same shape as the id arguments of the deleted entity. Here a target is a pop_id (the opening row then opens that Pop's claim)."
+        "description": "What to do while references remain: refuse (default, lists them), remove_dependents (removes the Pop's opening claim row), or cascade. rebind is not offered."
        }
       },
       "required": [
@@ -1401,7 +2047,7 @@
       "additionalProperties": false
      },
      "required_companions": [
-      "rebind_map, when on_reference is rebind and references remain"
+      "remove_dependents, while a custodian opening row names the Pop: the row follows from the Pop's own funds and no other holder can take it"
      ],
      "validation_codes": [
       "E_CLAIM_REF_INVALID",
@@ -1419,14 +2065,26 @@
       "properties": {
        "pop_id": {
         "type": "string",
+        "x-ref": {
+         "kind": "pop"
+        },
         "description": "world.pops[].pop_id of the Pop to change"
        },
        "vendor_id": {
         "type": "string",
+        "x-ref": {
+         "kind": "vendor",
+         "of": "product_id"
+        },
         "description": "vendor_id of the linked product (optional: narrows product_id)"
        },
        "product_id": {
         "type": "string",
+        "x-ref": {
+         "kind": "product_link",
+         "pop": "pop_id",
+         "vendor": "vendor_id"
+        },
         "description": "product_id of the linked instrument"
        }
       },
@@ -1496,10 +2154,14 @@
       "properties": {
        "pop_id": {
         "type": "string",
+        "x-ref": {
+         "kind": "pop"
+        },
         "description": "Current pop_id"
        },
        "new_pop_id": {
         "type": "string",
+        "x-new-id": "pop",
         "description": "New pop_id; unused by any Pop of the document"
        }
       },
@@ -1525,14 +2187,23 @@
       "properties": {
        "product_id": {
         "type": "string",
+        "x-ref": {
+         "kind": "product",
+         "vendor": "vendor_id"
+        },
         "description": "Current product_id"
        },
        "vendor_id": {
         "type": "string",
+        "x-ref": {
+         "kind": "vendor",
+         "of": "product_id"
+        },
         "description": "vendor_id that owns it; narrows the lookup"
        },
        "new_product_id": {
         "type": "string",
+        "x-new-id": "product",
         "description": "New product_id; unused by any product of the document"
        }
       },
@@ -1563,10 +2234,14 @@
       "properties": {
        "pipeline_profile_id": {
         "type": "string",
+        "x-ref": {
+         "kind": "profile"
+        },
         "description": "Current pipeline_profile_id"
        },
        "new_pipeline_profile_id": {
         "type": "string",
+        "x-new-id": "profile",
         "description": "New pipeline_profile_id; unused by any profile of the document"
        }
       },
@@ -1592,10 +2267,14 @@
       "properties": {
        "vendor_id": {
         "type": "string",
+        "x-ref": {
+         "kind": "vendor"
+        },
         "description": "Current vendor_id"
        },
        "new_vendor_id": {
         "type": "string",
+        "x-new-id": "vendor",
         "description": "New vendor_id; unused by any vendor and different from world.mal.mal_id"
        }
       },
@@ -1633,6 +2312,166 @@
      "pop_id": "pop_1",
      "pipeline_profile_id": "profile_1"
     },
+    "references": {
+     "vendor": [
+      {
+       "id": "vendor_alpha",
+       "label": "Vendor Alpha",
+       "region": "region_home",
+       "products": [
+        "prod_prepaid_alpha",
+        "prod_gift_alpha",
+        "prod_travel_alpha"
+       ]
+      },
+      {
+       "id": "vendor_merchants_row",
+       "label": "Card-Accepting Merchants (RoTW)",
+       "region": null,
+       "products": [
+        "prod_card_acceptance"
+       ]
+      }
+     ],
+     "product": [
+      {
+       "id": "prod_prepaid_alpha",
+       "label": "Alpha Prepaid Card",
+       "vendor": "vendor_alpha",
+       "product_class": "RetailPayment-Card-Prepaid",
+       "profile": null,
+       "instrument": false,
+       "balance_container_ref": null,
+       "roles": [],
+       "default_product_role": null
+      },
+      {
+       "id": "prod_gift_alpha",
+       "label": "Alpha Gift Card",
+       "vendor": "vendor_alpha",
+       "product_class": "RetailPayment-Card-Prepaid",
+       "profile": null,
+       "instrument": false,
+       "balance_container_ref": null,
+       "roles": [],
+       "default_product_role": null
+      },
+      {
+       "id": "prod_travel_alpha",
+       "label": "Alpha Travel Card",
+       "vendor": "vendor_alpha",
+       "product_class": "RetailPayment-Card-Prepaid",
+       "profile": null,
+       "instrument": false,
+       "balance_container_ref": null,
+       "roles": [],
+       "default_product_role": null
+      },
+      {
+       "id": "prod_card_acceptance",
+       "label": "Card Acceptance",
+       "vendor": "vendor_merchants_row",
+       "product_class": "SinkChannelProduct",
+       "profile": null,
+       "instrument": false,
+       "balance_container_ref": null,
+       "roles": [],
+       "default_product_role": null
+      }
+     ],
+     "pop": [
+      {
+       "id": "pop_main",
+       "label": "Main Pop Segment",
+       "region": null,
+       "custodian": null
+      }
+     ],
+     "profile": [],
+     "calendar": [
+      {
+       "id": "cal_main",
+       "label": "cal_main"
+      }
+     ],
+     "region": [
+      {
+       "id": "region_home",
+       "label": "region_home",
+       "calendar": "cal_main"
+      }
+     ],
+     "role": [],
+     "intent": [],
+     "outgoing_intent": [],
+     "trigger": [],
+     "fee": [],
+     "demand": [],
+     "fee_sequence": [],
+     "demand_sequence": [],
+     "container": [],
+     "ledger": [],
+     "claim": [
+      {
+       "id": "own_funds",
+       "label": "own_funds (of Pop pop_main)",
+       "holder": "pop_main",
+       "holder_kind": "pop",
+       "pop": "pop_main",
+       "custodian": null
+      }
+     ],
+     "holder": [
+      {
+       "id": "pop_main",
+       "label": "Main Pop Segment",
+       "holder_kind": "pop",
+       "claims": [
+        "own_funds"
+       ]
+      }
+     ],
+     "product_link": [
+      {
+       "id": "prod_prepaid_alpha",
+       "label": "prod_prepaid_alpha",
+       "pop": "pop_main",
+       "vendor": "vendor_alpha"
+      },
+      {
+       "id": "prod_gift_alpha",
+       "label": "prod_gift_alpha",
+       "pop": "pop_main",
+       "vendor": "vendor_alpha"
+      }
+     ],
+     "channel_link": [
+      {
+       "id": "prod_card_acceptance",
+       "label": "prod_card_acceptance",
+       "pop": "pop_main",
+       "vendor": "vendor_merchants_row"
+      }
+     ],
+     "context_role": [
+      {
+       "id": "ctx.instrument",
+       "label": "ctx.instrument (the instrument of the intent)"
+      },
+      {
+       "id": "ctx.upstream",
+       "label": "ctx.upstream (the product the intent came from)"
+      },
+      {
+       "id": "ctx.origin",
+       "label": "ctx.origin (the product the root was addressed to)"
+      },
+      {
+       "id": "ctx.pop",
+       "label": "ctx.pop (the Pop of the intent)"
+      }
+     ]
+    },
     "templates": [
      "blank_v3",
      "prototype_v3_runtime_example",
@@ -1651,7 +2490,7 @@
   "status": 200,
   "body": {
    "ok": true,
-   "session_id": "sess_289591d97e9b",
+   "session_id": "sess_ff53615d05f7",
    "label": "delete-flow.yaml",
    "origin": "ui",
    "source": {
@@ -1662,6 +2501,7 @@
    "dirty": false,
    "valid": true,
    "exportable": true,
+   "export_blockers": [],
    "undo_depth": 0,
    "redo_depth": 0,
    "undo_label": null,
@@ -2168,7 +3008,7 @@
    "ok": false,
    "reason": "operation_refused",
    "message": "delete_product: product 'vendor_alpha/prod_gift_alpha' is still referenced in 1 place(s): world.pops[pop_main].product_links[vendor_alpha/prod_gift_alpha]. Choose on_reference: rebind (with rebind_map), remove_dependents or cascade.",
-   "session_id": "sess_289591d97e9b",
+   "session_id": "sess_ff53615d05f7",
    "refusal": {
     "reason": "references_remain",
     "message": "delete_product: product 'vendor_alpha/prod_gift_alpha' is still referenced in 1 place(s): world.pops[pop_main].product_links[vendor_alpha/prod_gift_alpha]. Choose on_reference: rebind (with rebind_map), remove_dependents or cascade.",
@@ -2203,7 +3043,9 @@
       "rebind",
       "remove_dependents",
       "cascade"
-     ]
+     ],
+     "unavailable": {},
+     "also_deletes": []
     }
    }
   }
@@ -2214,7 +3056,7 @@
    "ok": false,
    "reason": "operation_refused",
    "message": "delete_product: cannot rebind world.pops[pop_main].product_links[vendor_alpha/prod_gift_alpha] to {'vendor_id': 'vendor_alpha', 'product_id': 'prod_missing'}: product 'prod_missing' is not in the document",
-   "session_id": "sess_289591d97e9b",
+   "session_id": "sess_ff53615d05f7",
    "refusal": {
     "reason": "rebind_target_invalid",
     "message": "delete_product: cannot rebind world.pops[pop_main].product_links[vendor_alpha/prod_gift_alpha] to {'vendor_id': 'vendor_alpha', 'product_id': 'prod_missing'}: product 'prod_missing' is not in the document",
@@ -2254,7 +3096,7 @@
    "ok": false,
    "reason": "operation_refused",
    "message": "delete_product: cannot rebind world.pops[pop_main].product_links[vendor_alpha/prod_gift_alpha] to {'vendor_id': 'vendor_alpha', 'product_id': 'prod_prepaid_alpha'}: Pop 'pop_main' already links to 'vendor_alpha/prod_prepaid_alpha'",
-   "session_id": "sess_289591d97e9b",
+   "session_id": "sess_ff53615d05f7",
    "refusal": {
     "reason": "rebind_target_invalid",
     "message": "delete_product: cannot rebind world.pops[pop_main].product_links[vendor_alpha/prod_gift_alpha] to {'vendor_id': 'vendor_alpha', 'product_id': 'prod_prepaid_alpha'}: Pop 'pop_main' already links to 'vendor_alpha/prod_prepaid_alpha'",
@@ -2293,8 +3135,8 @@
   "status": 200,
   "body": {
    "ok": true,
-   "session_id": "sess_289591d97e9b",
-   "preview_id": "prev_c482b71d57cb",
+   "session_id": "sess_ff53615d05f7",
+   "preview_id": "prev_75b28c0beb5c",
    "base_revision": 0,
    "origin": "ui",
    "operations": [
@@ -2349,6 +3191,8 @@
      "operation": "delete_product"
     }
    ],
+   "route_mismatches": [],
+   "companion_fixes": [],
    "document": {
     "yaml_text": "config_version: v0\nscenario:\n  id: prototype_vendor_pop_v1\n  seed: 424242\n  market_id: market_local_v0\nsimulation:\n  tick_wall_clock_base_ms: 10000\n  debug_history_max_ticks: 30\n  debug_history_default_ticks: 7\n  intake_window_ms: 9500\n  agent_method_order:\n  - Onboard\n  - Transact\n  agent_iteration_policy: stable_sorted_ids\n  count_rounding_mode: half_up\n  amount_scale_dp: 2\n  amount_rounding_mode: half_up\nworld:\n  vendor_agents:\n  - vendor_id: vendor_alpha\n    vendor_label: Vendor Alpha\n    operational: true\n    products:\n    - product_id: prod_prepaid_alpha\n      product_label: Alpha Prepaid Card\n      product_class: RetailPayment-Card-Prepaid\n      onboarding_friction:\n        min: 0.05\n        max: 0.1\n      transaction_friction:\n        min: 0.02\n        max: 0.08\n    - product_id: prod_travel_alpha\n      product_label: Alpha Travel Card\n      product_class: RetailPayment-Card-Prepaid\n    region_id: region_home\n  - vendor_id: vendor_merchants_row\n    vendor_label: Card-Accepting Merchants (RoTW)\n    operational: true\n    products:\n    - product_id: prod_card_acceptance\n      product_label: Card Acceptance\n      product_class: SinkChannelProduct\n      accepted_instrument_classes:\n      - RetailPayment-Card-Prepaid\n      message_pattern: single_message\n      served_needs:\n      - geography: domestic\n        category: grocery\n        presence: in_person\n      coding_table:\n        grocery:\n          mcc: '5411'\n          threeds_rate: 0.0\n        default:\n          mcc: '5999'\n          threeds_rate: 0.2\n  pops:\n  - pop_id: pop_main\n    pop_label: Main Pop Segment\n    pop_count: 10000\n    daily_onboard: 0.03\n    daily_active: 0.4\n    daily_transact_amount: 22.5\n    spending_needs:\n    - geography: domestic\n      category: grocery\n      presence: in_person\n      share: 1.0\n      avg_ticket: 18.75\n    own_funds:\n      opening_amount: 200.0\n      daily_income: 30.0\n    product_links:\n    - vendor_id: vendor_alpha\n      product_id: prod_prepaid_alpha\n      known: true\n      onboarded_count: 0\n    - vendor_id: vendor_alpha\n      product_id: prod_travel_alpha\n      known: true\n      onboarded_count: 0\n    channel_links:\n    - vendor_id: vendor_merchants_row\n      product_id: prod_card_acceptance\n      known: true\n      spend_share: 1.0\ncontrol_defaults:\n  accepting_onboard: true\n  accepting_transact: true\ncalendars:\n- calendar_id: cal_main\n  weekend_profile: sat_sun\nregions:\n- region_id: region_home\n  calendar_id: cal_main\n",
     "parses": true,
@@ -2853,8 +3697,8 @@
   "status": 200,
   "body": {
    "ok": true,
-   "session_id": "sess_289591d97e9b",
-   "preview_id": "prev_978f31b1473d",
+   "session_id": "sess_ff53615d05f7",
+   "preview_id": "prev_940f9b45286c",
    "base_revision": 0,
    "origin": "ui",
    "operations": [
@@ -2897,6 +3741,8 @@
     }
    ],
    "rebound": [],
+   "route_mismatches": [],
+   "companion_fixes": [],
    "document": {
     "yaml_text": "config_version: v0\nscenario:\n  id: prototype_vendor_pop_v1\n  seed: 424242\n  market_id: market_local_v0\nsimulation:\n  tick_wall_clock_base_ms: 10000\n  debug_history_max_ticks: 30\n  debug_history_default_ticks: 7\n  intake_window_ms: 9500\n  agent_method_order:\n  - Onboard\n  - Transact\n  agent_iteration_policy: stable_sorted_ids\n  count_rounding_mode: half_up\n  amount_scale_dp: 2\n  amount_rounding_mode: half_up\nworld:\n  vendor_agents:\n  - vendor_id: vendor_alpha\n    vendor_label: Vendor Alpha\n    operational: true\n    products:\n    - product_id: prod_prepaid_alpha\n      product_label: Alpha Prepaid Card\n      product_class: RetailPayment-Card-Prepaid\n      onboarding_friction:\n        min: 0.05\n        max: 0.1\n      transaction_friction:\n        min: 0.02\n        max: 0.08\n    - product_id: prod_travel_alpha\n      product_label: Alpha Travel Card\n      product_class: RetailPayment-Card-Prepaid\n    region_id: region_home\n  - vendor_id: vendor_merchants_row\n    vendor_label: Card-Accepting Merchants (RoTW)\n    operational: true\n    products:\n    - product_id: prod_card_acceptance\n      product_label: Card Acceptance\n      product_class: SinkChannelProduct\n      accepted_instrument_classes:\n      - RetailPayment-Card-Prepaid\n      message_pattern: single_message\n      served_needs:\n      - geography: domestic\n        category: grocery\n        presence: in_person\n      coding_table:\n        grocery:\n          mcc: '5411'\n          threeds_rate: 0.0\n        default:\n          mcc: '5999'\n          threeds_rate: 0.2\n  pops:\n  - pop_id: pop_main\n    pop_label: Main Pop Segment\n    pop_count: 10000\n    daily_onboard: 0.03\n    daily_active: 0.4\n    daily_transact_amount: 22.5\n    spending_needs:\n    - geography: domestic\n      category: grocery\n      presence: in_person\n      share: 1.0\n      avg_ticket: 18.75\n    own_funds:\n      opening_amount: 200.0\n      daily_income: 30.0\n    product_links:\n    - vendor_id: vendor_alpha\n      product_id: prod_prepaid_alpha\n      known: true\n      onboarded_count: 0\n    channel_links:\n    - vendor_id: vendor_merchants_row\n      product_id: prod_card_acceptance\n      known: true\n      spend_share: 1.0\ncontrol_defaults:\n  accepting_onboard: true\n  accepting_transact: true\ncalendars:\n- calendar_id: cal_main\n  weekend_profile: sat_sun\nregions:\n- region_id: region_home\n  calendar_id: cal_main\n",
     "parses": true,
@@ -3333,7 +4179,7 @@
   "status": 200,
   "body": {
    "ok": true,
-   "session_id": "sess_289591d97e9b",
+   "session_id": "sess_ff53615d05f7",
    "label": "delete-flow.yaml",
    "origin": "ui",
    "source": {
@@ -3344,6 +4190,7 @@
    "dirty": true,
    "valid": true,
    "exportable": true,
+   "export_blockers": [],
    "undo_depth": 1,
    "redo_depth": 0,
    "undo_label": "delete_product",
@@ -3744,7 +4591,7 @@
    },
    "pending_previews": [
     {
-     "preview_id": "prev_c482b71d57cb",
+     "preview_id": "prev_75b28c0beb5c",
      "origin": "ui",
      "base_revision": 0,
      "operations": [
@@ -3756,7 +4603,7 @@
    "assistant": {
     "connected": false
    },
-   "applied_preview_id": "prev_978f31b1473d",
+   "applied_preview_id": "prev_940f9b45286c",
    "applied_operations": [
     {
      "op": "delete_product",
@@ -3773,7 +4620,7 @@
   "status": 200,
   "body": {
    "ok": true,
-   "session_id": "sess_289591d97e9b",
+   "session_id": "sess_ff53615d05f7",
    "label": "delete-flow.yaml",
    "origin": "ui",
    "source": {
@@ -3784,6 +4631,7 @@
    "dirty": false,
    "valid": true,
    "exportable": true,
+   "export_blockers": [],
    "undo_depth": 0,
    "redo_depth": 1,
    "undo_label": null,
@@ -4280,7 +5128,7 @@
    },
    "pending_previews": [
     {
-     "preview_id": "prev_c482b71d57cb",
+     "preview_id": "prev_75b28c0beb5c",
      "origin": "ui",
      "base_revision": 0,
      "operations": [
@@ -4298,7 +5146,7 @@
   "status": 200,
   "body": {
    "ok": true,
-   "session_id": "sess_6f67f1157d50",
+   "session_id": "sess_52ffbfdcdb2f",
    "label": "delete-flow.yaml",
    "origin": "ui",
    "source": {
@@ -4309,6 +5157,7 @@
    "dirty": false,
    "valid": true,
    "exportable": true,
+   "export_blockers": [],
    "undo_depth": 0,
    "redo_depth": 0,
    "undo_label": null,
@@ -4814,11 +5663,11 @@
   "body": {
    "ok": false,
    "reason": "operation_refused",
-   "message": "delete_calendar: calendar 'cal_main' is still referenced in 1 place(s): regions[region_home].calendar_id. Choose on_reference: rebind (with rebind_map), remove_dependents or cascade.",
-   "session_id": "sess_6f67f1157d50",
+   "message": "delete_calendar: calendar 'cal_main' is still referenced in 1 place(s): regions[region_home].calendar_id. Choose on_reference: cascade. rebind cannot be used: a rebind points every reference at another valid target, and the document holds none for regions[region_home].calendar_id. remove_dependents cannot be used: the owner cannot stand without the calendar and there is no dependent row to remove: regions[region_home].calendar_id. cascade also deletes region 'region_home'.",
+   "session_id": "sess_52ffbfdcdb2f",
    "refusal": {
     "reason": "references_remain",
-    "message": "delete_calendar: calendar 'cal_main' is still referenced in 1 place(s): regions[region_home].calendar_id. Choose on_reference: rebind (with rebind_map), remove_dependents or cascade.",
+    "message": "delete_calendar: calendar 'cal_main' is still referenced in 1 place(s): regions[region_home].calendar_id. Choose on_reference: cascade. rebind cannot be used: a rebind points every reference at another valid target, and the document holds none for regions[region_home].calendar_id. remove_dependents cannot be used: the owner cannot stand without the calendar and there is no dependent row to remove: regions[region_home].calendar_id. cascade also deletes region 'region_home'.",
     "operation": "delete_calendar",
     "index": 0,
     "from_kit": null,
@@ -4845,9 +5694,17 @@
      ],
      "choices": [
       "cancel",
-      "rebind",
-      "remove_dependents",
       "cascade"
+     ],
+     "unavailable": {
+      "rebind": "a rebind points every reference at another valid target, and the document holds none for regions[region_home].calendar_id",
+      "remove_dependents": "the owner cannot stand without the calendar and there is no dependent row to remove: regions[region_home].calendar_id"
+     },
+     "also_deletes": [
+      {
+       "kind": "region",
+       "region_id": "region_home"
+      }
      ]
     }
    }
@@ -4858,11 +5715,11 @@
   "body": {
    "ok": false,
    "reason": "operation_refused",
-   "message": "delete_calendar: on_reference=remove_dependents cannot settle 1 reference(s): the owner cannot stand without the calendar and there is no dependent row to remove. Rebind them, or cascade to delete the owners: regions[region_home].calendar_id",
-   "session_id": "sess_6f67f1157d50",
+   "message": "delete_calendar: on_reference=remove_dependents cannot settle 1 reference(s): the owner cannot stand without the calendar and there is no dependent row to remove: regions[region_home].calendar_id. Choose on_reference: cascade. rebind cannot be used: a rebind points every reference at another valid target, and the document holds none for regions[region_home].calendar_id. remove_dependents cannot be used: the owner cannot stand without the calendar and there is no dependent row to remove: regions[region_home].calendar_id. cascade also deletes region 'region_home'.",
+   "session_id": "sess_52ffbfdcdb2f",
    "refusal": {
     "reason": "references_remain",
-    "message": "delete_calendar: on_reference=remove_dependents cannot settle 1 reference(s): the owner cannot stand without the calendar and there is no dependent row to remove. Rebind them, or cascade to delete the owners: regions[region_home].calendar_id",
+    "message": "delete_calendar: on_reference=remove_dependents cannot settle 1 reference(s): the owner cannot stand without the calendar and there is no dependent row to remove: regions[region_home].calendar_id. Choose on_reference: cascade. rebind cannot be used: a rebind points every reference at another valid target, and the document holds none for regions[region_home].calendar_id. remove_dependents cannot be used: the owner cannot stand without the calendar and there is no dependent row to remove: regions[region_home].calendar_id. cascade also deletes region 'region_home'.",
     "operation": "delete_calendar",
     "index": 0,
     "from_kit": null,
@@ -4889,10 +5746,18 @@
      ],
      "choices": [
       "cancel",
-      "rebind",
       "cascade"
      ],
-     "blocked": "remove_dependents"
+     "unavailable": {
+      "rebind": "a rebind points every reference at another valid target, and the document holds none for regions[region_home].calendar_id",
+      "remove_dependents": "the owner cannot stand without the calendar and there is no dependent row to remove: regions[region_home].calendar_id"
+     },
+     "also_deletes": [
+      {
+       "kind": "region",
+       "region_id": "region_home"
+      }
+     ]
     }
    }
   }
@@ -4901,8 +5766,8 @@
   "status": 200,
   "body": {
    "ok": true,
-   "session_id": "sess_6f67f1157d50",
-   "preview_id": "prev_00ee5f019a85",
+   "session_id": "sess_52ffbfdcdb2f",
+   "preview_id": "prev_e923bf432803",
    "base_revision": 0,
    "origin": "ui",
    "operations": [
@@ -4950,6 +5815,8 @@
     }
    ],
    "rebound": [],
+   "route_mismatches": [],
+   "companion_fixes": [],
    "document": {
     "yaml_text": "config_version: v0\nscenario:\n  id: prototype_vendor_pop_v1\n  seed: 424242\n  market_id: market_local_v0\nsimulation:\n  tick_wall_clock_base_ms: 10000\n  debug_history_max_ticks: 30\n  debug_history_default_ticks: 7\n  intake_window_ms: 9500\n  agent_method_order:\n  - Onboard\n  - Transact\n  agent_iteration_policy: stable_sorted_ids\n  count_rounding_mode: half_up\n  amount_scale_dp: 2\n  amount_rounding_mode: half_up\nworld:\n  vendor_agents:\n  - vendor_id: vendor_alpha\n    vendor_label: Vendor Alpha\n    operational: true\n    products:\n    - product_id: prod_prepaid_alpha\n      product_label: Alpha Prepaid Card\n      product_class: RetailPayment-Card-Prepaid\n      onboarding_friction:\n        min: 0.05\n        max: 0.1\n      transaction_friction:\n        min: 0.02\n        max: 0.08\n    - product_id: prod_gift_alpha\n      product_label: Alpha Gift Card\n      product_class: RetailPayment-Card-Prepaid\n    - product_id: prod_travel_alpha\n      product_label: Alpha Travel Card\n      product_class: RetailPayment-Card-Prepaid\n  - vendor_id: vendor_merchants_row\n    vendor_label: Card-Accepting Merchants (RoTW)\n    operational: true\n    products:\n    - product_id: prod_card_acceptance\n      product_label: Card Acceptance\n      product_class: SinkChannelProduct\n      accepted_instrument_classes:\n      - RetailPayment-Card-Prepaid\n      message_pattern: single_message\n      served_needs:\n      - geography: domestic\n        category: grocery\n        presence: in_person\n      coding_table:\n        grocery:\n          mcc: '5411'\n          threeds_rate: 0.0\n        default:\n          mcc: '5999'\n          threeds_rate: 0.2\n  pops:\n  - pop_id: pop_main\n    pop_label: Main Pop Segment\n    pop_count: 10000\n    daily_onboard: 0.03\n    daily_active: 0.4\n    daily_transact_amount: 22.5\n    spending_needs:\n    - geography: domestic\n      category: grocery\n      presence: in_person\n      share: 1.0\n      avg_ticket: 18.75\n    own_funds:\n      opening_amount: 200.0\n      daily_income: 30.0\n    product_links:\n    - vendor_id: vendor_alpha\n      product_id: prod_prepaid_alpha\n      known: true\n      onboarded_count: 0\n    - vendor_id: vendor_alpha\n      product_id: prod_gift_alpha\n      known: true\n      onboarded_count: 0\n    channel_links:\n    - vendor_id: vendor_merchants_row\n      product_id: prod_card_acceptance\n      known: true\n      spend_share: 1.0\ncontrol_defaults:\n  accepting_onboard: true\n  accepting_transact: true\nregions: []\n",
     "parses": true,
@@ -5450,7 +6317,7 @@
   "status": 200,
   "body": {
    "ok": true,
-   "session_id": "sess_6f67f1157d50",
+   "session_id": "sess_52ffbfdcdb2f",
    "label": "delete-flow.yaml",
    "origin": "ui",
    "source": {
@@ -5461,6 +6328,7 @@
    "dirty": true,
    "valid": true,
    "exportable": true,
+   "export_blockers": [],
    "undo_depth": 1,
    "redo_depth": 0,
    "undo_label": "delete_calendar",
@@ -5919,7 +6787,7 @@
    "assistant": {
     "connected": false
    },
-   "applied_preview_id": "prev_00ee5f019a85",
+   "applied_preview_id": "prev_e923bf432803",
    "applied_operations": [
     {
      "op": "delete_calendar",
@@ -5935,7 +6803,7 @@
   "status": 200,
   "body": {
    "ok": true,
-   "session_id": "sess_6f67f1157d50",
+   "session_id": "sess_52ffbfdcdb2f",
    "label": "delete-flow.yaml",
    "origin": "ui",
    "source": {
@@ -5946,6 +6814,7 @@
    "dirty": false,
    "valid": true,
    "exportable": true,
+   "export_blockers": [],
    "undo_depth": 0,
    "redo_depth": 1,
    "undo_label": null,
@@ -6446,11 +7315,2090 @@
    }
   }
  },
+ "open_channel": {
+  "status": 200,
+  "body": {
+   "ok": true,
+   "session_id": "sess_be88202a0334",
+   "label": "delete-flow.yaml",
+   "origin": "ui",
+   "source": {
+    "kind": "yaml"
+   },
+   "draft_id": null,
+   "revision": 0,
+   "dirty": false,
+   "valid": true,
+   "exportable": true,
+   "export_blockers": [],
+   "undo_depth": 0,
+   "redo_depth": 0,
+   "undo_label": null,
+   "redo_label": null,
+   "document": {
+    "yaml_text": "config_version: v0\nscenario:\n  id: prototype_vendor_pop_v1\n  seed: 424242\n  market_id: market_local_v0\nsimulation:\n  tick_wall_clock_base_ms: 10000\n  debug_history_max_ticks: 30\n  debug_history_default_ticks: 7\n  intake_window_ms: 9500\n  agent_method_order:\n  - Onboard\n  - Transact\n  agent_iteration_policy: stable_sorted_ids\n  count_rounding_mode: half_up\n  amount_scale_dp: 2\n  amount_rounding_mode: half_up\nworld:\n  vendor_agents:\n  - vendor_id: vendor_alpha\n    vendor_label: Vendor Alpha\n    operational: true\n    products:\n    - product_id: prod_prepaid_alpha\n      product_label: Alpha Prepaid Card\n      product_class: RetailPayment-Card-Prepaid\n      onboarding_friction:\n        min: 0.05\n        max: 0.1\n      transaction_friction:\n        min: 0.02\n        max: 0.08\n    - product_id: prod_gift_alpha\n      product_label: Alpha Gift Card\n      product_class: RetailPayment-Card-Prepaid\n    - product_id: prod_travel_alpha\n      product_label: Alpha Travel Card\n      product_class: RetailPayment-Card-Prepaid\n    region_id: region_home\n  - vendor_id: vendor_merchants_row\n    vendor_label: Card-Accepting Merchants (RoTW)\n    operational: true\n    products:\n    - product_id: prod_card_acceptance\n      product_label: Card Acceptance\n      product_class: SinkChannelProduct\n      accepted_instrument_classes:\n      - RetailPayment-Card-Prepaid\n      message_pattern: single_message\n      served_needs:\n      - geography: domestic\n        category: grocery\n        presence: in_person\n      coding_table:\n        grocery:\n          mcc: '5411'\n          threeds_rate: 0.0\n        default:\n          mcc: '5999'\n          threeds_rate: 0.2\n  pops:\n  - pop_id: pop_main\n    pop_label: Main Pop Segment\n    pop_count: 10000\n    daily_onboard: 0.03\n    daily_active: 0.4\n    daily_transact_amount: 22.5\n    spending_needs:\n    - geography: domestic\n      category: grocery\n      presence: in_person\n      share: 1.0\n      avg_ticket: 18.75\n    own_funds:\n      opening_amount: 200.0\n      daily_income: 30.0\n    product_links:\n    - vendor_id: vendor_alpha\n      product_id: prod_prepaid_alpha\n      known: true\n      onboarded_count: 0\n    - vendor_id: vendor_alpha\n      product_id: prod_gift_alpha\n      known: true\n      onboarded_count: 0\n    channel_links:\n    - vendor_id: vendor_merchants_row\n      product_id: prod_card_acceptance\n      known: true\n      spend_share: 1.0\ncontrol_defaults:\n  accepting_onboard: true\n  accepting_transact: true\ncalendars:\n- calendar_id: cal_main\n  weekend_profile: sat_sun\nregions:\n- region_id: region_home\n  calendar_id: cal_main\n",
+    "parses": true,
+    "parsed": {
+     "config_version": "v0",
+     "scenario": {
+      "id": "prototype_vendor_pop_v1",
+      "seed": 424242,
+      "market_id": "market_local_v0"
+     },
+     "simulation": {
+      "tick_wall_clock_base_ms": 10000,
+      "debug_history_max_ticks": 30,
+      "debug_history_default_ticks": 7,
+      "intake_window_ms": 9500,
+      "agent_method_order": [
+       "Onboard",
+       "Transact"
+      ],
+      "agent_iteration_policy": "stable_sorted_ids",
+      "count_rounding_mode": "half_up",
+      "amount_scale_dp": 2,
+      "amount_rounding_mode": "half_up"
+     },
+     "world": {
+      "vendor_agents": [
+       {
+        "vendor_id": "vendor_alpha",
+        "vendor_label": "Vendor Alpha",
+        "operational": true,
+        "products": [
+         {
+          "product_id": "prod_prepaid_alpha",
+          "product_label": "Alpha Prepaid Card",
+          "product_class": "RetailPayment-Card-Prepaid",
+          "onboarding_friction": {
+           "min": 0.05,
+           "max": 0.1
+          },
+          "transaction_friction": {
+           "min": 0.02,
+           "max": 0.08
+          }
+         },
+         {
+          "product_id": "prod_gift_alpha",
+          "product_label": "Alpha Gift Card",
+          "product_class": "RetailPayment-Card-Prepaid"
+         },
+         {
+          "product_id": "prod_travel_alpha",
+          "product_label": "Alpha Travel Card",
+          "product_class": "RetailPayment-Card-Prepaid"
+         }
+        ],
+        "region_id": "region_home"
+       },
+       {
+        "vendor_id": "vendor_merchants_row",
+        "vendor_label": "Card-Accepting Merchants (RoTW)",
+        "operational": true,
+        "products": [
+         {
+          "product_id": "prod_card_acceptance",
+          "product_label": "Card Acceptance",
+          "product_class": "SinkChannelProduct",
+          "accepted_instrument_classes": [
+           "RetailPayment-Card-Prepaid"
+          ],
+          "message_pattern": "single_message",
+          "served_needs": [
+           {
+            "geography": "domestic",
+            "category": "grocery",
+            "presence": "in_person"
+           }
+          ],
+          "coding_table": {
+           "grocery": {
+            "mcc": "5411",
+            "threeds_rate": 0.0
+           },
+           "default": {
+            "mcc": "5999",
+            "threeds_rate": 0.2
+           }
+          }
+         }
+        ]
+       }
+      ],
+      "pops": [
+       {
+        "pop_id": "pop_main",
+        "pop_label": "Main Pop Segment",
+        "pop_count": 10000,
+        "daily_onboard": 0.03,
+        "daily_active": 0.4,
+        "daily_transact_amount": 22.5,
+        "spending_needs": [
+         {
+          "geography": "domestic",
+          "category": "grocery",
+          "presence": "in_person",
+          "share": 1.0,
+          "avg_ticket": 18.75
+         }
+        ],
+        "own_funds": {
+         "opening_amount": 200.0,
+         "daily_income": 30.0
+        },
+        "product_links": [
+         {
+          "vendor_id": "vendor_alpha",
+          "product_id": "prod_prepaid_alpha",
+          "known": true,
+          "onboarded_count": 0
+         },
+         {
+          "vendor_id": "vendor_alpha",
+          "product_id": "prod_gift_alpha",
+          "known": true,
+          "onboarded_count": 0
+         }
+        ],
+        "channel_links": [
+         {
+          "vendor_id": "vendor_merchants_row",
+          "product_id": "prod_card_acceptance",
+          "known": true,
+          "spend_share": 1.0
+         }
+        ]
+       }
+      ]
+     },
+     "control_defaults": {
+      "accepting_onboard": true,
+      "accepting_transact": true
+     },
+     "calendars": [
+      {
+       "calendar_id": "cal_main",
+       "weekend_profile": "sat_sun"
+      }
+     ],
+     "regions": [
+      {
+       "region_id": "region_home",
+       "calendar_id": "cal_main"
+      }
+     ]
+    }
+   },
+   "validation": {
+    "valid": true,
+    "errors": [],
+    "warnings": [
+     {
+      "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
+      "message": "Vendor 'vendor_alpha' product 'prod_prepaid_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
+      "path": null,
+      "severity": "warning",
+      "node_id": null,
+      "edge_id": null,
+      "section": null,
+      "graph_view": null
+     },
+     {
+      "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
+      "message": "Vendor 'vendor_alpha' product 'prod_gift_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
+      "path": null,
+      "severity": "warning",
+      "node_id": null,
+      "edge_id": null,
+      "section": null,
+      "graph_view": null
+     },
+     {
+      "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
+      "message": "Vendor 'vendor_alpha' product 'prod_travel_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
+      "path": null,
+      "severity": "warning",
+      "node_id": null,
+      "edge_id": null,
+      "section": null,
+      "graph_view": null
+     },
+     {
+      "code": "W_POP_NEVER_LOADS",
+      "message": "Pop 'pop_main' link (vendor_alpha, prod_prepaid_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
+      "path": null,
+      "severity": "warning",
+      "node_id": null,
+      "edge_id": null,
+      "section": null,
+      "graph_view": null
+     },
+     {
+      "code": "W_POP_NEVER_LOADS",
+      "message": "Pop 'pop_main' link (vendor_alpha, prod_gift_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
+      "path": null,
+      "severity": "warning",
+      "node_id": null,
+      "edge_id": null,
+      "section": null,
+      "graph_view": null
+     },
+     {
+      "code": "W_SPEND_ROUTE_MISSES_INSTRUMENT",
+      "message": "Pop 'pop_main': the Spend route from channel (vendor_merchants_row, prod_card_acceptance) does not reach instrument (vendor_alpha, prod_prepaid_alpha); every Spend on that route is rejected at run time (INSTRUMENT_NOT_ON_ROUTE)",
+      "path": null,
+      "severity": "warning",
+      "node_id": null,
+      "edge_id": null,
+      "section": null,
+      "graph_view": null
+     },
+     {
+      "code": "W_SPEND_ROUTE_MISSES_INSTRUMENT",
+      "message": "Pop 'pop_main': the Spend route from channel (vendor_merchants_row, prod_card_acceptance) does not reach instrument (vendor_alpha, prod_gift_alpha); every Spend on that route is rejected at run time (INSTRUMENT_NOT_ON_ROUTE)",
+      "path": null,
+      "severity": "warning",
+      "node_id": null,
+      "edge_id": null,
+      "section": null,
+      "graph_view": null
+     }
+    ],
+    "schema_version": "v0",
+    "pipeline_schema_version": null,
+    "summary": {
+     "scenario_id": "prototype_vendor_pop_v1",
+     "config_version": "v0",
+     "vendor_count": 2,
+     "product_count": 4,
+     "pop_count": 1,
+     "region_count": 1,
+     "calendar_count": 1,
+     "pipeline_profile_count": 0,
+     "pipeline_profile_ids": []
+    }
+   },
+   "analysis": {
+    "valid": true,
+    "errors": [],
+    "warnings": [
+     {
+      "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
+      "message": "Vendor 'vendor_alpha' product 'prod_prepaid_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
+      "path": null,
+      "severity": "warning",
+      "node_id": null,
+      "edge_id": null,
+      "section": null,
+      "graph_view": null
+     },
+     {
+      "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
+      "message": "Vendor 'vendor_alpha' product 'prod_gift_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
+      "path": null,
+      "severity": "warning",
+      "node_id": null,
+      "edge_id": null,
+      "section": null,
+      "graph_view": null
+     },
+     {
+      "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
+      "message": "Vendor 'vendor_alpha' product 'prod_travel_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
+      "path": null,
+      "severity": "warning",
+      "node_id": null,
+      "edge_id": null,
+      "section": null,
+      "graph_view": null
+     },
+     {
+      "code": "W_POP_NEVER_LOADS",
+      "message": "Pop 'pop_main' link (vendor_alpha, prod_prepaid_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
+      "path": null,
+      "severity": "warning",
+      "node_id": null,
+      "edge_id": null,
+      "section": null,
+      "graph_view": null
+     },
+     {
+      "code": "W_POP_NEVER_LOADS",
+      "message": "Pop 'pop_main' link (vendor_alpha, prod_gift_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
+      "path": null,
+      "severity": "warning",
+      "node_id": null,
+      "edge_id": null,
+      "section": null,
+      "graph_view": null
+     },
+     {
+      "code": "W_SPEND_ROUTE_MISSES_INSTRUMENT",
+      "message": "Pop 'pop_main': the Spend route from channel (vendor_merchants_row, prod_card_acceptance) does not reach instrument (vendor_alpha, prod_prepaid_alpha); every Spend on that route is rejected at run time (INSTRUMENT_NOT_ON_ROUTE)",
+      "path": null,
+      "severity": "warning",
+      "node_id": null,
+      "edge_id": null,
+      "section": null,
+      "graph_view": null
+     },
+     {
+      "code": "W_SPEND_ROUTE_MISSES_INSTRUMENT",
+      "message": "Pop 'pop_main': the Spend route from channel (vendor_merchants_row, prod_card_acceptance) does not reach instrument (vendor_alpha, prod_gift_alpha); every Spend on that route is rejected at run time (INSTRUMENT_NOT_ON_ROUTE)",
+      "path": null,
+      "severity": "warning",
+      "node_id": null,
+      "edge_id": null,
+      "section": null,
+      "graph_view": null
+     }
+    ],
+    "graph": {
+     "nodes": [
+      {
+       "id": "calendar:cal_main",
+       "kind": "calendar",
+       "label": "cal_main",
+       "attrs": {
+        "weekend_profile": "sat_sun"
+       }
+      },
+      {
+       "id": "region:region_home",
+       "kind": "region",
+       "label": "region_home",
+       "attrs": {
+        "calendar_id": "cal_main"
+       }
+      },
+      {
+       "id": "vendor:vendor_alpha",
+       "kind": "vendor",
+       "label": "Vendor Alpha",
+       "attrs": {
+        "operational": true,
+        "region_id": "region_home"
+       }
+      },
+      {
+       "id": "product:vendor_alpha/prod_prepaid_alpha",
+       "kind": "product",
+       "label": "Alpha Prepaid Card",
+       "attrs": {
+        "product_class": "RetailPayment-Card-Prepaid",
+        "vendor_id": "vendor_alpha",
+        "pipeline_profile_id": null
+       }
+      },
+      {
+       "id": "product:vendor_alpha/prod_gift_alpha",
+       "kind": "product",
+       "label": "Alpha Gift Card",
+       "attrs": {
+        "product_class": "RetailPayment-Card-Prepaid",
+        "vendor_id": "vendor_alpha",
+        "pipeline_profile_id": null
+       }
+      },
+      {
+       "id": "product:vendor_alpha/prod_travel_alpha",
+       "kind": "product",
+       "label": "Alpha Travel Card",
+       "attrs": {
+        "product_class": "RetailPayment-Card-Prepaid",
+        "vendor_id": "vendor_alpha",
+        "pipeline_profile_id": null
+       }
+      },
+      {
+       "id": "vendor:vendor_merchants_row",
+       "kind": "vendor",
+       "label": "Card-Accepting Merchants (RoTW)",
+       "attrs": {
+        "operational": true,
+        "region_id": null
+       }
+      },
+      {
+       "id": "product:vendor_merchants_row/prod_card_acceptance",
+       "kind": "product",
+       "label": "Card Acceptance",
+       "attrs": {
+        "product_class": "SinkChannelProduct",
+        "vendor_id": "vendor_merchants_row",
+        "pipeline_profile_id": null
+       }
+      },
+      {
+       "id": "pop:pop_main",
+       "kind": "pop",
+       "label": "Main Pop Segment",
+       "attrs": {
+        "pop_count": 10000,
+        "region_id": null
+       }
+      }
+     ],
+     "edges": [
+      {
+       "source": "region:region_home",
+       "target": "calendar:cal_main",
+       "kind": "uses_calendar",
+       "attrs": {}
+      },
+      {
+       "source": "vendor:vendor_alpha",
+       "target": "region:region_home",
+       "kind": "in_region",
+       "attrs": {}
+      },
+      {
+       "source": "vendor:vendor_alpha",
+       "target": "product:vendor_alpha/prod_prepaid_alpha",
+       "kind": "owns",
+       "attrs": {}
+      },
+      {
+       "source": "vendor:vendor_alpha",
+       "target": "product:vendor_alpha/prod_gift_alpha",
+       "kind": "owns",
+       "attrs": {}
+      },
+      {
+       "source": "vendor:vendor_alpha",
+       "target": "product:vendor_alpha/prod_travel_alpha",
+       "kind": "owns",
+       "attrs": {}
+      },
+      {
+       "source": "vendor:vendor_merchants_row",
+       "target": "product:vendor_merchants_row/prod_card_acceptance",
+       "kind": "owns",
+       "attrs": {}
+      },
+      {
+       "source": "pop:pop_main",
+       "target": "product:vendor_alpha/prod_prepaid_alpha",
+       "kind": "linked_to",
+       "attrs": {
+        "known": true,
+        "onboarded_count": 0
+       }
+      },
+      {
+       "source": "pop:pop_main",
+       "target": "product:vendor_alpha/prod_gift_alpha",
+       "kind": "linked_to",
+       "attrs": {
+        "known": true,
+        "onboarded_count": 0
+       }
+      },
+      {
+       "source": "pop:pop_main",
+       "target": "product:vendor_merchants_row/prod_card_acceptance",
+       "kind": "spends_at",
+       "attrs": {
+        "known": true,
+        "spend_share": 1.0
+       }
+      }
+     ]
+    },
+    "unresolved_refs": [],
+    "pipeline_views": [],
+    "pipeline_aggregate": {
+     "nodes": [],
+     "edges": [],
+     "summary": {
+      "profile_count": 0,
+      "node_count": 0,
+      "edge_count": 0,
+      "cross_pipeline_edge_count": 0,
+      "intent_count": 0,
+      "fee_count": 0,
+      "settlement_demand_count": 0,
+      "posting_count": 0,
+      "transfer_count": 0
+     },
+     "profiles": []
+    }
+   },
+   "pending_previews": [],
+   "assistant": {
+    "connected": false
+   }
+  }
+ },
+ "channel_refused": {
+  "status": 422,
+  "body": {
+   "ok": false,
+   "reason": "operation_refused",
+   "message": "delete_product: product 'vendor_merchants_row/prod_card_acceptance' is still referenced in 1 place(s): world.pops[pop_main].channel_links[vendor_merchants_row/prod_card_acceptance]. Choose on_reference: cascade. rebind and remove_dependents cannot be used: 'prod_card_acceptance' is the last product of vendor 'vendor_merchants_row' and a vendor keeps at least one product, so this path is refused unless the same batch adds another product to the vendor or deletes the vendor. cascade also deletes vendor 'vendor_merchants_row'.",
+   "session_id": "sess_be88202a0334",
+   "refusal": {
+    "reason": "references_remain",
+    "message": "delete_product: product 'vendor_merchants_row/prod_card_acceptance' is still referenced in 1 place(s): world.pops[pop_main].channel_links[vendor_merchants_row/prod_card_acceptance]. Choose on_reference: cascade. rebind and remove_dependents cannot be used: 'prod_card_acceptance' is the last product of vendor 'vendor_merchants_row' and a vendor keeps at least one product, so this path is refused unless the same batch adds another product to the vendor or deletes the vendor. cascade also deletes vendor 'vendor_merchants_row'.",
+    "operation": "delete_product",
+    "index": 0,
+    "from_kit": null,
+    "details": {
+     "target": {
+      "kind": "product",
+      "vendor_id": "vendor_merchants_row",
+      "product_id": "prod_card_acceptance"
+     },
+     "references": [
+      {
+       "path": "world.pops[pop_main].channel_links[vendor_merchants_row/prod_card_acceptance]",
+       "kind": "channel_link",
+       "description": "Pop 'pop_main' links to channel vendor_merchants_row/prod_card_acceptance",
+       "owner": {
+        "kind": "pop",
+        "id": "pop_main"
+       },
+       "target_kind": "product",
+       "target": {
+        "vendor_id": "vendor_merchants_row",
+        "product_id": "prod_card_acceptance"
+       },
+       "current": "vendor_merchants_row/prod_card_acceptance"
+      }
+     ],
+     "choices": [
+      "cancel",
+      "cascade"
+     ],
+     "unavailable": {
+      "rebind": "'prod_card_acceptance' is the last product of vendor 'vendor_merchants_row' and a vendor keeps at least one product, so this path is refused unless the same batch adds another product to the vendor or deletes the vendor",
+      "remove_dependents": "'prod_card_acceptance' is the last product of vendor 'vendor_merchants_row' and a vendor keeps at least one product, so this path is refused unless the same batch adds another product to the vendor or deletes the vendor"
+     },
+     "also_deletes": [
+      {
+       "kind": "vendor",
+       "vendor_id": "vendor_merchants_row"
+      }
+     ]
+    }
+   }
+  }
+ },
+ "channel_cascade": {
+  "status": 200,
+  "body": {
+   "ok": true,
+   "session_id": "sess_be88202a0334",
+   "preview_id": "prev_c8b3e9139a72",
+   "base_revision": 0,
+   "origin": "ui",
+   "operations": [
+    {
+     "op": "delete_product",
+     "args": {
+      "product_id": "prod_card_acceptance",
+      "vendor_id": "vendor_merchants_row",
+      "on_reference": "cascade"
+     }
+    }
+   ],
+   "expanded_operations": [
+    {
+     "op": "delete_product",
+     "args": {
+      "product_id": "prod_card_acceptance",
+      "vendor_id": "vendor_merchants_row",
+      "on_reference": "cascade"
+     },
+     "from_kit": null
+    }
+   ],
+   "money_facts": [],
+   "notes": [],
+   "removed": [
+    {
+     "kind": "product",
+     "id": "vendor_merchants_row/prod_card_acceptance",
+     "path": "world.vendor_agents[vendor_merchants_row].products[prod_card_acceptance]",
+     "why": "deleted by delete_product",
+     "operation": "delete_product"
+    },
+    {
+     "kind": "vendor",
+     "id": "vendor_merchants_row",
+     "path": "world.vendor_agents[vendor_merchants_row]",
+     "why": "the delete leaves it with no product",
+     "operation": "delete_product"
+    },
+    {
+     "kind": "channel_link",
+     "id": "pop_main -> vendor_merchants_row/prod_card_acceptance",
+     "path": "world.pops[pop_main].channel_links[vendor_merchants_row/prod_card_acceptance]",
+     "why": "names the deleted product 'vendor_merchants_row/prod_card_acceptance'",
+     "operation": "delete_product"
+    }
+   ],
+   "rebound": [],
+   "route_mismatches": [],
+   "companion_fixes": [],
+   "document": {
+    "yaml_text": "config_version: v0\nscenario:\n  id: prototype_vendor_pop_v1\n  seed: 424242\n  market_id: market_local_v0\nsimulation:\n  tick_wall_clock_base_ms: 10000\n  debug_history_max_ticks: 30\n  debug_history_default_ticks: 7\n  intake_window_ms: 9500\n  agent_method_order:\n  - Onboard\n  - Transact\n  agent_iteration_policy: stable_sorted_ids\n  count_rounding_mode: half_up\n  amount_scale_dp: 2\n  amount_rounding_mode: half_up\nworld:\n  vendor_agents:\n  - vendor_id: vendor_alpha\n    vendor_label: Vendor Alpha\n    operational: true\n    products:\n    - product_id: prod_prepaid_alpha\n      product_label: Alpha Prepaid Card\n      product_class: RetailPayment-Card-Prepaid\n      onboarding_friction:\n        min: 0.05\n        max: 0.1\n      transaction_friction:\n        min: 0.02\n        max: 0.08\n    - product_id: prod_gift_alpha\n      product_label: Alpha Gift Card\n      product_class: RetailPayment-Card-Prepaid\n    - product_id: prod_travel_alpha\n      product_label: Alpha Travel Card\n      product_class: RetailPayment-Card-Prepaid\n    region_id: region_home\n  pops:\n  - pop_id: pop_main\n    pop_label: Main Pop Segment\n    pop_count: 10000\n    daily_onboard: 0.03\n    daily_active: 0.4\n    daily_transact_amount: 22.5\n    spending_needs:\n    - geography: domestic\n      category: grocery\n      presence: in_person\n      share: 1.0\n      avg_ticket: 18.75\n    own_funds:\n      opening_amount: 200.0\n      daily_income: 30.0\n    product_links:\n    - vendor_id: vendor_alpha\n      product_id: prod_prepaid_alpha\n      known: true\n      onboarded_count: 0\n    - vendor_id: vendor_alpha\n      product_id: prod_gift_alpha\n      known: true\n      onboarded_count: 0\n    channel_links: []\ncontrol_defaults:\n  accepting_onboard: true\n  accepting_transact: true\ncalendars:\n- calendar_id: cal_main\n  weekend_profile: sat_sun\nregions:\n- region_id: region_home\n  calendar_id: cal_main\n",
+    "parses": true,
+    "parsed": {
+     "config_version": "v0",
+     "scenario": {
+      "id": "prototype_vendor_pop_v1",
+      "seed": 424242,
+      "market_id": "market_local_v0"
+     },
+     "simulation": {
+      "tick_wall_clock_base_ms": 10000,
+      "debug_history_max_ticks": 30,
+      "debug_history_default_ticks": 7,
+      "intake_window_ms": 9500,
+      "agent_method_order": [
+       "Onboard",
+       "Transact"
+      ],
+      "agent_iteration_policy": "stable_sorted_ids",
+      "count_rounding_mode": "half_up",
+      "amount_scale_dp": 2,
+      "amount_rounding_mode": "half_up"
+     },
+     "world": {
+      "vendor_agents": [
+       {
+        "vendor_id": "vendor_alpha",
+        "vendor_label": "Vendor Alpha",
+        "operational": true,
+        "products": [
+         {
+          "product_id": "prod_prepaid_alpha",
+          "product_label": "Alpha Prepaid Card",
+          "product_class": "RetailPayment-Card-Prepaid",
+          "onboarding_friction": {
+           "min": 0.05,
+           "max": 0.1
+          },
+          "transaction_friction": {
+           "min": 0.02,
+           "max": 0.08
+          }
+         },
+         {
+          "product_id": "prod_gift_alpha",
+          "product_label": "Alpha Gift Card",
+          "product_class": "RetailPayment-Card-Prepaid"
+         },
+         {
+          "product_id": "prod_travel_alpha",
+          "product_label": "Alpha Travel Card",
+          "product_class": "RetailPayment-Card-Prepaid"
+         }
+        ],
+        "region_id": "region_home"
+       }
+      ],
+      "pops": [
+       {
+        "pop_id": "pop_main",
+        "pop_label": "Main Pop Segment",
+        "pop_count": 10000,
+        "daily_onboard": 0.03,
+        "daily_active": 0.4,
+        "daily_transact_amount": 22.5,
+        "spending_needs": [
+         {
+          "geography": "domestic",
+          "category": "grocery",
+          "presence": "in_person",
+          "share": 1.0,
+          "avg_ticket": 18.75
+         }
+        ],
+        "own_funds": {
+         "opening_amount": 200.0,
+         "daily_income": 30.0
+        },
+        "product_links": [
+         {
+          "vendor_id": "vendor_alpha",
+          "product_id": "prod_prepaid_alpha",
+          "known": true,
+          "onboarded_count": 0
+         },
+         {
+          "vendor_id": "vendor_alpha",
+          "product_id": "prod_gift_alpha",
+          "known": true,
+          "onboarded_count": 0
+         }
+        ],
+        "channel_links": []
+       }
+      ]
+     },
+     "control_defaults": {
+      "accepting_onboard": true,
+      "accepting_transact": true
+     },
+     "calendars": [
+      {
+       "calendar_id": "cal_main",
+       "weekend_profile": "sat_sun"
+      }
+     ],
+     "regions": [
+      {
+       "region_id": "region_home",
+       "calendar_id": "cal_main"
+      }
+     ]
+    }
+   },
+   "valid": true,
+   "validation": {
+    "valid": true,
+    "errors": [],
+    "warnings": [
+     {
+      "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
+      "message": "Vendor 'vendor_alpha' product 'prod_prepaid_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
+      "path": null,
+      "severity": "warning",
+      "node_id": null,
+      "edge_id": null,
+      "section": null,
+      "graph_view": null
+     },
+     {
+      "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
+      "message": "Vendor 'vendor_alpha' product 'prod_gift_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
+      "path": null,
+      "severity": "warning",
+      "node_id": null,
+      "edge_id": null,
+      "section": null,
+      "graph_view": null
+     },
+     {
+      "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
+      "message": "Vendor 'vendor_alpha' product 'prod_travel_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
+      "path": null,
+      "severity": "warning",
+      "node_id": null,
+      "edge_id": null,
+      "section": null,
+      "graph_view": null
+     },
+     {
+      "code": "W_POP_NEVER_LOADS",
+      "message": "Pop 'pop_main' link (vendor_alpha, prod_prepaid_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
+      "path": null,
+      "severity": "warning",
+      "node_id": null,
+      "edge_id": null,
+      "section": null,
+      "graph_view": null
+     },
+     {
+      "code": "W_POP_NEVER_LOADS",
+      "message": "Pop 'pop_main' link (vendor_alpha, prod_gift_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
+      "path": null,
+      "severity": "warning",
+      "node_id": null,
+      "edge_id": null,
+      "section": null,
+      "graph_view": null
+     },
+     {
+      "code": "W_NEED_UNSERVED",
+      "message": "Pop 'pop_main' spending need (domestic, grocery, in_person) matches no channel's served_needs; it is absorbed by MAL",
+      "path": null,
+      "severity": "warning",
+      "node_id": null,
+      "edge_id": null,
+      "section": null,
+      "graph_view": null
+     },
+     {
+      "code": "W_POP_NO_CHANNEL_LINKS",
+      "message": "Pop 'pop_main' has no channel_links entry with known: true; it will never spend",
+      "path": null,
+      "severity": "warning",
+      "node_id": null,
+      "edge_id": null,
+      "section": null,
+      "graph_view": null
+     }
+    ],
+    "schema_version": "v0",
+    "pipeline_schema_version": null,
+    "summary": {
+     "scenario_id": "prototype_vendor_pop_v1",
+     "config_version": "v0",
+     "vendor_count": 1,
+     "product_count": 3,
+     "pop_count": 1,
+     "region_count": 1,
+     "calendar_count": 1,
+     "pipeline_profile_count": 0,
+     "pipeline_profile_ids": []
+    }
+   },
+   "analysis": {
+    "valid": true,
+    "errors": [],
+    "warnings": [
+     {
+      "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
+      "message": "Vendor 'vendor_alpha' product 'prod_prepaid_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
+      "path": null,
+      "severity": "warning",
+      "node_id": null,
+      "edge_id": null,
+      "section": null,
+      "graph_view": null
+     },
+     {
+      "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
+      "message": "Vendor 'vendor_alpha' product 'prod_gift_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
+      "path": null,
+      "severity": "warning",
+      "node_id": null,
+      "edge_id": null,
+      "section": null,
+      "graph_view": null
+     },
+     {
+      "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
+      "message": "Vendor 'vendor_alpha' product 'prod_travel_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
+      "path": null,
+      "severity": "warning",
+      "node_id": null,
+      "edge_id": null,
+      "section": null,
+      "graph_view": null
+     },
+     {
+      "code": "W_POP_NEVER_LOADS",
+      "message": "Pop 'pop_main' link (vendor_alpha, prod_prepaid_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
+      "path": null,
+      "severity": "warning",
+      "node_id": null,
+      "edge_id": null,
+      "section": null,
+      "graph_view": null
+     },
+     {
+      "code": "W_POP_NEVER_LOADS",
+      "message": "Pop 'pop_main' link (vendor_alpha, prod_gift_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
+      "path": null,
+      "severity": "warning",
+      "node_id": null,
+      "edge_id": null,
+      "section": null,
+      "graph_view": null
+     },
+     {
+      "code": "W_NEED_UNSERVED",
+      "message": "Pop 'pop_main' spending need (domestic, grocery, in_person) matches no channel's served_needs; it is absorbed by MAL",
+      "path": null,
+      "severity": "warning",
+      "node_id": null,
+      "edge_id": null,
+      "section": null,
+      "graph_view": null
+     },
+     {
+      "code": "W_POP_NO_CHANNEL_LINKS",
+      "message": "Pop 'pop_main' has no channel_links entry with known: true; it will never spend",
+      "path": null,
+      "severity": "warning",
+      "node_id": null,
+      "edge_id": null,
+      "section": null,
+      "graph_view": null
+     }
+    ],
+    "graph": {
+     "nodes": [
+      {
+       "id": "calendar:cal_main",
+       "kind": "calendar",
+       "label": "cal_main",
+       "attrs": {
+        "weekend_profile": "sat_sun"
+       }
+      },
+      {
+       "id": "region:region_home",
+       "kind": "region",
+       "label": "region_home",
+       "attrs": {
+        "calendar_id": "cal_main"
+       }
+      },
+      {
+       "id": "vendor:vendor_alpha",
+       "kind": "vendor",
+       "label": "Vendor Alpha",
+       "attrs": {
+        "operational": true,
+        "region_id": "region_home"
+       }
+      },
+      {
+       "id": "product:vendor_alpha/prod_prepaid_alpha",
+       "kind": "product",
+       "label": "Alpha Prepaid Card",
+       "attrs": {
+        "product_class": "RetailPayment-Card-Prepaid",
+        "vendor_id": "vendor_alpha",
+        "pipeline_profile_id": null
+       }
+      },
+      {
+       "id": "product:vendor_alpha/prod_gift_alpha",
+       "kind": "product",
+       "label": "Alpha Gift Card",
+       "attrs": {
+        "product_class": "RetailPayment-Card-Prepaid",
+        "vendor_id": "vendor_alpha",
+        "pipeline_profile_id": null
+       }
+      },
+      {
+       "id": "product:vendor_alpha/prod_travel_alpha",
+       "kind": "product",
+       "label": "Alpha Travel Card",
+       "attrs": {
+        "product_class": "RetailPayment-Card-Prepaid",
+        "vendor_id": "vendor_alpha",
+        "pipeline_profile_id": null
+       }
+      },
+      {
+       "id": "pop:pop_main",
+       "kind": "pop",
+       "label": "Main Pop Segment",
+       "attrs": {
+        "pop_count": 10000,
+        "region_id": null
+       }
+      }
+     ],
+     "edges": [
+      {
+       "source": "region:region_home",
+       "target": "calendar:cal_main",
+       "kind": "uses_calendar",
+       "attrs": {}
+      },
+      {
+       "source": "vendor:vendor_alpha",
+       "target": "region:region_home",
+       "kind": "in_region",
+       "attrs": {}
+      },
+      {
+       "source": "vendor:vendor_alpha",
+       "target": "product:vendor_alpha/prod_prepaid_alpha",
+       "kind": "owns",
+       "attrs": {}
+      },
+      {
+       "source": "vendor:vendor_alpha",
+       "target": "product:vendor_alpha/prod_gift_alpha",
+       "kind": "owns",
+       "attrs": {}
+      },
+      {
+       "source": "vendor:vendor_alpha",
+       "target": "product:vendor_alpha/prod_travel_alpha",
+       "kind": "owns",
+       "attrs": {}
+      },
+      {
+       "source": "pop:pop_main",
+       "target": "product:vendor_alpha/prod_prepaid_alpha",
+       "kind": "linked_to",
+       "attrs": {
+        "known": true,
+        "onboarded_count": 0
+       }
+      },
+      {
+       "source": "pop:pop_main",
+       "target": "product:vendor_alpha/prod_gift_alpha",
+       "kind": "linked_to",
+       "attrs": {
+        "known": true,
+        "onboarded_count": 0
+       }
+      }
+     ]
+    },
+    "unresolved_refs": [],
+    "pipeline_views": [],
+    "pipeline_aggregate": {
+     "nodes": [],
+     "edges": [],
+     "summary": {
+      "profile_count": 0,
+      "node_count": 0,
+      "edge_count": 0,
+      "cross_pipeline_edge_count": 0,
+      "intent_count": 0,
+      "fee_count": 0,
+      "settlement_demand_count": 0,
+      "posting_count": 0,
+      "transfer_count": 0
+     },
+     "profiles": []
+    }
+   },
+   "diff": [
+    {
+     "path": "world.vendor_agents[vendor_merchants_row]",
+     "change": "removed",
+     "before": {
+      "vendor_id": "vendor_merchants_row",
+      "vendor_label": "Card-Accepting Merchants (RoTW)",
+      "operational": true,
+      "products": [
+       {
+        "product_id": "prod_card_acceptance",
+        "product_label": "Card Acceptance",
+        "product_class": "SinkChannelProduct",
+        "accepted_instrument_classes": [
+         "RetailPayment-Card-Prepaid"
+        ],
+        "message_pattern": "single_message",
+        "served_needs": [
+         {
+          "geography": "domestic",
+          "category": "grocery",
+          "presence": "in_person"
+         }
+        ],
+        "coding_table": {
+         "grocery": {
+          "mcc": "5411",
+          "threeds_rate": 0.0
+         },
+         "default": {
+          "mcc": "5999",
+          "threeds_rate": 0.2
+         }
+        }
+       }
+      ]
+     },
+     "after": null
+    },
+    {
+     "path": "world.pops[pop_main].channel_links[vendor_merchants_row/prod_card_acceptance]",
+     "change": "removed",
+     "before": {
+      "vendor_id": "vendor_merchants_row",
+      "product_id": "prod_card_acceptance",
+      "known": true,
+      "spend_share": 1.0
+     },
+     "after": null
+    }
+   ],
+   "graph_diff": {
+    "nodes_added": [],
+    "nodes_removed": [
+     "product:vendor_merchants_row/prod_card_acceptance",
+     "vendor:vendor_merchants_row"
+    ],
+    "nodes_changed": [],
+    "edges_added": [],
+    "edges_removed": [
+     "pop:pop_main->product:vendor_merchants_row/prod_card_acceptance:spends_at",
+     "vendor:vendor_merchants_row->product:vendor_merchants_row/prod_card_acceptance:owns"
+    ]
+   }
+  }
+ },
+ "channel_applied": {
+  "status": 200,
+  "body": {
+   "ok": true,
+   "session_id": "sess_be88202a0334",
+   "label": "delete-flow.yaml",
+   "origin": "ui",
+   "source": {
+    "kind": "yaml"
+   },
+   "draft_id": null,
+   "revision": 1,
+   "dirty": true,
+   "valid": true,
+   "exportable": true,
+   "export_blockers": [],
+   "undo_depth": 1,
+   "redo_depth": 0,
+   "undo_label": "delete_product",
+   "redo_label": null,
+   "document": {
+    "yaml_text": "config_version: v0\nscenario:\n  id: prototype_vendor_pop_v1\n  seed: 424242\n  market_id: market_local_v0\nsimulation:\n  tick_wall_clock_base_ms: 10000\n  debug_history_max_ticks: 30\n  debug_history_default_ticks: 7\n  intake_window_ms: 9500\n  agent_method_order:\n  - Onboard\n  - Transact\n  agent_iteration_policy: stable_sorted_ids\n  count_rounding_mode: half_up\n  amount_scale_dp: 2\n  amount_rounding_mode: half_up\nworld:\n  vendor_agents:\n  - vendor_id: vendor_alpha\n    vendor_label: Vendor Alpha\n    operational: true\n    products:\n    - product_id: prod_prepaid_alpha\n      product_label: Alpha Prepaid Card\n      product_class: RetailPayment-Card-Prepaid\n      onboarding_friction:\n        min: 0.05\n        max: 0.1\n      transaction_friction:\n        min: 0.02\n        max: 0.08\n    - product_id: prod_gift_alpha\n      product_label: Alpha Gift Card\n      product_class: RetailPayment-Card-Prepaid\n    - product_id: prod_travel_alpha\n      product_label: Alpha Travel Card\n      product_class: RetailPayment-Card-Prepaid\n    region_id: region_home\n  pops:\n  - pop_id: pop_main\n    pop_label: Main Pop Segment\n    pop_count: 10000\n    daily_onboard: 0.03\n    daily_active: 0.4\n    daily_transact_amount: 22.5\n    spending_needs:\n    - geography: domestic\n      category: grocery\n      presence: in_person\n      share: 1.0\n      avg_ticket: 18.75\n    own_funds:\n      opening_amount: 200.0\n      daily_income: 30.0\n    product_links:\n    - vendor_id: vendor_alpha\n      product_id: prod_prepaid_alpha\n      known: true\n      onboarded_count: 0\n    - vendor_id: vendor_alpha\n      product_id: prod_gift_alpha\n      known: true\n      onboarded_count: 0\n    channel_links: []\ncontrol_defaults:\n  accepting_onboard: true\n  accepting_transact: true\ncalendars:\n- calendar_id: cal_main\n  weekend_profile: sat_sun\nregions:\n- region_id: region_home\n  calendar_id: cal_main\n",
+    "parses": true,
+    "parsed": {
+     "config_version": "v0",
+     "scenario": {
+      "id": "prototype_vendor_pop_v1",
+      "seed": 424242,
+      "market_id": "market_local_v0"
+     },
+     "simulation": {
+      "tick_wall_clock_base_ms": 10000,
+      "debug_history_max_ticks": 30,
+      "debug_history_default_ticks": 7,
+      "intake_window_ms": 9500,
+      "agent_method_order": [
+       "Onboard",
+       "Transact"
+      ],
+      "agent_iteration_policy": "stable_sorted_ids",
+      "count_rounding_mode": "half_up",
+      "amount_scale_dp": 2,
+      "amount_rounding_mode": "half_up"
+     },
+     "world": {
+      "vendor_agents": [
+       {
+        "vendor_id": "vendor_alpha",
+        "vendor_label": "Vendor Alpha",
+        "operational": true,
+        "products": [
+         {
+          "product_id": "prod_prepaid_alpha",
+          "product_label": "Alpha Prepaid Card",
+          "product_class": "RetailPayment-Card-Prepaid",
+          "onboarding_friction": {
+           "min": 0.05,
+           "max": 0.1
+          },
+          "transaction_friction": {
+           "min": 0.02,
+           "max": 0.08
+          }
+         },
+         {
+          "product_id": "prod_gift_alpha",
+          "product_label": "Alpha Gift Card",
+          "product_class": "RetailPayment-Card-Prepaid"
+         },
+         {
+          "product_id": "prod_travel_alpha",
+          "product_label": "Alpha Travel Card",
+          "product_class": "RetailPayment-Card-Prepaid"
+         }
+        ],
+        "region_id": "region_home"
+       }
+      ],
+      "pops": [
+       {
+        "pop_id": "pop_main",
+        "pop_label": "Main Pop Segment",
+        "pop_count": 10000,
+        "daily_onboard": 0.03,
+        "daily_active": 0.4,
+        "daily_transact_amount": 22.5,
+        "spending_needs": [
+         {
+          "geography": "domestic",
+          "category": "grocery",
+          "presence": "in_person",
+          "share": 1.0,
+          "avg_ticket": 18.75
+         }
+        ],
+        "own_funds": {
+         "opening_amount": 200.0,
+         "daily_income": 30.0
+        },
+        "product_links": [
+         {
+          "vendor_id": "vendor_alpha",
+          "product_id": "prod_prepaid_alpha",
+          "known": true,
+          "onboarded_count": 0
+         },
+         {
+          "vendor_id": "vendor_alpha",
+          "product_id": "prod_gift_alpha",
+          "known": true,
+          "onboarded_count": 0
+         }
+        ],
+        "channel_links": []
+       }
+      ]
+     },
+     "control_defaults": {
+      "accepting_onboard": true,
+      "accepting_transact": true
+     },
+     "calendars": [
+      {
+       "calendar_id": "cal_main",
+       "weekend_profile": "sat_sun"
+      }
+     ],
+     "regions": [
+      {
+       "region_id": "region_home",
+       "calendar_id": "cal_main"
+      }
+     ]
+    }
+   },
+   "validation": {
+    "valid": true,
+    "errors": [],
+    "warnings": [
+     {
+      "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
+      "message": "Vendor 'vendor_alpha' product 'prod_prepaid_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
+      "path": null,
+      "severity": "warning",
+      "node_id": null,
+      "edge_id": null,
+      "section": null,
+      "graph_view": null
+     },
+     {
+      "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
+      "message": "Vendor 'vendor_alpha' product 'prod_gift_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
+      "path": null,
+      "severity": "warning",
+      "node_id": null,
+      "edge_id": null,
+      "section": null,
+      "graph_view": null
+     },
+     {
+      "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
+      "message": "Vendor 'vendor_alpha' product 'prod_travel_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
+      "path": null,
+      "severity": "warning",
+      "node_id": null,
+      "edge_id": null,
+      "section": null,
+      "graph_view": null
+     },
+     {
+      "code": "W_POP_NEVER_LOADS",
+      "message": "Pop 'pop_main' link (vendor_alpha, prod_prepaid_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
+      "path": null,
+      "severity": "warning",
+      "node_id": null,
+      "edge_id": null,
+      "section": null,
+      "graph_view": null
+     },
+     {
+      "code": "W_POP_NEVER_LOADS",
+      "message": "Pop 'pop_main' link (vendor_alpha, prod_gift_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
+      "path": null,
+      "severity": "warning",
+      "node_id": null,
+      "edge_id": null,
+      "section": null,
+      "graph_view": null
+     },
+     {
+      "code": "W_NEED_UNSERVED",
+      "message": "Pop 'pop_main' spending need (domestic, grocery, in_person) matches no channel's served_needs; it is absorbed by MAL",
+      "path": null,
+      "severity": "warning",
+      "node_id": null,
+      "edge_id": null,
+      "section": null,
+      "graph_view": null
+     },
+     {
+      "code": "W_POP_NO_CHANNEL_LINKS",
+      "message": "Pop 'pop_main' has no channel_links entry with known: true; it will never spend",
+      "path": null,
+      "severity": "warning",
+      "node_id": null,
+      "edge_id": null,
+      "section": null,
+      "graph_view": null
+     }
+    ],
+    "schema_version": "v0",
+    "pipeline_schema_version": null,
+    "summary": {
+     "scenario_id": "prototype_vendor_pop_v1",
+     "config_version": "v0",
+     "vendor_count": 1,
+     "product_count": 3,
+     "pop_count": 1,
+     "region_count": 1,
+     "calendar_count": 1,
+     "pipeline_profile_count": 0,
+     "pipeline_profile_ids": []
+    }
+   },
+   "analysis": {
+    "valid": true,
+    "errors": [],
+    "warnings": [
+     {
+      "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
+      "message": "Vendor 'vendor_alpha' product 'prod_prepaid_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
+      "path": null,
+      "severity": "warning",
+      "node_id": null,
+      "edge_id": null,
+      "section": null,
+      "graph_view": null
+     },
+     {
+      "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
+      "message": "Vendor 'vendor_alpha' product 'prod_gift_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
+      "path": null,
+      "severity": "warning",
+      "node_id": null,
+      "edge_id": null,
+      "section": null,
+      "graph_view": null
+     },
+     {
+      "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
+      "message": "Vendor 'vendor_alpha' product 'prod_travel_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
+      "path": null,
+      "severity": "warning",
+      "node_id": null,
+      "edge_id": null,
+      "section": null,
+      "graph_view": null
+     },
+     {
+      "code": "W_POP_NEVER_LOADS",
+      "message": "Pop 'pop_main' link (vendor_alpha, prod_prepaid_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
+      "path": null,
+      "severity": "warning",
+      "node_id": null,
+      "edge_id": null,
+      "section": null,
+      "graph_view": null
+     },
+     {
+      "code": "W_POP_NEVER_LOADS",
+      "message": "Pop 'pop_main' link (vendor_alpha, prod_gift_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
+      "path": null,
+      "severity": "warning",
+      "node_id": null,
+      "edge_id": null,
+      "section": null,
+      "graph_view": null
+     },
+     {
+      "code": "W_NEED_UNSERVED",
+      "message": "Pop 'pop_main' spending need (domestic, grocery, in_person) matches no channel's served_needs; it is absorbed by MAL",
+      "path": null,
+      "severity": "warning",
+      "node_id": null,
+      "edge_id": null,
+      "section": null,
+      "graph_view": null
+     },
+     {
+      "code": "W_POP_NO_CHANNEL_LINKS",
+      "message": "Pop 'pop_main' has no channel_links entry with known: true; it will never spend",
+      "path": null,
+      "severity": "warning",
+      "node_id": null,
+      "edge_id": null,
+      "section": null,
+      "graph_view": null
+     }
+    ],
+    "graph": {
+     "nodes": [
+      {
+       "id": "calendar:cal_main",
+       "kind": "calendar",
+       "label": "cal_main",
+       "attrs": {
+        "weekend_profile": "sat_sun"
+       }
+      },
+      {
+       "id": "region:region_home",
+       "kind": "region",
+       "label": "region_home",
+       "attrs": {
+        "calendar_id": "cal_main"
+       }
+      },
+      {
+       "id": "vendor:vendor_alpha",
+       "kind": "vendor",
+       "label": "Vendor Alpha",
+       "attrs": {
+        "operational": true,
+        "region_id": "region_home"
+       }
+      },
+      {
+       "id": "product:vendor_alpha/prod_prepaid_alpha",
+       "kind": "product",
+       "label": "Alpha Prepaid Card",
+       "attrs": {
+        "product_class": "RetailPayment-Card-Prepaid",
+        "vendor_id": "vendor_alpha",
+        "pipeline_profile_id": null
+       }
+      },
+      {
+       "id": "product:vendor_alpha/prod_gift_alpha",
+       "kind": "product",
+       "label": "Alpha Gift Card",
+       "attrs": {
+        "product_class": "RetailPayment-Card-Prepaid",
+        "vendor_id": "vendor_alpha",
+        "pipeline_profile_id": null
+       }
+      },
+      {
+       "id": "product:vendor_alpha/prod_travel_alpha",
+       "kind": "product",
+       "label": "Alpha Travel Card",
+       "attrs": {
+        "product_class": "RetailPayment-Card-Prepaid",
+        "vendor_id": "vendor_alpha",
+        "pipeline_profile_id": null
+       }
+      },
+      {
+       "id": "pop:pop_main",
+       "kind": "pop",
+       "label": "Main Pop Segment",
+       "attrs": {
+        "pop_count": 10000,
+        "region_id": null
+       }
+      }
+     ],
+     "edges": [
+      {
+       "source": "region:region_home",
+       "target": "calendar:cal_main",
+       "kind": "uses_calendar",
+       "attrs": {}
+      },
+      {
+       "source": "vendor:vendor_alpha",
+       "target": "region:region_home",
+       "kind": "in_region",
+       "attrs": {}
+      },
+      {
+       "source": "vendor:vendor_alpha",
+       "target": "product:vendor_alpha/prod_prepaid_alpha",
+       "kind": "owns",
+       "attrs": {}
+      },
+      {
+       "source": "vendor:vendor_alpha",
+       "target": "product:vendor_alpha/prod_gift_alpha",
+       "kind": "owns",
+       "attrs": {}
+      },
+      {
+       "source": "vendor:vendor_alpha",
+       "target": "product:vendor_alpha/prod_travel_alpha",
+       "kind": "owns",
+       "attrs": {}
+      },
+      {
+       "source": "pop:pop_main",
+       "target": "product:vendor_alpha/prod_prepaid_alpha",
+       "kind": "linked_to",
+       "attrs": {
+        "known": true,
+        "onboarded_count": 0
+       }
+      },
+      {
+       "source": "pop:pop_main",
+       "target": "product:vendor_alpha/prod_gift_alpha",
+       "kind": "linked_to",
+       "attrs": {
+        "known": true,
+        "onboarded_count": 0
+       }
+      }
+     ]
+    },
+    "unresolved_refs": [],
+    "pipeline_views": [],
+    "pipeline_aggregate": {
+     "nodes": [],
+     "edges": [],
+     "summary": {
+      "profile_count": 0,
+      "node_count": 0,
+      "edge_count": 0,
+      "cross_pipeline_edge_count": 0,
+      "intent_count": 0,
+      "fee_count": 0,
+      "settlement_demand_count": 0,
+      "posting_count": 0,
+      "transfer_count": 0
+     },
+     "profiles": []
+    }
+   },
+   "pending_previews": [],
+   "assistant": {
+    "connected": false
+   },
+   "applied_preview_id": "prev_c8b3e9139a72",
+   "applied_operations": [
+    {
+     "op": "delete_product",
+     "args": {
+      "product_id": "prod_card_acceptance",
+      "vendor_id": "vendor_merchants_row",
+      "on_reference": "cascade"
+     }
+    }
+   ]
+  }
+ },
+ "channel_undone": {
+  "status": 200,
+  "body": {
+   "ok": true,
+   "session_id": "sess_be88202a0334",
+   "label": "delete-flow.yaml",
+   "origin": "ui",
+   "source": {
+    "kind": "yaml"
+   },
+   "draft_id": null,
+   "revision": 2,
+   "dirty": false,
+   "valid": true,
+   "exportable": true,
+   "export_blockers": [],
+   "undo_depth": 0,
+   "redo_depth": 1,
+   "undo_label": null,
+   "redo_label": "delete_product",
+   "document": {
+    "yaml_text": "config_version: v0\nscenario:\n  id: prototype_vendor_pop_v1\n  seed: 424242\n  market_id: market_local_v0\nsimulation:\n  tick_wall_clock_base_ms: 10000\n  debug_history_max_ticks: 30\n  debug_history_default_ticks: 7\n  intake_window_ms: 9500\n  agent_method_order:\n  - Onboard\n  - Transact\n  agent_iteration_policy: stable_sorted_ids\n  count_rounding_mode: half_up\n  amount_scale_dp: 2\n  amount_rounding_mode: half_up\nworld:\n  vendor_agents:\n  - vendor_id: vendor_alpha\n    vendor_label: Vendor Alpha\n    operational: true\n    products:\n    - product_id: prod_prepaid_alpha\n      product_label: Alpha Prepaid Card\n      product_class: RetailPayment-Card-Prepaid\n      onboarding_friction:\n        min: 0.05\n        max: 0.1\n      transaction_friction:\n        min: 0.02\n        max: 0.08\n    - product_id: prod_gift_alpha\n      product_label: Alpha Gift Card\n      product_class: RetailPayment-Card-Prepaid\n    - product_id: prod_travel_alpha\n      product_label: Alpha Travel Card\n      product_class: RetailPayment-Card-Prepaid\n    region_id: region_home\n  - vendor_id: vendor_merchants_row\n    vendor_label: Card-Accepting Merchants (RoTW)\n    operational: true\n    products:\n    - product_id: prod_card_acceptance\n      product_label: Card Acceptance\n      product_class: SinkChannelProduct\n      accepted_instrument_classes:\n      - RetailPayment-Card-Prepaid\n      message_pattern: single_message\n      served_needs:\n      - geography: domestic\n        category: grocery\n        presence: in_person\n      coding_table:\n        grocery:\n          mcc: '5411'\n          threeds_rate: 0.0\n        default:\n          mcc: '5999'\n          threeds_rate: 0.2\n  pops:\n  - pop_id: pop_main\n    pop_label: Main Pop Segment\n    pop_count: 10000\n    daily_onboard: 0.03\n    daily_active: 0.4\n    daily_transact_amount: 22.5\n    spending_needs:\n    - geography: domestic\n      category: grocery\n      presence: in_person\n      share: 1.0\n      avg_ticket: 18.75\n    own_funds:\n      opening_amount: 200.0\n      daily_income: 30.0\n    product_links:\n    - vendor_id: vendor_alpha\n      product_id: prod_prepaid_alpha\n      known: true\n      onboarded_count: 0\n    - vendor_id: vendor_alpha\n      product_id: prod_gift_alpha\n      known: true\n      onboarded_count: 0\n    channel_links:\n    - vendor_id: vendor_merchants_row\n      product_id: prod_card_acceptance\n      known: true\n      spend_share: 1.0\ncontrol_defaults:\n  accepting_onboard: true\n  accepting_transact: true\ncalendars:\n- calendar_id: cal_main\n  weekend_profile: sat_sun\nregions:\n- region_id: region_home\n  calendar_id: cal_main\n",
+    "parses": true,
+    "parsed": {
+     "config_version": "v0",
+     "scenario": {
+      "id": "prototype_vendor_pop_v1",
+      "seed": 424242,
+      "market_id": "market_local_v0"
+     },
+     "simulation": {
+      "tick_wall_clock_base_ms": 10000,
+      "debug_history_max_ticks": 30,
+      "debug_history_default_ticks": 7,
+      "intake_window_ms": 9500,
+      "agent_method_order": [
+       "Onboard",
+       "Transact"
+      ],
+      "agent_iteration_policy": "stable_sorted_ids",
+      "count_rounding_mode": "half_up",
+      "amount_scale_dp": 2,
+      "amount_rounding_mode": "half_up"
+     },
+     "world": {
+      "vendor_agents": [
+       {
+        "vendor_id": "vendor_alpha",
+        "vendor_label": "Vendor Alpha",
+        "operational": true,
+        "products": [
+         {
+          "product_id": "prod_prepaid_alpha",
+          "product_label": "Alpha Prepaid Card",
+          "product_class": "RetailPayment-Card-Prepaid",
+          "onboarding_friction": {
+           "min": 0.05,
+           "max": 0.1
+          },
+          "transaction_friction": {
+           "min": 0.02,
+           "max": 0.08
+          }
+         },
+         {
+          "product_id": "prod_gift_alpha",
+          "product_label": "Alpha Gift Card",
+          "product_class": "RetailPayment-Card-Prepaid"
+         },
+         {
+          "product_id": "prod_travel_alpha",
+          "product_label": "Alpha Travel Card",
+          "product_class": "RetailPayment-Card-Prepaid"
+         }
+        ],
+        "region_id": "region_home"
+       },
+       {
+        "vendor_id": "vendor_merchants_row",
+        "vendor_label": "Card-Accepting Merchants (RoTW)",
+        "operational": true,
+        "products": [
+         {
+          "product_id": "prod_card_acceptance",
+          "product_label": "Card Acceptance",
+          "product_class": "SinkChannelProduct",
+          "accepted_instrument_classes": [
+           "RetailPayment-Card-Prepaid"
+          ],
+          "message_pattern": "single_message",
+          "served_needs": [
+           {
+            "geography": "domestic",
+            "category": "grocery",
+            "presence": "in_person"
+           }
+          ],
+          "coding_table": {
+           "grocery": {
+            "mcc": "5411",
+            "threeds_rate": 0.0
+           },
+           "default": {
+            "mcc": "5999",
+            "threeds_rate": 0.2
+           }
+          }
+         }
+        ]
+       }
+      ],
+      "pops": [
+       {
+        "pop_id": "pop_main",
+        "pop_label": "Main Pop Segment",
+        "pop_count": 10000,
+        "daily_onboard": 0.03,
+        "daily_active": 0.4,
+        "daily_transact_amount": 22.5,
+        "spending_needs": [
+         {
+          "geography": "domestic",
+          "category": "grocery",
+          "presence": "in_person",
+          "share": 1.0,
+          "avg_ticket": 18.75
+         }
+        ],
+        "own_funds": {
+         "opening_amount": 200.0,
+         "daily_income": 30.0
+        },
+        "product_links": [
+         {
+          "vendor_id": "vendor_alpha",
+          "product_id": "prod_prepaid_alpha",
+          "known": true,
+          "onboarded_count": 0
+         },
+         {
+          "vendor_id": "vendor_alpha",
+          "product_id": "prod_gift_alpha",
+          "known": true,
+          "onboarded_count": 0
+         }
+        ],
+        "channel_links": [
+         {
+          "vendor_id": "vendor_merchants_row",
+          "product_id": "prod_card_acceptance",
+          "known": true,
+          "spend_share": 1.0
+         }
+        ]
+       }
+      ]
+     },
+     "control_defaults": {
+      "accepting_onboard": true,
+      "accepting_transact": true
+     },
+     "calendars": [
+      {
+       "calendar_id": "cal_main",
+       "weekend_profile": "sat_sun"
+      }
+     ],
+     "regions": [
+      {
+       "region_id": "region_home",
+       "calendar_id": "cal_main"
+      }
+     ]
+    }
+   },
+   "validation": {
+    "valid": true,
+    "errors": [],
+    "warnings": [
+     {
+      "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
+      "message": "Vendor 'vendor_alpha' product 'prod_prepaid_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
+      "path": null,
+      "severity": "warning",
+      "node_id": null,
+      "edge_id": null,
+      "section": null,
+      "graph_view": null
+     },
+     {
+      "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
+      "message": "Vendor 'vendor_alpha' product 'prod_gift_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
+      "path": null,
+      "severity": "warning",
+      "node_id": null,
+      "edge_id": null,
+      "section": null,
+      "graph_view": null
+     },
+     {
+      "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
+      "message": "Vendor 'vendor_alpha' product 'prod_travel_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
+      "path": null,
+      "severity": "warning",
+      "node_id": null,
+      "edge_id": null,
+      "section": null,
+      "graph_view": null
+     },
+     {
+      "code": "W_POP_NEVER_LOADS",
+      "message": "Pop 'pop_main' link (vendor_alpha, prod_prepaid_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
+      "path": null,
+      "severity": "warning",
+      "node_id": null,
+      "edge_id": null,
+      "section": null,
+      "graph_view": null
+     },
+     {
+      "code": "W_POP_NEVER_LOADS",
+      "message": "Pop 'pop_main' link (vendor_alpha, prod_gift_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
+      "path": null,
+      "severity": "warning",
+      "node_id": null,
+      "edge_id": null,
+      "section": null,
+      "graph_view": null
+     },
+     {
+      "code": "W_SPEND_ROUTE_MISSES_INSTRUMENT",
+      "message": "Pop 'pop_main': the Spend route from channel (vendor_merchants_row, prod_card_acceptance) does not reach instrument (vendor_alpha, prod_prepaid_alpha); every Spend on that route is rejected at run time (INSTRUMENT_NOT_ON_ROUTE)",
+      "path": null,
+      "severity": "warning",
+      "node_id": null,
+      "edge_id": null,
+      "section": null,
+      "graph_view": null
+     },
+     {
+      "code": "W_SPEND_ROUTE_MISSES_INSTRUMENT",
+      "message": "Pop 'pop_main': the Spend route from channel (vendor_merchants_row, prod_card_acceptance) does not reach instrument (vendor_alpha, prod_gift_alpha); every Spend on that route is rejected at run time (INSTRUMENT_NOT_ON_ROUTE)",
+      "path": null,
+      "severity": "warning",
+      "node_id": null,
+      "edge_id": null,
+      "section": null,
+      "graph_view": null
+     }
+    ],
+    "schema_version": "v0",
+    "pipeline_schema_version": null,
+    "summary": {
+     "scenario_id": "prototype_vendor_pop_v1",
+     "config_version": "v0",
+     "vendor_count": 2,
+     "product_count": 4,
+     "pop_count": 1,
+     "region_count": 1,
+     "calendar_count": 1,
+     "pipeline_profile_count": 0,
+     "pipeline_profile_ids": []
+    }
+   },
+   "analysis": {
+    "valid": true,
+    "errors": [],
+    "warnings": [
+     {
+      "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
+      "message": "Vendor 'vendor_alpha' product 'prod_prepaid_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
+      "path": null,
+      "severity": "warning",
+      "node_id": null,
+      "edge_id": null,
+      "section": null,
+      "graph_view": null
+     },
+     {
+      "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
+      "message": "Vendor 'vendor_alpha' product 'prod_gift_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
+      "path": null,
+      "severity": "warning",
+      "node_id": null,
+      "edge_id": null,
+      "section": null,
+      "graph_view": null
+     },
+     {
+      "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
+      "message": "Vendor 'vendor_alpha' product 'prod_travel_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
+      "path": null,
+      "severity": "warning",
+      "node_id": null,
+      "edge_id": null,
+      "section": null,
+      "graph_view": null
+     },
+     {
+      "code": "W_POP_NEVER_LOADS",
+      "message": "Pop 'pop_main' link (vendor_alpha, prod_prepaid_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
+      "path": null,
+      "severity": "warning",
+      "node_id": null,
+      "edge_id": null,
+      "section": null,
+      "graph_view": null
+     },
+     {
+      "code": "W_POP_NEVER_LOADS",
+      "message": "Pop 'pop_main' link (vendor_alpha, prod_gift_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
+      "path": null,
+      "severity": "warning",
+      "node_id": null,
+      "edge_id": null,
+      "section": null,
+      "graph_view": null
+     },
+     {
+      "code": "W_SPEND_ROUTE_MISSES_INSTRUMENT",
+      "message": "Pop 'pop_main': the Spend route from channel (vendor_merchants_row, prod_card_acceptance) does not reach instrument (vendor_alpha, prod_prepaid_alpha); every Spend on that route is rejected at run time (INSTRUMENT_NOT_ON_ROUTE)",
+      "path": null,
+      "severity": "warning",
+      "node_id": null,
+      "edge_id": null,
+      "section": null,
+      "graph_view": null
+     },
+     {
+      "code": "W_SPEND_ROUTE_MISSES_INSTRUMENT",
+      "message": "Pop 'pop_main': the Spend route from channel (vendor_merchants_row, prod_card_acceptance) does not reach instrument (vendor_alpha, prod_gift_alpha); every Spend on that route is rejected at run time (INSTRUMENT_NOT_ON_ROUTE)",
+      "path": null,
+      "severity": "warning",
+      "node_id": null,
+      "edge_id": null,
+      "section": null,
+      "graph_view": null
+     }
+    ],
+    "graph": {
+     "nodes": [
+      {
+       "id": "calendar:cal_main",
+       "kind": "calendar",
+       "label": "cal_main",
+       "attrs": {
+        "weekend_profile": "sat_sun"
+       }
+      },
+      {
+       "id": "region:region_home",
+       "kind": "region",
+       "label": "region_home",
+       "attrs": {
+        "calendar_id": "cal_main"
+       }
+      },
+      {
+       "id": "vendor:vendor_alpha",
+       "kind": "vendor",
+       "label": "Vendor Alpha",
+       "attrs": {
+        "operational": true,
+        "region_id": "region_home"
+       }
+      },
+      {
+       "id": "product:vendor_alpha/prod_prepaid_alpha",
+       "kind": "product",
+       "label": "Alpha Prepaid Card",
+       "attrs": {
+        "product_class": "RetailPayment-Card-Prepaid",
+        "vendor_id": "vendor_alpha",
+        "pipeline_profile_id": null
+       }
+      },
+      {
+       "id": "product:vendor_alpha/prod_gift_alpha",
+       "kind": "product",
+       "label": "Alpha Gift Card",
+       "attrs": {
+        "product_class": "RetailPayment-Card-Prepaid",
+        "vendor_id": "vendor_alpha",
+        "pipeline_profile_id": null
+       }
+      },
+      {
+       "id": "product:vendor_alpha/prod_travel_alpha",
+       "kind": "product",
+       "label": "Alpha Travel Card",
+       "attrs": {
+        "product_class": "RetailPayment-Card-Prepaid",
+        "vendor_id": "vendor_alpha",
+        "pipeline_profile_id": null
+       }
+      },
+      {
+       "id": "vendor:vendor_merchants_row",
+       "kind": "vendor",
+       "label": "Card-Accepting Merchants (RoTW)",
+       "attrs": {
+        "operational": true,
+        "region_id": null
+       }
+      },
+      {
+       "id": "product:vendor_merchants_row/prod_card_acceptance",
+       "kind": "product",
+       "label": "Card Acceptance",
+       "attrs": {
+        "product_class": "SinkChannelProduct",
+        "vendor_id": "vendor_merchants_row",
+        "pipeline_profile_id": null
+       }
+      },
+      {
+       "id": "pop:pop_main",
+       "kind": "pop",
+       "label": "Main Pop Segment",
+       "attrs": {
+        "pop_count": 10000,
+        "region_id": null
+       }
+      }
+     ],
+     "edges": [
+      {
+       "source": "region:region_home",
+       "target": "calendar:cal_main",
+       "kind": "uses_calendar",
+       "attrs": {}
+      },
+      {
+       "source": "vendor:vendor_alpha",
+       "target": "region:region_home",
+       "kind": "in_region",
+       "attrs": {}
+      },
+      {
+       "source": "vendor:vendor_alpha",
+       "target": "product:vendor_alpha/prod_prepaid_alpha",
+       "kind": "owns",
+       "attrs": {}
+      },
+      {
+       "source": "vendor:vendor_alpha",
+       "target": "product:vendor_alpha/prod_gift_alpha",
+       "kind": "owns",
+       "attrs": {}
+      },
+      {
+       "source": "vendor:vendor_alpha",
+       "target": "product:vendor_alpha/prod_travel_alpha",
+       "kind": "owns",
+       "attrs": {}
+      },
+      {
+       "source": "vendor:vendor_merchants_row",
+       "target": "product:vendor_merchants_row/prod_card_acceptance",
+       "kind": "owns",
+       "attrs": {}
+      },
+      {
+       "source": "pop:pop_main",
+       "target": "product:vendor_alpha/prod_prepaid_alpha",
+       "kind": "linked_to",
+       "attrs": {
+        "known": true,
+        "onboarded_count": 0
+       }
+      },
+      {
+       "source": "pop:pop_main",
+       "target": "product:vendor_alpha/prod_gift_alpha",
+       "kind": "linked_to",
+       "attrs": {
+        "known": true,
+        "onboarded_count": 0
+       }
+      },
+      {
+       "source": "pop:pop_main",
+       "target": "product:vendor_merchants_row/prod_card_acceptance",
+       "kind": "spends_at",
+       "attrs": {
+        "known": true,
+        "spend_share": 1.0
+       }
+      }
+     ]
+    },
+    "unresolved_refs": [],
+    "pipeline_views": [],
+    "pipeline_aggregate": {
+     "nodes": [],
+     "edges": [],
+     "summary": {
+      "profile_count": 0,
+      "node_count": 0,
+      "edge_count": 0,
+      "cross_pipeline_edge_count": 0,
+      "intent_count": 0,
+      "fee_count": 0,
+      "settlement_demand_count": 0,
+      "posting_count": 0,
+      "transfer_count": 0
+     },
+     "profiles": []
+    }
+   },
+   "pending_previews": [],
+   "assistant": {
+    "connected": false
+   }
+  }
+ },
  "open_broken": {
   "status": 200,
   "body": {
    "ok": true,
-   "session_id": "sess_a3e51f6fef46",
+   "session_id": "sess_48d791f826da",
    "label": "broken-link.yaml",
    "origin": "ui",
    "source": {
@@ -6461,6 +9409,7 @@
    "dirty": false,
    "valid": false,
    "exportable": false,
+   "export_blockers": [],
    "undo_depth": 0,
    "redo_depth": 0,
    "undo_label": null,

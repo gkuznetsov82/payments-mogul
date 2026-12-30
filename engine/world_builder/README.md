@@ -23,9 +23,42 @@ The UI is at `http://127.0.0.1:8090/`. The same process serves the viewer endpoi
 
 The directory is outside the repository. When the process stops with unsaved changes, each such draft is written there as an autosave draft.
 
+## Editing
+
+A change is a batch of named operations. **Preview** applies the batch to a copy and shows the difference, the loader's diagnostics, and the money facts the batch names. **Confirm** makes it the draft. **Undo** and **Redo** walk the applied batches.
+
+### Forms
+
+Operation and kit forms are generated from the operation catalog, at every depth: an object is a group of fields, a list is a set of rows, a map is a set of key and value rows. An argument that names an existing vendor, product, Pop, profile, role, intent, fee, demand, container or ledger is a picker of the entries of the draft. Required fields and required money facts are marked before submit. A raw JSON input remains only for `fees[].filter`.
+
+### What a preview reports
+
+Besides the diff and the diagnostics, a preview carries two editor findings. Neither is a validation code, and neither blocks Confirm or Export.
+
+- **Route mismatches** (`route_mismatches`). A purchase or a refund reaches an instrument under an intent id its issuer profile does not post on. Each entry names the channel, the instrument, the message, the id that arrives, the ids the profile posts on, and the consequence: the purchase does not lower the balance, or the refund does not raise it. The page shows them as warnings above the diff.
+- **Companion fixes** (`companion_fixes`). The batch leaves a hard error that a known list of operations repairs. Two cases are offered: a second product added to a vendor that fee or settlement contracts name without a product (`E_INVOICE_PARTY_PRODUCT_MISSING`), and a load debtor out of step with whether any Pop is banked (`E_POP_SETTLEMENT_INVALID`). The editor never applies a fix unasked. The author adds its operations to the batch and previews again.
+
+### Kits
+
+A kit is a named batch of primitive operations. The preview shows the expanded batch.
+
+- A kit reads an omitted purchase, refund or authorization intent id from the routes and issuer profiles the document already has, and the preview says where it was read. When the document gives several candidates, the preview is refused with `missing_argument` and lists them; the form offers them. An id the author gives is always used.
+- `kit_prepaid_issuer` also binds the roles existing routes read through `ctx.instrument.<role>`. `instrument_roles` names a selector where the document gives several. The kit declares the `Onboard` intent, so an onboarding fee can be attached.
+- `kit_four_party_card_path` settles purchases and refunds at the scheme: a purchase demand from the instrument to the scheme, the reverse refund demand, and one settlement container on the scheme. `scheme.settlement_opening_amount` is a required money fact; `0` is allowed. `kit_channel` and `kit_path_sink` used alone author no settlement.
+- A kit that opens or pays money names the profile and field, the holder, the opening amount, the payment source, and the runtime resolution. An omitted fact is refused by name.
+
+### Delete
+
+A delete takes `on_reference`: `refuse` (default), `rebind`, `remove_dependents`, or `cascade`. A refusal lists the remaining references and the paths that can be used. For each path that cannot, it gives the reason, and the dialog shows that path disabled.
+
+- **Last product of a vendor.** `cascade` also deletes the vendor and lists it. The other paths are refused unless the same batch adds another product to the vendor or deletes the vendor.
+- **`delete_pop`** does not offer `rebind`. `remove_dependents` removes the Pop's opening claim row.
+
 ## Design assistant
 
 The in-app assistant calls an OpenAI-compatible endpoint with a key the user types. The key is held in process memory only and is dropped on Disconnect, when the session closes, and when the process ends. If the endpoint repeats the key in a reply, a tool call or an error, World Builder shows `[redacted]` in its place. A key shorter than 8 characters is treated as a placeholder for an endpoint that needs no key, and is not masked in replies. The assistant status says which case holds in `key_scrubbed`.
+
+The assistant proposes previews. It cannot confirm, undo or export; the user does those in the page. It tells the user about route mismatches and companion fixes in a preview. It leaves a kit's intent ids out unless the user named them, and asks the user to choose when a kit lists candidates.
 
 ## MCP server
 
@@ -72,6 +105,7 @@ python -m engine.world_builder.mcp --with-ui [--port 8090]
 - `open_session` with no source attaches to the draft the UI has open.
 - If the UI has no draft open, the session the host opens becomes the draft the UI shows.
 - A preview the host creates is listed in that session. The user confirms it in the UI.
+- A change made in the page moves the session's revision, so a host's `undo_last` for the revision it read is refused.
 
 Without `--with-ui` the MCP process has its own sessions. It is not attached to a World Builder started separately. `open_session` says which case applies. Move a draft between two processes with `save_draft` and Reopen draft.
 
@@ -87,14 +121,18 @@ Without `--with-ui` the MCP process has its own sessions. It is not attached to 
 | `explain_diagnostic` | nothing | `session_id`, `code` |
 | `preview_operations` | nothing | `session_id`, `operations` (a list of `{op, args}`) |
 | `apply_preview` | the draft, after confirm | `session_id`, `preview_id`, `confirm` or `confirm_token` |
+| `undo_last` | the draft, after confirm | `session_id`, `revision`, `confirm` |
 | `save_draft` | a local draft file | `session_id`, optional `label` |
 | `list_drafts` | nothing | none |
+| `export_world` | nothing | `session_id` |
 
-Every result is JSON. It includes `session_id`, and a preview includes `preview_id`. A refusal has `isError: true`, a `reason`, and a `message`.
+These are the twelve editor tools. Every result is JSON. It includes `session_id`, and a preview includes `preview_id`. A refusal has `isError: true`, a `reason`, and a `message`.
 
 `list_operations` with only `session_id` returns an index of names and argument names. Give `group` or `names` for the argument schemas. The whole catalog is the resource `payments-mogul://operations`.
 
-No tool writes YAML. The fee-document tools of chapter `99` are not in this delivery.
+`preview_operations` returns the diff, the diagnostics, the money facts, and the `route_mismatches` and `companion_fixes` of the preview in full. The model tells the user about both. To accept a fix, it previews the same batch again with the fix's operations added.
+
+No tool takes YAML as an edit, and no tool writes a world file. The fee-document tools of chapter `99` are not in this delivery.
 
 ### Confirmation
 
@@ -106,6 +144,19 @@ A change is always a preview first. `preview_operations` does not change the dra
 - `confirm_token` is the token the editor UI issued for that preview.
 
 Any other value is refused with reason `confirmation_required`. A stale preview is refused; preview again.
+
+### Undo
+
+`undo_last` reverses the last applied batch, as Undo in the page does. It is refused unless both of these hold:
+
+- `confirm` is the boolean `true`. The model sets it only after the user confirmed the undo. Otherwise the reason is `confirmation_required`.
+- `revision` is the session's current revision. `open_session`, `apply_preview`, `list_diagnostics` and `undo_last` return it. Otherwise the reason is `stale_revision`, so a repeated call, or a change made in the page, cannot undo the wrong batch.
+
+With no applied batch the reason is `nothing_to_undo`. The result has the new `revision` and `undone.operations`, the calls of the batch that was undone. Redo is in the page; there is no redo tool.
+
+### Export
+
+`export_world` returns the normalized YAML as `yaml_text`, under the same gate as **Export** in the page: only when the diagnostics have no hard error. A refusal has reason `export_refused` and lists the blocking errors in `errors`. The tool writes no file and does not change the draft; an export is not a save.
 
 ### Resources
 
@@ -119,7 +170,7 @@ Any other value is refused with reason `confirmation_required`. A stale preview 
 
 | Prompt | Purpose |
 |---|---|
-| `design_world` | Start from the brief, read the summary, propose operations, wait for confirm |
+| `design_world` | Start from the brief, read the summary, propose operations, report route mismatches and companion fixes, wait for confirm |
 | `add_party` | Create one kit party and name any missing money facts. Argument: `kind` |
 | `fee_from_document` | The local fee-document workflow of chapter `99`. Its tools arrive with a later delivery |
 

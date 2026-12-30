@@ -85,7 +85,8 @@ out = {
         "entry is {status, body} exactly as the service answered; `catalog` keeps a subset "
         "of the operations. The world is configs/prototype_v0.yaml with two more products on "
         "the issuer, a Pop link to one of them, a calendar, a region and the issuer in that "
-        "region. Regenerate with capture_delete_flow.py rather than edit by hand."
+        "region. The merchants vendor keeps its one product, the channel the Pop links to. "
+        "Regenerate with capture_delete_flow.py rather than edit by hand."
     ),
 }
 
@@ -151,6 +152,23 @@ pv = preview(sid, [with_args(DELETE_CALENDAR, on_reference="cascade")])
 out["calendar_cascade"] = pv
 out["calendar_applied"] = apply(sid, pv)
 out["calendar_undone"] = ok(call("POST", f"/session/{sid}/undo"))
+close(sid)
+
+# ------- family 3: delete_product of a vendor's last product, cascade (criterion 28)
+# The merchants vendor owns one product, and the Pop's channel link names it.
+state, sid = fresh("delete-flow.yaml")
+out["open_channel"] = state
+DELETE_CHANNEL = {"op": "delete_product",
+                  "args": {"product_id": "prod_card_acceptance", "vendor_id": "vendor_merchants_row"}}
+refused = preview(sid, [DELETE_CHANNEL], 422)
+details = refused["body"]["refusal"]["details"]
+assert details["choices"] == ["cancel", "cascade"], details
+assert details["also_deletes"] == [{"kind": "vendor", "vendor_id": "vendor_merchants_row"}], details
+out["channel_refused"] = refused
+pv = preview(sid, [with_args(DELETE_CHANNEL, on_reference="cascade")])
+out["channel_cascade"] = pv
+out["channel_applied"] = apply(sid, pv)
+out["channel_undone"] = ok(call("POST", f"/session/{sid}/undo"))
 close(sid)
 
 # -------------------- a draft whose diagnostics name a node and a path

@@ -19,7 +19,12 @@ ask for one entity in full (`get_entity`), for the full argument schema of
 named operations (`describe_operations`), and it proposes a batch with
 `preview_operations`, which is `EditorSession.preview` with origin
 `assistant`. It has no apply tool: confirming a preview is the user's action
-in World Builder, through the ordinary `POST /session/{id}/apply`.
+in World Builder, through the ordinary `POST /session/{id}/apply`. It has no
+undo tool and no export tool either (ADR-0012 decision 30 gives those to the
+MCP server only): the user undoes and exports in World Builder.
+
+What the model reads of a preview carries the preview's route mismatches and
+companion fixes in full, so it can tell the user (spec 97 §Assistant rules).
 
 The key: held by the adapter in process memory only. It is not in a response
 body, a log record, an exception message, `repr()`, the world document, an
@@ -113,6 +118,21 @@ describe_operations for the full argument schema of the operations you intend to
 operation the catalog does not name is rejected.
 7. When a batch is refused, the refusal names the operation and the reason. Correct the batch, \
 or ask the user for what is missing. Do not work around a refusal.
+8. Tell the user about every route mismatch and every companion fix a preview reports. A route \
+mismatch names a channel, an instrument and a message: on that route a purchase does not lower \
+the balance, or a refund does not raise it. It is not a validation error and the preview can \
+still be confirmed, so say it plainly. A companion fix names the validation code it repairs and \
+the operations that repair it. No fix is applied unasked: when the user accepts one, call \
+preview_operations again with the same batch plus the fix's operations.
+9. Leave a kit's purchase, refund and authorization intent ids out of a proposal unless the \
+user named them or the kit asked for a choice. The kit reads them from the routes and issuer \
+profiles the world already has, and the preview says where each was read. The same holds for \
+the roles a prepaid issuer binds for existing routes.
+10. When a kit refusal lists candidates for an argument, show the candidates to the user and \
+ask which one to use. Do not choose one yourself. Propose the kit again with the user's choice.
+11. You have no tool that undoes a batch and none that exports the world. The brief names \
+undo_last and export_world: those belong to the MCP server, not to you. The user undoes, redoes \
+and exports in World Builder; export works only when the diagnostics have no hard error.
 """
 
 
@@ -175,7 +195,7 @@ def system_message(session: EditorSession) -> dict[str, Any]:
 
 def tool_definitions() -> list[dict[str, Any]]:
     """The tools offered to the model, in OpenAI function-calling form. There
-    is no apply tool."""
+    is no apply tool, no undo tool and no export tool."""
     kind: dict[str, Any] = {"type": "string", "description": "The kind of entity."}
     if summary_mod.ENTITY_KINDS:
         kind["enum"] = list(summary_mod.ENTITY_KINDS)
@@ -212,8 +232,10 @@ def tool_definitions() -> list[dict[str, Any]]:
             "preview_operations",
             "Propose one batch of operations. The batch is applied to a copy of the draft and "
             "validated by the loader; the draft itself is unchanged. The result is a preview the "
-            "user confirms in World Builder. A batch is atomic: one operation that cannot be "
-            "applied refuses the whole batch and names the reason.",
+            "user confirms in World Builder. The result lists route_mismatches and "
+            "companion_fixes; tell the user about both. A batch is atomic: one operation that "
+            "cannot be applied refuses the whole batch and names the reason; a kit that needs a "
+            "choice lists the candidates.",
             {"operations": {
                 "type": "array",
                 "description": "The batch, in order.",
@@ -245,6 +267,19 @@ def _compact_preview(body: dict[str, Any]) -> dict[str, Any]:
     """What the model reads of a preview. The user reads the whole body."""
     validation = body.get("validation") or {}
     diff = [r for r in body.get("diff") or [] if isinstance(r, dict)]
+    route_mismatches = body.get("route_mismatches")
+    route_mismatches = list(route_mismatches) if isinstance(route_mismatches, list) else []
+    fixes = body.get("companion_fixes")
+    fixes = list(fixes) if isinstance(fixes, list) else []
+    next_step = "The preview waits for the user to confirm it in World Builder."
+    if route_mismatches:
+        next_step += (f" route_mismatches is not empty ({len(route_mismatches)}): tell the user each "
+                      "route mismatch. The preview can be confirmed, and on those routes the "
+                      "balance does not move.")
+    if fixes:
+        next_step += (f" companion_fixes is not empty ({len(fixes)}): tell the user each companion "
+                      "fix. When they accept one, preview the same batch again with its "
+                      "operations added.")
     return {
         "ok": True,
         "preview_id": body.get("preview_id"),
@@ -263,7 +298,11 @@ def _compact_preview(body: dict[str, Any]) -> dict[str, Any]:
         "removed": body.get("removed") or [],
         "rebound": body.get("rebound") or [],
         "notes": [n.get("message") for n in body.get("notes") or [] if isinstance(n, dict)],
-        "next": "The preview waits for the user to confirm it in World Builder.",
+        # Editor findings on the document the batch leaves, in full: the
+        # model tells the user about each one.
+        "route_mismatches": route_mismatches,
+        "companion_fixes": fixes,
+        "next": next_step,
     }
 
 

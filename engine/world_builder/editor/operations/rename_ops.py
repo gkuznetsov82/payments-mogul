@@ -30,7 +30,7 @@ from typing import Any, Optional
 from engine.world_builder.editor import document as d
 from engine.world_builder.editor import references as refs
 from engine.world_builder.editor.errors import OperationError
-from engine.world_builder.editor.registry import STRING, OpContext, described, operation
+from engine.world_builder.editor.registry import OpContext, new_id, operation, ref
 
 
 def _require_change(op: str, old: Any, new: str, argument: str) -> None:
@@ -85,9 +85,9 @@ def _rewrite(ctx: OpContext, entity: refs.Entity, new_key: dict[str, Any], shown
         "selector agent_id and every Pop custodian_product.vendor_id that named it."
     ),
     params={
-        "vendor_id": described(STRING, "Current vendor_id"),
-        "new_vendor_id": described(
-            STRING, "New vendor_id; unused by any vendor and different from world.mal.mal_id"),
+        "vendor_id": ref("vendor", "Current vendor_id"),
+        "new_vendor_id": new_id(
+            "vendor", "New vendor_id; unused by any vendor and different from world.mal.mal_id"),
     },
     required=("vendor_id", "new_vendor_id"),
     codes=(
@@ -113,9 +113,9 @@ def rename_vendor(ctx: OpContext, args: dict[str, Any]) -> None:
         "is that product."
     ),
     params={
-        "product_id": described(STRING, "Current product_id"),
-        "vendor_id": described(STRING, "vendor_id that owns it; narrows the lookup"),
-        "new_product_id": described(STRING, "New product_id; unused by any product of the document"),
+        "product_id": ref("product", "Current product_id", vendor="vendor_id"),
+        "vendor_id": ref("vendor", "vendor_id that owns it; narrows the lookup", of="product_id"),
+        "new_product_id": new_id("product", "New product_id; unused by any product of the document"),
     },
     required=("product_id", "new_product_id"),
     codes=(
@@ -139,8 +139,8 @@ def rename_product(ctx: OpContext, args: dict[str, Any]) -> None:
     group="rename",
     summary="Change a pop_id and rewrite every custodian opening row whose holder is that Pop.",
     params={
-        "pop_id": described(STRING, "Current pop_id"),
-        "new_pop_id": described(STRING, "New pop_id; unused by any Pop of the document"),
+        "pop_id": ref("pop", "Current pop_id"),
+        "new_pop_id": new_id("pop", "New pop_id; unused by any Pop of the document"),
     },
     required=("pop_id", "new_pop_id"),
     codes=("E_CLAIM_REF_INVALID", "E_POP_CLAIM_OPENING_INVALID"),
@@ -156,7 +156,9 @@ def rename_pop(ctx: OpContext, args: dict[str, Any]) -> None:
 # ------------------------------------------------------------------- pipeline
 
 
-_PROFILE_ID = described(STRING, "pipeline_profile_id of the profile that holds the entity")
+_PROFILE_ID = ref("profile", "pipeline_profile_id of the profile that holds the entity")
+# The renamed entity is one of that profile.
+_IN_PROFILE = {"profile": "pipeline_profile_id"}
 
 
 @operation(
@@ -164,9 +166,9 @@ _PROFILE_ID = described(STRING, "pipeline_profile_id of the profile that holds t
     group="rename",
     summary="Change a pipeline_profile_id and rewrite every product pipeline_profile_id that bound it.",
     params={
-        "pipeline_profile_id": described(STRING, "Current pipeline_profile_id"),
-        "new_pipeline_profile_id": described(
-            STRING, "New pipeline_profile_id; unused by any profile of the document"),
+        "pipeline_profile_id": ref("profile", "Current pipeline_profile_id"),
+        "new_pipeline_profile_id": new_id(
+            "profile", "New pipeline_profile_id; unused by any profile of the document"),
     },
     required=("pipeline_profile_id", "new_pipeline_profile_id"),
     codes=("E_PIPELINE_PROFILE_NOT_FOUND", "E_PIPELINE_PROFILE_DUPLICATE"),
@@ -208,9 +210,9 @@ def _note_triggers_left_alone(ctx: OpContext, op: str, entity: refs.Entity, noun
     ),
     params={
         "pipeline_profile_id": _PROFILE_ID,
-        "fee_id": described(STRING, "Current fee_id"),
-        "new_fee_id": described(
-            STRING,
+        "fee_id": ref("fee", "Current fee_id", **_IN_PROFILE),
+        "new_fee_id": new_id(
+            "fee",
             "New fee_id; not a fee_id, settlement_demand_id or penalty_fee_id of the profile, and "
             "not an intent_id or outgoing_intent_id of any profile"),
     },
@@ -239,9 +241,9 @@ def rename_fee(ctx: OpContext, args: dict[str, Any]) -> None:
     ),
     params={
         "pipeline_profile_id": _PROFILE_ID,
-        "settlement_demand_id": described(STRING, "Current settlement_demand_id"),
-        "new_settlement_demand_id": described(
-            STRING,
+        "settlement_demand_id": ref("demand", "Current settlement_demand_id", **_IN_PROFILE),
+        "new_settlement_demand_id": new_id(
+            "demand",
             "New settlement_demand_id; not a fee_id, settlement_demand_id or penalty_fee_id of "
             "the profile, and not an intent_id or outgoing_intent_id of any profile"),
     },
@@ -268,8 +270,8 @@ def rename_demand(ctx: OpContext, args: dict[str, Any]) -> None:
     ),
     params={
         "pipeline_profile_id": _PROFILE_ID,
-        "ledger_ref": described(STRING, "Current ledger_ref"),
-        "new_ledger_ref": described(STRING, "New ledger_ref; unused by any ledger of the profile"),
+        "ledger_ref": ref("ledger", "Current ledger_ref", **_IN_PROFILE),
+        "new_ledger_ref": new_id("ledger", "New ledger_ref; unused by any ledger of the profile"),
     },
     required=("pipeline_profile_id", "ledger_ref", "new_ledger_ref"),
     codes=("E_LEDGER_REF_NOT_FOUND",),
@@ -294,8 +296,9 @@ def rename_ledger(ctx: OpContext, args: dict[str, Any]) -> None:
     ),
     params={
         "pipeline_profile_id": _PROFILE_ID,
-        "container_ref": described(STRING, "Current container_ref"),
-        "new_container_ref": described(STRING, "New container_ref; unused by any container of the profile"),
+        "container_ref": ref("container", "Current container_ref", **_IN_PROFILE),
+        "new_container_ref": new_id(
+            "container", "New container_ref; unused by any container of the profile"),
     },
     required=("pipeline_profile_id", "container_ref", "new_container_ref"),
     codes=("E_CONTAINER_REF_NOT_FOUND", "E_BALANCE_CONTAINER_INVALID"),

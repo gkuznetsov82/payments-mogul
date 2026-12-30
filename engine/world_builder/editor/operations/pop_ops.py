@@ -48,6 +48,7 @@ from engine.config.models import (
     CUSTOMER_FUNDS_CASH_CONTAINER_REF,
     DEFAULT_POP_CLAIM_REF,
     FUNDING_RAIL_ROLE,
+    INSTRUMENT_PRODUCT_CLASSES,
     LOAD_PAYER_ROLE,
     NEED_GEOGRAPHIES,
     NEED_PRESENCES,
@@ -57,7 +58,8 @@ from engine.config.models import (
 from engine.world_builder.editor import document as d
 from engine.world_builder.editor.errors import OperationError
 from engine.world_builder.editor.registry import (
-    BOOLEAN, INTEGER, MONEY, NUMBER, STRING, FinalIds, OpContext, array_of, described, enum, operation,
+    BOOLEAN, INTEGER, MONEY, NUMBER, STRING, FinalIds, OpContext, array_of, described, enum,
+    new_id, operation, ref,
 )
 
 #: The class a channel link must point at (spec 50 `E_CHANNEL_LINK_CLASS_INVALID`).
@@ -72,13 +74,17 @@ _CHANNEL_SUM_TOLERANCE = 1e-9
 
 # --------------------------------------------------------------------- schemas
 
-_POP_ID = described(STRING, "world.pops[].pop_id of the Pop to change")
+_POP_ID = ref("pop", "world.pops[].pop_id of the Pop to change")
 
 _CUSTODIAN_REF = {
     "type": "object",
     "properties": {
-        "vendor_id": described(STRING, "vendor that owns the custodian product (optional: narrows product_id)"),
-        "product_id": described(STRING, "product_id of a CustodianProduct"),
+        "vendor_id": ref(
+            "vendor", "vendor that owns the custodian product (optional: narrows product_id)",
+            of="product_id"),
+        "product_id": ref(
+            "product", "product_id of a CustodianProduct",
+            classes=(CUSTODIAN_PRODUCT_CLASS,), vendor="vendor_id"),
     },
     "required": ["product_id"],
     "additionalProperties": False,
@@ -88,9 +94,9 @@ _CASH_SHARE = described(
     NUMBER,
     "own_funds.cash_share in [0, 1]: the share of the opening amount and of income held as cash. "
     "Required with a custodian; 1 when no custodian is bound")
-_CLAIM_REF = described(
-    STRING, f"own_funds.claim_ref: the Pop's reference for its claim at the custodian "
-            f"(default '{DEFAULT_POP_CLAIM_REF}')")
+_CLAIM_REF = new_id(
+    "claim", f"own_funds.claim_ref: the Pop's reference for its claim at the custodian "
+             f"(default '{DEFAULT_POP_CLAIM_REF}')")
 
 _OWN_FUNDS_FIELDS = ("opening_amount", "daily_income", "custodian_product", "cash_share", "claim_ref")
 #: Optional own_funds fields `set_own_funds` can take out again: without
@@ -130,7 +136,23 @@ _NEED = {
     "additionalProperties": False,
 }
 
-_LINK_VENDOR = described(STRING, "vendor_id of the linked product (optional: narrows product_id)")
+_LINK_VENDOR = ref(
+    "vendor", "vendor_id of the linked product (optional: narrows product_id)", of="product_id")
+
+
+def _instrument(description: str) -> dict[str, Any]:
+    """An instrument a Pop may hold: a product of an instrument class."""
+    return ref("product", description, classes=INSTRUMENT_PRODUCT_CLASSES, vendor="vendor_id")
+
+
+def _channel(description: str) -> dict[str, Any]:
+    """A channel a Pop may spend at."""
+    return ref("product", description, classes=(_CHANNEL_CLASS,), vendor="vendor_id")
+
+
+def _linked(kind: str, description: str) -> dict[str, Any]:
+    """The product of one existing link of the addressed Pop."""
+    return ref(kind, description, pop="pop_id", vendor="vendor_id")
 _PRODUCT_LINK_FIELDS = (
     "known", "onboarded_count", "load_target_amount", "loads_per_month",
     "withdraws_per_month", "opening_balance", "daily_attrition",
@@ -151,7 +173,7 @@ _PRODUCT_LINK = {
     "type": "object",
     "properties": {
         "vendor_id": _LINK_VENDOR,
-        "product_id": described(STRING, "product_id of the instrument"),
+        "product_id": _instrument("product_id of the instrument"),
         **_PRODUCT_LINK_PARAMS,
     },
     "required": ["product_id"],
@@ -167,7 +189,7 @@ _CHANNEL_LINK = {
     "type": "object",
     "properties": {
         "vendor_id": _LINK_VENDOR,
-        "product_id": described(STRING, "product_id of the SinkChannelProduct"),
+        "product_id": _channel("product_id of the SinkChannelProduct"),
         **_CHANNEL_LINK_PARAMS,
     },
     "required": ["product_id", "spend_share"],
@@ -185,7 +207,7 @@ _POP_PARAMS = {
     "daily_active": described(NUMBER, "world.pops[].daily_active in [0, 1]"),
     "daily_transact_amount": described(MONEY, "world.pops[].daily_transact_amount: spend per active person per tick (>= 0)"),
     "refund_to_purchase_ratio": described(NUMBER, "world.pops[].refund_to_purchase_ratio in [0, 1]; 0 disables returns"),
-    "region_id": described(STRING, "world.pops[].region_id of an authored region"),
+    "region_id": ref("region", "world.pops[].region_id of an authored region"),
 }
 
 _OWN_FUNDS_CODES = (
@@ -897,7 +919,7 @@ def _add_need(ctx: OpContext, pop: dict[str, Any], item: dict[str, Any], op: str
         "non-empty spending_needs list whose shares sum to 1. Links may start empty."
     ),
     params={
-        "pop_id": described(STRING, "world.pops[].pop_id; unused in the document"),
+        "pop_id": new_id("pop", "world.pops[].pop_id; unused in the document"),
         **_POP_PARAMS,
         "own_funds": _OWN_FUNDS,
         "spending_needs": array_of(_NEED, "world.pops[].spending_needs: at least one need; shares sum to 1"),
@@ -998,8 +1020,8 @@ def update_pop(ctx: OpContext, args: dict[str, Any]) -> None:
         "row is not copied: set the new one with set_deposit_opening."
     ),
     params={
-        "pop_id": described(STRING, "pop_id of the Pop to copy"),
-        "new_pop_id": described(STRING, "pop_id of the copy; unused in the document"),
+        "pop_id": ref("pop", "pop_id of the Pop to copy"),
+        "new_pop_id": new_id("pop", "pop_id of the copy; unused in the document"),
         "pop_label": described(STRING, "pop_label of the copy (default: the source label)"),
     },
     required=("pop_id", "new_pop_id"),
@@ -1248,7 +1270,7 @@ _LINK_ADDRESS = {
     ),
     params={
         **_LINK_ADDRESS,
-        "product_id": described(STRING, "product_id of the instrument; the product exists"),
+        "product_id": _instrument("product_id of the instrument; the product exists"),
         **_PRODUCT_LINK_PARAMS,
     },
     required=("pop_id", "product_id"),
@@ -1277,7 +1299,7 @@ def create_product_link(ctx: OpContext, args: dict[str, Any]) -> None:
     ),
     params={
         **_LINK_ADDRESS,
-        "product_id": described(STRING, "product_id of the linked instrument"),
+        "product_id": _linked("product_link", "product_id of the linked instrument"),
         **_PRODUCT_LINK_PARAMS,
     },
     required=("pop_id", "product_id"),
@@ -1312,7 +1334,7 @@ def update_product_link(ctx: OpContext, args: dict[str, Any]) -> None:
     summary="Remove one product link of a Pop, addressed by the instrument (vendor_id, product_id).",
     params={
         **_LINK_ADDRESS,
-        "product_id": described(STRING, "product_id of the linked instrument"),
+        "product_id": _linked("product_link", "product_id of the linked instrument"),
     },
     required=("pop_id", "product_id"),
     codes=("E_LINK_TARGET_MISSING", "E_OPENING_CASH_SHORT"),
@@ -1332,7 +1354,7 @@ def delete_product_link(ctx: OpContext, args: dict[str, Any]) -> None:
     summary="Link a Pop to a channel (SinkChannelProduct) it spends at, with known and spend_share.",
     params={
         **_LINK_ADDRESS,
-        "product_id": described(STRING, "product_id of the channel; an existing SinkChannelProduct"),
+        "product_id": _channel("product_id of the channel; an existing SinkChannelProduct"),
         **_CHANNEL_LINK_PARAMS,
     },
     required=("pop_id", "product_id", "spend_share"),
@@ -1354,7 +1376,7 @@ def create_channel_link(ctx: OpContext, args: dict[str, Any]) -> None:
     summary="Change one channel link of a Pop, addressed by the channel (vendor_id, product_id): known, spend_share.",
     params={
         **_LINK_ADDRESS,
-        "product_id": described(STRING, "product_id of the linked channel"),
+        "product_id": _linked("channel_link", "product_id of the linked channel"),
         **_CHANNEL_LINK_PARAMS,
     },
     required=("pop_id", "product_id"),
@@ -1375,7 +1397,7 @@ def update_channel_link(ctx: OpContext, args: dict[str, Any]) -> None:
     summary="Remove one channel link of a Pop, addressed by the channel (vendor_id, product_id).",
     params={
         **_LINK_ADDRESS,
-        "product_id": described(STRING, "product_id of the linked channel"),
+        "product_id": _linked("channel_link", "product_id of the linked channel"),
     },
     required=("pop_id", "product_id"),
     codes=("E_CHANNEL_LINK_TARGET_MISSING",),

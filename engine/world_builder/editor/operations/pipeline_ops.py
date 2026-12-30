@@ -54,6 +54,7 @@ from typing import Any, Iterable, Optional
 from pydantic import ValidationError
 
 from engine.config.models import (
+    LOAD_PAYER_ROLE,
     NON_PAYMENT_EVENT_TYPES,
     NON_PAYMENT_RECURRENCE_ANCHORS,
     RESERVED_INTENT_IDS,
@@ -70,8 +71,9 @@ from engine.config.models import (
 from engine.world_builder.editor import document as d
 from engine.world_builder.editor.errors import OperationError
 from engine.world_builder.editor.registry import (
-    BOOLEAN, INTEGER, NUMBER, OBJECT, ON_REFERENCE, STRING, OpContext,
-    array_of, described, enum, operation,
+    BOOLEAN, INTEGER, NUMBER, ON_REFERENCE, STRING, OpContext,
+    array_of, choice, described, enum, new_id, open_shape, operation, option, ref,
+    required_when, when,
 )
 
 _GROUP = "pipeline"
@@ -274,7 +276,26 @@ def _clear_param(names: Iterable[str]) -> dict[str, Any]:
 
 # ------------------------------------------------------------- param fragments
 
-_PROFILE_ID = described(STRING, "pipeline_profile_id of the profile to change")
+_PROFILE_ID = ref("profile", "pipeline_profile_id of the profile to change")
+# Every entity of a profile is named inside the profile the operation addresses.
+_IN_PROFILE = {"profile": "pipeline_profile_id"}
+
+
+def _role(description: str, *, context: bool = True, also: Any = None) -> dict[str, Any]:
+    """A role a rule of the profile names: one the products that run the
+    profile bind, or (with `context`) a `ctx.` context reference."""
+    return ref("role", description, context=context, also=also, **_IN_PROFILE)
+
+
+def _of_profile(kind: str, description: str, **more: Any) -> dict[str, Any]:
+    """An existing entity of the addressed profile."""
+    return ref(kind, description, **more, **_IN_PROFILE)
+
+
+def _trigger(description: str) -> dict[str, Any]:
+    """A trigger: an intent id, an outgoing intent id, a fee id or a
+    settlement demand id, of any profile."""
+    return ref("trigger", description)
 
 
 def _policy(description: str) -> dict[str, Any]:
@@ -287,8 +308,8 @@ def _policy(description: str) -> dict[str, Any]:
 _CLAIM_END = {
     "type": "object",
     "properties": {
-        "custodian_role": described(STRING, "Role the owning product binds to a CustodianProduct"),
-        "claim_ref": described(STRING, "The owning product's reference for its claim at that custodian"),
+        "custodian_role": _role("Role the owning product binds to a CustodianProduct", context=False),
+        "claim_ref": _of_profile("claim", "The owning product's reference for its claim at that custodian"),
     },
     "required": ["custodian_role", "claim_ref"],
     "additionalProperties": False,
@@ -305,10 +326,14 @@ _COUNT_COST = {
 }
 
 _AMOUNT = {
+    "x-shape": "money",
     "anyOf": [
         {"type": "number"},
         {"type": "object",
-         "properties": {"amount": {"type": "number"}, "currency": {"type": "string"}},
+         "properties": {
+             "amount": {"type": "number", "description": "The amount"},
+             "currency": {"type": "string", "description": "ISO 4217 alpha-3; money.default_currency when omitted"},
+         },
          "required": ["amount"],
          "additionalProperties": False},
     ],
@@ -355,7 +380,7 @@ def _require_unused_profile_id(doc: dict[str, Any], profile_id: str) -> None:
     group=_GROUP,
     summary="Add a pipeline profile with the given id and empty rule lists.",
     params={
-        "pipeline_profile_id": described(STRING, "Id of the new profile; unused in the document"),
+        "pipeline_profile_id": new_id("profile", "Id of the new profile; unused in the document"),
     },
     required=("pipeline_profile_id",),
     companions=(
@@ -380,8 +405,8 @@ def create_profile(ctx: OpContext, args: dict[str, Any]) -> None:
     group=_GROUP,
     summary="Copy a pipeline profile, with every rule it holds, under a new id.",
     params={
-        "pipeline_profile_id": described(STRING, "Id of the profile to copy"),
-        "new_pipeline_profile_id": described(STRING, "Id of the copy; unused in the document"),
+        "pipeline_profile_id": ref("profile", "Id of the profile to copy"),
+        "new_pipeline_profile_id": new_id("profile", "Id of the copy; unused in the document"),
     },
     required=("pipeline_profile_id", "new_pipeline_profile_id"),
     companions=("bind_pipeline_profile on each product that runs the copy",),
@@ -420,12 +445,11 @@ _DESTINATION_FIELDS = {
 }
 
 _DESTINATION_KEY = {
-    "destination_role": described(
-        STRING,
+    "destination_role": _role(
         "destinations[].destination_role: a role the product binds in entity_roles (a "
         "local role included), or a ctx.* context reference"),
-    "outgoing_intent_id": described(
-        STRING,
+    "outgoing_intent_id": new_id(
+        "outgoing_intent",
         "destinations[].outgoing_intent_id: the intent id the destination product receives. "
         "Never a channel message id or a Pop-emitted root id, and not a fee_id, "
         "settlement_demand_id or penalty_fee_id of any profile"),
@@ -531,8 +555,8 @@ def _destinations(intent: dict[str, Any], *, create: Optional[dict[str, Any]] = 
     summary="Add an incoming intent to a profile, with its destinations (none makes it terminal).",
     params={
         "pipeline_profile_id": _PROFILE_ID,
-        "intent_id": described(
-            STRING,
+        "intent_id": new_id(
+            "intent",
             "transaction_intents[].intent_id: the incoming intent id, matched exactly; not a "
             "fee_id, settlement_demand_id or penalty_fee_id of any profile"),
         "destinations": array_of(
@@ -561,7 +585,7 @@ def add_intent(ctx: OpContext, args: dict[str, Any]) -> None:
     ),
     params={
         "pipeline_profile_id": _PROFILE_ID,
-        "intent_id": described(STRING, "intent_id of the intent to change"),
+        "intent_id": _of_profile("intent", "intent_id of the intent to change"),
         "destinations": array_of(
             _DESTINATION_ITEM, "The new destinations list; [] makes the intent terminal"),
     },
@@ -618,7 +642,7 @@ def _require_unused_destination(intent: dict[str, Any], role: Any, outgoing: Any
     summary="Add one destination to an intent of a profile.",
     params={
         "pipeline_profile_id": _PROFILE_ID,
-        "intent_id": described(STRING, "intent_id of the intent that gains the destination"),
+        "intent_id": _of_profile("intent", "intent_id of the intent that gains the destination"),
         **_DESTINATION_KEY,
         **_DESTINATION_FIELDS,
     },
@@ -637,6 +661,11 @@ def add_destination(ctx: OpContext, args: dict[str, Any]) -> None:
     _destinations(intent, create=profile).append(leg)
 
 
+# One destination of an intent is addressed by its role and outgoing id, or by
+# its position.
+_DESTINATION_ADDRESS = choice(
+    option("by role and outgoing id", "destination_role", "outgoing_intent_id"),
+    option("by position", "index"), required=True)
 _DESTINATION_CLEARABLE = (
     "value_date_offset_days", "amount_basis", "currency_mode", "routing_completion_mode")
 
@@ -647,24 +676,26 @@ _DESTINATION_CLEARABLE = (
     summary="Change fields of one destination of an intent. Only the fields given change.",
     params={
         "pipeline_profile_id": _PROFILE_ID,
-        "intent_id": described(STRING, "intent_id of the intent that holds the destination"),
-        "destination_role": described(
-            STRING, "With outgoing_intent_id: the destination to change, by its current role"),
-        "outgoing_intent_id": described(
-            STRING, "With destination_role: the destination to change, by its current outgoing id"),
+        "intent_id": _of_profile("intent", "intent_id of the intent that holds the destination"),
+        "destination_role": _role(
+            "With outgoing_intent_id: the destination to change, by its current role"),
+        "outgoing_intent_id": _of_profile(
+            "outgoing_intent", "With destination_role: the destination to change, by its current outgoing id",
+            intent="intent_id"),
         "index": described(
             INTEGER,
             "Instead of destination_role and outgoing_intent_id: zero-based position in the "
             "intent's destinations"),
-        "new_destination_role": described(STRING, "New destinations[].destination_role"),
-        "new_outgoing_intent_id": described(
-            STRING,
+        "new_destination_role": _role("New destinations[].destination_role"),
+        "new_outgoing_intent_id": new_id(
+            "outgoing_intent",
             "New destinations[].outgoing_intent_id; never a reserved id, and not a fee_id, "
             "settlement_demand_id or penalty_fee_id of any profile"),
         **_DESTINATION_FIELDS,
         "clear": _clear_param(_DESTINATION_CLEARABLE),
     },
     required=("pipeline_profile_id", "intent_id"),
+    choices=(_DESTINATION_ADDRESS,),
     codes=_DESTINATION_CODES,
 )
 def update_destination(ctx: OpContext, args: dict[str, Any]) -> None:
@@ -695,11 +726,12 @@ def update_destination(ctx: OpContext, args: dict[str, Any]) -> None:
     summary="Remove one destination from an intent. The intent stays, terminal when it was the last.",
     params={
         "pipeline_profile_id": _PROFILE_ID,
-        "intent_id": described(STRING, "intent_id of the intent that holds the destination"),
-        "destination_role": described(
-            STRING, "With outgoing_intent_id: the destination to remove, by its role"),
-        "outgoing_intent_id": described(
-            STRING, "With destination_role: the destination to remove, by its outgoing id"),
+        "intent_id": _of_profile("intent", "intent_id of the intent that holds the destination"),
+        "destination_role": _role(
+            "With outgoing_intent_id: the destination to remove, by its role"),
+        "outgoing_intent_id": _of_profile(
+            "outgoing_intent", "With destination_role: the destination to remove, by its outgoing id",
+            intent="intent_id"),
         "index": described(
             INTEGER,
             "Instead of destination_role and outgoing_intent_id: zero-based position in the "
@@ -707,6 +739,7 @@ def update_destination(ctx: OpContext, args: dict[str, Any]) -> None:
         "on_reference": _ON_REFERENCE,
     },
     required=("pipeline_profile_id", "intent_id"),
+    choices=(_DESTINATION_ADDRESS,),
     codes=("E_FEE_TRIGGER_UNKNOWN", "W_SPEND_ROUTE_MISSES_INSTRUMENT", "W_CLEARING_ROUTE_MISSES_INSTRUMENT"),
 )
 def delete_destination(ctx: OpContext, args: dict[str, Any]) -> None:
@@ -729,8 +762,8 @@ def delete_destination(ctx: OpContext, args: dict[str, Any]) -> None:
     summary="Add a ledger to a profile: ledger_ref, path_pattern and optional normal_side.",
     params={
         "pipeline_profile_id": _PROFILE_ID,
-        "ledger_ref": described(
-            STRING, "ledger_construction[].ledger_ref; unused in the profile. Posting rules name it"),
+        "ledger_ref": new_id(
+            "ledger", "ledger_construction[].ledger_ref; unused in the profile. Posting rules name it"),
         "path_pattern": described(
             STRING,
             "ledger_construction[].path_pattern: a path template with role placeholders such as "
@@ -757,7 +790,7 @@ def add_ledger(ctx: OpContext, args: dict[str, Any]) -> None:
     summary="Change path_pattern and/or normal_side of one ledger of a profile.",
     params={
         "pipeline_profile_id": _PROFILE_ID,
-        "ledger_ref": described(STRING, "ledger_ref of the ledger to change"),
+        "ledger_ref": _of_profile("ledger", "ledger_ref of the ledger to change"),
         "path_pattern": described(STRING, "New ledger_construction[].path_pattern"),
         "normal_side": enum(("debit", "credit"), "New ledger_construction[].normal_side"),
         "clear": _clear_param(("normal_side",)),
@@ -779,10 +812,10 @@ _POSTING_ORDER = (
 )
 
 _POSTING_FIELDS = {
-    "source_ledger_ref": described(
-        STRING, "posting_rules[].source_ledger_ref: a ledger_ref of the profile"),
-    "destination_ledger_ref": described(
-        STRING, "posting_rules[].destination_ledger_ref: a ledger_ref of the profile"),
+    "source_ledger_ref": _of_profile(
+        "ledger", "posting_rules[].source_ledger_ref: a ledger_ref of the profile"),
+    "destination_ledger_ref": _of_profile(
+        "ledger", "posting_rules[].destination_ledger_ref: a ledger_ref of the profile"),
     "amount_basis": described(
         STRING,
         "posting_rules[].amount_basis reference token, for example transaction_intent_amount "
@@ -797,9 +830,13 @@ _POSTING_CODES = (
     "E_VALUE_DATE_OFFSET_REQUIRED", "E_CUSTOMER_FUNDS_LEDGER_INVALID",
 )
 
+# One rule of a list is addressed by its trigger (with occurrence when several
+# rules share it), or by its position.
+_RULE_CHOICE = choice(
+    option("by trigger", "trigger_id", also=("occurrence",)), option("by position", "index"),
+    required=True)
 _RULE_ADDRESS = {
-    "trigger_id": described(
-        STRING,
+    "trigger_id": _trigger(
         "trigger_id of the rule (with occurrence when several rules share it). Give this or index"),
     "occurrence": _OCCURRENCE,
     "index": described(INTEGER, "Instead of trigger_id: zero-based position of the rule in the list"),
@@ -812,8 +849,7 @@ _RULE_ADDRESS = {
     summary="Add a posting rule: on a trigger, post an amount from one ledger of the profile to another.",
     params={
         "pipeline_profile_id": _PROFILE_ID,
-        "trigger_id": described(
-            STRING,
+        "trigger_id": _trigger(
             "posting_rules[].trigger_id: an intent id, a fee id, or a settlement demand id "
             "(the posting then runs when that demand is paid)"),
         **_POSTING_FIELDS,
@@ -841,11 +877,12 @@ def add_posting_rule(ctx: OpContext, args: dict[str, Any]) -> None:
     params={
         "pipeline_profile_id": _PROFILE_ID,
         **_RULE_ADDRESS,
-        "new_trigger_id": described(STRING, "New posting_rules[].trigger_id"),
+        "new_trigger_id": _trigger("New posting_rules[].trigger_id"),
         **_POSTING_FIELDS,
         "clear": _clear_param(("amount_basis", "value_date_offset_days")),
     },
     required=("pipeline_profile_id",),
+    choices=(_RULE_CHOICE,),
     codes=_POSTING_CODES,
 )
 def update_posting_rule(ctx: OpContext, args: dict[str, Any]) -> None:
@@ -869,6 +906,7 @@ def update_posting_rule(ctx: OpContext, args: dict[str, Any]) -> None:
         "on_reference": _ON_REFERENCE,
     },
     required=("pipeline_profile_id",),
+    choices=(_RULE_CHOICE,),
     codes=("E_CUSTOMER_FUNDS_LEDGER_INVALID",),
 )
 def delete_posting_rule(ctx: OpContext, args: dict[str, Any]) -> None:
@@ -890,8 +928,8 @@ def delete_posting_rule(ctx: OpContext, args: dict[str, Any]) -> None:
     summary="Add a value container to a profile: container_ref and path_pattern.",
     params={
         "pipeline_profile_id": _PROFILE_ID,
-        "container_ref": described(
-            STRING,
+        "container_ref": new_id(
+            "container",
             "value_container_construction[].container_ref; unused in the profile. Asset "
             "transfers, payment policies and opening rows name it"),
         "path_pattern": described(
@@ -924,7 +962,7 @@ def add_container(ctx: OpContext, args: dict[str, Any]) -> None:
     summary="Change the path_pattern of one value container of a profile.",
     params={
         "pipeline_profile_id": _PROFILE_ID,
-        "container_ref": described(STRING, "container_ref of the container to change"),
+        "container_ref": _of_profile("container", "container_ref of the container to change"),
         "path_pattern": described(STRING, "New value_container_construction[].path_pattern"),
     },
     required=("pipeline_profile_id", "container_ref"),
@@ -950,16 +988,16 @@ _TRANSFER_ORDER = (
 )
 
 _TRANSFER_ENDS = {
-    "source_container_ref": described(
-        STRING,
+    "source_container_ref": _of_profile(
+        "container",
         "asset_transfer_rules[].source_container_ref: a container_ref of the profile. Give "
         "this or source_claim, not both"),
     "source_claim": described(
         _CLAIM_END,
         "asset_transfer_rules[].source_claim: a claim of the owning product at a custodian. "
         "Give this or source_container_ref, not both"),
-    "destination_container_ref": described(
-        STRING,
+    "destination_container_ref": _of_profile(
+        "container",
         "asset_transfer_rules[].destination_container_ref: a container_ref of the profile. "
         "Give this or destination_claim, not both"),
     "destination_claim": described(
@@ -967,6 +1005,16 @@ _TRANSFER_ENDS = {
         "asset_transfer_rules[].destination_claim: a claim of the owning product at a "
         "custodian. Give this or destination_container_ref, not both"),
 }
+
+
+
+def _transfer_sides(*, required: bool) -> tuple[dict[str, Any], ...]:
+    """Each side of a transfer is a container of the profile or a claim."""
+    return tuple(
+        choice(option("container", f"{side}_container_ref"), option("claim", f"{side}_claim"),
+               required=required)
+        for side in ("source", "destination"))
+
 
 _TRANSFER_FIELDS = {
     "amount_basis": described(
@@ -1033,8 +1081,7 @@ def _set_end(op: str, rule: dict[str, Any], args: dict[str, Any], side: str, ord
     ),
     params={
         "pipeline_profile_id": _PROFILE_ID,
-        "trigger_id": described(
-            STRING,
+        "trigger_id": _trigger(
             "asset_transfer_rules[].trigger_id: an intent id, a fee id, or a settlement demand "
             "id (the transfer then runs when that demand is paid)"),
         **_TRANSFER_ENDS,
@@ -1042,6 +1089,7 @@ def _set_end(op: str, rule: dict[str, Any], args: dict[str, Any], side: str, ord
         "value_date_policy": _policy("asset_transfer_rules[].value_date_policy; default same_day"),
     },
     required=("pipeline_profile_id", "trigger_id"),
+    choices=_transfer_sides(required=True),
     companions=(
         "add_container for each container ref the profile does not declare yet",
         "set_product_claim on each product that runs the profile, for each claim end",
@@ -1072,12 +1120,13 @@ def add_asset_transfer(ctx: OpContext, args: dict[str, Any]) -> None:
     params={
         "pipeline_profile_id": _PROFILE_ID,
         **_RULE_ADDRESS,
-        "new_trigger_id": described(STRING, "New asset_transfer_rules[].trigger_id"),
+        "new_trigger_id": _trigger("New asset_transfer_rules[].trigger_id"),
         **_TRANSFER_ENDS,
         **_TRANSFER_FIELDS,
         "clear": _clear_param(("amount_basis", "value_date_offset_days")),
     },
     required=("pipeline_profile_id",),
+    choices=(_RULE_CHOICE,) + _transfer_sides(required=False),
     codes=_TRANSFER_CODES,
 )
 def update_asset_transfer(ctx: OpContext, args: dict[str, Any]) -> None:
@@ -1105,6 +1154,7 @@ def update_asset_transfer(ctx: OpContext, args: dict[str, Any]) -> None:
         "on_reference": _ON_REFERENCE,
     },
     required=("pipeline_profile_id",),
+    choices=(_RULE_CHOICE,),
     codes=("W_BALANCE_NOT_FUNDED",),
 )
 def delete_asset_transfer(ctx: OpContext, args: dict[str, Any]) -> None:
@@ -1125,6 +1175,8 @@ _STEP_ORDER = (
     "recurrence_date_offset_days", "recurrence_anchor",
 )
 
+_PENALTY_ONLY = {"event_type": "penalty"}
+_RECURRING_ONLY = {"event_type": "penalty", "continue_while_unpaid": True}
 _STEP_FIELDS = {
     "event_type": enum(
         NON_PAYMENT_EVENT_TYPES,
@@ -1139,30 +1191,46 @@ _STEP_FIELDS = {
         _AMOUNT,
         "Optional threshold (> 0): the step also needs the unpaid aggregate to be above this "
         "amount. A number or {amount, currency}"),
-    "penalty_fee_id": described(
-        STRING,
+    "penalty_fee_id": when(required_when(new_id(
+        "fee",
         "penalty only: id of the penalty fee invoice. Must differ from every fee_id and "
-        "settlement_demand_id of the profile"),
-    "amount_percentage": described(
+        "settlement_demand_id of the profile"), **_PENALTY_ONLY), **_PENALTY_ONLY),
+    "amount_percentage": when(described(
         NUMBER,
         "penalty only: share of the unpaid aggregate charged (> 0). A penalty needs this, "
-        "fixed_amount, or both"),
-    "fixed_amount": described(
+        "fixed_amount, or both"), **_PENALTY_ONLY),
+    "fixed_amount": when(described(
         _COUNT_COST,
         "penalty only: a fixed charge {amount, currency}; currency is money.default_currency"),
-    "continue_while_unpaid": described(
+        **_PENALTY_ONLY),
+    "continue_while_unpaid": when(described(
         BOOLEAN,
         "penalty only: true charges the penalty again while the aggregate stays unpaid, and "
-        "then needs recurrence_date_policy and recurrence_anchor"),
-    "recurrence_date_policy": _policy(
+        "then needs recurrence_date_policy and recurrence_anchor"), **_PENALTY_ONLY),
+    "recurrence_date_policy": when(required_when(_policy(
         "penalty with continue_while_unpaid true: when the penalty recurs"),
-    "recurrence_date_offset_days": described(
+        **_RECURRING_ONLY), **_RECURRING_ONLY),
+    "recurrence_date_offset_days": when(described(
         INTEGER,
         "Offset of recurrence_date_policy (>= 0); required when that policy contains plus_x"),
-    "recurrence_anchor": enum(
+        **_RECURRING_ONLY),
+    "recurrence_anchor": when(required_when(enum(
         NON_PAYMENT_RECURRENCE_ANCHORS,
         "penalty with continue_while_unpaid true: what the recurrence date is counted from"),
+        **_RECURRING_ONLY), **_RECURRING_ONLY),
 }
+
+
+def _step_fields_of_an_update() -> dict[str, dict[str, Any]]:
+    """The step fields as an update takes them: the step's type may be left as
+    it is, so no field depends on the event_type of the call."""
+    fields = copy.deepcopy(_STEP_FIELDS)
+    for schema in fields.values():
+        schema.pop("x-when", None)
+        schema.pop("x-required", None)
+    return fields
+
+
 
 _STEP_ITEM = {
     "type": "object",
@@ -1297,16 +1365,14 @@ _DRIVER_FIELDS = {
 
 _FEE_FIELDS = {
     "trigger_ids": array_of(
-        STRING,
+        _trigger("An intent id, or the id of a fee earlier in the same sequence"),
         "fees[].trigger_ids: intent ids of any profile, and/or ids of fees earlier in the "
         "same sequence"),
-    "beneficiary_role": described(STRING, "fees[].beneficiary_role: the role of the creditor agent"),
-    "beneficiary_product_role": described(
-        STRING,
+    "beneficiary_role": _role("fees[].beneficiary_role: the role of the creditor agent"),
+    "beneficiary_product_role": _role(
         "fees[].beneficiary_product_role: the role of the creditor's product; needed when "
         "that vendor owns more than one product"),
-    "payer_role": described(
-        STRING,
+    "payer_role": _role(
         "fees[].payer_role: the role of the payer (a bound role or a ctx.* reference). A "
         "payable fee needs it, or a binding of the role payer_role"),
     "non_payable_statement": described(
@@ -1324,8 +1390,8 @@ _FEE_FIELDS = {
         STRING,
         "fees[].settlement_trigger_event: invoice_transaction_event for deferred fee collection"),
     "allow_settlement_netting": described(BOOLEAN, "fees[].allow_settlement_netting"),
-    "filter": described(
-        OBJECT, "fees[].filter: future transaction-detail selectors; the runtime does not read it"),
+    "filter": open_shape(
+        "fees[].filter: future transaction-detail selectors; the runtime does not read it"),
     **_DRIVER_FIELDS,
     "non_payment_sequence": _SEQUENCE_PARAM,
 }
@@ -1378,7 +1444,8 @@ def _add_sequence(ctx: OpContext, args: dict[str, Any], op: str, list_key: str, 
     summary="Add an empty fee sequence to a profile. Fees of a sequence run in order.",
     params={
         "pipeline_profile_id": _PROFILE_ID,
-        "sequence_id": described(STRING, "fee_sequences[].sequence_id; unused among the profile's fee sequences"),
+        "sequence_id": new_id(
+            "fee_sequence", "fee_sequences[].sequence_id; unused among the profile's fee sequences"),
     },
     required=("pipeline_profile_id", "sequence_id"),
     companions=("add_fee for each fee of the sequence",),
@@ -1396,9 +1463,9 @@ def add_fee_sequence(ctx: OpContext, args: dict[str, Any]) -> None:
     ),
     params={
         "pipeline_profile_id": _PROFILE_ID,
-        "sequence_id": described(STRING, "sequence_id of the fee sequence that gains the fee"),
-        "fee_id": described(
-            STRING, "fees[].fee_id; unused among the fee ids and settlement demand ids of the profile"),
+        "sequence_id": _of_profile("fee_sequence", "sequence_id of the fee sequence that gains the fee"),
+        "fee_id": new_id(
+            "fee", "fees[].fee_id; unused among the fee ids and settlement demand ids of the profile"),
         **_FEE_FIELDS,
     },
     required=(
@@ -1435,7 +1502,7 @@ def add_fee(ctx: OpContext, args: dict[str, Any]) -> None:
     summary="Change fields of one fee of a profile. Only the fields given change; the fee id stays.",
     params={
         "pipeline_profile_id": _PROFILE_ID,
-        "fee_id": described(STRING, "fee_id of the fee to change"),
+        "fee_id": _of_profile("fee", "fee_id of the fee to change"),
         **_FEE_FIELDS,
         "clear": _clear_param(_FEE_CLEARABLE),
     },
@@ -1473,15 +1540,13 @@ _DEMAND_DATES = (
 
 _DEMAND_FIELDS = {
     "trigger_ids": array_of(
-        STRING,
+        _trigger("An intent id or a settlement demand id, of this or another profile"),
         "settlement_demands[].trigger_ids: intent ids and/or settlement demand ids, of this "
         "or another profile (a demand id fires when that demand is paid)"),
-    "creditor_role": described(
-        STRING, "settlement_demands[].creditor_role: a bound role or a ctx.* reference"),
-    "debtor_role": described(
-        STRING,
+    "creditor_role": _role("settlement_demands[].creditor_role: a bound role or a ctx.* reference"),
+    "debtor_role": _role(
         "settlement_demands[].debtor_role: a bound role, a ctx.* reference, ctx.pop, or "
-        "load_payer on the load demand of a funding rail"),
+        "load_payer on the load demand of a funding rail", also=(LOAD_PAYER_ROLE,)),
     "invoice_issue_date_policy": _policy("settlement_demands[].invoice_issue_date_policy"),
     "invoice_issue_date_offset_days": described(
         INTEGER, "Offset of invoice_issue_date_policy (>= 0); required for a plus_x policy"),
@@ -1518,8 +1583,8 @@ _DEMAND_CODES = (
     summary="Add an empty settlement-demand sequence to a profile. Its demands run in order.",
     params={
         "pipeline_profile_id": _PROFILE_ID,
-        "sequence_id": described(
-            STRING,
+        "sequence_id": new_id(
+            "demand_sequence",
             "settlement_demand_sequences[].sequence_id; unused among the profile's demand sequences"),
     },
     required=("pipeline_profile_id", "sequence_id"),
@@ -1540,9 +1605,10 @@ def add_settlement_demand_sequence(ctx: OpContext, args: dict[str, Any]) -> None
     ),
     params={
         "pipeline_profile_id": _PROFILE_ID,
-        "sequence_id": described(STRING, "sequence_id of the demand sequence that gains the demand"),
-        "settlement_demand_id": described(
-            STRING,
+        "sequence_id": _of_profile(
+            "demand_sequence", "sequence_id of the demand sequence that gains the demand"),
+        "settlement_demand_id": new_id(
+            "demand",
             "settlement_demands[].settlement_demand_id; unused among the fee ids and "
             "settlement demand ids of the profile"),
         **_DEMAND_FIELDS,
@@ -1586,7 +1652,7 @@ def add_settlement_demand(ctx: OpContext, args: dict[str, Any]) -> None:
     ),
     params={
         "pipeline_profile_id": _PROFILE_ID,
-        "settlement_demand_id": described(STRING, "settlement_demand_id of the demand to change"),
+        "settlement_demand_id": _of_profile("demand", "settlement_demand_id of the demand to change"),
         **_DEMAND_FIELDS,
         "clear": _clear_param(_DEMAND_CLEARABLE),
     },
@@ -1617,16 +1683,25 @@ _POLICY_ORDER = (
 )
 
 _POLICY_SOURCE = {
-    "source_container_ref": described(
-        STRING,
+    "source_container_ref": _of_profile(
+        "container",
         "settlement_payment_policies[].source_container_ref: the container of the profile "
         "the product pays from, and receives in when it is the creditor. Give this or "
-        "source_claim, not both. Never a context-scoped container"),
+        "source_claim, not both. Never a context-scoped container",
+        where={"context_scoped": False}),
     "source_claim": described(
         _CLAIM_END,
         "settlement_payment_policies[].source_claim: the claim at a custodian the product "
         "pays from. Give this or source_container_ref, not both"),
 }
+
+
+
+def _policy_source(*, required: bool) -> dict[str, Any]:
+    """A policy pays from a container of the profile or from a claim."""
+    return choice(option("container", "source_container_ref"), option("claim", "source_claim"),
+                  required=required)
+
 
 _POLICY_FIELDS = {
     "auto_pay_enabled": described(
@@ -1669,6 +1744,7 @@ def _require_policy(profile: dict[str, Any], category: str) -> dict[str, Any]:
         **_POLICY_FIELDS,
     },
     required=("pipeline_profile_id", "applies_to_category"),
+    choices=(_policy_source(required=True),),
     companions=(
         "add_container when source_container_ref is not a container of the profile yet",
         "set_product_claim on each product that runs the profile, when the source is a claim",
@@ -1701,6 +1777,7 @@ def add_payment_policy(ctx: OpContext, args: dict[str, Any]) -> None:
         "clear": _clear_param(tuple(_POLICY_FIELDS)),
     },
     required=("pipeline_profile_id", "applies_to_category"),
+    choices=(_policy_source(required=False),),
     codes=_POLICY_CODES,
 )
 def update_payment_policy(ctx: OpContext, args: dict[str, Any]) -> None:
@@ -1738,17 +1815,22 @@ def delete_payment_policy(ctx: OpContext, args: dict[str, Any]) -> None:
 _MAP_ORDER = ("ledger_ref", "container_ref", "custodian_role", "claim_ref", "mapping_mode")
 
 _MAP_TARGET = {
-    "container_ref": described(
-        STRING,
+    "container_ref": _of_profile(
+        "container",
         "ledger_value_container_map[].container_ref: a container of the profile. Give this, "
         "or custodian_role and claim_ref together"),
-    "custodian_role": described(
-        STRING,
+    "custodian_role": _role(
         "ledger_value_container_map[].custodian_role: with claim_ref, maps the ledger to the "
-        "owning product's claim at that custodian"),
-    "claim_ref": described(
-        STRING, "ledger_value_container_map[].claim_ref: with custodian_role, the claim mapped"),
+        "owning product's claim at that custodian", context=False),
+    "claim_ref": _of_profile(
+        "claim", "ledger_value_container_map[].claim_ref: with custodian_role, the claim mapped"),
 }
+
+
+def _map_target(*, required: bool) -> dict[str, Any]:
+    """A ledger maps to a container of the profile or to a claim."""
+    return choice(option("container", "container_ref"), option("claim", "custodian_role", "claim_ref"),
+                  required=required)
 
 _MAP_MODE = enum(
     ("one_to_one", "aggregate"),
@@ -1792,12 +1874,13 @@ def _require_map(profile: dict[str, Any], ledger_ref: str) -> dict[str, Any]:
     ),
     params={
         "pipeline_profile_id": _PROFILE_ID,
-        "ledger_ref": described(
-            STRING, "ledger_value_container_map[].ledger_ref: a ledger of the profile; one map per ledger"),
+        "ledger_ref": _of_profile(
+            "ledger", "ledger_value_container_map[].ledger_ref: a ledger of the profile; one map per ledger"),
         **_MAP_TARGET,
         "mapping_mode": _MAP_MODE,
     },
     required=("pipeline_profile_id", "ledger_ref"),
+    choices=(_map_target(required=True),),
     companions=(
         "add_ledger and add_container for refs the profile does not declare yet",
         "set_product_claim on each product that runs the profile, when the target is a claim",
@@ -1821,12 +1904,13 @@ def add_ledger_map(ctx: OpContext, args: dict[str, Any]) -> None:
     ),
     params={
         "pipeline_profile_id": _PROFILE_ID,
-        "ledger_ref": described(STRING, "ledger_ref of the map to change"),
+        "ledger_ref": _of_profile("ledger", "ledger_ref of the map to change"),
         **_MAP_TARGET,
         "mapping_mode": _MAP_MODE,
         "clear": _clear_param(("mapping_mode",)),
     },
     required=("pipeline_profile_id", "ledger_ref"),
+    choices=(_map_target(required=False),),
     codes=_MAP_CODES,
 )
 def update_ledger_map(ctx: OpContext, args: dict[str, Any]) -> None:
@@ -1861,7 +1945,7 @@ def update_ledger_map(ctx: OpContext, args: dict[str, Any]) -> None:
     summary="Remove the map of one ledger from a profile.",
     params={
         "pipeline_profile_id": _PROFILE_ID,
-        "ledger_ref": described(STRING, "ledger_ref of the map to remove"),
+        "ledger_ref": _of_profile("ledger", "ledger_ref of the map to remove"),
         "on_reference": _ON_REFERENCE,
     },
     required=("pipeline_profile_id", "ledger_ref"),
@@ -1879,11 +1963,14 @@ def delete_ledger_map(ctx: OpContext, args: dict[str, Any]) -> None:
 # ------------------------------------------------- non-payment step operations
 
 _STEP_TARGET = {
-    "fee_id": described(
-        STRING, "The fee that carries the step. Give this or settlement_demand_id, not both"),
-    "settlement_demand_id": described(
-        STRING, "The settlement demand that carries the step. Give this or fee_id, not both"),
+    "fee_id": _of_profile(
+        "fee", "The fee that carries the step. Give this or settlement_demand_id, not both"),
+    "settlement_demand_id": _of_profile(
+        "demand", "The settlement demand that carries the step. Give this or fee_id, not both"),
 }
+# A step belongs to one fee or to one settlement demand.
+_STEP_CONTRACT = choice(
+    option("fee", "fee_id"), option("settlement demand", "settlement_demand_id"), required=True)
 
 _STEP_CLEARABLE = tuple(f for f in _STEP_ORDER if f not in ("event_type", "date_policy", "text"))
 
@@ -1944,6 +2031,7 @@ def _require_step(steps: list[Any], index: int, contract_id: str, profile: dict[
         **_STEP_FIELDS,
     },
     required=("pipeline_profile_id", "event_type", "date_policy", "text"),
+    choices=(_STEP_CONTRACT,),
     companions=(
         "a penalty needs penalty_fee_id and at least one of amount_percentage, fixed_amount",
         "continue_while_unpaid true needs recurrence_date_policy and recurrence_anchor",
@@ -1980,10 +2068,11 @@ def add_non_payment_step(ctx: OpContext, args: dict[str, Any]) -> None:
         "pipeline_profile_id": _PROFILE_ID,
         **_STEP_TARGET,
         "index": described(INTEGER, "Zero-based position of the step in the non_payment_sequence"),
-        **_STEP_FIELDS,
+        **_step_fields_of_an_update(),
         "clear": _clear_param(_STEP_CLEARABLE),
     },
     required=("pipeline_profile_id", "index"),
+    choices=(_STEP_CONTRACT,),
     companions=(
         "changing event_type away from penalty needs the penalty fields cleared in the same call",
     ),
@@ -2014,6 +2103,7 @@ def update_non_payment_step(ctx: OpContext, args: dict[str, Any]) -> None:
         "on_reference": _ON_REFERENCE,
     },
     required=("pipeline_profile_id", "index"),
+    choices=(_STEP_CONTRACT,),
 )
 def delete_non_payment_step(ctx: OpContext, args: dict[str, Any]) -> None:
     op = "delete_non_payment_step"

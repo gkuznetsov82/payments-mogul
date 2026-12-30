@@ -29,16 +29,36 @@ from engine.world_builder.editor.errors import OperationError
 #
 # Parameters are JSON Schema property objects, so the same declaration feeds
 # the REST catalog, the MCP tool schema and the UI form. Only the subset below
-# is used: type (string | number | integer | boolean | object | array, or a
-# list of those), enum, items, properties, required, additionalProperties
-# (only `False`: an object with a fixed shape refuses a key it does not
-# declare), anyOf, description, default (documentation only; a handler applies
-# its own defaults).
+# is used.
+#
+# Checked by `check_arguments`: type (string | number | integer | boolean |
+# object | array, or a list of those), enum, items, properties, required,
+# additionalProperties (`False`: an object with a fixed shape refuses a key it
+# does not declare; a schema: a map whose keys the author names, each value
+# checked against it), anyOf.
+#
+# Published and not checked: description, default (a handler applies its own
+# defaults), propertyNames (what the key of a map is) and the `x-` keys below.
+# They tell a generated form which control an argument takes (spec 97 §Editor
+# UI); an operation still refuses what it cannot apply.
+#
+#   x-ref          the argument names an entity of the draft: {kind, ...}
+#   x-new-id       the argument is the id of an entity the operation creates
+#   x-choice       alternatives among the keys of one object
+#   x-shape        a named shape: "money", "role_selector"
+#   x-when         the argument applies only while other arguments hold values
+#   x-required     required though `required` does not list it: true, or a
+#                  condition like x-when
+#   x-money-fact   a money fact a kit requires (spec 97 §Kits)
+#   x-from-document  what a kit reads from the draft when the argument is omitted
+#   x-open-shape   a value whose shape chapter 40 leaves open (raw JSON)
 
 STRING = {"type": "string"}
 NUMBER = {"type": "number"}
 INTEGER = {"type": "integer"}
 BOOLEAN = {"type": "boolean"}
+#: An object with no declared shape. Only a value chapter 40 leaves open may
+#: use it, through `open_shape`.
 OBJECT = {"type": "object"}
 
 #: A money-typed field (spec 40): a scalar in `money.default_currency` or a
@@ -50,12 +70,16 @@ MONEY = {
         {"type": "number"},
         {
             "type": "object",
-            "properties": {"amount": {"type": "number"}, "currency": {"type": "string"}},
+            "properties": {
+                "amount": {"type": "number", "description": "The amount"},
+                "currency": {"type": "string", "description": "ISO 4217 alpha-3 code"},
+            },
             "required": ["amount", "currency"],
             "additionalProperties": False,
         },
     ],
     "description": "Amount: a number in money.default_currency, or {amount, currency}.",
+    "x-shape": "money",
 }
 
 #: The `on_reference` argument of every delete operation (spec 97 §Delete).
@@ -100,6 +124,183 @@ def array_of(item: dict[str, Any], description: str = "") -> dict[str, Any]:
     return out
 
 
+# ------------------------------------------------------------ form annotations
+#
+# What a generated form reads beside the JSON Schema keywords (spec 97 §Editor
+# UI). The same vocabulary is used at every depth of every operation.
+
+#: The kinds of entity an argument may name. `catalog_refs.reference_index`
+#: publishes the entries of the draft under the same names.
+REF_KINDS = (
+    "vendor", "product", "pop", "profile", "calendar", "region",
+    "role", "intent", "outgoing_intent", "trigger",
+    "fee", "demand", "fee_sequence", "demand_sequence",
+    "container", "ledger", "claim", "holder",
+    "product_link", "channel_link",
+)
+#: The keys of `x-ref` that scope a reference. Each names an argument of the
+#: operation; the picker keeps the entries whose field of that name equals the
+#: argument's value.
+REF_SCOPES = ("vendor", "product", "profile", "pop", "intent", "holder")
+#: The named shapes of `x-shape`.
+SHAPES = ("money", "role_selector")
+
+
+def ref(kind: str, description: str = "", *, classes: Any = None, context: bool = False,
+        also: Any = None, where: Optional[dict[str, Any]] = None, keys_of: Optional[str] = None,
+        of: Optional[str] = None, **scope: str) -> dict[str, Any]:
+    """A string argument that names an existing entity of the draft.
+
+    `classes`: the product classes a product reference accepts. `context`: a
+    role reference that also takes a `ctx.` context reference. `also`: literal
+    contract tokens the argument takes beside the entries. `where`: entry
+    fields an offered entry must hold. `keys_of`: a map argument of the same
+    operation whose authored keys are offered too. `of`: on the vendor part of
+    a product reference, the argument that holds the product. `scope`: scope
+    key -> the argument that holds the scoping id (`REF_SCOPES`).
+    """
+    if kind not in REF_KINDS:
+        raise ValueError(f"unknown reference kind '{kind}'")
+    unknown = sorted(k for k in scope if k not in REF_SCOPES)
+    if unknown:
+        raise ValueError(f"unknown reference scope(s) {unknown} for kind '{kind}'")
+    mark: dict[str, Any] = {"kind": kind}
+    if classes is not None:
+        mark["classes"] = list(classes)
+    if context:
+        mark["context"] = True
+    if also is not None:
+        mark["also"] = list(also)
+    if where:
+        mark["where"] = dict(where)
+    if keys_of is not None:
+        mark["keys_of"] = keys_of
+    if of is not None:
+        mark["of"] = of
+    mark.update(scope)
+    out: dict[str, Any] = {"type": "string", "x-ref": mark}
+    if description:
+        out["description"] = description
+    return out
+
+
+def new_id(kind: str, description: str = "") -> dict[str, Any]:
+    """A string argument that is the id of an entity the operation creates.
+    It stays a text field; the form may offer an unused id of that kind."""
+    if kind not in REF_KINDS:
+        raise ValueError(f"unknown entity kind '{kind}'")
+    out: dict[str, Any] = {"type": "string", "x-new-id": kind}
+    if description:
+        out["description"] = description
+    return out
+
+
+def mapping_of(value: dict[str, Any], description: str = "", *, key: Optional[dict[str, Any]] = None,
+               fixed: Optional[dict[str, dict[str, Any]]] = None) -> dict[str, Any]:
+    """A map whose keys the author names: every value has the shape `value`.
+    `key` says what a key is (a schema; it may carry `x-ref`). `fixed` are keys
+    the map always shows beside the authored ones."""
+    out: dict[str, Any] = {
+        "type": "object",
+        "propertyNames": copy.deepcopy(key) if key is not None else {"type": "string"},
+        "additionalProperties": copy.deepcopy(value),
+    }
+    if fixed:
+        out["properties"] = copy.deepcopy(fixed)
+    if description:
+        out["description"] = description
+    return out
+
+
+def option(label: str, *keys: str, also: Any = ()) -> dict[str, Any]:
+    """One alternative of a choice: the keys given together when it is taken,
+    and the keys that may accompany them."""
+    out: dict[str, Any] = {"label": label, "keys": list(keys)}
+    if also:
+        out["with"] = list(also)
+    return out
+
+
+def choice(*options: dict[str, Any], required: bool = False) -> dict[str, Any]:
+    """Alternatives among the keys of one object: at most one option is given,
+    exactly one when `required`."""
+    return {"options": [copy.deepcopy(o) for o in options], "required": bool(required)}
+
+
+def role_selector(description: str = "") -> dict[str, Any]:
+    """One `entity_roles` selector (spec 40 §pipeline_role_bindings): a vendor,
+    a product (its vendor may accompany it) or the local sink."""
+    out: dict[str, Any] = {
+        "type": "object",
+        "properties": {
+            "agent_id": ref(
+                "vendor", "A vendor_id; alone, or with product_id to name that vendor's product"),
+            "product_id": ref("product", "A product_id"),
+            "local": described(BOOLEAN, "true: the local sink; not combined with agent_id or product_id"),
+        },
+        "additionalProperties": False,
+        "x-shape": "role_selector",
+        "x-choice": [choice(
+            option("vendor", "agent_id"),
+            option("product", "product_id", also=("agent_id",)),
+            option("local sink", "local"),
+            required=True)],
+    }
+    if description:
+        out["description"] = description
+    return out
+
+
+def _condition(conditions: dict[str, Any]) -> dict[str, list[Any]]:
+    return {name: (list(values) if isinstance(values, (list, tuple)) else [values])
+            for name, values in conditions.items()}
+
+
+def when(schema: dict[str, Any], **conditions: Any) -> dict[str, Any]:
+    """A copy of `schema` that applies only while each named argument holds
+    one of the listed values (argument name -> value or values)."""
+    out = copy.deepcopy(schema)
+    out["x-when"] = _condition(conditions)
+    return out
+
+
+def required_when(schema: dict[str, Any], **conditions: Any) -> dict[str, Any]:
+    """A copy of `schema` marked required though `required` does not list it:
+    always (no condition), or while each named argument holds one of the
+    listed values. The operation makes the refusal, with its own reason."""
+    out = copy.deepcopy(schema)
+    out["x-required"] = _condition(conditions) if conditions else True
+    return out
+
+
+def money_fact(schema: dict[str, Any], amount: str, *, condition: Optional[str] = None) -> dict[str, Any]:
+    """A copy of `schema` marked as a money fact a kit requires (spec 97
+    §Kits). `amount` names the row of spec 97 §Money facts. Without
+    `condition` the fact is always required; with it, only in that case."""
+    out = copy.deepcopy(schema)
+    mark: dict[str, Any] = {"amount": amount, "required": "always" if condition is None else "conditional"}
+    if condition is not None:
+        mark["condition"] = condition
+    out["x-money-fact"] = mark
+    return out
+
+
+def from_document(schema: dict[str, Any], text: str) -> dict[str, Any]:
+    """A copy of `schema` for an argument a kit reads from the draft when it
+    is omitted. `text` says what is read. When the draft gives several
+    answers the kit is refused with `missing_argument` and
+    `details.candidates[<argument path>]`, which the form offers."""
+    out = copy.deepcopy(schema)
+    out["x-from-document"] = text
+    return out
+
+
+def open_shape(description: str) -> dict[str, Any]:
+    """An object whose shape chapter 40 leaves open: the one value a form
+    edits as raw JSON."""
+    return {"type": "object", "description": description, "x-open-shape": True}
+
+
 # ----------------------------------------------------------------------- spec
 
 
@@ -124,14 +325,19 @@ class OperationSpec:
     shape: Optional[str] = None
     #: For a kit: what it authors, in words (spec 97 §Kits table).
     authors: Optional[str] = None
+    #: Alternatives among the arguments (`choice`), published as `x-choice`.
+    choices: tuple[dict[str, Any], ...] = ()
 
     def input_schema(self) -> dict[str, Any]:
-        return {
+        schema: dict[str, Any] = {
             "type": "object",
             "properties": copy.deepcopy(self.params),
             "required": list(self.required),
             "additionalProperties": False,
         }
+        if self.choices:
+            schema["x-choice"] = copy.deepcopy(list(self.choices))
+        return schema
 
     def to_catalog(self) -> dict[str, Any]:
         entry: dict[str, Any] = {
@@ -176,6 +382,7 @@ def operation(
     kit: bool = False,
     shape: Optional[str] = None,
     authors: Optional[str] = None,
+    choices: tuple[dict[str, Any], ...] | list[dict[str, Any]] = (),
 ) -> Callable[[Handler], Handler]:
     """Register `handler` as the operation `name`."""
     if group not in GROUPS:
@@ -184,6 +391,11 @@ def operation(
     missing = [r for r in required if r not in params]
     if missing:
         raise ValueError(f"operation '{name}' requires undeclared argument(s) {missing}")
+    for one in choices:
+        stray = sorted({key for opt in one["options"] for key in opt["keys"] + opt.get("with", [])
+                        if key not in params})
+        if stray:
+            raise ValueError(f"operation '{name}' has a choice among undeclared argument(s) {stray}")
 
     def register(handler: Handler) -> Handler:
         if name in _REGISTRY:
@@ -191,7 +403,7 @@ def operation(
         _REGISTRY[name] = OperationSpec(
             name=name, group=group, summary=summary, params=params,
             required=tuple(required), companions=tuple(companions), codes=tuple(codes),
-            handler=handler, kit=kit, shape=shape, authors=authors,
+            handler=handler, kit=kit, shape=shape, authors=authors, choices=tuple(choices),
         )
         return handler
 
@@ -225,6 +437,23 @@ def _load_families() -> None:
     _FAMILIES_LOADED = True
     # Imported for their registration side effect.
     from engine.world_builder.editor import operations  # noqa: F401
+
+
+#: Refusals an operation makes on the arguments as submitted, before they are
+#: checked against its declaration: operation name -> `guard(args)`, which
+#: raises `OperationError`. It lets an operation answer a value its catalog
+#: entry does not offer with a reason of its own (`delete_pop` and `rebind`).
+_GUARDS: dict[str, Callable[[dict[str, Any]], None]] = {}
+
+
+def argument_guard(name: str) -> Callable[[Callable[[dict[str, Any]], None]], Callable[[dict[str, Any]], None]]:
+    """Register `guard` to run on the submitted arguments of operation `name`."""
+
+    def register(guard: Callable[[dict[str, Any]], None]) -> Callable[[dict[str, Any]], None]:
+        _GUARDS[name] = guard
+        return guard
+
+    return register
 
 
 # ------------------------------------------------------------ argument checks
@@ -311,6 +540,15 @@ def _matches(schema: dict[str, Any], value: Any) -> Optional[str]:
                 reason = _matches(sub, value[key])
                 if reason:
                     return _under(key, reason)
+        each = schema.get("additionalProperties")
+        if isinstance(each, dict):
+            # A map whose keys the author names: every value has one shape.
+            for key, sub in value.items():
+                if key in properties or sub is None:
+                    continue
+                reason = _matches(each, sub)
+                if reason:
+                    return _under(str(key), reason)
     if isinstance(value, list) and isinstance(schema.get("items"), dict):
         for i, item in enumerate(value):
             reason = _matches(schema["items"], item)
@@ -395,6 +633,9 @@ def check_arguments(spec: OperationSpec, args: Any) -> dict[str, Any]:
         raise OperationError(
             "invalid_argument", f"{spec.name}: arguments must be a mapping, got {type(args).__name__}")
     args = {key: _without_null_keys(value) for key, value in args.items()}
+    guard = _GUARDS.get(spec.name)
+    if guard is not None:
+        guard(args)
     unknown = sorted(k for k in args if k not in spec.params)
     if unknown:
         raise OperationError(

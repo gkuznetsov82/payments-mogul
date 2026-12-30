@@ -1,7 +1,10 @@
 /* The guided delete dialog (spec 97 §Delete and §Editor UI; ADR-0012
- * decision 22): it lists the remaining references and offers cancel, rebind,
- * remove dependents and cascade. A choice is handed to the page to preview;
- * the dialog deletes nothing.
+ * decisions 22, 27 and 29; acceptance criteria 28 and 30, UI side): it lists
+ * the remaining references and offers cancel, rebind, remove dependents and
+ * cascade. A path that cannot be used is shown disabled with its reason;
+ * rebind is hidden for `delete_pop`; for a vendor's last product the cascade
+ * says that it also deletes the vendor. A choice is handed to the page to
+ * preview; the dialog deletes nothing.
  */
 
 import { render, screen, within } from "@testing-library/react";
@@ -9,9 +12,10 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 
 import { DeleteDialog, type DeleteDialogProps } from "../components/DeleteDialog";
-import { referencesOf, type DeleteAttempt } from "../lib/deleteFlow";
+import { offeredPaths, referencesOf, type DeleteAttempt } from "../lib/deleteFlow";
 import type { Refusal } from "../lib/editorTypes";
 import { deleteCaptured, GIFT_LINK_PATH } from "./deleteHarness";
+import { DELETE_BETA, DELETE_POP, lastProductCaptured } from "./lastProductHarness";
 
 const refusal = deleteCaptured.productRefused().body.refusal!;
 const operation = {
@@ -52,6 +56,15 @@ function twoReferences(): Refusal {
 
 function options(select: HTMLElement): string[] {
   return Array.from((select as HTMLSelectElement).options).map((o) => o.textContent ?? "");
+}
+
+/** The reasons the dialog shows, by path. */
+function shownReasons(): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const row of screen.queryAllByTestId("delete-unavailable-reason")) {
+    out[row.getAttribute("data-path") ?? ""] = row.textContent ?? "";
+  }
+  return out;
 }
 
 describe("DeleteDialog", () => {
@@ -210,42 +223,93 @@ describe("DeleteDialog", () => {
     expect(onChoose).toHaveBeenLastCalledWith("remove_dependents");
   });
 
-  it("disables a path the service said cannot settle the references", () => {
+  it("shows a path that cannot be used disabled, with the reason, before the author chooses", async () => {
+    // A region cannot stand without its calendar, and the draft has no other calendar.
     const calendar = deleteCaptured.calendarRefused().body.refusal!;
-    const blockedAnswer = deleteCaptured.calendarRemoveDependentsBlocked().body.refusal!;
+    const { onChoose, user } = setup({
+      refusal: calendar,
+      operation: { op: "delete_calendar", args: { calendar_id: "cal_main" } },
+    });
+    const details = calendar.details as { unavailable: Record<string, string> };
+    for (const [id, path] of [
+      ["delete-rebind", "rebind"],
+      ["delete-remove-dependents", "remove_dependents"],
+    ]) {
+      const button = screen.getByTestId(id);
+      expect(button).toBeDisabled();
+      expect(button).toHaveAttribute("data-unavailable", "true");
+      expect(button).toHaveAttribute("title", `Cannot be used: ${details.unavailable[path]}`);
+      // The reason is on the page, and the button points at it.
+      const why = document.getElementById(button.getAttribute("aria-describedby")!)!;
+      expect(why).toHaveAttribute("data-path", path);
+      expect(why.textContent).toContain(details.unavailable[path]);
+    }
+    expect(shownReasons().remove_dependents).toContain("Remove dependents cannot be used.");
+    expect(shownReasons().remove_dependents).toContain("no dependent row to remove");
+    expect(shownReasons().rebind).toContain("Rebind cannot be used.");
+    expect(shownReasons().rebind).toContain("regions[region_home].calendar_id");
+    // No picker and no map for a rebind that has no target.
+    expect(screen.queryByTestId("delete-rebind-section")).toBeNull();
+    expect(screen.queryByTestId("delete-rebind-target")).toBeNull();
+    // A click on a disabled path chooses nothing.
+    await user.click(screen.getByTestId("delete-remove-dependents"));
+    expect(onChoose).not.toHaveBeenCalled();
+
+    // The cascade can be used, and says what else it deletes.
+    const cascade = screen.getByTestId("delete-cascade");
+    expect(cascade).toBeEnabled();
+    expect(cascade).toHaveAttribute("data-unavailable", "false");
+    expect(cascade).toHaveTextContent("Cascade: also delete region 'region_home'");
+    await user.click(cascade);
+    expect(onChoose).toHaveBeenLastCalledWith("cascade");
+  });
+
+  it("keeps the reasons when the refused path is shown as the last attempt", () => {
+    const calendar = deleteCaptured.calendarRefused().body.refusal!;
+    const answer = deleteCaptured.calendarRemoveDependentsBlocked().body.refusal!;
     setup({
       refusal: calendar,
       operation: { op: "delete_calendar", args: { calendar_id: "cal_main" } },
-      blocked: ["remove_dependents"],
+      unavailable: answer.details.unavailable as Record<string, string>,
       attempt: {
         onReference: "remove_dependents",
         rebindMap: null,
         status: 422,
-        reason: blockedAnswer.reason,
-        message: blockedAnswer.message,
+        reason: answer.reason,
+        message: answer.message,
         path: null,
       },
     });
     expect(screen.getByTestId("delete-remove-dependents")).toBeDisabled();
-    expect(screen.getByTestId("delete-remove-dependents")).toHaveAttribute("data-blocked", "true");
     expect(screen.getByTestId("delete-cascade")).toBeEnabled();
     expect(screen.getByTestId("delete-attempt-message")).toHaveTextContent(
       "cannot settle 1 reference(s)",
     );
-    // The draft has no other calendar: the picker says so, and typing stays possible.
-    expect(options(screen.getByTestId("delete-rebind-target"))).toEqual([
-      "no other target in the draft",
-    ]);
-    expect(screen.getByTestId("delete-rebind-map")).toBeInTheDocument();
+    expect(Object.keys(shownReasons()).sort()).toEqual(["rebind", "remove_dependents"]);
   });
 
-  it("offers only the paths the refusal and the catalog both name", () => {
-    const withdrawn = deleteCaptured.calendarRemoveDependentsBlocked().body.refusal!;
+  it("the reasons it is given win over those of the refusal", () => {
+    // Every path of the refusal can be used; the page learned later that one cannot.
+    setup({ unavailable: { remove_dependents: "the service said no" } });
+    expect(screen.getByTestId("delete-remove-dependents")).toBeDisabled();
+    expect(shownReasons()).toEqual({
+      remove_dependents: "Remove dependents cannot be used. the service said no",
+    });
+    expect(screen.getByTestId("delete-rebind-section")).toBeInTheDocument();
+    expect(screen.getByTestId("delete-cascade")).toBeEnabled();
+    expect(screen.getByTestId("delete-cascade")).toHaveTextContent(/^Cascade$/);
+    expect(screen.queryByTestId("delete-cascade-also")).toBeNull();
+  });
+
+  it("does not show a path the refusal neither offers nor gives a reason for, nor one the operation does not take", () => {
+    const withdrawn = JSON.parse(JSON.stringify(refusal)) as Refusal;
+    withdrawn.details.choices = ["cancel", "rebind", "cascade"];
     const { unmount } = setup({ refusal: withdrawn });
     expect(screen.queryByTestId("delete-remove-dependents")).toBeNull();
     expect(screen.getByTestId("delete-cascade")).toBeInTheDocument();
     expect(screen.getByTestId("delete-rebind")).toBeInTheDocument();
     expect(screen.getByTestId("delete-cancel")).toBeInTheDocument();
+    expect(screen.queryByTestId("delete-unavailable")).toBeNull();
     unmount();
     setup({ choices: ["refuse", "cascade"] });
     expect(screen.queryByTestId("delete-remove-dependents")).toBeNull();
@@ -275,5 +339,182 @@ describe("DeleteDialog", () => {
     expect(options(screen.getByTestId("delete-rebind-target"))).toEqual([
       "no other target in the draft",
     ]);
+  });
+});
+
+/* Spec 97 acceptance criterion 28, in the dialog: on the default world
+ * unchanged, deleting a linked product offers cascade and shows rebind and
+ * remove dependents as unavailable with the reason; the cascade says that it
+ * also deletes the vendor. The refusal is the one the service gave. */
+describe("DeleteDialog: a vendor's last product (criterion 28)", () => {
+  const catalog = lastProductCaptured.catalog().body;
+  const lastProduct = lastProductCaptured.productRefused().body.refusal!;
+  const LAST = "'prod_prepaid_beta' is the last product of vendor 'vendor_beta'";
+
+  function setupLast(props: Partial<DeleteDialogProps> = {}) {
+    return setup({
+      refusal: lastProduct,
+      operation: DELETE_BETA,
+      choices: offeredPaths(catalog, "delete_product")!,
+      document: null,
+      ...props,
+    });
+  }
+
+  it("lists the references, the link of the Pop among them", () => {
+    setupLast();
+    const rows = screen.getAllByTestId("delete-reference");
+    expect(rows.map((r) => r.getAttribute("data-kind"))).toEqual([
+      "product_link",
+      "deposit_opening_holder",
+      "deposit_opening_holder",
+    ]);
+    expect(rows[0]).toHaveAttribute(
+      "data-path",
+      "world.pops[pop_main].product_links[vendor_beta/prod_prepaid_beta]",
+    );
+    expect(screen.getByTestId("delete-heading")).toHaveTextContent("3 references remain");
+  });
+
+  it("offers the cascade and says that it also deletes the vendor", async () => {
+    const { onChoose, user } = setupLast();
+    const cascade = screen.getByTestId("delete-cascade");
+    expect(cascade).toBeEnabled();
+    expect(cascade).toHaveTextContent("Cascade: also delete vendor 'vendor_beta'");
+    expect(screen.getByTestId("delete-cascade-also")).toHaveTextContent(
+      "Cascade also deletes vendor 'vendor_beta'.",
+    );
+    // The chosen path goes to the page, which previews it before any confirm.
+    await user.click(cascade);
+    expect(onChoose).toHaveBeenCalledTimes(1);
+    expect(onChoose).toHaveBeenCalledWith("cascade");
+    // What that preview lists is the service's: the product, then its vendor.
+    const removed = lastProductCaptured.productCascadeRemoved().body.removed;
+    expect(removed.slice(0, 2).map((r) => [r.kind, r.id])).toEqual([
+      ["product", "vendor_beta/prod_prepaid_beta"],
+      ["vendor", "vendor_beta"],
+    ]);
+  });
+
+  it("shows rebind and remove dependents as unavailable, with the reason", async () => {
+    const { onChoose, user } = setupLast();
+    for (const id of ["delete-rebind", "delete-remove-dependents"]) {
+      const button = screen.getByTestId(id);
+      expect(button).toBeDisabled();
+      expect(button).toHaveAttribute("data-unavailable", "true");
+      expect(button.getAttribute("title")).toContain(LAST);
+      await user.click(button);
+    }
+    expect(onChoose).not.toHaveBeenCalled();
+    const reasons = shownReasons();
+    expect(Object.keys(reasons).sort()).toEqual(["rebind", "remove_dependents"]);
+    expect(reasons.rebind).toContain("Rebind cannot be used.");
+    expect(reasons.remove_dependents).toContain("Remove dependents cannot be used.");
+    for (const why of Object.values(reasons)) {
+      expect(why).toContain(LAST);
+      expect(why).toContain("adds another product to the vendor or deletes the vendor");
+    }
+    // Nothing to pick for a path that cannot be used.
+    expect(screen.queryByTestId("delete-rebind-section")).toBeNull();
+    expect(screen.queryByTestId("delete-rebind-target")).toBeNull();
+    expect(screen.getByTestId("delete-cancel")).toBeEnabled();
+  });
+
+  it("says the same when the author asked for a path that cannot be used", () => {
+    const asked = lastProductCaptured.productRemoveDependentsRefused().body.refusal!;
+    expect(asked.reason).toBe("would_leave_vendor_without_product");
+    setupLast({ refusal: asked });
+    expect(screen.getByTestId("delete-cascade")).toHaveTextContent("also delete vendor 'vendor_beta'");
+    expect(screen.getByTestId("delete-remove-dependents")).toBeDisabled();
+    expect(screen.getByTestId("delete-rebind")).toBeDisabled();
+    expect(Object.keys(shownReasons()).sort()).toEqual(["rebind", "remove_dependents"]);
+  });
+
+  it("offers the cascade also when nothing references the product", async () => {
+    const solo = lastProductCaptured.soloRefused().body.refusal!;
+    const { onChoose, user } = setupLast({
+      refusal: solo,
+      operation: { op: "delete_product", args: { product_id: "prod_solo", vendor_id: "vendor_solo" } },
+    });
+    expect(screen.getByTestId("delete-dialog")).toHaveAttribute("data-reference-count", "0");
+    expect(screen.getByTestId("delete-heading")).toHaveTextContent(
+      "No reference remains. Choose how to delete it",
+    );
+    expect(screen.queryByTestId("delete-references")).toBeNull();
+    expect(screen.getByTestId("delete-remove-dependents")).toBeDisabled();
+    expect(shownReasons().remove_dependents).toContain(
+      "'prod_solo' is the last product of vendor 'vendor_solo'",
+    );
+    await user.click(screen.getByTestId("delete-cascade"));
+    expect(onChoose).toHaveBeenCalledWith("cascade");
+    expect(screen.getByTestId("delete-cascade")).toHaveTextContent(
+      "Cascade: also delete vendor 'vendor_solo'",
+    );
+  });
+
+  it("names how many more entities a wide cascade deletes, and lists them", () => {
+    const wide = JSON.parse(JSON.stringify(lastProduct)) as Refusal;
+    wide.details.also_deletes = [
+      { kind: "product", vendor_id: "v", product_id: "p" },
+      { kind: "vendor", vendor_id: "v" },
+      { kind: "region", region_id: "r" },
+    ];
+    setupLast({ refusal: wide });
+    expect(screen.getByTestId("delete-cascade")).toHaveTextContent("Cascade: also delete 3 more entities");
+    expect(screen.getByTestId("delete-cascade-also")).toHaveTextContent(
+      "Cascade also deletes product 'v/p', vendor 'v', region 'r'.",
+    );
+  });
+});
+
+/* Spec 97 acceptance criterion 30, in the dialog: `delete_pop` on a banked
+ * Pop does not offer rebind. */
+describe("DeleteDialog: delete_pop (criterion 30)", () => {
+  const catalog = lastProductCaptured.catalog().body;
+  const popRefusal = lastProductCaptured.popRefused().body.refusal!;
+
+  it("hides rebind: no button, no picker, no map, and no reason for a path that is none", async () => {
+    const { onChoose, user } = setup({
+      refusal: popRefusal,
+      operation: DELETE_POP,
+      choices: offeredPaths(catalog, "delete_pop")!,
+      document: null,
+    });
+    expect(screen.getByTestId("delete-dialog")).toHaveAttribute("data-op", "delete_pop");
+    const row = screen.getByTestId("delete-reference");
+    expect(row).toHaveAttribute("data-kind", "deposit_opening_holder");
+    expect(screen.queryByTestId("delete-rebind")).toBeNull();
+    expect(screen.queryByTestId("delete-rebind-section")).toBeNull();
+    expect(screen.queryByTestId("delete-rebind-target")).toBeNull();
+    expect(screen.queryByTestId("delete-rebind-map")).toBeNull();
+    expect(screen.queryByTestId("delete-unavailable")).toBeNull();
+    expect(screen.getByTestId("delete-dialog").textContent).not.toMatch(/rebind/i);
+    // The paths that settle it are there.
+    expect(screen.getByTestId("delete-cascade")).toBeEnabled();
+    await user.click(screen.getByTestId("delete-remove-dependents"));
+    expect(onChoose).toHaveBeenCalledWith("remove_dependents");
+  });
+
+  it("hides rebind on the refusal alone, whatever the page offers", () => {
+    // Every `on_reference` value offered: the refusal still names no rebind.
+    setup({ refusal: popRefusal, operation: DELETE_POP, document: null });
+    expect(screen.queryByTestId("delete-rebind")).toBeNull();
+    expect(screen.queryByTestId("delete-rebind-section")).toBeNull();
+    expect(screen.getByTestId("delete-remove-dependents")).toBeEnabled();
+  });
+
+  it("hides rebind on the catalog entry alone, for a refusal that names no paths", () => {
+    const bare = JSON.parse(JSON.stringify(popRefusal)) as Refusal;
+    delete bare.details.choices;
+    delete bare.details.unavailable;
+    setup({
+      refusal: bare,
+      operation: DELETE_POP,
+      choices: offeredPaths(catalog, "delete_pop")!,
+      document: null,
+    });
+    expect(screen.queryByTestId("delete-rebind")).toBeNull();
+    expect(screen.getByTestId("delete-remove-dependents")).toBeEnabled();
+    expect(screen.getByTestId("delete-cascade")).toBeEnabled();
   });
 });

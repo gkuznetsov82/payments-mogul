@@ -26,7 +26,8 @@ from typing import Any
 from engine.world_builder.editor import document as d
 from engine.world_builder.editor.errors import OperationError
 from engine.world_builder.editor.registry import (
-    BOOLEAN, INTEGER, OBJECT, STRING, OpContext, array_of, described, enum, operation,
+    BOOLEAN, INTEGER, STRING, OpContext, array_of, choice, described, enum, mapping_of, operation,
+    option,
 )
 
 _ROUNDING_MODES = ("half_up", "half_even", "down", "up", "floor", "ceiling")
@@ -276,9 +277,9 @@ def set_currency_catalog(ctx: OpContext, args: dict[str, Any]) -> None:
 _FX_LOCAL_FILE = {
     "type": "object",
     "properties": {
-        "enabled": BOOLEAN,
-        "path": STRING,
-        "format": enum(("yaml", "json", "csv")),
+        "enabled": described(BOOLEAN, "fx.sources.local_file.enabled"),
+        "path": described(STRING, "fx.sources.local_file.path"),
+        "format": enum(("yaml", "json", "csv"), "fx.sources.local_file.format"),
     },
     "required": ["path"],
     "additionalProperties": False,
@@ -287,13 +288,16 @@ _FX_LOCAL_FILE = {
 _FRANKFURTER_SOURCE = {
     "type": "object",
     "properties": {
-        "source_id": STRING,
-        "enabled": BOOLEAN,
-        "base_url": STRING,
+        "source_id": described(STRING, "The id fx.source_refs names the source by"),
+        "enabled": described(BOOLEAN, "fx.frankfurter_sources[].enabled"),
+        "base_url": described(STRING, "fx.frankfurter_sources[].base_url"),
         "base_country": described(STRING, "ISO 3166-1 alpha-2"),
-        # A free-form map: its keys are country codes the author chooses.
-        "country_provider_map": described(OBJECT, "country code -> provider name"),
-        "default_provider": STRING,
+        # A map whose keys are country codes the author chooses.
+        "country_provider_map": mapping_of(
+            described(STRING, "The provider name for that country"),
+            "country code -> provider name",
+            key=described(STRING, "ISO 3166-1 alpha-2 country code")),
+        "default_provider": described(STRING, "The provider of a country the map does not name"),
     },
     "required": ["source_id", "base_country"],
     "additionalProperties": False,
@@ -311,9 +315,12 @@ _FRANKFURTER_SOURCE = {
         "clear_local_file": described(BOOLEAN, "true removes fx.sources.local_file"),
         "frankfurter_sources": array_of(
             _FRANKFURTER_SOURCE, "fx.frankfurter_sources (replaces the whole list)"),
-        "source_refs": array_of(STRING, "fx.source_refs (replaces the whole list; [] removes it)"),
+        "source_refs": array_of(
+            described(STRING, "source_id of one Frankfurter source"),
+            "fx.source_refs (replaces the whole list; [] removes it)"),
         "remove": described(BOOLEAN, "true removes the fx section"),
     },
+    choices=(choice(option("set", "local_file"), option("remove", "clear_local_file")),),
     companions=(
         "a first set_fx must give source_policy",
         "remove is given alone; local_file and clear_local_file are not given together",

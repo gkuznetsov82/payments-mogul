@@ -1430,8 +1430,9 @@ def test_nested_unknown_keys_written_declared_keys_still_apply(example):
 
 def test_nested_unknown_keys_written_every_fixed_shape_is_closed():
     """Every nested object of this family that declares its keys refuses the
-    rest; an object left open is a map whose keys the author names."""
-    open_maps = {
+    rest. The only other objects are the maps whose keys the author names, and
+    each of those declares the shape of its values."""
+    authored_maps = {
         ("create_product", "coding_table"), ("create_product", "entity_roles"),
         ("update_product", "coding_table"), ("clone_vendor", "product_id_map"),
         ("create_vendor", "product.coding_table"), ("create_vendor", "product.entity_roles"),
@@ -1444,10 +1445,13 @@ def test_nested_unknown_keys_written_every_fixed_shape_is_closed():
         for option in schema.get("anyOf", ()):
             walk(name, path, option)
         if schema.get("type") == "object":
-            if "properties" in schema:
-                assert schema.get("additionalProperties") is False, (name, path)
+            each = schema.get("additionalProperties")
+            if each is False:
+                assert "properties" in schema, (name, path)
             else:
+                assert isinstance(each, dict) and each, (name, path)
                 found.add((name, path))
+                walk(name, f"{path}.*", each)
             for key, sub in (schema.get("properties") or {}).items():
                 walk(name, f"{path}.{key}", sub)
         walk(name, path, schema.get("items"))
@@ -1455,7 +1459,25 @@ def test_nested_unknown_keys_written_every_fixed_shape_is_closed():
     for name in ALL_OPS:
         for key, schema in registry.get_spec(name).params.items():
             walk(name, key, schema)
-    assert found == open_maps
+    assert found == authored_maps
+
+
+def test_a_map_value_of_another_shape_is_refused(example):
+    """A map whose keys the author names checks every value against its one
+    shape: a misnamed key or a value of another type is refused, not written."""
+    err = refused(example, ("create_product", {
+        **CHANNEL_PRODUCT, "coding_table": {"default": {"mcc": "5411", "threeds_rate": 0, "rate": 1}}}))
+    assert (err.reason, err.details["unknown"]) == ("unknown_argument", ["rate"])
+    err = refused(example, ("create_product", {
+        **CHANNEL_PRODUCT, "coding_table": {"default": {"mcc": "5411", "threeds_rate": 0},
+                                            "grocery": {"mcc": "5411"}}}))
+    assert (err.reason, err.details["missing"]) == ("invalid_argument", ["threeds_rate"])
+    err = refused(example, ("clone_vendor", {
+        "vendor_id": ALPHA, "new_vendor_id": "vendor_gamma", "product_id_map": {ALPHA_CARD: 7}}))
+    assert (err.reason, err.details["argument"]) == ("invalid_argument", "product_id_map")
+    err = refused(example, ("create_product", {
+        **CHANNEL_PRODUCT, "entity_roles": {"self_agent": {"agent_id": MERCHANTS, "vendor_id": MERCHANTS}}}))
+    assert (err.reason, err.details["unknown"]) == ("unknown_argument", ["vendor_id"])
 
 
 # Finding empty-string-ids-accepted: (operation, arguments) that name a new id.

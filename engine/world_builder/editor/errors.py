@@ -13,6 +13,20 @@ Two kinds:
 
 Neither is a validation diagnostic. Validation stays the loader's job; these
 say why the editor did not even produce a document to validate.
+
+Stable reasons of a refused delete (spec 97 §Delete):
+
+- `references_remain`: references remain and the chosen path does not settle
+  them. `details` carries `target`, `references`, `choices` (`cancel` and the
+  paths that can be used), `unavailable` (path -> why it cannot be used) and
+  `also_deletes` (the entities `cascade` deletes beyond the target).
+- `would_leave_vendor_without_product`: `delete_product` of a vendor's last
+  product on a path other than `cascade`, when the batch leaves the vendor
+  with no product. Same `details`.
+- `rebind_target_invalid`: a rebind target is missing or cannot be named by
+  the reference.
+- `rebind_not_offered`: `rebind` asked of a delete that does not offer it
+  (`delete_pop`).
 """
 
 from __future__ import annotations

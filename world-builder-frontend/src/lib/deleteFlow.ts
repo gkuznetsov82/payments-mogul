@@ -1,25 +1,37 @@
-// The guided delete (spec 97 §Delete, ADR-0012 decision 22), as the page
-// follows it.
+// The guided delete (spec 97 §Delete, ADR-0012 decisions 22, 27 and 29), as
+// the page follows it.
 //
 // A delete with the default `on_reference` is refused while references
 // remain, and the refusal lists them. The author then chooses a path: rebind
 // every reference to another target, remove the dependents, or cascade. The
-// chosen path is PREVIEWED (the same delete with `on_reference`, and
-// `rebind_map` for a rebind); the ordinary preview dialog lists what it
-// removes and rebinds, and only Confirm applies it. The service may refuse the
-// chosen path too (a rebind target that does not exist, a dependent row that
-// cannot be removed); the author then chooses again.
+// refusal says which paths can be used (`details.choices`), why each other
+// path cannot (`details.unavailable`), and what a cascade deletes beyond the
+// target (`details.also_deletes`: the vendor of a last product). A delete of a
+// vendor's last product that nothing references is refused the same way, with
+// its own reason, and offers the cascade. The chosen path is PREVIEWED (the
+// same delete with `on_reference`, and `rebind_map` for a rebind); the
+// ordinary preview dialog lists what it removes and rebinds, and only Confirm
+// applies it. The service may refuse the chosen path too (a rebind target
+// that does not exist); the author then chooses again.
 //
-// Nothing here validates. The reference list, the choices and every refusal
-// are the service's. `rebindCandidates` only offers ids the draft already
-// holds as suggestions; the service decides whether a target is valid.
+// Nothing here validates. The reference list, the paths, their reasons and
+// every refusal are the service's. `rebindCandidates` only offers ids the
+// draft already holds as suggestions; the service decides whether a target is
+// valid.
 
 import type { PreviewState } from "../hooks/useEditorSession";
-import type { Catalog, OnReference, OperationCall, Refusal } from "./editorTypes";
+import type { AlsoDeleted, Catalog, OnReference, OperationCall, Refusal } from "./editorTypes";
 import { formatValue, knownValuesByKey } from "./editorFormat";
 
 /** The refusal reason of a delete that still has references. */
 export const REFERENCES_REMAIN = "references_remain";
+
+/** The refusal reason of a delete of a vendor's last product on a path other
+ *  than cascade. It offers paths like `references_remain` does. */
+export const LAST_PRODUCT = "would_leave_vendor_without_product";
+
+/** The paths that settle references, in the order the dialog shows them. */
+export const DELETE_PATHS: OnReference[] = ["rebind", "remove_dependents", "cascade"];
 
 /** One field that still names the entity (`Reference.to_dict` of the service). */
 export interface DeleteReference {
@@ -56,8 +68,12 @@ export interface DeleteFlow {
   refusal: Refusal;
   /** Every reference a refusal of this flow has named, by path, first seen first. */
   references: DeleteReference[];
-  /** Paths the service said cannot settle the references (`details.blocked`). */
-  blocked: string[];
+  /** The `on_reference` values the catalog entry of the operation offers
+   *  (`delete_pop` offers no rebind). */
+  offered: OnReference[];
+  /** Paths the service said cannot be used, each with its reason
+   *  (`details.unavailable` of every refusal of the flow). */
+  unavailable: Record<string, string>;
   /** The last chosen path, when the service refused it. */
   attempt: DeleteAttempt | null;
   /** The refused preview the dialog belongs to. The flow is over once the
@@ -117,42 +133,87 @@ export function choicesOf(refusal: Refusal | null | undefined): string[] | null 
   return listed.filter((c): c is string => typeof c === "string");
 }
 
-function takesOnReference(catalog: Catalog | null, op: string): boolean {
-  if (!catalog) return false;
+/** The paths a refusal says cannot be used, each with the reason
+ *  (`details.unavailable`). */
+export function unavailableOf(refusal: Refusal | null | undefined): Record<string, string> {
+  const listed = refusal?.details?.unavailable;
+  const out: Record<string, string> = {};
+  if (!isRecord(listed)) return out;
+  for (const [path, why] of Object.entries(listed)) {
+    const reason = text(why);
+    if (reason !== null) out[path] = reason;
+  }
+  return out;
+}
+
+/** What a cascade deletes beyond the target (`details.also_deletes`). */
+export function alsoDeletesOf(refusal: Refusal | null | undefined): AlsoDeleted[] {
+  const listed = refusal?.details?.also_deletes;
+  if (!Array.isArray(listed)) return [];
+  return listed.filter(
+    (entry): entry is AlsoDeleted => isRecord(entry) && text(entry.kind) !== null,
+  );
+}
+
+/** One entity of `also_deletes` in words: its kind and its id, `vendor/product`
+ *  for a product and `profile/id` for an entity of a profile. */
+export function describeDeleted(entity: AlsoDeleted): string {
+  const ids = Object.entries(entity)
+    .filter(([key]) => key !== "kind")
+    .map(([, value]) => formatValue(value));
+  return `${entity.kind.replace(/_/g, " ")} '${ids.join("/")}'`;
+}
+
+/** The `on_reference` values the catalog entry of an operation offers, or
+ *  null when the operation takes none. */
+export function offeredPaths(catalog: Catalog | null, op: string): OnReference[] | null {
+  if (!catalog) return null;
   const entry = [...catalog.operations, ...catalog.kits].find((e) => e.name === op);
-  return Boolean(entry && "on_reference" in entry.arguments.properties);
+  const schema = entry?.arguments.properties.on_reference;
+  if (!schema) return null;
+  const listed = Array.isArray(schema.enum) ? schema.enum : ["refuse", ...DELETE_PATHS];
+  return listed.filter((value): value is OnReference =>
+    value === "refuse" || (DELETE_PATHS as unknown[]).includes(value),
+  );
+}
+
+/** Whether a refusal is one of a delete that offers paths: references remain,
+ *  or it is a vendor's last product and the refusal names the paths. */
+function offersPaths(refusal: Refusal): boolean {
+  if (refusal.reason === REFERENCES_REMAIN) return true;
+  return refusal.reason === LAST_PRODUCT && choicesOf(refusal) !== null;
 }
 
 /** Index of the refused delete of a refused preview, or null when the
- *  refusal is not one of a delete that still has references. */
+ *  refusal is not one of a delete that offers paths. */
 export function refusedDeleteIndex(
   preview: PreviewState | null,
   catalog: Catalog | null,
 ): number | null {
   if (!preview || preview.kind !== "refused" || !preview.refusal) return null;
   const refusal = preview.refusal;
-  if (refusal.reason !== REFERENCES_REMAIN || refusal.from_kit) return null;
+  if (!offersPaths(refusal) || refusal.from_kit) return null;
   const index = refusal.index ?? 0;
   const call = preview.operations[index];
-  if (!call || !takesOnReference(catalog, call.op)) return null;
+  if (!call || offeredPaths(catalog, call.op) === null) return null;
   return index;
 }
 
 /** Start a guided delete on the answer of a preview, when that answer is the
- *  refusal of a delete that still has references. */
+ *  refusal of a delete that offers paths. */
 export function startDeleteFlow(
   result: PreviewState | null,
   catalog: Catalog | null,
 ): DeleteFlow | null {
   const index = refusedDeleteIndex(result, catalog);
   if (index === null || !result || result.kind !== "refused" || !result.refusal) return null;
-  const blocked = text(result.refusal.details?.blocked);
   return {
     operations: result.operations,
     index,
     refusal: result.refusal,
     references: referencesOf(result.refusal),
-    blocked: blocked ? [blocked] : [],
+    offered: offeredPaths(catalog, result.operations[index].op) ?? [],
+    unavailable: unavailableOf(result.refusal),
     attempt: null,
     shown: result,
   };
@@ -170,11 +231,10 @@ export function continueDeleteFlow(
   if (!result) return flow;
   if (result.kind !== "refused") return null;
   const refusal = result.refusal;
-  const blocked = text(refusal?.details?.blocked);
   return {
     ...flow,
     references: mergeReferences(flow.references, referencesOf(refusal)),
-    blocked: blocked && !flow.blocked.includes(blocked) ? [...flow.blocked, blocked] : flow.blocked,
+    unavailable: { ...flow.unavailable, ...unavailableOf(refusal) },
     attempt: {
       onReference: choice.onReference,
       rebindMap: choice.rebindMap ?? null,

@@ -57,11 +57,15 @@ log = logging.getLogger("payments_mogul.world_builder.mcp")
 INSTRUCTIONS = (
     "Payments Mogul World Builder edits a simulation world config through named operations. "
     "Read the resource payments-mogul://brief first. Then: open_session, get_world_summary and "
-    "list_diagnostics, list_operations, preview_operations. A preview changes nothing. Call "
-    "apply_preview only after the user confirmed that preview. Never send a replacement YAML "
-    "document as the edit, and never declare a world valid yourself: cite the validation codes "
-    "the tools return. When an amount is opened or paid, ask the user for any missing money fact "
-    "(profile and field, holder, opening amount, payment source, runtime resolution)."
+    "list_diagnostics, list_operations, preview_operations. A preview changes nothing. Tell the "
+    "user about every route mismatch and companion fix a preview reports. Call apply_preview only "
+    "after the user confirmed that preview, and undo_last only after the user confirmed the undo. "
+    "Never send a replacement YAML document as the edit, and never declare a world valid "
+    "yourself: cite the validation codes the tools return. export_world returns the YAML only "
+    "when the diagnostics have no hard error. When an amount is opened or paid, ask the user for "
+    "any missing money fact (profile and field, holder, opening amount, payment source, runtime "
+    "resolution). Leave a kit's intent ids out unless the user named them or the kit asks for a "
+    "choice."
 )
 
 

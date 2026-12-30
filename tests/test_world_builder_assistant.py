@@ -18,6 +18,10 @@ Covers:
 - criterion 12: disconnect, and closing the session, drop the key
 - refusals: unsupported provider kind, malformed requests, upstream errors
   with the key scrubbed, a model that answers YAML instead of a tool call
+- review fixes of 2026-12-30 (ADR-0012 decisions 24, 28, 30): the model reads
+  the route mismatches and companion fixes of a preview and the candidates of
+  a kit refusal, its rules tell it what to do with them, and it has no undo
+  tool and no export tool
 - review findings of the v0.5_editor delivery (the tests named after them):
   `key-unscrubbed-after-drop-in-flight`, `key-survives-disconnect-in-httpx-objects`,
   `reflected-key-in-tool-calls-not-scrubbed`, `base-url-accepted-then-500`
@@ -48,10 +52,12 @@ from fastapi.testclient import TestClient
 
 from engine.world_builder import assistant as assistant_mod
 from engine.world_builder import assistant_adapter
+from engine.world_builder.editor import companion_fixes as companion_fixes_mod
 from engine.world_builder.editor import document as d
 from engine.world_builder.editor import registry
+from engine.world_builder.editor import routes as routes_mod
 from engine.world_builder.editor import summary as summary_mod
-from engine.world_builder.editor.errors import EditorError
+from engine.world_builder.editor.errors import EditorError, OperationError
 from engine.world_builder.editor.session import store
 from engine.world_builder.service import app
 from engine.world_builder.validation import validate_yaml_string
@@ -814,6 +820,182 @@ def test_a_refused_batch_is_told_to_the_model_and_is_not_a_proposal(
     assert no_apply["tools"] == ["get_entity", "describe_operations", "preview_operations"]
     state = client.get(f"/session/{session_id}").json()
     assert state["pending_previews"] == [] and state["revision"] == 0
+
+
+# ------------------------- review fixes: findings, candidates, no undo / export
+
+
+ROUTE_MISMATCH = {
+    "channel": {"vendor_id": "v_channel", "product_id": "p_channel"},
+    "instrument": {"vendor_id": "v_issuer", "product_id": "p_card"},
+    "message": "Spend-Clearing", "direction": "purchase",
+    "arriving_ids": ["Buy-Forwarded"], "pipeline_profile_id": "profile_issuer",
+    "posted_ids": ["Buy-Posted"], "consequence": "the purchase does not lower the balance",
+    "text": "Spend-Clearing from p_channel reaches p_card as Buy-Forwarded; profile_issuer posts on Buy-Posted.",
+}
+COMPANION_FIX = {
+    "fix_id": "E_POP_SETTLEMENT_INVALID:profile_rail",
+    "code": "E_POP_SETTLEMENT_INVALID",
+    "text": "Make load_payer the debtor of the load demand of profile_rail.",
+    "operations": [{"op": "set_demand_parties", "args": {
+        "pipeline_profile_id": "profile_rail", "demand_id": "sd_load_pop_to_rail", "debtor_role": "load_payer"}}],
+}
+
+
+def test_the_model_reads_the_route_mismatches_and_companion_fixes_of_a_preview(
+        client: TestClient, endpoint: Callable[..., FakeEndpoint], monkeypatch: pytest.MonkeyPatch) -> None:
+    """Spec 97 §Assistant rules: the assistant tells the user about route
+    mismatches and companion fixes in a preview, so the tool result carries
+    them in full. The entries here stand in for the editor's findings."""
+    monkeypatch.setattr(routes_mod, "route_mismatches", lambda before, after: [dict(ROUTE_MISMATCH)])
+    monkeypatch.setattr(companion_fixes_mod, "companion_fixes",
+                        lambda before, after, validation: [dict(COMPANION_FIX)])
+    session_id = open_session(client)
+    operations = [{"op": "set_scenario", "args": {"seed": 7}}]
+    fake = endpoint(calls(("preview_operations", {"operations": operations})),
+                    says("The preview has one route mismatch and offers one companion fix."))
+    connect(client, session_id)
+    answer = send(client, session_id, "Change the seed.").json()
+
+    (told,) = tool_results(fake.requests[1])
+    assert told["route_mismatches"] == [ROUTE_MISMATCH]
+    assert told["companion_fixes"] == [COMPANION_FIX]
+    assert "route mismatch" in told["next"] and "companion fix" in told["next"]
+    assert told["next"].count("tell the user each") == 2
+    # They are findings, not diagnostics, and nothing was applied.
+    assert told["valid"] is True and told["errors"]["count"] == 0 and told["applied"] is False
+    # The user reads the same two lists in the preview the page shows.
+    assert answer["preview"]["route_mismatches"] == [ROUTE_MISMATCH]
+    assert answer["preview"]["companion_fixes"] == [COMPANION_FIX]
+    assert client.get(f"/session/{session_id}").json()["revision"] == 0
+
+    # With no finding the lists are there, empty, and nothing more is asked.
+    monkeypatch.setattr(routes_mod, "route_mismatches", lambda before, after: [])
+    monkeypatch.setattr(companion_fixes_mod, "companion_fixes", lambda before, after, validation: [])
+    plain = assistant_mod.run_tool(store.get(session_id), "preview_operations",
+                                   json.dumps({"operations": operations}), [])
+    assert plain["route_mismatches"] == [] and plain["companion_fixes"] == []
+    assert plain["next"] == "The preview waits for the user to confirm it in World Builder."
+
+
+def test_a_kit_refusal_with_candidates_is_told_to_the_model_whole(
+        client: TestClient, endpoint: Callable[..., FakeEndpoint], monkeypatch: pytest.MonkeyPatch) -> None:
+    """Spec 97 §Fitting kits to existing routes: a kit that finds several
+    candidates fails the preview with `missing_argument` and lists them. The
+    model reads the list, so it can ask the user to choose."""
+    def refuse(doc: Any, operations: Any) -> Any:
+        raise OperationError(
+            "missing_argument", "the routes of the world deliver purchases under two ids; choose one",
+            details={"missing": ["spend_intent_id"],
+                     "candidates": {"spend_intent_id": ["Buy-One", "Buy-Two"]}})
+
+    monkeypatch.setattr(registry, "run_batch", refuse)
+    session_id = open_session(client)
+    fake = endpoint(calls(("preview_operations", {"operations": [{"op": "kit_prepaid_issuer", "args": {}}]})),
+                    says("The world delivers purchases under Buy-One and Buy-Two. Which one should the issuer post on?"))
+    connect(client, session_id)
+    answer = send(client, session_id, "Add a prepaid issuer.").json()
+    assert answer["proposals"] == [] and answer["preview"] is None
+
+    (told,) = tool_results(fake.requests[1])
+    assert told["reason"] == "operation_refused"
+    assert told["refusal"]["reason"] == "missing_argument"
+    assert told["refusal"]["details"]["missing"] == ["spend_intent_id"]
+    assert told["refusal"]["details"]["candidates"] == {"spend_intent_id": ["Buy-One", "Buy-Two"]}
+    assert client.get(f"/session/{session_id}").json()["pending_previews"] == []
+
+
+def test_the_assistant_has_no_undo_tool_and_no_export_tool(
+        client: TestClient, endpoint: Callable[..., FakeEndpoint]) -> None:
+    """ADR-0012 decision 30 gives `undo_last` and `export_world` to the MCP
+    server. The in-app assistant gets neither: a call to one is refused and
+    changes nothing, and no assistant route undoes or exports."""
+    assert assistant_mod.TOOL_NAMES == ("get_entity", "describe_operations", "preview_operations")
+    offered = [t["function"]["name"] for t in assistant_mod.tool_definitions()]
+    assert offered == list(assistant_mod.TOOL_NAMES)
+    for name in offered:
+        assert not any(word in name for word in ("undo", "redo", "export", "apply", "save"))
+
+    session_id = open_session(client)
+    applied = client.post(f"/session/{session_id}/apply", json={"preview_id": client.post(
+        f"/session/{session_id}/preview",
+        json={"operations": [{"op": "set_scenario", "args": {"seed": 7}}]}).json()["preview_id"]})
+    assert applied.status_code == 200 and applied.json()["undo_depth"] == 1
+    before = client.get(f"/session/{session_id}").json()
+
+    fake = endpoint(
+        calls(("undo_last", {"session_id": session_id, "revision": 1, "confirm": True}),
+              ("export_world", {"session_id": session_id}),
+              ("undo", {}), ("export", {})),
+        says("I cannot undo or export. Use Undo and Export in World Builder."))
+    connect(client, session_id)
+    answer = send(client, session_id, "Undo that and export the world.").json()
+    assert answer["proposals"] == [] and answer["preview"] is None
+    results = tool_results(fake.requests[1])
+    assert len(results) == 4
+    for result in results:
+        assert result["reason"] == "unknown_tool"
+        assert result["tools"] == ["get_entity", "describe_operations", "preview_operations"]
+        assert "yaml" not in json.dumps(result).lower()
+    after = client.get(f"/session/{session_id}").json()
+    assert after["revision"] == before["revision"] == 1 and after["undo_depth"] == 1
+    assert after["document"]["yaml_text"] == before["document"]["yaml_text"]
+    # The tools offered on the wire are the same three.
+    assert [t["function"]["name"] for t in fake.requests[0]["body"]["tools"]] == offered
+
+    assistant_paths = sorted(route.path for route in assistant_mod.router.routes)
+    assert assistant_paths == sorted([
+        "/session/{session_id}/assistant", "/session/{session_id}/assistant/connect",
+        "/session/{session_id}/assistant/message", "/session/{session_id}/assistant/disconnect"])
+
+
+def test_the_assistant_rules_carry_the_review_fixes(
+        client: TestClient, endpoint: Callable[..., FakeEndpoint]) -> None:
+    """Spec 97 §Assistant rules: the assistant tells the user about route
+    mismatches and companion fixes in a preview; it leaves intent ids out of a
+    kit proposal unless the user named them or the kit asked for a choice;
+    and, given candidates, it asks the user to choose."""
+    session_id = open_session(client)
+    fake = endpoint(says("Hello."))
+    connect(client, session_id)
+    assert send(client, session_id, "Hello.").status_code == 200
+    system = " ".join(system_text(fake.requests[0]).split())
+    rules = " ".join(assistant_mod.ASSISTANT_RULES.split())
+    assert rules in system
+
+    assert "Tell the user about every route mismatch and every companion fix a preview reports" in rules
+    assert "a purchase does not lower the balance, or a refund does not raise it" in rules
+    assert "It is not a validation error and the preview can still be confirmed" in rules
+    assert "No fix is applied unasked" in rules
+    assert "preview_operations again with the same batch plus the fix's operations" in rules
+    assert ("Leave a kit's purchase, refund and authorization intent ids out of a proposal unless the "
+            "user named them or the kit asked for a choice") in rules
+    assert "The kit reads them from the routes and issuer profiles the world already has" in rules
+    assert "When a kit refusal lists candidates for an argument, show the candidates to the user and ask which one to use" in rules
+    assert "Do not choose one yourself" in rules
+    # The brief names two tools of the MCP server; the rules say they are not the assistant's.
+    brief = (Path(__file__).parent.parent / "docs" / "spec" / "102-world-builder-learning-path.md").read_text()
+    assert "`undo_last`" in brief and "`export_world`" in brief
+    assert "You have no tool that undoes a batch and none that exports the world" in rules
+    assert "The user undoes, redoes and exports in World Builder" in rules
+    # The earlier rules stand.
+    assert "Never return a replacement YAML document" in rules
+    assert "every money fact" in rules and "Cite the validation codes" in rules
+    preview_tool = next(t["function"] for t in assistant_mod.tool_definitions()
+                        if t["function"]["name"] == "preview_operations")
+    assert "route_mismatches" in preview_tool["description"] and "companion_fixes" in preview_tool["description"]
+    assert "candidates" in preview_tool["description"]
+
+    # The rules name no id of a shipped world.
+    world = store.get(session_id).doc
+    shipped = {p["pop_id"] for p in world["world"]["pops"]}
+    for vendor in world["world"]["vendor_agents"]:
+        shipped.add(vendor["vendor_id"])
+        shipped.update(p["product_id"] for p in vendor["products"])
+    shipped.update(p["pipeline_profile_id"] for p in world["pipeline"]["pipeline_profiles"])
+    assert len(shipped) > 15
+    for world_id in shipped:
+        assert world_id not in rules, world_id
 
 
 def test_a_preview_with_hard_errors_carries_the_loader_codes(

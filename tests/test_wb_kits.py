@@ -38,6 +38,7 @@ from engine.config.loader import load_config_from_string
 from engine.simulation.engine import SimulationEngine
 from engine.world_builder.editor import document as d
 from engine.world_builder.editor import registry
+from engine.world_builder.editor import routes
 from engine.world_builder.editor.errors import EditorError, OperationError
 from engine.world_builder.editor.operations import kit_profiles, kits
 from engine.world_builder.editor.session import SessionStore
@@ -162,7 +163,7 @@ FOUR_PARTY_OP = op(
     acquirer=dict(vendor_id="v_acq", product_id="p_acq", pipeline_profile_id="acq_profile"),
     scheme=dict(vendor_id="v_net", product_id="p_net", pipeline_profile_id="net_profile",
                 fee={"amount_percentage": 0.002, "payer_role": "ctx.instrument"},
-                receipt_opening_amount=0),
+                settlement_opening_amount=0),
     processor=dict(vendor_id="v_proc", product_id="p_proc", pipeline_profile_id="proc_profile"),
     instrument_profile_id=CARD_PROFILE)
 
@@ -461,7 +462,8 @@ EXPECTED_FACTS = {
                            "Custodian cash"},
     "kit_channel": set(),
     "kit_path_sink": {"Fee", "Path-sink or rail vault"},
-    "kit_four_party_card_path": {"Fee", "Path-sink or rail vault"},
+    "kit_four_party_card_path": {"Fee", "Path-sink or rail vault", "Scheme settlement container",
+                                 "Purchase settlement", "Refund settlement"},
     "kit_bank_pop": {"Pop cash", "Pop bank claim", "Backing cash top-up", "Custodian cash"},
     "kit_attach_instrument": {"Instrument opening balance", "Load", "Backing cash top-up",
                               "Issuer customer-funds cash"},
@@ -583,12 +585,22 @@ def test_a_fee_without_its_price_or_its_payer_is_a_missing_money_fact():
 
     doc, _ = staged("kit_four_party_card_path")
     args = copy.deepcopy(FOUR_PARTY_OP["args"])
-    del args["scheme"]["receipt_opening_amount"]
+    del args["scheme"]["settlement_opening_amount"]
     args["processor"]["fee"] = {"amount_percentage": 0.001}
     error = refused(doc, {"op": "kit_four_party_card_path", "args": args})
     assert error.reason == "missing_money_fact" and error.operation == "kit_four_party_card_path"
     assert error.details["missing"] == [
-        "scheme.receipt_opening_amount", "processor.fee.payer_role", "processor.receipt_opening_amount"]
+        "scheme.settlement_opening_amount", "processor.fee.payer_role",
+        "processor.receipt_opening_amount"]
+    # On the scheme of this kit the settlement opening replaces the receipt opening.
+    args = copy.deepcopy(FOUR_PARTY_OP["args"])
+    args["scheme"]["receipt_opening_amount"] = 0
+    error = refused(doc, {"op": "kit_four_party_card_path", "args": args})
+    assert error.reason == "unknown_argument" and error.details["unknown"] == ["receipt_opening_amount"]
+    args = copy.deepcopy(FOUR_PARTY_OP["args"])
+    args["scheme"]["names"] = {"receipt_container_ref": "till"}
+    error = refused(doc, {"op": "kit_four_party_card_path", "args": args})
+    assert error.reason == "unknown_argument" and error.details["unknown"] == ["receipt_container_ref"]
 
 
 EXPECTED_SUGGESTIONS = {
@@ -616,10 +628,11 @@ EXPECTED_SUGGESTIONS = {
         "names.settlement_claim_ref": "settlement_claim", "names.fee_claim_ref": "fee_claim",
         "names.demand_sequence_id": "funding_settlement_demands",
         "spend_intent_id": "Purchase", "refund_intent_id": "Refund"},
+    # The channel is staged on a document that has the issuer: the ids it
+    # forwards under are read from that issuer's profile, not suggested.
     "kit_channel": {
         "vendor_label": SHOPS_V, "product_label": SHOPS, "names.self_agent_role": "self_agent",
-        "names.self_product_role": "self_product",
-        "outgoing_intent_ids.Spend": "Purchase", "outgoing_intent_ids.Return": "Refund"},
+        "names.self_product_role": "self_product"},
     "kit_path_sink": {
         "vendor_label": "v_switch", "product_label": "p_switch",
         "names.self_agent_role": "self_agent", "names.self_product_role": "self_product",
@@ -655,6 +668,16 @@ def test_the_four_party_path_notes_the_ids_and_roles_it_suggests():
                                   ("Return-Authorization", "Refund-Authorization"),
                                   ("Return-Clearing", "Refund"))},
         "scheme.fee.trigger_ids": ["Scheme-Purchase"],
+        "scheme.fee.invoice_issue_date_policy": "same_day",
+        "scheme.fee.payment_due_date_policy": "same_day",
+        "scheme.fee.settlement_value_date_policy": "same_day",
+        "scheme.names.settlement_container_ref": "settlement_container",
+        "scheme.names.demand_sequence_id": "card_settlement_demands",
+        "scheme.names.purchase_demand_id": "sd_p_net_purchase",
+        "scheme.names.refund_demand_id": "sd_p_net_refund",
+        "scheme.names.fee_sequence_id": "sink_fees", "scheme.names.fee_id": "fee_p_net",
+        "settlement.invoice_issue_date_policy": "same_day",
+        "settlement.payment_due_date_policy": "same_day",
         "names.processor_role": "processor", "names.scheme_role": "scheme",
         "names.acquirer_role": "acquirer",
     }
@@ -735,9 +758,14 @@ CONTRACT_TOKENS = {
     models.DEFAULT_POP_CLAIM_REF,
     "self_agent", "self_product", "Withdraw-Payout",
 }
+# Keys, not authored names: `settlement` is an argument spec 97 gives the
+# four-party kit (§Settlement in the four-party kit), and `fees` is the field
+# of a fee sequence in chapter 40, which the route reader reads. A shipped
+# world happens to use both words as claim refs.
+KEYS_NOT_NAMES = {"settlement", "fees"}
 
 
-@pytest.mark.parametrize("module", [kits, kit_profiles], ids=["kits", "kit_profiles"])
+@pytest.mark.parametrize("module", [kits, kit_profiles, routes], ids=["kits", "kit_profiles", "routes"])
 def test_no_kit_module_contains_an_id_of_a_shipped_world(module):
     source = Path(module.__file__).read_text(encoding="utf-8")
     for path in (DEFAULT_PATH, FIXTURE_PATH):
@@ -747,7 +775,7 @@ def test_no_kit_module_contains_an_id_of_a_shipped_world(module):
         assert [i for i in sorted(shipped["party"]) if i in source] == []
         # And every name inside a shipped profile that is not a contract token:
         # intents, ledgers, containers, sequences, fees, demands, claims, roles.
-        quoted = [i for i in sorted(shipped["inner"] - CONTRACT_TOKENS)
+        quoted = [i for i in sorted(shipped["inner"] - CONTRACT_TOKENS - KEYS_NOT_NAMES)
                   if f'"{i}"' in source or f"'{i}'" in source]
         assert quoted == [], quoted
 
@@ -949,14 +977,20 @@ def test_a_dual_message_channel_needs_its_capture_delay():
 
 def test_the_four_party_path_reads_the_issuer_ids_or_asks_for_them():
     doc = world(DIRECT_WORLD[:2] + (PATH_ISSUER_OP,))
-    # Not named and not given: the suggestion is used, and the preview says no
-    # instrument posts on it.
+    read = {"instrument_intents.spend": "Card-Purchase", "instrument_intents.refund": "Card-Refund"}
+    # Not named and not given: read from the issuer profile of the instrument
+    # the new channel accepts.
     ctx = run(doc, without(FOUR_PARTY_OP, "instrument_profile_id"))
-    assert suggested_fields(ctx)["instrument_intents.spend"] == "Purchase"
-    unhandled = notes_of(ctx, "instrument_intent_unhandled")
-    assert len(unhandled) == 1 and unhandled[0]["intent_id"] == "Purchase"
-    # Named: read, and nothing is left unhandled.
+    assert {n["field"]: n["value"] for n in notes_of(ctx, "read_from_document")} == read
+    assert "instrument_intents.spend" not in suggested_fields(ctx)
+    # Named: read from that profile.
     ctx = run(doc, FOUR_PARTY_OP)
+    assert {n["field"]: n["value"] for n in notes_of(ctx, "read_from_document")} == read
+    # No instrument and no profile named: the kit's own suggestion.
+    ctx = run(world(DIRECT_WORLD[:2]), without(FOUR_PARTY_OP, "instrument_profile_id"))
+    assert suggested_fields(ctx)["instrument_intents.spend"] == "Purchase"
+    assert suggested_fields(ctx)["instrument_intents.refund"] == "Refund"
+    # No kit leaves the retired note: a mismatch is the preview's to report.
     assert notes_of(ctx, "instrument_intent_unhandled") == []
     # Given: the author's ids win over the profile.
     ctx = run(doc, without(FOUR_PARTY_OP, instrument_intents={"spend": "Buy", "refund": "Unbuy"}))
@@ -968,7 +1002,9 @@ def test_the_four_party_path_reads_the_issuer_ids_or_asks_for_them():
     assert error.reason == "missing_companion" and error.details["companion"] == "kit_prepaid_issuer"
     error = refused(doc, without(FOUR_PARTY_OP, instrument_profile_id="wire_profile"))
     assert error.reason == "missing_argument"
-    assert error.details["missing"] == ["instrument_intents.spend"]
+    assert error.details["missing"] == ["instrument_intents.spend", "instrument_intents.refund"]
+    assert error.details["candidates"] == {"instrument_intents.spend": [],
+                                           "instrument_intents.refund": []}
 
 
 # ================================================== acceptance criterion 2
@@ -1063,13 +1099,17 @@ def test_on_the_default_world_the_kits_read_what_the_document_already_says(defau
     # forwards a Withdraw under the suggestion; a rail made by the kit declares
     # one, and that one is read (see the four-party world above).
     ctx = run(default_doc, D_ISSUER_OP)
-    assert notes_of(ctx, "read_from_document") == []
+    assert "names.withdraw_payout_intent_id" not in {
+        n["field"] for n in notes_of(ctx, "read_from_document")}
     assert suggested_fields(ctx)["names.withdraw_payout_intent_id"] == "Withdraw-Payout"
-    # The four-party path relabels into the ids the shipped issuer profile posts on.
+    # The four-party path relabels into the ids the shipped issuer profile posts
+    # on, and into the authorization ids the shipped routes deliver.
     ctx = run(default_doc, D_FOUR_PARTY_OP)
     read = {n["field"]: n["value"] for n in notes_of(ctx, "read_from_document")}
     assert read == {"instrument_intents.spend": "Purchase-Clearing-Issuer",
-                    "instrument_intents.refund": "Refund-Clearing-Issuer"}
+                    "instrument_intents.refund": "Refund-Clearing-Issuer",
+                    "instrument_intents.spend_authorization": "Purchase-Authorization-Issuer",
+                    "instrument_intents.refund_authorization": "Refund-Authorization-Issuer"}
     # The bank's cash is found as chapter 40 defines it, not by a name.
     ctx = run(default_doc, NEW_POP_OP, without(BANK_POP_OP, custodian_product={"product_id": D_BANK}))
     top_up = next(f for f in ctx.money_facts if f["amount"] == "Backing cash top-up")
@@ -1145,6 +1185,7 @@ def test_nested_unknown_keys_written_every_fixed_shape_of_a_kit_is_closed():
         for key, schema in registry.get_spec(name).params.items():
             walk(name, key, schema)
     assert open_maps == {
+        ("kit_prepaid_issuer", "instrument_roles"),
         ("kit_channel", "coding_table"), ("kit_channel", "outgoing_intent_ids"),
         ("kit_four_party_card_path", "channel.coding_table"),
         *(("kit_four_party_card_path", f"hop_intent_ids.{hop}") for hop in ("acquirer", "scheme", "processor")),
@@ -1274,7 +1315,8 @@ _SECOND_PATH = op(
                  accepted_instrument_classes=[PREPAID], message_pattern="dual_message",
                  capture_delay_days=1, served_needs=[NEED], coding_table=CODING),
     acquirer=dict(vendor_id="v_acq", product_id="p_acq", pipeline_profile_id="acq_profile"),
-    scheme=dict(vendor_id="v_net", product_id="p_net", pipeline_profile_id="net_profile"),
+    scheme=dict(vendor_id="v_net", product_id="p_net", pipeline_profile_id="net_profile",
+                settlement_opening_amount=0),
     processor=dict(vendor_id="v_proc", product_id="p_proc", pipeline_profile_id="proc_profile"),
     instrument_profile_id="prepaid_card_pipeline")
 
@@ -1314,3 +1356,796 @@ def test_wrong_typed_section_read_a_kit_passes_over_it(wrong):
         except OperationError as refusal:
             assert refusal.reason and refusal.message
         assert doc == before
+
+
+# ======================================================================
+# Review fixes of handoff 98 (ADR-0012 decisions 24 and 25): spec 97
+# §Fitting kits to existing routes, §Settlement in the four-party kit,
+# acceptance criteria 21, 22, 23, 25 and 26. Criterion 24, the mismatch
+# report, is in tests/test_wb_routes.py.
+#
+# The edited worlds are exported and run in the simulation, unchanged.
+
+D_BETA = "prod_prepaid_beta"
+D_ACQUIRER = "prod_acquiring"
+D_SCHEME = "prod_scheme_access"
+D_PROCESSOR = "prod_processor_services"
+D_PURCHASE, D_REFUND = "Purchase-Clearing-Issuer", "Refund-Clearing-Issuer"
+D_PURCHASE_AUTH, D_REFUND_AUTH = "Purchase-Authorization-Issuer", "Refund-Authorization-Issuer"
+# The need of the default Pop that no shipped channel serves.
+D_UNSERVED_NEED = {"geography": "overseas", "category": "travel", "presence": "in_person"}
+D_TEXT = DEFAULT_PATH.read_text(encoding="utf-8")
+
+
+def default_session():
+    session = SessionStore().open(yaml_text=D_TEXT)
+    assert session.state()["valid"] is True
+    return session
+
+
+def confirmed(session, *operations: dict[str, Any]) -> dict[str, Any]:
+    """Preview a batch, confirm it, and return the preview."""
+    body = session.preview(list(operations))
+    session.apply(body["preview_id"])
+    return body
+
+
+def read_notes(source: Any) -> dict[str, Any]:
+    notes = source.notes if isinstance(source, registry.OpContext) else source["notes"]
+    return {note["field"]: note["value"] for note in notes if note["kind"] == "read_from_document"}
+
+
+async def run_export(session, ticks: int) -> tuple[SimulationEngine, list[dict]]:
+    """Export the session's world, load it with the simulation loader and run
+    it. The engine is the shipped one."""
+    cfg, _warnings = load_config_from_string(session.export()["normalized_yaml"])
+    engine = SimulationEngine(cfg)
+    engine.state_from_idle()
+    queue = engine.subscribe()
+    for _ in range(ticks):
+        await engine._run_one_tick(next_day_mode=True)
+    events: list[dict] = []
+    while True:
+        try:
+            events.append(queue.get_nowait())
+        except asyncio.QueueEmpty:
+            engine.unsubscribe(queue)
+            return engine, events
+
+
+def events_of(events: list[dict], name: str, **fields: Any) -> list[dict[str, Any]]:
+    return [e["data"] for e in events if e["event"] == name
+            and all(e["data"].get(key) == value for key, value in fields.items())]
+
+
+def purchase_postings(events: list[dict], product_id: str, trigger_id: str) -> list[dict[str, Any]]:
+    """The postings that lower a holder's `customer_funds` at an issuer."""
+    return events_of(events, "posting_entry_event", product_id=product_id, trigger_id=trigger_id,
+                     source_ledger_ref="customer_funds", destination_ledger_ref="settlement_funds")
+
+
+def money(events: list[dict[str, Any]], key: str = "amount") -> float:
+    return sum(_amount(e[key]) for e in events)
+
+
+# ------------------------------------------------- criterion 21: the issuer
+
+
+async def test_criterion_21_a_new_issuer_fits_the_shipped_routes_and_its_balance_falls_on_a_purchase():
+    assert not {"spend_intent_id", "refund_intent_id", "instrument_roles"} & set(D_ISSUER_OP["args"])
+    session = default_session()
+    body = confirmed(session, D_ISSUER_OP)
+    doc = body["document"]["parsed"]
+    card_key = (ISSUER_V, CARD)
+
+    # It posts on the ids the shipped routes deliver.
+    assert read_notes(body)["spend_intent_id"] == D_PURCHASE
+    assert read_notes(body)["refund_intent_id"] == D_REFUND
+    world_after = routes.World(doc)
+    assert world_after.posted_by(card_key) == {"purchase": [D_PURCHASE], "refund": [D_REFUND]}
+    # It binds the roles those routes read through ctx.instrument.<role>, to
+    # what the shipped cards bind them to.
+    roles = product(doc, CARD)["pipeline_role_bindings"]["entity_roles"]
+    alpha_roles = product(doc, D_ALPHA)["pipeline_role_bindings"]["entity_roles"]
+    for role in ("scheme_access_product", "processor_services_product"):
+        assert roles[role] == alpha_roles[role]
+        assert read_notes(body)[f"instrument_roles.{role}"] == alpha_roles[role]
+    # A role no route reads is not copied.
+    assert "cardholder_counterparty" not in roles
+    # So the shipped channel reaches the new card, under ids it posts on.
+    for route in world_after.routes(money_moving_only=True):
+        if route.instrument == card_key:
+            assert route.walk.followed and route.walk.reached
+            assert set(route.walk.arriving_ids) <= {D_PURCHASE, D_REFUND}
+    assert body["route_mismatches"] == [] and body["valid"] is True
+
+    # Linked to the existing Pop, with a settled opening balance and no loads:
+    # the only thing that lowers the balance is a purchase.
+    opening = 60000.0
+    confirmed(session, op(
+        "kit_attach_instrument", pop_id=D_POP, product_id=CARD, load_target_amount=50,
+        opening_balance=opening, onboarded_count=2000, loads_per_month=0, top_up_backing_cash=True))
+    assert session.state()["valid"] is True
+    engine, events = await run_export(session, 5)
+
+    purchases = purchase_postings(events, CARD, D_PURCHASE)
+    assert purchases, "a purchase cleared at the new issuer"
+    assert all(D_POP in p["source_ledger_path"] for p in purchases)
+    # The purchases came over the shipped route: the shipped processor handed
+    # them to the new card under that id, for roots of the shipped channel.
+    arrived = events_of(events, "transaction_intent_event", intent_id=D_PURCHASE,
+                        destination_product_id=CARD, status="executed")
+    assert arrived and {(a["product_id"], a["origin_product_id"]) for a in arrived} == {
+        (D_PROCESSOR, D_CHANNEL)}
+    assert money(purchases) == pytest.approx(money(arrived), abs=0.01 * len(arrived))
+    refunds = events_of(events, "posting_entry_event", product_id=CARD, trigger_id=D_REFUND,
+                        source_ledger_ref="settlement_funds", destination_ledger_ref="customer_funds")
+    # Nothing was loaded, so the row is the opening balance less what cleared.
+    ledger = engine.model.vendors[ISSUER_V].products[CARD].customer_funds_ledger(D_POP)
+    assert money(purchases) > money(refunds) > 0
+    assert ledger < opening
+    assert ledger == pytest.approx(opening - money(purchases) + money(refunds),
+                                   abs=0.01 * (len(purchases) + len(refunds)))
+
+
+def test_criterion_21_the_issuer_reads_nothing_it_was_given():
+    session = default_session()
+    given = without(D_ISSUER_OP, spend_intent_id="Lark-Buy", refund_intent_id="Lark-Back",
+                    instrument_roles={"scheme_access_product": {"product_id": D_PROCESSOR},
+                                      "loyalty_partner": {"agent_id": "vendor_scheme"}})
+    body = session.preview([given])
+    doc = body["document"]["parsed"]
+    assert routes.World(doc).posted_by((ISSUER_V, CARD)) == {"purchase": ["Lark-Buy"], "refund": ["Lark-Back"]}
+    roles = product(doc, CARD)["pipeline_role_bindings"]["entity_roles"]
+    # The author's selector is used for a role the routes read, and a role the
+    # author adds is bound as given.
+    assert roles["scheme_access_product"] == {"product_id": D_PROCESSOR}
+    assert roles["loyalty_partner"] == {"agent_id": "vendor_scheme"}
+    assert not {"spend_intent_id", "refund_intent_id", "instrument_roles.scheme_access_product"} & set(
+        read_notes(body))
+
+
+def test_the_issuer_refuses_an_instrument_role_it_cannot_bind():
+    doc = d.parse_yaml(D_TEXT)
+    for roles, reason in (
+            ({"funding_rail_product": {"product_id": D_RAIL}}, "invalid_argument"),   # the kit's own
+            ({"self_agent": {"agent_id": "vendor_scheme"}}, "invalid_argument"),
+            ({"ctx.instrument": {"product_id": D_SCHEME}}, "invalid_argument"),
+            ({"scheme": {}}, "invalid_argument"),
+            ({"scheme": {"local": True, "product_id": D_SCHEME}}, "invalid_argument"),
+            ({"scheme": {"product_id": D_SCHEME, "role": "x"}}, "unknown_argument"),
+            ({"scheme": {"product_id": "p_nowhere"}}, "missing_companion")):
+        error = refused(doc, without(D_ISSUER_OP, instrument_roles=roles))
+        assert error.reason == reason, (roles, error.to_dict())
+
+
+def test_an_issuer_made_before_any_route_takes_the_ids_of_the_other_issuer_profiles():
+    """No channel yet: there is no route to read. The ids of the issuer
+    profiles other instruments bind are the candidates."""
+    doc = world(DIRECT_WORLD[:2] + (PATH_ISSUER_OP,))
+    second = without(ISSUER_OP, vendor_id="v_finch", product_id="p_finch_card",
+                     pipeline_profile_id="finch_profile")
+    ctx = run(doc, second)
+    assert read_notes(ctx) == {"names.withdraw_payout_intent_id": "Withdraw-Payout",
+                               "spend_intent_id": "Card-Purchase", "refund_intent_id": "Card-Refund"}
+    assert routes.World(ctx.doc).posted_by(("v_finch", "p_finch_card")) == {
+        "purchase": ["Card-Purchase"], "refund": ["Card-Refund"]}
+
+
+# ------------------------------------- criterion 22: the channel and the path
+
+# A channel of this file that serves the need the default Pop has nowhere to
+# spend, so that what it clears is its own.
+_D22_CHANNEL = dict(vendor_id=SHOPS_V, product_id=SHOPS, pipeline_profile_id="shops_profile",
+                    accepted_instrument_classes=[PREPAID], served_needs=[D_UNSERVED_NEED],
+                    coding_table={"default": {"mcc": "4722", "threeds_rate": 0.0}})
+D22_KITS: dict[str, dict[str, Any]] = {
+    "channel_to_instrument": op(
+        "kit_channel", **_D22_CHANNEL, message_pattern="dual_message", capture_delay_days=1,
+        destination_role="ctx.instrument"),
+    "channel_to_the_existing_acquirer": op(
+        "kit_channel", **_D22_CHANNEL, message_pattern="single_message",
+        destination_role="acquirer", destination_selector={"product_id": D_ACQUIRER}),
+    "four_party_card_path": op(
+        "kit_four_party_card_path",
+        channel=dict(**_D22_CHANNEL, message_pattern="dual_message", capture_delay_days=1),
+        acquirer=dict(vendor_id="v_acq", product_id="p_acq", pipeline_profile_id="acq_profile"),
+        scheme=dict(vendor_id="v_net", product_id="p_net", pipeline_profile_id="net_profile",
+                    settlement_opening_amount=1000),
+        processor=dict(vendor_id="v_proc", product_id="p_proc", pipeline_profile_id="proc_profile")),
+}
+# What each kit reads from the default world when no intent id is given.
+D22_READ: dict[str, dict[str, str]] = {
+    "channel_to_instrument": {
+        "outgoing_intent_ids.Spend-Clearing": D_PURCHASE, "outgoing_intent_ids.Return-Clearing": D_REFUND,
+        "outgoing_intent_ids.Spend-Authorization": D_PURCHASE_AUTH,
+        "outgoing_intent_ids.Return-Authorization": D_REFUND_AUTH},
+    "channel_to_the_existing_acquirer": {
+        "outgoing_intent_ids.Spend": "Purchase-Presentment",
+        "outgoing_intent_ids.Return": "Refund-Presentment"},
+    "four_party_card_path": {
+        "instrument_intents.spend": D_PURCHASE, "instrument_intents.refund": D_REFUND,
+        "instrument_intents.spend_authorization": D_PURCHASE_AUTH,
+        "instrument_intents.refund_authorization": D_REFUND_AUTH},
+}
+
+
+@pytest.mark.parametrize("case", sorted(D22_KITS))
+async def test_criterion_22_a_new_channel_delivers_under_the_ids_the_shipped_issuer_posts_on(case):
+    kit_op = D22_KITS[case]
+    session = default_session()
+    body = confirmed(session, kit_op)
+    assert read_notes(body) == D22_READ[case]
+    assert body["valid"] is True and body["route_mismatches"] == []
+
+    # Purchases and refunds reach both shipped cards under the ids their profile posts on.
+    doc = body["document"]["parsed"]
+    world_after = routes.World(doc)
+    posted = world_after.posted_ids(profile(doc, D_ISSUER_PROFILE))
+    assert posted == {"purchase": [D_PURCHASE], "refund": [D_REFUND]}
+    delivered = {(route.instrument[1], route.message.direction): route.walk.arriving_ids
+                 for route in world_after.routes(money_moving_only=True)
+                 if route.channel == (SHOPS_V, SHOPS)}
+    assert delivered == {(card, direction): posted[direction]
+                         for card in (D_ALPHA, D_BETA) for direction in ("purchase", "refund")}
+
+    # A share of the Pop's spend goes to the new channel.
+    confirmed(session,
+              op("update_channel_link", pop_id=D_POP, product_id=D_CHANNEL, spend_share=0.6),
+              op("kit_attach_channel", pop_id=D_POP, product_id=SHOPS, spend_share=0.4))
+    assert session.state()["valid"] is True
+    engine, events = await run_export(session, 12)
+
+    # Spend was accepted at the new channel and reached the cards under the posted id.
+    spends = events_of(events, "action_outcome", intent_kind="Spend", product_id=SHOPS)
+    assert spends and any(s["status"] == "success" for s in spends)
+    own = [a for a in events_of(events, "transaction_intent_event", intent_id=D_PURCHASE,
+                                origin_product_id=SHOPS, status="executed")
+           if a["destination_product_id"] in (D_ALPHA, D_BETA) and _amount(a["amount"]) > 0]
+    assert own, "a purchase of the new channel reached a card as the posted id"
+    # customer_funds moved on it: in each tick, at each card, what is posted
+    # out of customer_funds on that id is what was handed to the card under
+    # it, the new channel's purchases included.
+    for tick_id, card in {(a["tick_id"], a["destination_product_id"]) for a in own}:
+        arrived = events_of(events, "transaction_intent_event", tick_id=tick_id,
+                            destination_product_id=card, intent_id=D_PURCHASE, status="executed")
+        posted_now = [p for p in purchase_postings(events, card, D_PURCHASE) if p["tick_id"] == tick_id]
+        assert money(posted_now) == pytest.approx(money(arrived), abs=0.01 * len(arrived))
+        from_new = [a for a in own if (a["tick_id"], a["destination_product_id"]) == (tick_id, card)]
+        assert money(posted_now) >= money(from_new) > 0
+    # Nothing was left unpaid or reported to the operator on the way.
+    assert events_of(events, "operator_message_event") == []
+
+
+async def test_criterion_22_the_new_scheme_of_the_path_settles_with_the_shipped_issuers():
+    """The four-party path on the default world: its scheme bills the shipped
+    issuers for what its channel cleared, and they pay from their settlement
+    claim at the shipped bank into the scheme's container."""
+    session = default_session()
+    confirmed(session, D22_KITS["four_party_card_path"],
+              op("update_channel_link", pop_id=D_POP, product_id=D_CHANNEL, spend_share=0.6),
+              op("kit_attach_channel", pop_id=D_POP, product_id=SHOPS, spend_share=0.4))
+    engine, events = await run_export(session, 12)
+    paid = [r for r in events_of(events, "settlement_resolution_event", pipeline_profile_id="net_profile",
+                                 invoice_category="settlement_demand", final_status="paid")]
+    assert paid and {r["payer_product_id"] for r in paid} <= {D_ALPHA, D_BETA}
+    transfers = [x for x in events_of(events, "value_transfer_event", pipeline_profile_id="net_profile")
+                 if x["transfer_id"] in {i for r in paid for i in r["transfer_ids"]}]
+    assert transfers and all(
+        x["source_product_id"] == D_BANK and x["source_claim_ref"] == "settlement"
+        and x["source_holder_id"] in (D_ALPHA, D_BETA)
+        and (x["destination_product_id"], x["destination_container_ref"]) == ("p_net", "settlement_container")
+        for x in transfers)
+    store = engine._pipeline_executor.balance_store
+    assert store.balance("p_net", "settlement_container") == pytest.approx(
+        1000 + money(transfers), abs=0.01 * len(transfers))
+
+
+def test_a_channel_that_forwards_through_an_instrument_role_reads_the_ids_sent_to_that_product():
+    ctx = run(d.parse_yaml(D_TEXT), op(
+        "kit_channel", **_D22_CHANNEL, message_pattern="dual_message", capture_delay_days=1,
+        destination_role="ctx.instrument.scheme_access_product"))
+    assert read_notes(ctx) == {
+        "outgoing_intent_ids.Spend-Authorization": "Purchase-Authorization-Scheme",
+        "outgoing_intent_ids.Spend-Clearing": "Purchase-Clearing-Scheme",
+        "outgoing_intent_ids.Return-Authorization": "Refund-Authorization-Scheme",
+        "outgoing_intent_ids.Return-Clearing": "Refund-Clearing-Scheme"}
+    assert routes.route_mismatches(d.parse_yaml(D_TEXT), ctx.doc) == []
+
+
+def test_a_channel_to_a_product_no_channel_forwards_to_reads_the_ids_that_product_declares():
+    """The default world without its channel: nothing forwards to the
+    acquirer. Of the ids its profile declares, one ends at the cards under
+    the id they post a purchase on, and one under the refund id."""
+    doc = run(d.parse_yaml(D_TEXT),
+              op("delete_product", product_id=D_CHANNEL, on_reference="cascade")).doc
+    assert routes.World(doc).channels() == []
+    ctx = run(doc, D22_KITS["channel_to_the_existing_acquirer"])
+    assert read_notes(ctx) == D22_READ["channel_to_the_existing_acquirer"]
+    # An authorization has no posted id to end at: the suggestion is used.
+    ctx = run(doc, without(D22_KITS["channel_to_the_existing_acquirer"],
+                           message_pattern="dual_message", capture_delay_days=1))
+    assert read_notes(ctx) == {"outgoing_intent_ids.Spend-Clearing": "Purchase-Presentment",
+                               "outgoing_intent_ids.Return-Clearing": "Refund-Presentment"}
+    assert suggested_fields(ctx)["outgoing_intent_ids.Spend-Authorization"] == "Purchase-Authorization"
+
+
+# --------------------------------------------- criterion 23: two candidates
+
+# A second way to the cards of the default world, under another purchase id.
+_KIOSK = op(
+    "kit_channel", vendor_id="v_kiosk", product_id="p_kiosk", pipeline_profile_id="kiosk_profile",
+    accepted_instrument_classes=[PREPAID], message_pattern="single_message",
+    served_needs=[D_UNSERVED_NEED], coding_table={"default": {"mcc": "4722", "threeds_rate": 0.0}})
+# A second issuer profile, which posts a purchase on another id.
+_OTHER_ISSUER = without(D_ISSUER_OP, vendor_id="v_finch", product_id="p_finch_card",
+                        pipeline_profile_id="finch_profile", spend_intent_id="Finch-Purchase")
+
+
+def _candidates(error: OperationError, argument: str) -> list[Any]:
+    assert error.reason == "missing_argument", error.to_dict()
+    assert argument in error.details["missing"]
+    for candidate in error.details["candidates"][argument]:
+        assert str(candidate) in error.message or repr(candidate) in error.message
+    return error.details["candidates"][argument]
+
+
+def test_criterion_23_the_issuer_with_two_candidate_ids_fails_and_lists_both():
+    # Two routes deliver a purchase to a new card under two ids.
+    doc = run(d.parse_yaml(D_TEXT), without(
+        _KIOSK, destination_role="ctx.instrument", outgoing_intent_ids={"Spend": "Kiosk-Purchase"})).doc
+    error = refused(doc, D_ISSUER_OP)
+    assert error.operation == "kit_prepaid_issuer"
+    assert error.details["missing"] == ["spend_intent_id"]  # the refund id has one answer
+    assert sorted(_candidates(error, "spend_intent_id")) == ["Kiosk-Purchase", D_PURCHASE]
+    # The id the author gives is used.
+    ctx = run(doc, without(D_ISSUER_OP, spend_intent_id="Kiosk-Purchase"))
+    assert routes.World(ctx.doc).posted_by((ISSUER_V, CARD)) == {
+        "purchase": ["Kiosk-Purchase"], "refund": [D_REFUND]}
+    assert "spend_intent_id" not in read_notes(ctx)
+    # The route that delivers the other id is the preview's to report.
+    left = routes.route_mismatches(doc, ctx.doc)
+    assert [(e["channel"]["product_id"], e["instrument"]["product_id"], e["arriving_ids"]) for e in left] == [
+        (D_CHANNEL, CARD, [D_PURCHASE])]
+
+
+def test_criterion_23_the_issuer_with_two_candidate_selectors_for_a_role_fails_and_lists_both():
+    doc = run(d.parse_yaml(D_TEXT), op(
+        "set_role_binding", product_id=D_BETA, role="scheme_access_product",
+        selector={"agent_id": "vendor_processor", "product_id": D_PROCESSOR})).doc
+    error = refused(doc, D_ISSUER_OP)
+    assert error.details["missing"] == ["instrument_roles.scheme_access_product"]
+    assert _candidates(error, "instrument_roles.scheme_access_product") == [
+        {"product_id": D_SCHEME}, {"agent_id": "vendor_processor", "product_id": D_PROCESSOR}]
+    # With the author's selector the role is bound as given, and the roles
+    # further down the route are still read.
+    ctx = run(doc, without(D_ISSUER_OP, instrument_roles={"scheme_access_product": {"product_id": D_SCHEME}}))
+    roles = product(ctx.doc, CARD)["pipeline_role_bindings"]["entity_roles"]
+    assert roles["scheme_access_product"] == {"product_id": D_SCHEME}
+    assert read_notes(ctx)["instrument_roles.processor_services_product"] == {"product_id": D_PROCESSOR}
+    # Two selectors that name one product are one candidate.
+    same = run(d.parse_yaml(D_TEXT), op(
+        "set_role_binding", product_id=D_BETA, role="scheme_access_product",
+        selector={"agent_id": "vendor_scheme", "product_id": D_SCHEME})).doc
+    assert read_notes(run(same, D_ISSUER_OP))["instrument_roles.scheme_access_product"] == {
+        "product_id": D_SCHEME}
+
+
+def test_criterion_23_a_role_no_instrument_binds_is_asked_for_with_no_candidate():
+    doc = run(blank(), *DIRECT_WORLD[:2], op(
+        "kit_path_sink", vendor_id="v_switch", product_id="p_switch", pipeline_profile_id="switch_profile",
+        forwards=[{"intent_id": "Switch-Purchase", "outgoing_intent_id": "Purchase"}],
+        destination_role="ctx.instrument"), op(
+        "kit_channel", **{**_D22_CHANNEL, "served_needs": [NEED], "coding_table": CODING},
+        message_pattern="single_message", destination_role="ctx.instrument.switch",
+        outgoing_intent_ids={"Spend": "Switch-Purchase", "Return": "Switch-Refund"})).doc
+    error = refused(doc, ISSUER_OP)
+    assert error.details["missing"] == ["instrument_roles.switch"]
+    assert _candidates(error, "instrument_roles.switch") == []
+    ctx = run(doc, without(ISSUER_OP, instrument_roles={"switch": {"product_id": "p_switch"}}))
+    # With the role bound the route is followed, and the id it delivers is read.
+    assert read_notes(ctx)["spend_intent_id"] == "Purchase"
+
+
+def test_criterion_23_a_channel_to_the_instrument_with_two_candidate_ids_fails_and_lists_both():
+    doc = run(d.parse_yaml(D_TEXT), _OTHER_ISSUER).doc
+    to_instrument = without(_KIOSK, destination_role="ctx.instrument")
+    error = refused(doc, to_instrument)
+    assert error.operation == "kit_channel"
+    assert error.details["missing"] == ["outgoing_intent_ids.Spend"]
+    assert _candidates(error, "outgoing_intent_ids.Spend") == [D_PURCHASE, "Finch-Purchase"]
+    ctx = run(doc, without(to_instrument, outgoing_intent_ids={"Spend": "Finch-Purchase"}))
+    intents = {i["intent_id"]: i["destinations"][0]["outgoing_intent_id"]
+               for i in profile(ctx.doc, "kiosk_profile")["transaction_intents"]}
+    assert intents == {"Spend": "Finch-Purchase", "Return": D_REFUND}
+
+
+def test_criterion_23_a_channel_to_the_acquirer_with_two_candidate_ids_fails_and_lists_both():
+    to_acquirer = without(_KIOSK, destination_role="acquirer", destination_selector={"product_id": D_ACQUIRER})
+    # Another channel already sends the acquirer a purchase under another id.
+    doc = run(d.parse_yaml(D_TEXT), without(
+        to_acquirer, vendor_id="v_stall", product_id="p_stall", pipeline_profile_id="stall_profile",
+        outgoing_intent_ids={"Spend": "Stall-Presentment"})).doc
+    error = refused(doc, to_acquirer)
+    assert error.details["missing"] == ["outgoing_intent_ids.Spend"]
+    assert _candidates(error, "outgoing_intent_ids.Spend") == ["Purchase-Presentment", "Stall-Presentment"]
+    ctx = run(doc, without(to_acquirer, outgoing_intent_ids={"Spend": "Purchase-Presentment"}))
+    intents = {i["intent_id"]: i["destinations"][0]["outgoing_intent_id"]
+               for i in profile(ctx.doc, "kiosk_profile")["transaction_intents"]}
+    assert intents == {"Spend": "Purchase-Presentment", "Return": "Refund-Presentment"}
+
+
+def test_criterion_23_the_four_party_path_with_two_candidate_ids_fails_and_lists_both():
+    doc = run(d.parse_yaml(D_TEXT), _OTHER_ISSUER).doc
+    path_op = D22_KITS["four_party_card_path"]
+    error = refused(doc, path_op)
+    assert error.operation == "kit_four_party_card_path"
+    assert error.details["missing"] == ["instrument_intents.spend"]
+    assert _candidates(error, "instrument_intents.spend") == [D_PURCHASE, "Finch-Purchase"]
+    # The author's id is used; so is the id of the profile the author names.
+    for chosen, expected in ((dict(instrument_intents={"spend": "Finch-Purchase"}), "Finch-Purchase"),
+                             (dict(instrument_profile_id=D_ISSUER_PROFILE), D_PURCHASE),
+                             (dict(instrument_profile_id="finch_profile"), "Finch-Purchase")):
+        ctx = run(doc, without(path_op, **chosen))
+        last_hop = {i["intent_id"]: i["destinations"][0]["outgoing_intent_id"]
+                    for i in profile(ctx.doc, "proc_profile")["transaction_intents"]}
+        assert last_hop[f"Processor-{expected}"] == expected
+
+
+# ------------------------------------- criterion 25: settlement at the scheme
+
+SCHEME_V, SCHEME, SCHEME_PROFILE = "v_net", "p_net", "net_profile"
+
+
+def settlement_world(*, capture_rate: float, refund_ratio: float, scheme_opening: float,
+                     **scheme: Any) -> tuple[dict[str, Any], ...]:
+    """The four-party world of the kits, with no scheme fee: what moves in
+    and out of the scheme's container is settlement and nothing else."""
+    path_op = copy.deepcopy(FOUR_PARTY_OP)
+    path_op["args"]["channel"]["capture_rate"] = capture_rate
+    path_op["args"]["scheme"] = dict(vendor_id=SCHEME_V, product_id=SCHEME,
+                                     pipeline_profile_id=SCHEME_PROFILE,
+                                     settlement_opening_amount=scheme_opening, **scheme)
+    operations = list(PATH_WORLD)
+    operations[3] = path_op
+    operations[4] = without(POP_OP, refund_to_purchase_ratio=refund_ratio)
+    return tuple(operations)
+
+
+def _settlement_run(events: list[dict]) -> dict[str, Any]:
+    """The settlement between the card and the scheme, by issue date."""
+    accrued: dict[str, dict[str, float]] = {}
+    for demand in events_of(events, "settlement_demand_event", pipeline_profile_id=SCHEME_PROFILE):
+        day = accrued.setdefault(demand["invoice_issue_date"], {"purchase": 0.0, "refund": 0.0})
+        day["purchase" if demand["settlement_demand_id"] == f"sd_{SCHEME}_purchase" else "refund"] += _amount(
+            demand["amount"])
+        assert demand["netting"] is True
+    invoices = {i["invoice_issue_date"]: i for i in events_of(
+        events, "invoice_transaction_event", pipeline_profile_id=SCHEME_PROFILE,
+        invoice_category="settlement_demand")}
+    resolutions = {r["invoice_id"]: r for r in events_of(
+        events, "settlement_resolution_event", pipeline_profile_id=SCHEME_PROFILE,
+        invoice_category="settlement_demand")}
+    transfers = {x["transfer_id"]: x for x in events_of(events, "value_transfer_event")}
+    return {"accrued": accrued, "invoices": invoices, "resolutions": resolutions, "transfers": transfers}
+
+
+def test_criterion_25_a_world_built_only_from_kits_with_the_four_party_path_loads():
+    operations = settlement_world(capture_rate=1.0, refund_ratio=0.02, scheme_opening=0)
+    ctx = run(blank(), *operations)
+    assert assert_accepted(ctx.doc) == []
+    assert {e["from_kit"] for e in ctx.expanded if e["op"] != "create_pop"} >= {
+        "kit_four_party_card_path", "kit_path_sink", "kit_channel", "kit_prepaid_issuer"}
+    scheme_profile = profile(ctx.doc, SCHEME_PROFILE)
+    # One container that is not context-scoped, with the two payment policies sourced from it.
+    assert scheme_profile["value_container_construction"] == [
+        {"container_ref": "settlement_container", "path_pattern": "[Container][{self_product}][Settlement]"}]
+    assert scheme_profile["settlement_payment_policies"] == [
+        {"applies_to_category": "settlement_demand", "source_container_ref": "settlement_container"},
+        {"applies_to_category": "fee", "source_container_ref": "settlement_container"}]
+    # The two demands: the full amount, netted, the same dates, no non-payment
+    # sequence; the scheme's own product role on one side, ctx.instrument on the other.
+    assert scheme_profile["settlement_demand_sequences"] == [{
+        "sequence_id": "card_settlement_demands",
+        "settlement_demands": [
+            {"settlement_demand_id": "sd_p_net_purchase", "trigger_ids": ["Scheme-Card-Purchase"],
+             "creditor_role": "self_product", "debtor_role": "ctx.instrument",
+             "invoice_issue_date_policy": "same_day", "payment_due_date_policy": "same_day",
+             "netting": True, "amount_percentage": 1.0},
+            {"settlement_demand_id": "sd_p_net_refund", "trigger_ids": ["Scheme-Card-Refund"],
+             "creditor_role": "ctx.instrument", "debtor_role": "self_product",
+             "invoice_issue_date_policy": "same_day", "payment_due_date_policy": "same_day",
+             "netting": True, "amount_percentage": 1.0}]}]
+    # The triggers are the ids the scheme receives the money-moving messages under.
+    incoming = [i["intent_id"] for i in scheme_profile["transaction_intents"]]
+    assert {"Scheme-Card-Purchase", "Scheme-Card-Refund"} <= set(incoming)
+    scheme_product = product(ctx.doc, SCHEME)
+    assert scheme_product["pipeline_role_bindings"]["entity_roles"]["self_product"] == {"product_id": SCHEME}
+    assert d.container_openings(scheme_product) == [
+        {"container_ref": "settlement_container", "opening_amount": 0.0, "currency": "USD"}]
+    assert scheme_profile["fee_sequences"] == []
+    # The acquirer and the processor are plain path sinks: no container, no settlement.
+    for other in ("acq_profile", "proc_profile", "shops_profile"):
+        assert profile(ctx.doc, other)["settlement_demand_sequences"] == []
+        assert profile(ctx.doc, other)["value_container_construction"] == []
+
+
+async def test_criterion_25_net_purchase_settlement_is_paid_from_the_issuers_claim_into_the_scheme_container():
+    opening = 250.0
+    doc = world(settlement_world(capture_rate=1.0, refund_ratio=0.05, scheme_opening=opening))
+    engine, events = await _run_ticks(doc, 14)
+    found = _settlement_run(events)
+    assert len(found["invoices"]) >= 8
+    paid_in = 0.0
+    refunds_netted = 0.0
+    for day, invoice in found["invoices"].items():
+        accrued = found["accrued"][day]
+        # The refunds of the day lower what the issuer pays: the two demands net.
+        assert accrued["purchase"] > accrued["refund"]
+        assert _amount(invoice["amount"]) == pytest.approx(accrued["purchase"] - accrued["refund"], abs=0.02)
+        assert (invoice["creditor_product_id"], invoice["debtor_product_id"]) == (SCHEME, CARD)
+        resolution = found["resolutions"][invoice["invoice_id"]]
+        assert resolution["final_status"] == "paid" and resolution["payer_product_id"] == CARD
+        (transfer_id,) = resolution["transfer_ids"]
+        transfer = found["transfers"][transfer_id]
+        # From the issuer's settlement claim at its correspondent ...
+        assert (transfer["source_product_id"], transfer["source_holder_id"], transfer["source_claim_ref"]) == (
+            BANK, CARD, "settlement_claim")
+        # ... into the scheme's container.
+        assert (transfer["destination_product_id"], transfer["destination_container_ref"]) == (
+            SCHEME, "settlement_container")
+        assert _amount(transfer["amount"]) == pytest.approx(_amount(invoice["amount"]))
+        paid_in += _amount(transfer["amount"])
+        refunds_netted += accrued["refund"]
+    assert refunds_netted > 0
+    store = engine._pipeline_executor.balance_store
+    assert store.balance(SCHEME, "settlement_container") == pytest.approx(opening + paid_in, abs=0.01)
+    # The claim the issuer pays from is filled by its own transfer on the same
+    # purchase, so the settlement leaves the claim where it opened.
+    filled = [x for x in found["transfers"].values()
+              if x["trigger_id"] == "Card-Purchase" and x["destination_holder_id"] == CARD
+              and x["destination_claim_ref"] == "settlement_claim"]
+    assert money(filled) == pytest.approx(sum(day["purchase"] for day in found["accrued"].values()), abs=0.05)
+    snapshot = engine.build_snapshot()
+    scheme_row = next(c for c in snapshot["containers"] if c["product_id"] == SCHEME)
+    assert scheme_row["opening_balance"] == opening
+    assert scheme_row["current_balance"] == pytest.approx(opening + paid_in, abs=0.01)
+    assert events_of(events, "operator_message_event") == []
+
+
+async def test_criterion_25_a_net_refund_is_paid_back_from_the_scheme_container_into_the_issuers_claim():
+    """A quarter of each authorized purchase is captured and every purchase is
+    refunded in full, so each day's refunds exceed its cleared purchases."""
+    opening = 20000.0
+    doc = world(settlement_world(capture_rate=0.25, refund_ratio=1.0, scheme_opening=opening))
+    engine, events = await _run_ticks(doc, 14)
+    found = _settlement_run(events)
+    assert len(found["invoices"]) >= 8
+    paid_back = 0.0
+    for day, invoice in found["invoices"].items():
+        accrued = found["accrued"][day]
+        assert accrued["refund"] > accrued["purchase"] > 0
+        assert _amount(invoice["amount"]) == pytest.approx(accrued["refund"] - accrued["purchase"], abs=0.02)
+        # The net invoice runs the other way: the scheme owes the instrument.
+        assert (invoice["creditor_product_id"], invoice["debtor_product_id"]) == (CARD, SCHEME)
+        resolution = found["resolutions"][invoice["invoice_id"]]
+        assert resolution["final_status"] == "paid" and resolution["payer_product_id"] == SCHEME
+        (transfer_id,) = resolution["transfer_ids"]
+        transfer = found["transfers"][transfer_id]
+        assert (transfer["source_product_id"], transfer["source_container_ref"]) == (
+            SCHEME, "settlement_container")
+        assert (transfer["destination_product_id"], transfer["destination_holder_id"],
+                transfer["destination_claim_ref"]) == (BANK, CARD, "settlement_claim")
+        paid_back += _amount(transfer["amount"])
+    store = engine._pipeline_executor.balance_store
+    assert store.balance(SCHEME, "settlement_container") == pytest.approx(opening - paid_back, abs=0.01)
+    # From the claim the issuer's refund transfer credits the balance.
+    credited = [x for x in found["transfers"].values()
+                if x["trigger_id"] == "Card-Refund" and x["source_holder_id"] == CARD
+                and x["source_claim_ref"] == "settlement_claim"]
+    assert money(credited) == pytest.approx(sum(day["refund"] for day in found["accrued"].values()), abs=0.05)
+    assert events_of(events, "operator_message_event") == []
+
+
+def test_criterion_25_omitting_the_scheme_opening_is_refused_as_a_missing_money_fact():
+    doc, kit_op = staged("kit_four_party_card_path")
+    args = copy.deepcopy(kit_op["args"])
+    del args["scheme"]["settlement_opening_amount"]
+    error = refused(doc, {"op": "kit_four_party_card_path", "args": args})
+    assert error.reason == "missing_money_fact" and error.operation == "kit_four_party_card_path"
+    assert error.details["missing"] == ["scheme.settlement_opening_amount"]
+    assert "scheme.settlement_opening_amount" in error.message
+    # Also with no fee on the scheme: the container is always authored.
+    del args["scheme"]["fee"]
+    error = refused(doc, {"op": "kit_four_party_card_path", "args": args})
+    assert error.details["missing"] == ["scheme.settlement_opening_amount"]
+    # The same through a session preview, which leaves the draft as it was.
+    session = SessionStore().open(yaml_text=d.dump_yaml(doc))
+    before = session.yaml_text
+    with pytest.raises(EditorError) as caught:
+        session.preview([{"op": "kit_four_party_card_path", "args": args}])
+    assert caught.value.extra["refusal"]["reason"] == "missing_money_fact"
+    assert session.yaml_text == before
+    # 0 is an amount the author may give.
+    args["scheme"]["settlement_opening_amount"] = 0
+    assert d.container_openings(product(run(doc, {"op": "kit_four_party_card_path", "args": args}).doc,
+                                        SCHEME))[0]["opening_amount"] == 0
+
+
+def test_criterion_25_the_preview_names_the_three_new_money_rows():
+    doc, kit_op = staged("kit_four_party_card_path")
+    args = copy.deepcopy(kit_op["args"])
+    args["scheme"]["settlement_opening_amount"] = 750
+    session = SessionStore().open(yaml_text=d.dump_yaml(doc))
+    body = session.preview([{"op": "kit_four_party_card_path", "args": args}])
+    facts = {fact["amount"]: fact for fact in body["money_facts"]
+             if fact["operation"] == "kit_four_party_card_path"}
+    assert {"Scheme settlement container", "Purchase settlement", "Refund settlement"} <= set(facts)
+    for name in ("Scheme settlement container", "Purchase settlement", "Refund settlement"):
+        for field in ("profile_and_field", "holder", "payment_source", "runtime_resolution"):
+            assert isinstance(facts[name][field], str) and facts[name][field].strip(), (name, field)
+        assert "opening_amount" in facts[name]
+
+    container = facts["Scheme settlement container"]
+    assert "profile 'net_profile' container 'settlement_container'" in container["profile_and_field"]
+    assert "value_container_balances[container_ref=settlement_container].opening_amount" in container[
+        "profile_and_field"]
+    assert container["holder"] == "scheme product 'p_net' of vendor 'v_net'"
+    assert container["opening_amount"] == {"amount": 750, "currency": "USD",
+                                           "given_as": "scheme.settlement_opening_amount"}
+    assert "settlement_demand payment policy" in container["payment_source"]
+    assert "pays net refunds" in container["runtime_resolution"]
+    assert "E_CREDITOR_RECEIPT_MISSING" in container["runtime_resolution"]
+
+    purchase = facts["Purchase settlement"]
+    assert purchase["profile_and_field"] == (
+        "profile 'net_profile' settlement demand 'sd_p_net_purchase', amount_percentage 1.0, netting true")
+    assert "creditor: scheme product 'p_net'" in purchase["holder"] and "ctx.instrument" in purchase["holder"]
+    assert purchase["opening_amount"] is None
+    assert "issuer's settlement claim" in purchase["payment_source"]
+    assert "netted" in purchase["runtime_resolution"] and "'settlement_container'" in purchase["runtime_resolution"]
+
+    refund = facts["Refund settlement"]
+    assert refund["profile_and_field"] == (
+        "profile 'net_profile' settlement demand 'sd_p_net_refund', amount_percentage 1.0, netting true")
+    assert "creditor 'ctx.instrument'" in refund["holder"] and "debtor: scheme product 'p_net'" in refund["holder"]
+    assert refund["opening_amount"] is None
+    assert "'settlement_container'" in refund["payment_source"]
+    assert "issuer's settlement claim" in refund["runtime_resolution"]
+
+
+def test_the_scheme_names_and_the_settlement_dates_may_be_given():
+    doc, kit_op = staged("kit_four_party_card_path")
+    args = copy.deepcopy(kit_op["args"])
+    args["scheme"]["names"] = {
+        "settlement_container_ref": "net_vault", "demand_sequence_id": "net_demands",
+        "purchase_demand_id": "sd_net_buy", "refund_demand_id": "sd_net_back",
+        "self_product_role": "net_product"}
+    args["settlement"] = {"payment_due_date_policy": "next_working_day_plus_x",
+                          "payment_due_date_offset_days": 1}
+    ctx = run(doc, {"op": "kit_four_party_card_path", "args": args})
+    scheme_profile = profile(ctx.doc, SCHEME_PROFILE)
+    (sequence,) = scheme_profile["settlement_demand_sequences"]
+    assert sequence["sequence_id"] == "net_demands"
+    purchase, refund = sequence["settlement_demands"]
+    assert (purchase["settlement_demand_id"], refund["settlement_demand_id"]) == ("sd_net_buy", "sd_net_back")
+    assert (purchase["creditor_role"], refund["debtor_role"]) == ("net_product", "net_product")
+    # Both demands share one set of dates, so that they net.
+    dates = {key: purchase[key] for key in purchase if "date" in key}
+    assert dates == {key: refund[key] for key in refund if "date" in key} == {
+        "invoice_issue_date_policy": "same_day", "payment_due_date_policy": "next_working_day_plus_x",
+        "payment_due_date_offset_days": 1}
+    assert {p["source_container_ref"] for p in scheme_profile["settlement_payment_policies"]} == {"net_vault"}
+    # The fee of the scheme is received in the same container.
+    fee = next(f for f in ctx.money_facts if f["amount"] == "Fee" and f.get("fee_id") == "fee_p_net")
+    assert "container 'net_vault'" in fee["payment_source"]
+    suggested = suggested_fields(ctx)
+    assert suggested["settlement.invoice_issue_date_policy"] == "same_day"
+    assert "settlement.payment_due_date_policy" not in suggested
+    assert not {f"scheme.names.{key}" for key in args["scheme"]["names"]} & set(suggested)
+    # A plus_x policy without its offset, and two demands under one id, are refused.
+    bad = copy.deepcopy(args)
+    del bad["settlement"]["payment_due_date_offset_days"]
+    error = refused(doc, {"op": "kit_four_party_card_path", "args": bad})
+    assert error.reason == "missing_required_field" and error.from_kit == "kit_four_party_card_path"
+    bad = copy.deepcopy(args)
+    bad["scheme"]["names"]["refund_demand_id"] = "sd_net_buy"
+    assert refused(doc, {"op": "kit_four_party_card_path", "args": bad}).reason == "invalid_argument"
+    bad = copy.deepcopy(args)
+    bad["settlement"]["netting"] = False
+    assert refused(doc, {"op": "kit_four_party_card_path", "args": bad}).reason == "unknown_argument"
+
+
+def test_the_scheme_contracts_stay_valid_when_its_vendor_gets_a_second_product():
+    """The demands name the scheme's product role, so the sides still say
+    which product pays and receives (E_INVOICE_PARTY_PRODUCT_MISSING)."""
+    doc = world(settlement_world(capture_rate=1.0, refund_ratio=0.02, scheme_opening=0))
+    ctx = run(doc, op("create_profile", pipeline_profile_id="net_extra_profile"), op(
+        "create_product", vendor_id=SCHEME_V, product_id="p_net_extra", product_label="Extra",
+        product_class="SinkProduct", pipeline_profile_id="net_extra_profile"))
+    assert [p["product_id"] for p in d.require_vendor(ctx.doc, SCHEME_V)["products"]] == [
+        SCHEME, "p_net_extra"]
+    assert assert_accepted(ctx.doc) == []
+
+
+def test_a_channel_or_a_path_sink_used_alone_authors_no_settlement():
+    for kit in ("kit_channel", "kit_path_sink"):
+        doc, kit_op = staged(kit)
+        ctx = run(doc, kit_op)
+        created = profile(ctx.doc, kit_op["args"]["pipeline_profile_id"])
+        assert created["settlement_demand_sequences"] == []
+        assert not {"Purchase settlement", "Refund settlement", "Scheme settlement container"} & fact_amounts(ctx)
+        assert "add_settlement_demand" not in {e["op"] for e in ctx.expanded}
+    # A path sink has a container only for the fee it receives.
+    error = refused(blank(), without(PATH_SINK_OP, "fee", settlement_opening_amount=0))
+    assert error.reason == "unknown_argument"
+
+
+# ---------------------------------------------- criterion 26: the Onboard fee
+
+ONBOARD_FEE = (
+    op("add_fee_sequence", pipeline_profile_id=CARD_PROFILE, sequence_id="card_fees"),
+    op("add_fee", pipeline_profile_id=CARD_PROFILE, sequence_id="card_fees", fee_id="fee_card_issue",
+       trigger_ids=["Onboard"], beneficiary_role="self_agent", beneficiary_product_role="self_product",
+       payer_role="ctx.pop", invoice_issue_date_policy="same_day", payment_due_date_policy="same_day",
+       settlement_value_date_policy="same_day", settlement_trigger_event="invoice_transaction_event",
+       count_cost={"amount": 1.5, "currency": "USD"}),
+)
+
+
+async def test_criterion_26_a_fee_triggered_by_onboard_on_a_kit_built_issuer_profile_is_accepted():
+    doc = world(DIRECT_WORLD)
+    intents = {i["intent_id"]: i["destinations"] for i in profile(doc, CARD_PROFILE)["transaction_intents"]}
+    assert intents["Onboard"] == []  # declared, and terminal
+    ctx = run(doc, *ONBOARD_FEE)
+    assert assert_accepted(ctx.doc) == []
+    # It is the declared intent that makes the trigger known.
+    undeclared = run(doc, op("delete_intent", pipeline_profile_id=CARD_PROFILE, intent_id="Onboard"),
+                     *ONBOARD_FEE)
+    assert "E_FEE_TRIGGER_UNKNOWN" in [e.code for e in report(undeclared.doc).errors]
+    # The fee accrues when the Pop onboards, and is invoiced and paid.
+    engine, events = await _run_ticks(ctx.doc, 5)
+    accrued = events_of(events, "fee_accrual_event", fee_id="fee_card_issue")
+    assert accrued and {a["trigger_id"] for a in accrued} == {"Onboard"}
+    paid = events_of(events, "settlement_resolution_event", fee_id="fee_card_issue")
+    assert paid and {p["final_status"] for p in paid} == {"paid"}
+
+
+# ------------------------------------------------ a damaged draft is read
+
+
+def _positions(node: Any, prefix: tuple = ()):
+    yield prefix
+    children = node.items() if isinstance(node, dict) else enumerate(node) if isinstance(node, list) else ()
+    for key, value in children:
+        yield from _positions(value, prefix + (key,))
+
+
+def test_a_kit_that_reads_routes_answers_or_refuses_on_a_damaged_draft():
+    """The kits read candidates from the document. With a value of another
+    type at any position of the default world, each of them applies or is
+    refused by name: none fails any other way, and the document is untouched."""
+    doc = d.parse_yaml(D_TEXT)
+    readers = [D_ISSUER_OP, D22_KITS["channel_to_instrument"], D22_KITS["channel_to_the_existing_acquirer"],
+               D22_KITS["four_party_card_path"],
+               op("kit_channel", **_D22_CHANNEL, message_pattern="single_message",
+                  destination_role="ctx.instrument.scheme_access_product")]
+    positions = [position for position in _positions(doc) if position]
+    assert len(positions) > 1000
+    tried = 0
+    for index, position in enumerate(positions):
+        junk = ([5], {"a": 1}, "x", None, 7)[index % 5]
+        damaged = copy.deepcopy(doc)
+        node = damaged
+        for step in position[:-1]:
+            node = node[step]
+        node[position[-1]] = junk
+        before = copy.deepcopy(damaged)
+        kit_op = readers[index % len(readers)]
+        try:
+            registry.run_batch(damaged, [kit_op])
+        except OperationError as refusal:
+            assert refusal.reason and refusal.message
+        assert damaged == before
+        tried += 1
+    assert tried == len(positions)

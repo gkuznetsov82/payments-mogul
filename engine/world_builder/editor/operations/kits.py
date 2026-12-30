@@ -5,7 +5,7 @@ A kit is a named batch of primitive operations. Its handler never writes the
 document: it builds the batch (`kit_profiles`) and applies each primitive with
 `ctx.apply`, so the preview's expanded batch is exactly what will be written.
 
-Four rules hold for every kit here.
+Five rules hold for every kit here.
 
 **Ids and names.** `vendor_id`, `product_id` and `pipeline_profile_id` are
 required arguments. Every other name a kit writes (a container ref, a claim
@@ -40,6 +40,17 @@ funding rail and its correspondent; `kit_bank_pop` the Pop and the custodian;
 the attach kits the Pop and the product; a channel or a path sink the product
 its bound destination names) refuses with `missing_companion` and names the
 kit or operation that creates it.
+
+**Fitting existing routes** (spec 97 §Fitting kits to existing routes). A
+purchase lowers a balance only when the issuer profile posts on the exact id
+that reaches the instrument. A purchase or refund intent id the author gives
+is always used. One that is omitted is read from the document as it stands at
+that point of the batch (`routes.World`): one distinct candidate is used and
+noted as `read_from_document`; several are refused with `missing_argument`,
+with the argument and the candidates; none leaves the kit's own suggestion.
+`kit_prepaid_issuer` binds, the same way, the roles routes read through
+`ctx.instrument.<role>`. A mismatch a batch still leaves is not a kit's to
+refuse: the preview reports it (`routes.route_mismatches`).
 """
 
 from __future__ import annotations
@@ -73,6 +84,7 @@ from engine.config.models import (
 from engine.pipeline.postings import CUSTOMER_FUNDS_LEDGER_REF
 from engine.pipeline.role_resolver import CTX_INSTRUMENT
 from engine.world_builder.editor import document as d
+from engine.world_builder.editor import routes
 from engine.world_builder.editor.errors import OperationError
 from engine.world_builder.editor.operations import kit_profiles as kp
 from engine.world_builder.editor.registry import (
@@ -178,15 +190,15 @@ class _Names:
     kit's suggestions. A suggestion is noted the first time it is used."""
 
     def __init__(self, ctx: OpContext, kit: str, args: dict[str, Any],
-                 suggestions: dict[str, str]) -> None:
+                 suggestions: dict[str, str], where: str = "names") -> None:
         given = args.get("names") or {}
-        _only_keys(kit, given, suggestions, "names")
+        _only_keys(kit, given, suggestions, where)
         for key, value in given.items():
             if value is not None and (not isinstance(value, str) or not value.strip()):
                 raise OperationError(
-                    "invalid_argument", f"{kit}: names.{key} must be a non-empty string",
-                    details={"argument": f"names.{key}"})
-        self._ctx, self._kit = ctx, kit
+                    "invalid_argument", f"{kit}: {where}.{key} must be a non-empty string",
+                    details={"argument": f"{where}.{key}"})
+        self._ctx, self._kit, self._where = ctx, kit, where
         self._given = {k: v for k, v in given.items() if v is not None}
         self._suggestions = suggestions
         self._noted: set[str] = set()
@@ -200,7 +212,7 @@ class _Names:
         value = self._suggestions[key]
         if key not in self._noted:
             self._noted.add(key)
-            _suggest(self._ctx, self._kit, f"names.{key}", value)
+            _suggest(self._ctx, self._kit, f"{self._where}.{key}", value)
         return value
 
 
@@ -588,17 +600,19 @@ def _author_fee(ctx: OpContext, kit: str, where: str, plan: dict[str, Any], *, p
 
 
 def _demand_fact(ctx: OpContext, kit: str, *, amount: str, profile_id: str, demand_id: str,
-                 texts: Any) -> None:
+                 texts: Any, terms: str = "") -> None:
     """Name one settlement demand a kit authors. `texts(ids)` gives `holder`,
     `payment_source` and `runtime_resolution`, with every party named by the
-    id `ids` gives for it: the id it has after the batch."""
+    id `ids` gives for it: the id it has after the batch. `terms` adds the
+    fields of the demand that decide its amount."""
     operated = (profile_id, demand_id)
 
     def fact(ids: FinalIds) -> dict[str, Any]:
         profile_id, demand_id = ids.pair("demand", operated[1], operated[0])
         return dict(
             amount=amount,
-            profile_and_field=f"profile '{profile_id}' settlement demand '{demand_id}'",
+            profile_and_field=(f"profile '{profile_id}' settlement demand '{demand_id}'"
+                               + (f", {terms}" if terms else "")),
             opening_amount=None, **texts(ids),
             kit=kit, pipeline_profile_id=profile_id, settlement_demand_id=demand_id)
 
@@ -718,6 +732,149 @@ def _check_intent_id(kit: str, argument: str, value: Any) -> None:
             "profile relabels into one, so no product downstream of a channel receives it",
             details={"argument": argument, "id": value, "reserved": list(RESERVED_INTENT_IDS),
                      "codes": ["E_PIPELINE_INTENT_ID_RESERVED"]})
+
+
+# ------------------------------------------------------ fitting existing routes
+
+
+class _Choices:
+    """The arguments the document gives no single answer for, collected so
+    that one refusal names every one of them with its candidates (spec 97
+    §Fitting kits to existing routes). A candidate is the value the argument
+    takes: an intent id, or a role selector."""
+
+    def __init__(self, kit: str) -> None:
+        self.kit = kit
+        self.missing: list[str] = []
+        self.candidates: dict[str, list[Any]] = {}
+        self._texts: list[str] = []
+
+    def ask(self, argument: str, candidates: list[Any], why: str) -> None:
+        if argument in self.missing:
+            return
+        self.missing.append(argument)
+        self.candidates[argument] = copy.deepcopy(candidates)
+        listed = ", ".join(repr(c) for c in candidates) if candidates else "none"
+        self._texts.append(f"{argument}: {why} (candidates: {listed})")
+
+    def raise_if_any(self) -> None:
+        if not self.missing:
+            return
+        raise OperationError(
+            "missing_argument",
+            f"{self.kit}: the document does not give one answer for {', '.join(self.missing)}; "
+            "give the argument. " + "; ".join(self._texts),
+            details={"missing": list(self.missing), "candidates": copy.deepcopy(self.candidates)})
+
+
+def _read(ctx: OpContext, kit: str, field: str, value: Any, where: str) -> Any:
+    """Record a value the kit read from the document, and where."""
+    ctx.note(
+        "read_from_document",
+        f"{kit}: {field} was not given; {value!r} is used: {where}",
+        kit=kit, field=field, value=copy.deepcopy(value), source=where)
+    return value
+
+
+def _fit(ctx: OpContext, kit: str, argument: str, sources: dict[str, list[str]],
+         choices: Optional[_Choices], what: str) -> Optional[str]:
+    """One omitted intent id against its candidates. `sources` maps each
+    candidate to where it was read. One candidate is used and noted. Several
+    are a choice for the author when `choices` is given. None, or several
+    without `choices`, gives None: the kit's own suggestion is used."""
+    ids = list(sources)
+    if len(ids) == 1:
+        return _read(ctx, kit, argument, ids[0], "; ".join(dict.fromkeys(sources[ids[0]])))
+    if ids and choices is not None:
+        choices.ask(argument, ids, f"{what} is read under {len(ids)} ids")
+    return None
+
+
+def _source(sources: dict[str, list[str]], intent_id: str, where: str) -> None:
+    found = sources.setdefault(intent_id, [])
+    if where not in found:
+        found.append(where)
+
+
+def _posted_by_instruments(world: routes.World, direction: str,
+                           instruments: list[routes.Key]) -> dict[str, list[str]]:
+    """The ids the issuer profiles those instruments bind post a purchase or a
+    refund on."""
+    sources: dict[str, list[str]] = {}
+    for instrument in instruments:
+        profile_id = world.products[instrument].get("pipeline_profile_id")
+        for intent_id in world.posted_by(instrument)[direction]:
+            _source(sources, intent_id,
+                    f"profile '{profile_id}' of instrument '{instrument[1]}' posts a {direction} on it")
+    return sources
+
+
+def _delivered_to_instruments(world: routes.World, kind: tuple[str, bool],
+                              instruments: list[routes.Key]) -> dict[str, list[str]]:
+    """The ids under which existing channels deliver a message of `kind` to
+    one of `instruments`."""
+    sources: dict[str, list[str]] = {}
+    for channel in world.channels():
+        for message in world.messages(channel):
+            if message.kind != kind:
+                continue
+            for instrument in world.accepted_instruments(channel):
+                if instrument not in instruments:
+                    continue
+                for intent_id in world.walk(channel, message.message_id, instrument=instrument).arriving_ids:
+                    _source(sources, intent_id,
+                            f"{message.message_id} from channel '{channel[1]}' reaches instrument "
+                            f"'{instrument[1]}' under it")
+    return sources
+
+
+def _delivered_to_products(world: routes.World, kind: tuple[str, bool],
+                           targets: list[routes.Key]) -> dict[str, list[str]]:
+    """The ids under which existing channels forward a message of `kind` to
+    one of the products `targets`, at any depth of the route."""
+    sources: dict[str, list[str]] = {}
+    for channel in world.channels():
+        for message in world.messages(channel):
+            if message.kind != kind:
+                continue
+            # A channel that accepts no instrument yet still forwards over its bound roles.
+            for instrument in world.accepted_instruments(channel) or [None]:
+                arrivals = world.walk(channel, message.message_id, instrument=instrument).arrivals
+                for target in targets:
+                    if target == channel:
+                        continue
+                    for intent_id in arrivals.get(target, []):
+                        _source(sources, intent_id,
+                                f"{message.message_id} from channel '{channel[1]}' reaches product "
+                                f"'{target[1]}' under it")
+    return sources
+
+
+def _declared_and_posted(world: routes.World, direction: str, targets: list[routes.Key],
+                         instruments: list[routes.Key], origin: routes.Key) -> dict[str, list[str]]:
+    """The incoming ids the profiles of `targets` declare whose path ends at
+    one of `instruments` under an id that instrument's profile posts on for
+    `direction`. `origin` is the channel about to be created."""
+    sources: dict[str, list[str]] = {}
+    for target in targets:
+        profile = world.profile_of(target) or {}
+        for intent in d.rows(profile, "transaction_intents"):
+            intent_id = intent.get("intent_id")
+            if not isinstance(intent_id, str) or not intent_id:
+                continue
+            for instrument in instruments:
+                walk = world.walk(target, intent_id, instrument=instrument, origin=origin, upstream=origin)
+                if set(walk.arriving_ids) & set(world.posted_by(instrument)[direction]):
+                    _source(sources, intent_id,
+                            f"the profile of product '{target[1]}' declares it, and its path reaches "
+                            f"instrument '{instrument[1]}' under an id that instrument's profile "
+                            f"posts a {direction} on")
+    return sources
+
+
+def _clean_selector(selector: dict[str, Any]) -> dict[str, Any]:
+    """A role selector with the keys it has and nothing else."""
+    return {key: selector[key] for key in ("agent_id", "product_id", "local") if selector.get(key)}
 
 
 # ============================================================= kit_custodian_bank
@@ -958,6 +1115,165 @@ def _rail_payout_intents(doc: dict[str, Any], rail: dict[str, Any]) -> list[str]
             and intent["intent_id"] not in (kp.LOAD_ROOT, LOAD_FUNDING_INTENT_ID)]
 
 
+def _given_instrument_roles(kit: str, doc: dict[str, Any], args: dict[str, Any],
+                            bound: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """The `instrument_roles` the author gave, checked: a role name the kit
+    does not bind itself, and a selector that selects an existing party."""
+    given = args.get("instrument_roles") or {}
+    out: dict[str, dict[str, Any]] = {}
+    for role, selector in given.items():
+        argument = f"instrument_roles.{role}"
+        if (not isinstance(role, str) or not role.strip() or role.startswith(CONTEXT_REF_PREFIX)
+                or routes.instrument_role_name(f"{CTX_INSTRUMENT}.{role}") is None):
+            raise OperationError(
+                "invalid_argument",
+                f"{kit}: instrument_roles names role {role!r}; a role name is letters, digits "
+                "and '_' and does not begin with 'ctx.'",
+                details={"argument": "instrument_roles", "codes": ["E_PIPELINE_ROLE_NAME_RESERVED"]})
+        if role in bound:
+            raise OperationError(
+                "invalid_argument",
+                f"{kit}: {argument}: the kit binds role '{role}' itself",
+                details={"argument": argument})
+        if not isinstance(selector, dict):
+            raise OperationError(
+                "invalid_argument",
+                f"{kit}: {argument} must be a role selector: {{product_id}}, {{agent_id}} or "
+                "{local: true}",
+                details={"argument": argument})
+        _only_keys(kit, selector, ("agent_id", "product_id", "local"), argument)
+        key = routes.selector_key(selector)
+        if key is None or (key[2] and (key[0] or key[1])):
+            raise OperationError(
+                "invalid_argument",
+                f"{kit}: {argument} must select a product, a vendor or the local sink, and "
+                "local goes with neither id",
+                details={"argument": argument, "codes": ["E_PIPELINE_ROLE_SELECTOR_INVALID"]})
+        product_id = selector.get("product_id")
+        if product_id and d.find_product(doc, product_id, selector.get("agent_id")) is None:
+            raise OperationError(
+                "missing_companion",
+                f"{kit}: {argument} names product '{product_id}', which is not in the document; "
+                "create that party first (kit_path_sink for a scheme or a processor)",
+                details={"companion": "kit_path_sink", "argument": argument, "kind": "product",
+                         "id": product_id, "vendor_id": selector.get("agent_id"),
+                         "codes": ["E_PIPELINE_CONTEXT_REF_UNRESOLVED"]})
+        out[role] = _clean_selector(selector)
+    return out
+
+
+def _role_candidates(world: routes.World, role: str, channels: list[routes.Key],
+                     new_instrument: routes.Key) -> list[dict[str, Any]]:
+    """The distinct selectors the existing instruments those channels accept
+    bind for a role. Two selectors that name the same product are one."""
+    seen: set[Any] = set()
+    found: list[dict[str, Any]] = []
+    for channel in channels:
+        for instrument in world.accepted_instruments(channel):
+            if instrument == new_instrument:
+                continue
+            selector = routes.entity_roles_of(world.products[instrument]).get(role)
+            key = routes.selector_key(selector)
+            if key is None:
+                continue
+            identity = world.selector_target(selector)[1] or key
+            if identity not in seen:
+                seen.add(identity)
+                found.append(_clean_selector(selector))
+    return found
+
+
+def _fit_issuer(ctx: OpContext, kit: str, args: dict[str, Any], *, vendor_id: str, product_id: str,
+                balance_container_ref: str, bound: dict[str, dict[str, Any]],
+                ) -> tuple[Optional[str], Optional[str], dict[str, dict[str, Any]]]:
+    """Fit a new prepaid issuer to the routes of the document (spec 97
+    §Fitting kits to existing routes).
+
+    The routes are followed to the instrument the kit is about to create, with
+    the roles it will bind. Returns the purchase id and the refund id read
+    from the document (None: not read; the author's id or the kit's
+    suggestion stands) and the roles to bind beyond `bound`: the author's
+    `instrument_roles`, and each role a route reads through
+    `ctx.instrument.<role>` for which the instruments already there give one
+    selector."""
+    given_roles = _given_instrument_roles(kit, ctx.doc, args, bound)
+    world = routes.World(ctx.doc)
+    roles = {**copy.deepcopy(bound), **copy.deepcopy(given_roles)}
+    instrument = world.add_product(vendor_id, {
+        "product_id": product_id, "product_class": _PREPAID_CLASS,
+        "balance_container_ref": balance_container_ref,
+        "pipeline_role_bindings": {"entity_roles": roles}})
+    extra = dict(given_roles)
+    if instrument is None:
+        return None, None, extra  # the id is taken; creating the party refuses it by name
+    channels = world.channels_accepting(_PREPAID_CLASS)
+    choices = _Choices(kit)
+    while True:
+        walks = [(channel, message, world.walk(channel, message.message_id, instrument=instrument))
+                 for channel in channels for message in world.messages(channel)]
+        readers: dict[str, list[routes.Key]] = {}
+        for channel, _message, walk in walks:
+            for role in walk.unbound_instrument_roles:
+                if channel not in readers.setdefault(role, []):
+                    readers[role].append(channel)
+        progressed = False
+        for role in sorted(readers):
+            argument = f"instrument_roles.{role}"
+            if argument in choices.missing:
+                continue
+            read_by = ", ".join(f"'{channel[1]}'" for channel in readers[role])
+            candidates = _role_candidates(world, role, readers[role], instrument)
+            if len(candidates) == 1:
+                roles[role] = extra[role] = _read(
+                    ctx, kit, argument, candidates[0],
+                    f"routes from channel(s) {read_by} read role '{role}' through "
+                    f"{CTX_INSTRUMENT}.{role}, and the instruments those channels accept bind it "
+                    "to this one selector")
+                progressed = True
+            else:
+                choices.ask(
+                    argument, candidates,
+                    f"routes from channel(s) {read_by} read role '{role}' through "
+                    f"{CTX_INSTRUMENT}.{role}, and the instruments those channels accept bind it "
+                    f"to {len(candidates)} selectors")
+        if not progressed:
+            break
+    # The ids depend on the roles: a route is followed only once they are bound.
+    choices.raise_if_any()
+
+    found: dict[str, Optional[str]] = {routes.PURCHASE: None, routes.REFUND: None}
+    for direction, argument in ((routes.PURCHASE, "spend_intent_id"), (routes.REFUND, "refund_intent_id")):
+        if args.get(argument) is not None:
+            continue
+        sources: dict[str, list[str]] = {}
+        for channel, message, walk in walks:
+            if message.kind != (direction, True):
+                continue
+            for intent_id in walk.arriving_ids:
+                _source(sources, intent_id,
+                        f"{message.message_id} from channel '{channel[1]}' reaches the new "
+                        "instrument under it")
+        if not sources:
+            sources = _posted_by_instruments(
+                world, direction, [key for key in world.instruments() if key != instrument])
+        found[direction] = _fit(ctx, kit, argument, sources, choices,
+                                f"a money-moving {direction} at the new instrument")
+    choices.raise_if_any()
+    return found[routes.PURCHASE], found[routes.REFUND], extra
+
+
+_INSTRUMENT_ROLES = {
+    "type": "object",
+    "description": (
+        "Optional: role name -> selector, the roles the new instrument binds beyond the kit's "
+        "own. Existing routes may forward through ctx.instrument.<role> (a scheme, a "
+        "processor). A role a route reads and this map omits is read from the instruments "
+        "already in the document when they bind it to one selector; when they give several, "
+        "or none, the preview fails and names the role with the candidates"),
+    "additionalProperties": copy.deepcopy(_SELECTOR),
+}
+
+
 @operation(
     "kit_prepaid_issuer",
     group=_GROUP,
@@ -966,12 +1282,15 @@ def _rail_payout_intents(doc: dict[str, Any], rail: dict[str, Any]) -> list[str]
     authors=(
         "Vendor, prepaid product, issuer profile (customer-funds ledger and container with "
         "{ctx.holder}, customer_funds_cash_container, settlement and fee claims, load and "
-        "withdraw demands and postings, spend and refund postings), funding_rail_product, "
-        "correspondent_product, opening customer-funds cash"),
+        "withdraw demands and postings, spend and refund postings, a terminal Onboard intent), "
+        "funding_rail_product, correspondent_product, the roles existing routes read through "
+        "ctx.instrument.<role>, opening customer-funds cash"),
     summary=(
         "Create a prepaid issuer: the vendor, its RetailPayment-Card-Prepaid product and its "
         "profile, bound to an existing funding rail and an existing correspondent custodian, "
-        "with its customer-funds cash and its two claims at the correspondent."),
+        "with its customer-funds cash and its two claims at the correspondent. It posts "
+        "purchases and refunds on the ids the routes of the document deliver, and binds the "
+        "roles those routes read from the instrument."),
     params={
         **_PARTY_IDS,
         **_LABELS,
@@ -997,12 +1316,16 @@ def _rail_payout_intents(doc: dict[str, Any], rail: dict[str, Any]) -> list[str]
         "top_up_backing_cash": _TOP_UP,
         "spend_intent_id": described(
             STRING,
-            "The incoming intent id of a money-moving purchase at the instrument, as the last "
-            f"hop of the spend route relabels it; suggested '{_SUGGESTED_SPEND_INTENT}'"),
+            "The intent id the profile posts a purchase on: the id a money-moving purchase "
+            "reaches the instrument under. Omitted: the id the routes of the document deliver "
+            "to the new instrument, else the id the issuer profiles of the other instruments "
+            "post on; several candidates fail the preview and are listed; none: suggested "
+            f"'{_SUGGESTED_SPEND_INTENT}'"),
         "refund_intent_id": described(
             STRING,
-            "The incoming intent id of a money-moving refund at the instrument; suggested "
-            f"'{_SUGGESTED_REFUND_INTENT}'"),
+            "The intent id the profile posts a refund on. Omitted: read like spend_intent_id; "
+            f"none: suggested '{_SUGGESTED_REFUND_INTENT}'"),
+        "instrument_roles": _INSTRUMENT_ROLES,
         "names": _names_param({
             **_SELF_NAMES,
             "balance_container_ref": (
@@ -1023,9 +1346,13 @@ def _rail_payout_intents(doc: dict[str, Any], rail: dict[str, Any]) -> list[str]
         "money facts: customer_funds_cash_opening_amount, settlement_claim_opening_amount, "
         "fee_claim_opening_amount, correspondent_product, and top_up_backing_cash when the "
         "correspondent's cash does not cover the two claims",
-        "kit_channel / kit_four_party_card_path: the last hop relabels into spend_intent_id "
-        "and refund_intent_id",
+        "kit_channel / kit_four_party_card_path: the last hop delivers a purchase and a "
+        "refund under spend_intent_id and refund_intent_id; a route that delivers another id "
+        "is reported in the preview (route_mismatches)",
+        "instrument_roles: one selector per role a route reads through ctx.instrument.<role>, "
+        "when the instruments already in the document do not give exactly one",
         "kit_attach_instrument: the links whose opening balances the customer-funds cash covers",
+        "add_fee triggered by Onboard: the profile declares the Onboard intent",
     ),
     codes=(
         "E_FUNDING_RAIL_UNBOUND", "E_CORRESPONDENT_UNBOUND", "E_CUSTODIAN_INVALID",
@@ -1033,7 +1360,7 @@ def _rail_payout_intents(doc: dict[str, Any], rail: dict[str, Any]) -> list[str]
         "E_CUSTOMER_FUNDS_CASH_MISSING", "E_CUSTOMER_FUNDS_LEDGER_INVALID", "E_CLAIM_REF_INVALID",
         "E_CLAIM_CUSTODIAN_INVALID", "E_CLAIM_SOURCE_INVALID", "E_CREDITOR_RECEIPT_MISSING",
         "E_OPENING_CASH_SHORT", "E_CUSTODIAN_CASH_SHORT", "E_CLAIM_OPENING_CURRENCY_INVALID",
-        "W_BALANCE_NOT_FUNDED",
+        "E_PIPELINE_CONTEXT_REF_UNRESOLVED", "E_FEE_TRIGGER_UNKNOWN", "W_BALANCE_NOT_FUNDED",
     ),
 )
 def kit_prepaid_issuer(ctx: OpContext, args: dict[str, Any]) -> None:
@@ -1108,14 +1435,32 @@ def kit_prepaid_issuer(ctx: OpContext, args: dict[str, Any]) -> None:
                                "funding rail product", "kit_funding_rail")
     custodian_vendor, custodian = _custodian(kit, doc, correspondent_ref, "correspondent_product")
 
+    balance_ref = names["balance_container_ref"]
+    own_roles = {
+        **kp.self_roles(vendor_id, product_id, self_agent_role=names["self_agent_role"],
+                        self_product_role=names["self_product_role"]),
+        FUNDING_RAIL_ROLE: {"product_id": rail.get("product_id")},
+        CORRESPONDENT_ROLE: {"product_id": custodian.get("product_id")},
+    }
+    read_spend, read_refund, instrument_roles = _fit_issuer(
+        ctx, kit, args, vendor_id=vendor_id, product_id=product_id,
+        balance_container_ref=balance_ref, bound=own_roles)
     # An id that is given is checked as given: an empty one is refused below,
-    # not replaced by the suggestion.
-    spend_id = args["spend_intent_id"] if args.get("spend_intent_id") is not None else _suggest(
-        ctx, kit, "spend_intent_id", _SUGGESTED_SPEND_INTENT,
-        "the last hop of the spend route must relabel a money-moving purchase into it")
-    refund_id = args["refund_intent_id"] if args.get("refund_intent_id") is not None else _suggest(
-        ctx, kit, "refund_intent_id", _SUGGESTED_REFUND_INTENT,
-        "the last hop of the spend route must relabel a money-moving refund into it")
+    # not replaced by a read id or by the suggestion.
+    if args.get("spend_intent_id") is not None:
+        spend_id = args["spend_intent_id"]
+    else:
+        spend_id = read_spend or _suggest(
+            ctx, kit, "spend_intent_id", _SUGGESTED_SPEND_INTENT,
+            "no route and no issuer profile of the document gives one; the last hop of the "
+            "spend route must deliver a money-moving purchase under it")
+    if args.get("refund_intent_id") is not None:
+        refund_id = args["refund_intent_id"]
+    else:
+        refund_id = read_refund or _suggest(
+            ctx, kit, "refund_intent_id", _SUGGESTED_REFUND_INTENT,
+            "no route and no issuer profile of the document gives one; the last hop of the "
+            "spend route must deliver a money-moving refund under it")
     _check_intent_id(kit, "spend_intent_id", spend_id)
     _check_intent_id(kit, "refund_intent_id", refund_id)
     if spend_id == refund_id:
@@ -1139,7 +1484,6 @@ def kit_prepaid_issuer(ctx: OpContext, args: dict[str, Any]) -> None:
             payout = names["withdraw_payout_intent_id"]
     _check_intent_id(kit, "names.withdraw_payout_intent_id", payout)
 
-    balance_ref = names["balance_container_ref"]
     if balance_ref == CUSTOMER_FUNDS_CASH_CONTAINER_REF:
         raise OperationError(
             "invalid_argument",
@@ -1166,6 +1510,7 @@ def kit_prepaid_issuer(ctx: OpContext, args: dict[str, Any]) -> None:
             entity_roles={
                 FUNDING_RAIL_ROLE: {"product_id": rail.get("product_id")},
                 CORRESPONDENT_ROLE: {"product_id": custodian.get("product_id")},
+                **copy.deepcopy(instrument_roles),
             },
             claims=[{"claim_ref": settlement_ref, "custodian_role": CORRESPONDENT_ROLE},
                     {"claim_ref": fee_ref, "custodian_role": CORRESPONDENT_ROLE}],
@@ -1296,7 +1641,8 @@ def _path_sink_missing(kit: str, doc: dict[str, Any], args: dict[str, Any], miss
         "named destination role. Used for acquirer, scheme, and processor."),
     summary=(
         "Create a party on the spend path: the vendor, its sink product and a profile that "
-        "forwards each named incoming intent to one destination role under a named outgoing id."),
+        "forwards each named incoming intent to one destination role under a named outgoing "
+        "id. It authors no settlement; kit_four_party_card_path settles at its scheme."),
     params={
         **_PATH_SINK_PARAMS,
         "forwards": array_of(
@@ -1445,6 +1791,80 @@ def _check_capture(kit: str, args: dict[str, Any], where: str = "") -> None:
                      "codes": ["E_CHANNEL_CAPTURE_PARAM_INVALID"]})
 
 
+def _forward_targets(world: routes.World, role: str, bound: dict[str, Any],
+                     instruments: list[routes.Key]) -> list[routes.Key]:
+    """The existing products a new channel forwards to: the product its bound
+    role selects, or the products `ctx.instrument.<role>` resolves to for the
+    instruments the channel accepts."""
+    if role in bound:
+        target = world.selector_target(bound[role])[1]
+        return [target] if target is not None else []
+    name = routes.instrument_role_name(role)
+    targets: list[routes.Key] = []
+    if name is not None:
+        for instrument in instruments:
+            target = world.selector_target(routes.entity_roles_of(world.products[instrument]).get(name))[1]
+            if target is not None and target not in targets:
+                targets.append(target)
+    return targets
+
+
+def _channel_forwards(ctx: OpContext, kit: str, args: dict[str, Any], bound: dict[str, Any],
+                      channel: routes.Key) -> list[tuple[str, str]]:
+    """The id each message of a new channel is forwarded under (spec 97
+    §Fitting kits to existing routes). An id the author gives is used. An
+    omitted one is read from the document: forwarding to `ctx.instrument`,
+    from the issuer profiles of the instruments the channel accepts;
+    forwarding to an existing product, from the ids existing channels send
+    the same kind of message to that product under. An authorization id that
+    has no single answer takes the kit's suggestion."""
+    messages = routes.messages_of(args["message_pattern"])
+    given = args.get("outgoing_intent_ids") or {}
+    _only_keys(kit, given, [m.message_id for m in messages], "outgoing_intent_ids")
+    world = routes.World(ctx.doc)
+    accepted = world.instruments_of_classes(args["accepted_instrument_classes"])
+    role = args["destination_role"]
+    to_instrument = role == CTX_INSTRUMENT
+    targets = [] if to_instrument else _forward_targets(world, role, bound, accepted)
+
+    choices = _Choices(kit)
+    read: dict[str, str] = {}
+    for message in messages:
+        if given.get(message.message_id) is not None:
+            continue
+        if to_instrument and message.money_moving:
+            sources = _posted_by_instruments(world, message.direction, accepted)
+        elif to_instrument:
+            sources = _delivered_to_instruments(world, message.kind, accepted)
+        else:
+            sources = _delivered_to_products(world, message.kind, targets)
+            if not sources and message.money_moving:
+                sources = _declared_and_posted(world, message.direction, targets, accepted, channel)
+        found = _fit(ctx, kit, f"outgoing_intent_ids.{message.message_id}", sources,
+                     choices if message.money_moving else None,
+                     f"the id of a money-moving {message.direction} ({message.message_id})")
+        if found is not None:
+            read[message.message_id] = found
+    choices.raise_if_any()
+
+    suggested = _suggested_final_intents(_SUGGESTED_SPEND_INTENT, _SUGGESTED_REFUND_INTENT)
+    forwards: list[tuple[str, str]] = []
+    for message in messages:
+        outgoing = given.get(message.message_id, read.get(message.message_id))
+        if outgoing is None:
+            outgoing = _suggest(ctx, kit, f"outgoing_intent_ids.{message.message_id}",
+                                suggested[message.message_id])
+        _check_intent_id(kit, f"outgoing_intent_ids.{message.message_id}", outgoing)
+        forwards.append((message.message_id, outgoing))
+    if len({outgoing for _, outgoing in forwards}) != len(forwards):
+        raise OperationError(
+            "invalid_argument",
+            f"{kit}: outgoing_intent_ids gives two messages the same outgoing id "
+            f"({dict(forwards)}); each message is forwarded under its own id",
+            details={"argument": "outgoing_intent_ids"})
+    return forwards
+
+
 @operation(
     "kit_channel",
     group=_GROUP,
@@ -1455,7 +1875,8 @@ def _check_capture(kit: str, args: dict[str, Any], where: str = "") -> None:
         "channel profile with the message ids that pattern requires"),
     summary=(
         "Create a channel: the vendor, its SinkChannelProduct and a profile that forwards each "
-        "message of its pattern to one destination role under a named outgoing id."),
+        "message of its pattern to one destination role, under the ids the instruments or the "
+        "next party of the document already handle. It authors no settlement."),
     params={
         **_CHANNEL_PARAMS,
         "destination_role": described(
@@ -1469,7 +1890,12 @@ def _check_capture(kit: str, args: dict[str, Any], where: str = "") -> None:
             "description": (
                 "The id each message is forwarded under: message id -> outgoing id. The messages "
                 "are Spend and Return for single_message; Spend-Authorization, Spend-Clearing, "
-                "Return-Authorization and Return-Clearing for dual_message. Suggested: "
+                "Return-Authorization and Return-Clearing for dual_message. An omitted id is "
+                "read from the document. Forwarding to ctx.instrument: the ids the issuer "
+                "profiles of the accepted instruments post on. Forwarding to an existing "
+                "product (a bound role, or ctx.instrument.<role>): the ids existing channels "
+                "send the same kind of message to that product under. Several candidates for a "
+                "money-moving message fail the preview and are listed. None: suggested "
                 f"'{_SUGGESTED_SPEND_INTENT}' / '{_SUGGESTED_REFUND_INTENT}' for the money-moving "
                 "messages and those ids with '-Authorization' for the authorizations"),
         },
@@ -1477,8 +1903,10 @@ def _check_capture(kit: str, args: dict[str, Any], where: str = "") -> None:
     required=_PARTY_REQUIRED + _CHANNEL_REQUIRED + ("destination_role",),
     companions=(
         "the destination handles each outgoing id: an issuer profile posts on the ids of the "
-        "money-moving messages (kit_prepaid_issuer spend_intent_id / refund_intent_id)",
+        "money-moving messages (kit_prepaid_issuer spend_intent_id / refund_intent_id); a "
+        "route that delivers another id is reported in the preview (route_mismatches)",
         "kit_attach_channel: the Pops that spend here",
+        "settlement between issuer and scheme is authored by kit_four_party_card_path, not here",
     ),
     codes=(
         "E_CHANNEL_ACCEPTANCE_INVALID", "E_CHANNEL_MESSAGE_PATTERN_INVALID",
@@ -1492,25 +1920,9 @@ def kit_channel(ctx: OpContext, args: dict[str, Any]) -> None:
     kit, doc = "kit_channel", ctx.doc
     vendor_id, product_id, profile_id = args["vendor_id"], args["product_id"], args["pipeline_profile_id"]
     _check_capture(kit, args)
-    messages = kp.channel_message_ids(args["message_pattern"])
-    given = args.get("outgoing_intent_ids") or {}
-    _only_keys(kit, given, messages, "outgoing_intent_ids")
-    suggested = _suggested_final_intents(_SUGGESTED_SPEND_INTENT, _SUGGESTED_REFUND_INTENT)
-    forwards: list[tuple[str, str]] = []
-    for message in messages:
-        outgoing = given.get(message)
-        if outgoing is None:
-            outgoing = _suggest(ctx, kit, f"outgoing_intent_ids.{message}", suggested[message])
-        _check_intent_id(kit, f"outgoing_intent_ids.{message}", outgoing)
-        forwards.append((message, outgoing))
-    if len({outgoing for _, outgoing in forwards}) != len(forwards):
-        raise OperationError(
-            "invalid_argument",
-            f"{kit}: outgoing_intent_ids gives two messages the same outgoing id; each message "
-            "is forwarded under its own id",
-            details={"argument": "outgoing_intent_ids"})
     destination_role = args["destination_role"]
     bound = _destination(kit, doc, args)
+    forwards = _channel_forwards(ctx, kit, args, bound, (vendor_id, product_id))
 
     names = _Names(ctx, kit, args, _SELF_SUGGESTIONS)
     _ensure_pipeline(ctx)
@@ -1538,12 +1950,22 @@ _INSTRUMENT_INTENTS = {
     "description": (
         "The ids the instrument receives, as the processor relabels them: spend and refund are "
         "the money-moving ids an issuer profile posts on; the two authorization ids are used by "
-        "a dual_message channel only"),
+        "a dual_message channel only. An omitted spend or refund id is read from "
+        "instrument_profile_id when that is given, else from the issuer profiles of the "
+        "instruments the channel accepts; several candidates fail the preview and are listed"),
     "properties": {
-        "spend": described(STRING, "Money-moving purchase at the instrument"),
-        "refund": described(STRING, "Money-moving refund at the instrument"),
-        "spend_authorization": described(STRING, "Purchase authorization; suggested '<spend>-Authorization'"),
-        "refund_authorization": described(STRING, "Refund authorization; suggested '<refund>-Authorization'"),
+        "spend": described(
+            STRING, "Money-moving purchase at the instrument; with no candidate, suggested "
+                    f"'{_SUGGESTED_SPEND_INTENT}'"),
+        "refund": described(
+            STRING, "Money-moving refund at the instrument; with no candidate, suggested "
+                    f"'{_SUGGESTED_REFUND_INTENT}'"),
+        "spend_authorization": described(
+            STRING, "Purchase authorization. Omitted: the id existing routes deliver to the "
+                    "instrument, else suggested '<spend>-Authorization'"),
+        "refund_authorization": described(
+            STRING, "Refund authorization. Omitted: the id existing routes deliver to the "
+                    "instrument, else suggested '<refund>-Authorization'"),
     },
     "additionalProperties": False,
 }
@@ -1556,105 +1978,258 @@ _HOP_INTENTS = {
     "additionalProperties": False,
 }
 
-
-def _money_postings(profile: dict[str, Any]) -> tuple[list[str], list[str]]:
-    """The intent ids an issuer profile posts a purchase and a refund on:
-    the triggers of its postings between `customer_funds` and
-    `settlement_funds` that are neither a root, a fee nor a settlement demand."""
-    not_intents = set(RESERVED_INTENT_IDS)
-    not_intents |= {SD_LOAD_POP_TO_RAIL, SD_LOAD_RAIL_TO_ISSUER, SD_WITHDRAW_ISSUER_TO_RAIL,
-                    SD_WITHDRAW_RAIL_TO_POP}
-    spends: list[str] = []
-    refunds: list[str] = []
-    for rule in d.rows(profile, "posting_rules"):
-        # An intent id is a string; a fee or a demand of the profile is not one.
-        trigger_id = rule.get("trigger_id")
-        if (not isinstance(trigger_id, str) or trigger_id in not_intents
-                or d.contract_kind_of(profile, trigger_id) is not None):
-            continue
-        ends = (rule.get("source_ledger_ref"), rule.get("destination_ledger_ref"))
-        if ends == (CUSTOMER_FUNDS_LEDGER_REF, kp.SETTLEMENT_FUNDS_LEDGER_REF):
-            spends.append(rule["trigger_id"])
-        elif ends == (kp.SETTLEMENT_FUNDS_LEDGER_REF, CUSTOMER_FUNDS_LEDGER_REF):
-            refunds.append(rule["trigger_id"])
-    return list(dict.fromkeys(spends)), list(dict.fromkeys(refunds))
+# The dates the two settlement demands of the scheme share.
+_SETTLEMENT_TERMS = (
+    ("invoice_issue_date_policy", "invoice_issue_date_offset_days"),
+    ("payment_due_date_policy", "payment_due_date_offset_days"),
+)
+_SETTLEMENT = {
+    "type": "object",
+    "description": (
+        "Optional dates of the purchase and refund settlement demands the kit authors on the "
+        "scheme's profile. Both demands share them, so that they net. Each policy is "
+        "suggested same_day"),
+    "properties": {
+        **{key: described(STRING, f"settlement_demands[].{key} of both demands; suggested same_day")
+           for key, _ in _SETTLEMENT_TERMS},
+        **{key: described(INTEGER, f"settlement_demands[].{key}; required for a plus_x policy")
+           for _, key in _SETTLEMENT_TERMS},
+    },
+    "additionalProperties": False,
+}
+_SCHEME_NAMES = {
+    **_SELF_NAMES,
+    "settlement_container_ref": (
+        "The scheme's one container: it receives purchase settlement and fees and pays net "
+        "refunds; suggested 'settlement_container'"),
+    "demand_sequence_id": "Settlement-demand sequence; suggested 'card_settlement_demands'",
+    "purchase_demand_id": "Id of the purchase settlement demand; suggested 'sd_<product_id>_purchase'",
+    "refund_demand_id": "Id of the refund settlement demand; suggested 'sd_<product_id>_refund'",
+    "fee_sequence_id": "Fee sequence, written only with a fee; suggested 'sink_fees'",
+    "fee_id": "Id of the fee; suggested 'fee_<product_id>'",
+}
+# The scheme of the four-party kit: a path sink whose container settles
+# purchases and refunds, so it always has one and its opening is always given.
+_SCHEME_PARAMS = {
+    **_PARTY_IDS,
+    **_LABELS,
+    "operational": _OPERATIONAL,
+    "fee": described(
+        _FEE_PARAM,
+        "Optional fee the scheme charges, received in its settlement container. It needs a "
+        "price and payer_role. trigger_ids: suggested the id the scheme receives the "
+        "money-moving purchase under"),
+    "settlement_opening_amount": described(
+        NUMBER,
+        "Money fact, required: the opening amount of the scheme's settlement container, which "
+        "receives purchase settlement and pays net refunds; 0 is a legal explicit value"),
+    "currency": _CURRENCY,
+    "names": _names_param(_SCHEME_NAMES),
+}
 
 
 def _instrument_intents(ctx: OpContext, kit: str, args: dict[str, Any]) -> dict[str, str]:
-    """The id of each channel message at the instrument. Given ids win; a
-    named instrument profile is read; what is left is a noted suggestion."""
+    """The id of each channel message at the instrument (spec 97 §Fitting kits
+    to existing routes). Given ids win. An omitted purchase or refund id is
+    read from the named instrument profile, else from the issuer profiles of
+    the instruments the new channel accepts; an omitted authorization id from
+    the ids existing routes deliver to those instruments. What is left is a
+    noted suggestion."""
     doc = ctx.doc
     given = args.get("instrument_intents") or {}
     _only_keys(kit, given, _INSTRUMENT_INTENTS["properties"], "instrument_intents")
-    spend, refund = given.get("spend"), given.get("refund")
+    world = routes.World(doc)
+    instruments = world.instruments_of_classes(args["channel"]["accepted_instrument_classes"])
     profile_id = args.get("instrument_profile_id")
+    named: Optional[dict[str, Any]] = None
     if profile_id is not None:
-        profile = d.find_profile(doc, profile_id)
-        if profile is None:
+        named = d.find_profile(doc, profile_id)
+        if named is None:
             raise OperationError(
                 "missing_companion",
                 f"{kit}: instrument_profile_id '{profile_id}' is not a profile of the document; "
                 "create the issuer first with kit_prepaid_issuer, or give instrument_intents",
                 details={"companion": "kit_prepaid_issuer", "argument": "instrument_profile_id",
                          "kind": "pipeline profile", "id": profile_id})
-        spends, refunds = _money_postings(profile)
-        for key, value, found in (("spend", spend, spends), ("refund", refund, refunds)):
-            if value is not None:
-                continue
-            if len(found) != 1:
-                raise OperationError(
-                    "missing_argument",
-                    f"{kit}: profile '{profile_id}' posts a {key} between "
-                    f"'{CUSTOMER_FUNDS_LEDGER_REF}' and '{kp.SETTLEMENT_FUNDS_LEDGER_REF}' on "
-                    f"{len(found)} intent ids ({found}), so the id cannot be read; give "
-                    f"instrument_intents.{key}",
-                    details={"missing": [f"instrument_intents.{key}"], "found": found,
-                             "pipeline_profile_id": profile_id})
-            ctx.note(
-                "read_from_document",
-                f"{kit}: instrument_intents.{key} was not given; profile '{profile_id}' posts "
-                f"it on '{found[0]}', which is used",
-                kit=kit, field=f"instrument_intents.{key}", value=found[0])
-            if key == "spend":
-                spend = found[0]
-            else:
-                refund = found[0]
-    if spend is None:
-        spend = _suggest(ctx, kit, "instrument_intents.spend", _SUGGESTED_SPEND_INTENT)
-    if refund is None:
-        refund = _suggest(ctx, kit, "instrument_intents.refund", _SUGGESTED_REFUND_INTENT)
+        instruments = [key for key in world.instruments()
+                       if world.products[key].get("pipeline_profile_id") == profile_id]
+
+    choices = _Choices(kit)
+    money: dict[str, Optional[str]] = {}
+    for key, direction in (("spend", routes.PURCHASE), ("refund", routes.REFUND)):
+        argument = f"instrument_intents.{key}"
+        if given.get(key) is not None:
+            continue
+        if named is not None:
+            sources = {intent_id: [f"profile '{profile_id}' posts a {direction} on it"]
+                       for intent_id in world.posted_ids(named)[direction]}
+            if not sources:
+                # A named profile is asked for its ids: one that has none is
+                # not replaced by a suggestion.
+                choices.ask(
+                    argument, [],
+                    f"profile '{profile_id}' posts no {direction} between "
+                    f"'{CUSTOMER_FUNDS_LEDGER_REF}' and '{kp.SETTLEMENT_FUNDS_LEDGER_REF}'")
+        else:
+            sources = _posted_by_instruments(world, direction, instruments)
+        money[key] = _fit(ctx, kit, argument, sources, choices,
+                          f"the id of a money-moving {direction} at the instrument")
+    choices.raise_if_any()
+    # An id that is given is checked as given: an empty one is refused below,
+    # not replaced by a read id or by the suggestion.
+    spend = given["spend"] if given.get("spend") is not None else (
+        money["spend"] or _suggest(ctx, kit, "instrument_intents.spend", _SUGGESTED_SPEND_INTENT))
+    refund = given["refund"] if given.get("refund") is not None else (
+        money["refund"] or _suggest(ctx, kit, "instrument_intents.refund", _SUGGESTED_REFUND_INTENT))
+
     finals = _suggested_final_intents(spend, refund)
     spend_auth, refund_auth = kp.authorization_message_ids()
     dual = args["channel"]["message_pattern"] == kp.DUAL_MESSAGE
-    for key, message in (("spend_authorization", spend_auth), ("refund_authorization", refund_auth)):
+    for key, message, direction in (("spend_authorization", spend_auth, routes.PURCHASE),
+                                    ("refund_authorization", refund_auth, routes.REFUND)):
+        argument = f"instrument_intents.{key}"
         if given.get(key) is not None:
             if not dual:
                 raise OperationError(
                     "not_allowed",
-                    f"{kit}: instrument_intents.{key} belongs to a dual_message channel; this "
+                    f"{kit}: {argument} belongs to a dual_message channel; this "
                     "one is single_message and sends no authorization",
-                    details={"fields": [f"instrument_intents.{key}"]})
+                    details={"fields": [argument]})
             finals[message] = given[key]
         elif dual:
-            _suggest(ctx, kit, f"instrument_intents.{key}", finals[message])
+            read = _fit(ctx, kit, argument,
+                        _delivered_to_instruments(world, (direction, False), instruments), None, "")
+            if read is not None:
+                finals[message] = read
+            else:
+                _suggest(ctx, kit, argument, finals[message])
     for message, value in finals.items():
         _check_intent_id(kit, f"instrument_intents ({message})", value)
     return finals
 
 
-def _instrument_handles(doc: dict[str, Any], intent_id: str) -> bool:
-    """Whether a profile an instrument binds has a rule triggered by the id."""
-    for _vendor, product in d.iter_products(doc):
-        if product.get("product_class") not in INSTRUMENT_PRODUCT_CLASSES:
-            continue
-        profile = d.find_profile(doc, product.get("pipeline_profile_id") or "")
-        if profile is None:
-            continue
-        for key in ("posting_rules", "asset_transfer_rules"):
-            if any(isinstance(rule, dict) and rule.get("trigger_id") == intent_id
-                   for rule in d.profile_list(profile, key)):
-                return True
-    return False
+def _settlement_terms(ctx: OpContext, kit: str, args: dict[str, Any]) -> dict[str, Any]:
+    """The dates the two settlement demands share: the author's, else the
+    suggestion `same_day`, noted."""
+    given = args.get("settlement") or {}
+    _only_keys(kit, given, _SETTLEMENT["properties"], "settlement")
+    terms: dict[str, Any] = {}
+    for policy_key, offset_key in _SETTLEMENT_TERMS:
+        if given.get(policy_key) is not None:
+            terms[policy_key] = given[policy_key]
+        else:
+            terms[policy_key] = _suggest(ctx, kit, f"settlement.{policy_key}", kp.SAME_DAY)
+        if given.get(offset_key) is not None:
+            terms[offset_key] = given[offset_key]
+    return terms
+
+
+def _scheme_settlement(ctx: OpContext, kit: str, args: dict[str, Any], *, purchase_trigger_id: str,
+                       refund_trigger_id: str, fee: Optional[dict[str, Any]], opening: float,
+                       currency: Optional[str]) -> None:
+    """Author purchase and refund settlement on the scheme's profile and name
+    the money it moves (spec 97 §Settlement in the four-party kit, §Money
+    facts: Scheme settlement container, Purchase settlement, Refund
+    settlement). The scheme's product and profile exist already."""
+    scheme = args["scheme"]
+    vendor_id, product_id, profile_id = scheme["vendor_id"], scheme["product_id"], scheme["pipeline_profile_id"]
+    names = _Names(ctx, kit, scheme, {
+        **_SELF_SUGGESTIONS,
+        "settlement_container_ref": "settlement_container",
+        "demand_sequence_id": "card_settlement_demands",
+        "purchase_demand_id": f"sd_{product_id}_purchase",
+        "refund_demand_id": f"sd_{product_id}_refund",
+        "fee_sequence_id": "sink_fees",
+        "fee_id": f"fee_{product_id}",
+    }, where="scheme.names")
+    # The path sink bound the scheme's own two roles and noted them.
+    self_agent_role = names.given("self_agent_role") or _SELF_AGENT_ROLE
+    self_product_role = names.given("self_product_role") or _SELF_PRODUCT_ROLE
+    container = names["settlement_container_ref"]
+    purchase_id, refund_id = names["purchase_demand_id"], names["refund_demand_id"]
+    if purchase_id == refund_id:
+        raise OperationError(
+            "invalid_argument",
+            f"{kit}: scheme.names.purchase_demand_id and scheme.names.refund_demand_id are both "
+            f"'{purchase_id}'; the two demands are two contracts",
+            details={"argument": "scheme.names.refund_demand_id"})
+    terms = _settlement_terms(ctx, kit, args)
+
+    _apply(ctx, kp.scheme_settlement(
+        profile_id, self_product_role=self_product_role, container_ref=container,
+        demand_sequence_id=names["demand_sequence_id"], purchase_demand_id=purchase_id,
+        refund_demand_id=refund_id, purchase_trigger_id=purchase_trigger_id,
+        refund_trigger_id=refund_trigger_id, terms=terms))
+    if fee is not None:
+        ctx.apply("add_fee_sequence", {"pipeline_profile_id": profile_id,
+                                       "sequence_id": names["fee_sequence_id"]})
+        trigger_ids = fee["trigger_ids"]
+        if trigger_ids is None:
+            trigger_ids = _suggest(ctx, kit, "scheme.fee.trigger_ids", [purchase_trigger_id],
+                                   "the id this hop receives the money-moving purchase under")
+        _author_fee(ctx, kit, "scheme.fee", fee, profile_id=profile_id,
+                    sequence_id=names["fee_sequence_id"], fee_id=names["fee_id"],
+                    trigger_ids=trigger_ids, vendor_id=vendor_id, product_id=product_id,
+                    self_agent_role=self_agent_role, self_product_role=self_product_role,
+                    receipt_container_ref=container)
+    ctx.apply("set_container_opening", {
+        "product_id": product_id, "vendor_id": vendor_id, "container_ref": container,
+        "opening_amount": opening, "currency": currency})
+
+    def scheme_text(ids: FinalIds) -> str:
+        final_vendor_id, final_product_id = ids.product(product_id, vendor_id)
+        return f"scheme product '{final_product_id}' of vendor '{final_vendor_id}'"
+
+    def container_fact(ids: FinalIds) -> dict[str, Any]:
+        final_vendor_id, final_product_id = ids.product(product_id, vendor_id)
+        final_profile_id = ids.of("profile", profile_id)
+        final_container = _final_container(ids, container, profile_id)
+        return dict(
+            amount="Scheme settlement container",
+            profile_and_field=(
+                f"profile '{final_profile_id}' container '{final_container}'; product "
+                f"'{final_product_id}' pipeline_role_bindings.value_container_balances"
+                f"[container_ref={final_container}].opening_amount"),
+            holder=scheme_text(ids),
+            opening_amount={"amount": opening, "currency": currency,
+                            "given_as": "scheme.settlement_opening_amount"},
+            payment_source=(f"that container, through the {kp.DEMAND_CATEGORY} payment policy of "
+                            f"profile '{final_profile_id}'"),
+            runtime_resolution=(
+                "receives purchase settlement and pays net refunds; the fee payment policy "
+                "sourced from the same container receives a scheme fee and any penalty fee; "
+                "E_CREDITOR_RECEIPT_MISSING is met by the policies"),
+            kit=kit, pipeline_profile_id=final_profile_id, product_id=final_product_id,
+            vendor_id=final_vendor_id, container_ref=final_container)
+
+    ctx.money_fact_by(container_fact)
+    whole = "amount_percentage 1.0, netting true"
+    _demand_fact(
+        ctx, kit, amount="Purchase settlement", profile_id=profile_id, demand_id=purchase_id,
+        terms=whole,
+        texts=lambda ids: dict(
+            holder=(f"creditor: {scheme_text(ids)}; debtor '{CTX_INSTRUMENT}': the instrument of "
+                    "the purchase"),
+            payment_source=("the issuer's settlement claim at its correspondent, filled by the "
+                            "issuer's transfer on the same purchase"),
+            runtime_resolution=(
+                "nothing opens at authoring: the amount is each cleared or single-message "
+                f"purchase, accrued when the scheme receives '{purchase_trigger_id}'; netted with "
+                "refunds of the same grouping; paid into container "
+                f"'{_final_container(ids, container, profile_id)}' (ADR-0005 decision 45, ADR-0008)")))
+    _demand_fact(
+        ctx, kit, amount="Refund settlement", profile_id=profile_id, demand_id=refund_id,
+        terms=whole,
+        texts=lambda ids: dict(
+            holder=(f"creditor '{CTX_INSTRUMENT}': the instrument of the refund; debtor: "
+                    f"{scheme_text(ids)}"),
+            payment_source=(f"the scheme's container "
+                            f"'{_final_container(ids, container, profile_id)}'"),
+            runtime_resolution=(
+                "nothing opens at authoring: the amount is each refund, accrued when the scheme "
+                f"receives '{refund_trigger_id}'; netted against purchases; a net refund is paid "
+                "into the issuer's settlement claim, from which the issuer's refund transfer "
+                "credits the balance")))
 
 
 @operation(
@@ -1664,26 +2239,36 @@ def _instrument_handles(doc: dict[str, Any], intent_id: str) -> bool:
     shape="Four-party card path",
     authors=(
         "Channel, acquirer, scheme, and processor kits, wired so a card Spend reaches "
-        "ctx.instrument"),
+        "ctx.instrument, with purchase and refund settlement on the scheme (two netted "
+        "settlement demands for the full amount, one settlement container with its "
+        "settlement_demand and fee payment policies)"),
     summary=(
         "Create a channel, an acquirer, a scheme and a processor, wired channel -> acquirer -> "
         "scheme -> processor -> ctx.instrument, so that every message of the channel reaches "
-        "the instrument under the ids its issuer profile handles."),
+        "the instrument under the ids its issuer profile posts on, and settle purchases and "
+        "refunds between the instrument and the scheme."),
     params={
         "channel": _nested(
             _CHANNEL_PARAMS, _PARTY_REQUIRED + _CHANNEL_REQUIRED,
             "The channel: the arguments of kit_channel without its destination and outgoing ids"),
         **{hop: _nested(
-            _PATH_SINK_PARAMS, _PARTY_REQUIRED,
-            f"The {hop}: the arguments of kit_path_sink without forwards and its destination. "
-            "fee.trigger_ids: suggested the id this hop receives the money-moving purchase under")
+            _SCHEME_PARAMS if hop == "scheme" else _PATH_SINK_PARAMS, _PARTY_REQUIRED,
+            (f"The {hop}: its ids, an optional fee, and settlement_opening_amount, the required "
+             "opening of the container that receives purchase settlement and pays net refunds. "
+             "fee.trigger_ids: suggested the id this hop receives the money-moving purchase under"
+             if hop == "scheme" else
+             f"The {hop}: the arguments of kit_path_sink without forwards and its destination. "
+             "fee.trigger_ids: suggested the id this hop receives the money-moving purchase under"))
            for hop in _HOPS},
         "instrument_profile_id": described(
             STRING,
-            "An issuer profile of the document. The purchase and refund ids it posts on are read "
-            "from it, so the processor relabels into them. Give this or instrument_intents"),
+            "Optional: an issuer profile of the document. The purchase and refund ids it posts "
+            "on are read from it, so the processor relabels into them; a profile that posts "
+            "none fails the preview. Omitted: the ids are read from the issuer profiles of the "
+            "instruments the channel accepts, and several candidates fail the preview"),
         "instrument_intents": _INSTRUMENT_INTENTS,
         "hop_intent_ids": _HOP_INTENTS,
+        "settlement": _SETTLEMENT,
         "names": _names_param({
             "acquirer_role": "Role the channel binds to the acquirer; suggested 'acquirer'",
             "scheme_role": "Role the acquirer binds to the scheme; suggested 'scheme'",
@@ -1693,8 +2278,10 @@ def _instrument_handles(doc: dict[str, Any], intent_id: str) -> bool:
     required=("channel",) + _HOPS,
     companions=(
         "kit_prepaid_issuer: the issuer whose profile posts on the ids the processor relabels "
-        "into (instrument_profile_id reads them)",
-        "money facts, per hop with a fee: its price, fee.payer_role and receipt_opening_amount",
+        "into; its settlement claim pays purchase settlement and receives a net refund",
+        "money fact, always: scheme.settlement_opening_amount (0 is allowed)",
+        "money facts, per hop with a fee: its price and fee.payer_role; for the acquirer and "
+        "the processor also receipt_opening_amount",
         "kit_attach_channel: the Pops that spend at the channel",
     ),
     codes=(
@@ -1702,8 +2289,8 @@ def _instrument_handles(doc: dict[str, Any], intent_id: str) -> bool:
         "E_CHANNEL_CAPTURE_PARAM_INVALID", "E_CHANNEL_NEEDS_INVALID",
         "E_PIPELINE_INTENT_ID_RESERVED", "E_PIPELINE_ROLE_UNRESOLVED",
         "E_PIPELINE_CONTEXT_REF_UNRESOLVED", "E_PIPELINE_ROUTE_CYCLE",
-        "E_CREDITOR_RECEIPT_MISSING", "W_SPEND_ROUTE_MISSES_INSTRUMENT",
-        "W_CLEARING_ROUTE_MISSES_INSTRUMENT",
+        "E_CREDITOR_RECEIPT_MISSING", "E_INVOICE_PARTY_PRODUCT_MISSING",
+        "W_SPEND_ROUTE_MISSES_INSTRUMENT", "W_CLEARING_ROUTE_MISSES_INSTRUMENT",
     ),
 )
 def kit_four_party_card_path(ctx: OpContext, args: dict[str, Any]) -> None:
@@ -1711,27 +2298,30 @@ def kit_four_party_card_path(ctx: OpContext, args: dict[str, Any]) -> None:
     channel = args["channel"]
     _only_keys(kit, channel, _CHANNEL_PARAMS, "channel")
     for hop in _HOPS:
-        _only_keys(kit, args[hop], _PATH_SINK_NESTED, hop)
+        _only_keys(kit, args[hop], _SCHEME_PARAMS if hop == "scheme" else _PATH_SINK_NESTED, hop)
 
     # Every missing money fact of the three sinks, named at once and before
-    # anything is applied.
+    # anything is applied. The scheme's container opening is always one.
     missing = _Missing(kit)
+    scheme_fee: Optional[dict[str, Any]] = None
+    scheme_opening, scheme_currency = 0.0, None
     for hop in _HOPS:
-        _path_sink_missing(kit, doc, args[hop], missing, prefix=f"{hop}.")
+        if hop != "scheme":
+            _path_sink_missing(kit, doc, args[hop], missing, prefix=f"{hop}.")
+            continue
+        scheme_fee = _fee_plan(kit, doc, args[hop].get("fee"), "scheme.fee", missing)
+        scheme_opening = _opening(
+            args[hop], "settlement_opening_amount", missing,
+            "the opening amount of the scheme's settlement container, which receives purchase "
+            "settlement and pays net refunds; 0 is a legal explicit value", "scheme.")
+        scheme_currency = _currency(doc, args[hop], missing,
+                                    "the scheme's settlement container opening", "scheme.")
     missing.raise_if_any()
     _check_capture(kit, channel, "channel.")
 
     messages = kp.channel_message_ids(channel["message_pattern"])
     finals = _instrument_intents(ctx, kit, args)
-    purchase_message, _refund_message = kp.money_moving_message_ids(channel["message_pattern"])
-    if not _instrument_handles(doc, finals[purchase_message]):
-        ctx.note(
-            "instrument_intent_unhandled",
-            f"{kit}: no profile bound by an instrument of the document has a posting or an "
-            f"asset transfer triggered by '{finals[purchase_message]}', the id a purchase "
-            "reaches the instrument under; an issuer profile must post on it "
-            "(kit_prepaid_issuer spend_intent_id)",
-            kit=kit, intent_id=finals[purchase_message])
+    purchase_message, refund_message = kp.money_moving_message_ids(channel["message_pattern"])
 
     hop_given = args.get("hop_intent_ids") or {}
     _only_keys(kit, hop_given, _HOPS, "hop_intent_ids")
@@ -1763,6 +2353,15 @@ def kit_four_party_card_path(ctx: OpContext, args: dict[str, Any]) -> None:
     def sink(hop: str, outgoing: dict[str, str], destination_role: str,
              downstream: Optional[str]) -> None:
         sink_args = copy.deepcopy(args[hop])
+        if hop == "scheme":
+            # The path sink creates the party and its forwards; the container,
+            # the fee and the settlement are authored after it.
+            for key in ("fee", "settlement_opening_amount", "currency"):
+                sink_args.pop(key, None)
+            own = {key: value for key, value in (sink_args.pop("names", None) or {}).items()
+                   if key in _SELF_NAMES}
+            if own:
+                sink_args["names"] = own
         fee = sink_args.get("fee")
         if isinstance(fee, dict) and fee.get("trigger_ids") is None:
             fee["trigger_ids"] = _suggest(
@@ -1780,6 +2379,10 @@ def kit_four_party_card_path(ctx: OpContext, args: dict[str, Any]) -> None:
     # Downstream first, so that each bound destination exists when it is named.
     sink("processor", finals, CTX_INSTRUMENT, None)
     sink("scheme", hop_ids["processor"], names["processor_role"], "processor")
+    _scheme_settlement(
+        ctx, kit, args, purchase_trigger_id=hop_ids["scheme"][purchase_message],
+        refund_trigger_id=hop_ids["scheme"][refund_message], fee=scheme_fee,
+        opening=scheme_opening, currency=scheme_currency)
     sink("acquirer", hop_ids["scheme"], names["scheme_role"], "scheme")
     channel_args = copy.deepcopy(channel)
     channel_args["destination_role"] = names["acquirer_role"]

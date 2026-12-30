@@ -225,6 +225,29 @@ export interface CatalogEntry {
 
 export type OnReference = "refuse" | "rebind" | "remove_dependents" | "cascade";
 
+/** One entity a cascade deletes beyond the target: its kind and its key
+ *  fields (`vendor_id`, `product_id`, `pipeline_profile_id`, ...). */
+export interface AlsoDeleted {
+  kind: string;
+  [keyField: string]: unknown;
+}
+
+/** `Refusal.details` of a refused delete that offers paths (spec 97 §Delete):
+ *  reason `references_remain`, or `would_leave_vendor_without_product` for a
+ *  vendor's last product. */
+export interface DeleteRefusalDetails {
+  /** The entity the delete removes: `kind` and its key fields. */
+  target?: Record<string, unknown>;
+  references?: unknown[];
+  /** `cancel` and the `on_reference` paths that can be used. */
+  choices?: string[];
+  /** The paths that cannot be used, each with the reason. A path the delete
+   *  does not offer at all (`rebind` of `delete_pop`) is in neither list. */
+  unavailable?: Record<string, string>;
+  /** What `cascade` deletes beyond the target (the vendor of a last product). */
+  also_deletes?: AlsoDeleted[];
+}
+
 export interface CatalogHelpers {
   /** One unused id per entity kind. A suggestion is applied only when a preview names it. */
   suggested_ids: Record<string, string>;
