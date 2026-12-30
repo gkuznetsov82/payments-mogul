@@ -18,7 +18,63 @@ One conflict, in `CLAUDE.md`: the module layout and the ADR list. The result kee
 `engine/agents/product.py` merged without conflict; the product snapshot keeps
 `bound_products`.
 
-__MERGE_RESULTS__
+### What the merge changes for an operator
+
+- The web client now reads the `ledgers[]` rows of decision 99. Books / Ledgers shows
+  `holder=<id>` on a ledger kept per holder, one row per holder. The handoff 96 entry
+  below says the server did not send `holder_id` yet; that was true on `web-client` and
+  is no longer true on `main`.
+- Nothing else the client reads changed on `main`: event names and payloads,
+  `GET /history/events`, commands, `obligations[]`, `containers[]`, products and Pops are
+  as the client was written against.
+
+### Open points seen in the merge review
+
+None is caused by the merge. Each was already so on one side.
+
+- A per-holder ledger row opens Books / Movements filtered by product and ledger only,
+  so each holder's row opens the same list. Movements has no holder filter.
+- Books / Ledgers still captions the figure `Net` under "Running totals since tick 0".
+  With decision 99 the figure includes the row's opening amount.
+- A sink row can read `-0.00 USD` on Balances and Flows. The engine sends `-0.0` there.
+- `docs/spec/` still says handoffs 94, 95 and 96 are not merged (chapters `00`, `12`,
+  `60`, `71`, the spec README, ADR-0009, ADR-0011 and the three handoffs). Those files
+  belong to the spec agent.
+
+### Test commands and results
+
+Run on 2026-12-30 on the merged tree.
+
+| Command | Where | Result |
+|---|---|---|
+| `npx vitest run` | `frontend/` | 30 files, 1741 tests passed |
+| `npx tsc -b` | `frontend/` | no error |
+| `npx eslint .` | `frontend/` | no finding |
+| `npm run build` | `frontend/` | built |
+| `python -m pytest -q --ignore=tests/test_tui.py -p no:cacheprovider` | repository root | 1532 passed |
+| `python -m pytest tests/test_tui.py -q -p no:cacheprovider` | repository root | 107 passed, 6 failed |
+
+The six `tests/test_tui.py` failures are the known ones of this container: four
+`test_selectable_log_*` and two
+`test_h84_older_and_live_are_keyboard_reachable_and_the_run_strip_is_unchanged`. `client/`
+and that test file are the same on both parents and in the merge.
+
+Three read-only reviewers checked the merge before the push. Every path changed on one
+side only equals that side byte for byte: 22 from `main`, 57 from `web-client`.
+`engine/agents/product.py` equals the clean automatic merge. In a browser on the default
+world, `tests/fixtures/v3_pipeline_full.yaml` and `configs/prototype_v0.yaml`, every
+section opened with no console error, and the figures compared with `GET /snapshot` and
+`GET /history/events` matched.
+
+### Agency Boundary Audit (ADR-0003)
+
+| # | Check | Result | Evidence |
+|---|---|---|---|
+| 1 | **Static boundary**: no pipeline module contains intent-generation behavior rules. | Pass | The merge adds no engine code of its own. Against `main` the engine differs only by the `bound_products` snapshot field of handoff 95. |
+| 2 | **Contract**: Pop contract sections remain the sole authority for intent generation. | Pass | `engine/agents/pop.py` is the `main` file. |
+| 3 | **Config**: behavior-generation knobs sit under Pop config; pipeline config carries no behavior coefficients. | Pass | Configs are the `main` files. |
+| 4 | **Test**: tests demonstrate Pop-originated intent generation and pipeline non-generation. | Pass | The `main` suites plus `tests/test_neighborhood_flows.py`: 1532 passed. |
+| 5 | **Regression**: no new event implies pipeline-authored economic intent creation. | Pass | No event added by the merge. |
 
 ---
 
