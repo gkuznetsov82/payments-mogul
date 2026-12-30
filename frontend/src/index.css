@@ -104,6 +104,104 @@ body {
   .link:hover {
     color: var(--color-text);
   }
+  /* Flows diagram (spec 62 §Web client tokens, handoff 95): nodes use panel
+     and border, the focus node the accent border; a money edge is text, a
+     settlement edge muted. Nothing is drawn in the alert colour. */
+  .flow-node {
+    position: absolute;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    border: 1px solid var(--color-border);
+    background: var(--color-panel);
+  }
+  .flow-node[data-focus] {
+    border: 2px solid var(--color-accent);
+  }
+  .flow-node-head {
+    border: 0;
+    border-bottom: 1px solid var(--color-border);
+    background: none;
+    color: var(--color-text);
+    padding: 4px 8px;
+    height: 44px;
+    flex: none;
+    text-align: left;
+    line-height: 18px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    cursor: pointer;
+  }
+  .flow-node-head[aria-pressed="true"] {
+    color: var(--color-accent);
+  }
+  .flow-stock {
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+    height: 20px;
+    flex: none;
+    padding: 0 8px;
+    line-height: 20px;
+    white-space: nowrap;
+    text-decoration: none;
+    color: var(--color-text);
+  }
+  .flow-stock:hover {
+    color: var(--color-accent);
+  }
+  .flow-stock-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    color: var(--color-muted);
+  }
+  .flow-edge {
+    fill: none;
+    stroke: var(--color-border);
+    stroke-width: 1;
+  }
+  .flow-edge-money {
+    stroke: var(--color-text);
+    stroke-width: 2;
+  }
+  .flow-edge-settlement {
+    stroke: var(--color-muted);
+    stroke-width: 2;
+    stroke-dasharray: 6 4;
+  }
+  .flow-edge-messages {
+    stroke: var(--color-accent);
+    stroke-dasharray: 2 4;
+  }
+  .flow-label {
+    position: absolute;
+    display: flex;
+    flex-direction: column;
+    border: 1px solid var(--color-border);
+    background: var(--color-bg);
+    padding: 1px 4px;
+  }
+  .flow-item {
+    height: 18px;
+    line-height: 18px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    text-decoration: none;
+  }
+  .flow-item-money {
+    color: var(--color-text);
+  }
+  .flow-item-settlement {
+    color: var(--color-muted);
+  }
+  .flow-item-messages {
+    color: var(--color-accent);
+  }
+  .btn[aria-disabled="true"] {
+    cursor: not-allowed;
+  }
   .select {
     border: 1px solid var(--color-border);
     background: var(--color-bg);

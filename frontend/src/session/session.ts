@@ -18,12 +18,15 @@
 
 import { filterKey, filterKeys } from '../filters'
 import type { FilterView } from '../filters'
+import { HOPS_DEFAULT, clampHops, defaultLayers, focusInSnapshot } from '../flows'
 import { LOG_TITLES, SECTION_EVENTS, fmtMs, formatEventLine } from '../format'
 import { partyKind, productVendor } from '../scope'
 import type {
   ClosedObligations,
   ConnState,
   Envelope,
+  FlowLayer,
+  FlowNodeRef,
   FocusTarget,
   HistoryRecord,
   InvoiceHistory,
@@ -175,6 +178,8 @@ function initialState(): SessionState {
     messages: [],
     closed: freshClosed(),
     linkNotice: null,
+    flows: { focus: null, hops: HOPS_DEFAULT, layers: defaultLayers() },
+    flowsHeldFrom: null,
     ui: initialUi(),
     resetCount: 0,
   }
@@ -611,6 +616,11 @@ export class Session {
     this.cancelClosedRead()
     this.s.closed = freshClosed()
     this.s.linkNotice = null
+    // Spec 60 §Neighborhood flows: a world reload keeps the focus and the hop
+    // count (the focus is checked against the new snapshot when it arrives).
+    // The layer toggles return to their defaults like every other selector.
+    this.s.flows = { ...this.s.flows, layers: defaultLayers() }
+    this.s.flowsHeldFrom = null
     this.s.snapshot = null
     this.s.lastTickSummary = null
     this.s.retainedFromTick = null
@@ -659,6 +669,9 @@ export class Session {
     }
     const s = this.s
     s.snapshot = snap
+    // A focus the snapshot no longer carries returns to the first vendor
+    // (spec 60 §Neighborhood flows); the hop count stays.
+    if (s.flows.focus !== null && !focusInSnapshot(snap, s.flows.focus)) s.flows = { ...s.flows, focus: null }
     s.worldGeneration = gen
     this.lastTickId = tick
     this.currentTick = Math.max(this.currentTick, tick)
@@ -898,6 +911,8 @@ export class Session {
     switch (event) {
       case 'tick_intake_window_opened':
         if (live) {
+          // A tick whose first event arrives on the stream is seen in full.
+          if (s.flowsHeldFrom === null && payloadTick !== null) s.flowsHeldFrom = payloadTick
           const intakeMs = Number(data.intake_window_ms)
           const tickMs = Number(data.tick_wall_clock_base_ms)
           s.timing = {
@@ -1221,6 +1236,8 @@ export class Session {
           if (page === null || epoch !== this.epoch) return
           this.noteRetention(page)
           const applied = this.applyRecords(page.records)
+          // Every event of the ticks from `fromTick` on is now held.
+          this.s.flowsHeldFrom = fromTick
           // Lines held from before a reconnect that are now outside the
           // window leave at once, not at the next commit.
           this.trimWindow(this.s.lastCommittedTick ?? tick)
@@ -1242,6 +1259,9 @@ export class Session {
             continue
           }
           this.notice(`history fill failed: ${errText(err)}; showing live events only`, 'alert')
+          // The events of the snapshot's tick are not held: the Flows section
+          // says so until one tick has been seen from its start.
+          this.s.flowsHeldFrom = null
           break
         }
       }
@@ -1350,6 +1370,8 @@ export class Session {
         if (gone()) return
         if (!(err instanceof GenerationMismatch) || attempt >= 2) {
           this.notice(`history join failed: ${errText(err)}; continuing with the live stream`, 'alert')
+          // Events between the fill and the stream may be missing.
+          this.s.flowsHeldFrom = null
           break
         }
         // Spec 52 §Client use of history: discard and read the snapshot
@@ -2087,6 +2109,78 @@ export class Session {
       },
       focus: 'accounts-movements',
     })
+  }
+
+  // ---- Flows section (handoff 95): client state, never a command
+
+  /** Focus one node of the diagram. The hop count stays. */
+  setFlowFocus(focus: FlowNodeRef): void {
+    const held = this.s.flows.focus
+    if (held !== null && held.kind === focus.kind && held.id === focus.id) return
+    this.s.flows = { ...this.s.flows, focus: { kind: focus.kind, id: focus.id } }
+    this.changed()
+    this.flush()
+  }
+
+  /** Set the hop count, kept within `0` through `8`. The focus stays. */
+  setFlowHops(hops: number): void {
+    const next = clampHops(hops)
+    if (next === this.s.flows.hops) return
+    this.s.flows = { ...this.s.flows, hops: next }
+    this.changed()
+    this.flush()
+  }
+
+  /** Turn one layer on or off. The focus and the hop count stay. */
+  setFlowLayer(layer: FlowLayer, on: boolean): void {
+    if (this.s.flows.layers[layer] === on) return
+    this.s.flows = { ...this.s.flows, layers: { ...this.s.flows.layers, [layer]: on } }
+    this.changed()
+    this.flush()
+  }
+
+  /**
+   * A flow of the diagram opens the list that holds its events, with the
+   * tick range set to that tick and every other filter `All` (spec 60
+   * §Neighborhood flows, Clicks): a money edge opens Accounts / Movements
+   * (with `product` when the focus is a product end of the edge), a
+   * settlement edge Books / Movements, a message edge Pipeline with the text
+   * set to its `intent_id`.
+   */
+  openFlow(layer: 'money' | 'settlement' | 'messages', tick: number, opts: { product?: string; intentId?: string } = {}): void {
+    const bound = String(tick)
+    if (layer === 'money') {
+      this.navigate({
+        section: 'accounts',
+        subtab: { accounts: 'movements' },
+        clear: ['accounts'],
+        scope: {
+          [filterKey('accounts', 'tickFrom')]: bound,
+          [filterKey('accounts', 'tickTo')]: bound,
+          [filterKey('accounts', 'product')]: opts.product,
+        },
+        focus: 'accounts-movements',
+      })
+    } else if (layer === 'settlement') {
+      this.navigate({
+        section: 'books',
+        subtab: { books: 'movements' },
+        clear: ['books'],
+        scope: { [filterKey('books', 'tickFrom')]: bound, [filterKey('books', 'tickTo')]: bound },
+        focus: 'books-movements',
+      })
+    } else {
+      this.navigate({
+        section: 'pipeline',
+        clear: ['pipeline'],
+        scope: {
+          [filterKey('pipeline', 'tickFrom')]: bound,
+          [filterKey('pipeline', 'tickTo')]: bound,
+          [filterKey('pipeline', 'text')]: opts.intentId,
+        },
+        focus: 'pipeline',
+      })
+    }
   }
 
   /** Pipeline with product set to one product; every other filter is `All`. */

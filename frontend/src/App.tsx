@@ -3,6 +3,7 @@ import { LifecycleBanner } from './components/LifecycleBanner'
 import { RunStrip } from './components/RunStrip'
 import { Accounts } from './sections/Accounts'
 import { Books } from './sections/Books'
+import { Flows } from './sections/Flows'
 import { Logs } from './sections/Logs'
 import { Messages } from './sections/Messages'
 import { Obligations } from './sections/Obligations'
@@ -77,6 +78,8 @@ function ActiveSection() {
       return <Messages />
     case 'logs':
       return <Logs />
+    case 'flows':
+      return <Flows />
   }
 }
 
@@ -88,10 +91,10 @@ function Shell() {
       // Browser autofill dispatches key events that carry no `key`.
       if (typeof ev.key !== 'string') return
       if (ev.ctrlKey || ev.metaKey || ev.altKey || isTextEntry(ev.target)) return
-      // `1`–`7` switch the primary sections.
+      // `1`–`8` switch the primary sections; `8` is Flows (handoff 95).
       // Shift is not excluded: on layouts where the top-row digits are typed
       // with Shift (AZERTY) the browser reports the digit with shiftKey set.
-      if (ev.key.length === 1 && ev.key >= '1' && ev.key <= '7') {
+      if (ev.key.length === 1 && ev.key >= '1' && ev.key <= String(SECTIONS.length)) {
         ev.preventDefault()
         session.setSection(SECTIONS[Number(ev.key) - 1].id)
         return
@@ -125,8 +128,8 @@ function Shell() {
         <ActiveSection />
       </main>
       <footer className="tone-muted text-xs">
-        Keys: 1–7 sections · Shift+←/→ sub-tabs · ↑/↓ move the selected row in a focused list · Tab moves between controls ·
-        Enter opens a focused link · 1–7 and Shift+←/→ are off while a selector or a filter box has focus
+        Keys: 1–8 sections · Shift+←/→ sub-tabs · ↑/↓ move the selected row in a focused list · Tab moves between controls ·
+        Enter opens a focused link · 1–8 and Shift+←/→ are off while a selector or a filter box has focus
       </footer>
     </div>
   )

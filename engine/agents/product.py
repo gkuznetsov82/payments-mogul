@@ -42,6 +42,7 @@ from dataclasses import dataclass
 from typing import Optional
 
 from engine.config.models import (
+    CONTEXT_REF_PREFIX,
     ISSUER_ROOT_INTENT_IDS,
     POP_ROOT_INTENT_IDS,
     ClaimEndpointConfig,
@@ -474,6 +475,21 @@ class GenericProduct:
             self.successful_transact_count += float(count)
             self.successful_transact_amount += float(amount)
 
+    def bound_products(self) -> list[dict]:
+        """Spec 52 §Neighborhood flows (ADR-0011 decision 6): the role and
+        product id of every `pipeline_role_bindings` entry that names a
+        product, ordered by role. A role that names only an agent, a local
+        sink or a context reference is omitted. Observability only: nothing
+        in the simulation reads it."""
+        bindings = self.cfg_role_bindings
+        if bindings is None:
+            return []
+        return [
+            {"role": role, "product_id": selector.product_id}
+            for role, selector in sorted(bindings.entity_roles.items())
+            if selector.product_id and not selector.product_id.startswith(CONTEXT_REF_PREFIX)
+        ]
+
     def snapshot(self,
                  count_mode: str = "half_up",
                  amount_scale_dp: int = 2,
@@ -493,6 +509,8 @@ class GenericProduct:
             # Spec 52 §Non-payment consequences: counterparty ids whose gate
             # is closed on this product; empty when none.
             "disabled_counterparties": self.disabled_counterparties,
+            # Spec 52 §Neighborhood flows (ADR-0011 decision 6).
+            "bound_products": self.bound_products(),
         }
         if self.is_instrument:
             # Spec 52 §Stage 3: total customer balance over Pops.

@@ -31,9 +31,17 @@ export interface HistoryResponse {
   next_after_seq: number | null
 }
 
+/** One `pipeline_role_bindings` entry that names a product (spec 52
+ *  §Neighborhood flows, ADR-0011 decision 6). */
+export interface BoundProduct {
+  role?: string
+  product_id?: string
+}
+
 export interface ProductSnap extends Payload {
   product_id?: string
   product_label?: string
+  bound_products?: BoundProduct[]
 }
 
 export interface VendorSnap extends Payload {
@@ -124,7 +132,7 @@ export interface Snapshot extends Payload {
 
 // ---------------------------------------------------------------- client state
 
-export type SectionId = 'world' | 'pipeline' | 'books' | 'accounts' | 'obligations' | 'messages' | 'logs'
+export type SectionId = 'world' | 'pipeline' | 'books' | 'accounts' | 'obligations' | 'messages' | 'logs' | 'flows'
 
 /** The four windowed lists (spec 60 §Web client, Session and history). */
 export type LogId = 'pipeline' | 'books' | 'accounts' | 'logs'
@@ -208,6 +216,27 @@ export type FocusTarget =
   | 'accounts-balances'
   | 'world-agents'
   | 'world-pops'
+  | 'flows'
+
+/** A node of the neighborhood diagram (spec 60 §Neighborhood flows). */
+export type FlowNodeKind = 'vendor' | 'product' | 'pop' | 'mal'
+
+export interface FlowNodeRef {
+  kind: FlowNodeKind
+  id: string
+}
+
+export type FlowLayer = 'money' | 'settlement' | 'population' | 'messages'
+
+/** Client state of the Flows section. It is not a command and is never
+ *  written to the world. */
+export interface FlowsUi {
+  /** The focused node; null means the first vendor in snapshot order. */
+  focus: FlowNodeRef | null
+  /** Hop count, `0` through `8`. */
+  hops: number
+  layers: Record<FlowLayer, boolean>
+}
 
 export type ConnState =
   | 'idle' // nothing attempted yet
@@ -309,6 +338,15 @@ export interface SessionState {
   closed: ClosedObligations
   /** Says why an in-app link did not navigate; null when there is nothing to say. */
   linkNotice: string | null
+  /** Flows section: focus, hop count and layers (handoff 95). */
+  flows: FlowsUi
+  /**
+   * The lowest tick whose events this client holds in full, as far as the
+   * fill and the stream go; null when it cannot say (a failed fill or join,
+   * until one tick has been seen from its start). The line cap is judged
+   * apart, per list.
+   */
+  flowsHeldFrom: number | null
   ui: UiState
   /** Rises by one on every world reset. */
   resetCount: number
