@@ -44,6 +44,9 @@ interface ServiceOptions {
   connected?: string[];
   supportedKinds?: string[];
   messageCount?: number;
+  /** `key_scrubbed` of a connected status. Left out, the status has no such
+   *  field, as in the captured payloads. */
+  keyScrubbed?: boolean;
   /** Answer of `GET .../assistant`; undefined falls through to the stand-in's state. */
   status?: (sessionId: string, nth: number) => Answer;
   connect?: (body: Record<string, unknown>) => Answer;
@@ -66,6 +69,9 @@ function assistantService(options: ServiceOptions = {}) {
     session_id: sessionId,
     supported_provider_kinds: kinds,
     ...(connected.has(sessionId) ? { message_count: options.messageCount ?? 0 } : {}),
+    ...(connected.has(sessionId) && options.keyScrubbed !== undefined
+      ? { key_scrubbed: options.keyScrubbed }
+      : {}),
   });
 
   const route = (call: RecordedCall): Answer => {
@@ -422,6 +428,79 @@ describe("the key stays out of the browser (ADR-0012 decision 11)", () => {
     expect((screen.getByTestId("assistant-model") as HTMLInputElement).value).toBe(MODEL);
     expect((screen.getByTestId("assistant-api-key") as HTMLInputElement).value).toBe("");
     expect(screen.getByTestId("assistant-connect")).toBeDisabled();
+  });
+});
+
+describe("a short key is a placeholder (key_scrubbed)", () => {
+  /** Shorter than 8 characters, and text no fixture or page copy contains. */
+  const SHORT_KEY = "k-7Qz";
+
+  it("says that the key is short, is treated as a placeholder and is not masked in replies", async () => {
+    const service = assistantService({ keyScrubbed: false });
+    const { user } = renderPanel();
+    await fillForm(user, SHORT_KEY);
+    await user.click(screen.getByTestId("assistant-connect"));
+    await screen.findByTestId("assistant-status");
+    expect(service.callsTo("POST", "/assistant/connect")[0].body.api_key).toBe(SHORT_KEY);
+
+    const line = screen.getByTestId("assistant-placeholder-key");
+    expect(line.textContent).toMatch(/shorter than 8 characters/);
+    expect(line.textContent).toMatch(/placeholder/);
+    expect(line.textContent).toMatch(/not masked in replies/);
+    // One quiet line, not an alert.
+    expect(screen.getAllByTestId("assistant-placeholder-key")).toHaveLength(1);
+    expect(line).toHaveClass("wb-asst-hint");
+    expect(line).not.toHaveAttribute("role");
+    // The line is about the key; it does not show it, and the page keeps it nowhere.
+    expect(browserStateDump()).not.toContain(SHORT_KEY);
+  });
+
+  it("is not said while the service masks the key", async () => {
+    assistantService({ keyScrubbed: true });
+    const { user } = renderPanel();
+    await connect(user);
+    expect(screen.queryByTestId("assistant-placeholder-key")).toBeNull();
+  });
+
+  it("is not said when the status has no such field: an absent field is read as true", async () => {
+    assistantService();
+    const { user } = renderPanel();
+    await connect(user);
+    expect(fx<AssistantStatus>("status_connected").body).not.toHaveProperty("key_scrubbed");
+    expect(screen.queryByTestId("assistant-placeholder-key")).toBeNull();
+  });
+
+  it("is said again after a page reload, from the status the service answers", async () => {
+    assistantService({ connected: [SESSION], keyScrubbed: false });
+    renderPanel({ assistant: { connected: true } });
+    await screen.findByTestId("assistant-status");
+    expect(screen.getByTestId("assistant-placeholder-key")).toBeInTheDocument();
+  });
+
+  it("goes with the connection: Disconnect returns to the form without it", async () => {
+    assistantService({ keyScrubbed: false });
+    const { user } = renderPanel();
+    await fillForm(user, SHORT_KEY);
+    await user.click(screen.getByTestId("assistant-connect"));
+    await screen.findByTestId("assistant-placeholder-key");
+    await user.click(screen.getByTestId("assistant-disconnect"));
+    await screen.findByTestId("assistant-form");
+    expect(screen.queryByTestId("assistant-placeholder-key")).toBeNull();
+    expect((screen.getByTestId("assistant-api-key") as HTMLInputElement).value).toBe("");
+    expect(browserStateDump()).not.toContain(SHORT_KEY);
+  });
+
+  it("a not-connected status with key_scrubbed false shows the form and no such line", async () => {
+    // The service answers `key_scrubbed: false` while no key is held.
+    assistantService({
+      status: () => ({
+        status: 200,
+        body: { ...fx<AssistantStatus>("status_disconnected").body, key_scrubbed: false },
+      }),
+    });
+    renderPanel();
+    await screen.findByTestId("assistant-form");
+    expect(screen.queryByTestId("assistant-placeholder-key")).toBeNull();
   });
 });
 

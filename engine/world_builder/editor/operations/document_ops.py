@@ -10,6 +10,13 @@ still written (a draft may be invalid) unless the spec fixes it: `scenario.id`,
 A section the draft holds as something other than a mapping is never
 overwritten: the operation is refused and names the section. `remove` on the
 optional sections (`money`, `currency_catalog`, `fx`) takes such a section out.
+`remove` is given alone: with another argument the call is refused, so no
+value is dropped without a word.
+
+Every nested object an operation takes has the fixed key set of its config
+model (`engine/config/models.py`): a key the model does not define is refused
+(`unknown_argument`), never written. The one free-form mapping is
+`country_provider_map` of a Frankfurter source, a country-to-provider map.
 """
 
 from __future__ import annotations
@@ -37,6 +44,33 @@ def _clear_list(args: dict[str, Any], op: str) -> list[str]:
             "invalid_argument", f"{op}: {both} cannot be both set and cleared",
             details={"argument": "clear", "fields": both})
     return clear
+
+
+def _remove_alone(args: dict[str, Any], op: str) -> bool:
+    """Whether the call removes the section. `remove` takes no other argument:
+    a value given beside it would be ignored, so the call is refused."""
+    if not args.get("remove"):
+        return False
+    others = sorted(name for name, value in args.items() if name != "remove" and value is not None)
+    if others:
+        raise OperationError(
+            "invalid_argument",
+            f"{op}: remove takes no other argument, got {others}; the section is removed whole",
+            details={"argument": "remove", "fields": others})
+    return True
+
+
+def _deposit_opening_rows(doc: dict[str, Any]) -> list[str]:
+    """Paths of the `deposit_opening_balances[]` rows the document authors, on
+    whichever product authors them."""
+    found: list[str] = []
+    for vendor, product in d.iter_products(doc):
+        rows = product.get("deposit_opening_balances")
+        where = (f"world.vendor_agents[{vendor.get('vendor_id')}].products[{product.get('product_id')}]"
+                 ".deposit_opening_balances")
+        found += [f"{where}[{index}]" for index, row in enumerate(rows if isinstance(rows, list) else [])
+                  if isinstance(row, dict)]
+    return found
 
 
 def _pop_money_objects(doc: dict[str, Any]) -> list[str]:
@@ -152,8 +186,9 @@ def set_control_defaults(ctx: OpContext, args: dict[str, Any]) -> None:
     companions=(
         "money.default_currency is required once the money section exists; a first "
         "set_money must give it",
-        "remove is refused while a Pop money field is authored as a money object {amount, "
-        "currency}: a money object needs the money section",
+        "remove is given alone, and is refused while a Pop money field is authored as a money "
+        "object {amount, currency} or a product authors a deposit_opening_balances[] row: "
+        "both need money.default_currency",
     ),
     codes=(
         "E_DEFAULT_CURRENCY_INVALID", "E_ROUNDING_MODE_INVALID",
@@ -162,10 +197,10 @@ def set_control_defaults(ctx: OpContext, args: dict[str, Any]) -> None:
     ),
 )
 def set_money(ctx: OpContext, args: dict[str, Any]) -> None:
-    if args.get("remove"):
+    if _remove_alone(args, "set_money"):
         if "money" in ctx.doc:
             del ctx.doc["money"]
-            ctx.defer(_check_no_money_objects)
+            ctx.defer(_check_money_not_needed)
         return
     fields = ("default_currency", "amount_rounding_mode", "enforce_money_object")
     d.require_any(args, fields, "set_money")
@@ -178,19 +213,33 @@ def set_money(ctx: OpContext, args: dict[str, Any]) -> None:
     d.set_fields(d.section(ctx.doc, "money", create=True), args, fields)
 
 
-def _check_no_money_objects(doc: dict[str, Any]) -> None:
+def _check_money_not_needed(doc: dict[str, Any]) -> None:
     """After the batch: a document left with no money section authors no Pop
-    money field as a money object (spec 50 `E_AMOUNT_CURRENCY_WITHOUT_MONEY`)."""
+    money field as a money object (spec 50 `E_AMOUNT_CURRENCY_WITHOUT_MONEY`)
+    and no custodian opening row, which carries a currency (spec 50
+    `E_CLAIM_OPENING_CURRENCY_INVALID`)."""
     if doc.get("money") is not None:
         return  # a later operation of the batch added the section again
     fields = _pop_money_objects(doc)
+    rows = _deposit_opening_rows(doc)
+    rows_text = (f"{len(rows)} deposit_opening_balances[] row(s) are authored (first: {rows[0]}); "
+                 "an opening claim row needs money.default_currency") if rows else ""
     if fields:
+        details: dict[str, Any] = {"fields": fields, "codes": ["E_AMOUNT_CURRENCY_WITHOUT_MONEY"]}
+        if rows:
+            details["deposit_opening_rows"] = rows
         raise OperationError(
             "not_allowed",
             f"set_money: the money section cannot be removed while {len(fields)} Pop money "
             f"field(s) are authored as money objects {{amount, currency}} (first: {fields[0]}); "
-            "a money object needs money.default_currency",
-            details={"fields": fields, "codes": ["E_AMOUNT_CURRENCY_WITHOUT_MONEY"]})
+            "a money object needs money.default_currency"
+            + (f". Also {rows_text}" if rows else ""),
+            details=details)
+    if rows:
+        raise OperationError(
+            "not_allowed",
+            f"set_money: the money section cannot be removed while {rows_text}",
+            details={"fields": rows, "codes": ["E_CLAIM_OPENING_CURRENCY_INVALID"]})
 
 
 @operation(
@@ -203,11 +252,11 @@ def _check_no_money_objects(doc: dict[str, Any]) -> None:
         "allow_local_overrides": described(BOOLEAN, "currency_catalog.allow_local_overrides"),
         "remove": described(BOOLEAN, "true removes the currency_catalog section"),
     },
-    companions=("a first set_currency_catalog must give path",),
+    companions=("a first set_currency_catalog must give path", "remove is given alone"),
     codes=("E_CURRENCY_CATALOG_FORMAT_INVALID",),
 )
 def set_currency_catalog(ctx: OpContext, args: dict[str, Any]) -> None:
-    if args.get("remove"):
+    if _remove_alone(args, "set_currency_catalog"):
         ctx.doc.pop("currency_catalog", None)
         return
     d.require_any(args, ("path", "format", "allow_local_overrides"), "set_currency_catalog")
@@ -223,6 +272,18 @@ def set_currency_catalog(ctx: OpContext, args: dict[str, Any]) -> None:
     d.set_fields(catalog, args, ("allow_local_overrides",))
 
 
+#: `fx.sources.local_file` (config model `FXLocalFileSource`).
+_FX_LOCAL_FILE = {
+    "type": "object",
+    "properties": {
+        "enabled": BOOLEAN,
+        "path": STRING,
+        "format": enum(("yaml", "json", "csv")),
+    },
+    "required": ["path"],
+    "additionalProperties": False,
+}
+#: One `fx.frankfurter_sources[]` entry (config model `FrankfurterSourceConfig`).
 _FRANKFURTER_SOURCE = {
     "type": "object",
     "properties": {
@@ -230,10 +291,12 @@ _FRANKFURTER_SOURCE = {
         "enabled": BOOLEAN,
         "base_url": STRING,
         "base_country": described(STRING, "ISO 3166-1 alpha-2"),
-        "country_provider_map": OBJECT,
+        # A free-form map: its keys are country codes the author chooses.
+        "country_provider_map": described(OBJECT, "country code -> provider name"),
         "default_provider": STRING,
     },
     "required": ["source_id", "base_country"],
+    "additionalProperties": False,
 }
 
 
@@ -244,19 +307,17 @@ _FRANKFURTER_SOURCE = {
     params={
         "source_policy": enum(
             ("local_only", "frankfurter_only", "local_override_then_frankfurter"), "fx.source_policy"),
-        "local_file": described(
-            {"type": "object",
-             "properties": {"enabled": BOOLEAN, "path": STRING,
-                            "format": enum(("yaml", "json", "csv"))},
-             "required": ["path"]},
-            "fx.sources.local_file (replaces the current one)"),
+        "local_file": described(_FX_LOCAL_FILE, "fx.sources.local_file (replaces the current one)"),
         "clear_local_file": described(BOOLEAN, "true removes fx.sources.local_file"),
         "frankfurter_sources": array_of(
             _FRANKFURTER_SOURCE, "fx.frankfurter_sources (replaces the whole list)"),
         "source_refs": array_of(STRING, "fx.source_refs (replaces the whole list; [] removes it)"),
         "remove": described(BOOLEAN, "true removes the fx section"),
     },
-    companions=("a first set_fx must give source_policy",),
+    companions=(
+        "a first set_fx must give source_policy",
+        "remove is given alone; local_file and clear_local_file are not given together",
+    ),
     codes=(
         "E_FX_POLICY_INVALID", "E_FX_LOCAL_FORMAT_INVALID", "E_FX_SOURCE_DUPLICATE",
         "E_FX_SOURCE_REF_NOT_FOUND", "E_FX_POLICY_SOURCE_MISMATCH",
@@ -264,9 +325,13 @@ _FRANKFURTER_SOURCE = {
     ),
 )
 def set_fx(ctx: OpContext, args: dict[str, Any]) -> None:
-    if args.get("remove"):
+    if _remove_alone(args, "set_fx"):
         ctx.doc.pop("fx", None)
         return
+    if args.get("clear_local_file") and args.get("local_file") is not None:
+        raise OperationError(
+            "invalid_argument", "set_fx: ['local_file'] cannot be both set and cleared",
+            details={"argument": "clear_local_file", "fields": ["local_file"]})
     d.require_any(
         args,
         ("source_policy", "local_file", "clear_local_file", "frankfurter_sources", "source_refs"),

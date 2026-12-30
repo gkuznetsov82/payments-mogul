@@ -641,8 +641,7 @@ def test_bind_pop_custodian_refuses_a_missing_or_wrong_custodian(default_doc):
 
 
 def test_bind_pop_custodian_with_set_deposit_opening_in_the_same_batch(default_doc):
-    if registry.get_spec("set_deposit_opening") is None:
-        pytest.skip("set_deposit_opening is not registered yet (another operation family)")
+    assert registry.get_spec("set_deposit_opening") is not None, "set_deposit_opening is not registered"
     ctx = run(
         default_doc,
         op("bind_pop_custodian", pop_id=POP, custodian_product={"product_id": BANK}, cash_share=0.5),
@@ -656,8 +655,7 @@ def test_bind_pop_custodian_with_set_deposit_opening_in_the_same_batch(default_d
 
 
 def test_bind_at_cash_share_one_with_clear_deposit_opening_in_the_same_batch(default_doc):
-    if registry.get_spec("clear_deposit_opening") is None:
-        pytest.skip("clear_deposit_opening is not registered yet (another operation family)")
+    assert registry.get_spec("clear_deposit_opening") is not None, "clear_deposit_opening is not registered"
     ctx = run(
         default_doc,
         op("bind_pop_custodian", pop_id=POP, custodian_product={"product_id": BANK}, cash_share=1),
@@ -670,8 +668,7 @@ def test_bind_at_cash_share_one_with_clear_deposit_opening_in_the_same_batch(def
 
 
 def test_clone_banked_pop_with_set_deposit_opening_in_the_same_batch(default_doc):
-    if registry.get_spec("set_deposit_opening") is None:
-        pytest.skip("set_deposit_opening is not registered yet (another operation family)")
+    assert registry.get_spec("set_deposit_opening") is not None, "set_deposit_opening is not registered"
     ctx = run(
         default_doc,
         op("clone_pop", pop_id=POP, new_pop_id="pop_copy"),
@@ -1138,8 +1135,7 @@ def test_link_load_fact_not_read_from_document_says_what_is_missing(default_doc)
 def test_link_load_fact_not_read_from_document_reads_the_document_the_batch_leaves(default_doc):
     """A later operation of the batch may change what a Load of the link
     meets; the fact names the final document."""
-    if registry.get_spec("set_role_binding") is None:
-        pytest.skip("set_role_binding is not registered yet (another operation family)")
+    assert registry.get_spec("set_role_binding") is not None, "set_role_binding is not registered"
     doc = copy.deepcopy(default_doc)
     binding = d.entity_roles(d.require_product(doc, BETA)[1]).pop(models.FUNDING_RAIL_ROLE)
     ctx = run(doc,
@@ -1150,11 +1146,116 @@ def test_link_load_fact_not_read_from_document_reads_the_document_the_batch_leav
     assert load["operation"] == "update_product_link"
 
 
+def _loads(ctx: registry.OpContext) -> list[dict[str, Any]]:
+    return [f for f in ctx.money_facts if f["amount"] == "Load"]
+
+
+def test_load_fact_lost_on_rename_of_the_pop_later_in_the_batch(default_doc):
+    """A later rename of the Pop does not take the Load fact away: the fact
+    follows the link the operation wrote and names the Pop by its new id."""
+    alone = run(default_doc, op("update_product_link", pop_id=POP, product_id=ALPHA, load_target_amount=250))
+    ctx = run(default_doc,
+              op("update_product_link", pop_id=POP, product_id=ALPHA, load_target_amount=250),
+              op("rename_pop", pop_id=POP, new_pop_id="pop_x"))
+    assert d.find_pop(ctx.doc, POP) is None
+    [load] = _loads(ctx)
+    assert load["operation"] == "update_product_link" and load["from_kit"] is None
+    assert load["pop_id"] == "pop_x" and "Pop 'pop_x'" in load["holder"] and POP not in load["holder"]
+    assert load["product_id"] == ALPHA and load["load_target_amount_per_unit"] == 250.0
+    assert "removed_later_in_batch" not in load
+    # Apart from the Pop's id it is the fact of the operation alone.
+    [before] = _loads(alone)
+    renamed = dict(before, pop_id="pop_x", holder=before["holder"].replace(POP, "pop_x"))
+    assert load == renamed
+    assert_valid(ctx.doc)
+
+
+def test_load_fact_lost_on_rename_of_the_instrument_later_in_the_batch(default_doc):
+    vendor_id = d.require_product(default_doc, ALPHA)[0]["vendor_id"]
+    ctx = run(default_doc,
+              op("update_product_link", pop_id=POP, product_id=ALPHA, load_target_amount=250),
+              op("rename_product", vendor_id=vendor_id, product_id=ALPHA, new_product_id="prod_x"))
+    [load] = _loads(ctx)
+    assert load["operation"] == "update_product_link"
+    assert load["product_id"] == "prod_x" and load["vendor_id"] == vendor_id and load["pop_id"] == POP
+    assert load["load_target_amount_per_unit"] == 250.0
+    # Read from the document the batch leaves: the rail of the renamed instrument.
+    rail_vendor, rail, profile = _rail_of(ctx.doc, "prod_x")
+    assert load["funding_rail_product"] == {"vendor_id": rail_vendor["vendor_id"],
+                                            "product_id": rail["product_id"]}
+    assert load["pipeline_profile_id"] == profile["pipeline_profile_id"] and "codes" not in load
+    assert_valid(ctx.doc)
+
+    # Both renamed, and the vendor of the instrument too.
+    ctx = run(default_doc,
+              op("update_product_link", pop_id=POP, product_id=ALPHA, load_target_amount=250),
+              op("rename_vendor", vendor_id=vendor_id, new_vendor_id="vendor_x"),
+              op("rename_product", product_id=ALPHA, new_product_id="prod_x"),
+              op("rename_pop", pop_id=POP, new_pop_id="pop_x"))
+    [load] = _loads(ctx)
+    assert (load["pop_id"], load["vendor_id"], load["product_id"]) == ("pop_x", "vendor_x", "prod_x")
+    assert_valid(ctx.doc)
+
+
+def test_load_fact_lost_on_rename_after_create_pop_with_a_link(default_doc):
+    ctx = run(default_doc,
+              op("create_pop", **new_pop(product_links=[{"product_id": ALPHA, "load_target_amount": 5}])),
+              op("rename_pop", pop_id="pop_new", new_pop_id="pop_x"))
+    [load] = _loads(ctx)
+    assert load["operation"] == "create_pop" and load["pop_id"] == "pop_x"
+    assert load["holder"].endswith("Pop 'pop_x'") and load["load_target_amount_per_unit"] == 5.0
+    assert load["payment_source"] == "the Pop's cash"
+
+    # create_product_link, then both renames; the link of another Pop to the
+    # same instrument keeps its own fact.
+    ctx = run(default_doc,
+              op("create_pop", **new_pop()),
+              op("create_product_link", pop_id="pop_new", product_id=ALPHA, load_target_amount=7),
+              op("update_product_link", pop_id=POP, product_id=ALPHA, load_target_amount=250),
+              op("rename_pop", pop_id="pop_new", new_pop_id="pop_x"),
+              op("rename_pop", pop_id=POP, new_pop_id="pop_new"))
+    assert [(f["operation"], f["pop_id"], f["load_target_amount_per_unit"]) for f in _loads(ctx)] == [
+        ("create_product_link", "pop_x", 7.0), ("update_product_link", "pop_new", 250.0)]
+
+
+def test_load_fact_lost_when_the_link_or_the_pop_is_removed_later_in_the_batch(default_doc):
+    """The fact is never dropped. When a later operation takes the link out,
+    it names what the operation wrote, with the ids of that moment, and says
+    that the link is gone."""
+    [alone] = _loads(run(default_doc, op("update_product_link", pop_id=POP, product_id=ALPHA,
+                                         load_target_amount=250)))
+    ctx = run(default_doc,
+              op("update_product_link", pop_id=POP, product_id=ALPHA, load_target_amount=250),
+              op("delete_product_link", pop_id=POP, product_id=ALPHA))
+    assert ALPHA not in [link["product_id"] for link in pop_of(ctx.doc)["product_links"]]
+    [load] = _loads(ctx)
+    said = load.pop("removed_later_in_batch")
+    assert load == alone
+    assert "removed the link of Pop 'pop_main'" in said and ALPHA in said
+
+    # The link is written again by a later operation: each names what it wrote.
+    ctx = run(default_doc,
+              op("update_product_link", pop_id=POP, product_id=ALPHA, load_target_amount=250),
+              op("delete_product_link", pop_id=POP, product_id=ALPHA),
+              op("create_product_link", pop_id=POP, product_id=ALPHA, load_target_amount=100))
+    assert [(f["operation"], f["load_target_amount_per_unit"], "removed_later_in_batch" in f)
+            for f in _loads(ctx)] == [("update_product_link", 250.0, True), ("create_product_link", 100.0, False)]
+
+    # The Pop itself is removed: the fact of its link says so.
+    ctx = run(default_doc,
+              op("create_pop", **new_pop(product_links=[{"product_id": ALPHA, "load_target_amount": 5}])),
+              op("delete_pop", pop_id="pop_new", on_reference="cascade"))
+    assert d.find_pop(ctx.doc, "pop_new") is None
+    [load] = _loads(ctx)
+    assert load["operation"] == "create_pop" and load["pop_id"] == "pop_new"
+    assert load["load_target_amount_per_unit"] == 5.0
+    assert "removed Pop 'pop_new'" in load["removed_later_in_batch"]
+
+
 def test_pop_bank_claim_is_named_once_when_the_batch_sets_the_row(default_doc):
     """bind_pop_custodian and set_deposit_opening of one batch name one row:
     the operation that writes the row names it, with the amount it wrote."""
-    if registry.get_spec("set_deposit_opening") is None:
-        pytest.skip("set_deposit_opening is not registered yet (another operation family)")
+    assert registry.get_spec("set_deposit_opening") is not None, "set_deposit_opening is not registered"
     ctx = run(
         default_doc,
         op("bind_pop_custodian", pop_id=POP, custodian_product={"product_id": BANK}, cash_share=0.75),
@@ -1187,8 +1288,7 @@ def test_pop_bank_claim_is_named_once_when_the_batch_sets_the_row(default_doc):
 
 
 def test_pop_bank_claim_is_named_once_by_kit_bank_pop(default_doc):
-    if registry.get_spec("kit_bank_pop") is None:
-        pytest.skip("kit_bank_pop is not registered yet (another operation family)")
+    assert registry.get_spec("kit_bank_pop") is not None, "kit_bank_pop is not registered"
     ctx = run(default_doc, op("create_pop", **new_pop()),
               op("kit_bank_pop", pop_id="pop_new", custodian_product={"product_id": BANK},
                  cash_share=0.25, top_up_backing_cash=True))
@@ -1304,8 +1404,8 @@ def test_optional_fields_not_clearable_set_own_funds_clears_the_claim_ref(defaul
     error = refused(default_doc, op("set_own_funds", pop_id=POP, clear=["claim_ref"]))
     assert error.reason == "missing_companion"
     assert error.details["expected"]["claim_ref"] == "own_funds"
-    if registry.get_spec("set_deposit_opening") is None or registry.get_spec("clear_deposit_opening") is None:
-        return
+    for name in ("set_deposit_opening", "clear_deposit_opening"):
+        assert registry.get_spec(name) is not None, f"{name} is not registered"
     amount = error.details["expected"]["opening_amount"]
     ctx = run(
         default_doc,

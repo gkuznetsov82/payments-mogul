@@ -82,9 +82,10 @@ export interface LayoutOptions {
   overrides?: Record<string, { x: number; y: number }>;
   /** Mental-map cache: positions from the previous layout that are
    *  preserved when the same node id appears in this layout (spec 74 §Mental-map
-   *  continuity). A node the cache does not hold is placed relative to the
-   *  nodes it does hold, on a spot no other node has (`placeAmongAnchored`).
-   *  With no cached node in the graph the layout is a fresh one. */
+   *  continuity). A node the cache does not hold, or holds on a spot another
+   *  node has taken, is placed relative to the nodes that keep theirs, on a
+   *  spot no other node has (`placeAmongAnchored`). With no cached node in the
+   *  graph the layout is a fresh one. */
   hintPositions?: Record<string, { x: number; y: number }>;
   flavor?: Flavor;
   /** For aggregate flavor: profile id stack order. */
@@ -174,6 +175,28 @@ type Positions = Record<string, Position>;
 const FIT_MARGIN_X = 20;
 const FIT_MARGIN_Y = 20;
 
+/** True when the rectangles of two nodes at these positions cover each other. */
+function covers(p: Position, q: Position): boolean {
+  return Math.abs(p.x - q.x) < NODE_WIDTH && Math.abs(p.y - q.y) < NODE_HEIGHT;
+}
+
+/**
+ * `positions` without the ids that are not in `present`. Positions are kept
+ * for the nodes of the document only: when a node leaves it (an undo, a
+ * delete, a rename) its place is free, and a node that later comes back under
+ * the same id is a new node. Returns `positions` itself when nothing left, so
+ * a state that holds it does not change.
+ */
+export function prunePositions(positions: Positions, present: ReadonlySet<string>): Positions {
+  let kept: Positions | null = null;
+  for (const id of Object.keys(positions)) {
+    if (present.has(id)) continue;
+    if (kept === null) kept = { ...positions };
+    delete kept[id];
+  }
+  return kept ?? positions;
+}
+
 /**
  * The positions a layout shows, given the positions it computed and the
  * positions that are already fixed (spec 74 §Mental-map continuity).
@@ -192,10 +215,18 @@ const FIT_MARGIN_Y = 20;
  *   2. if a node of the group would then cover another node, the whole group
  *      steps sideways, nearest free place first.
  *
- * So no new node is drawn on another node, and a group keeps the arrangement
- * the computed layout gave it. With no cached node in the graph the layout is
- * a fresh one: offsets are zero, and only a node the user pinned can push the
- * computed positions aside.
+ * A cached position is a place only while it is free. The cache may hold the
+ * position of a node that was not in the graph for a while (a collapsed
+ * profile, another pipeline scope), and another node may have been put there
+ * since. So the cached positions are taken in node order, after the dragged
+ * ones, and a cached position whose rectangle covers a node already anchored
+ * is given up: that node is NEW.
+ *
+ * So no node is drawn on another node, and a group keeps the arrangement the
+ * computed layout gave it. The one exception is the author's own: two nodes
+ * the user dragged onto each other stay where they were dropped. With no
+ * cached node in the graph the layout is a fresh one: offsets are zero, and
+ * only a node the user pinned can push the computed positions aside.
  */
 export function placeAmongAnchored(
   layoutNodes: { id: string }[],
@@ -210,11 +241,26 @@ export function placeAmongAnchored(
   const placed: Positions = {};
   const fresh = new Set<string>();
   let anyHint = false;
+  // The nodes the user dragged are where the user put them.
+  const anchoredAt: Position[] = [];
   for (const n of layoutNodes) {
-    const pinned = overrides[n.id] ?? hints[n.id];
+    const pinned = overrides[n.id];
+    if (!pinned) continue;
+    placed[n.id] = pinned;
+    anchoredAt.push(pinned);
     if (hints[n.id]) anyHint = true;
-    if (pinned) placed[n.id] = pinned;
-    else fresh.add(n.id);
+  }
+  // Then the cached positions, each one only while no anchored node covers it.
+  for (const n of layoutNodes) {
+    if (overrides[n.id]) continue;
+    const hint = hints[n.id];
+    if (hint && !anchoredAt.some((q) => covers(hint, q))) {
+      placed[n.id] = hint;
+      anchoredAt.push(hint);
+      anyHint = true;
+    } else {
+      fresh.add(n.id);
+    }
   }
   if (fresh.size === 0) return placed;
 

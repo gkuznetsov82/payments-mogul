@@ -787,3 +787,486 @@ def test_export_does_not_clear_the_dirty_flag(client: TestClient, drafts_dir: Pa
     assert client.post(f"/session/{session_id}/save").json()["dirty"] is False
     assert client.post(f"/session/{session_id}/export").json()["dirty"] is False
     assert client.post(f"/session/{session_id}/close").json()["closed"] is True
+
+
+# ===================================================== round 2 of the review
+
+DEFAULT = "prototype_v3_runtime_example"
+#: A text PyYAML scans and its constructor refuses: more digits than Python
+#: converts to an integer.
+TOO_MANY_DIGITS = "a: " + "9" * 5000 + "\n"
+#: An integer the constructor does build and nothing can write as digits.
+HUGE_HEX = "0x" + "F" * 6000
+HUGE = int("F" * 6000, 16)
+
+
+def default_doc() -> dict[str, Any]:
+    return yaml.safe_load(template_yaml(DEFAULT))
+
+
+# ------------------------------------ export-of-a-text-the-constructor-refuses
+
+
+@pytest.mark.parametrize("text", ["a: [unclosed", TOO_MANY_DIGITS], ids=["unclosed", "too_many_digits"])
+def test_export_of_a_text_that_does_not_parse_is_refused_not_a_fault(client: TestClient, text: str) -> None:
+    """A text the YAML constructor refuses is refused like any text that does
+    not parse: 409 `export_refused` with the diagnostics."""
+    state = open_ok(client, yaml_text=text)
+    assert state["document"]["parses"] is False
+    assert [e["code"] for e in state["validation"]["errors"]] == ["E_YAML_PARSE"]
+    answer = client.post(f"/session/{state['session_id']}/export")
+    assert answer.status_code == 409, answer.text
+    body = answer.json()
+    assert body["ok"] is False and body["reason"] == "export_refused"
+    assert body["session_id"] == state["session_id"]
+    assert [e["code"] for e in body["errors"]] == ["E_YAML_PARSE"]
+    assert body["errors"][0]["message"] == state["validation"]["errors"][0]["message"]
+    # The same from the store, which the MCP server and the assistant call.
+    with pytest.raises(EditorError) as refusal:
+        SessionStore().open(yaml_text=text).export()
+    assert refusal.value.status == 409 and refusal.value.reason == "export_refused"
+
+
+def test_export_of_a_document_that_cannot_be_written_is_refused_not_a_fault(client: TestClient) -> None:
+    """Whatever the loader says of an integer nothing can write as digits,
+    the export is a refusal, not a server fault."""
+    doc_text = template_yaml(FIXTURE)
+    assert "seed:" in doc_text
+    state = open_ok(client, yaml_text=doc_text.replace("seed:", f"seed: {HUGE_HEX} #", 1))
+    assert state["document"]["parses"] is True
+    answer = client.post(f"/session/{state['session_id']}/export")
+    assert answer.status_code == 409, answer.text
+    assert answer.json()["ok"] is False and answer.json()["reason"] == "export_refused"
+
+
+# -------------------------------------------- integers-too-long-to-be-written
+
+
+def test_json_safe_shows_an_integer_too_long_to_write() -> None:
+    for value in (HUGE, -HUGE):
+        shown = editor_api.json_safe(value)
+        assert isinstance(shown, str)
+        assert "integer too large to show" in shown and str(value.bit_length()) in shown
+        assert len(shown) < 100
+    body = editor_api.json_safe({"list": [HUGE, 1], "nested": {"deep": HUGE}, HUGE: "as a key", 7: "seven"})
+    text = json.dumps(body)                                   # nothing in it raises
+    assert text.count("integer too large to show") == 3
+    assert body["7"] == "seven" and body["list"][1] == 1
+    # An integer that can be written stays the integer it is, however large.
+    for value in (0, -1, 2 ** 64, -(2 ** 64), 10 ** 600, 10 ** 4000):
+        assert editor_api.json_safe(value) == value and type(editor_api.json_safe(value)) is int
+
+
+def test_integer_too_long_to_write_opens_as_a_draft(client: TestClient) -> None:
+    text = f"config_version: v0\nx: {HUGE_HEX}\n"
+    response = client.post("/session/open", json={"yaml_text": text})
+    assert response.status_code == 200, response.text
+    state = response.json()
+    assert state["document"]["yaml_text"] == text and state["document"]["parses"] is True
+    assert "integer too large to show" in state["document"]["parsed"]["x"]
+    assert state["valid"] is False
+    session_id = state["session_id"]
+    assert client.get("/session/current").json()["session_id"] == session_id
+    assert get_state(client, session_id)["document"]["yaml_text"] == text
+    # It saves as it is, and an operation on it is a refusal, not a fault:
+    # the value cannot be written back into the YAML of the result.
+    assert client.post(f"/session/{session_id}/save", json={}).status_code == 200
+    preview = client.post(f"/session/{session_id}/preview", json={"operations": [op("set_scenario", seed=7)]})
+    assert preview.status_code == 409, preview.text
+    assert preview.json()["ok"] is False and preview.json()["reason"] == "document_unwritable"
+    assert get_state(client, session_id)["pending_previews"] == []
+
+
+# ---------------------------------------- a-failed-open-keeps-the-current-draft
+
+
+def test_a_failed_open_leaves_the_earlier_draft_current(
+        client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    earlier = open_ok(client, template=BLANK)["session_id"]
+    assert client.get("/session/current").json()["session_id"] == earlier
+    sessions_before = {s.session_id for s in store.sessions()}
+
+    def cannot_write(body: Any, _depth: int = 0) -> Any:
+        raise ValueError("Out of range float values are not JSON compliant")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(editor_api, "json_safe", cannot_write)
+        failed = client.post("/session/open", json={"template": FIXTURE})
+        assert failed.status_code == 500 and failed.json()["reason"] == "internal_error"
+
+    assert {s.session_id for s in store.sessions()} == sessions_before
+    current = client.get("/session/current")
+    assert current.status_code == 200 and current.json()["session_id"] == earlier
+    assert store.current_ui_session() is store.get(earlier)
+
+
+def test_withdrawing_an_unanswered_session_restores_the_current_ui_session() -> None:
+    sessions = SessionStore()
+    earlier = sessions.open(template=BLANK, origin="ui")
+    unanswered = sessions.open(template=FIXTURE, origin="ui")
+    assert sessions.current_ui_session() is unanswered
+    sessions.withdraw(unanswered.session_id, ui_session_before=earlier)
+    assert sessions.current_ui_session() is earlier and sessions.sessions() == [earlier]
+    # A draft that was closed in the meantime is not brought back.
+    again = sessions.open(template=FIXTURE, origin="ui")
+    sessions.close(earlier.session_id)
+    sessions.withdraw(again.session_id, ui_session_before=earlier)
+    assert sessions.current_ui_session() is None and sessions.sessions() == []
+    # With no draft before, there is none after.
+    alone = sessions.open(template=BLANK, origin="ui")
+    sessions.withdraw(alone.session_id, ui_session_before=None)
+    assert sessions.current_ui_session() is None
+    # A session the UI did not open leaves the UI's draft alone.
+    ui = sessions.open(template=BLANK, origin="ui")
+    other = sessions.open(template=BLANK, origin="mcp")
+    sessions.withdraw(other.session_id, ui_session_before=None)
+    assert sessions.current_ui_session() is ui
+
+
+# --------------------------------------------- numbers-too-large-to-be-used
+
+
+LIMIT = 2 ** 63
+
+
+@pytest.mark.parametrize("token", ["9" * 4000, "-" + "9" * 4000, str(LIMIT + 1), "1e30"],
+                         ids=["4000_digits", "minus_4000_digits", "above_the_limit", "float"])
+def test_numbers_too_large_are_refused_over_rest(client: TestClient, token: str) -> None:
+    state = open_ok(client, template=FIXTURE)
+    session_id = state["session_id"]
+    pop_id = state["document"]["parsed"]["world"]["pops"][0]["pop_id"]
+    for argument in ("pop_count", "daily_transact_amount"):
+        body = '{"operations":[{"op":"update_pop","args":{"pop_id":"%s","%s":%s}}]}' % (pop_id, argument, token)
+        refusal = refused(raw_preview(client, session_id, body), "invalid_argument")
+        assert refusal["operation"] == "update_pop" and refusal["details"]["argument"] == argument
+        assert "too large" in refusal["message"] and "2**63" in refusal["message"]
+    after = get_state(client, session_id)
+    assert after["pending_previews"] == [] and after["revision"] == state["revision"]
+
+
+@pytest.mark.parametrize(
+    "value", [LIMIT + 1, -LIMIT - 1, 10 ** 4000, -(10 ** 4000), HUGE, 1e30, -1e30],
+    ids=["above_the_limit", "below_minus_the_limit", "4001_digits", "minus_4001_digits", "24000_bits",
+         "float", "negative_float"])
+def test_numbers_too_large_are_refused_wherever_they_sit(value: Any) -> None:
+    spec = spec_of({
+        "count": registry.INTEGER,
+        "rate": registry.NUMBER,
+        "amount": registry.MONEY,
+        "rows": registry.array_of({"type": "object", "properties": {"share": registry.NUMBER}}),
+        "free": registry.OBJECT,
+    })
+    for args in (
+        {"count": value},
+        {"rate": value},
+        {"amount": value},
+        {"amount": {"amount": value, "currency": "USD"}},
+        {"rows": [{"share": 0.5}, {"share": value}]},
+        {"free": {"anything": {"deep": [1, [value]]}}},
+    ):
+        with pytest.raises(OperationError) as refusal:
+            registry.check_arguments(spec, args)
+        error = refusal.value
+        assert error.reason == "invalid_argument", (args.keys(), error.message)
+        assert error.details["argument"] == next(iter(args))
+        assert f"argument '{next(iter(args))}'" in error.message and "too large" in error.message
+        assert len(error.message) < 300                      # the number itself is not printed
+
+
+def test_numbers_at_the_limit_are_not_refused_for_their_size() -> None:
+    spec = spec_of({"count": registry.INTEGER, "rate": registry.NUMBER})
+    for value in (LIMIT, -LIMIT, 2 ** 53, 0, -1):
+        assert registry.check_arguments(spec, {"count": value, "rate": value}) == {"count": value, "rate": value}
+    assert registry.check_arguments(spec, {"rate": float(LIMIT)}) == {"rate": float(LIMIT)}
+
+
+# ------------------------------------ request-bodies-FastAPI-refuses-with-NaN
+
+
+def test_a_request_body_of_the_wrong_shape_is_a_structured_refusal(client: TestClient) -> None:
+    state = open_ok(client, template=FIXTURE)
+    session_id = state["session_id"]
+    sessions_before = {s.session_id for s in store.sessions()}
+    cases = (
+        (f"/session/{session_id}/preview", '{"operations": NaN}', "operations"),
+        (f"/session/{session_id}/preview", '{"operations": "set_scenario"}', "operations"),
+        (f"/session/{session_id}/preview", '{"operations": %s}' % ("9" * 4000), "operations"),
+        (f"/session/{session_id}/preview", '{}', "operations"),
+        ("/session/open", '{"label": NaN}', "label"),
+        ("/session/open", '{"yaml_text": -Infinity}', "yaml_text"),
+        (f"/session/{session_id}/save", '{"include_history": NaN}', "include_history"),
+        (f"/session/{session_id}/apply", '{"preview_id": [Infinity]}', "preview_id"),
+        (f"/session/{session_id}/close", '{"on_dirty": 1e999}', "on_dirty"),
+    )
+    for path, raw_body, field in cases:
+        response = client.post(path, content=raw_body, headers=JSON_HEADERS)
+        assert response.status_code == 422, (path, raw_body, response.text)
+        body = response.json()
+        assert body["ok"] is False and body["reason"] == "invalid_request", (path, raw_body, body)
+        assert isinstance(body["message"], str) and field in body["message"]
+        assert body["errors"] and all(error["loc"][0] == "body" for error in body["errors"])
+        assert any(field in error["loc"] for error in body["errors"])
+        assert all(isinstance(error["msg"], str) and error["type"] for error in body["errors"])
+    # A body that is not JSON at all is the same refusal.
+    broken = client.post(f"/session/{session_id}/preview", content='{"operations": [', headers=JSON_HEADERS)
+    assert broken.status_code == 422 and broken.json()["reason"] == "invalid_request"
+    # A query value of the wrong shape too.
+    missing = client.get(f"/session/{session_id}/entity")
+    assert missing.status_code == 422 and missing.json()["reason"] == "invalid_request"
+    assert all(error["loc"][0] == "query" for error in missing.json()["errors"])
+    # Nothing was opened, previewed, saved or closed by any of them.
+    assert {s.session_id for s in store.sessions()} == sessions_before
+    after = get_state(client, session_id)
+    assert after["pending_previews"] == [] and after["draft_id"] is None
+    assert after["revision"] == state["revision"]
+
+
+def test_the_viewer_routes_answer_a_malformed_body_as_before(client: TestClient) -> None:
+    text = template_yaml(FIXTURE)
+    for route in ("/validate", "/normalize", "/analyze"):
+        assert client.post(route, json={"yaml_text": text}).json()["valid"] is True
+        for raw_body in ('{"yaml_text": NaN}', '{"other": 1}', '[1]'):
+            answer = client.post(route, content=raw_body, headers=JSON_HEADERS)
+            assert answer.status_code == 400, (route, raw_body, answer.text)
+            assert isinstance(answer.json()["detail"], str)
+
+
+# ------------------------------------------- money-object-takes-no-other-key
+
+
+def _money_object_forms(schema: Any) -> Iterator[dict[str, Any]]:
+    """Every `{amount, currency}` object form inside a parameter schema."""
+    if isinstance(schema, dict):
+        properties = schema.get("properties")
+        if schema.get("type") == "object" and isinstance(properties, dict) and set(properties) == {"amount", "currency"}:
+            yield schema
+        for value in schema.values():
+            yield from _money_object_forms(value)
+    elif isinstance(schema, list):
+        for value in schema:
+            yield from _money_object_forms(value)
+
+
+def test_money_object_takes_only_amount_and_currency(client: TestClient) -> None:
+    state = open_ok(client, template=FIXTURE)
+    session_id = state["session_id"]
+    parsed = state["document"]["parsed"]
+    pop_id = parsed["world"]["pops"][0]["pop_id"]
+    currency = parsed["money"]["default_currency"]
+    stray = op("update_pop", pop_id=pop_id, daily_transact_amount={"amount": 5, "currency": currency, "per": "day"})
+    refusal = refused(client.post(f"/session/{session_id}/preview", json={"operations": [stray]}), "unknown_argument")
+    assert refusal["details"]["argument"] == "daily_transact_amount"
+    assert refusal["details"]["unknown"] == ["per"] and refusal["details"]["accepted"] == ["amount", "currency"]
+    assert "'per'" in refusal["message"]
+    assert get_state(client, session_id)["pending_previews"] == []
+    # Both forms a money field has are still taken.
+    for amount in (5, 5.5, {"amount": 5, "currency": currency}):
+        fine = client.post(f"/session/{session_id}/preview", json={"operations": [
+            op("update_pop", pop_id=pop_id, daily_transact_amount=amount)]})
+        assert fine.status_code == 200, fine.text
+    # Every money argument of the catalog is closed, wherever it is declared.
+    forms = [(spec.name, form) for spec in registry.all_specs() for form in _money_object_forms(spec.params)]
+    assert len(forms) > 5
+    assert [name for name, form in forms if form.get("additionalProperties") is not False] == []
+
+
+# -------------------------------- diagnostic-of-a-row-whose-id-is-not-unique
+
+
+def test_diagnostic_of_a_row_whose_id_is_not_unique_names_no_node_and_no_field() -> None:
+    doc = default_doc()
+    twin = copy.deepcopy(doc["world"]["pops"][0])
+    twin["pop_count"] = -4
+    doc["world"]["pops"].append(twin)
+    index = len(doc["world"]["pops"]) - 1
+    session = SessionStore().open(yaml_text=dump(doc))
+    for report in (session.validation, session.analysis, session.state()["validation"]):
+        error = _error(report, "E_POP_COUNT_INVALID")
+        assert error["path"] == f"world.pops.{index}.pop_count"
+        # Not the node of the first row, and not a path no pane has.
+        assert error["node_id"] is None and error["graph_view"] == "topology"
+        assert "field_path" not in error
+
+    # The same for a product that shares its id inside one vendor, and for
+    # anything under a vendor that shares its id.
+    for twin_of in ("product", "vendor"):
+        doc = fixture_doc()
+        vi, pi = next((vi, pi) for vi, vendor in enumerate(doc["world"]["vendor_agents"])
+                      for pi, product in enumerate(vendor["products"]) if "onboarding_friction" in product)
+        vendor = doc["world"]["vendor_agents"][vi]
+        if twin_of == "product":
+            vendor["products"].append(copy.deepcopy(vendor["products"][pi]))
+            vendor["products"][-1]["onboarding_friction"] = {"min": 0.9, "max": 0.1}
+            where = f"world.vendor_agents.{vi}.products.{len(vendor['products']) - 1}."
+        else:
+            doc["world"]["vendor_agents"].append(copy.deepcopy(vendor))
+            doc["world"]["vendor_agents"][-1]["products"][pi]["onboarding_friction"] = {"min": 0.9, "max": 0.1}
+            where = f"world.vendor_agents.{len(doc['world']['vendor_agents']) - 1}.products.{pi}."
+        error = _error(SessionStore().open(yaml_text=dump(doc)).validation, "E_FRICTION_RANGE_INVALID")
+        assert error["path"].startswith(where), (twin_of, error["path"])
+        assert error["node_id"] is None and error["graph_view"] == "topology" and "field_path" not in error
+
+
+def test_diagnostic_under_a_row_with_its_own_id_keeps_its_target_beside_twin_rows() -> None:
+    """Only the rows the node is named from count: a Pop with its own id is
+    still the target when two rows of a list inside it share an id."""
+    doc = fixture_doc()
+    pop = doc["world"]["pops"][0]
+    pop["product_links"].append(copy.deepcopy(pop["product_links"][0]))
+    last = len(pop["product_links"]) - 1
+    session = SessionStore().open(yaml_text=dump(doc))
+    given = {"code": "E_X", "path": f"world.pops.0.product_links.{last}.daily_onboard", "node_id": None}
+    diagnostic_targets.enrich({"errors": [given]}, session.analysis, doc)
+    assert given["node_id"] == f"pop:{pop['pop_id']}" and given["graph_view"] == "topology"
+    assert given["field_path"] == f"world.pops[{pop['pop_id']}].product_links[{last}].daily_onboard"
+
+
+# -------------------------------- diagnostic-whose-loader-path-has-no-index
+
+
+def _one_error(doc: dict[str, Any], code: str) -> tuple[Any, dict[str, Any]]:
+    session = SessionStore().open(yaml_text=dump(doc))
+    error = _error(session.validation, code)
+    assert "[]" in error["path"]                       # the loader named no index
+    assert _error(session.analysis, code).get("node_id") == error.get("node_id")
+    return session, error
+
+
+def test_diagnostic_without_an_index_names_the_one_row_its_message_means() -> None:
+    # A Pop's region.
+    doc = fixture_doc()
+    pop = doc["world"]["pops"][-1]
+    pop["region_id"] = "region_nowhere"
+    session, error = _one_error(doc, "E_REGION_NOT_FOUND")
+    assert error["path"] == "world.pops[].region_id"                 # the loader's path is kept
+    assert error["node_id"] == f"pop:{pop['pop_id']}" and error["graph_view"] == "topology"
+    assert error["field_path"] == f"world.pops[{pop['pop_id']}].region_id"
+    assert error["node_id"] in {n["id"] for n in session.analysis["graph"]["nodes"]}
+
+    # A product's profile.
+    # (the first product whose missing profile is the error the loader reports)
+    for vi, pi in [(vi, pi) for vi, v in enumerate(fixture_doc()["world"]["vendor_agents"])
+                   for pi, p in enumerate(v["products"]) if p.get("pipeline_profile_id")]:
+        doc = fixture_doc()
+        vendor = doc["world"]["vendor_agents"][vi]
+        product = vendor["products"][pi]
+        product["pipeline_profile_id"] = "profile_nowhere"
+        codes = [e["code"] for e in SessionStore().open(yaml_text=dump(doc)).validation["errors"]]
+        if "E_PIPELINE_PROFILE_NOT_FOUND" in codes:
+            break
+    session, error = _one_error(doc, "E_PIPELINE_PROFILE_NOT_FOUND")
+    assert error["node_id"] == f"product:{vendor['vendor_id']}/{product['product_id']}"
+    assert error["graph_view"] == "topology"
+    assert error["field_path"] == (f"world.vendor_agents[{vendor['vendor_id']}]"
+                                   f".products[{product['product_id']}].pipeline_profile_id")
+    assert names_a_field(error["field_path"], pane_paths(inspect_mod.inspect_node(session, error["node_id"])))
+
+    # A posting rule's ledger: the rule's own node in the profile's view.
+    doc = fixture_doc()
+    pi = max(i for i, profile in enumerate(doc["pipeline"]["pipeline_profiles"]) if profile.get("posting_rules"))
+    profile = doc["pipeline"]["pipeline_profiles"][pi]
+    ri = len(profile["posting_rules"]) - 1
+    profile["posting_rules"][ri]["source_ledger_ref"] = "ledger_nowhere"
+    session, error = _one_error(doc, "E_LEDGER_REF_NOT_FOUND")
+    assert error["path"] == "pipeline.pipeline_profiles[].posting_rules[].source_ledger_ref"
+    assert error["graph_view"] == "pipeline"
+    assert error["field_path"] == (f"pipeline.pipeline_profiles[{profile['pipeline_profile_id']}]"
+                                   f".posting_rules[{ri}].source_ledger_ref")
+    view = next(v for v in session.analysis["pipeline_views"] if v["profile_id"] == profile["pipeline_profile_id"])
+    assert error["node_id"] in {n["id"] for n in view["nodes"]}
+    pane = inspect_mod.inspect_node(session, error["node_id"])
+    assert pane["kind"] == "pv_posting" and error["field_path"] in pane_paths(pane)
+
+    # It reaches a preview as it reaches an open.
+    session = SessionStore().open(template=FIXTURE)
+    pop_id = session.doc["world"]["pops"][0]["pop_id"]
+    body = session.preview([op("update_pop", pop_id=pop_id, region_id="region_nowhere")])
+    previewed = _error(body["validation"], "E_REGION_NOT_FOUND")
+    assert previewed["node_id"] == f"pop:{pop_id}" and previewed["field_path"] == f"world.pops[{pop_id}].region_id"
+
+
+def test_diagnostic_without_an_index_uses_the_owner_the_message_names() -> None:
+    # Every Pop names the same unknown region: the loader's message names one Pop.
+    doc = fixture_doc()
+    assert len(doc["world"]["pops"]) > 1
+    for pop in doc["world"]["pops"]:
+        pop["region_id"] = "region_nowhere"
+    _, error = _one_error(doc, "E_REGION_NOT_FOUND")
+    named = [p["pop_id"] for p in doc["world"]["pops"] if f"'{p['pop_id']}'" in error["message"]]
+    assert len(named) == 1
+    assert error["node_id"] == f"pop:{named[0]}" and error["field_path"] == f"world.pops[{named[0]}].region_id"
+
+    # Two profiles name the same undefined ledger: the profile of the message.
+    doc = fixture_doc()
+    profiles = [p for p in doc["pipeline"]["pipeline_profiles"] if p.get("posting_rules")]
+    assert len(profiles) > 1
+    for profile in profiles:
+        profile["posting_rules"][0]["destination_ledger_ref"] = "ledger_nowhere"
+    session, error = _one_error(doc, "E_LEDGER_REF_NOT_FOUND")
+    named = [p["pipeline_profile_id"] for p in profiles if f"'{p['pipeline_profile_id']}'" in error["message"]]
+    assert len(named) == 1
+    assert error["field_path"] == f"pipeline.pipeline_profiles[{named[0]}].posting_rules[0].destination_ledger_ref"
+    assert inspect_mod.inspect_node(session, error["node_id"])["kind"] == "pv_posting"
+
+    # A ledger another profile defines is still undefined in this one.
+    doc = fixture_doc()
+    with_ledgers = [p for p in doc["pipeline"]["pipeline_profiles"]
+                    if p.get("posting_rules") and p.get("ledger_construction")]
+    here, there = with_ledgers[0], with_ledgers[1]
+    foreign = next(l["ledger_ref"] for l in there["ledger_construction"]
+                   if l["ledger_ref"] not in {x["ledger_ref"] for x in here["ledger_construction"]})
+    here["posting_rules"][0]["source_ledger_ref"] = foreign
+    _, error = _one_error(doc, "E_LEDGER_REF_NOT_FOUND")
+    assert error["field_path"] == (f"pipeline.pipeline_profiles[{here['pipeline_profile_id']}]"
+                                   ".posting_rules[0].source_ledger_ref")
+
+
+def test_diagnostic_without_an_index_names_nothing_when_the_row_is_in_doubt() -> None:
+    # Two rules of one profile name the same undefined ledger.
+    doc = fixture_doc()
+    profile = next(p for p in doc["pipeline"]["pipeline_profiles"] if len(p.get("posting_rules") or []) > 1)
+    for rule in profile["posting_rules"][:2]:
+        rule["source_ledger_ref"] = "ledger_nowhere"
+    _, error = _one_error(doc, "E_LEDGER_REF_NOT_FOUND")
+    assert error["node_id"] is None and "field_path" not in error and error["graph_view"] == "pipeline"
+
+    doc = fixture_doc()
+    pops = doc["world"]["pops"]
+    regions = [{"region_id": "region_here", "calendar_id": "calendar_here"}]
+    doc["regions"] = regions
+    analysis = SessionStore().open(template=FIXTURE).analysis
+    path = "world.pops[].region_id"
+
+    def enriched(code: str, message: str, **changes: Any) -> dict[str, Any]:
+        given = {"code": code, "message": message, "path": path, "node_id": None, "graph_view": "topology"}
+        document = copy.deepcopy(doc)
+        document["world"]["pops"][0].update(changes)
+        diagnostic_targets.enrich({"errors": [given]}, analysis, document)
+        return given
+
+    pop_id = pops[0]["pop_id"]
+    message = f"Pop '{pop_id}' references unknown region 'region_nowhere'"
+    # The case that is named, for contrast.
+    assert enriched("E_REGION_NOT_FOUND", message, region_id="region_nowhere")["node_id"] == f"pop:{pop_id}"
+    for given in (
+        # A code that does not say a reference was not found.
+        enriched("E_REGION_INVALID", message, region_id="region_nowhere"),
+        # No row holds the value the message quotes.
+        enriched("E_REGION_NOT_FOUND", message, region_id="region_elsewhere"),
+        # The value resolves: the message is not about this row.
+        enriched("E_REGION_NOT_FOUND", f"Pop '{pop_id}' references unknown region 'region_here'",
+                 region_id="region_here"),
+        # No message to read.
+        enriched("E_REGION_NOT_FOUND", "", region_id="region_nowhere"),
+    ):
+        assert given["node_id"] is None and "field_path" not in given, given
+    # A last key that is no reference to the rows of another list.
+    plain = {"code": "E_POP_NOT_FOUND", "message": f"Pop '{pop_id}' has no label '{pops[0].get('pop_label')}'",
+             "path": "world.pops[].pop_label", "node_id": None}
+    diagnostic_targets.enrich({"errors": [plain]}, analysis, doc)
+    assert plain["node_id"] is None and "field_path" not in plain
+    # The row a list defines itself is never a reference to that list.
+    own = {"code": "E_REGION_NOT_FOUND", "message": "Region 'region_here' not found",
+           "path": "regions[].region_id", "node_id": None}
+    diagnostic_targets.enrich({"errors": [own]}, analysis, doc)
+    assert own["node_id"] is None and "field_path" not in own

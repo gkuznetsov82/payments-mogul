@@ -22,7 +22,9 @@ renders it without knowing the schema):
       "shape": None | {"kit": str, "label": str, "why": str},
                                    # the kit party shape this entity has (Inspect names
                                    # kits as recognisable shapes); decided from the
-                                   # product class and the structure, never from an id
+                                   # product class and the structure, never from an id;
+                                   # `label` is the `shape` the kit registers, and an
+                                   # entity whose kit registers none has no shape
       "sections": [
         {"title": str,
          "fields": [
@@ -100,17 +102,6 @@ _SINK_CLASS = "SinkProduct"
 _CHANNEL_CLASS = "SinkChannelProduct"
 _PRODUCT_CLASSES = m.INSTRUMENT_PRODUCT_CLASSES + m.SINK_PRODUCT_CLASSES + (m.CUSTODIAN_PRODUCT_CLASS,)
 _DEFAULT_AMOUNT_SCALE_DP = 2
-
-#: The label a kit shape has while the kit is not registered. A registered
-#: kit's own `shape` wins (`registry.get_spec(kit).shape`).
-_SHAPE_LABELS = {
-    "kit_custodian_bank": "Custodian bank",
-    "kit_prepaid_issuer": "Prepaid issuer",
-    "kit_funding_rail": "Funding rail",
-    "kit_path_sink": "Path sink",
-    "kit_channel": "Channel",
-    "kit_bank_pop": "Banked Pop",
-}
 
 #: Edge kinds of the analysis graph and the payload kind each one answers as.
 _EDGE_KINDS = {
@@ -380,14 +371,25 @@ def _action(label: str, op: str, kind: str, **args: Any) -> Optional[dict[str, A
     return {"label": label, "op": op, "args": given, "kind": kind}
 
 
-def _kit_action(kit: str, **candidates: Any) -> Optional[dict[str, Any]]:
-    """A kit action. Kits are looked up at call time; only the candidate
-    arguments the kit declares are prefilled."""
+def _kit_shape(kit: str) -> Optional[str]:
+    """The name of the shape a kit creates: the `shape` of its registration,
+    looked up at call time. None for a kit that is not registered or that
+    declares no shape; the registry is the only place a shape is named."""
     spec = registry.get_spec(kit)
-    if spec is None or not spec.kit:
+    if spec is None or not spec.kit or not spec.shape:
+        return None
+    return spec.shape
+
+
+def _kit_action(kit: str, **candidates: Any) -> Optional[dict[str, Any]]:
+    """A kit action, labelled with the shape the kit declares. Only the
+    candidate arguments the kit declares are prefilled. None when the kit is
+    not registered or declares no shape."""
+    label = _kit_shape(kit)
+    spec = registry.get_spec(kit)
+    if label is None or spec is None:
         return None
     given = {k: copy.deepcopy(v) for k, v in candidates.items() if v is not None and k in spec.params}
-    label = spec.shape or _SHAPE_LABELS.get(kit) or kit
     return {"label": f"Kit: {label}", "op": kit, "args": given, "kind": "kit"}
 
 
@@ -405,9 +407,12 @@ def _row(title: str, node_id: Optional[str], fields: list[dict[str, Any]],
     return {"title": title, "node_id": node_id, "fields": fields, "actions": actions or []}
 
 
-def _shape(kit: str, why: str) -> dict[str, Any]:
-    spec = registry.get_spec(kit)
-    label = spec.shape if spec is not None and spec.shape else _SHAPE_LABELS[kit]
+def _shape(kit: str, why: str) -> Optional[dict[str, Any]]:
+    """The shape object of an entity that has the structure of `kit`. None
+    when the kit is not registered or declares no shape."""
+    label = _kit_shape(kit)
+    if label is None:
+        return None
     return {"kit": kit, "label": label, "why": why}
 
 

@@ -42,7 +42,9 @@ BOOLEAN = {"type": "boolean"}
 OBJECT = {"type": "object"}
 
 #: A money-typed field (spec 40): a scalar in `money.default_currency` or a
-#: money object. The editor writes the form the document already uses.
+#: money object. The editor writes the form the document already uses. The
+#: object form is closed: a key a money object does not have is refused, not
+#: dropped on the way to the document.
 MONEY = {
     "anyOf": [
         {"type": "number"},
@@ -50,6 +52,7 @@ MONEY = {
             "type": "object",
             "properties": {"amount": {"type": "number"}, "currency": {"type": "string"}},
             "required": ["amount", "currency"],
+            "additionalProperties": False,
         },
     ],
     "description": "Amount: a number in money.default_currency, or {amount, currency}.",
@@ -315,16 +318,28 @@ def _matches(schema: dict[str, Any], value: Any) -> Optional[str]:
     return None
 
 
+#: The largest magnitude a number argument may have. No count, amount, rate,
+#: offset or seed of a world comes near it, and beyond it arithmetic on the
+#: value overflows (an integer of thousands of digits cannot even be printed).
+MAX_NUMBER_MAGNITUDE = 2 ** 63
+
+
 def _unwritable(value: Any, where: str = "") -> Optional[str]:
     """Why an argument value cannot be written into a draft, else None.
 
-    A number that is not finite (NaN, Infinity, -Infinity) and a string that
-    is not valid Unicode text (a lone surrogate) have no place in a world: the
-    first cannot be carried by JSON, the second cannot be written as YAML.
-    They are refused wherever they sit in the value, whatever its schema.
+    A number that is not finite (NaN, Infinity, -Infinity), a number whose
+    magnitude is above `MAX_NUMBER_MAGNITUDE` and a string that is not valid
+    Unicode text (a lone surrogate) have no place in a world: the first cannot
+    be carried by JSON, the second cannot be computed with, the third cannot
+    be written as YAML. They are refused wherever they sit in the value,
+    whatever its schema, before any handler runs.
     """
     if isinstance(value, float) and not math.isfinite(value):
         return f"{where or 'the value'} is not a finite number ({value!r})"
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and abs(value) > MAX_NUMBER_MAGNITUDE:
+        # The size is told in bits: an integer this long may not convert to text.
+        size = (f"an integer of {value.bit_length()} bits" if isinstance(value, int) else repr(value))
+        return f"{where or 'the value'} is too large to use ({size}); the largest magnitude is 2**63"
     if isinstance(value, str):
         try:
             value.encode("utf-8")
@@ -351,9 +366,9 @@ def check_arguments(spec: OperationSpec, args: Any) -> dict[str, Any]:
     Unknown arguments are refused, so a caller that misnames a field is told
     instead of having the value silently dropped; the same holds inside a
     nested object whose schema says `"additionalProperties": False`. A value
-    that holds a non-finite number or a string that is not Unicode text is
-    refused wherever it sits. A `null` value means "not given" for an optional
-    argument.
+    that holds a non-finite number, a number of a magnitude above 2**63 or a
+    string that is not Unicode text is refused wherever it sits. A `null`
+    value means "not given" for an optional argument.
     """
     if args is None:
         args = {}

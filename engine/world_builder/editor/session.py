@@ -62,20 +62,7 @@ def _evaluate(yaml_text: str, doc: Any = _UNPARSED) -> tuple[dict[str, Any], dic
     diagnostics that name a location by index get their graph and form
     targets from it (`diagnostic_targets.enrich`).
     """
-    try:
-        validation = validate_yaml_string(yaml_text).to_dict()
-    except Exception as exc:  # noqa: BLE001 - the draft opens whatever happens here
-        refusal = _yaml_refusal(yaml_text)
-        if refusal is None:
-            _log_failure("validation", exc)
-        # A text the YAML constructor refuses is a text that does not parse.
-        # Anything else has no stable code of its own (as a schema error
-        # without one, in `validate_yaml_string`).
-        validation = ValidationReport(valid=False, errors=[Diagnostic(
-            code="E_YAML_PARSE" if refusal is not None else "E_CONFIG_INVALID",
-            message=refusal if refusal is not None else (
-                f"The document could not be validated ({type(exc).__name__}: {exc})."),
-        )]).to_dict()
+    validation = _validation(yaml_text)
     try:
         analysis = analyze_yaml_string(yaml_text).to_dict()
     except Exception as exc:  # noqa: BLE001
@@ -93,6 +80,26 @@ def _evaluate(yaml_text: str, doc: Any = _UNPARSED) -> tuple[dict[str, Any], dic
         doc = _parse(yaml_text)
     diagnostic_targets.enrich(validation, analysis, doc)
     return validation, analysis
+
+
+def _validation(yaml_text: str) -> dict[str, Any]:
+    """The loader's validation of a draft text, as a plain dict. It always
+    answers: a text the loader cannot even be asked about is reported as a
+    hard error, never raised."""
+    try:
+        return validate_yaml_string(yaml_text).to_dict()
+    except Exception as exc:  # noqa: BLE001 - the draft opens whatever happens here
+        refusal = _yaml_refusal(yaml_text)
+        if refusal is None:
+            _log_failure("validation", exc)
+        # A text the YAML constructor refuses is a text that does not parse.
+        # Anything else has no stable code of its own (as a schema error
+        # without one, in `validate_yaml_string`).
+        return ValidationReport(valid=False, errors=[Diagnostic(
+            code="E_YAML_PARSE" if refusal is not None else "E_CONFIG_INVALID",
+            message=refusal if refusal is not None else (
+                f"The document could not be validated ({type(exc).__name__}: {exc})."),
+        )]).to_dict()
 
 
 def _yaml_refusal(yaml_text: str) -> Optional[str]:
@@ -248,7 +255,17 @@ class EditorSession:
                 session_id=self.session_id)
         try:
             ctx = registry.run_batch(self.doc, operations)
-            text = dump_yaml(ctx.doc)
+            try:
+                text = dump_yaml(ctx.doc)
+            except (ValueError, yaml.YAMLError) as exc:
+                # A value the draft already held and YAML cannot write back
+                # (an integer too long to be written as digits, say).
+                raise EditorError(
+                    409, "document_unwritable",
+                    "the draft holds a value that cannot be written back as YAML "
+                    f"({type(exc).__name__}: {exc}), so no operation can be applied to it; "
+                    "open the corrected text as a new session",
+                    session_id=self.session_id)
             diff = diff_documents(self.doc, ctx.doc)
         except OperationError as exc:
             raise EditorError(
@@ -408,14 +425,24 @@ class EditorSession:
     def export(self) -> dict[str, Any]:
         """Normalized YAML, refused while validation has any hard error. The
         dirty flag is unchanged: closing still asks, shutdown still autosaves."""
-        validation = validate_yaml_string(self.yaml_text).to_dict()
+        # Asked again, not read from the session: the loader decides at the
+        # moment of the export. A text it cannot be asked about is refused
+        # like any other text with a hard error.
+        validation = _validation(self.yaml_text)
         if not validation.get("valid"):
             raise EditorError(
                 409, "export_refused",
                 "the draft has hard errors; it can be edited and saved, and it cannot be "
                 "exported until the loader accepts it",
                 session_id=self.session_id, errors=validation.get("errors", []))
-        report = normalize_yaml_string(self.yaml_text)
+        try:
+            report = normalize_yaml_string(self.yaml_text)
+        except Exception as exc:  # noqa: BLE001 - a value the loader accepts and YAML cannot write
+            _log_failure("normalization", exc)
+            raise EditorError(
+                409, "export_refused",
+                f"the document could not be normalized ({type(exc).__name__}: {exc})",
+                session_id=self.session_id, errors=[])
         if not report.valid or report.normalized_yaml is None or report.revalidates is False:
             raise EditorError(
                 409, "export_refused", "the normalized document does not load",
@@ -543,6 +570,23 @@ class SessionStore:
                                   choices=["save", "discard", "cancel"])
         self._drop(session)
         return {"ok": True, "session_id": session_id, "closed": True, "saved": None}
+
+    def withdraw(self, session_id: str, *,
+                 ui_session_before: Optional[EditorSession] = None) -> None:
+        """Take back a session whose opening was never answered.
+
+        The session is dropped, whatever its state. `ui_session_before` is the
+        session that was the current draft of the editor UI before that open:
+        when it is still open it is the current draft again, so a failed open
+        does not leave the UI without the draft it had.
+        """
+        with self._lock:
+            session = self._sessions.get(session_id)
+            if session is not None:
+                self._drop(session)
+            if (self.ui_session_id is None and ui_session_before is not None
+                    and self._sessions.get(ui_session_before.session_id) is ui_session_before):
+                self.ui_session_id = ui_session_before.session_id
 
     def _drop(self, session: EditorSession) -> None:
         # Dropping the session drops the assistant connection and its key.

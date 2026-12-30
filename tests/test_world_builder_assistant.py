@@ -21,6 +21,9 @@ Covers:
 - review findings of the v0.5_editor delivery (the tests named after them):
   `key-unscrubbed-after-drop-in-flight`, `key-survives-disconnect-in-httpx-objects`,
   `reflected-key-in-tool-calls-not-scrubbed`, `base-url-accepted-then-500`
+- a key shorter than `MIN_SCRUB_KEY_LENGTH` is a placeholder for an endpoint
+  that needs none: nothing is replaced in what the endpoint answers, tool
+  calls stay whole, and the status says so with `key_scrubbed`
 """
 
 from __future__ import annotations
@@ -293,7 +296,8 @@ def test_key_is_in_no_response_export_draft_repr_or_log(
     assert connected.json() == {
         "ok": True, "session_id": session_id, "connected": True,
         "provider_kind": "openai_compatible", "base_url": BASE_URL, "model": MODEL,
-        "message_count": 0, "supported_provider_kinds": ["openai_compatible"],
+        "key_scrubbed": True, "message_count": 0,
+        "supported_provider_kinds": ["openai_compatible"],
     }
     connection = store.get(session_id).assistant
     assert FAKE_KEY not in repr(connection)
@@ -310,7 +314,7 @@ def test_key_is_in_no_response_export_draft_repr_or_log(
     state = record(client.get(f"/session/{session_id}"))
     assert state.json()["assistant"] == {
         "connected": True, "provider_kind": "openai_compatible", "base_url": BASE_URL,
-        "model": MODEL, "message_count": 2,
+        "model": MODEL, "key_scrubbed": True, "message_count": 2,
     }
     record(client.post(f"/session/{session_id}/apply", json={"preview_id": preview_id}))
 
@@ -1472,3 +1476,157 @@ def test_base_url_accepted_then_500_a_body_nested_too_deeply_is_refused(
     (told,) = tool_results(fake.requests[1])
     assert told["ok"] is False and told["reason"] == "invalid_arguments"
     assert answer.json()["proposals"] == []
+
+
+# ------------------------------------------- a placeholder key is not masked
+
+
+#: What an author types for a local endpoint that needs no key.
+PLACEHOLDER_KEYS = ("1", "op", "fee", "e", "local")
+
+
+def _key_scrubbed_everywhere(client: TestClient, session_id: str) -> list[Any]:
+    """`key_scrubbed` as the assistant status and the session state give it."""
+    return [client.get(f"/session/{session_id}/assistant").json().get("key_scrubbed"),
+            client.get(f"/session/{session_id}").json()["assistant"].get("key_scrubbed")]
+
+
+@pytest.mark.parametrize("key", PLACEHOLDER_KEYS)
+def test_short_placeholder_key_leaves_tool_calls_whole(
+        client: TestClient, endpoint: Callable[..., FakeEndpoint], key: str) -> None:
+    """Regression: every occurrence of a one- or two-character key was
+    replaced in tool-call names, ids and arguments, so `0.0123` became invalid
+    JSON and the tool name was no tool. A key shorter than
+    `MIN_SCRUB_KEY_LENGTH` is a placeholder: nothing is replaced and the
+    proposal arrives as a pending preview."""
+    assert len(key) < assistant_adapter.MIN_SCRUB_KEY_LENGTH
+    session_id = open_session(client)
+    doc = client.get(f"/session/{session_id}").json()["document"]["parsed"]
+    profile_id, fee = first_fee(doc)
+    operations = [{"op": "set_fee_price", "args": {
+        "pipeline_profile_id": profile_id, "fee_id": fee["fee_id"], "amount_percentage": 0.0123}}]
+    call_id, name = "call_local_1", "preview_operations"
+    arguments = json.dumps({"operations": operations})
+    reply = "Previewed one operation: the local processor fee is 1.23%. It waits for you."
+    for text in (call_id + name + arguments, reply):
+        assert key in text, "the answer holds the placeholder, so the old scrubber would cut it"
+    fake = endpoint(
+        completion({"role": "assistant", "content": None, "tool_calls": [
+            {"id": call_id, "type": "function", "function": {"name": name, "arguments": arguments}}]}),
+        says(reply))
+
+    connected = connect(client, session_id, api_key=key)
+    assert connected.status_code == 200, connected.text
+    assert connected.json()["key_scrubbed"] is False
+    assert set(connected.json()) == {
+        "ok", "session_id", "connected", "provider_kind", "base_url", "model", "key_scrubbed",
+        "message_count", "supported_provider_kinds"}, "the status has no key and no key length"
+    assert _key_scrubbed_everywhere(client, session_id) == [False, False]
+
+    response = send(client, session_id, "Set the processor fee to 1.23%.")
+    assert response.status_code == 200, response.text
+    answer = response.json()
+    assert "[redacted]" not in response.text
+    assert answer["tool_calls"] == [name]
+    assert answer["reply"] == reply
+    assert answer["stopped"] == "completed" and answer["rounds"] == 2
+    assert len(answer["proposals"]) == 1
+    proposal = answer["proposals"][0]
+    assert proposal["operations"] == ["set_fee_price"]
+    preview = answer["preview"]
+    assert preview is not None and preview["preview_id"] == proposal["preview_id"]
+    assert preview["origin"] == "assistant"
+    assert preview["operations"] == operations
+    pending = client.get(f"/session/{session_id}").json()["pending_previews"]
+    assert [p["preview_id"] for p in pending] == [proposal["preview_id"]]
+
+    # The key was sent as it is, and the tool call went back upstream whole.
+    assert [r["headers"]["authorization"] for r in fake.requests] == [f"Bearer {key}"] * 2
+    sent_call = fake.requests[1]["body"]["messages"][2]["tool_calls"][0]
+    assert sent_call == {"id": call_id, "type": "function",
+                         "function": {"name": name, "arguments": arguments}}
+    assert tool_results(fake.requests[1])[0]["ok"] is True
+    assert "[redacted]" not in fake.requests[1]["text"]
+
+
+@pytest.mark.parametrize("key", PLACEHOLDER_KEYS)
+def test_short_placeholder_key_leaves_error_text_whole(
+        client: TestClient, endpoint: Callable[..., FakeEndpoint], key: str) -> None:
+    session_id = open_session(client, "blank_v3")
+    detail = "the local model fee-1 is not loaded; open it first"
+    assert key in detail
+    endpoint(httpx.Response(503, json={"error": {"message": detail}}))
+    assert connect(client, session_id, api_key=key).status_code == 200
+    refused = send(client, session_id, "Hello.")
+    assert refused.status_code == 502
+    body = refused.json()
+    assert body["reason"] == "assistant_upstream_error" and body["upstream_status"] == 503
+    assert json.loads(body["upstream_detail"]) == {"error": {"message": detail}}
+    assert "[redacted]" not in refused.text
+
+
+def test_min_scrub_key_length_is_the_one_threshold(
+        client: TestClient, endpoint: Callable[..., FakeEndpoint]) -> None:
+    """A key of `MIN_SCRUB_KEY_LENGTH` characters or more that the endpoint
+    reflects is replaced in the reply text, in a tool-call argument and in an
+    error body; a key one character shorter is not. `key_scrubbed` says which
+    case holds, and is false again once the key is dropped."""
+    assert assistant_adapter.MIN_SCRUB_KEY_LENGTH == 8
+    at_threshold = "sk-" + "k" * (assistant_adapter.MIN_SCRUB_KEY_LENGTH - 3)
+    below = at_threshold[:-1]
+    assert len(at_threshold) == 8 and len(below) == 7
+
+    def reflect(request: httpx.Request) -> httpx.Response:
+        if any(m["role"] == "tool" for m in json.loads(request.content)["messages"]):
+            return says(f"Previewed with {_token(request)}.")
+        return completion({"role": "assistant", "content": f"Proposing {_token(request)}", "tool_calls": [{
+            "id": f"call_{_token(request)}", "type": "function", "function": {
+                "name": "preview_operations",
+                "arguments": json.dumps({"operations": [
+                    {"op": "set_scenario", "args": {"market_id": _token(request)}}]})}}]})
+
+    for key, scrubbed in ((at_threshold, True), (FAKE_KEY, True), (below, False)):
+        shown = "[redacted]" if scrubbed else key
+        session_id = open_session(client)
+        fake = endpoint(reflect)
+        connected = connect(client, session_id, api_key=key)
+        assert connected.status_code == 200, connected.text
+        assert connected.json()["key_scrubbed"] is scrubbed
+        assert _key_scrubbed_everywhere(client, session_id) == [scrubbed, scrubbed]
+
+        response = send(client, session_id, "Name the market.")
+        assert response.status_code == 200, response.text
+        answer = response.json()
+        assert (key in response.text) is (not scrubbed)
+        assert answer["reply"] == f"Previewed with {shown}."
+        assert len(answer["proposals"]) == 1
+        assert answer["preview"]["operations"] == [
+            {"op": "set_scenario", "args": {"market_id": shown}}]
+        sent = fake.requests[1]["body"]["messages"][2]
+        assert sent["content"] == f"Proposing {shown}"
+        assert sent["tool_calls"][0]["id"] == f"call_{shown}"
+
+        endpoint(_echo_401)
+        refused = send(client, session_id, "Again.")
+        assert refused.status_code == 502
+        assert (key in refused.text) is (not scrubbed)
+        assert refused.json()["upstream_detail"].endswith(f"Incorrect API key provided: {shown}\"}}}}")
+
+        dropped = client.post(f"/session/{session_id}/assistant/disconnect")
+        assert dropped.json()["connected"] is False and dropped.json()["key_scrubbed"] is False
+        assert client.get(f"/session/{session_id}/assistant").json()["key_scrubbed"] is False
+
+
+def test_key_scrubbed_of_the_adapter_and_the_connection() -> None:
+    """The adapter says whether it masks its key without holding its length,
+    and a dropped key is not reported as masked."""
+    for key, scrubbed in (("x" * 8, True), ("x" * 7, False), ("1", False), (FAKE_KEY, True)):
+        adapter = assistant_adapter.OpenAICompatibleAdapter(base_url=BASE_URL, api_key=key, model=MODEL)
+        connection = assistant_mod.AssistantConnection("s-test", adapter)
+        assert adapter.key_scrubbed is scrubbed
+        assert connection.status()["key_scrubbed"] is scrubbed
+        assert not any(isinstance(v, int) and not isinstance(v, bool) for v in vars(adapter).values()), \
+            "the adapter keeps no length of the key"
+        connection.disconnect()
+        assert adapter.key_scrubbed is False
+        assert connection.status()["key_scrubbed"] is False

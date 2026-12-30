@@ -23,6 +23,10 @@ The UI is at `http://127.0.0.1:8090/`. The same process serves the viewer endpoi
 
 The directory is outside the repository. When the process stops with unsaved changes, each such draft is written there as an autosave draft.
 
+## Design assistant
+
+The in-app assistant calls an OpenAI-compatible endpoint with a key the user types. The key is held in process memory only and is dropped on Disconnect, when the session closes, and when the process ends. If the endpoint repeats the key in a reply, a tool call or an error, World Builder shows `[redacted]` in its place. A key shorter than 8 characters is treated as a placeholder for an endpoint that needs no key, and is not masked in replies. The assistant status says which case holds in `key_scrubbed`.
+
 ## MCP server
 
 World Builder is an MCP server over stdio. An MCP host (Claude Code, Cursor, Claude Desktop, or another) launches it and its model calls the tools below. The server uses the standard library only.

@@ -12,10 +12,13 @@ batch that cannot be applied; `refusal` names the operation and the reason).
 
 Every body goes through `json_safe`, so a draft that holds a value JSON cannot
 carry (a YAML `.nan` or `.inf`, a `!!binary` value, a date key, a very deep
-nesting) is still answered: the value is shown as text in `parsed`, in the
-analysis and in the diff, while `yaml_text` stays the true text of the draft.
-A failure nothing here foresaw is answered `500 {ok: false, reason:
-"internal_error"}`, never as a bare text body.
+nesting, an integer too long to be written as text) is still answered: the
+value is shown as text in `parsed`, in the analysis and in the diff, while
+`yaml_text` stays the true text of the draft. A request body whose shape a
+route does not take is answered `422 {ok: false, reason: "invalid_request"}`
+with the errors FastAPI found, shown the same way. A failure nothing here
+foresaw is answered `500 {ok: false, reason: "internal_error"}`, never as a
+bare text body.
 """
 
 from __future__ import annotations
@@ -27,6 +30,7 @@ from typing import Any, Optional
 
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
@@ -82,6 +86,23 @@ def _float_text(value: float) -> str:
     return ".inf" if value > 0 else "-.inf"
 
 
+def _int_safe(value: int) -> Any:
+    """An integer, or a short text for one too long to be written as digits.
+
+    Python refuses to convert an integer of more than a few thousand digits to
+    text (4300 unless the interpreter is told otherwise), so JSON could not
+    carry it. A YAML document can hold one all the same: a long `0x...`
+    scalar. Such a value is shown by its size.
+    """
+    if value.bit_length() <= 2000:  # under 640 digits, the lowest limit there is
+        return value
+    try:
+        str(value)
+    except ValueError:
+        return f"<integer too large to show: {value.bit_length()} bits; see the YAML text>"
+    return value
+
+
 def _key_text(key: Any) -> str:
     """A mapping key as JSON carries it: text."""
     if key is None:
@@ -100,12 +121,15 @@ def json_safe(value: Any, _depth: int = 0) -> Any:
     YAML holds more than JSON does. A non-finite float becomes `".nan"`,
     `".inf"` or `"-.inf"`; bytes become `"!!binary <base64>"`; a date becomes
     its ISO text; a set becomes a list; a string that is not Unicode text has
-    its lone surrogates escaped; a non-string key becomes text. Everything
-    else is unchanged. It never raises on a value a parsed YAML document or a
+    its lone surrogates escaped; an integer too long to be written as digits
+    becomes a text that gives its size; a non-string key becomes text.
+    Everything else is unchanged. It never raises on a value a parsed YAML document or a
     session body can hold.
     """
-    if value is None or isinstance(value, (bool, int)):
+    if value is None or isinstance(value, bool):
         return value
+    if isinstance(value, int):
+        return _int_safe(value)
     if isinstance(value, float):
         return value if math.isfinite(value) else _float_text(value)
     if isinstance(value, str):
@@ -143,6 +167,7 @@ def _json(body: Any, status: int = 200) -> JSONResponse:
 @router.post("/session/open")
 async def open_session(req: Optional[OpenRequest] = None) -> Any:
     req = req or OpenRequest()
+    before = store.current_ui_session()
     session = store.open(
         yaml_text=req.yaml_text, template=req.template, draft_id=req.draft_id,
         label=req.label, origin="ui")
@@ -150,8 +175,9 @@ async def open_session(req: Optional[OpenRequest] = None) -> Any:
         return _json(session.state())
     except Exception:
         # The caller never learns the session id, so no half-opened session
-        # stays behind as the current draft of the UI.
-        store.close(session.session_id, on_dirty="discard")
+        # stays behind as the current draft of the UI: the draft that was
+        # current before this call is current again.
+        store.withdraw(session.session_id, ui_session_before=before)
         raise
 
 
@@ -288,12 +314,36 @@ async def explain(session_id: str, code: str) -> Any:
     return _json(summary_mod.explain_diagnostic(store.get(session_id), code))
 
 
+def _invalid_request_message(errors: Any) -> str:
+    """What is wrong with a request, in one line: where and why, per error."""
+    parts: list[str] = []
+    for error in errors if isinstance(errors, list) else []:
+        if not isinstance(error, dict):
+            continue
+        loc = error.get("loc")
+        where = ".".join(str(part) for part in loc) if isinstance(loc, list) else ""
+        why = str(error.get("msg") or error.get("type") or "not accepted")
+        parts.append(f"{where}: {why}" if where else why)
+    listed = "; ".join(parts[:5]) + (f"; and {len(parts) - 5} more" if len(parts) > 5 else "")
+    return "the request is not one this route takes" + (f" ({listed})" if listed else "")
+
+
 def install(app: FastAPI) -> None:
-    """Add the editor routes and the structured refusal handler to `app`."""
+    """Add the editor routes and the structured refusal handlers to `app`."""
 
     @app.exception_handler(EditorError)
     async def _editor_error(_: Request, exc: EditorError) -> JSONResponse:  # noqa: ANN202
         return _json(exc.to_dict(), exc.status)
+
+    @app.exception_handler(RequestValidationError)
+    async def _invalid_request(_: Request, exc: RequestValidationError) -> JSONResponse:  # noqa: ANN202
+        """A body, a query or a path value whose shape the route does not
+        take. FastAPI's own answer repeats the input it refused, and cannot be
+        written when that input is a NaN or an integer of thousands of digits;
+        this one always can."""
+        errors = json_safe(exc.errors())
+        return _json({"ok": False, "reason": "invalid_request",
+                      "message": _invalid_request_message(errors), "errors": errors}, 422)
 
     @app.exception_handler(Exception)
     async def _internal_error(_: Request, exc: Exception) -> JSONResponse:  # noqa: ANN202

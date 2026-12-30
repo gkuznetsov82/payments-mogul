@@ -1,8 +1,11 @@
 // Client of the editor session API (spec 97 §Session API): one function per
-// route of engine/world_builder/editor/api.py. Every non-2xx answer is thrown
-// as an `ApiRefusal` carrying the HTTP status and the parsed JSON body, so a
-// caller can show the structured refusal (the refused operation and reason,
-// the hard errors that stop an export, the save / discard / cancel choices).
+// route of engine/world_builder/editor/api.py, but for one route.
+// `GET /session/{id}/inspect` is read through lib/inspectApi.ts, which takes a
+// node or an edge; there is no second client of it here. Every non-2xx answer
+// is thrown as an `ApiRefusal` carrying the HTTP status and the parsed JSON
+// body, so a caller can show the structured refusal (the refused operation and
+// reason, the hard errors that stop an export, the save / discard / cancel
+// choices).
 
 import type {
   AssistantConnectRequest,
@@ -14,7 +17,6 @@ import type {
   DirtyChoice,
   DraftsResponse,
   ExportResult,
-  InspectPayload,
   OperationCall,
   PreviewBody,
   Refusal,
@@ -146,12 +148,6 @@ export const editorApi = {
       ...(onDirty ? { on_dirty: onDirty } : {}),
       ...(label ? { label } : {}),
     }),
-
-  inspect: (sessionId: string, nodeId: string) =>
-    request<InspectPayload>(
-      "GET",
-      `${sid(sessionId)}/inspect?node_id=${encodeURIComponent(nodeId)}`,
-    ),
 
   // ------------------------------------------------------------- assistant
   assistantStatus: (sessionId: string) =>

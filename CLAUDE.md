@@ -375,7 +375,19 @@ engine/
     history.py      # EventHistoryStore (ADR-0006 Stage 2): in-memory SQLite record of every stream event with seq, paged/filtered reads, pruning; SnapshotAccumulator: open obligations, ledger and container movement totals from emitted events
   api/
     server.py       # FastAPI app, REST routes, GET /history/events, SSE /events endpoint; serves the built web UI (`frontend/dist`, read at request time) at GET / and under /ui/, or a page naming the build command when the build is absent (handoff 93). No CORS
-  world_builder/    # validate / normalize / analyze service (analyze traces ADR-0008 claims: `holds_claim_at` edges, claim ends to the custodian's deposit container) + bundled UI
+  world_builder/    # validate / normalize / analyze service (analyze traces ADR-0008 claims: `holds_claim_at` edges, claim ends to the custodian's deposit container) + bundled UI (`ui/`, built from `world-builder-frontend/`, committed) + the `v0.5_editor` (ADR-0012, handoff 98; branch `world-builder`)
+    service.py      # FastAPI app: viewer routes `/validate`, `/normalize`, `/analyze`; installs the editor router and the assistant router; autosaves dirty sessions at shutdown
+    editor/
+      session.py    # EditorSession (document text, undo / redo stacks, pending previews, dirty = text differs from the last save), SessionStore (open from text, template or draft; one current UI session; close with save / discard / cancel)
+      registry.py   # `@operation` catalog (name, group, JSON Schema arguments, companions, validation codes, kit flag), argument check, OpContext (`apply`, `defer`, `money_fact`, `will_remove`, `will_rebind`), `run_batch` (atomic, on a copy)
+      errors.py     # OperationError (a batch cannot be applied; stable `reason`) and EditorError (HTTP status + reason)
+      document.py   # helpers over the parsed YAML mapping (finders, id checks, money values); no second validator: validity is always the loader's answer
+      operations/   # document_ops, world_ops, pop_ops, pipeline_ops, pricing_ops, rename_ops (reference rewrite), delete_ops (`on_reference`: refuse / rebind / remove_dependents / cascade), kits + kit_profiles (kits expand to primitives through `ctx.apply`)
+      references.py # who names an id (links, role bindings, claims, opening rows, triggers)
+      diff.py, templates.py, drafts.py (draft files under `~/.payments-mogul/world-builder/drafts/`, or `PAYMENTS_MOGUL_WB_DRAFTS_DIR`), summary.py, inspect.py (labeled fields per node and edge), diagnostic_help.py, diagnostic_targets.py (graph node and field of a diagnostic)
+      api.py        # REST: `/session/open`, `/session/{id}/preview|apply|undo|redo|save|export|close|summary|entity|inspect|operations`, `/drafts`, `/templates`, `/operations`
+    mcp/            # stdio MCP server, no dependency (`python -m engine.world_builder.mcp [--with-ui --port N]`): tools, resources (`payments-mogul://brief` = the text of spec 102), prompts; stdout carries only MCP messages
+    assistant.py, assistant_adapter.py  # in-app assistant: OpenAI-compatible chat-completions through httpx, user key held in process memory only, proposals arrive as previews, no apply tool
   yamlio.py         # YAML load/dump through libyaml when installed (ten times faster, same data); every YAML call in engine/ and tests/ goes through it
 configs/
   prototype_v3_runtime_example.yaml   # server default; ADR-0005 Stage 5 topology (two issuers, dual-message channel with served needs and coding, funding rail settling with the Pop's bank and the issuers, the default bank as custodian and correspondent, 7 profiles, four spending needs of which one is unserved)
@@ -393,6 +405,11 @@ frontend/           # React + Tailwind simulation UI (ADR-0009, handoff 93). `np
   src/components/         # RunStrip, LifecycleBanner (Reconnect), SelectList, DetailPane, LogSection (windowed list + Older / Live)
   src/sections/           # World (Summary, Agents, Pops, Controls), Pipeline, Books, Accounts, Obligations, Messages, Logs
   src/test/harness.ts     # mocked fetch and EventSource for the frontend tests
+world-builder-frontend/  # React World Builder UI (viewer + editor). `npm run build` writes the committed bundle `engine/world_builder/ui/`; `npm test` runs Vitest
+  src/App.tsx             # toolbar (new world, templates, open text, save / reopen draft, export, undo / redo, Inspect / Edit), graph, diagnostics, entity pane, batch tray, assistant
+  src/hooks/useEditorSession.ts, src/lib/editorApi.ts, inspectApi.ts, deleteFlow.ts, fieldFocus.ts, layout.ts  # session state, REST clients, guided delete, field focus from a diagnostic, layout that keeps placed nodes
+  src/components/         # PreviewDialog (diff, diagnostics, money facts; confirm), OperationForm / OperationsMenu, BatchTray, EntityPanel / EntityFields (labeled fields; raw attrs collapsed), KitMenu, DeleteDialog, GraphActions, DraftsDialog, DirtyDialog, AssistantPanel
+tools/wb_mcp_node_host_check.mjs  # second MCP host check: the official TypeScript SDK client against the stdio server
 docs/
   RELEASE-NOTES.md  # per-stage notes incl. Agency Boundary Audit (ADR-0003)
 tests/
@@ -407,6 +424,8 @@ tests/
   test_money_storage.py (handoff 92 criteria 1–12, 14, 15, 20, 22, 31 and ADR-0008 decisions 58–70, 75, 76, 78, 80, 81, 92),
   test_money_storage_delivery.py (handoff 92 criteria 16–19, 21, 23, 26, 28, 29, 32: decisions 72, 74, 77, 79, 87, 88, 93, 94),
   test_money_storage_validation.py (handoff 92 criteria 24, 25, 27, 30: decisions 84, 85, 86, 89, 90, 91), test_world_builder.py, test_tui.py,
+  test_world_builder_editor.py (handoff 98: spec 97 criteria 1–20, `test_c01_…`–`test_c20_…`), test_world_builder_mcp.py (spec 101 criteria 1–8), test_world_builder_assistant.py,
+  test_wb_*.py (operation families, rename / delete, kits, inspect, pricing and summary, core robustness, document operations), conftest.py (points the drafts directory at a temporary one for the whole run),
   test_web_client_serving.py (handoff 93 criteria 1–2: GET /, /ui/, missing-build page, API routes unchanged)
 ```
 

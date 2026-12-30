@@ -22,6 +22,12 @@ endpoint sent back is scrubbed of the key before it leaves the call: the
 reply text, tool-call ids, names and arguments, and error text. No response
 header is relayed. `close()` also stops the calls in flight.
 
+A key shorter than `MIN_SCRUB_KEY_LENGTH` characters is not looked for in
+what comes back. A local endpoint that needs no key is given a placeholder
+such as `1` or `local`, and replacing every `1` of a tool call's arguments
+would break the call. Such a key is held, sent and dropped like any other;
+only the replacement is left out, and `key_scrubbed` says so.
+
 What Python cannot promise: the key arrives as an immutable `str`, and the
 bytes of a freed `str` or `bytes` object are not wiped. After `close()` no
 live object holds the key, but its bytes may remain in freed memory until the
@@ -47,6 +53,10 @@ REQUEST_TIMEOUT_S = 60.0
 MAX_UPSTREAM_DETAIL = 600
 
 REDACTED = "[redacted]"
+
+#: The shortest key that is replaced in what the endpoint sends back. A
+#: shorter key is a placeholder for an endpoint that needs none.
+MIN_SCRUB_KEY_LENGTH = 8
 
 #: The transport of every client the adapter opens. `None` is httpx's own
 #: network transport; a test sets a factory that returns `httpx.MockTransport`.
@@ -101,9 +111,17 @@ def _checked_key(api_key: str) -> str:
     return api_key
 
 
+def _is_scrubbed(secret: str) -> bool:
+    """Whether a key is long enough to be replaced in what comes back."""
+    return len(secret) >= MIN_SCRUB_KEY_LENGTH
+
+
 def _key_forms(secret: str) -> tuple[str, ...]:
     """The ways the key may be written in text that comes back: as it is, and
-    as a JSON string writes it (a `"` or a `\\` in the key is escaped)."""
+    as a JSON string writes it (a `"` or a `\\` in the key is escaped). None
+    for a placeholder key: nothing is replaced then."""
+    if not _is_scrubbed(secret):
+        return ()
     escaped = json.dumps(secret, ensure_ascii=False)[1:-1]
     return (secret,) if escaped == secret else (secret, escaped)
 
@@ -122,6 +140,8 @@ def _scrub_json_text(text: str, forms: tuple[str, ...]) -> str:
     also read as JSON and written plainly: when the key shows only there, the
     plain writing is returned, scrubbed. What `json.loads` reads of the result
     never holds the key."""
+    if not forms:
+        return text  # a placeholder key: the text is relayed as it came
     text = _scrub(text, forms)
     try:
         plain = json.dumps(json.loads(text), ensure_ascii=False)
@@ -154,6 +174,8 @@ class OpenAICompatibleAdapter:
         self.model = model
         # A bytearray, so `close()` can overwrite the bytes it holds.
         self._key: Optional[bytearray] = bytearray(key.encode("ascii"))
+        # Kept as a yes or no, so the status can say it without the key.
+        self._scrubbed = _is_scrubbed(key)
         # The exchanges in flight. Each holds a copy of the key for its request.
         self._calls: set[asyncio.Future[Any]] = set()
 
@@ -168,6 +190,12 @@ class OpenAICompatibleAdapter:
     @property
     def has_key(self) -> bool:
         return self._key is not None
+
+    @property
+    def key_scrubbed(self) -> bool:
+        """True while a key is held that is replaced in what the endpoint
+        sends back; false for a placeholder key and once the key is dropped."""
+        return self._key is not None and self._scrubbed
 
     def close(self) -> None:
         """Overwrite and drop the key, stop the calls in flight, and collect
@@ -193,7 +221,8 @@ class OpenAICompatibleAdapter:
         """One chat-completions call. Returns the assistant message of the
         first choice: `{"content": str, "tool_calls": [{id, name, arguments}]}`
         with `arguments` the JSON string the model wrote. Every string of the
-        answer, and of a refusal, is scrubbed of the key."""
+        answer, and of a refusal, is scrubbed of the key, unless the key is a
+        placeholder (`key_scrubbed` is false)."""
         if self._key is None:
             raise _not_connected()
         body = {"model": self.model, "messages": messages, "tools": tools,

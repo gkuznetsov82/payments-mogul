@@ -23,18 +23,31 @@ select anything for it.
 - `graph_view`: the view that node is drawn in (`topology` or `pipeline`).
 
 `path` itself is left as the loader wrote it. Nothing here validates: the
-diagnostic's code, message and severity are the loader's. A path with no index
-(`pipeline.pipeline_profiles[].posting_rules[].source_ledger_ref`, the form
-the loader's cross-entity checks use) names no single row, so it gets no
-target.
+diagnostic's code, message and severity are the loader's.
+
+Two rows of one list that carry the same id cannot be told apart by id: the
+graph draws one node for both and the pane shows one of them. A path that
+indexes into such a row, where the node is named from that id, gets no target
+at all (the diagnostic keeps its `graph_view`, `node_id` stays null and no
+`field_path` is given), since the target could be the other row.
+
+A path with no index (`pipeline.pipeline_profiles[].posting_rules[]
+.source_ledger_ref`, the form the loader's cross-entity checks use) names no
+single row. For a reference the loader did not find (a code that ends in
+`_NOT_FOUND` or `_MISSING`) the row can still be found when the draft leaves
+no doubt: see `_Targets.locate`. Otherwise such a path gets no target.
 """
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 from engine.world_builder import analyze as an
 from engine.world_builder.editor import inspect as inspect_mod
+from engine.world_builder.editor.diff import _ROW_KEYS, _row_id
+
+#: One row a path passes: `(list key, index, row, the list that holds it)`.
+_Row = tuple[str, int, Any, list[Any]]
 
 #: Lists of a profile whose rows the analysis draws as pipeline-view nodes, by
 #: the kind `inspect` indexes them under. A nested list names its parent first.
@@ -55,11 +68,11 @@ def _is_index(token: str) -> bool:
     return token.isascii() and token.isdigit()
 
 
-def _walk(doc: dict[str, Any], tokens: list[str]) -> tuple[str, list[tuple[str, int, Any]]]:
+def _walk(doc: dict[str, Any], tokens: list[str]) -> tuple[str, list[_Row]]:
     """Follow an index path through the document.
 
     Returns the path in the pane's style, as far as the document holds it, and
-    the rows passed on the way: `(list key, index, row)`. A last key the
+    the rows passed on the way: `(list key, index, row, list)`. A last key the
     document does not hold (a required field that is missing) stays in the
     path, since that is where the field goes. The walk stops at the first
     token that names nothing: Pydantic appends its own words (a union member,
@@ -69,7 +82,7 @@ def _walk(doc: dict[str, Any], tokens: list[str]) -> tuple[str, list[tuple[str, 
     path = ""
     base = ""           # the path of the mapping that holds the current list
     list_key: Optional[str] = None
-    rows: list[tuple[str, int, Any]] = []
+    rows: list[_Row] = []
     for position, token in enumerate(tokens):
         if isinstance(current, dict):
             key: Any = token if token in current else None
@@ -86,7 +99,7 @@ def _walk(doc: dict[str, Any], tokens: list[str]) -> tuple[str, list[tuple[str, 
             index = int(token)
             if list_key is not None:
                 path = inspect_mod._at(base, list_key, current, index)
-                rows.append((list_key, index, current[index]))
+                rows.append((list_key, index, current[index], current))
             else:  # a list directly inside a list has no id to be addressed by
                 path = f"{path}[{index}]"
             current = current[index]
@@ -96,13 +109,28 @@ def _walk(doc: dict[str, Any], tokens: list[str]) -> tuple[str, list[tuple[str, 
     return path, rows
 
 
-def _topology_node(rows: list[tuple[str, int, Any]], tokens: list[str]) -> Optional[str]:
+def _shares_its_id(row: _Row) -> bool:
+    """Whether another row of the same list carries the id of this row."""
+    list_key, _, entry, siblings = row
+    row_id = _row_id(list_key, entry)
+    return row_id is not None and sum(1 for other in siblings if _row_id(list_key, other) == row_id) > 1
+
+
+def _node_rows(rows: list[_Row]) -> list[_Row]:
+    """The rows whose ids name the node of a path: the first row it indexes
+    into, and the product under it when that row is a vendor."""
+    if len(rows) > 1 and (rows[0][0], rows[1][0]) == ("vendor_agents", "products"):
+        return rows[:2]
+    return rows[:1]
+
+
+def _topology_node(rows: list[_Row], tokens: list[str]) -> Optional[str]:
     """The topology node id the path indexes into, built with the analysis'
     own id builders from the ids the rows carry."""
     if not rows:
         return None
     section = tokens[0]
-    key, _, row = rows[0]
+    key, _, row, _ = rows[0]
     if not isinstance(row, dict):
         return None
 
@@ -134,7 +162,7 @@ def _topology_node(rows: list[tuple[str, int, Any]], tokens: list[str]) -> Optio
     return None
 
 
-def _pipeline_node(rows: list[tuple[str, int, Any]], tokens: list[str],
+def _pipeline_node(rows: list[_Row], tokens: list[str],
                    pv_nodes: dict[tuple[Any, ...], str]) -> Optional[str]:
     """The pipeline-view node of the rule the path indexes into, if any."""
     if tokens[0] != "pipeline" or len(rows) < 2 or rows[0][0] != "pipeline_profiles":
@@ -152,6 +180,50 @@ def _pipeline_node(rows: list[tuple[str, int, Any]], tokens: list[str],
         if node_id is not None:
             return node_id
     return None
+
+
+def _rows_of(node: Any, tokens: list[str], trail: tuple[Any, ...] = (),
+             chain: tuple[tuple[str, Any], ...] = ()) -> Iterator[tuple[Any, ...]]:
+    """Every row a path written with `[]` names: `(index path, rows passed, row)`."""
+    if not tokens:
+        yield trail, chain, node
+        return
+    listed = tokens[0].endswith("[]")
+    key = tokens[0][:-2] if listed else tokens[0]
+    child = node.get(key) if isinstance(node, dict) else None
+    if not listed:
+        yield from _rows_of(child, tokens[1:], trail + (key,), chain)
+    elif isinstance(child, list):
+        for index, row in enumerate(child):
+            yield from _rows_of(row, tokens[1:], trail + (key, index), chain + ((key, row),))
+
+
+def _definitions(node: Any, id_keys: dict[str, str],
+                 trail: tuple[Any, ...] = ()) -> Iterator[tuple[tuple[Any, ...], Any]]:
+    """Every id a list of one of the given kinds defines: `(path of the list, id)`."""
+    if isinstance(node, dict):
+        for key, child in node.items():
+            if isinstance(child, list) and key in id_keys:
+                for row in child:
+                    if isinstance(row, dict):
+                        yield trail + (key,), row.get(id_keys[key])
+            yield from _definitions(child, id_keys, trail + (key,))
+    elif isinstance(node, list):
+        for index, child in enumerate(node):
+            yield from _definitions(child, id_keys, trail + (index,))
+
+
+def _in_scope(definition: tuple[Any, ...], row: tuple[Any, ...]) -> bool:
+    """Whether a defining list is one the row's reference is resolved in: the
+    two sit under the same row of every list their paths have in common (a
+    ledger of the same profile; a region of the same document)."""
+    shared = 0
+    for position, (a, b) in enumerate(zip(definition, row)):
+        if isinstance(a, int) and isinstance(b, int):
+            shared = position + 1
+        elif a != b:
+            break
+    return definition[:shared] == row[:shared]
 
 
 class _Targets:
@@ -186,6 +258,8 @@ class _Targets:
         field_path, rows = _walk(self.doc, tokens)
         if not rows:
             return None
+        if any(_shares_its_id(row) for row in _node_rows(rows)):
+            return None
         out: dict[str, Any] = {"field_path": field_path, "node_id": None, "graph_view": None}
         pv_node = _pipeline_node(rows, tokens, self.pv_nodes())
         if pv_node is not None and inspect_mod._find_node(self.analysis, pv_node) is not None:
@@ -195,6 +269,57 @@ class _Targets:
         if node is not None and node in self._topology_ids:
             out.update(node_id=node, graph_view="topology")
         return out
+
+    def locate(self, diagnostic: dict[str, Any]) -> Optional[str]:
+        """The index path of the one row a path without an index means, or None.
+
+        Only for a reference the loader did not find (a code that ends in
+        `_NOT_FOUND` or `_MISSING`) whose path ends in a reference field: a
+        key that is, or ends in, the id key of the rows of another list
+        (`region_id` is the id of `regions`, `source_ledger_ref` ends in the
+        id of `ledger_construction`). A row is the one meant when its value
+        of that field is quoted in the loader's message and no such list in
+        its scope defines it (`_in_scope`). When the message quotes the ids of the rows
+        that hold some of those rows, only those are considered. Exactly one
+        row must be left; with none or several, nothing is named.
+        """
+        code, message, path = diagnostic.get("code"), diagnostic.get("message"), diagnostic.get("path")
+        if not (isinstance(code, str) and code.endswith(("_NOT_FOUND", "_MISSING"))
+                and isinstance(message, str) and isinstance(path, str)):
+            return None
+        *holders, field = path.split(".")
+        lists = [token[:-2] for token in holders if token.endswith("[]")]
+        # A row the loader names by its id (`transaction_intents[<id>]`) is not read here.
+        if not lists or "[" in field or any("[" in token.removesuffix("[]") for token in holders):
+            return None
+        parts = field.split("_")
+        endings = {"_".join(parts[start:]) for start in range(len(parts))}
+        id_keys = {key: ids[0] for key, ids in _ROW_KEYS.items()
+                   if len(ids) == 1 and ids[0] in endings and key != lists[-1]}
+        if not id_keys:
+            return None
+        candidates = []
+        for trail, chain, row in _rows_of(self.doc, holders):
+            value = row.get(field) if isinstance(row, dict) else None
+            if isinstance(value, str) and value and f"'{value}'" in message:
+                owners = [row_id for row_id in (_row_id(key, entry) for key, entry in chain) if row_id]
+                candidates.append((trail, value, bool(owners) and all(f"'{o}'" in message for o in owners)))
+        if any(named for _, _, named in candidates):
+            candidates = [c for c in candidates if c[2]]
+        defined = list(_definitions(self.doc, id_keys))
+        dangling = [trail for trail, value, _ in candidates
+                    if not any(row_id == value and _in_scope(where, trail) for where, row_id in defined)]
+        if len(dangling) != 1:
+            return None
+        return ".".join(str(token) for token in (*dangling[0], field))
+
+    def of(self, diagnostic: dict[str, Any]) -> Optional[dict[str, Any]]:
+        """The target of one diagnostic, from its path or, when the path has
+        no index, from the one row `locate` finds."""
+        path = diagnostic.get("path")
+        if isinstance(path, str) and "[]" in path:
+            path = self.locate(diagnostic)
+        return self.target(path)
 
 
 def enrich(validation: Any, analysis: Any, doc: Any) -> None:
@@ -216,7 +341,7 @@ def enrich(validation: Any, analysis: Any, doc: Any) -> None:
                 if not isinstance(diagnostic, dict):
                     continue
                 try:
-                    target = targets.target(diagnostic.get("path"))
+                    target = targets.of(diagnostic)
                 except Exception:  # noqa: BLE001 - a target is a convenience, never a failure
                     target = None
                 if target is None:

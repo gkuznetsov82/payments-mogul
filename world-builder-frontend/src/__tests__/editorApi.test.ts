@@ -1,6 +1,7 @@
 /* The editor client (spec 97 §Session API): one function per route, and a
  * structured refusal for every non-2xx answer. Payloads are the service's own
- * (captured in fixtures/editorPayloads.json).
+ * (captured in fixtures/editorPayloads.json). The inspect route has its own
+ * client (lib/inspectApi.ts), tested in EntityPanel.test.tsx.
  */
 
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -79,7 +80,6 @@ describe("editorApi", () => {
     await editorApi.exportYaml("s");
     await editorApi.close("s");
     await editorApi.close("s", "discard");
-    await editorApi.inspect("s", "product:vendor_a/prod b");
     expect(calls.map((c) => `${c.method} ${c.path}`)).toEqual([
       "GET /session/s",
       "GET /session/current",
@@ -96,13 +96,16 @@ describe("editorApi", () => {
       "POST /session/s/export",
       "POST /session/s/close",
       "POST /session/s/close",
-      "GET /session/s/inspect?node_id=product%3Avendor_a%2Fprod%20b",
     ]);
     expect(calls[3].body).toEqual({ preview_id: "prev_1" });
     expect(calls[8].body).toEqual({ label: "my label" });
     expect(calls[9].body).toEqual({});
     expect(calls[13].body).toEqual({});
     expect(calls[14].body).toEqual({ on_dirty: "discard" });
+  });
+
+  it("has no client of the inspect route: lib/inspectApi.ts is the one the page reads through", () => {
+    expect(Object.keys(editorApi)).not.toContain("inspect");
   });
 
   it("parses a refused operation (HTTP 422) into ApiRefusal with the refusal", async () => {

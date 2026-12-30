@@ -16,6 +16,7 @@ not hold.
 from __future__ import annotations
 
 import copy
+import dataclasses
 import json
 from typing import Any, Iterator, Optional
 
@@ -968,8 +969,9 @@ def test_kits_are_looked_up_when_inspect_is_called(default_session, monkeypatch)
         monkeypatch.delitem(registry._REGISTRY, kit, raising=False)
     payload = inspect_node(default_session, node_id)
     assert not [a for a in payload["actions"] if a["kind"] == "kit"]
-    assert payload["shape"] == {"kit": "kit_bank_pop", "label": "Banked Pop", "why": payload["shape"]["why"]}
-    assert inspect_node(default_session, custodian_id)["shape"]["label"] == "Custodian bank"
+    # The registry is the one place a shape is named: no kit, no shape.
+    assert payload["shape"] is None
+    assert inspect_node(default_session, custodian_id)["shape"] is None
 
     def kit_spec(name: str, shape: str, params: tuple[str, ...]) -> registry.OperationSpec:
         return registry.OperationSpec(
@@ -991,6 +993,52 @@ def test_kits_are_looked_up_when_inspect_is_called(default_session, monkeypatch)
     # The registered kit names the shape.
     assert payload["shape"]["label"] == "Bank customer"
     assert inspect_node(default_session, custodian_id)["shape"]["label"] == "House bank"
+
+
+def offered_shapes(sess) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+    """Every shape and every kit action the pane offers over the whole world:
+    `{kit: labels}` of the `shape` objects and of the kit actions."""
+    shapes: dict[str, set[str]] = {}
+    actions: dict[str, set[str]] = {}
+    for node in all_nodes(sess):
+        payload = inspect_node(sess, node["id"])
+        if payload["shape"] is not None:
+            shapes.setdefault(payload["shape"]["kit"], set()).add(payload["shape"]["label"])
+        for action in walk_actions(payload):
+            if action["kind"] == "kit":
+                actions.setdefault(action["op"], set()).add(action["label"])
+    return shapes, actions
+
+
+def test_the_offered_shapes_are_the_shapes_of_the_registered_kits(session):
+    """Review round 2: a shape is named by its kit in the registry and nowhere
+    else, so what the pane offers is what the registered kits declare."""
+    registered = {spec.name: spec.shape for spec in registry.all_specs() if spec.kit}
+    assert all(registered.values()), registered
+    shapes, actions = offered_shapes(session)
+    assert set(shapes) >= {
+        "kit_custodian_bank", "kit_prepaid_issuer", "kit_channel", "kit_funding_rail", "kit_path_sink"}
+    assert set(actions) == {"kit_bank_pop", "kit_attach_instrument", "kit_attach_channel"}
+    assert shapes == {kit: {registered[kit]} for kit in shapes}
+    assert actions == {kit: {f"Kit: {registered[kit]}"} for kit in actions}
+
+
+def test_a_kit_that_declares_no_shape_is_not_offered(default_session, monkeypatch):
+    """Review round 2: Inspect keeps no shape names of its own. A kit whose
+    registration names no shape is offered neither as the shape of an entity
+    nor as a kit action; the other kits are offered as before."""
+    kits = [spec for spec in registry.all_specs() if spec.kit]
+    before_shapes, before_actions = offered_shapes(default_session)
+    assert "kit_bank_pop" in before_shapes and "kit_bank_pop" in before_actions
+    for name in ("kit_bank_pop", "kit_custodian_bank"):
+        monkeypatch.setitem(
+            registry._REGISTRY, name, dataclasses.replace(registry.get_spec(name), shape=None))
+    shapes, actions = offered_shapes(default_session)
+    assert set(shapes) == set(before_shapes) - {"kit_bank_pop", "kit_custodian_bank"}
+    assert set(actions) == set(before_actions) - {"kit_bank_pop"}
+    for spec in kits:
+        monkeypatch.setitem(registry._REGISTRY, spec.name, dataclasses.replace(spec, shape=None))
+    assert offered_shapes(default_session) == ({}, {})
 
 
 # ------------------------------------------------------ spec 97 criterion 17

@@ -4,7 +4,7 @@ assistant, ADR-0012 decisions 11, 12 and 17).
 CONTRACT:
 
     router: fastapi.APIRouter with
-        GET  /session/{session_id}/assistant              status, never the key
+        GET  /session/{session_id}/assistant              status with `key_scrubbed`, never the key
         POST /session/{session_id}/assistant/connect      {provider_kind, base_url, api_key, model}
         POST /session/{session_id}/assistant/message      {text}
         POST /session/{session_id}/assistant/disconnect   drops the key
@@ -28,7 +28,9 @@ process drops it, and stops a model call that is still in flight. What the
 endpoint sends back (reply text, tool-call names and arguments, error text)
 is scrubbed of the key by the adapter before this module reads it, so an
 endpoint that repeats the key cannot put it into a reply, a preview or the
-document. The request bodies of this module are read by hand, not through a
+document. A key shorter than the adapter's `MIN_SCRUB_KEY_LENGTH` is a
+placeholder for an endpoint that needs none and is not scrubbed; the status
+field `key_scrubbed` says which case holds. The request bodies of this module are read by hand, not through a
 Pydantic model, so a malformed request is never echoed back with the key in
 it.
 
@@ -353,12 +355,16 @@ class AssistantConnection:
         return self._adapter is not None and self._adapter.has_key
 
     def status(self) -> dict[str, Any]:
-        """What the UI may show. Never the key, not even masked."""
+        """What the UI may show. Never the key, not even masked, and not its
+        length: `key_scrubbed` is true while the held key is replaced in what
+        the endpoint sends back, false for a placeholder key."""
+        adapter = self._adapter
         return {
             "connected": self.connected,
             "provider_kind": self.provider_kind,
             "base_url": self.base_url,
             "model": self.model,
+            "key_scrubbed": adapter is not None and adapter.key_scrubbed,
             "message_count": sum(
                 1 for m in self._messages
                 if m["role"] == "user" or (m["role"] == "assistant" and not m.get("tool_calls"))),
@@ -425,7 +431,7 @@ class AssistantConnection:
                         session_id=session.session_id)
                 calls = answer["tool_calls"]
                 if not calls or rounds >= MAX_ROUNDS:
-                    reply = answer["content"]  # scrubbed of the key by the adapter
+                    reply = answer["content"]  # scrubbed by the adapter (not a placeholder key)
                     if calls:
                         # Out of rounds with calls still open: they are not executed.
                         stopped = "round_limit"
@@ -519,7 +525,7 @@ def _status_body(session: EditorSession) -> dict[str, Any]:
     connection = session.assistant
     status = connection.status() if connection is not None else {
         "connected": False, "provider_kind": None, "base_url": None, "model": None,
-        "message_count": 0,
+        "key_scrubbed": False, "message_count": 0,
     }
     return {"ok": True, "session_id": session.session_id, **status,
             "supported_provider_kinds": list(SUPPORTED_PROVIDER_KINDS)}

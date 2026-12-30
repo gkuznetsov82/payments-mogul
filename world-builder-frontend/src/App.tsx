@@ -46,7 +46,7 @@ import {
   FieldFocusProvider,
   type FieldFocus,
 } from "./lib/fieldFocus";
-import { elkLayoutGraph, layoutGraph, neighborhood } from "./lib/layout";
+import { elkLayoutGraph, layoutGraph, neighborhood, prunePositions } from "./lib/layout";
 import {
   diagnosticBelongsToSection,
   nodeKindsForSection,
@@ -209,7 +209,10 @@ export default function App() {
   // toggles, expand/collapse transitions and confirmed edits. A node the
   // cache does not hold is placed relative to the nodes it does hold, on a
   // spot of its own (lib/layout.ts `placeAmongAnchored`), and only then
-  // cached. The radial positions of Focus mode are never cached.
+  // cached. The radial positions of Focus mode are never cached. The cache
+  // holds nodes of the document only: a node that leaves it (an undo, a
+  // delete, a rename) loses its position, so an id that comes back is a new
+  // node and does not land on whatever was put on its old spot.
   const positionCacheRef = useRef<Record<string, { x: number; y: number }>>({});
 
   // The viewer of spec 74 shows what Validate / Normalize / Analyze returned
@@ -367,6 +370,30 @@ export default function App() {
 
   const spacingFactor = SPACING_FACTOR[spacing];
 
+  // Before any layout of this render reads the cache: drop the positions of
+  // the nodes no view of this document can show any more. The nodes of a
+  // collapsed profile, of another pipeline scope and of the other view are
+  // still nodes of the document and keep theirs.
+  const prunedForRef = useRef<Set<string> | null>(null);
+  if (prunedForRef.current !== knownNodeIds) {
+    prunedForRef.current = knownNodeIds;
+    positionCacheRef.current = prunePositions(positionCacheRef.current, knownNodeIds);
+  }
+  // The positions the author dragged nodes to are kept the same way: the pin
+  // of a node that left the document is released.
+  useEffect(() => {
+    const stale = (pins: Record<string, unknown>) =>
+      Object.keys(pins).some((id) => !knownNodeIds.has(id));
+    if (!stale(overrides.topology) && !Object.values(overrides.pipeline).some(stale)) return;
+    setOverrides((prev) => {
+      const pipeline: ManualOverrides["pipeline"] = {};
+      for (const [scope, pins] of Object.entries(prev.pipeline)) {
+        pipeline[scope] = prunePositions(pins, knownNodeIds);
+      }
+      return { topology: prunePositions(prev.topology, knownNodeIds), pipeline };
+    });
+  }, [knownNodeIds, overrides]);
+
   const baseLayout = useMemo(() => {
     return layoutGraph(layoutNodes, layoutEdges, {
       flavor,
@@ -442,10 +469,12 @@ export default function App() {
 
   // Update the position cache from the synchronous base layout too, so
   // mental-map continuity works in tests where ELK doesn't run. A new node
-  // is cached at the spot the layout gave it among the cached ones.
+  // is cached at the spot the layout gave it among the cached ones, and so is
+  // a node the layout moved off a cached spot that another node had taken. A
+  // node the author dragged is shown at its pin and keeps what was cached.
   if (!focusActive) {
     for (const n of baseLayout.nodes) {
-      if (!positionCacheRef.current[n.id]) {
+      if (!positionCacheRef.current[n.id] || !activeOverrides[n.id]) {
         positionCacheRef.current[n.id] = n.position;
       }
     }
@@ -461,6 +490,41 @@ export default function App() {
   const pendingFitRef = useRef(false);
   const lastNodeCountRef = useRef(0);
   const laidOutCount = laidOut.nodes.length;
+
+  // The viewport the author set. One viewport serves every view, so what is
+  // kept is where it was last set by hand (a pan, a zoom, the controls, Fit
+  // view, a click that centres a node): in which view, and for which document.
+  // A fit the page makes on its own takes the viewport over, so it clears
+  // this. The page does not fit a view whose viewport the author set by hand
+  // since the document last changed (see the view-switch effect below).
+  const viewKey = viewMode === "topology" ? "topology" : `pipeline|${pipelineScope}`;
+  const viewerRunRef = useRef<{ analysis: AnalysisReport | null; serial: number }>({
+    analysis: null,
+    serial: 0,
+  });
+  if (viewerRunRef.current.analysis !== run.analysis) {
+    viewerRunRef.current = { analysis: run.analysis, serial: viewerRunRef.current.serial + 1 };
+  }
+  const documentKey = session
+    ? `session|${session.session_id}|${session.revision}`
+    : `viewer|${viewerRunRef.current.serial}`;
+  const shownViewRef = useRef({ view: viewKey, document: documentKey });
+  shownViewRef.current = { view: viewKey, document: documentKey };
+  const handViewportRef = useRef<{ view: string; document: string } | null>(null);
+  const viewportSetByHand = useCallback(() => {
+    handViewportRef.current = { ...shownViewRef.current };
+  }, []);
+  const viewportIsByHand = useCallback(() => {
+    const hand = handViewportRef.current;
+    const shown = shownViewRef.current;
+    return hand !== null && hand.view === shown.view && hand.document === shown.document;
+  }, []);
+  /** A fit the page makes on its own. */
+  const fitByPage = useCallback(() => {
+    handViewportRef.current = null;
+    graphRef.current?.fitView();
+  }, []);
+
   useEffect(() => {
     const grewFromEmpty =
       Boolean(session) && lastNodeCountRef.current === 0 && laidOutCount > 0;
@@ -469,7 +533,7 @@ export default function App() {
     if (!pendingFitRef.current && !grewFromEmpty) return;
     pendingFitRef.current = false;
     // Twice: once the nodes are measured, and once the ELK pass has landed.
-    const timers = [80, 600].map((ms) => setTimeout(() => graphRef.current?.fitView(), ms));
+    const timers = [80, 600].map((ms) => setTimeout(fitByPage, ms));
     return () => timers.forEach(clearTimeout);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [laidOutCount, session?.session_id, layoutNonce]);
@@ -520,26 +584,94 @@ export default function App() {
     const added = [...ids].filter((id) => !before.ids.has(id));
     if (added.length === 0) return;
     const fitIfOutOfView = () => {
-      const pane = graphPaneRef.current;
-      if (!pane) return;
-      const frame = pane.getBoundingClientRect();
-      const outOfView = added.some((id) => {
-        const el = Array.from(pane.querySelectorAll<HTMLElement>(".react-flow__node")).find(
-          (n) => n.getAttribute("data-id") === id,
-        );
-        if (!el) return false;
-        const r = el.getBoundingClientRect();
-        return (
-          r.left < frame.left || r.top < frame.top || r.right > frame.right || r.bottom > frame.bottom
-        );
-      });
-      if (outOfView) graphRef.current?.fitView();
+      if (anyNodeOutOfPane(graphPaneRef.current, new Set(added))) fitByPage();
     };
     // Twice, as for the fit above: the new nodes are drawn once measured.
     const timers = [120, 700].map((ms) => setTimeout(fitIfOutOfView, ms));
     return () => timers.forEach(clearTimeout);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeNodes]);
+
+  // The author's own moves of the viewport, read from the graph pane: a wheel
+  // turn (zoom or pan), a drag that does not start on a node (pan, pinch, the
+  // minimap), a double click (zoom), the controls of the canvas, and a click
+  // on a node, which centres the view on it. Listened to in the capture
+  // phase: the canvas stops some of these events before they bubble.
+  useEffect(() => {
+    const pane = graphPaneRef.current;
+    if (!pane) return;
+    const within = (target: EventTarget | null, selector: string) =>
+      target instanceof Element && target.closest(selector) !== null;
+    let press: { x: number; y: number } | null = null;
+    const onWheel = (e: Event) => {
+      if (within(e.target, ".react-flow")) viewportSetByHand();
+    };
+    const onPointerDown = (e: PointerEvent) => {
+      // A drag that starts on a node moves the node, not the viewport.
+      press =
+        within(e.target, ".react-flow") && !within(e.target, ".react-flow__node")
+          ? { x: e.clientX, y: e.clientY }
+          : null;
+    };
+    const onPointerMove = (e: PointerEvent) => {
+      if (press && Math.hypot(e.clientX - press.x, e.clientY - press.y) > 2) viewportSetByHand();
+    };
+    const onPointerEnd = () => {
+      press = null;
+    };
+    const onClick = (e: Event) => {
+      if (within(e.target, ".react-flow__controls") || within(e.target, ".react-flow__node")) {
+        viewportSetByHand();
+      }
+    };
+    const onDoubleClick = (e: Event) => {
+      if (within(e.target, ".react-flow") && !within(e.target, ".react-flow__node")) {
+        viewportSetByHand();
+      }
+    };
+    pane.addEventListener("wheel", onWheel, { capture: true, passive: true });
+    pane.addEventListener("pointerdown", onPointerDown, true);
+    pane.addEventListener("click", onClick, true);
+    pane.addEventListener("dblclick", onDoubleClick, true);
+    window.addEventListener("pointermove", onPointerMove, true);
+    window.addEventListener("pointerup", onPointerEnd, true);
+    window.addEventListener("pointercancel", onPointerEnd, true);
+    return () => {
+      pane.removeEventListener("wheel", onWheel, true);
+      pane.removeEventListener("pointerdown", onPointerDown, true);
+      pane.removeEventListener("click", onClick, true);
+      pane.removeEventListener("dblclick", onDoubleClick, true);
+      window.removeEventListener("pointermove", onPointerMove, true);
+      window.removeEventListener("pointerup", onPointerEnd, true);
+      window.removeEventListener("pointercancel", onPointerEnd, true);
+    };
+  }, [viewportSetByHand]);
+
+  // A view the author switches to must show its nodes. The effect above fits
+  // only the view that was open when the document changed; a node added while
+  // the Pipeline view was open may lie outside the pane of the Topology view,
+  // and the other way round. So on a switch of view or pipeline scope the
+  // view is fitted when a node of it is outside the pane. It is left alone
+  // when the author set the viewport by hand in that view since the document
+  // last changed, and when the switch came with a node to show (a diagnostic,
+  // a cross-pipeline edge): the view is centred on that node then.
+  const lastViewRef = useRef<string | null>(null);
+  useEffect(() => {
+    const previous = lastViewRef.current;
+    lastViewRef.current = viewKey;
+    if (previous === null || previous === viewKey) return;
+    if (focusedNodeId) return;
+    const fitIfOutOfView = () => {
+      // Read when the timer fires: the author may have moved the viewport since.
+      if (viewportIsByHand()) return;
+      if (anyNodeOutOfPane(graphPaneRef.current, null)) fitByPage();
+    };
+    // Twice, as above: once the nodes of the view are drawn, and once the
+    // layout pass has landed.
+    const timers = [120, 700].map((ms) => setTimeout(fitIfOutOfView, ms));
+    return () => timers.forEach(clearTimeout);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [viewKey]);
 
   // -------------------------------------------------- diagnostics source
   // Live after every confirm, undo and redo: they are the session state's.
@@ -1511,7 +1643,11 @@ export default function App() {
 
         <button
           data-testid="btn-fit-view"
-          onClick={() => graphRef.current?.fitView()}
+          onClick={() => {
+            // The author asked for this viewport: it is theirs.
+            viewportSetByHand();
+            graphRef.current?.fitView();
+          }}
         >
           Fit view
         </button>
@@ -2015,6 +2151,20 @@ export function renamedNodeId(
     return candidates[0];
   }
   return null;
+}
+
+/** True when a drawn node of the graph pane lies, in whole or in part,
+ *  outside the pane. With `ids`, only those nodes are looked at. */
+function anyNodeOutOfPane(pane: HTMLElement | null, ids: ReadonlySet<string> | null): boolean {
+  if (!pane) return false;
+  const frame = pane.getBoundingClientRect();
+  return Array.from(pane.querySelectorAll<HTMLElement>(".react-flow__node")).some((el) => {
+    if (ids && !ids.has(el.getAttribute("data-id") ?? "")) return false;
+    const r = el.getBoundingClientRect();
+    return (
+      r.left < frame.left || r.top < frame.top || r.right > frame.right || r.bottom > frame.bottom
+    );
+  });
 }
 
 function parseSyntheticEdgeIndex(syntheticId: string): number | null {

@@ -12,6 +12,10 @@ Refused here: an entity that does not exist, a new id equal to the current
 one, and a new id that is already taken (`id_in_use`). `rename_vendor` to the
 id of MAL is refused the same way, and so is `rename_fee` or `rename_demand`
 to an id an intent carries: a trigger names fee, demand and intent ids alike.
+An `id_in_use` raised here carries the details the operation that adds an
+entity of that kind gives for the same id: `kind`, `id`, the
+`pipeline_profile_id` the entity is in and, for a fee or a demand, `used_by`
+(what holds the id) with `used_in_profile` when an intent holds it.
 Nothing else is judged: renaming a demand
 whose id the contract fixes (a funding demand, for one) is written, and the
 loader reports what the world then lacks.
@@ -19,7 +23,7 @@ loader reports what the world then lacks.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Optional
 
 from engine.world_builder.editor import document as d
 from engine.world_builder.editor import references as refs
@@ -34,6 +38,19 @@ def _require_change(op: str, old: Any, new: str, argument: str) -> None:
     if new == old:
         raise OperationError(
             "nothing_to_change", f"{op}: '{old}' already has that id", details={"accepted": [argument]})
+
+
+def _taken(kind: str, new_id: str, message: Optional[str] = None, *,
+           codes: tuple[str, ...] = (), **details: Any) -> OperationError:
+    """The `id_in_use` refusal of a rename onto an id that is taken. `details`
+    say where the id is held; `codes` are what the loader would report."""
+    error = d.in_use(kind, new_id)
+    if message is not None:
+        error = OperationError(error.reason, message, details=error.details)
+    error.details.update(details)
+    if codes:
+        error.details["codes"] = list(codes)
+    return error
 
 
 def _rewrite(ctx: OpContext, entity: refs.Entity, new_key: dict[str, Any], shown: str) -> None:
@@ -152,8 +169,35 @@ def rename_profile(ctx: OpContext, args: dict[str, Any]) -> None:
     new_id = args["new_pipeline_profile_id"]
     _require_change("rename_profile", entity.own_id, new_id, "new_pipeline_profile_id")
     if d.find_profile(ctx.doc, new_id) is not None:
-        raise d.in_use("pipeline profile", new_id)
+        raise _taken("pipeline profile", new_id, codes=("E_PIPELINE_PROFILE_DUPLICATE",))
     _rewrite(ctx, entity, {"pipeline_profile_id": new_id}, new_id)
+
+
+def _contract_id_holder(profile: dict[str, Any], entity_id: str) -> Optional[str]:
+    """What holds an id among the contract ids of a profile: a fee, a
+    settlement demand or the `penalty_fee_id` of a non-payment step."""
+    if any(fee.get("fee_id") == entity_id for _seq, fee in d.iter_fees(profile)):
+        return "fee"
+    if any(demand.get("settlement_demand_id") == entity_id for _seq, demand in d.iter_demands(profile)):
+        return "settlement demand"
+    if entity_id in refs.contract_ids(profile):
+        return "penalty_fee_id"
+    return None
+
+
+def _intent_id_holder(doc: dict[str, Any], entity_id: str) -> Optional[tuple[str, Any]]:
+    """Where an id is known as an intent: `(field, pipeline_profile_id)` of the
+    first profile that declares it as an `intent_id`, else of the first whose
+    destination relabels into it as an `outgoing_intent_id`."""
+    intents = [(profile, intent) for profile in d.profiles(doc) if isinstance(profile, dict)
+               for intent in d.profile_list(profile, "transaction_intents") if isinstance(intent, dict)]
+    for profile, intent in intents:
+        if intent.get("intent_id") == entity_id:
+            return "intent_id", profile.get("pipeline_profile_id")
+    for profile, intent in intents:
+        if entity_id in refs.intent_trigger_ids(intent):
+            return "outgoing_intent_id", profile.get("pipeline_profile_id")
+    return None
 
 
 def _require_unused_contract_id(doc: dict[str, Any], profile: dict[str, Any], kind: str, new_id: str) -> None:
@@ -161,19 +205,28 @@ def _require_unused_contract_id(doc: dict[str, Any], profile: dict[str, Any], ki
     share the ids a trigger may name; the loader keeps them distinct. A
     trigger names an intent id the same way, in any profile, so an id an
     intent entry declares or forwards is taken too: a fee or a demand of that
-    id would make every trigger on it read two ways."""
-    if new_id in refs.contract_ids(profile):
-        error = d.in_use(kind, new_id)
-        error.details["pipeline_profile_id"] = profile.get("pipeline_profile_id")
-        error.details["codes"] = ["E_NON_PAYMENT_PENALTY_ID_INVALID"]
-        raise error
-    if refs.intent_id_known(doc, new_id):
-        raise OperationError(
-            "id_in_use",
-            f"{kind} id '{new_id}' is an intent id of the document (an intent_id or an "
-            "outgoing_intent_id of a profile); a trigger on it names the intent",
-            details={"kind": kind, "id": new_id, "taken_by": "intent",
-                     "pipeline_profile_id": profile.get("pipeline_profile_id")})
+    id would make every trigger on it read two ways.
+
+    The refusal has the details `add_fee` and `add_settlement_demand` give for
+    a taken id: `used_by` names what holds it, `used_in_profile` the profile
+    of the intent that does."""
+    profile_id = profile.get("pipeline_profile_id")
+    held_by = _contract_id_holder(profile, new_id)
+    if held_by is not None:
+        raise _taken(
+            kind, new_id,
+            f"{kind} id '{new_id}' is already a {held_by} of profile '{profile_id}'",
+            codes=("E_NON_PAYMENT_PENALTY_ID_INVALID",) if held_by == "penalty_fee_id" else (),
+            pipeline_profile_id=profile_id, used_by=held_by)
+    intent = _intent_id_holder(doc, new_id)
+    if intent is not None:
+        field_name, holder_id = intent
+        raise _taken(
+            kind, new_id,
+            f"{kind} id '{new_id}' is already an {field_name} of profile '{holder_id}'; a "
+            "trigger names a fee, a settlement demand or an intent by id alone, so one id is "
+            "not both",
+            pipeline_profile_id=profile_id, used_by=field_name, used_in_profile=holder_id)
 
 
 def _note_triggers_left_alone(ctx: OpContext, op: str, entity: refs.Entity, noun: str) -> None:
@@ -276,7 +329,7 @@ def rename_ledger(ctx: OpContext, args: dict[str, Any]) -> None:
     new_ref = args["new_ledger_ref"]
     _require_change("rename_ledger", entity.own_id, new_ref, "new_ledger_ref")
     if any(isinstance(row, dict) and row.get("ledger_ref") == new_ref for row in entity.container):
-        raise d.in_use("ledger", new_ref)
+        raise _taken("ledger", new_ref, pipeline_profile_id=entity.key["pipeline_profile_id"])
     _rewrite(ctx, entity, {**entity.key, "ledger_ref": new_ref}, new_ref)
 
 
@@ -302,5 +355,5 @@ def rename_container(ctx: OpContext, args: dict[str, Any]) -> None:
     new_ref = args["new_container_ref"]
     _require_change("rename_container", entity.own_id, new_ref, "new_container_ref")
     if any(isinstance(row, dict) and row.get("container_ref") == new_ref for row in entity.container):
-        raise d.in_use("container", new_ref)
+        raise _taken("container", new_ref, pipeline_profile_id=entity.key["pipeline_profile_id"])
     _rewrite(ctx, entity, {**entity.key, "container_ref": new_ref}, new_ref)

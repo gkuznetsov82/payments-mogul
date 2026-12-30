@@ -15,7 +15,7 @@
 
 import { describe, expect, it } from "vitest";
 
-import { layoutGraph, placeAmongAnchored, type Flavor } from "../lib/layout";
+import { layoutGraph, placeAmongAnchored, prunePositions, type Flavor } from "../lib/layout";
 import type { AnalyzeEdge, AnalyzeNode, EdgeKind, NodeKind } from "../lib/types";
 
 const NODE_WIDTH = 220;
@@ -107,7 +107,9 @@ const REVISIONS: { nodes: AnalyzeNode[]; edges: AnalyzeEdge[] }[] = [
 ];
 
 /** What App.tsx does on every revision: lay out with the cache as hints, then
- *  cache the position of every node the cache does not hold yet. */
+ *  cache where every node is shown. A node the author dragged is shown at its
+ *  pin and keeps what the cache held for it. (App.tsx also drops the cached
+ *  positions of the nodes that left the document first: `prune` below.) */
 function layOutAndCache(
   revision: { nodes: AnalyzeNode[]; edges: AnalyzeEdge[] },
   cache: Cache,
@@ -122,7 +124,7 @@ function layOutAndCache(
   const shown: Cache = {};
   for (const n of laid.nodes) {
     shown[n.id] = n.position;
-    if (!cache[n.id]) cache[n.id] = n.position;
+    if (!cache[n.id] || !overrides[n.id]) cache[n.id] = n.position;
   }
   return shown;
 }
@@ -244,7 +246,7 @@ describe("graph-nodes-stack-after-confirm: layout of a revision that adds nodes"
       const shown: Cache = {};
       for (const n of laid.nodes) {
         shown[n.id] = n.position;
-        if (!cache[n.id]) cache[n.id] = n.position;
+        cache[n.id] = n.position;
       }
       return shown;
     };
@@ -307,5 +309,170 @@ describe("placeAmongAnchored", () => {
       overrides: { a: { x: -900, y: -900 } },
     });
     expect(placed.a).toEqual({ x: -900, y: -900 });
+  });
+});
+
+/* Re-check finding: graph nodes stack when an id comes back.
+ *
+ * kit_custodian_bank is confirmed and undone, kit_funding_rail is confirmed,
+ * then kit_custodian_bank is confirmed again with the same ids. The bank's
+ * nodes left the graph and came back; meanwhile the rail's nodes were laid out
+ * on the spots the bank's nodes had. A position kept for a node that left is
+ * no longer that node's place.
+ */
+describe("graph nodes stack when an id comes back", () => {
+  const RAIL_ONLY = {
+    nodes: [RAIL_PROFILE, RAIL_V, RAIL_P].map(node),
+    edges: [...owns(RAIL_V, RAIL_P, RAIL_PROFILE), ...ownRoles(RAIL_V, RAIL_P)],
+  };
+  const BLANK = { nodes: [] as AnalyzeNode[], edges: [] as AnalyzeEdge[] };
+
+  /** What App.tsx does before a layout: a node that is no longer in the
+   *  document loses its kept position. */
+  const prune = (cache: Cache, revision: { nodes: AnalyzeNode[] }) => {
+    const kept = prunePositions(cache, new Set(revision.nodes.map((n) => n.id)));
+    for (const id of Object.keys(cache)) if (!(id in kept)) delete cache[id];
+  };
+
+  it("a kept position that another node has taken is not used: no node is drawn on another", () => {
+    // The layout alone, with the stale positions still handed to it.
+    const cache: Cache = {};
+    layOutAndCache(REVISIONS[0], cache); // bank
+    layOutAndCache(BLANK, cache); // undo
+    const rail = layOutAndCache(RAIL_ONLY, cache); // rail, on a graph with no kept node
+    expect(Object.keys(rail)).toHaveLength(3);
+    const shown = layOutAndCache(REVISIONS[1], cache); // bank again, the same ids
+    expect(Object.keys(shown)).toHaveLength(6);
+    expect(overlaps(shown)).toEqual([]);
+  });
+
+  it("with the positions of the nodes that left dropped, the nodes that stayed do not move", () => {
+    const cache: Cache = {};
+    for (const revision of [REVISIONS[0], BLANK, RAIL_ONLY]) {
+      prune(cache, revision);
+      layOutAndCache(revision, cache);
+    }
+    const rail = { ...cache };
+    expect(Object.keys(rail).sort()).toEqual([...RAIL_NODES].sort());
+    prune(cache, REVISIONS[1]);
+    const shown = layOutAndCache(REVISIONS[1], cache);
+    for (const id of RAIL_NODES) expect(shown[id]).toEqual(rail[id]);
+    expect(overlaps(shown)).toEqual([]);
+  });
+
+  it("undo then redo of the last kit still shows its nodes where they were", () => {
+    const cache: Cache = {};
+    for (const revision of REVISIONS) {
+      prune(cache, revision);
+      layOutAndCache(revision, cache);
+    }
+    const before = { ...cache };
+    prune(cache, REVISIONS[1]); // undo
+    layOutAndCache(REVISIONS[1], cache);
+    expect(Object.keys(cache).sort()).toEqual(REVISIONS[1].nodes.map((n) => n.id).sort());
+    prune(cache, REVISIONS[2]); // redo
+    expect(layOutAndCache(REVISIONS[2], cache)).toEqual(before);
+  });
+});
+
+describe("a node moved off a kept position stays where it was put", () => {
+  it("the next layout shows it on the same spot, and the cache holds that spot", () => {
+    const cache: Cache = {};
+    layOutAndCache(REVISIONS[0], cache);
+    // The bank's vendor is kept on the spot of the bank's product.
+    cache[BANK_V] = { ...cache[BANK_P] };
+    const first = layOutAndCache(REVISIONS[0], cache);
+    expect(overlaps(first)).toEqual([]);
+    expect(cache).toEqual(first);
+    expect(layOutAndCache(REVISIONS[0], cache)).toEqual(first);
+  });
+});
+
+describe("prunePositions", () => {
+  const positions: Cache = { a: { x: 0, y: 0 }, b: { x: 300, y: 0 } };
+
+  it("keeps the positions of the ids that are present and drops the rest", () => {
+    expect(prunePositions(positions, new Set(["b", "c"]))).toEqual({ b: { x: 300, y: 0 } });
+  });
+
+  it("returns the same object when nothing left, so a state holding it does not change", () => {
+    expect(prunePositions(positions, new Set(["a", "b", "c"]))).toBe(positions);
+  });
+});
+
+describe("placeAmongAnchored: kept positions that collide", () => {
+  const computed: Cache = {
+    a: { x: 0, y: 0 },
+    b: { x: 276, y: 0 },
+    c: { x: 552, y: 0 },
+  };
+  const nodes = ["a", "b", "c"].map((id) => ({ id }));
+
+  it("two kept positions on one spot: the first keeps it, the other is placed as a new node", () => {
+    const spot = { x: 40, y: 40 };
+    const placed = placeAmongAnchored(nodes, [], computed, {
+      hintPositions: { a: spot, b: spot },
+    });
+    expect(placed.a).toEqual(spot);
+    expect(placed.b).not.toEqual(spot);
+    expect(overlaps(placed)).toEqual([]);
+  });
+
+  it("kept positions that cover each other in part are a collision too", () => {
+    const placed = placeAmongAnchored(nodes, [], computed, {
+      hintPositions: {
+        a: { x: 0, y: 0 },
+        b: { x: NODE_WIDTH - 1, y: NODE_HEIGHT - 1 },
+        c: { x: 100, y: -(NODE_HEIGHT - 1) },
+      },
+    });
+    expect(placed.a).toEqual({ x: 0, y: 0 });
+    expect(overlaps(placed)).toEqual([]);
+  });
+
+  it("kept positions that only touch stay where they are", () => {
+    const hints: Cache = {
+      a: { x: 0, y: 0 },
+      b: { x: NODE_WIDTH, y: 0 },
+      c: { x: 0, y: NODE_HEIGHT },
+    };
+    expect(placeAmongAnchored(nodes, [], computed, { hintPositions: hints })).toEqual(hints);
+  });
+
+  it("a node the author dragged keeps its place; the kept position it covers is given up", () => {
+    const pin = { x: 10, y: 10 };
+    const placed = placeAmongAnchored(nodes, [], computed, {
+      // `a` is first in node order, and still gives way to the pinned `c`.
+      hintPositions: { a: { x: 0, y: 0 }, b: { x: 400, y: 0 }, c: { x: 800, y: 0 } },
+      overrides: { c: pin },
+    });
+    expect(placed.c).toEqual(pin);
+    expect(placed.b).toEqual({ x: 400, y: 0 });
+    expect(placed.a).not.toEqual({ x: 0, y: 0 });
+    expect(overlaps(placed)).toEqual([]);
+  });
+
+  it("a node placed anew for a collision moves with the kept node it is linked to", () => {
+    // `a` and `b` are kept 1000 to the right of where this layout computes
+    // them; `c` was kept on the spot of `a`.
+    const placed = placeAmongAnchored(nodes, [{ source: "b", target: "c" }], computed, {
+      hintPositions: { a: { x: 1000, y: 0 }, b: { x: 1276, y: 0 }, c: { x: 1000, y: 0 } },
+    });
+    expect(placed.c).toEqual({ x: 1552, y: 0 });
+  });
+
+  it("no layout of colliding kept positions draws a node on another", () => {
+    // Every node of the third revision kept on one of two spots.
+    const ids = REVISIONS[2].nodes.map((n) => n.id);
+    const hints: Cache = Object.fromEntries(
+      ids.map((id, i) => [id, i % 2 === 0 ? { x: 0, y: 0 } : { x: 100, y: 30 }]),
+    );
+    const laid = layoutGraph(REVISIONS[2].nodes, REVISIONS[2].edges, {
+      flavor: "topology",
+      hintPositions: hints,
+    });
+    const shown: Cache = Object.fromEntries(laid.nodes.map((n) => [n.id, n.position]));
+    expect(Object.keys(shown)).toHaveLength(ids.length);
+    expect(overlaps(shown)).toEqual([]);
   });
 });

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import http.client
 import http.server
 import io
 import json
@@ -1469,10 +1470,239 @@ def test_mcp_with_ui_shutdown_drops_dirty_draft(tmp_path: Path, in_flight: bool,
     host.assert_stdout_is_only_mcp()
 
 
+_SIGNAL_BEFORE_THE_HOLD = """
+import os, signal, sys
+from engine.world_builder.mcp import __main__ as mcp_main
+from engine.world_builder.mcp import server as mcp_server
+
+def call(mcp, name, arguments):
+    message = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}}
+    return mcp.handle_message(message)["result"]["structuredContent"]
+
+def serve(mcp, reader, writer):
+    # A host that leaves a dirty draft and disconnects at once.
+    opened = call(mcp, "open_session", {"template": "blank_v3"})
+    preview = call(mcp, "preview_operations", {
+        "session_id": opened["session_id"], "operations": [{"op": "set_scenario", "args": {"seed": 41}}]})
+    applied = call(mcp, "apply_preview", {
+        "session_id": opened["session_id"], "preview_id": preview["preview_id"], "confirm": True})
+    assert applied["dirty"] is True
+
+hold_signals = mcp_main._hold_signals
+calls = []
+
+def signal_arrives_first():
+    # The signal of a host that closes stdin and terminates at once: it is
+    # delivered when shutdown has begun and the signals are not held yet.
+    calls.append(1)
+    if len(calls) == 1:
+        os.kill(os.getpid(), getattr(signal, sys.argv[1]))
+    return hold_signals()
+
+mcp_server.serve = serve
+mcp_main._hold_signals = signal_arrives_first
+raise SystemExit(mcp_main.main([]))
+"""
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX signals")
+@pytest.mark.parametrize("signal_name", ["SIGTERM", "SIGINT"])
+def test_mcp_a_signal_that_arrives_as_shutdown_begins_does_not_skip_the_autosave(
+        tmp_path: Path, signal_name: str) -> None:
+    """A host that closes stdin and terminates at once. The signal can arrive
+    after the read loop has ended and before shutdown holds the signals; the
+    exit it raises there must not skip the autosave."""
+    if signal_name == "SIGINT" and _sigint_is_ignored():
+        pytest.skip("SIGINT is ignored in this process and in the children it starts")
+    env = dict(os.environ)
+    env[drafts_store.DRAFTS_DIR_ENV] = str(tmp_path / "drafts")
+    done = subprocess.run([sys.executable, "-c", _SIGNAL_BEFORE_THE_HOLD, signal_name],
+                          cwd=str(REPO), env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
+    stderr = done.stderr.decode("utf-8", errors="replace")
+    assert done.returncode == 0, stderr
+    assert done.stdout == b""
+    drafts = sorted((tmp_path / "drafts").glob("*.draft.json"))
+    assert len(drafts) == 1, (stderr, [d.name for d in drafts])
+    record = json.loads(drafts[0].read_text(encoding="utf-8"))
+    assert record["autosave"] is True
+    assert yaml.safe_load(record["yaml_text"])["scenario"]["seed"] == 41
+    assert stderr.count("written as autosave draft") == 1, stderr
+    assert "Traceback" not in stderr
+
+
+def _apply_seeds(port: int, session_id: str, sent: list[int], acknowledged: list[int],
+                 stop: threading.Event) -> None:
+    """A browser that keeps changing the draft: preview and apply
+    `set_scenario` with a rising seed over one keep-alive connection, until
+    the editor UI stops answering. `sent` holds every seed whose apply was
+    sent, `acknowledged` every seed whose apply was answered with 200."""
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=20)
+
+    def post(path: str, body: dict[str, Any]) -> tuple[int, Any]:
+        connection.request("POST", path, body=json.dumps(body).encode("utf-8"),
+                           headers={"Content-Type": "application/json"})
+        response = connection.getresponse()
+        return response.status, json.loads(response.read().decode("utf-8"))
+
+    seed = 100
+    try:
+        while not stop.is_set():
+            seed += 1
+            status, preview = post(f"/session/{session_id}/preview", {
+                "operations": [{"op": "set_scenario", "args": {"seed": seed}}]})
+            if status != 200:
+                return
+            sent.append(seed)
+            status, applied = post(f"/session/{session_id}/apply", {"preview_id": preview["preview_id"]})
+            if status != 200 or applied.get("revision") is None:
+                return
+            acknowledged.append(seed)
+    except (OSError, http.client.HTTPException, ValueError):
+        return  # the UI went away under the request: nothing was acknowledged
+    finally:
+        connection.close()
+
+
+@pytest.mark.parametrize("in_flight", [False, True])
+def test_mcp_with_ui_shutdown_keeps_every_acknowledged_change(tmp_path: Path, in_flight: bool) -> None:
+    """The `--with-ui` shutdown race. The browser applies changes while the
+    host disconnects. After the process has exited, the one autosave draft
+    of the session holds every change the UI acknowledged with 200: the UI
+    answers no apply after the draft is written. With a request in flight
+    that never answers, the process still exits and says so."""
+    for round_no, delay in enumerate((0.6, 0.45, 0.75)):
+        round_dir = tmp_path / f"round{round_no}"
+        round_dir.mkdir()
+        port = _free_port()
+        host = RawHost(round_dir, "--with-ui", "--port", str(port))
+        stuck: list[socket.socket] = []
+        stop = threading.Event()
+        try:
+            host.initialize()
+            base = f"http://127.0.0.1:{port}"
+            session_id = _http("POST", f"{base}/session/open", {"template": "blank_v3"})["session_id"]
+            if in_flight:
+                stuck = _request_in_flight(port, session_id)
+            sent: list[int] = []
+            acknowledged: list[int] = []
+            browser = threading.Thread(
+                target=_apply_seeds, args=(port, session_id, sent, acknowledged, stop), daemon=True)
+            browser.start()
+            deadline = time.monotonic() + 60
+            while len(acknowledged) < 3:  # the browser is at work
+                assert browser.is_alive() and time.monotonic() < deadline, (sent, acknowledged)
+                time.sleep(0.01)
+            time.sleep(delay)
+
+            started = time.monotonic()
+            code = host.close()
+            elapsed = time.monotonic() - started
+            browser.join(timeout=30)
+            assert not browser.is_alive(), "the editor UI still answers after the process exited"
+            stderr = host.stderr_text()
+            assert code == 0, stderr
+            assert elapsed < 15, elapsed
+
+            drafts = sorted(host.drafts_dir.glob("*.draft.json"))
+            assert len(drafts) == 1, [d.name for d in drafts]
+            record = json.loads(drafts[0].read_text(encoding="utf-8"))
+            assert record["autosave"] is True
+            saved_seed = yaml.safe_load(record["yaml_text"])["scenario"]["seed"]
+            # Every acknowledged apply is in the draft. An apply that was sent
+            # and never answered may be in it or not.
+            assert acknowledged[-1] <= saved_seed <= sent[-1], (
+                f"round {round_no}: the last acknowledged apply set seed {acknowledged[-1]}, "
+                f"the autosave draft holds seed {saved_seed}")
+            assert stderr.count("written as autosave draft") == 1, stderr
+            assert ("still had a request in flight" in stderr) is in_flight, stderr
+            assert "Traceback" not in stderr
+        finally:
+            stop.set()
+            for held in stuck:
+                held.close()
+            host.kill()
+        host.assert_stdout_is_only_mcp()
+
+
+def test_with_ui_a_last_job_is_the_last_thing_the_ui_thread_does(drafts_dir: Path) -> None:
+    """`EditorUiThread.run(..., last=True)`: the job runs on the UI thread,
+    once, and the UI answers no request after it, so nothing is acknowledged
+    that the job did not see."""
+    ui = EditorUiThread(_free_port())
+    try:
+        assert ui.start() is True
+        assert _http("GET", f"{ui.url}health")
+        ran: list[str] = []
+        assert ui.run(lambda: ran.append(threading.current_thread().name) or "saved",
+                      patience=30.0, last=True) == "saved"
+        assert ran == ["world-builder-ui"]
+        assert ui._thread is not None and ui._thread.is_alive()
+
+        # A request sent now is never answered.
+        answered: list[Any] = []
+
+        def ask() -> None:
+            try:
+                answered.append(_http("GET", f"{ui.url}health"))
+            except Exception as exc:  # noqa: BLE001 - the UI goes away under this request
+                answered.append(exc)
+
+        late = threading.Thread(target=ask, daemon=True)
+        late.start()
+        late.join(timeout=1.5)
+        assert late.is_alive() and answered == []
+        # A later job does not wait for the UI thread: it runs here.
+        assert ui.run(lambda: threading.current_thread().name) == threading.current_thread().name
+        assert ui.stop(timeout=0.3) is False
+    finally:
+        ui._parked.set()  # the test process goes on: let the thread end
+        ui.stop()
+    assert ui._thread is not None and not ui._thread.is_alive()
+
+    # A last job the busy UI thread did not take within the patience is
+    # withdrawn: it runs on the calling thread, once. When the UI thread is
+    # free again it still answers nothing more.
+    ui = EditorUiThread(_free_port())
+    try:
+        assert ui.start() is True
+        release = threading.Event()
+        assert ui._loop is not None
+        ui._loop.call_soon_threadsafe(lambda: release.wait(20))
+        ran = []
+        assert ui.run(lambda: ran.append(threading.current_thread().name) or "saved",
+                      patience=0.3, last=True) == "saved"
+        assert ran == [threading.current_thread().name]
+        release.set()
+        answered = []
+        late = threading.Thread(target=ask, daemon=True)
+        late.start()
+        late.join(timeout=1.5)
+        assert late.is_alive() and answered == []
+        assert ran == [threading.current_thread().name]
+        assert ui._retired is True
+    finally:
+        ui._parked.set()
+        ui.stop()
+    assert ui._thread is not None and not ui._thread.is_alive()
+
+
+def _dirty_session_in_process(server: McpServer, seed: int) -> str:
+    opened = _rpc(server, "tools/call", {"name": "open_session", "arguments": {"template": "blank_v3"}})
+    session_id = opened["result"]["structuredContent"]["session_id"]
+    preview = _rpc(server, "tools/call", {"name": "preview_operations", "arguments": {
+        "session_id": session_id, "operations": [{"op": "set_scenario", "args": {"seed": seed}}]}})
+    applied = _rpc(server, "tools/call", {"name": "apply_preview", "arguments": {
+        "session_id": session_id, "preview_id": preview["result"]["structuredContent"]["preview_id"],
+        "confirm": True}})
+    assert applied["result"]["structuredContent"]["dirty"] is True
+    return session_id
+
+
 def test_mcp_shutdown_autosaves_once_on_the_ui_thread_or_here(drafts_dir: Path) -> None:
-    """Finding mcp-with-ui-shutdown-drops-dirty-draft, in-process. The
-    shutdown autosave runs like an MCP request on the UI thread; when that
-    thread is busy it runs on the calling thread instead; either way once."""
+    """Finding mcp-with-ui-shutdown-drops-dirty-draft and the shutdown race,
+    in-process. `_shutdown` first stops the editor UI and then writes the
+    autosave drafts, once: on the calling thread when the UI thread has
+    ended; as the last thing the UI thread does when it has not."""
     main_thread = threading.current_thread().name
     ui = EditorUiThread(_free_port())
     try:
@@ -1494,33 +1724,68 @@ def test_mcp_shutdown_autosaves_once_on_the_ui_thread_or_here(drafts_dir: Path) 
         assert ui.run(lambda: "after", patience=30.0) == "after"
         assert ran == [main_thread]
 
-        # `_shutdown` with the UI serving: one autosave draft per dirty session.
+        # `_shutdown` with the UI serving and nothing in flight: the UI is
+        # stopped first, and the one autosave draft per dirty session is
+        # written when its thread has ended.
         store = SessionStore()
         tool_host = ToolHost(store)
         tool_host.run_serialized = ui.run
-        server = McpServer(tool_host)
-        opened = _rpc(server, "tools/call", {"name": "open_session", "arguments": {"template": "blank_v3"}})
-        session_id = opened["result"]["structuredContent"]["session_id"]
-        preview = _rpc(server, "tools/call", {"name": "preview_operations", "arguments": {
-            "session_id": session_id, "operations": [{"op": "set_scenario", "args": {"seed": 77}}]}})
-        applied = _rpc(server, "tools/call", {"name": "apply_preview", "arguments": {
-            "session_id": session_id, "preview_id": preview["result"]["structuredContent"]["preview_id"],
-            "confirm": True}})
-        assert applied["result"]["structuredContent"]["dirty"] is True
+        _dirty_session_in_process(McpServer(tool_host), seed=77)
 
-        threads: list[str] = []
+        calls: list[tuple[str, bool]] = []
         autosave = store.autosave_dirty
-        store.autosave_dirty = lambda: threads.append(threading.current_thread().name) or autosave()  # type: ignore[method-assign]
+
+        def recorded() -> list[dict[str, Any]]:
+            assert ui._thread is not None
+            calls.append((threading.current_thread().name, ui._thread.is_alive()))
+            return autosave()
+
+        store.autosave_dirty = recorded  # type: ignore[method-assign]
         handlers = (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT))
         mcp_main._shutdown(tool_host, ui)
-        assert threads == ["world-builder-ui"]
+        assert calls == [(main_thread, False)]
         assert (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT)) == handlers
         assert ui._thread is not None and not ui._thread.is_alive()
         (draft_file,) = list(drafts_dir.glob("*.draft.json"))
         record = json.loads(draft_file.read_text(encoding="utf-8"))
         assert record["autosave"] is True
         assert yaml.safe_load(record["yaml_text"])["scenario"]["seed"] == 77
+        draft_file.unlink()
     finally:
+        ui.stop()
+
+    # `_shutdown` with a UI that does not stop within its wait (a request in
+    # flight): the one autosave is the last thing the UI thread does.
+    ui = EditorUiThread(_free_port())
+    try:
+        assert ui.start() is True
+        store = SessionStore()
+        tool_host = ToolHost(store)
+        tool_host.run_serialized = ui.run
+        _dirty_session_in_process(McpServer(tool_host), seed=78)
+
+        events: list[str] = []
+        autosave = store.autosave_dirty
+        store.autosave_dirty = lambda: events.append(  # type: ignore[method-assign]
+            f"autosave on {threading.current_thread().name}") or autosave()
+        real_stop = ui.stop
+        ui.stop = lambda timeout=5.0: events.append("stop") or False  # type: ignore[method-assign]
+        handlers = (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT))
+        started = time.monotonic()
+        try:
+            mcp_main._shutdown(tool_host, ui)
+        finally:
+            ui.stop = real_stop  # type: ignore[method-assign]
+        assert time.monotonic() - started < 10
+        assert events == ["stop", "autosave on world-builder-ui"]
+        assert (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT)) == handlers
+        assert ui._retired is True and ui._thread is not None and ui._thread.is_alive()
+        (draft_file,) = list(drafts_dir.glob("*.draft.json"))
+        record = json.loads(draft_file.read_text(encoding="utf-8"))
+        assert record["autosave"] is True
+        assert yaml.safe_load(record["yaml_text"])["scenario"]["seed"] == 78
+    finally:
+        ui._parked.set()  # the test process goes on: let the thread end
         ui.stop()
 
 

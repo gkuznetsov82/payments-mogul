@@ -88,12 +88,29 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except KeyboardInterrupt:
         pass
     finally:
+        # A signal can arrive right here, after the read loop has ended (a
+        # host that closes stdin and terminates at once). What it raises must
+        # not skip the shutdown, so the signals are held before it starts,
+        # however many arrive meanwhile. They stay held: the process leaves.
+        while True:
+            try:
+                _hold_signals()
+                break
+            except (SystemExit, KeyboardInterrupt):
+                continue
         _shutdown(host, ui)
     return 0
 
 
-#: Seconds the shutdown autosave waits for a busy editor UI thread before it
-#: runs on the main thread instead.
+#: Seconds shutdown waits for the editor UI to stop: to close its port and
+#: answer the requests it has. A UI with nothing in flight stops in a few
+#: tenths of a second. The wait is short because nothing is on disk until it
+#: is over, and a host that closed stdin terminates and then kills a server
+#: that stays (the MCP SDK hosts wait two seconds for each).
+UI_STOP_GRACE_S = 1.0
+
+#: Seconds the shutdown autosave then waits for an editor UI thread that has
+#: not stopped to take it, before it runs on the main thread instead.
 AUTOSAVE_PATIENCE_S = 1.0
 
 
@@ -130,34 +147,44 @@ def _shutdown(host: "ToolHost", ui: "Optional[EditorUiThread]") -> None:  # noqa
 
     This is the only place of the MCP process that writes them (the editor UI
     thread runs the app without its shutdown hook), so a draft is written
-    once. It is done first, before the UI is asked to stop: uvicorn waits for
-    a request in flight, and the process does not wait for uvicorn. While the
-    UI serves, the autosave runs on its thread like any MCP request, between
-    two browser requests; when that thread does not take it within
-    `AUTOSAVE_PATIENCE_S`, it runs here."""
+    once. It is written after the editor UI has answered its last request, so
+    it holds every change a browser was told was applied:
+
+    - the UI is asked to stop first; it closes its port and answers what it
+      has. Once its thread has ended, the drafts are written here;
+    - a request in flight keeps uvicorn from stopping, and the process does
+      not wait for it beyond `UI_STOP_GRACE_S`. The autosave then runs on the
+      UI thread, between two requests like any MCP request, as the last thing
+      that thread does: it answers nothing afterwards. When that thread does
+      not take it within `AUTOSAVE_PATIENCE_S`, it runs here.
+
+    SIGTERM and SIGINT are ignored meanwhile (a host that closes stdin and
+    then terminates), for about two seconds at the longest. `main` holds
+    them before it calls this function, so that none arrives in between."""
     log = logging.getLogger("payments_mogul.world_builder.mcp")
     release = _hold_signals()
     try:
+        serving = ui if ui is not None and ui.started else None
+        stopped = serving is None
+        if serving is not None:
+            try:
+                stopped = serving.stop(timeout=UI_STOP_GRACE_S)
+            except Exception:  # noqa: BLE001 - shutdown must not raise
+                log.exception("stopping the editor UI failed")
         try:
-            if ui is not None and ui.started:
-                saved = ui.run(host.store.autosave_dirty, patience=AUTOSAVE_PATIENCE_S)
-            else:
+            if serving is None or stopped:
                 saved = host.store.autosave_dirty()
+            else:
+                saved = serving.run(host.store.autosave_dirty, patience=AUTOSAVE_PATIENCE_S, last=True)
             for entry in saved:
                 log.warning("unsaved draft of session %s written as autosave draft %s",
                             entry.get("session_id"), entry.get("path"))
         except Exception:  # noqa: BLE001 - shutdown must not raise
             log.exception("autosave on shutdown failed")
+        if not stopped:
+            log.warning("the editor UI still had a request in flight when the process closed")
     finally:
         release()
-    if ui is not None and ui.started:
-        try:
-            if not ui.stop():
-                log.warning("the editor UI still had a request in flight when the process closed")
-        except KeyboardInterrupt:
-            pass  # a second Ctrl-C while waiting for the UI: the drafts are written, just leave
-        except Exception:  # noqa: BLE001 - shutdown must not raise
-            log.exception("stopping the editor UI failed")
 
 
 if __name__ == "__main__":

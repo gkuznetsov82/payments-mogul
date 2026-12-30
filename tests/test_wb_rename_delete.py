@@ -423,17 +423,112 @@ def test_rename_fee_intent_id_collision_is_refused(any_doc):
     for taken in ("Purchase-Clearing-Scheme",      # an intent_id of the same profile
                   "Purchase-Clearing-Issuer",      # an outgoing_intent_id of another profile
                   "Onboard"):                      # an intent_id of another profile
-        error = refused(doc, "rename_fee", **scheme, fee_id="fee_scheme_access", new_fee_id=taken)
-        assert error.reason == "id_in_use" and error.details["taken_by"] == "intent", taken
-        error = refused(doc, "rename_demand", **scheme, settlement_demand_id="sd_scheme_purchase_clearing",
-                        new_settlement_demand_id=taken)
-        assert error.reason == "id_in_use" and error.details["taken_by"] == "intent", taken
+        for error in (
+            refused(doc, "rename_fee", **scheme, fee_id="fee_scheme_access", new_fee_id=taken),
+            refused(doc, "rename_demand", **scheme, settlement_demand_id="sd_scheme_purchase_clearing",
+                    new_settlement_demand_id=taken),
+        ):
+            assert error.reason == "id_in_use", taken
+            # The same keys the add side gives: which field holds the id, and in which profile.
+            assert "taken_by" not in error.details, error.details
+            assert error.details["pipeline_profile_id"] == "scheme_access_pipeline"
+            holder = d.require_profile(doc, error.details["used_in_profile"])
+            held = {"intent_id": [], "outgoing_intent_id": []}
+            for intent in holder["transaction_intents"]:
+                held["intent_id"].append(intent["intent_id"])
+                held["outgoing_intent_id"] += [
+                    leg.get("outgoing_intent_id") for leg in intent.get("destinations") or []]
+            assert taken in held[error.details["used_by"]], (taken, error.details)
+            assert f"profile '{error.details['used_in_profile']}'" in error.message, error.message
     # An id only a destination forwards is known to a trigger the same way.
     doc = copy.deepcopy(doc)
     intent = d.require_profile(doc, "scheme_access_pipeline")["transaction_intents"][0]
     intent["destinations"][0]["outgoing_intent_id"] = "Only-Forwarded"
     assert refused(doc, "rename_fee", **scheme, fee_id="fee_scheme_access",
                    new_fee_id="Only-Forwarded").reason == "id_in_use"
+
+
+# One refusal, one shape: an id that is taken is refused by the operation that
+# adds an entity and by the rename onto that id with the same details.
+_ADD_FEE = {
+    "pipeline_profile_id": "scheme_access_pipeline", "sequence_id": "scheme_fee_sequence",
+    "trigger_ids": ["Purchase-Clearing-Scheme"], "beneficiary_role": "self_agent",
+    "beneficiary_product_role": "self_product", "payer_role": "ctx.instrument",
+    "settlement_value_date_policy": "same_day", "amount_percentage": 0.1,
+}
+_ADD_DEMAND = {
+    "pipeline_profile_id": "scheme_access_pipeline", "sequence_id": "scheme_settlement_demand_sequence",
+    "trigger_ids": ["Purchase-Clearing-Scheme"], "creditor_role": "self_agent",
+    "debtor_role": "ctx.instrument", "invoice_issue_date_policy": "same_day",
+    "payment_due_date_policy": "same_day", "amount_percentage": 1.0,
+}
+_SCHEME = {"pipeline_profile_id": "scheme_access_pipeline"}
+_ISSUER = {"pipeline_profile_id": "prepaid_card_pipeline"}
+
+# (taken id, where the refusal says the id is held: used_by, and used_in_profile for an intent)
+_TAKEN_CONTRACT_IDS = [
+    ("fee_scheme_access_refund", "fee", None),
+    ("sd_scheme_refund_clearing", "settlement demand", None),
+    ("fee_scheme_missed_settlement", "penalty_fee_id", None),
+    ("Purchase-Clearing-Scheme", "intent_id", "scheme_access_pipeline"),
+    ("Onboard", "intent_id", "prepaid_card_pipeline"),
+    ("Only-Forwarded", "outgoing_intent_id", "acquiring_pipeline"),
+]
+
+
+def _with_an_id_only_forwarded(doc: dict[str, Any]) -> dict[str, Any]:
+    """A copy of `doc` where one destination of another profile relabels into
+    an id no profile declares as an intent."""
+    doc = copy.deepcopy(doc)
+    intent = d.require_profile(doc, "acquiring_pipeline")["transaction_intents"][0]
+    intent["destinations"][0]["outgoing_intent_id"] = "Only-Forwarded"
+    return doc
+
+
+@pytest.mark.parametrize("taken,used_by,used_in", _TAKEN_CONTRACT_IDS)
+def test_rename_onto_a_taken_contract_id_is_refused_as_the_add_is(default_doc, taken, used_by, used_in):
+    """Review round 2: `rename_fee` and `rename_demand` onto a taken id carry
+    the details `add_fee` and `add_settlement_demand` carry for that id
+    (`used_by`, and `used_in_profile` where an intent holds it), and the
+    message names the profile that holds the id."""
+    doc = _with_an_id_only_forwarded(default_doc)
+    pairs = (
+        (refused(doc, "add_fee", **_ADD_FEE, fee_id=taken),
+         refused(doc, "rename_fee", **_SCHEME, fee_id="fee_scheme_access", new_fee_id=taken)),
+        (refused(doc, "add_settlement_demand", **_ADD_DEMAND, settlement_demand_id=taken),
+         refused(doc, "rename_demand", **_SCHEME, settlement_demand_id="sd_scheme_purchase_clearing",
+                 new_settlement_demand_id=taken)),
+    )
+    for added, renamed in pairs:
+        assert added.reason == renamed.reason == "id_in_use"
+        assert added.details["used_by"] == used_by, added.details
+        assert renamed.details == added.details
+        assert renamed.details.get("used_in_profile") == used_in
+        holder = used_in or "scheme_access_pipeline"
+        assert f"profile '{holder}'" in renamed.message, renamed.message
+        if used_in is not None:
+            assert renamed.message == added.message
+
+
+@pytest.mark.parametrize("add,rename", [
+    (("create_profile", {"pipeline_profile_id": "acquiring_pipeline"}),
+     ("rename_profile", {**_SCHEME, "new_pipeline_profile_id": "acquiring_pipeline"})),
+    (("add_ledger", {**_ISSUER, "ledger_ref": "customer_funds", "path_pattern": "[X]"}),
+     ("rename_ledger", {**_ISSUER, "ledger_ref": "withdrawn_funds", "new_ledger_ref": "customer_funds"})),
+    (("add_container", {**_ISSUER, "container_ref": "customer_funds_cash_container", "path_pattern": "[X]"}),
+     ("rename_container", {**_ISSUER, "container_ref": "customer_funds_container",
+                           "new_container_ref": "customer_funds_cash_container"})),
+    (("create_product", {"vendor_id": "vendor_alpha", "product_id": "prod_prepaid_beta",
+                         "product_label": "Probe", "product_class": "GenericProduct"}),
+     ("rename_product", {"product_id": "prod_prepaid_alpha", "new_product_id": "prod_prepaid_beta"})),
+], ids=["profile", "ledger", "container", "product"])
+def test_rename_onto_a_taken_id_is_refused_as_the_add_is(default_doc, add, rename):
+    """Review round 2: every `id_in_use` a rename raises has the details and
+    the message of the operation that adds an entity of that kind."""
+    added, renamed = refused(default_doc, add[0], **add[1]), refused(default_doc, rename[0], **rename[1])
+    assert added.reason == renamed.reason == "id_in_use"
+    assert renamed.details == added.details
+    assert renamed.message == added.message
 
 
 def test_rename_fee_intent_id_collision_leaves_the_intents_triggers(default_doc):

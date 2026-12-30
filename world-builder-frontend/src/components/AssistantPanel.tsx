@@ -23,6 +23,11 @@
 //     the URL or the console. The base URL and the model are shown from the
 //     service's status and kept in component state only.
 //   - No response carries the key, so nothing this panel renders can show it.
+//   - The service masks the key where the model endpoint repeats it, unless
+//     the key is shorter than 8 characters: it treats that as a placeholder
+//     for an endpoint that needs no key. Its status says which case holds
+//     (`key_scrubbed`), and while it is false the panel says so in one line.
+//     An answer without the field is read as true.
 //
 // THE ASSISTANT NEVER APPLIES. An answer may carry previews the service
 // already made (origin `assistant`). The panel hands a preview body to
@@ -659,6 +664,12 @@ function AssistantSessionPanel({ sessionId, assistant, onProposal, onChanged }: 
             {disconnecting ? "Disconnecting…" : "Disconnect"}
           </button>
         </div>
+        {status.key_scrubbed === false && (
+          <p className="wb-asst-hint" data-testid="assistant-placeholder-key">
+            The key is shorter than 8 characters, so it is treated as a placeholder for an endpoint
+            that needs no key. It is not masked in replies.
+          </p>
+        )}
         <div
           className="wb-asst-conversation"
           role="log"

@@ -18,8 +18,12 @@ import { knownValuesByKey, exportFileName } from "../lib/editorFormat";
 import { captured } from "./editorHarness";
 
 /** A kit entry in the shape `OperationSpec.to_catalog` gives a kit (`kit`,
- *  `shape`, `authors`). Written here because no kit was registered in the
- *  service when the payloads were captured; the kit named is spec 97's. */
+ *  `shape`, `authors`). Written by hand: the catalog captured in
+ *  fixtures/editorPayloads.json lists no kit (`kits` is empty there), and
+ *  these tests read only the shape of an entry. The name, `shape` and
+ *  `authors` are those of the service's `kit_bank_pop`; the summary, the
+ *  arguments and the validation codes are cut down. The kits the service
+ *  registers are captured in fixtures/kitCatalog.json (KitMenu.test.tsx). */
 const KIT_ENTRY: CatalogEntry = {
   name: "kit_bank_pop",
   group: "kits",

@@ -10,6 +10,15 @@ Handoff 98 review findings covered here, by finding id:
   takes a `clear` list;
 - `empty-string-ids-accepted`: the shared `document.require_id`.
 
+Round 2 findings:
+
+- `fx-nested-unknown-keys`: `set_fx` refuses a key the fx config models do not
+  define, inside `local_file` and inside a Frankfurter source;
+- `sequence-rows-type-error`: the readers of `document.py` pass over a place
+  of another type, the fee and demand lists of a sequence included;
+- `remove-with-other-arguments`: `remove` is given alone, and `set_money`
+  does not remove the section under a custodian opening row.
+
 The ids used here are the ids of the shipped documents the tests load.
 """
 
@@ -30,6 +39,7 @@ from engine.world_builder.validation import validate_yaml_string
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_PATH = ROOT / "configs" / "prototype_v3_runtime_example.yaml"
 V0_PATH = ROOT / "configs" / "prototype_v0.yaml"
+V2_PATH = ROOT / "configs" / "prototype_v2_foundations_example.yaml"
 
 DOCUMENT_OPERATIONS = (
     "set_scenario", "set_simulation", "set_control_defaults", "set_money",
@@ -45,6 +55,11 @@ def default_doc() -> dict[str, Any]:
 @pytest.fixture()
 def v0_doc() -> dict[str, Any]:
     return d.parse_yaml(V0_PATH.read_text(encoding="utf-8"))
+
+
+@pytest.fixture()
+def v2_doc() -> dict[str, Any]:
+    return d.parse_yaml(V2_PATH.read_text(encoding="utf-8"))
 
 
 def op(name: str, **args: Any) -> dict[str, Any]:
@@ -338,3 +353,336 @@ def test_first_set_of_an_optional_section_names_what_it_needs(v0_doc):
     assert ctx.doc["currency_catalog"] == {
         "source_type": "local_file",
         "local_file": {"path": "configs/reference/currencies.yaml", "format": "yaml"}}
+
+
+# ---------------------------------------------------- fx-nested-unknown-keys
+
+
+def _object_schemas(schema: Any, path: str = "") -> list[tuple[str, dict[str, Any]]]:
+    """Every object schema with declared properties inside an argument schema."""
+    found: list[tuple[str, dict[str, Any]]] = []
+    if not isinstance(schema, dict):
+        return found
+    if schema.get("properties"):
+        found.append((path, schema))
+        for key, sub in schema["properties"].items():
+            found += _object_schemas(sub, f"{path}.{key}")
+    if "items" in schema:
+        found += _object_schemas(schema["items"], f"{path}[]")
+    for index, option in enumerate(schema.get("anyOf") or []):
+        found += _object_schemas(option, f"{path}|{index}")
+    return found
+
+
+def test_fx_nested_unknown_keys_every_document_object_schema_has_the_keys_of_its_model():
+    """A nested object of a document operation takes the fields of its config
+    model and no other key. The one free-form mapping declares no properties."""
+    from engine.config import models
+
+    closed = {}
+    for name in DOCUMENT_OPERATIONS:
+        for argument, schema in registry.get_spec(name).params.items():
+            for path, found in _object_schemas(schema, f"{name}.{argument}"):
+                assert found.get("additionalProperties") is False, path
+                closed[path] = sorted(found["properties"])
+    assert closed == {
+        "set_fx.local_file": sorted(models.FXLocalFileSource.model_fields),
+        "set_fx.frankfurter_sources[]": sorted(models.FrankfurterSourceConfig.model_fields),
+    }
+    provider_map = registry.get_spec("set_fx").params["frankfurter_sources"]["items"]["properties"][
+        "country_provider_map"]
+    assert provider_map["type"] == "object" and "properties" not in provider_map
+
+    # The flat operations take the fields of their models (the two the spec
+    # fixes, and the id of the only scenario, are not arguments).
+    flat = {
+        "set_scenario": (set(models.ScenarioConfig.model_fields) - {"id"}) | {"clear"},
+        "set_simulation": set(models.SimulationConfig.model_fields) - {
+            "agent_method_order", "agent_iteration_policy"},
+        "set_control_defaults": set(models.ControlDefaultsConfig.model_fields),
+        "set_money": set(models.MoneyConfig.model_fields) | {"remove"},
+        "set_currency_catalog": set(models.CurrencyCatalogLocalFile.model_fields) | {
+            "allow_local_overrides", "remove"},
+        "set_mal": set(models.MalConfig.model_fields),
+    }
+    for name, expected in flat.items():
+        assert set(registry.get_spec(name).params) == expected, name
+
+
+def test_fx_nested_unknown_keys_local_file_refuses_a_key_the_model_does_not_define(v2_doc):
+    error = refused(v2_doc, op("set_fx", source_policy="local_only", local_file={
+        "path": "configs/reference/fx_rates.yaml", "format": "yaml", "refresh": "daily"}))
+    assert error.reason == "unknown_argument"
+    assert error.details["argument"] == "local_file" and error.details["unknown"] == ["refresh"]
+    assert error.details["accepted"] == ["enabled", "format", "path"]
+
+    # The valid shape of the closed schema: every field of the model.
+    ctx = run(v2_doc, op("set_fx", source_policy="local_only", local_file={
+        "enabled": True, "path": "configs/reference/fx_rates.yaml", "format": "yaml"}))
+    assert ctx.doc["fx"]["sources"]["local_file"] == {
+        "enabled": True, "path": "configs/reference/fx_rates.yaml", "format": "yaml"}
+    assert_valid(ctx.doc)
+
+
+def test_fx_nested_unknown_keys_frankfurter_source_refuses_a_key_the_model_does_not_define(v2_doc):
+    error = refused(v2_doc, op("set_fx", source_policy="frankfurter_only", source_refs=["f1"],
+                               frankfurter_sources=[{"source_id": "f1", "base_country": "US",
+                                                     "default_provider": "ECB", "api_key": "k"}]))
+    assert error.reason == "unknown_argument"
+    assert error.details["argument"] == "frankfurter_sources" and error.details["unknown"] == ["api_key"]
+    assert "[0]" in error.message and "api_key" in error.message
+
+    # The valid shape: every field of the model; the provider map keeps the
+    # keys the author chooses.
+    source = {"source_id": "f1", "enabled": True, "base_url": "https://api.frankfurter.dev/v2",
+              "base_country": "US", "country_provider_map": {"US": "FED", "AE": "CBUAE"},
+              "default_provider": "ECB"}
+    ctx = run(v2_doc, op("set_fx", source_policy="frankfurter_only", source_refs=["f1"],
+                         frankfurter_sources=[source]))
+    assert ctx.doc["fx"]["frankfurter_sources"] == [source]
+    assert ctx.doc["fx"]["source_refs"] == ["f1"]
+    assert_valid(ctx.doc)
+
+
+# --------------------------------------------------- sequence-rows-type-error
+
+_NOT_A_LIST = (5, True, "x", {"a": 1})
+_PROFILE_LISTS = (
+    "transaction_intents", "ledger_construction", "posting_rules", "value_container_construction",
+    "asset_transfer_rules", "fee_sequences", "settlement_demand_sequences",
+    "settlement_payment_policies", "ledger_value_container_map",
+)
+
+
+def _profile_with(doc: dict[str, Any], key: str) -> dict[str, Any]:
+    return next(p for p in d.profiles(doc) if p.get(key))
+
+
+@pytest.mark.parametrize("wrong", _NOT_A_LIST, ids=repr)
+@pytest.mark.parametrize("sequences_key, rows_key, noun, id_field", [
+    ("fee_sequences", "fees", "fee", "fee_id"),
+    ("settlement_demand_sequences", "settlement_demands", "demand", "settlement_demand_id"),
+])
+def test_sequence_rows_type_error_fee_and_demand_iterators_pass_over_a_wrong_typed_list(
+        sequences_key, rows_key, noun, id_field, wrong, default_doc):
+    iterate, find = getattr(d, f"iter_{noun}s"), getattr(d, f"find_{noun}")
+    rows_of = getattr(d, f"{noun}s_of")
+    profile = _profile_with(default_doc, sequences_key)
+    pid = profile["pipeline_profile_id"]
+    sequences = profile[sequences_key]
+    known = sequences[0][rows_key][0][id_field]
+    assert find(profile, known) is not None
+
+    # The contract list of every sequence is of another type: nothing is yielded.
+    kept = copy.deepcopy(sequences)
+    for sequence in sequences:
+        sequence[rows_key] = wrong
+    assert list(iterate(profile)) == [] and find(profile, known) is None
+    assert rows_of(profile, sequences[0]) == []
+    with pytest.raises(OperationError) as caught:
+        rows_of(profile, sequences[0], create=True)
+    assert caught.value.reason == "not_allowed"
+    assert caught.value.details == {
+        "path": f"pipeline.pipeline_profiles[{pid}].{sequences_key}[{sequences[0]['sequence_id']}].{rows_key}",
+        "expected": "list", "found": type(wrong).__name__}
+    assert sequences[0][rows_key] == wrong  # nothing is overwritten
+
+    # An absent or null list is created by a writer; a reader gets an empty one.
+    sequences[0][rows_key] = None
+    assert rows_of(profile, sequences[0]) == [] and sequences[0][rows_key] is None
+    assert rows_of(profile, sequences[0], create=True) == [] and sequences[0][rows_key] == []
+
+    # One sequence of another type, and one entry of another type, among good ones.
+    profile[sequences_key] = [wrong, *copy.deepcopy(kept)]
+    profile[sequences_key][1][rows_key][:0] = [5, "x", [1], None]
+    assert [row[id_field] for _, row in iterate(profile)] == [
+        row[id_field] for sequence in kept for row in sequence[rows_key]]
+
+    # The sequence list itself of another type.
+    profile[sequences_key] = wrong
+    assert list(iterate(profile)) == [] and find(profile, known) is None
+
+
+@pytest.mark.parametrize("wrong", _NOT_A_LIST, ids=repr)
+@pytest.mark.parametrize("key", _PROFILE_LISTS)
+def test_sequence_rows_type_error_every_rule_list_of_a_profile(key, wrong, default_doc):
+    """Intents, ledgers, containers, postings, transfers, payment policies,
+    the two sequence lists and the ledger map: a reader gets an empty list, a
+    writer is refused and names the list."""
+    profile = d.profiles(default_doc)[0]
+    profile[key] = wrong
+    assert d.profile_list(profile, key) == []
+    assert list(d.iter_fees(profile)) is not None and list(d.iter_demands(profile)) is not None
+    with pytest.raises(OperationError) as caught:
+        d.profile_list(profile, key, create=True)
+    assert caught.value.reason == "not_allowed"
+    assert caught.value.details["path"] == (
+        f"pipeline.pipeline_profiles[{profile['pipeline_profile_id']}].{key}")
+    assert profile[key] == wrong
+
+
+@pytest.mark.parametrize("wrong", [5, True, "x", [1], {"a": 1}], ids=repr)
+def test_sequence_rows_type_error_profiles_products_pops_and_links(wrong, default_doc):
+    """The finders and iterators over world parties and profiles never raise
+    on a place of another type, whichever place it is."""
+    pop_id = default_doc["world"]["pops"][0]["pop_id"]
+    vendor_id = default_doc["world"]["vendor_agents"][0]["vendor_id"]
+    product_id = default_doc["world"]["vendor_agents"][0]["products"][0]["product_id"]
+    profile_id = d.profiles(default_doc)[0]["pipeline_profile_id"]
+
+    def read(doc: dict[str, Any]) -> None:
+        d.find_vendor(doc, vendor_id), d.find_pop(doc, pop_id), d.find_product(doc, product_id)
+        d.find_profile(doc, profile_id), d.mal_id(doc), d.default_currency(doc)
+        for _, product in d.iter_products(doc):
+            d.entity_roles(product), d.container_openings(product)
+            for role in list(d.entity_roles(product)):
+                d.resolve_role_product(doc, product, role)
+        for field in ("daily_transact_amount", "opening_amount", "load_target_amount", "avg_ticket"):
+            d.money_value(doc, 5, field=field)
+
+    places = [
+        ("pipeline",), ("pipeline", "pipeline_profiles"), ("pipeline", "pipeline_profiles", 0),
+        ("world",), ("world", "vendor_agents"), ("world", "vendor_agents", 0),
+        ("world", "vendor_agents", 0, "products"), ("world", "vendor_agents", 0, "products", 0),
+        ("world", "vendor_agents", 0, "products", 0, "pipeline_role_bindings"),
+        ("world", "vendor_agents", 0, "products", 0, "pipeline_role_bindings", "entity_roles"),
+        ("world", "pops"), ("world", "pops", 0), ("world", "pops", 0, "own_funds"),
+        ("world", "pops", 0, "spending_needs"), ("world", "pops", 0, "product_links"),
+        ("world", "pops", 0, "product_links", 0), ("world", "pops", 0, "channel_links"),
+        ("world", "pops", 0, "channel_links", 0), ("world", "mal"), ("money",),
+    ]
+    for place in places:
+        doc = copy.deepcopy(default_doc)
+        node = doc
+        for key in place[:-1]:
+            node = node[key]
+        node[place[-1]] = wrong
+        read(doc)  # does not raise
+
+
+def test_sequence_rows_type_error_a_pop_operation_previews_on_such_a_draft():
+    """The reproduction: every `settlement_demands` of the funding rail's
+    profile is a number. The session opens the draft as invalid, and a link
+    edit previews (it names what a Load of the link lacks) instead of raising
+    TypeError."""
+    document = d.parse_yaml(DEFAULT_PATH.read_text(encoding="utf-8"))
+    pop = document["world"]["pops"][0]
+    link = pop["product_links"][0]
+    instrument = d.require_product(document, link["product_id"], link["vendor_id"])[1]
+    from engine.config import models
+    rail = d.resolve_role_product(document, instrument, models.FUNDING_RAIL_ROLE)[1]
+    profile = d.require_profile(document, rail["pipeline_profile_id"])
+    assert d.find_demand(profile, models.SD_LOAD_POP_TO_RAIL) is not None
+    for sequence in profile["settlement_demand_sequences"]:
+        sequence["settlement_demands"] = 5
+
+    session = SessionStore().open(yaml_text=d.dump_yaml(document))
+    assert not session.valid
+    preview = session.preview([op("update_product_link", pop_id=pop["pop_id"],
+                                  product_id=link["product_id"], load_target_amount=250)])
+    load = next(f for f in preview["money_facts"] if f["amount"] == "Load")
+    assert load["codes"] == ["E_POP_SETTLEMENT_INVALID"]
+    assert models.SD_LOAD_POP_TO_RAIL in load["missing"]
+    for sequence in d.require_profile(d.parse_yaml(session.yaml_text), profile["pipeline_profile_id"])[
+            "settlement_demand_sequences"]:
+        assert sequence["settlement_demands"] == 5  # the draft is not rewritten
+
+
+# ----------------------------------------------- remove-with-other-arguments
+
+
+@pytest.mark.parametrize("name, other", [
+    ("set_money", {"default_currency": "EUR"}),
+    ("set_money", {"enforce_money_object": False}),
+    ("set_money", {"amount_rounding_mode": "half_even"}),
+    ("set_currency_catalog", {"path": "x.yaml"}),
+    ("set_currency_catalog", {"allow_local_overrides": False}),
+    ("set_fx", {"source_policy": "local_only"}),
+    ("set_fx", {"clear_local_file": True}),
+    ("set_fx", {"source_refs": []}),
+])
+def test_remove_with_other_arguments_is_refused(name, other, v0_doc):
+    # A world with the three optional sections and no Pop money object.
+    doc = run(v0_doc,
+              op("set_money", default_currency="USD"),
+              op("set_currency_catalog", path="configs/reference/currencies.yaml"),
+              op("set_fx", source_policy="local_only", local_file={"path": "fx.yaml"})).doc
+    section = name.removeprefix("set_")
+    assert section in doc
+    error = refused(doc, op(name, remove=True, **other))
+    assert error.reason == "invalid_argument"
+    assert "remove takes no other argument" in error.message
+    assert error.details == {"argument": "remove", "fields": sorted(other)}
+    assert error.operation == name
+
+    # A null beside it is "not given"; without remove the other argument applies.
+    assert section not in run(doc, op(name, remove=True, **{key: None for key in other})).doc
+    assert section not in run(doc, op(name, remove=True)).doc
+    assert section in run(doc, op(name, remove=False, **other)).doc
+    assert section in run(doc, op(name, **other)).doc
+
+
+def test_remove_with_other_arguments_set_fx_does_not_set_and_clear_the_local_file(v2_doc):
+    error = refused(v2_doc, op("set_fx", local_file={"path": "fx.yaml"}, clear_local_file=True))
+    assert error.reason == "invalid_argument"
+    assert error.details == {"argument": "clear_local_file", "fields": ["local_file"]}
+    # Each alone still applies.
+    assert run(v2_doc, op("set_fx", local_file={"path": "fx.yaml"})).doc["fx"]["sources"] == {
+        "local_file": {"path": "fx.yaml"}}
+    assert "sources" not in run(v2_doc, op("set_fx", clear_local_file=True)).doc["fx"]
+
+
+def _scalar_money(doc: dict[str, Any]) -> None:
+    """Rewrite every Pop money object of the document as a scalar."""
+    for pop in doc["world"]["pops"]:
+        pop["daily_transact_amount"] = d.money_amount(pop["daily_transact_amount"])
+        for key in ("opening_amount", "daily_income"):
+            pop["own_funds"][key] = d.money_amount(pop["own_funds"][key])
+        for link in pop["product_links"]:
+            for key in ("load_target_amount", "opening_balance"):
+                if key in link:
+                    link[key] = d.money_amount(link[key])
+        for need in pop["spending_needs"]:
+            need["avg_ticket"] = d.money_amount(need["avg_ticket"])
+
+
+def test_remove_with_other_arguments_set_money_keeps_the_section_under_an_opening_row(default_doc):
+    """A custodian opening row carries a currency: with no money section the
+    loader answers E_CLAIM_OPENING_CURRENCY_INVALID, so the removal is refused
+    by the rule that refuses it under a Pop money object."""
+    rows = [(vendor["vendor_id"], product["product_id"], len(product["deposit_opening_balances"]))
+            for vendor, product in d.iter_products(default_doc) if product.get("deposit_opening_balances")]
+    assert rows
+    expected = [f"world.vendor_agents[{vendor_id}].products[{product_id}].deposit_opening_balances[{index}]"
+                for vendor_id, product_id, count in rows for index in range(count)]
+
+    # Pop money objects and opening rows: the Pop fields are named first, the rows beside them.
+    error = refused(default_doc, op("set_money", remove=True))
+    assert error.details["codes"] == ["E_AMOUNT_CURRENCY_WITHOUT_MONEY"]
+    assert error.details["deposit_opening_rows"] == expected
+    assert "deposit_opening_balances[] row(s)" in error.message
+
+    # No Pop money object is left: the opening rows alone refuse the removal.
+    _scalar_money(default_doc)
+    default_doc["money"]["enforce_money_object"] = False
+    assert_valid(default_doc)
+    error = refused(default_doc, op("set_money", remove=True))
+    assert error.reason == "not_allowed" and error.operation == "set_money"
+    assert error.details == {"fields": expected, "codes": ["E_CLAIM_OPENING_CURRENCY_INVALID"]}
+    assert expected[0] in error.message
+    # What the loader would have said of the document the batch was refused for.
+    without = copy.deepcopy(default_doc)
+    del without["money"]
+    assert error_codes(without) == ["E_CLAIM_OPENING_CURRENCY_INVALID"]
+
+    # The check reads the document the batch leaves: a section set again stands.
+    ctx = run(default_doc, op("set_money", remove=True),
+              op("set_money", default_currency="USD", enforce_money_object=False))
+    assert ctx.doc["money"] == {"default_currency": "USD", "enforce_money_object": False}
+    assert_valid(ctx.doc)
+
+    # A list with no row, on any product, needs no currency.
+    for _, product in d.iter_products(default_doc):
+        if "deposit_opening_balances" in product:
+            product["deposit_opening_balances"] = []
+    assert "money" not in run(default_doc, op("set_money", remove=True)).doc

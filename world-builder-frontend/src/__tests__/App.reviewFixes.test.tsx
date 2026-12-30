@@ -5,11 +5,11 @@
  * diagnostics replaced.
  */
 
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { createEvent, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import App, { renamedNodeId } from "../App";
 import type { PreviewBody, RefusalBody, SessionState } from "../lib/editorTypes";
@@ -25,6 +25,29 @@ import {
 import { contract, popPayload } from "./fixtures/inspectContract";
 
 type User = ReturnType<typeof userEvent.setup>;
+
+// The fits the page asks the canvas for are counted: React Flow is the real
+// one, and `fitView` of the object `useReactFlow` returns is wrapped in place.
+const canvas = vi.hoisted(() => ({ fits: 0 }));
+vi.mock("@xyflow/react", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@xyflow/react")>();
+  const wrapped = new WeakSet<object>();
+  return {
+    ...actual,
+    useReactFlow: () => {
+      const flow = actual.useReactFlow();
+      if (!wrapped.has(flow)) {
+        wrapped.add(flow);
+        const fitView = flow.fitView;
+        flow.fitView = (...args: Parameters<typeof fitView>) => {
+          canvas.fits += 1;
+          return fitView(...args);
+        };
+      }
+      return flow;
+    },
+  };
+});
 
 const ok = <T,>(body: T): Captured<T> => ({ status: 200, body });
 
@@ -260,6 +283,441 @@ describe("graph-nodes-stack-after-confirm", () => {
     // The mental-map layout was another one, so the button did something.
     expect(kept).not.toEqual(opened);
     expect(overlappingPairs(nodePositions())).toEqual([]);
+  });
+});
+
+// --------------------------------------------------------------------------
+describe("graph nodes stack when an id comes back", () => {
+  const node = (id: string): AnalyzeNode => ({
+    id,
+    kind: id.slice(0, id.indexOf(":")) as NodeKind,
+    label: id,
+    attrs: {},
+  });
+  const edge = (source: string, target: string, kind: string): AnalyzeEdge => ({
+    source,
+    target,
+    kind: kind as EdgeKind,
+    attrs: {},
+  });
+  const party = (vendor: string, product: string, profile: string) => ({
+    nodes: [`pipeline_profile:${profile}`, `vendor:${vendor}`, `product:${vendor}/${product}`],
+    edges: [
+      edge(`vendor:${vendor}`, `product:${vendor}/${product}`, "owns"),
+      edge(`product:${vendor}/${product}`, `pipeline_profile:${profile}`, "binds_profile"),
+      edge(`product:${vendor}/${product}`, `vendor:${vendor}`, "role_binding"),
+      edge(`product:${vendor}/${product}`, `product:${vendor}/${product}`, "role_binding"),
+    ],
+  });
+  const BANK = party("bank_v", "bank_p", "bank_profile");
+  const RAIL = party("rail_v", "rail_p", "rail_profile");
+  const BLANK_GRAPH = { nodes: [] as AnalyzeNode[], edges: [] as AnalyzeEdge[] };
+  const BANK_GRAPH = { nodes: BANK.nodes.map(node), edges: BANK.edges };
+  const RAIL_GRAPH = { nodes: RAIL.nodes.map(node), edges: RAIL.edges };
+  // Node order as the service answers it: the profiles, then the parties.
+  const BOTH_GRAPH = {
+    nodes: [
+      BANK.nodes[0],
+      RAIL.nodes[0],
+      ...BANK.nodes.slice(1),
+      ...RAIL.nodes.slice(1),
+    ].map(node),
+    edges: [...BANK.edges, ...RAIL.edges],
+  };
+
+  /** A service that answers the next graph of `applies` to every Confirm and
+   *  the blank graph to every Undo. */
+  function replayService(applies: { nodes: AnalyzeNode[]; edges: AnalyzeEdge[] }[]) {
+    let applied = 0;
+    let revision = 0;
+    const blank = captured.openBlank().body;
+    const state = (graph: { nodes: AnalyzeNode[]; edges: AnalyzeEdge[] }): SessionState => {
+      revision += 1;
+      return {
+        ...blank,
+        revision,
+        dirty: true,
+        undo_depth: graph.nodes.length > 0 ? 1 : 0,
+        redo_depth: graph.nodes.length > 0 ? 0 : 1,
+        analysis: { ...blank.analysis, graph },
+      };
+    };
+    return fakeService({
+      extra: (call) => {
+        if (call.method !== "POST") return undefined;
+        if (/^\/session\/[^/]+\/apply$/.test(call.path)) {
+          const graph = applies[Math.min(applied, applies.length - 1)];
+          applied += 1;
+          return ok(state(graph));
+        }
+        if (/^\/session\/[^/]+\/undo$/.test(call.path)) return ok(state(BLANK_GRAPH));
+        return undefined;
+      },
+    });
+  }
+
+  it("kit A, undo, kit B, kit A again with the same ids: no node is drawn on another", async () => {
+    replayService([BANK_GRAPH, RAIL_GRAPH, BOTH_GRAPH]);
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(screen.getByTestId("btn-new-world"));
+    await screen.findByTestId("session-status");
+
+    await confirmABatch(user); // the bank
+    await waitFor(() => expect(graphNodeIds().sort()).toEqual([...BANK.nodes].sort()));
+    const bankFirst = nodePositions();
+
+    await user.click(screen.getByTestId("btn-undo"));
+    await waitFor(() => expect(graphNodeIds()).toHaveLength(0));
+
+    await confirmABatch(user); // the rail, on the empty graph
+    await waitFor(() => expect(graphNodeIds().sort()).toEqual([...RAIL.nodes].sort()));
+    const rail = nodePositions();
+    // The rail is laid out as on a new document: on the spots the bank had.
+    expect(Object.values(rail)).toEqual(Object.values(bankFirst));
+
+    await confirmABatch(user); // the bank again, the same ids
+    await waitFor(() => expect(graphNodeIds()).toHaveLength(6));
+    const shown = nodePositions();
+    expect(overlappingPairs(shown)).toEqual([]);
+    // The nodes that were shown did not move; the bank came in beside them.
+    for (const id of RAIL.nodes) expect(shown[id]).toEqual(rail[id]);
+  });
+
+  it("an undo and a redo of the last kit show its nodes where they were", async () => {
+    // Confirm bank, confirm bank + rail, undo (the fake answers blank), then
+    // the same two confirms again: every node is a new node each time.
+    replayService([BANK_GRAPH, BOTH_GRAPH, BANK_GRAPH, BOTH_GRAPH]);
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(screen.getByTestId("btn-new-world"));
+    await screen.findByTestId("session-status");
+    await confirmABatch(user);
+    await waitFor(() => expect(graphNodeIds()).toHaveLength(3));
+    await confirmABatch(user);
+    await waitFor(() => expect(graphNodeIds()).toHaveLength(6));
+    const before = nodePositions();
+    await user.click(screen.getByTestId("btn-undo"));
+    await waitFor(() => expect(graphNodeIds()).toHaveLength(0));
+    await confirmABatch(user);
+    await waitFor(() => expect(graphNodeIds()).toHaveLength(3));
+    await confirmABatch(user);
+    await waitFor(() => expect(graphNodeIds()).toHaveLength(6));
+    expect(nodePositions()).toEqual(before);
+    expect(overlappingPairs(nodePositions())).toEqual([]);
+  });
+
+  /** Drag a node of the canvas by `dx`, `dy` (the canvas is at zoom 1). */
+  function dragNode(nodeId: string, dx: number, dy: number) {
+    const el = document.querySelector(`.react-flow__node[data-id="${nodeId}"]`);
+    if (!el) throw new Error(`the graph has no node '${nodeId}'`);
+    // The canvas listens for the rest of a drag on the window the press names
+    // (`event.view`), which jsdom does not let an event be made with.
+    const mouse = (type: "mouseDown" | "mouseMove" | "mouseUp", target: Element | Window, x: number, y: number) => {
+      const event = createEvent[type](target, { clientX: x, clientY: y, button: 0 });
+      Object.defineProperty(event, "view", { value: window });
+      fireEvent(target, event);
+    };
+    mouse("mouseDown", el, 10, 10);
+    // The drag starts once the pointer has left the press, and the node then
+    // follows the pointer from where it was at that moment.
+    mouse("mouseMove", window, 14, 10);
+    mouse("mouseMove", window, 14 + dx, 10 + dy);
+    mouse("mouseUp", window, 14 + dx, 10 + dy);
+  }
+
+  it("the pin of a dragged node is released when the node leaves the document", async () => {
+    replayService([BANK_GRAPH, BOTH_GRAPH]);
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(screen.getByTestId("btn-new-world"));
+    await screen.findByTestId("session-status");
+    await confirmABatch(user);
+    await waitFor(() => expect(graphNodeIds()).toHaveLength(3));
+
+    // Where a newly opened document with both parties shows its nodes.
+    const opened = Object.fromEntries(
+      layoutGraph(BOTH_GRAPH.nodes, BOTH_GRAPH.edges, { flavor: "topology" }).nodes.map((n) => [
+        n.id,
+        n.position,
+      ]),
+    );
+    // The author drags the bank's vendor to the spot the rail's vendor has there.
+    const from = nodePositions()["vendor:bank_v"];
+    const spot = opened["vendor:rail_v"];
+    dragNode("vendor:bank_v", spot.x - from.x, spot.y - from.y);
+    await waitFor(() => expect(nodePositions()["vendor:bank_v"]).toEqual(spot));
+
+    await user.click(screen.getByTestId("btn-undo"));
+    await waitFor(() => expect(graphNodeIds()).toHaveLength(0));
+    await confirmABatch(user);
+    await waitFor(() => expect(graphNodeIds()).toHaveLength(6));
+    // Nothing of the earlier graph is left: the layout of a new document.
+    expect(nodePositions()).toEqual(opened);
+  });
+
+  it("a node dropped on another stays where it was dropped; the node it covers steps aside, once", async () => {
+    replayService([BANK_GRAPH]);
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(screen.getByTestId("btn-new-world"));
+    await screen.findByTestId("session-status");
+    await confirmABatch(user);
+    await waitFor(() => expect(graphNodeIds()).toHaveLength(3));
+
+    const before = nodePositions();
+    const from = before["vendor:bank_v"];
+    const onto = before["product:bank_v/bank_p"];
+    const dropped = { x: onto.x + 30, y: onto.y - 20 };
+    dragNode("vendor:bank_v", dropped.x - from.x, dropped.y - from.y);
+    await waitFor(() => expect(nodePositions()["vendor:bank_v"]).toEqual(dropped));
+    const shown = nodePositions();
+    expect(overlappingPairs(shown)).toEqual([]);
+    expect(shown["product:bank_v/bank_p"]).not.toEqual(onto);
+    expect(shown["pipeline_profile:bank_profile"]).toEqual(before["pipeline_profile:bank_profile"]);
+
+    // The dragged node is taken away again: the other node does not jump back.
+    dragNode("vendor:bank_v", 0, -400);
+    await waitFor(() =>
+      expect(nodePositions()["vendor:bank_v"]).toEqual({ x: dropped.x, y: dropped.y - 400 }),
+    );
+    expect(nodePositions()["product:bank_v/bank_p"]).toEqual(shown["product:bank_v/bank_p"]);
+    expect(overlappingPairs(nodePositions())).toEqual([]);
+  });
+});
+
+// --------------------------------------------------------------------------
+describe("a view the author switches to shows its nodes", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  const rect = (x: number, y: number, width: number, height: number): DOMRect =>
+    ({
+      x,
+      y,
+      width,
+      height,
+      left: x,
+      top: y,
+      right: x + width,
+      bottom: y + height,
+      toJSON: () => ({}),
+    }) as DOMRect;
+
+  /** jsdom measures nothing. The graph pane is given a frame, and every node
+   *  one rectangle: inside the frame, or to the right of it while
+   *  `where.outside` is set. */
+  function measuredPane() {
+    const where = { outside: false };
+    vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: Element,
+    ) {
+      if (this.getAttribute("data-testid") === "graph-pane") return rect(0, 0, 800, 600);
+      if (this.classList.contains("react-flow__node")) {
+        return where.outside ? rect(900, 100, 220, 56) : rect(100, 100, 220, 56);
+      }
+      return rect(0, 0, 0, 0);
+    });
+    return where;
+  }
+
+  const POP_DIAGNOSTIC: Diagnostic = {
+    code: "E_POP_COUNT_INVALID",
+    message: "pop_count must be > 0",
+    path: "world.pops[pop_main].pop_count",
+    severity: "error",
+    node_id: "pop:pop_main",
+    section: "world",
+  };
+
+  /** The valid world with one pipeline profile, so both views can be opened.
+   *  Every Confirm answers the next revision with one more vendor in the
+   *  topology graph, as a kit does; the pipeline view stays as it is. */
+  async function openTwoViews(diagnostics: Diagnostic[] = []) {
+    const opened = captured.openValid().body;
+    let state: SessionState = {
+      ...opened,
+      valid: diagnostics.length === 0,
+      validation: {
+        ...opened.validation,
+        valid: diagnostics.length === 0,
+        errors: diagnostics,
+      },
+      analysis: {
+        ...opened.analysis,
+        pipeline_views: [
+          {
+            profile_id: "profile_x",
+            label: "profile_x",
+            nodes: [{ id: "pv:profile_x:intent:Spend", kind: "pv_intent", label: "Spend", attrs: {} }],
+            edges: [],
+            summary: {},
+          },
+        ],
+        // The aggregate scope shows the profile as one supernode.
+        pipeline_aggregate: opened.analysis.pipeline_aggregate
+          ? { ...opened.analysis.pipeline_aggregate, profiles: ["profile_x"] }
+          : null,
+      },
+    };
+    const ctx = await start({
+      current: state,
+      extra: (call) => {
+        const path = call.path.split("?")[0];
+        if (call.method === "POST" && /^\/session\/[^/]+\/apply$/.test(path)) {
+          const graph = state.analysis.graph;
+          state = {
+            ...state,
+            revision: state.revision + 1,
+            dirty: true,
+            undo_depth: state.undo_depth + 1,
+            analysis: {
+              ...state.analysis,
+              graph: {
+                ...graph,
+                nodes: [
+                  ...graph.nodes,
+                  { id: `vendor:added_${state.revision + 1}`, kind: "vendor", label: "added", attrs: {} },
+                ],
+              },
+            },
+          };
+          return ok(state);
+        }
+        if (call.method === "GET" && /^\/session\/[^/]+$/.test(path)) return ok(state);
+        if (call.method === "GET" && /^\/session\/[^/]+\/operations$/.test(path)) {
+          return captured.catalog();
+        }
+        if (call.method === "POST" && /^\/session\/[^/]+\/preview$/.test(path)) {
+          return captured.previewVendor();
+        }
+        return undefined;
+      },
+    });
+    await screen.findByTestId("session-status");
+    await waitFor(() => expect(graphNodeIds()).toContain("pop:pop_main"));
+    await waitFor(() => expect(ctx.service.callsTo("GET", "/operations")).toHaveLength(1));
+    // The fits of opening a draft (80 ms and 600 ms after its layout) are over.
+    await settle();
+    return ctx;
+  }
+
+  /** Longer than the later of the two timers a fit waits for. */
+  const settle = () => new Promise((done) => setTimeout(done, 800));
+
+  async function toView(user: User, view: "topology" | "pipeline") {
+    await user.click(screen.getByTestId(`btn-view-${view}`));
+    expect(screen.getByTestId("wb-app")).toHaveAttribute("data-view-mode", view);
+  }
+
+  const turnWheel = () => {
+    const flow = screen.getByTestId("graph-pane").querySelector(".react-flow__pane");
+    if (!flow) throw new Error("the graph pane has no canvas");
+    fireEvent.wheel(flow, { deltaY: -120 });
+  };
+
+  it("a kit confirmed in the Pipeline view: Topology is fitted when a node of it is outside the pane", async () => {
+    const where = measuredPane();
+    const { user } = await openTwoViews();
+    await toView(user, "pipeline");
+    await confirmABatch(user);
+    await settle();
+    // The topology view has a node the pane does not show.
+    where.outside = true;
+    const before = canvas.fits;
+    await toView(user, "topology");
+    await waitFor(() => expect(graphNodeIds()).toContain("vendor:added_1"));
+    await waitFor(() => expect(canvas.fits).toBeGreaterThan(before), { timeout: 2000 });
+  });
+
+  it("a switch of pipeline scope fits the scope when a node of it is outside the pane", async () => {
+    const where = measuredPane();
+    const { user } = await openTwoViews();
+    await toView(user, "pipeline");
+    await settle();
+    where.outside = true;
+    const before = canvas.fits;
+    await user.click(screen.getByTestId("pipeline-scope-profile_x"));
+    await waitFor(() => expect(canvas.fits).toBeGreaterThan(before), { timeout: 2000 });
+  });
+
+  it("a view whose nodes are all in the pane is left as it is", async () => {
+    measuredPane();
+    const { user } = await openTwoViews();
+    await toView(user, "pipeline");
+    await confirmABatch(user);
+    await settle();
+    const before = canvas.fits;
+    await toView(user, "topology");
+    await settle();
+    expect(canvas.fits).toBe(before);
+  });
+
+  it("a viewport the author set by hand in that view is not fitted, until the document changes", async () => {
+    const where = measuredPane();
+    const { user } = await openTwoViews();
+    // The author zooms in Topology, looks at Pipeline, and comes back.
+    turnWheel();
+    await toView(user, "pipeline");
+    await settle();
+    where.outside = true;
+    const before = canvas.fits;
+    await toView(user, "topology");
+    await settle();
+    expect(canvas.fits).toBe(before);
+
+    // A confirmed batch in the Pipeline view is a new document: the viewport
+    // set before it was set for another graph.
+    where.outside = false;
+    await toView(user, "pipeline");
+    await confirmABatch(user);
+    await settle();
+    where.outside = true;
+    const afterConfirm = canvas.fits;
+    await toView(user, "topology");
+    await waitFor(() => expect(canvas.fits).toBeGreaterThan(afterConfirm), { timeout: 2000 });
+  });
+
+  it("a viewport set by hand in the other view does not stop the fit of this one", async () => {
+    const where = measuredPane();
+    const { user } = await openTwoViews();
+    await toView(user, "pipeline");
+    turnWheel();
+    await settle();
+    where.outside = true;
+    const before = canvas.fits;
+    await toView(user, "topology");
+    await waitFor(() => expect(canvas.fits).toBeGreaterThan(before), { timeout: 2000 });
+  });
+
+  it("the author moves the viewport right after the switch: the fit that was waiting does not happen", async () => {
+    const where = measuredPane();
+    const { user } = await openTwoViews();
+    await toView(user, "pipeline");
+    await settle();
+    where.outside = true;
+    const before = canvas.fits;
+    await toView(user, "topology");
+    turnWheel();
+    await settle();
+    expect(canvas.fits).toBe(before);
+  });
+
+  it("a switch that comes with a node to show centres on that node and does not fit", async () => {
+    const where = measuredPane();
+    const { user } = await openTwoViews([POP_DIAGNOSTIC]);
+    await toView(user, "pipeline");
+    await settle();
+    where.outside = true;
+    const before = canvas.fits;
+    const row = screen
+      .getAllByTestId("diagnostic-row")
+      .find((r) => r.getAttribute("data-code") === POP_DIAGNOSTIC.code)!;
+    await user.click(row);
+    expect(screen.getByTestId("wb-app")).toHaveAttribute("data-view-mode", "topology");
+    await settle();
+    expect(canvas.fits).toBe(before);
   });
 });
 

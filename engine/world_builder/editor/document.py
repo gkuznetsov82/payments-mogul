@@ -308,22 +308,46 @@ def profile_list(profile: dict[str, Any], key: str, *, create: bool = False) -> 
         path=f"pipeline.pipeline_profiles[{profile.get('pipeline_profile_id')}].{key}")
 
 
+def _sequence_rows(profile: dict[str, Any], sequences_key: str, seq: dict[str, Any], rows_key: str,
+                   *, create: bool = False) -> list[Any]:
+    """The contract list of one sequence of a profile. A reader gets an empty
+    list when the sequence holds no list there (a scalar, a mapping); a writer
+    is refused with `wrong_type`, which names the place."""
+    return child(
+        seq, rows_key, kind=list, create=create,
+        path=(f"pipeline.pipeline_profiles[{profile.get('pipeline_profile_id')}]."
+              f"{sequences_key}[{seq.get('sequence_id')}].{rows_key}"))
+
+
+def fees_of(profile: dict[str, Any], seq: dict[str, Any], *, create: bool = False) -> list[Any]:
+    """`fees` of one `fee_sequences[]` entry of a profile."""
+    return _sequence_rows(profile, "fee_sequences", seq, "fees", create=create)
+
+
+def demands_of(profile: dict[str, Any], seq: dict[str, Any], *, create: bool = False) -> list[Any]:
+    """`settlement_demands` of one `settlement_demand_sequences[]` entry of a profile."""
+    return _sequence_rows(profile, "settlement_demand_sequences", seq, "settlement_demands", create=create)
+
+
 def iter_fees(profile: dict[str, Any]) -> Iterator[tuple[dict[str, Any], dict[str, Any]]]:
-    """Every `(fee_sequence, fee)` of a profile."""
+    """Every `(fee_sequence, fee)` of a profile. A sequence list, a sequence
+    or a `fees` value of another type is passed over."""
     for seq in profile_list(profile, "fee_sequences"):
         if not isinstance(seq, dict):
             continue
-        for fee in seq.get("fees") or []:
+        for fee in fees_of(profile, seq):
             if isinstance(fee, dict):
                 yield seq, fee
 
 
 def iter_demands(profile: dict[str, Any]) -> Iterator[tuple[dict[str, Any], dict[str, Any]]]:
-    """Every `(settlement_demand_sequence, settlement_demand)` of a profile."""
+    """Every `(settlement_demand_sequence, settlement_demand)` of a profile. A
+    sequence list, a sequence or a `settlement_demands` value of another type
+    is passed over."""
     for seq in profile_list(profile, "settlement_demand_sequences"):
         if not isinstance(seq, dict):
             continue
-        for demand in seq.get("settlement_demands") or []:
+        for demand in demands_of(profile, seq):
             if isinstance(demand, dict):
                 yield seq, demand
 

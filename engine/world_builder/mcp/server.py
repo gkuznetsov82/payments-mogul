@@ -23,7 +23,9 @@ Every MCP request then runs on the UI's event-loop thread, so a tool call and
 a browser request never touch a session at the same moment. Without the
 option the process binds no port. The app's own shutdown hook is not run in
 this process: the MCP entry point writes the autosave drafts itself, once, on
-every way out (`__main__._shutdown`).
+every way out, and only after the UI has answered its last request
+(`__main__._shutdown`, `EditorUiThread.stop`, `EditorUiThread.run` with
+`last`).
 """
 
 from __future__ import annotations
@@ -367,6 +369,11 @@ class EditorUiThread:
         self._server: Any = None
         self._thread: Optional[threading.Thread] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
+        # After a `last` job (see `run`) the UI thread waits on `_parked`,
+        # which this process never sets, so it answers no request after that
+        # job; `_retired` says that it has taken such a job.
+        self._parked = threading.Event()
+        self._retired = False
         self.started = False
 
     def start(self, timeout: float = 15.0) -> bool:
@@ -394,9 +401,10 @@ class EditorUiThread:
         # World Builder serves no websocket route. `lifespan="off"`: the app's
         # shutdown hook writes the autosave drafts, and it only runs once
         # uvicorn has no request in flight, which the process does not wait
-        # for. The MCP entry point writes them instead, once, whether or not
-        # this thread has stopped (`__main__._shutdown`); with the hook also
-        # running every dirty draft would be written twice.
+        # for. The MCP entry point writes them instead, once: after this
+        # thread has stopped, or as the last thing this thread does when a
+        # request in flight keeps it from stopping (`__main__._shutdown`).
+        # With the hook also running every dirty draft would be written twice.
         config = uvicorn.Config(app, host=UI_HOST, port=self.port, log_config=log_config,
                                 log_level="warning", access_log=False, ws="none", lifespan="off")
         self._server = uvicorn.Server(config)
@@ -426,7 +434,7 @@ class EditorUiThread:
         finally:
             loop.close()
 
-    def run(self, fn: Callable[[], Any], patience: Optional[float] = None) -> Any:
+    def run(self, fn: Callable[[], Any], patience: Optional[float] = None, *, last: bool = False) -> Any:
         """Run `fn` on the UI's event-loop thread and return its result. The
         REST routes run there too, one at a time, so an MCP request and a
         browser request never change a session concurrently. When the UI is
@@ -435,19 +443,33 @@ class EditorUiThread:
         `patience` bounds the wait for the UI thread to take the job, in
         seconds: when it has not started `fn` by then, the job is withdrawn
         and `fn` runs on the calling thread. Either way `fn` runs exactly
-        once. Shutdown uses it, so a busy UI thread cannot hold the autosave."""
+        once. Shutdown uses it, so a busy UI thread cannot hold the autosave.
+
+        With `last`, `fn` is the last thing the UI thread does: once `fn` has
+        run there the thread never goes back to its event loop, so the UI
+        answers no request after `fn`. Whatever a browser was told before is
+        then already in the sessions `fn` saw. Shutdown uses it for the
+        autosave when the UI could not be stopped first (a request in
+        flight). A `last` job that was withdrawn ends the UI thread's work
+        all the same when its turn comes: only what kept the thread busy is
+        still answered. The thread is a daemon thread and ends with the
+        process; a later `run` runs `fn` on the calling thread."""
         loop, thread = self._loop, self._thread
-        if not self.started or loop is None or thread is None or not thread.is_alive():
+        if not self.started or loop is None or thread is None or not thread.is_alive() or self._retired:
             return fn()
         future: "concurrent.futures.Future[Any]" = concurrent.futures.Future()
 
         def job() -> None:
-            if not future.set_running_or_notify_cancel():
-                return
-            try:
-                future.set_result(fn())
-            except BaseException as exc:  # noqa: BLE001 - handed to the caller
-                future.set_exception(exc)
+            if last:
+                self._retired = True
+            if future.set_running_or_notify_cancel():
+                try:
+                    future.set_result(fn())
+                except BaseException as exc:  # noqa: BLE001 - handed to the caller
+                    future.set_exception(exc)
+            # else withdrawn: `fn` ran on the calling thread.
+            if last:
+                self._parked.wait()
 
         try:
             loop.call_soon_threadsafe(job)
@@ -459,20 +481,23 @@ class EditorUiThread:
             try:
                 return future.result(timeout=wait)
             except concurrent.futures.TimeoutError:
-                # The UI stopped before the job ran, or the patience ran out:
-                # run it here. `cancel` fails once the job has started, and
-                # then its result is waited for, however long it takes.
+                # The UI stopped (or took its last job) before the job ran,
+                # or the patience ran out: run it here. `cancel` fails once
+                # the job has started, and then its result is waited for,
+                # however long it takes.
                 gave_up = deadline is not None and time.monotonic() >= deadline
-                if gave_up or not thread.is_alive():
+                if gave_up or not thread.is_alive() or self._retired:
                     if future.cancel():
                         return fn()
                     deadline = None
 
     def stop(self, timeout: float = 5.0) -> bool:
         """Ask the app to shut down and wait up to `timeout` seconds for it.
-        True when the UI thread ended. uvicorn waits for a request in flight,
-        so the thread can outlive the wait; it is a daemon thread and ends
-        with the process. Stopping writes no draft: see `__main__._shutdown`."""
+        True when the UI thread ended: it then accepts no connection and has
+        answered its last request. uvicorn stops accepting at once and waits
+        for a request in flight, so the thread can outlive the wait and still
+        answer that request (False); it is a daemon thread and ends with the
+        process. Stopping writes no draft: see `__main__._shutdown`."""
         if self._server is not None:
             self._server.should_exit = True
         if self._thread is None:

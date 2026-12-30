@@ -23,7 +23,10 @@ facts the editor must be able to name): the Pop's cash, the Pop's bank claim,
 the instrument opening balance of a link, and the Load a link's target drives.
 The Load is named from the document the batch leaves: the profile of the
 funding rail the instrument binds and the debtor role its load demand authors,
-or what is missing for a Load to settle. The Pop's bank claim is named once per
+or what is missing for a Load to settle. It follows the link the operation
+wrote, so a Pop or an instrument renamed later in the batch is named by its
+new id; when a later operation removes the link, the Load is still named, as
+the operation wrote it. The Pop's bank claim is named once per
 batch: when the batch writes the Pop's row with `set_deposit_opening`, that
 operation names it.
 
@@ -549,26 +552,35 @@ def _load_fact(ctx: OpContext, pop: dict[str, Any], link: dict[str, Any], op: st
 
     The fact is read from the document the batch leaves, since a later
     operation of the batch may bind the rail, bank the Pop or change the
-    debtor role."""
-    pop_id, kit = pop.get("pop_id"), ctx.in_kit
-    vendor_id, product_id = link.get("vendor_id"), link.get("product_id")
+    debtor role. The link is followed as the entry this operation wrote, not
+    by the ids it had then, so a later rename of the Pop or of the instrument
+    is named under the new id. A fact is never dropped: when a later operation
+    of the batch takes the link (or its Pop) out of the document, the fact
+    names what this operation wrote, read when it ran, and says so."""
+    kit = ctx.in_kit
+    written = _load_fact_content(ctx.doc, pop, link)
 
     def name(doc: dict[str, Any]) -> None:
-        final_pop = d.find_pop(doc, pop_id)
-        if final_pop is None:
-            return  # a Pop removed or renamed later in the batch is not named here
-        links = _find_link(_pop_list(final_pop, "product_links"), product_id, vendor_id)
-        if links:
-            _name_load(ctx, doc, final_pop, links[0], op, kit)
+        pop_left = any(row is pop for row in d.pops(doc))
+        if pop_left and any(row is link for row in _pop_list(pop, "product_links")):
+            content = _load_fact_content(doc, pop, link)
+        else:
+            what = (f"the link of Pop '{written['pop_id']}' to instrument "
+                    f"({written['vendor_id']}, {written['product_id']})")
+            gone = what if pop_left else f"Pop '{written['pop_id']}'"
+            content = dict(written, removed_later_in_batch=(
+                f"a later operation of the batch removed {gone}; this names {what} as the "
+                "operation wrote it, with the ids and the document of that moment"))
+        ctx.money_fact(**{**content, "operation": op, "from_kit": kit})
     ctx.defer(name)
 
 
-def _name_load(ctx: OpContext, doc: dict[str, Any], pop: dict[str, Any], link: dict[str, Any],
-               op: str, kit: Optional[str]) -> None:
+def _load_fact_content(doc: dict[str, Any], pop: dict[str, Any], link: dict[str, Any]) -> dict[str, Any]:
+    """The Load fact of one link of `pop`, read from `doc`: the arguments of
+    `OpContext.money_fact`."""
     pop_id = pop.get("pop_id")
     route = _load_route(doc, link)
     extra = dict(
-        operation=op, from_kit=kit,
         pop_id=pop_id, vendor_id=link.get("vendor_id"), product_id=link.get("product_id"),
         load_target_amount_per_unit=d.money_amount(link.get("load_target_amount")),
         loads_per_month=link.get("loads_per_month"),
@@ -577,7 +589,7 @@ def _name_load(ctx: OpContext, doc: dict[str, Any], pop: dict[str, Any], link: d
     )
     if route["missing"] is not None:
         what, code = route["missing"]
-        ctx.money_fact(
+        return dict(
             amount="Load",
             profile_and_field=f"none: {what}; world.pops[].product_links[].load_target_amount is written",
             holder=f"Pop '{pop_id}'",
@@ -588,7 +600,6 @@ def _name_load(ctx: OpContext, doc: dict[str, Any], pop: dict[str, Any], link: d
                 "the Pop's own funds stay (ADR-0005 decision 46)" if code == "NO_BALANCE_CONTAINER"
                 else f"the loader reports {code}; no '{SD_LOAD_POP_TO_RAIL}' demand can accrue"),
             missing=what, codes=[code], **extra)
-        return
     role = route["debtor_role"]
     where = (f"profile '{route['profile_id']}' settlement demand '{SD_LOAD_POP_TO_RAIL}' of funding rail "
              f"({route['rail']['vendor_id']}, {route['rail']['product_id']}), debtor_role '{role}'; "
@@ -600,7 +611,7 @@ def _name_load(ctx: OpContext, doc: dict[str, Any], pop: dict[str, Any], link: d
                      for other in d.pops(doc) if isinstance(other, dict))
     expected = LOAD_PAYER_ROLE if any_banked else CTX_POP_PLACEHOLDER
     if role != expected:
-        ctx.money_fact(
+        return dict(
             amount="Load", profile_and_field=where,
             holder=f"debtor_role '{role}', for a Load of Pop '{pop_id}'",
             opening_amount=None,
@@ -609,10 +620,9 @@ def _name_load(ctx: OpContext, doc: dict[str, Any], pop: dict[str, Any], link: d
                 f"E_POP_SETTLEMENT_INVALID: the demand names '{expected}' while "
                 f"{'a' if any_banked else 'no'} Pop binds a custodian (set_demand_parties)"),
             codes=["E_POP_SETTLEMENT_INVALID"], **extra)
-        return
     custodian = _custodian_of(_own_funds(pop))
     banked = custodian is not None
-    ctx.money_fact(
+    return dict(
         amount="Load", profile_and_field=where,
         holder=(f"debtor_role '{role}' resolves to the custodian '{custodian.get('product_id')}' "
                 f"of Pop '{pop_id}', for the Pop" if banked

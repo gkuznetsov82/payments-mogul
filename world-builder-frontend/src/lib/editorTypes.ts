@@ -29,6 +29,12 @@ export interface AssistantStatus {
   model?: string | null;
   /** User messages and final replies the service holds for this connection. */
   message_count?: number;
+  /** Whether the service masks the held key where the endpoint repeats it (a
+   *  reply, a tool call, an error). False while a connection holds a key
+   *  shorter than 8 characters: the service treats that as a placeholder for
+   *  an endpoint that needs no key and does not mask it. An answer without
+   *  the field is read as true. */
+  key_scrubbed?: boolean;
   /** The provider kinds `POST .../assistant/connect` accepts (assistant routes only). */
   supported_provider_kinds?: string[];
   [extra: string]: unknown;
