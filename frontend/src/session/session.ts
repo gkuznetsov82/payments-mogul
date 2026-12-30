@@ -1883,6 +1883,10 @@ export class Session {
       delete scope.worldCounterparty
     } else if (key === 'worldProduct') {
       delete scope.worldCounterparty
+    } else if (key === 'accountsProduct' || key === 'accountsPop') {
+      // Handoff 96: the row a link asked Balances to show is marked until
+      // the Balances product or Pop selector changes.
+      delete scope.accountsRow
     }
     this.s.ui = { ...this.s.ui, scope }
     this.changed()
@@ -2149,6 +2153,20 @@ export class Session {
     return partyKind(this.s.snapshot, id) !== null ? this.openParty(id) : this.openProduct(id)
   }
 
+  /**
+   * The holder a Balances row names (spec 60 §Container kinds, Links): a Pop
+   * opens that Pop's World view; a product opens Agents with that product
+   * selected. A holder is a Pop or an instrument product, never a vendor or
+   * `MAL` (spec 52 §Money storage), so an id that is a product and also a
+   * vendor's or `MAL`'s id opens the product, where `openId` would open the
+   * party. An id that is neither a Pop nor a product resolves as a party
+   * (`openProduct` does that), and one the snapshot does not carry stays and
+   * says so.
+   */
+  openHolder(id: string): boolean {
+    return partyKind(this.s.snapshot, id) === 'pop' ? this.openParty(id) : this.openProduct(id)
+  }
+
   /** Books / Movements with the given filters; every other filter is `All`. */
   openBooksMovements(f: { product?: string; ledger?: string }): void {
     this.navigate({
@@ -2276,7 +2294,25 @@ export class Session {
     this.navigate({
       section: 'accounts',
       subtab: { accounts: 'balances' },
-      scope: { accountsProduct: productId, accountsPop: undefined },
+      scope: { accountsProduct: productId, accountsPop: undefined, accountsRow: undefined },
+      focus: 'accounts-balances',
+    })
+  }
+
+  /**
+   * Accounts / Balances on one product, with the Pop selector set when the
+   * link names a Pop, and one row shown when exactly one row answers the link
+   * (spec 60 §Container kinds: backing cash, a Pop's cash in hand, bank claim
+   * and instrument balance). `row` is a `rowKey` of `containers.ts`. The row
+   * is marked until the Balances product or Pop scope changes (`setScope`),
+   * and a link that names no row removes the mark. The filters of Accounts /
+   * Movements stay as they are.
+   */
+  openBalancesRow(target: { productId: string; popId?: string; row?: string }): void {
+    this.navigate({
+      section: 'accounts',
+      subtab: { accounts: 'balances' },
+      scope: { accountsProduct: target.productId, accountsPop: target.popId, accountsRow: target.row },
       focus: 'accounts-balances',
     })
   }

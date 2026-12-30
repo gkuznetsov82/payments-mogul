@@ -367,9 +367,13 @@ export function Flows() {
   const unmark = (id: string) => setMarked((current) => (current === id ? null : current))
 
   const openStock = (stock: Stock) => {
-    if (stock.target.kind === 'product') session.openAccountsBalances(stock.target.productId)
-    else if (stock.target.kind === 'pop') session.openParty(stock.target.popId)
-    else session.openParty(stock.target.malId)
+    const target = stock.target
+    if (target.kind === 'product') session.openAccountsBalances(target.productId)
+    // A Pop's cash in hand or bank claim: the Balances row the World / Pops
+    // link opens (spec 60 §Container kinds).
+    else if (target.kind === 'balances') session.openBalancesRow(target.target)
+    else if (target.kind === 'pop') session.openParty(target.popId)
+    else session.openParty(target.malId)
   }
 
   return (

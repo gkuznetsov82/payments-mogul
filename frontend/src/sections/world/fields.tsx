@@ -9,16 +9,9 @@ import { Fragment } from 'react'
 import type { ReactNode } from 'react'
 import { fmtAmount, fmtCount, fmtShare } from '../../format'
 import { useSession, useSessionState } from '../../session/context'
-import type { Payload, Tone } from '../../types'
-
-type Rec = Payload | null | undefined
-
-/** A field is carried when the record has the key with a value. */
-function carried(record: Rec, field: string): boolean {
-  if (!record || !(field in record)) return false
-  const value = record[field]
-  return value !== null && value !== undefined && value !== ''
-}
+import type { Tone } from '../../types'
+import { carried, flagValue } from './record'
+import type { Rec } from './record'
 
 /** Amounts carry currency and `amount_scale_dp` (handoff 93 criterion 17). A
  *  bare number takes the world's default currency; a money object its own. */
@@ -112,6 +105,43 @@ export function AmountField({ label, record, field }: RecordFieldProps) {
   return <Field label={label}>{amount(record?.[field])}</Field>
 }
 
+interface AmountLinkProps extends RecordFieldProps {
+  /** Opens the Balances row of this stock. Null when the snapshot names no
+   *  such row or product: the figure is then plain text. */
+  onOpen: (() => void) | null
+  /** Where the link leads, for its accessible name. */
+  leadsTo: string
+}
+
+/**
+ * An amount that is an in-app link to its row in Accounts / Balances (spec 60
+ * §Container kinds, Links: a Pop's cash in hand, bank claim and instrument
+ * balance). The visible text is the figure, unchanged; the accessible name
+ * adds the field and where the link leads.
+ */
+export function AmountLinkField({ label, record, field, onOpen, leadsTo }: AmountLinkProps) {
+  const amount = useFmtAmount()
+  if (!carried(record, field)) return null
+  const figure = amount(record?.[field])
+  return (
+    <Field label={label}>
+      {onOpen === null ? (
+        figure
+      ) : (
+        <button
+          type="button"
+          className="link"
+          data-link-kind="balances"
+          aria-label={`${label} ${figure}: ${leadsTo}`}
+          onClick={onOpen}
+        >
+          {figure}
+        </button>
+      )}
+    </Field>
+  )
+}
+
 /** A share in `[0, 1]` as a percentage. */
 export function ShareField({ label, record, field }: RecordFieldProps) {
   if (!carried(record, field)) return null
@@ -143,8 +173,8 @@ interface FlagProps extends RecordFieldProps {
 
 /** A boolean gate or status flag. */
 export function FlagField({ label, record, field, on, off }: FlagProps) {
-  if (!carried(record, field)) return null
-  const value = Boolean(record?.[field])
+  const value = flagValue(record, field)
+  if (value === null) return null
   return (
     <Field label={label} tone={value ? 'ok' : 'alert'}>
       {value ? on : off}

@@ -1,5 +1,5 @@
-import { Fragment, useEffect } from 'react'
-import type { CSSProperties } from 'react'
+import { Fragment, useEffect, useId } from 'react'
+import type { CSSProperties, ReactNode } from 'react'
 import { IdLink } from '../../components/IdLink'
 import { ScopeSelect } from '../../components/ScopeSelect'
 import { SCOPE_NONE, counterpartyOptions, malId, vendorIds, vendorLabel } from '../../scope'
@@ -15,6 +15,7 @@ import {
   CountAmountField,
   CountField,
   DisabledCounterpartiesField,
+  Field,
   Fields,
   FlagField,
   NoSnapshot,
@@ -22,19 +23,33 @@ import {
   SelectSlot,
   TextField,
 } from './fields'
+import { flagValue } from './record'
 import { useScope } from '../../useScope'
 
-const GATE_COMMANDS: readonly { type: GateCommand; label: string }[] = [
-  { type: 'OpenOnboarding', label: 'Open Onboarding' },
-  { type: 'CloseOnboarding', label: 'Close Onboarding' },
-  { type: 'OpenTransacting', label: 'Open Transacting' },
-  { type: 'CloseTransacting', label: 'Close Transacting' },
+// Spec 60 §Gate actions: the two product-wide gates. Each has one flag of the
+// product snapshot and a pair of commands; every label names its scope.
+const PRODUCT_GATES: readonly {
+  flag: string
+  noun: string
+  open: { type: GateCommand; label: string }
+  close: { type: GateCommand; label: string }
+}[] = [
+  {
+    flag: 'accepting_onboard',
+    noun: 'onboarding',
+    open: { type: 'OpenOnboarding', label: 'Open onboarding for everyone' },
+    close: { type: 'CloseOnboarding', label: 'Close onboarding for everyone' },
+  },
+  {
+    flag: 'accepting_transact',
+    noun: 'transacting',
+    open: { type: 'OpenTransacting', label: 'Open transacting for everyone' },
+    close: { type: 'CloseTransacting', label: 'Close transacting for everyone' },
+  },
 ]
 
-const COUNTERPARTY_COMMANDS: readonly { type: GateCommand; label: string }[] = [
-  { type: 'DisableTx', label: 'Disable Tx' },
-  { type: 'EnableTx', label: 'Enable Tx' },
-]
+const EVERYONE_HEADING = 'This product, every counterparty'
+const ONE_PARTY_HEADING = 'This product, one counterparty'
 
 // Spec 60 §World / Agents on the web client: beside the product list on a
 // wide page, under the selected product on a narrow one. The slot spans every
@@ -127,17 +142,96 @@ function ProductBlock({ productId, product, selected }: Omit<ProductProps, 'vend
   )
 }
 
+interface GateButtonProps {
+  label: string
+  /** The action is the current state, no stream is live, or no counterparty is selected. */
+  blocked: boolean
+  /** Ids of the texts that say why, when the reason is on the page. */
+  describedBy?: string
+  onPress: () => void
+}
+
 /**
- * The gate panel of the selected product (spec 60 §World / Agents on the web
- * client; spec 51 §Agent controls). The target is the product the operator
- * selected, never a default. `DisableTx` / `EnableTx` also need one
- * counterparty, a vendor or a Pop, which starts unselected; `MAL` is never
- * offered. A command only changes control state, at a tick boundary. The
- * three jumps open the other views of this product (spec 60 §In-app links).
+ * One gate command. A blocked button is `aria-disabled`, not `disabled`: its
+ * label stays readable, and a button whose action becomes the current state
+ * under the keyboard keeps focus instead of dropping it to the page. A press
+ * on a blocked button does nothing. The label may carry a counterparty id of
+ * any length, so it wraps.
+ */
+function GateButton({ label, blocked, describedBy, onPress }: GateButtonProps) {
+  return (
+    <button
+      type="button"
+      className="btn max-w-full text-left whitespace-normal [overflow-wrap:anywhere]"
+      aria-disabled={blocked || undefined}
+      aria-describedby={describedBy}
+      onClick={() => {
+        if (!blocked) onPress()
+      }}
+    >
+      {label}
+    </button>
+  )
+}
+
+/** One of the two gate groups: a bordered group named by its heading, so a
+ *  product-wide gate and a counterparty gate never read as one row of buttons. */
+function GateGroup({ heading, children }: { heading: string; children: ReactNode }) {
+  const id = useId()
+  return (
+    <div role="group" aria-labelledby={id} className="border-border flex flex-col gap-2 border p-2">
+      <h4 id={id} className="m-0 font-bold">
+        {heading}
+      </h4>
+      {children}
+    </div>
+  )
+}
+
+/**
+ * The selected counterparty and the state of its gate at this product (spec 60
+ * §Gate actions): `allowed` or `disabled`, from `disabled_counterparties`. The
+ * id is a party link, as every vendor or Pop id shown on Agents is (spec 60
+ * §In-app links, World). When the snapshot does not carry the list, the
+ * counterparty is named and no state is stated.
+ */
+function CounterpartyState({ id, disabled }: { id: string; disabled: boolean | null }) {
+  if (disabled === null) {
+    return (
+      <Fields>
+        <Field label="counterparty">
+          <IdLink id={id} kind="party" />
+        </Field>
+      </Fields>
+    )
+  }
+  return (
+    <Fields>
+      <div>
+        <dt className="tone-muted inline">
+          transactions with <IdLink id={id} kind="party" />
+        </dt>{' '}
+        <dd className={`m-0 inline tone-${disabled ? 'alert' : 'ok'}`}>{disabled ? 'disabled' : 'allowed'}</dd>
+      </div>
+    </Fields>
+  )
+}
+
+/**
+ * The gate panel of the selected product (spec 60 §Gate actions; §World /
+ * Agents on the web client; spec 51 §Agent controls). The target is the
+ * product the operator selected, never a default. Two groups: the gates that
+ * hit every counterparty of the product, and the gate of one counterparty, a
+ * vendor or a Pop, which starts unselected; `MAL` is never offered. The
+ * current state is read from the snapshot, and the action that matches it is
+ * the blocked one. A command only changes control state, at a tick boundary.
+ * The three jumps open the other views of this product (spec 60 §In-app links).
  */
 function GatePanel({ vendorId, productId, product }: ProductProps) {
   const session = useSession()
   const state = useSessionState()
+  const noStreamNote = useId()
+  const needPartyNote = useId()
   const partyOptions: Option[] = [
     { value: SCOPE_NONE, label: '(select a counterparty)' },
     ...counterpartyOptions(state.snapshot),
@@ -146,30 +240,53 @@ function GatePanel({ vendorId, productId, product }: ProductProps) {
   const counterpartyId = party === SCOPE_NONE ? null : party
   // Spec 60 §Web client, Shell: gate commands are disabled while no stream is live.
   const live = commandsEnabled(state)
+  const why = live ? undefined : noStreamNote
+
+  // The state of the selected counterparty, from `disabled_counterparties`.
+  // Null when no counterparty is selected or the snapshot does not carry the list.
+  const closedFor = Array.isArray(product.disabled_counterparties) ? product.disabled_counterparties.map(String) : null
+  const partyDisabled = counterpartyId !== null && closedFor !== null ? closedFor.includes(counterpartyId) : null
+  const partyName = counterpartyId ?? 'one counterparty'
+  // The two counterparty buttons point at every reason on the page that
+  // blocks them: no live stream, and no counterparty selected.
+  const partyWhy = [why, counterpartyId === null ? needPartyNote : undefined].filter(Boolean).join(' ') || undefined
 
   return (
     <Block title={`Gates · ${productLabel(productId, product)} (${productId})`} label={`Gate panel ${productId}`} selected>
-      <Fields>
-        <FlagField label="onboarding" record={product} field="accepting_onboard" on="open" off="closed" />
-        <FlagField label="transacting" record={product} field="accepting_transact" on="open" off="closed" />
-        <DisabledCounterpartiesField record={product} />
-      </Fields>
+      {!live && (
+        <p id={noStreamNote} className="tone-muted m-0">
+          No live stream: gate commands are disabled. Reconnect first.
+        </p>
+      )}
 
-      <div role="group" aria-label="Gate commands" className="flex flex-wrap gap-2">
-        {GATE_COMMANDS.map((command) => (
-          <button
-            key={command.type}
-            type="button"
-            className="btn"
-            disabled={!live}
-            onClick={() => void session.command(command.type, vendorId, productId)}
-          >
-            {command.label}
-          </button>
-        ))}
-      </div>
+      <GateGroup heading={EVERYONE_HEADING}>
+        {PRODUCT_GATES.map((gate) => {
+          // Null when the snapshot does not carry the flag: the state is not
+          // stated and neither button is blocked by it.
+          const open = flagValue(product, gate.flag)
+          return (
+            <div key={gate.flag} className="flex flex-wrap items-center gap-2">
+              <Fields>
+                <FlagField label={gate.noun} record={product} field={gate.flag} on="open" off="closed" />
+              </Fields>
+              <GateButton
+                label={gate.open.label}
+                blocked={!live || open === true}
+                describedBy={why}
+                onPress={() => void session.command(gate.open.type, vendorId, productId)}
+              />
+              <GateButton
+                label={gate.close.label}
+                blocked={!live || open === false}
+                describedBy={why}
+                onPress={() => void session.command(gate.close.type, vendorId, productId)}
+              />
+            </div>
+          )
+        })}
+      </GateGroup>
 
-      <div className="flex flex-wrap items-center gap-2">
+      <GateGroup heading={ONE_PARTY_HEADING}>
         <SelectSlot>
           <ScopeSelect
             label="Counterparty"
@@ -178,25 +295,37 @@ function GatePanel({ vendorId, productId, product }: ProductProps) {
             onChange={(next) => session.setScope('worldCounterparty', next === SCOPE_NONE ? undefined : next)}
           />
         </SelectSlot>
-        <div role="group" aria-label="Counterparty gate commands" className="flex flex-wrap gap-2">
-          {COUNTERPARTY_COMMANDS.map((command) => (
-            <button
-              key={command.type}
-              type="button"
-              className="btn"
-              disabled={!live || counterpartyId === null}
-              onClick={() => {
-                if (counterpartyId !== null) void session.command(command.type, vendorId, productId, counterpartyId)
-              }}
-            >
-              {command.label}
-            </button>
-          ))}
+        {counterpartyId === null ? (
+          <p id={needPartyNote} className="tone-muted m-0">
+            Select a counterparty
+          </p>
+        ) : (
+          <CounterpartyState id={counterpartyId} disabled={partyDisabled} />
+        )}
+        <div className="flex flex-wrap items-center gap-2">
+          <GateButton
+            label={`Disable transactions with ${partyName}`}
+            blocked={!live || counterpartyId === null || partyDisabled === true}
+            describedBy={partyWhy}
+            onPress={() => {
+              if (counterpartyId !== null) void session.command('DisableTx', vendorId, productId, counterpartyId)
+            }}
+          />
+          <GateButton
+            label={`Enable transactions with ${partyName}`}
+            blocked={!live || counterpartyId === null || partyDisabled === false}
+            describedBy={partyWhy}
+            onPress={() => {
+              if (counterpartyId !== null) void session.command('EnableTx', vendorId, productId, counterpartyId)
+            }}
+          />
         </div>
-      </div>
+        <Fields>
+          <DisabledCounterpartiesField record={product} />
+        </Fields>
+      </GateGroup>
 
-      {!live && <Note>No live stream: gate commands are disabled. Reconnect first.</Note>}
-      <Note>Commands apply at a tick boundary. Disable Tx and Enable Tx need a counterparty.</Note>
+      <Note>Commands apply at a tick boundary.</Note>
       <LastAck />
 
       {/* Client-local navigation: available with or without a stream. */}

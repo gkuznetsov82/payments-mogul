@@ -6,6 +6,8 @@
 // snapshot or from an event payload. Field and event names are contract
 // tokens of spec 52.
 
+import { KIND_WORDS, describeContainer, popCashTarget, popClaimTarget, stockLabel } from './containers'
+import type { BalancesTarget } from './containers'
 import { amountNumber } from './format'
 import type {
   ContainerRow,
@@ -284,10 +286,18 @@ export type StockTarget =
   | { kind: 'pop'; popId: string }
   /** World / Agents with `MAL` selected. */
   | { kind: 'mal'; malId: string }
+  /** Accounts / Balances on one row: a Pop's cash in hand, or its claim at its
+   *  custodian (spec 60 §Container kinds, handoff 96). */
+  | { kind: 'balances'; target: BalancesTarget }
+
+/** A Pop's claim total at its custodian. The kind word of one claim row is
+ *  `Claim`; the stock is the snapshot field `bank_claim`, named as World / Pops
+ *  names it. */
+const BANK_CLAIM = 'Bank claim'
 
 export interface Stock {
   key: string
-  /** What the figure is, in snapshot words. */
+  /** What the figure is: the kind words of spec 60 §Container kinds. */
   label: string
   /** The snapshot value as carried: a money object or a bare number. */
   value: Money | number
@@ -304,6 +314,12 @@ function present(value: unknown): value is Money | number {
  * The stocks the Money layer lists on a node (spec 52 §Neighborhood flows),
  * each exactly the latest snapshot field. A field the snapshot does not carry
  * makes no stock. A vendor has none of its own.
+ *
+ * A stock is labelled with the kind words Accounts / Balances uses (spec 60
+ * §Container kinds). A Pop's cash in hand opens the Balances row the World /
+ * Pops link opens, and its bank claim the custodian's Balances row for that
+ * Pop; where the snapshot carries no such row, or the Pop names no custodian,
+ * the stock opens World / Pops like the Pop's other stocks.
  */
 export function stocksOf(node: FlowNodeRef, snapshot: Snapshot | null): Stock[] {
   if (!snapshot) return []
@@ -312,8 +328,15 @@ export function stocksOf(node: FlowNodeRef, snapshot: Snapshot | null): Stock[] 
     const pop = own(snapshot.pops, node.id)
     if (!pop) return out
     const target: StockTarget = { kind: 'pop', popId: node.id }
-    if (present(pop.cash_in_hand)) out.push({ key: 'cash_in_hand', label: 'cash in hand', value: pop.cash_in_hand, currency: null, target })
-    if (present(pop.bank_claim)) out.push({ key: 'bank_claim', label: 'bank claim', value: pop.bank_claim, currency: null, target })
+    const row = (balances: BalancesTarget | null): StockTarget => (balances ? { kind: 'balances', target: balances } : target)
+    if (present(pop.cash_in_hand)) {
+      const cash = row(popCashTarget(snapshot, node.id))
+      out.push({ key: 'cash_in_hand', label: KIND_WORDS.cash_in_hand, value: pop.cash_in_hand, currency: null, target: cash })
+    }
+    if (present(pop.bank_claim)) {
+      const claim = row(popClaimTarget(snapshot, node.id))
+      out.push({ key: 'bank_claim', label: BANK_CLAIM, value: pop.bank_claim, currency: null, target: claim })
+    }
     list<Payload>(pop.product_links).forEach((link, index) => {
       const product = text(link?.product_id) ?? '?'
       if (present(link?.instrument_balance)) {
@@ -328,7 +351,7 @@ export function stocksOf(node: FlowNodeRef, snapshot: Snapshot | null): Stock[] 
   if (node.kind === 'mal') {
     const balance = snapshot.mal?.container_balance
     if (text(snapshot.mal?.mal_id) === node.id && present(balance)) {
-      out.push({ key: 'container_balance', label: 'sink balance', value: balance, currency: null, target: { kind: 'mal', malId: node.id } })
+      out.push({ key: 'container_balance', label: KIND_WORDS.mal_sink, value: balance, currency: null, target: { kind: 'mal', malId: node.id } })
     }
     return out
   }
@@ -338,17 +361,27 @@ export function stocksOf(node: FlowNodeRef, snapshot: Snapshot | null): Stock[] 
     // `mal_id` is `MAL` (spec 60 §Layers): a container row of such an id is
     // not a stock of the product that shares it.
     const namesParty = own(snapshot.pops, node.id) !== undefined || text(snapshot.mal?.mal_id) === node.id
+    const rows: { stock: Stock; ref: string }[] = []
     list<ContainerRow>(namesParty ? [] : snapshot.containers).forEach((row, index) => {
       if (row?.product_id !== node.id || !present(row.current_balance)) return
-      const tags = [text(row.container_ref) ?? '(container)', text(row.holder_id) ?? text(row.pop_id), text(row.claim_ref)]
-      out.push({
-        key: `container${index}`,
-        label: tags.filter((tag): tag is string => tag !== null).join(' · '),
-        value: row.current_balance,
-        currency: text(row.currency),
-        target,
+      rows.push({
+        stock: {
+          key: `container${index}`,
+          label: stockLabel(describeContainer(row, snapshot)),
+          value: row.current_balance,
+          currency: text(row.currency),
+          target,
+        },
+        ref: text(row.container_ref) ?? '(container)',
       })
     })
+    // Two rows of one node that read the same (two plain cash rows) both name
+    // their container, so the operator can tell them apart.
+    const times = new Map<string, number>()
+    for (const { stock } of rows) times.set(stock.label, (times.get(stock.label) ?? 0) + 1)
+    for (const { stock, ref } of rows) {
+      out.push((times.get(stock.label) as number) > 1 ? { ...stock, label: `${stock.label} · ${ref}` } : stock)
+    }
     // One entry per snapshot product entry of that id. Two vendors listing the
     // same product id share one node, so a second entry names its vendor.
     let entries = 0

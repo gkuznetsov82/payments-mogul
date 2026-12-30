@@ -1,10 +1,15 @@
 import { memo, useEffect, useMemo, useRef } from 'react'
+import type { MouseEvent } from 'react'
+import { IdLink } from '../components/IdLink'
 import { LogSection } from '../components/LogSection'
 import { ScopeSelect } from '../components/ScopeSelect'
 import { SubTabs } from '../components/SubTabs'
 import { fmtAmount, fmtCount } from '../format'
+import { backingCashTarget, containerStatement, describeContainer, rowKey } from '../containers'
+import type { ContainerDescription } from '../containers'
+import type { LinkKind } from '../filters'
 import { SUBTABS } from '../nav'
-import { SCOPE_ALL, productIds, resolveScope } from '../scope'
+import { SCOPE_ALL, productIds, productVendor, resolveScope } from '../scope'
 import { useScope } from '../useScope'
 import type { Option } from '../scope'
 import { useSession, useSessionState } from '../session/context'
@@ -16,6 +21,8 @@ const TABS = SUBTABS.accounts.map((id) => ({ id, label: TAB_LABELS[id] }))
 /** Scope keys in `state.ui.scope`. A world reset clears them (spec 60 §Sub-tabs). */
 const SCOPE_PRODUCT = 'accountsProduct'
 const SCOPE_POP = 'accountsPop'
+/** The row an in-app link asked Balances to show: a `rowKey` (handoff 96). */
+const SCOPE_ROW = 'accountsRow'
 
 function text(value: unknown): string | null {
   return typeof value === 'string' && value ? value : null
@@ -103,19 +110,167 @@ function Figure({
   )
 }
 
+/** One piece of a kind statement: plain text, the kind word, or an id that is a link. */
+interface StatementPart {
+  text: string
+  role?: 'word' | LinkKind
+}
+
+/**
+ * The statement of a row (`containerStatement`), cut where its kind word and
+ * its ids sit, so the text shown is that statement and nothing else (spec 60
+ * §Container kinds). The holder of a claim or of an instrument balance may be
+ * a Pop or a product, so the caller says which (`holderRole`); the Pop of
+ * cash in hand is a party; every other id is the product the row is kept on.
+ * An id that is not where the statement is expected to carry it stays plain
+ * text.
+ */
+function statementParts(d: ContainerDescription, holderRole: LinkKind): StatementPart[] {
+  const statement = containerStatement(d)
+  const marks: { start: number; end: number; role: 'word' | LinkKind }[] = []
+  if (!statement.startsWith(d.word)) return [{ text: statement }]
+  marks.push({ start: 0, end: d.word.length, role: 'word' })
+
+  const held = d.kind === 'claim' || d.kind === 'instrument_balance'
+  const lead = held || d.kind === 'cash_in_hand' ? d.holderId : d.productId
+  const head = `${d.word} of `
+  if (lead !== null && statement.startsWith(head + lead)) {
+    const role: LinkKind = held ? holderRole : d.kind === 'cash_in_hand' ? 'party' : 'product'
+    marks.push({ start: head.length, end: head.length + lead.length, role })
+  }
+  if (held && d.productId !== null && statement.endsWith(`, held at ${d.productId}`)) {
+    marks.push({ start: statement.length - d.productId.length, end: statement.length, role: 'product' })
+  }
+
+  const parts: StatementPart[] = []
+  let at = 0
+  for (const mark of marks) {
+    if (mark.start < at) continue
+    if (mark.start > at) parts.push({ text: statement.slice(at, mark.start) })
+    parts.push({ text: statement.slice(mark.start, mark.end), role: mark.role })
+    at = mark.end
+  }
+  if (at < statement.length) parts.push({ text: statement.slice(at) })
+  return parts
+}
+
+/**
+ * Where the holder of a claim or of an instrument balance leads (spec 60
+ * §Container kinds): a Pop of the snapshot opens that Pop's World view; a
+ * product of a vendor opens Agents with that product selected, also when a
+ * vendor carries the same id as the product. An id the snapshot carries as
+ * neither is left to the session, which resolves it or says it is not there.
+ */
+function holderRoleOf(snapshot: Snapshot | null, holderId: string | null): LinkKind {
+  if (holderId === null) return 'any'
+  const pops = snapshot?.pops
+  if (pops != null && Object.prototype.hasOwnProperty.call(pops, holderId)) return 'party'
+  return productVendor(snapshot, holderId) !== null ? 'product' : 'any'
+}
+
+interface KindLineProps {
+  d: ContainerDescription
+  /** How the holder id resolves: see `holderRoleOf`. */
+  holderRole: LinkKind
+  marked: boolean
+  /** Opens the cash row that backs the claim; absent when the row offers none. */
+  onBackingCash?: () => void
+}
+
+/**
+ * The kind of a row in words, with its ids as in-app links (spec 60
+ * §Container kinds): the holder opens that Pop's World view, or Agents with
+ * that product selected; the product the row is kept on, and the vendor that
+ * owns it when the snapshot names one, open Agents; the `MAL` sink names
+ * `MAL` as a party. A claim and an instrument balance offer `Backing cash`.
+ * A click on a link stops at the link (`IdLink` does the same), so it does
+ * not also reach the row and open Movements.
+ */
+function KindLine({ d, holderRole, marked, onBackingCash }: KindLineProps) {
+  return (
+    <div className="tone-muted px-1 pt-1" data-testid="container-kind" data-kind={d.kind}>
+      {marked && (
+        <span aria-hidden="true" className="tone-accent" data-testid="container-row-mark">
+          {'\u25b6 '}
+        </span>
+      )}
+      <span data-testid="container-statement">
+        {statementParts(d, holderRole).map((part, index) =>
+          part.role === 'word' ? (
+            <span key={index} className="tone-text font-bold" data-testid="container-kind-word">
+              {part.text}
+            </span>
+          ) : part.role !== undefined ? (
+            <IdLink key={index} id={part.text} kind={part.role} />
+          ) : (
+            <span key={index}>{part.text}</span>
+          ),
+        )}
+      </span>
+      {d.vendorId !== null && (
+        <span data-testid="container-vendor">
+          {' (vendor '}
+          <IdLink id={d.vendorId} kind="party" />
+          {')'}
+        </span>
+      )}
+      {d.kind === 'mal_sink' && d.productId !== null && (
+        <span data-testid="container-party">
+          {' (party '}
+          <IdLink id={d.productId} kind="party" />
+          {')'}
+        </span>
+      )}
+      {onBackingCash && (
+        <>
+          {' \u00b7 '}
+          <button
+            type="button"
+            className="link"
+            title="Open the cash row of this product that backs the balance"
+            onClick={(event: MouseEvent) => {
+              event.stopPropagation()
+              onBackingCash()
+            }}
+          >
+            Backing cash
+          </button>
+        </>
+      )}
+    </div>
+  )
+}
+
+interface ItemProps {
+  row: ContainerRow
+  snapshot: Snapshot | null
+  dp: number
+  scopedPop: string | null
+  /** The stored Pop scope of Balances, as `ui.scope` holds it. */
+  popScope: string | undefined
+  /** The row an in-app link asked Balances to show. */
+  marked: boolean
+}
+
 /**
  * One container row (spec 60 View D). The authoritative `current_balance` is
  * the primary figure. `movement_net` is a diagnostic total of transfers and is
  * labelled as such, apart from the balance. Every field is shown only when the
  * snapshot row carries it (ADR-0009 decision 11).
  *
- * The whole row is an in-app link to Accounts / Movements (spec 60 §In-app
- * links, Accounts): product and container of the row, holder when the row
- * names one in `pop_id` or `holder_id`, claim when it carries `claim_ref`.
- * A row that names no holder takes the Pop that Balances is scoped to.
+ * The row states its kind in words on a line of its own, whose ids are links
+ * (spec 60 §Container kinds, handoff 96). Under it, the row's button is the
+ * in-app link to Accounts / Movements (spec 60 §In-app links, Accounts):
+ * product and container of the row, holder when the row names one in `pop_id`
+ * or `holder_id`, claim when it carries `claim_ref`. A row that names no
+ * holder takes the Pop that Balances is scoped to. The kind line and the
+ * button are siblings, so no control sits inside another. A click anywhere
+ * else on the row opens Movements too; a link on the kind line does not.
  */
-function ContainerItem({ row, dp, scopedPop }: { row: ContainerRow; dp: number; scopedPop: string | null }) {
+function ContainerItem({ row, snapshot, dp, scopedPop, popScope, marked }: ItemProps) {
   const session = useSession()
+  const kind = useMemo(() => describeContainer(row, snapshot), [row, snapshot])
+  const holderRole = useMemo(() => holderRoleOf(snapshot, kind.holderId), [snapshot, kind])
   const currency = text(row.currency)
   const amount = (value: unknown) => fmtAmount(value, dp, currency)
   const movement = [
@@ -128,6 +283,22 @@ function ContainerItem({ row, dp, scopedPop }: { row: ContainerRow; dp: number; 
   ].filter((part) => part !== null)
   const product = text(row.product_id) ?? undefined
   const container = text(row.container_ref) ?? undefined
+  const linked = product !== undefined || container !== undefined
+  const openMovements = () =>
+    session.openAccountsMovements({
+      product,
+      container,
+      holder: text(row.pop_id) ?? text(row.holder_id) ?? scopedPop ?? undefined,
+      claim: text(row.claim_ref) ?? undefined,
+    })
+  // Backing cash (spec 60): Balances on the same product, on the row of that
+  // product with no holder that is not a sink. The Pop selector is left as
+  // the operator set it: the cash row names no Pop, so it is shown either way.
+  const backed = kind.kind === 'claim' || kind.kind === 'instrument_balance' ? kind.productId : null
+  const openBackingCash =
+    backed !== null
+      ? () => session.openBalancesRow({ ...backingCashTarget(snapshot, backed), popId: popScope })
+      : undefined
   const body = (
     <>
       {present(row.path) && (
@@ -163,20 +334,28 @@ function ContainerItem({ row, dp, scopedPop }: { row: ContainerRow; dp: number; 
   )
   return (
     // The side padding keeps the focus ring of the row inside the scroll area.
-    <li className="border-t border-[var(--color-border)] px-1" data-testid="container-row">
-      {product !== undefined || container !== undefined ? (
+    // The left border is the mark of the row a link asked for; it is always
+    // there, transparent, so marking a row does not move its text.
+    <li
+      className={`border-t border-l-4 border-[var(--color-border)] px-1 ${
+        marked ? 'border-l-[var(--color-accent)]' : 'border-l-transparent'
+      } ${linked ? 'cursor-pointer' : ''}`}
+      data-testid="container-row"
+      aria-current={marked ? 'true' : undefined}
+      onClick={linked ? openMovements : undefined}
+    >
+      <KindLine d={kind} holderRole={holderRole} marked={marked} onBackingCash={openBackingCash} />
+      {linked ? (
         <button
           type="button"
           className="block w-full cursor-pointer border-0 bg-transparent px-1 py-1 text-left hover:bg-[var(--color-border)]"
           title="Open the movements of this container"
-          onClick={() =>
-            session.openAccountsMovements({
-              product,
-              container,
-              holder: text(row.pop_id) ?? text(row.holder_id) ?? scopedPop ?? undefined,
-              claim: text(row.claim_ref) ?? undefined,
-            })
-          }
+          data-row-link="movements"
+          onClick={(event: MouseEvent) => {
+            // The row would open Movements a second time.
+            event.stopPropagation()
+            openMovements()
+          }}
         >
           {body}
         </button>
@@ -212,6 +391,12 @@ interface TreeProps {
   pop: string
   /** The Pop ids of the snapshot: tells a Pop's claim row from an issuer's. */
   pops: ReadonlySet<string>
+  /** The snapshot the rows come from: the kind of a row is read from it. */
+  snapshot: Snapshot | null
+  /** The stored Pop scope, as `ui.scope` holds it. */
+  popScope: string | undefined
+  /** `rowKey` of the row an in-app link asked for, when one did. */
+  target: string | undefined
   dp: number
 }
 
@@ -219,9 +404,11 @@ interface TreeProps {
  * The container hierarchy for the selected scope, grouped by product and
  * sorted by path. Memoized on the snapshot's rows, so stream events that
  * carry no snapshot do no work here (spec 60 §Display rules, Once per tick).
- * A product heading is an in-app link to that product's movements.
+ * A product heading is an in-app link to that product's movements. The row an
+ * in-app link asked for is marked while the scope shows it; a row the scope
+ * hides, or one that left the snapshot, marks nothing.
  */
-const ContainerTree = memo(function ContainerTree({ rows, product, pop, pops, dp }: TreeProps) {
+const ContainerTree = memo(function ContainerTree({ rows, product, pop, pops, snapshot, popScope, target, dp }: TreeProps) {
   const session = useSession()
   const groups = useMemo(() => {
     const byProduct = new Map<string, ContainerRow[]>()
@@ -278,7 +465,15 @@ const ContainerTree = memo(function ContainerTree({ rows, product, pop, pops, dp
           </h3>
           <ul className="m-0 list-none p-0">
             {group.rows.map((row, index) => (
-              <ContainerItem key={group.keys[index]} row={row} dp={dp} scopedPop={pop !== SCOPE_ALL ? pop : null} />
+              <ContainerItem
+                key={group.keys[index]}
+                row={row}
+                snapshot={snapshot}
+                dp={dp}
+                scopedPop={pop !== SCOPE_ALL ? pop : null}
+                popScope={popScope}
+                marked={target !== undefined && rowKey(row) === target}
+              />
             ))}
           </ul>
         </section>
@@ -291,6 +486,7 @@ const ContainerTree = memo(function ContainerTree({ rows, product, pop, pops, dp
  * Accounts / Balances (spec 60 §Scope selectors, §Books and Accounts). Rows,
  * balances and movement totals are those of `snapshot.containers[]`; nothing
  * is accumulated from events (criterion 15). A scope selector hides rows.
+ * The kind of each row is stated from the snapshot (spec 60 §Container kinds).
  */
 function Balances() {
   const session = useSession()
@@ -321,10 +517,21 @@ function Balances() {
   const pop = hasPopScope ? resolveScope(state.ui.scope[SCOPE_POP], popOptions, popOptions[1].value) : SCOPE_ALL
 
   // An in-app link that lands on Balances moves keyboard focus to the
-  // containers (spec 60 §In-app links). The request is taken once.
+  // containers (spec 60 §In-app links). A link that names one row (spec 60
+  // §Container kinds) brings that row into view and puts focus on its
+  // Movements button. The request is taken once.
   const regionRef = useRef<HTMLElement | null>(null)
   useEffect(() => {
-    if (session.consumeFocus('accounts-balances')) regionRef.current?.focus()
+    if (!session.consumeFocus('accounts-balances')) return
+    const region = regionRef.current
+    const row = region?.querySelector<HTMLElement>('li[aria-current="true"]') ?? null
+    const link = row?.querySelector<HTMLElement>('button[data-row-link]') ?? null
+    if (row === null || link === null) {
+      region?.focus()
+      return
+    }
+    if (typeof row.scrollIntoView === 'function') row.scrollIntoView({ block: 'nearest' })
+    link.focus()
   })
 
   return (
@@ -334,6 +541,8 @@ function Balances() {
           label="Product"
           value={product}
           options={productOptions}
+          // The session drops the marked row with either selector: the
+          // operator who changes the scope has moved on from the link.
           onChange={(value) => session.setScope(SCOPE_PRODUCT, value)}
         />
         {hasPopScope && (
@@ -341,8 +550,9 @@ function Balances() {
         )}
       </div>
       <p className="tone-muted m-0 text-xs">
-        Current balance is the authoritative balance of the snapshot. Movement net is a diagnostic total of transfers
-        and is not the balance. A product heading or a container row opens its movements.
+        Each row states its kind. Current balance is the authoritative balance of the snapshot. Movement net is a
+        diagnostic total of transfers and is not the balance. A product heading or a container row opens its movements;
+        an id on the kind line opens its World view.
       </p>
       <section
         ref={regionRef}
@@ -351,7 +561,16 @@ function Balances() {
         tabIndex={0}
         className="panel min-h-32 flex-1 overflow-auto text-xs"
       >
-        <ContainerTree rows={rows} product={product} pop={pop} pops={pops} dp={state.amountScaleDp} />
+        <ContainerTree
+          rows={rows}
+          product={product}
+          pop={pop}
+          pops={pops}
+          snapshot={snapshot}
+          popScope={state.ui.scope[SCOPE_POP]}
+          target={state.ui.scope[SCOPE_ROW]}
+          dp={state.amountScaleDp}
+        />
       </section>
     </div>
   )

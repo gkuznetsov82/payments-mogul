@@ -59,13 +59,15 @@ function compare(a: string, b: string): number {
  * One React key per row, kept by the row when another row appears before it.
  * A ledger row is a button (spec 60 §In-app links): a key made of the row's
  * position would rebuild the button under the operator's focus each time a
- * new ledger sorts above it (spec 60 §Display rules, Stable lists). Rows that
+ * new ledger sorts above it (spec 60 §Display rules, Stable lists). A ledger
+ * kept per holder is one row per holder (spec 52: keyed `product_id`,
+ * `ledger_ref`, `holder_id`), so the holder is part of the identity. Rows that
  * share an identity are told apart by their order among themselves.
  */
 function rowKeys(rows: LedgerRow[]): string[] {
   const seen = new Map<string, number>()
   return rows.map((row) => {
-    const id = `${text(row, 'ledger_ref')}\u0000${text(row, 'path')}`
+    const id = `${text(row, 'ledger_ref')}\u0000${text(row, 'path')}\u0000${text(row, 'holder_id')}`
     const nth = seen.get(id) ?? 0
     seen.set(id, nth + 1)
     return `${id}\u0000${nth}`
@@ -86,7 +88,12 @@ function groupRows(rows: LedgerRow[], scope: string): Group[] {
   return [...byProduct.keys()].sort().map((productId) => {
     const sorted = (byProduct.get(productId) ?? [])
       .slice()
-      .sort((a, b) => compare(text(a, 'path'), text(b, 'path')) || compare(text(a, 'ledger_ref'), text(b, 'ledger_ref')))
+      .sort(
+        (a, b) =>
+          compare(text(a, 'path'), text(b, 'path')) ||
+          compare(text(a, 'ledger_ref'), text(b, 'ledger_ref')) ||
+          compare(text(a, 'holder_id'), text(b, 'holder_id')),
+      )
     return { productId, rows: sorted, keys: rowKeys(sorted) }
   })
 }
@@ -97,7 +104,9 @@ interface TableProps {
 }
 
 /** One ledger line: path, ref, posting count, net. The cells sit on the
- *  columns of the list's grid, so a line that is a link keeps its layout. */
+ *  columns of the list's grid, so a line that is a link keeps its layout. A
+ *  ledger kept per holder names its holder beside the ref (spec 60 §Web
+ *  client, Session and history); a product-wide ledger carries none. */
 function LedgerCells({ row, dp }: { row: LedgerRow; dp: number }) {
   return (
     <>
@@ -106,6 +115,7 @@ function LedgerCells({ row, dp }: { row: LedgerRow; dp: number }) {
       </span>{' '}
       <span className="tone-muted whitespace-pre" data-cell="ledger_ref">
         {text(row, 'ledger_ref')}
+        {text(row, 'holder_id') !== '' && <span data-field="holder_id"> holder={text(row, 'holder_id')}</span>}
       </span>{' '}
       <span className="whitespace-pre text-right" data-cell="posting_count">
         {has(row, 'posting_count') ? fmtCount(row.posting_count) : ''}

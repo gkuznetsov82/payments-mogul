@@ -3,8 +3,13 @@
 // stocks spec 52 §Neighborhood flows names, and the flows of the committed
 // tick of spec 60 §Layers. The rules below are written out from the spec
 // text. Every id is fixture data of an invented world.
+//
+// Handoff 96 (criterion 9; spec 60 §Container kinds, the last Links bullet):
+// a stock is labelled with the kind words Accounts / Balances uses, and a
+// Pop's cash-in-hand and bank-claim stocks open their Balances rows.
 
 import { describe, expect, it } from 'vitest'
+import { KIND_WORDS, containerStatement, describeContainer, popCashTarget, popClaimTarget, rowKey, stockLabel } from './containers'
 import {
   COLUMN_GAP,
   FLOW_LAYERS,
@@ -530,7 +535,9 @@ describe('buildGraph: the rules combined', () => {
       ['held_amount', 4],
     ])
     // `hasOwnProperty` is a product; its one row is held by the Pop `__proto__`.
-    expect(stocksOf({ kind: 'product', id: 'hasOwnProperty' }, snapshot).map((stock) => [stock.label, stock.value])).toEqual([['c · __proto__', 9]])
+    expect(stocksOf({ kind: 'product', id: 'hasOwnProperty' }, snapshot).map((stock) => [stock.label, stock.value])).toEqual([
+      ['Instrument balance of __proto__', 9],
+    ])
     // `__proto__` names a Pop here, so the product of that id lists no container row.
     expect(stocksOf({ kind: 'product', id: '__proto__' }, snapshot)).toEqual([])
     expect(popLink(snapshot, 'isPrototypeOf', 'toString')).toMatchObject({ active_count: 2 })
@@ -992,9 +999,13 @@ describe('stocksOf (spec 52 §Neighborhood flows, spec 60 §Clicks, criterion 9)
     expect(stocks[1].value).toBe(source.bank_claim)
     expect(stocks[2].value).toBe(links[0].instrument_balance)
     expect(stocks[3].value).toBe(links[0].held_amount)
-    expect(stocks.map((stock) => stock.label)).toEqual(['cash in hand', 'bank claim', 'p_card balance', 'p_card held'])
-    // Spec 60 §Clicks: a stock on a Pop opens World / Pops for that Pop.
-    for (const stock of stocks) expect(stock.target).toEqual({ kind: 'pop', popId: 'pop_m' })
+    expect(stocks.map((stock) => stock.label)).toEqual(['Cash in hand', 'Bank claim', 'p_card balance', 'p_card held'])
+    // Spec 60 §Clicks, after handoff 96: cash in hand and bank claim open
+    // their Balances rows; a link stock still opens World / Pops for that Pop.
+    const rows = snapshot.containers as ContainerRow[]
+    expect(stocks[0].target).toEqual({ kind: 'balances', target: { productId: 'pop_m', row: rowKey(rows[1]) } })
+    expect(stocks[1].target).toEqual({ kind: 'balances', target: { productId: 'p_bank', popId: 'pop_m', row: rowKey(rows[3]) } })
+    for (const stock of stocks.slice(2)) expect(stock.target).toEqual({ kind: 'pop', popId: 'pop_m' })
     expect(stocks.map((stock) => fmtAmount(stock.value, 2, stock.currency))).toEqual(['500.00 USD', '1,500.00 USD', '77.70 USD', '3.30 USD'])
   })
 
@@ -1016,7 +1027,7 @@ describe('stocksOf (spec 52 §Neighborhood flows, spec 60 §Clicks, criterion 9)
     }
     const stocks = stocksOf({ kind: 'pop', id: 'pop_m' }, snapshot)
     expect(stocks.map((stock) => [stock.key, stock.label, stock.value])).toEqual([
-      ['cash_in_hand', 'cash in hand', 0],
+      ['cash_in_hand', 'Cash in hand', 0],
       ['link0:balance', 'p_one balance', { amount: '0.00', currency: 'USD' }],
       ['link1:held', 'p_two held', 0],
       ['link3:balance', 'p_four balance', 8.5],
@@ -1042,12 +1053,14 @@ describe('stocksOf (spec 52 §Neighborhood flows, spec 60 §Clicks, criterion 9)
     const snapshot = worldSnapshot()
     const rows = snapshot.containers as ContainerRow[]
     const bank = stocksOf({ kind: 'product', id: 'p_bank' }, snapshot)
+    // The kind words of spec 60 §Container kinds, not the container ref. This
+    // world names no product class, so the bank's own row is plain cash.
     expect(bank.map((stock) => [stock.label, stock.value, stock.currency])).toEqual([
-      ['vault', 10000, 'USD'],
-      ['deposits · pop_m · own_funds', 1500, 'USD'],
-      ['deposits · p_card · fees', 150, 'USD'],
+      ['Cash', 10000, 'USD'],
+      ['Claim of pop_m · own_funds', 1500, 'USD'],
+      ['Claim of p_card · fees', 150, 'USD'],
       // A zero balance is a stock.
-      ['deposits · p_card · settlement', 0, 'USD'],
+      ['Claim of p_card · settlement', 0, 'USD'],
     ])
     expect(bank.map((stock) => stock.value)).toEqual(rows.filter((entry) => entry.product_id === 'p_bank').map((entry) => entry.current_balance))
     // Rows that differ only in holder or in claim_ref can be told apart.
@@ -1058,8 +1071,8 @@ describe('stocksOf (spec 52 §Neighborhood flows, spec 60 §Clicks, criterion 9)
 
     const card = stocksOf({ kind: 'product', id: 'p_card' }, snapshot)
     expect(card.map((stock) => [stock.key, stock.label, stock.currency])).toEqual([
-      ['container6', 'customer_cash', 'USD'],
-      ['container7', 'customer_funds · pop_m', 'USD'],
+      ['container6', 'Cash', 'USD'],
+      ['container7', 'Instrument balance of pop_m', 'USD'],
       ['held_amount', 'held', null],
     ])
     expect(card[2].value).toBe(snapshot.vendors!.v_zeta.products!.p_card.held_amount)
@@ -1082,9 +1095,11 @@ describe('stocksOf (spec 52 §Neighborhood flows, spec 60 §Clicks, criterion 9)
     }
     const stocks = stocksOf({ kind: 'product', id: 'p_a' }, snapshot)
     expect(stocks.map((stock) => [stock.key, stock.label, stock.value, stock.currency])).toEqual([
-      ['container0', 'as_money', balance, 'EUR'],
-      ['container3', 'no_currency', -3.5, null],
-      ['container4', '(container) · pop_old_style', 2, null],
+      // Two plain cash rows of one node: both name their container.
+      ['container0', 'Cash · as_money', balance, 'EUR'],
+      ['container3', 'Cash · no_currency', -3.5, null],
+      // A row that names its Pop in `pop_id` only is that Pop's balance.
+      ['container4', 'Instrument balance of pop_old_style', 2, null],
     ])
     expect(stocks[0].value).toBe(balance)
   })
@@ -1142,7 +1157,7 @@ describe('stocksOf (spec 52 §Neighborhood flows, spec 60 §Clicks, criterion 9)
     const snapshot = worldSnapshot()
     const stocks = stocksOf({ kind: 'mal', id: 'mal_x' }, snapshot)
     expect(stocks).toEqual([
-      { key: 'container_balance', label: 'sink balance', value: { amount: '900.00', currency: 'USD' }, currency: null, target: { kind: 'mal', malId: 'mal_x' } },
+      { key: 'container_balance', label: 'MAL sink', value: { amount: '900.00', currency: 'USD' }, currency: null, target: { kind: 'mal', malId: 'mal_x' } },
     ])
     expect(stocks[0].value).toBe(snapshot.mal!.container_balance)
     // Not the MAL of this snapshot: nothing.
@@ -1175,6 +1190,286 @@ describe('stocksOf (spec 52 §Neighborhood flows, spec 60 §Clicks, criterion 9)
     expect(popLink(snapshot, 'pop_b', 'p_card')).toBeNull()
     expect(popLink(snapshot, 'pop_gone', 'p_card')).toBeNull()
     expect(popLink(null, 'pop_m', 'p_card')).toBeNull()
+  })
+})
+
+// ---------------------------------------------------------------- stock labels and Pop stock targets (handoff 96)
+
+/**
+ * A world shaped like the default one (spec 52 §Money storage), with invented
+ * ids: two issuers whose cards keep customer-funds cash and a balance row per
+ * Pop, one bank that is custodian of the banked Pop and correspondent of both
+ * issuers (cash, the Pop's claim, a fee claim and a settlement claim of each
+ * issuer), a rail and a scheme whose containers are sinks, a product with one
+ * plain container, a banked Pop, an unbanked Pop and `MAL`.
+ */
+function moneyWorld(): Snapshot {
+  const card = (id: string) => product(id, ['p_bank', 'p_rail'], { product_class: 'RetailPayment-Card-Prepaid', held_amount: usd('4.00') })
+  const held = (id: string, extra: Partial<ContainerRow> = {}) => ({ holder_id: id, pop_id: id, ...extra })
+  return {
+    tick_id: 3,
+    vendors: vendors({
+      v_one: [card('p_card_a')],
+      v_two: [card('p_card_b')],
+      v_bank: [product('p_bank', ['p_rail'], { product_class: 'CustodianProduct' })],
+      v_rail: [product('p_rail', [], { product_class: 'SinkProduct' })],
+      v_scheme: [product('p_scheme', [], { product_class: 'SinkProduct' })],
+      v_plain: [product('p_plain', [], { product_class: 'GenericProduct' })],
+    }),
+    pops: {
+      pop_m: pop('pop_m', {
+        cash_in_hand: usd('400.00'),
+        bank_claim: usd('1600.00'),
+        custodian_product_id: 'p_bank',
+        product_links: [
+          link('p_card_a', { instrument_balance: usd('70.00'), held_amount: usd('4.00') }),
+          link('p_card_b', { instrument_balance: usd('30.00'), held_amount: usd('0.00') }),
+        ],
+      }),
+      pop_u: pop('pop_u', { cash_in_hand: usd('55.00'), bank_claim: usd('0.00'), custodian_product_id: null, product_links: [] }),
+    },
+    mal: { mal_id: 'mal_x', mal_label: 'Everything Else', container_balance: usd('900.00') },
+    containers: [
+      /*  0 */ row('mal_x', 'mal_sink_container', { is_sink: true, current_balance: 900 }),
+      /*  1 */ row('pop_m', 'pop_cash', { is_sink: false, current_balance: 400 }),
+      /*  2 */ row('pop_u', 'pop_cash', { is_sink: false, current_balance: 55 }),
+      /*  3 */ row('p_rail', 'rail_settlement_container', { is_sink: true, current_balance: 12 }),
+      /*  4 */ row('p_card_a', 'customer_funds_cash_container', { is_sink: false, current_balance: 70 }),
+      /*  5 */ row('p_card_a', 'customer_funds_container', held('pop_m', { is_sink: false, current_balance: 70 })),
+      /*  6 */ row('p_card_b', 'customer_funds_cash_container', { is_sink: false, current_balance: 30 }),
+      /*  7 */ row('p_card_b', 'customer_funds_container', held('pop_m', { is_sink: false, current_balance: 30 })),
+      /*  8 */ row('p_bank', 'custodian_cash_container', { is_sink: false, current_balance: 21630 }),
+      /*  9 */ row('p_bank', 'deposit_container', held('pop_m', { claim_ref: 'own_funds', is_sink: false, current_balance: 1600 })),
+      /* 10 */ row('p_bank', 'deposit_container', { holder_id: 'p_card_a', claim_ref: 'fees', is_sink: false, current_balance: 15 }),
+      /* 11 */ row('p_bank', 'deposit_container', { holder_id: 'p_card_a', claim_ref: 'settlement', is_sink: false, current_balance: 10000 }),
+      /* 12 */ row('p_bank', 'deposit_container', { holder_id: 'p_card_b', claim_ref: 'fees', is_sink: false, current_balance: 15 }),
+      /* 13 */ row('p_bank', 'deposit_container', { holder_id: 'p_card_b', claim_ref: 'settlement', is_sink: false, current_balance: 10000 }),
+      /* 14 */ row('p_scheme', 'scheme_settlement_container', { is_sink: true, current_balance: 0 }),
+      /* 15 */ row('p_plain', 'float', { is_sink: false, current_balance: 8 }),
+    ],
+  }
+}
+
+const labelsOf = (node: FlowNodeRef, snapshot: Snapshot) => stocksOf(node, snapshot).map((stock) => stock.label)
+
+describe('stocksOf: kind words on every stock (handoff 96 criterion 9, spec 60 §Container kinds)', () => {
+  it('labels each container stock of a product with its kind, on a world shaped like the default one', () => {
+    const snapshot = moneyWorld()
+    // An issuer: its customer-funds cash, the Pop's balance on the instrument, then its holds.
+    expect(labelsOf({ kind: 'product', id: 'p_card_a' }, snapshot)).toEqual(['Customer-funds cash', 'Instrument balance of pop_m', 'held'])
+    expect(labelsOf({ kind: 'product', id: 'p_card_b' }, snapshot)).toEqual(['Customer-funds cash', 'Instrument balance of pop_m', 'held'])
+    // The bank: its cash, the Pop's claim, and each issuer's two claims, told apart by claim ref.
+    expect(labelsOf({ kind: 'product', id: 'p_bank' }, snapshot)).toEqual([
+      'Custodian cash',
+      'Claim of pop_m · own_funds',
+      'Claim of p_card_a · fees',
+      'Claim of p_card_a · settlement',
+      'Claim of p_card_b · fees',
+      'Claim of p_card_b · settlement',
+    ])
+    expect(labelsOf({ kind: 'product', id: 'p_rail' }, snapshot)).toEqual(['Sink'])
+    expect(labelsOf({ kind: 'product', id: 'p_scheme' }, snapshot)).toEqual(['Sink'])
+    expect(labelsOf({ kind: 'product', id: 'p_plain' }, snapshot)).toEqual(['Cash'])
+  })
+
+  it('labels the stocks of a Pop and of MAL with the same words', () => {
+    const snapshot = moneyWorld()
+    expect(labelsOf({ kind: 'pop', id: 'pop_m' }, snapshot)).toEqual([
+      'Cash in hand',
+      'Bank claim',
+      'p_card_a balance',
+      'p_card_a held',
+      'p_card_b balance',
+      'p_card_b held',
+    ])
+    expect(labelsOf({ kind: 'pop', id: 'pop_u' }, snapshot)).toEqual(['Cash in hand', 'Bank claim'])
+    expect(labelsOf({ kind: 'mal', id: 'mal_x' }, snapshot)).toEqual(['MAL sink'])
+    expect(KIND_WORDS.cash_in_hand).toBe('Cash in hand')
+    expect(KIND_WORDS.mal_sink).toBe('MAL sink')
+  })
+
+  it('says of every container stock what Accounts / Balances says of that row, without the product', () => {
+    const snapshot = moneyWorld()
+    const rows = snapshot.containers as ContainerRow[]
+    const words = Object.values(KIND_WORDS)
+    let checked = 0
+    for (const node of buildGraph(snapshot).nodes.values()) {
+      for (const stock of stocksOf(node, snapshot)) {
+        const match = /^container(\d+)$/.exec(stock.key)
+        if (!match) continue
+        const described = describeContainer(rows[Number(match[1])], snapshot)
+        expect(stock.label).toBe(stockLabel(described))
+        // The Balances statement of the row begins with the stock's label.
+        expect(containerStatement(described).startsWith(stock.label)).toBe(true)
+        expect(words.some((word) => stock.label === word || stock.label.startsWith(`${word} of `))).toBe(true)
+        // No container ref is the label any more.
+        expect(stock.label).not.toContain(rows[Number(match[1])].container_ref as string)
+        checked += 1
+      }
+    }
+    // Every row of a vendor product: all but the Pop and MAL rows.
+    expect(checked).toBe(13)
+  })
+
+  it('keeps the values, keys, order, currencies and product targets it had', () => {
+    const snapshot = moneyWorld()
+    const rows = snapshot.containers as ContainerRow[]
+    const bank = stocksOf({ kind: 'product', id: 'p_bank' }, snapshot)
+    expect(bank.map((stock) => stock.key)).toEqual(['container8', 'container9', 'container10', 'container11', 'container12', 'container13'])
+    expect(bank.map((stock) => stock.value)).toEqual(rows.slice(8, 14).map((entry) => entry.current_balance))
+    for (const stock of bank) {
+      expect(stock.currency).toBe('USD')
+      expect(stock.target).toEqual({ kind: 'product', productId: 'p_bank' })
+    }
+    const card = stocksOf({ kind: 'product', id: 'p_card_a' }, snapshot)
+    expect(card.map((stock) => [stock.key, stock.value])).toEqual([
+      ['container4', 70],
+      ['container5', 70],
+      ['held_amount', { amount: '4.00', currency: 'USD' }],
+    ])
+    for (const stock of card) expect(stock.target).toEqual({ kind: 'product', productId: 'p_card_a' })
+  })
+
+  it('two rows of one node that would read the same both name their container', () => {
+    const snapshot = moneyWorld()
+    snapshot.containers = [
+      ...(snapshot.containers as ContainerRow[]),
+      /* 16 */ row('p_plain', 'reserve', { current_balance: 2 }),
+      /* 17 */ row('p_bank', 'second_vault', { current_balance: 5 }),
+      /* 18 */ row('p_rail', 'second_sink', { is_sink: true, current_balance: 1 }),
+      /* 19 */ row('p_card_a', 'second_funds', { holder_id: 'pop_m', pop_id: 'pop_m', current_balance: 3 }),
+      /* 20 */ row('p_bank', 'second_deposits', { holder_id: 'p_card_a', claim_ref: 'fees', current_balance: 6 }),
+    ]
+    expect(stocksOf({ kind: 'product', id: 'p_plain' }, snapshot).map((stock) => [stock.key, stock.label, stock.value])).toEqual([
+      ['container15', 'Cash · float', 8],
+      ['container16', 'Cash · reserve', 2],
+    ])
+    expect(labelsOf({ kind: 'product', id: 'p_rail' }, snapshot)).toEqual(['Sink · rail_settlement_container', 'Sink · second_sink'])
+    expect(labelsOf({ kind: 'product', id: 'p_card_a' }, snapshot)).toEqual([
+      'Customer-funds cash',
+      'Instrument balance of pop_m · customer_funds_container',
+      'Instrument balance of pop_m · second_funds',
+      'held',
+    ])
+    // Only the rows that collide name their container; the others keep the short label.
+    expect(labelsOf({ kind: 'product', id: 'p_bank' }, snapshot)).toEqual([
+      'Custodian cash · custodian_cash_container',
+      'Claim of pop_m · own_funds',
+      'Claim of p_card_a · fees · deposit_container',
+      'Claim of p_card_a · settlement',
+      'Claim of p_card_b · fees',
+      'Claim of p_card_b · settlement',
+      'Custodian cash · second_vault',
+      'Claim of p_card_a · fees · second_deposits',
+    ])
+    for (const id of ['p_plain', 'p_rail', 'p_card_a', 'p_bank']) {
+      const labels = labelsOf({ kind: 'product', id }, snapshot)
+      expect(new Set(labels).size).toBe(labels.length)
+    }
+    // A row that carries no container ref still gets a word for it.
+    const bare: Snapshot = {
+      vendors: vendors({ v_one: [product('p_a')] }),
+      containers: [row('p_a', 'named'), { product_id: 'p_a', current_balance: 2 }],
+    }
+    expect(labelsOf({ kind: 'product', id: 'p_a' }, bare)).toEqual(['Cash · named', 'Cash · (container)'])
+  })
+
+  it('a kind is read from the snapshot: the same row reads differently in another world', () => {
+    const snapshot = moneyWorld()
+    // The bank is no custodian here, and the issuer's cash row has another ref.
+    snapshot.vendors!.v_bank.products!.p_bank.product_class = 'GenericProduct'
+    ;(snapshot.containers as ContainerRow[])[4].container_ref = 'operating_cash'
+    expect(labelsOf({ kind: 'product', id: 'p_bank' }, snapshot)[0]).toBe('Cash')
+    expect(labelsOf({ kind: 'product', id: 'p_card_a' }, snapshot)[0]).toBe('Cash')
+    // A sink of a custodian is a sink, not custodian cash.
+    const sinking = moneyWorld()
+    ;(sinking.containers as ContainerRow[])[8].is_sink = true
+    expect(labelsOf({ kind: 'product', id: 'p_bank' }, sinking)[0]).toBe('Sink')
+  })
+})
+
+describe('stocksOf: where a Pop stock opens (handoff 96 criterion 9, spec 60 §Container kinds, Links)', () => {
+  const targetOf = (snapshot: Snapshot, popId: string, key: string) =>
+    stocksOf({ kind: 'pop', id: popId }, snapshot).find((stock) => stock.key === key)?.target
+
+  it('cash in hand opens the Balances row the World / Pops link opens', () => {
+    const snapshot = moneyWorld()
+    const rows = snapshot.containers as ContainerRow[]
+    for (const [popId, index] of [
+      ['pop_m', 1],
+      ['pop_u', 2],
+    ] as const) {
+      const target = targetOf(snapshot, popId, 'cash_in_hand')
+      expect(target).toEqual({ kind: 'balances', target: popCashTarget(snapshot, popId) })
+      expect(target).toEqual({ kind: 'balances', target: { productId: popId, row: rowKey(rows[index]) } })
+    }
+  })
+
+  it('bank claim opens the custodian Balances row for that Pop', () => {
+    const snapshot = moneyWorld()
+    const rows = snapshot.containers as ContainerRow[]
+    const target = targetOf(snapshot, 'pop_m', 'bank_claim')
+    expect(target).toEqual({ kind: 'balances', target: popClaimTarget(snapshot, 'pop_m') })
+    expect(target).toEqual({ kind: 'balances', target: { productId: 'p_bank', popId: 'pop_m', row: rowKey(rows[9]) } })
+  })
+
+  it('a Pop with no custodian keeps World / Pops for bank claim, and one with no cash row keeps it for cash in hand', () => {
+    const snapshot = moneyWorld()
+    expect(popClaimTarget(snapshot, 'pop_u')).toBeNull()
+    expect(targetOf(snapshot, 'pop_u', 'bank_claim')).toEqual({ kind: 'pop', popId: 'pop_u' })
+    snapshot.containers = (snapshot.containers as ContainerRow[]).filter((entry) => entry.product_id !== 'pop_u')
+    expect(popCashTarget(snapshot, 'pop_u')).toBeNull()
+    expect(targetOf(snapshot, 'pop_u', 'cash_in_hand')).toEqual({ kind: 'pop', popId: 'pop_u' })
+    // No container list at all.
+    delete snapshot.containers
+    expect(targetOf(snapshot, 'pop_m', 'cash_in_hand')).toEqual({ kind: 'pop', popId: 'pop_m' })
+    // The custodian is still named, so the claim stock still opens Balances on it, with no one row.
+    expect(targetOf(snapshot, 'pop_m', 'bank_claim')).toEqual({ kind: 'balances', target: { productId: 'p_bank', popId: 'pop_m', row: undefined } })
+  })
+
+  it('names no row when several rows answer: Balances stays on the product, or on the custodian for that Pop', () => {
+    const snapshot = moneyWorld()
+    snapshot.containers = [
+      ...(snapshot.containers as ContainerRow[]),
+      row('pop_m', 'second_cash', { current_balance: 1 }),
+      row('p_bank', 'deposit_container', { holder_id: 'pop_m', pop_id: 'pop_m', claim_ref: 'savings', current_balance: 1 }),
+    ]
+    expect(targetOf(snapshot, 'pop_m', 'cash_in_hand')).toEqual({ kind: 'balances', target: { productId: 'pop_m', row: undefined } })
+    expect(targetOf(snapshot, 'pop_m', 'bank_claim')).toEqual({ kind: 'balances', target: { productId: 'p_bank', popId: 'pop_m', row: undefined } })
+  })
+
+  it('every other stock keeps its handoff 95 target', () => {
+    const snapshot = moneyWorld()
+    const pop = stocksOf({ kind: 'pop', id: 'pop_m' }, snapshot)
+    expect(pop.slice(2).map((stock) => [stock.key, stock.target])).toEqual([
+      ['link0:balance', { kind: 'pop', popId: 'pop_m' }],
+      ['link0:held', { kind: 'pop', popId: 'pop_m' }],
+      ['link1:balance', { kind: 'pop', popId: 'pop_m' }],
+      ['link1:held', { kind: 'pop', popId: 'pop_m' }],
+    ])
+    for (const id of ['p_card_a', 'p_card_b', 'p_bank', 'p_rail', 'p_scheme', 'p_plain']) {
+      for (const stock of stocksOf({ kind: 'product', id }, snapshot)) expect(stock.target).toEqual({ kind: 'product', productId: id })
+    }
+    expect(stocksOf({ kind: 'mal', id: 'mal_x' }, snapshot).map((stock) => stock.target)).toEqual([{ kind: 'mal', malId: 'mal_x' }])
+  })
+
+  it('the figures are the snapshot fields, whatever the stock opens', () => {
+    const snapshot = moneyWorld()
+    const source = snapshot.pops!.pop_m
+    const stocks = stocksOf({ kind: 'pop', id: 'pop_m' }, snapshot)
+    expect(stocks[0].value).toBe(source.cash_in_hand)
+    expect(stocks[1].value).toBe(source.bank_claim)
+    expect(stocks.map((stock) => fmtAmount(stock.value, 2, stock.currency))).toEqual([
+      '400.00 USD',
+      '1,600.00 USD',
+      '70.00 USD',
+      '4.00 USD',
+      '30.00 USD',
+      '0.00 USD',
+    ])
+    const before = JSON.stringify(snapshot)
+    for (const node of buildGraph(snapshot).nodes.values()) stocksOf(node, snapshot)
+    expect(JSON.stringify(snapshot)).toBe(before)
   })
 })
 

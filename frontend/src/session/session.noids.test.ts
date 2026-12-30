@@ -3,6 +3,9 @@
 // world behavior). Every id the client shows comes from the snapshot or from
 // an event payload. Handoff 94 keeps the rule for filters and links (spec 60
 // §Web client filters and World layout, Filter rules): the scan covers them.
+// Handoff 96 criterion 10 keeps it for the container kinds: the kind of a row
+// comes from the snapshot, and the container refs spec 60 §Container kinds
+// names as contract tokens stand in `src/containers.ts` only.
 //
 // The ids listed here are the ones the shipped configs and the test fixtures
 // use. They are allowed in test files and under src/test/ only.
@@ -63,6 +66,7 @@ const WORLD_IDS = [
   'vendor_merchants_row',
   'vendor_funding_row',
   'vendor_qr_row',
+  'vendor_proto_bank',
   // products
   'p1',
   'prod_prepaid_alpha',
@@ -73,6 +77,7 @@ const WORLD_IDS = [
   'prod_card_acceptance',
   'prod_bank_transfer',
   'prod_qr_acceptance',
+  'prod_proto_bank_deposits',
   // Pops
   'pop1',
   'pop_main',
@@ -111,6 +116,15 @@ const FIXTURE_IDS = [
   'p_ghost',
   'MAL_OTHER',
   'inv_late',
+  // handoff 96 container-kind and Balances-row tests
+  'v_bank',
+  'p_bank',
+  'v_rail',
+  'p_rail',
+  'pop_b',
+  'p_unlisted',
+  'p_shared',
+  'v_gone',
 ]
 
 const escape = (id: string) => id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
@@ -135,6 +149,28 @@ const FIELD_NAMES = new Set([
 ])
 const ID_SHAPED = /(?<![A-Za-z0-9_])(?:sd|fee|vendor|prod|pop)_[a-z0-9_]+/g
 
+/**
+ * The container refs spec 60 §Container kinds names as contract tokens. They
+ * are the contract itself, not ids of one world, and the client names them in
+ * one file: the one that states the kind of a container row. Anywhere else a
+ * view that switched on a container ref would be deciding by name what the
+ * snapshot already says.
+ */
+const CONTAINER_REF_TOKENS = ['pop_cash', 'customer_funds_cash_container', 'custodian_cash_container']
+const CONTAINER_KINDS_FILE = 'src/containers.ts'
+const CONTAINER_REF = new RegExp(`(?<![A-Za-z0-9_])(${CONTAINER_REF_TOKENS.join('|')})(?![A-Za-z0-9_])`)
+/** The product class the Custodian cash line of that table reads. A class
+ *  name of the config contract (CLAUDE.md `E_INVALID_PRODUCT_CLASS`). */
+const CUSTODIAN_CLASS_TOKEN = 'CustodianProduct'
+
+/** The id-shaped tokens of one line that are neither field names of the API
+ *  nor, in the container-kinds file, the container refs the spec names. */
+function idShaped(line: string, path: string): string[] {
+  return (line.match(ID_SHAPED) ?? []).filter(
+    (token) => !FIELD_NAMES.has(token) && !(path === CONTAINER_KINDS_FILE && CONTAINER_REF_TOKENS.includes(token)),
+  )
+}
+
 /** The default `mal_id` used as a value: compared, or the whole of a string. */
 const MAL_AS_ID = /(?:[=!]==?\s*['"`]MAL['"`])|(?:['"`]MAL['"`]\s*[=!]==?)|(?:\b(?:value|id|mal_id|malId)\s*[:=]\s*['"`]MAL['"`])/
 
@@ -142,11 +178,11 @@ function clientSources(): [string, string][] {
   return Object.entries(sources).filter(([path]) => !isTestFile(path))
 }
 
-function findings(check: (line: string) => string | null, files: [string, string][] = clientSources()): string[] {
+function findings(check: (line: string, path: string) => string | null, files: [string, string][] = clientSources()): string[] {
   const out: string[] = []
   for (const [path, text] of files) {
     text.split('\n').forEach((line, index) => {
-      const hit = check(line)
+      const hit = check(line, path)
       if (hit !== null) out.push(`${path}:${index + 1}: ${hit}`)
     })
   }
@@ -175,6 +211,12 @@ describe('criterion 16: no world id in client code', () => {
     // from the snapshot and from event payloads (ADR-0011 decision 10).
     expect(paths).toContain('src/flows.ts')
     expect(paths).toContain('src/sections/Flows.tsx')
+    // Handoff 96: the kind of a container row and the Balances row a link
+    // opens are read from the snapshot (spec 60 §Container kinds).
+    expect(paths).toContain('src/containers.ts')
+    expect(paths).toContain('src/sections/Accounts.tsx')
+    expect(paths).toContain('src/sections/world/Agents.tsx')
+    expect(paths).toContain('src/sections/world/Pops.tsx')
     expect(paths).toContain('src/types.ts')
     expect(paths).toContain('src/index.css')
     expect(paths).toContain('index.html')
@@ -190,10 +232,12 @@ describe('criterion 16: no world id in client code', () => {
       'src/filters.ts',
       'src/flows.ts',
       'src/sections/Flows.tsx',
+      'src/containers.ts',
     ]) {
       expect(sources[path].trim().length).toBeGreaterThan(0)
     }
     expect(sources['src/session/session.ts']).toContain('export class Session')
+    expect(sources['src/containers.ts']).toContain('export function describeContainer')
   })
 
   it('the patterns find an id when there is one, and pass the field names of the API', () => {
@@ -231,11 +275,76 @@ describe('criterion 16: no world id in client code', () => {
 
   it('holds no settlement demand, fee, vendor, product or Pop id of any world', () => {
     expect(
-      findings((line) => {
-        const tokens = (line.match(ID_SHAPED) ?? []).filter((token) => !FIELD_NAMES.has(token))
+      findings((line, path) => {
+        const tokens = idShaped(line, path)
         return tokens.length ? tokens.join(', ') : null
       }),
     ).toEqual([])
+  })
+
+  describe('handoff 96: the contract tokens of the container kinds', () => {
+    const exact = (line: string) => EXACT_ID.exec(line)?.[1] ?? null
+    const shaped = (line: string, path: string) => {
+      const tokens = idShaped(line, path)
+      return tokens.length ? tokens.join(', ') : null
+    }
+    const scan = (path: string, text: string) => [...findings(exact, [[path, text]]), ...findings(shaped, [[path, text]])]
+
+    it('the container-kinds file names its two tokens, and they are not taken for world ids', () => {
+      const lines = sources[CONTAINER_KINDS_FILE].split('\n')
+      const naming = lines.filter((line) => line.includes('customer_funds_cash_container') || line.includes(CUSTODIAN_CLASS_TOKEN))
+      // Each token stands there as a value the code compares, not only in a comment.
+      expect(naming.some((line) => /=\s*'customer_funds_cash_container'/.test(line))).toBe(true)
+      expect(naming.some((line) => new RegExp(`=\\s*'${CUSTODIAN_CLASS_TOKEN}'`).test(line))).toBe(true)
+      for (const line of naming) {
+        expect(exact(line)).toBeNull()
+        expect(shaped(line, CONTAINER_KINDS_FILE)).toBeNull()
+      }
+      // In any file: neither token has the shape of an id.
+      for (const path of [CONTAINER_KINDS_FILE, 'src/sections/Accounts.tsx']) {
+        expect(scan(path, "if (ref === 'customer_funds_cash_container' && cls === 'CustodianProduct') return")).toEqual([])
+      }
+    })
+
+    it('a world id beside a token is still caught, in that file too', () => {
+      expect(scan(CONTAINER_KINDS_FILE, "const REF = 'customer_funds_cash_container' // as on prod_proto_bank_deposits")).toEqual([
+        `${CONTAINER_KINDS_FILE}:1: prod_proto_bank_deposits`,
+        `${CONTAINER_KINDS_FILE}:1: prod_proto_bank_deposits`,
+      ])
+      expect(scan(CONTAINER_KINDS_FILE, "const CLASS = 'CustodianProduct'\nif (vendor === 'vendor_proto_bank') return")).toEqual([
+        `${CONTAINER_KINDS_FILE}:2: vendor_proto_bank`,
+        `${CONTAINER_KINDS_FILE}:2: vendor_proto_bank`,
+      ])
+      // An id the lists do not know is caught by its shape, and a fixture id by its name.
+      expect(scan(CONTAINER_KINDS_FILE, "row.product_id === 'prod_other_bank'")).toEqual([`${CONTAINER_KINDS_FILE}:1: prod_other_bank`])
+      expect(scan(CONTAINER_KINDS_FILE, "holder === 'pop_b' || product === 'p_bank'")).toEqual([
+        `${CONTAINER_KINDS_FILE}:1: pop_b`,
+        `${CONTAINER_KINDS_FILE}:1: pop_b`,
+      ])
+      expect(scan(CONTAINER_KINDS_FILE, "product === 'p_bank'")).toEqual([`${CONTAINER_KINDS_FILE}:1: p_bank`])
+    })
+
+    it('the Pop cash ref is a contract token in that file only, and only as the whole token', () => {
+      expect(scan(CONTAINER_KINDS_FILE, "const POP_CASH_REF = 'pop_cash'")).toEqual([])
+      expect(scan('src/sections/Accounts.tsx', "if (row.container_ref === 'pop_cash') return")).toEqual(['src/sections/Accounts.tsx:1: pop_cash'])
+      expect(scan('src/flows.ts', '// the `pop_cash` row')).toEqual(['src/flows.ts:1: pop_cash'])
+      expect(scan(CONTAINER_KINDS_FILE, "'pop_cash_main'")).toEqual([`${CONTAINER_KINDS_FILE}:1: pop_cash_main`])
+      expect(scan(CONTAINER_KINDS_FILE, "'pop_cash', 'pop_main'")).toEqual([
+        `${CONTAINER_KINDS_FILE}:1: pop_main`,
+        `${CONTAINER_KINDS_FILE}:1: pop_main`,
+      ])
+    })
+
+    it('no other client file names a container ref of that table', () => {
+      const elsewhere = clientSources().filter(([path]) => path !== CONTAINER_KINDS_FILE)
+      expect(elsewhere.length).toBeGreaterThan(10)
+      expect(findings((line) => CONTAINER_REF.exec(line)?.[1] ?? null, elsewhere)).toEqual([])
+      // The pattern finds a ref when there is one, and not a longer name.
+      for (const token of CONTAINER_REF_TOKENS) expect(CONTAINER_REF.test(`row.container_ref === '${token}'`)).toBe(true)
+      expect(CONTAINER_REF.test('customer_funds_cash_container_2')).toBe(false)
+      expect(CONTAINER_REF.test('my_pop_cash')).toBe(false)
+      expect(CONTAINER_REF.test('customer_funds_container')).toBe(false)
+    })
   })
 
   it('never uses the default MAL id as a value', () => {

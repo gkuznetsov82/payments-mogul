@@ -72,7 +72,14 @@ export interface ContainerRow extends Payload {
   agent_id?: string | null
   product_id?: string
   container_ref?: string
+  /** The holder when the holder is a Pop; null otherwise (spec 52 §Money storage). */
   pop_id?: string | null
+  /** The depositor of a `{ctx.holder}` row: a Pop id or an instrument product
+   *  id. With `claim_ref` it is the claim identity (spec 52 §Money storage). */
+  holder_id?: string | null
+  /** The holder's reference of a claim at a custodian. */
+  claim_ref?: string | null
+  is_sink?: boolean
   path?: string
   currency?: string
   current_balance?: number | Money | null
@@ -290,6 +297,9 @@ export interface UiState {
    * Scope selector and filter values, by key. An absent key means "the
    * default", which the section derives from the current snapshot
    * (spec 60 §Scope selectors). No world id is ever a default in code.
+   * `accountsRow` is the Balances row a link asked to show (a `rowKey` of
+   * `containers.ts`, handoff 96): set by `openBalancesRow`, removed when the
+   * Balances product or Pop scope changes.
    */
   scope: Record<string, string | undefined>
   selected: {

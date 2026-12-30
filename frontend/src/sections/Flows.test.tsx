@@ -3,11 +3,16 @@
 // offline; spec 52 §Neighborhood flows; spec 62 §Web client tokens, the Flows
 // line; ADR-0011). The section is rendered on a session built with the mocked
 // fetch and EventSource. The ids below are fixture data of an invented world.
+//
+// Handoff 96 criterion 9 (spec 60 §Container kinds, the last Links bullet): a
+// stock carries the kind words of Accounts / Balances, and a Pop's
+// cash-in-hand and bank-claim stocks open their Balances rows.
 
 import { act, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import App from '../App'
+import { popCashTarget, popClaimTarget, rowKey } from '../containers'
 import { filterKey } from '../filters'
 import * as flowsModule from '../flows'
 import { SCOPE_ALL } from '../scope'
@@ -905,35 +910,128 @@ describe('Flows: stocks and money-flow sums (handoff 95 criterion 9)', () => {
     await user.click(increase())
     // A vendor has no stock of its own.
     for (const vendor of ['vendor:v_zeta', 'vendor:v_alpha', 'vendor:v_mid']) expect(stocksOf(vendor)).toEqual([])
-    // A product: each container row of that product, then its held amount.
+    // A product: each container row of that product, named by its kind (spec
+    // 60 §Container kinds), then its held amount.
     expect(stocksOf('product:p_card')).toEqual([
-      'customer_funds · pop_a | 9,000.00 USD',
-      'customer_funds · pop_b | 150.00 USD',
-      'own_funds | 15,100.25 USD',
+      'Instrument balance of pop_a | 9,000.00 USD',
+      'Instrument balance of pop_b | 150.00 USD',
+      'Cash | 15,100.25 USD',
       'held | 265.50 USD',
     ])
     expect(stocksOf('product:p_bank')).toEqual([
-      'deposits · p_card · settlement | 4,321.50 USD',
-      'deposits · pop_a · main | 48,800.00 USD',
-      'vault | 99,000.00 USD',
+      'Claim of p_card · settlement | 4,321.50 USD',
+      'Claim of pop_a · main | 48,800.00 USD',
+      'Custodian cash | 99,000.00 USD',
     ])
-    expect(stocksOf('product:p_scheme')).toEqual(['scheme_vault | 777.00 USD'])
-    expect(stocksOf('product:p_rail')).toEqual(['rail_vault | 0.00 USD'])
+    expect(stocksOf('product:p_scheme')).toEqual(['Cash | 777.00 USD'])
+    expect(stocksOf('product:p_rail')).toEqual(['Cash | 0.00 USD'])
     expect(stocksOf('product:p_shop')).toEqual([])
     // A Pop: cash in hand, bank claim, and per link the balance and the holds.
     expect(stocksOf('pop:pop_a')).toEqual([
-      'cash in hand | 1,200.00 USD',
-      'bank claim | 48,800.00 USD',
+      'Cash in hand | 1,200.00 USD',
+      'Bank claim | 48,800.00 USD',
       'p_card balance | 9,000.00 USD',
       'p_card held | 265.50 USD',
     ])
     expect(stocksOf('pop:pop_b')).toEqual([
-      'cash in hand | 310.25 USD',
-      'bank claim | 0.00 USD',
+      'Cash in hand | 310.25 USD',
+      'Bank claim | 0.00 USD',
       'p_card balance | 150.00 USD',
       'p_card held | 0.00 USD',
     ])
-    expect(stocksOf('mal:MAL_X')).toEqual(['sink balance | 14,000.00 USD'])
+    expect(stocksOf('mal:MAL_X')).toEqual(['MAL sink | 14,000.00 USD'])
+    session.stop()
+  })
+
+  it('names each kind of container on a world shaped like the default one (handoff 96 criterion 9)', async () => {
+    // The rows the default world carries, with the ids of this invented one:
+    // customer-funds cash and a balance row per Pop on the card, cash and
+    // claims at the bank (the Pop's, and the issuer's fee and settlement
+    // claims), sinks at the scheme and the rail.
+    const row = (productId: string, ref: string, balance: number, extra: Partial<ContainerRow> = {}): ContainerRow => ({
+      product_id: productId,
+      container_ref: ref,
+      path: `[${ref}][${productId}]`,
+      holder_id: null,
+      pop_id: null,
+      claim_ref: null,
+      is_sink: false,
+      currency: 'USD',
+      current_balance: balance,
+      ...extra,
+    })
+    const snapshot = world({
+      containers: [
+        /* 0 */ row('MAL_X', 'mal_sink_container', 14000, { is_sink: true }),
+        /* 1 */ row('pop_a', 'pop_cash', 1200),
+        /* 2 */ row('p_rail', 'rail_settlement_container', 12.5, { is_sink: true }),
+        /* 3 */ row('p_card', 'customer_funds_cash_container', 9150),
+        /* 4 */ row('p_card', 'customer_funds_container', 9000, { holder_id: 'pop_a', pop_id: 'pop_a' }),
+        /* 5 */ row('p_card', 'customer_funds_container', 150, { holder_id: 'pop_b', pop_id: 'pop_b' }),
+        /* 6 */ row('p_bank', 'custodian_cash_container', 99000),
+        /* 7 */ row('p_bank', 'deposit_container', 48800, { holder_id: 'pop_a', pop_id: 'pop_a', claim_ref: 'own_funds' }),
+        /* 8 */ row('p_bank', 'deposit_container', 15000, { holder_id: 'p_card', claim_ref: 'fees' }),
+        /* 9 */ row('p_bank', 'deposit_container', 4321.5, { holder_id: 'p_card', claim_ref: 'settlement' }),
+        /* 10 */ row('p_scheme', 'scheme_settlement_container', 777, { is_sink: true }),
+      ],
+    })
+    const { session, user } = await mount({ snapshot })
+    await user.click(increase())
+    expect(stocksOf('product:p_card')).toEqual([
+      'Customer-funds cash | 9,150.00 USD',
+      'Instrument balance of pop_a | 9,000.00 USD',
+      'Instrument balance of pop_b | 150.00 USD',
+      'held | 265.50 USD',
+    ])
+    expect(stocksOf('product:p_bank')).toEqual([
+      'Custodian cash | 99,000.00 USD',
+      'Claim of pop_a · own_funds | 48,800.00 USD',
+      'Claim of p_card · fees | 15,000.00 USD',
+      'Claim of p_card · settlement | 4,321.50 USD',
+    ])
+    expect(stocksOf('product:p_rail')).toEqual(['Sink | 12.50 USD'])
+    expect(stocksOf('product:p_scheme')).toEqual(['Sink | 777.00 USD'])
+    expect(stocksOf('pop:pop_a')).toEqual([
+      'Cash in hand | 1,200.00 USD',
+      'Bank claim | 48,800.00 USD',
+      'p_card balance | 9,000.00 USD',
+      'p_card held | 265.50 USD',
+    ])
+    expect(stocksOf('mal:MAL_X')).toEqual(['MAL sink | 14,000.00 USD'])
+    // No container ref is a label, and every stock button is named with what it shows.
+    for (const el of allStocks()) {
+      expect(el.querySelector('.flow-stock-label')?.textContent).not.toMatch(/_container|pop_cash/)
+      const spoken = `${el.querySelector('.flow-stock-label')?.textContent} ${el.querySelector('.flow-stock-amount')?.textContent}`
+      expect(el.getAttribute('aria-label')?.endsWith(`: ${spoken}`)).toBe(true)
+      expect(el).toHaveAttribute('title', el.getAttribute('aria-label'))
+    }
+    session.stop()
+  })
+
+  it('two stocks of one node that would read the same both name their container', async () => {
+    const snapshot = world()
+    snapshot.containers = [
+      ...snapshot.containers!,
+      /* 10 */ { product_id: 'p_card', container_ref: 'reserve', currency: 'USD', current_balance: 40 },
+      /* 11 */ { product_id: 'p_bank', container_ref: 'second_vault', currency: 'USD', current_balance: 5 },
+    ]
+    const { session } = await mount({ snapshot })
+    expect(stocksOf('product:p_card')).toEqual([
+      'Instrument balance of pop_a | 9,000.00 USD',
+      'Instrument balance of pop_b | 150.00 USD',
+      'Cash · own_funds | 15,100.25 USD',
+      'Cash · reserve | 40.00 USD',
+      'held | 265.50 USD',
+    ])
+    expect(stocksOf('product:p_bank')).toEqual([
+      'Claim of p_card · settlement | 4,321.50 USD',
+      'Claim of pop_a · main | 48,800.00 USD',
+      'Custodian cash · vault | 99,000.00 USD',
+      'Custodian cash · second_vault | 5.00 USD',
+    ])
+    expect(stock('product:p_card', 'container10')).toHaveAccessibleName('Stock of product Card One (p_card): Cash · reserve 40.00 USD')
+    // One row per stock, as before: the node is as tall as its rows.
+    expect(nodeEl('product:p_card').style.height).toBe(`${44 + 5 * 20 + 8}px`)
     session.stop()
   })
 
@@ -943,14 +1041,14 @@ describe('Flows: stocks and money-flow sums (handoff 95 criterion 9)', () => {
     const { session, user } = await mount({ snapshot })
     await user.click(increase())
     expect(stocksOf('pop:pop_a')).toEqual([
-      'cash in hand | 1,200.000 USD',
-      'bank claim | 48,800.000 USD',
+      'Cash in hand | 1,200.000 USD',
+      'Bank claim | 48,800.000 USD',
       'p_card balance | 9,000.000 USD',
       'p_card held | 265.500 USD',
     ])
-    expect(stocksOf('product:p_card')).toContain('own_funds | 15,100.250 USD')
+    expect(stocksOf('product:p_card')).toContain('Cash | 15,100.250 USD')
     expect(stocksOf('product:p_card')).toContain('held | 265.500 USD')
-    expect(stocksOf('mal:MAL_X')).toEqual(['sink balance | 14,000.000 USD'])
+    expect(stocksOf('mal:MAL_X')).toEqual(['MAL sink | 14,000.000 USD'])
     expect(flow('Money flow of tick 5 from Pop A (pop_a) to Rail One (p_rail): 180.250 USD (3 transfers)')).toHaveTextContent('money 180.250 USD')
     expect(flow('Settlement flow of tick 5 from Card One (p_card) to Scheme One (p_scheme): 50.000 USD (2 payments)')).toBeInTheDocument()
     session.stop()
@@ -1008,20 +1106,20 @@ describe('Flows: stocks and money-flow sums (handoff 95 criterion 9)', () => {
     next.mal = { ...next.mal, container_balance: money('14365.50') }
     await emit(es, { event: 'state_snapshot', seq: LAST_SEQ + 3, data: next })
     expect(stocksOf('pop:pop_a')).toEqual([
-      'cash in hand | 1,199.00 USD',
-      'bank claim | 48,770.00 USD',
+      'Cash in hand | 1,199.00 USD',
+      'Bank claim | 48,770.00 USD',
       'p_card balance | 9,075.00 USD',
       'p_card held | 1.25 USD',
     ])
     expect(stocksOf('product:p_card')).toEqual([
-      'customer_funds · pop_a | 9,075.00 USD',
-      'customer_funds · pop_b | 150.00 USD',
-      'own_funds | 15,100.25 USD',
+      'Instrument balance of pop_a | 9,075.00 USD',
+      'Instrument balance of pop_b | 150.00 USD',
+      'Cash | 15,100.25 USD',
       'held | 1.25 USD',
     ])
     // A container row carries its own currency.
-    expect(stocksOf('product:p_rail')).toEqual(['rail_vault | 180.25 EUR'])
-    expect(stocksOf('mal:MAL_X')).toEqual(['sink balance | 14,365.50 USD'])
+    expect(stocksOf('product:p_rail')).toEqual(['Cash | 180.25 EUR'])
+    expect(stocksOf('mal:MAL_X')).toEqual(['MAL sink | 14,365.50 USD'])
     expect(stocksOf('pop:pop_b')).toEqual(before[HOP_2.indexOf('pop:pop_b')])
     session.stop()
   })
@@ -1033,11 +1131,11 @@ describe('Flows: stocks and money-flow sums (handoff 95 criterion 9)', () => {
     snapshot.mal = { mal_id: 'MAL_X', mal_label: 'Market At Large' }
     const { session, user } = await mount({ snapshot })
     await user.click(increase())
-    expect(stocksOf('pop:pop_b')).toEqual(['cash in hand | 310.25 USD', 'p_card balance | 150.00 USD', 'p_card held | 0.00 USD'])
+    expect(stocksOf('pop:pop_b')).toEqual(['Cash in hand | 310.25 USD', 'p_card balance | 150.00 USD', 'p_card held | 0.00 USD'])
     expect(stocksOf('product:p_card')).toEqual([
-      'customer_funds · pop_a | 9,000.00 USD',
-      'customer_funds · pop_b | 150.00 USD',
-      'own_funds | 15,100.25 USD',
+      'Instrument balance of pop_a | 9,000.00 USD',
+      'Instrument balance of pop_b | 150.00 USD',
+      'Cash | 15,100.25 USD',
     ])
     expect(stocksOf('mal:MAL_X')).toEqual([])
     session.stop()
@@ -1215,7 +1313,7 @@ describe('Flows: the frame is the latest snapshot and its tick (handoff 95 crite
         'Message flow of tick 6 from Scheme One (p_scheme) to Card One (p_card): Spend-Clearing 9.00 USD (1 intent)',
       ]),
     )
-    expect(stocksOf('pop:pop_a')[0]).toBe('cash in hand | 201.00 USD')
+    expect(stocksOf('pop:pop_a')[0]).toBe('Cash in hand | 201.00 USD')
     // The operator's view is kept across the tick.
     expect(focusText()).toBe('Focus vendor · Zeta Issuer (v_zeta)')
     expect(hopCount()).toBe('1')
@@ -1266,19 +1364,178 @@ describe('Flows: clicks open the list behind a figure (handoff 95 criterion 12)'
     await user.click(stock('product:p_card', 'held_amount'))
     expect(ui(session)).toMatchObject({ section: 'accounts', subtab: { accounts: 'balances' }, scope: { accountsProduct: 'p_card' } })
     expect(screen.getByRole('region', { name: 'Container balances' })).toHaveFocus()
+    // Unchanged by handoff 96: the product, and no one row of it. A claim
+    // stock of the custodian is a stock of that product like any other.
+    expect(ui(session).scope.accountsRow).toBeUndefined()
+    await user.keyboard('8')
+    await user.click(stock('pop:pop_a', 'bank_claim'))
+    expect(ui(session).scope.accountsRow).toBeDefined()
+    await user.keyboard('8')
+    await user.click(stock('product:p_bank', 'container4'))
+    expect(ui(session)).toMatchObject({ section: 'accounts', subtab: { accounts: 'balances' }, scope: { accountsProduct: 'p_bank' } })
+    expect(ui(session).scope.accountsRow).toBeUndefined()
+    expect(ui(session).scope.accountsPop).toBeUndefined()
     session.stop()
   })
 
-  it('a Pop stock opens World / Pops with that Pop', async () => {
+  it('a Pop cash-in-hand stock opens Accounts / Balances on that Pop\'s cash-in-hand row, as the World / Pops link does (handoff 96)', async () => {
+    const { server, session, user } = await mountApp()
+    const snapshot = session.getState().snapshot
+    const target = popCashTarget(snapshot, 'pop_a')!
+    // The Pop's built-in cash row of the snapshot, and no other.
+    expect(target).toEqual({ productId: 'pop_a', row: rowKey(containers()[8]) })
+    const requests = server.calls.length
+    await user.click(stock('pop:pop_a', 'cash_in_hand'))
+    expect(ui(session)).toMatchObject({ section: 'accounts', subtab: { accounts: 'balances' } })
+    const scope = ui(session).scope
+    expect(scope.accountsProduct).toBe('pop_a')
+    expect(scope.accountsRow).toBe(target.row)
+    expect(scope.accountsPop).toBeUndefined()
+    expect(await screen.findByRole('region', { name: 'Container balances' })).toBeInTheDocument()
+    expect(screen.getByRole<HTMLSelectElement>('combobox', { name: 'Product' }).value).toBe('pop_a')
+    // An in-app link: nothing is requested.
+    expect(server.calls.length).toBe(requests)
+
+    // The Balances scope is the one the same link sets from anywhere else.
+    const balancesScope = () => {
+      const { accountsProduct, accountsPop, accountsRow } = ui(session).scope
+      return { accountsProduct, accountsPop, accountsRow }
+    }
+    const fromStock = balancesScope()
+    act(() => session.openAccountsBalances('p_card'))
+    expect(balancesScope()).not.toEqual(fromStock)
+    act(() => session.openBalancesRow(target))
+    expect(balancesScope()).toEqual(fromStock)
+    session.stop()
+  })
+
+  it('a Pop bank-claim stock opens the custodian Balances row for that Pop (handoff 96)', async () => {
+    const { server, session, user } = await mountApp()
+    const target = popClaimTarget(session.getState().snapshot, 'pop_a')!
+    // The custodian the Pop names, the Pop selector on that Pop, the Pop's claim row.
+    expect(target).toEqual({ productId: 'p_bank', popId: 'pop_a', row: rowKey(containers()[4]) })
+    // A Pop scope left from earlier is replaced, not kept.
+    act(() => session.setScope('accountsPop', 'pop_b'))
+    const requests = server.calls.length
+    await user.click(stock('pop:pop_a', 'bank_claim'))
+    expect(ui(session)).toMatchObject({ section: 'accounts', subtab: { accounts: 'balances' } })
+    const scope = ui(session).scope
+    expect(scope.accountsProduct).toBe('p_bank')
+    expect(scope.accountsPop).toBe('pop_a')
+    expect(scope.accountsRow).toBe(target.row)
+    expect(await screen.findByRole('region', { name: 'Container balances' })).toBeInTheDocument()
+    expect(screen.getByRole<HTMLSelectElement>('combobox', { name: 'Product' }).value).toBe('p_bank')
+    expect(screen.getByRole<HTMLSelectElement>('combobox', { name: 'Pop' }).value).toBe('pop_a')
+    expect(server.calls.length).toBe(requests)
+    session.stop()
+  })
+
+  it('shows the row a Pop stock opens: Balances marks that one row and puts keyboard focus on it (handoff 96)', async () => {
     const { session, user } = await mountApp()
-    await user.click(stock('pop:pop_b', 'cash_in_hand'))
+    const balances = () => screen.findByRole('region', { name: 'Container balances' })
+    const marked = async () => within(await balances()).getAllByRole('listitem', { current: true })
+
+    await user.click(stock('pop:pop_a', 'cash_in_hand'))
+    let rows = await marked()
+    expect(rows).toHaveLength(1)
+    // Spec 60 §Container kinds: the row states its kind, and it is that Pop's cash in hand.
+    expect(rows[0]).toHaveTextContent('Cash in hand of pop_a')
+    expect(rows[0]).toHaveTextContent('1,200.00 USD')
+    expect(rows[0]).toContainElement(document.activeElement as HTMLElement)
+    expect(document.activeElement?.tagName).toBe('BUTTON')
+
+    await user.keyboard('8')
+    await user.click(stock('pop:pop_a', 'bank_claim'))
+    rows = await marked()
+    expect(rows).toHaveLength(1)
+    // The Pop's claim at its custodian, not the issuer's claim and not the custodian's cash.
+    expect(rows[0]).toHaveTextContent('Claim of pop_a · main, held at p_bank')
+    expect(rows[0]).toHaveTextContent('48,800.00 USD')
+    expect(rows[0]).toContainElement(document.activeElement as HTMLElement)
+    expect(document.activeElement?.tagName).toBe('BUTTON')
+
+    // A stock that names no row marks none: the product alone, as in handoff 95.
+    await user.keyboard('8')
+    await user.click(stock('product:p_bank', 'container4'))
+    expect(within(await balances()).queryAllByRole('listitem', { current: true })).toEqual([])
+    expect(await balances()).toHaveFocus()
+    session.stop()
+  })
+
+  it('a Pop stock sets the Balances scope the World / Pops link of the same figure sets (handoff 96)', async () => {
+    const { session, user } = await mountApp()
+    const balancesScope = () => {
+      const { section, subtab, scope } = ui(session)
+      return { section, tab: subtab.accounts, product: scope.accountsProduct, pop: scope.accountsPop, row: scope.accountsRow }
+    }
+    for (const [stockKey, figure] of [
+      ['cash_in_hand', /^cash in hand /i],
+      ['bank_claim', /^bank claim /i],
+    ] as const) {
+      // From World / Pops: the figure of that Pop is the link.
+      act(() => {
+        session.openAccountsBalances('p_card')
+        session.openParty('pop_a')
+      })
+      const pops = await screen.findByRole('tabpanel', { name: 'World Pops' })
+      await user.click(within(pops).getByRole('button', { name: figure }))
+      const fromWorld = balancesScope()
+      expect(fromWorld).toMatchObject({ section: 'accounts', tab: 'balances' })
+      expect(fromWorld.row).toBeDefined()
+      // From Flows: the stock of the same figure.
+      act(() => session.openAccountsBalances('p_card'))
+      expect(balancesScope()).not.toEqual(fromWorld)
+      await user.keyboard('8')
+      await user.click(stock('pop:pop_a', stockKey))
+      expect(balancesScope()).toEqual(fromWorld)
+    }
+    session.stop()
+  })
+
+  it('opens both Pop stocks from the keyboard', async () => {
+    const { session, user } = await mountApp()
+    stock('pop:pop_a', 'bank_claim').focus()
+    await user.keyboard('{Enter}')
+    expect(ui(session)).toMatchObject({ section: 'accounts', subtab: { accounts: 'balances' }, scope: { accountsProduct: 'p_bank', accountsPop: 'pop_a' } })
+    await user.click(screen.getByRole('tab', { name: /Flows$/ }))
+    stock('pop:pop_a', 'cash_in_hand').focus()
+    await user.keyboard('{Enter}')
+    expect(ui(session)).toMatchObject({ section: 'accounts', subtab: { accounts: 'balances' }, scope: { accountsProduct: 'pop_a' } })
+    expect(ui(session).scope.accountsPop).toBeUndefined()
+    session.stop()
+  })
+
+  it('a Pop with no custodian keeps World / Pops for bank claim, and a Pop with no cash row keeps it for cash in hand', async () => {
+    const { session, user } = await mountApp()
+    const snapshot = session.getState().snapshot
+    // `pop_b` names no custodian, and the snapshot carries no container of it.
+    expect(popClaimTarget(snapshot, 'pop_b')).toBeNull()
+    expect(popCashTarget(snapshot, 'pop_b')).toBeNull()
+    await user.click(stock('pop:pop_b', 'bank_claim'))
     expect(ui(session)).toMatchObject({ section: 'world', subtab: { world: 'pops' }, scope: { worldPop: 'pop_b' } })
     expect(await screen.findByRole('tabpanel', { name: 'World Pops' })).toHaveFocus()
-    // A link stock of a Pop is a stock on that Pop too.
+    expect(ui(session).scope.accountsRow).toBeUndefined()
+    act(() => session.openParty('pop_a'))
     await user.keyboard('8')
-    await user.click(stock('pop:pop_a', 'link0:balance'))
-    expect(ui(session)).toMatchObject({ section: 'world', subtab: { world: 'pops' }, scope: { worldPop: 'pop_a' } })
+    await user.click(stock('pop:pop_b', 'cash_in_hand'))
+    expect(ui(session)).toMatchObject({ section: 'world', subtab: { world: 'pops' }, scope: { worldPop: 'pop_b' } })
     expect(screen.getByRole('tabpanel', { name: 'World Pops' })).toHaveFocus()
+    session.stop()
+  })
+
+  it('a link stock of a Pop still opens World / Pops with that Pop', async () => {
+    const { session, user } = await mountApp()
+    for (const [pop, key] of [
+      ['pop_a', 'link0:balance'],
+      ['pop_b', 'link0:held'],
+      ['pop_a', 'link0:held'],
+    ]) {
+      await user.click(stock(`pop:${pop}`, key))
+      expect(ui(session)).toMatchObject({ section: 'world', subtab: { world: 'pops' }, scope: { worldPop: pop } })
+      expect(await screen.findByRole('tabpanel', { name: 'World Pops' })).toHaveFocus()
+      await user.keyboard('8')
+    }
+    expect(ui(session).scope.accountsRow).toBeUndefined()
     session.stop()
   })
 
@@ -1729,10 +1986,19 @@ describe('Flows: structure for the keyboard and for assistive technology', () =>
       expect(button.getAttribute('aria-label')).toMatch(/^(Money|Settlement) flow of tick 5 from .+ \(.+\) to .+ \(.+\): [\d,.]+ [A-Z]{3} \(\d+ (transfer|payment)s?\)$/)
       expect(button).toHaveAttribute('title', button.getAttribute('aria-label'))
     }
-    expect(stock('pop:pop_a', 'cash_in_hand')).toHaveAccessibleName('Stock of pop Pop A (pop_a): cash in hand 1,200.00 USD')
-    expect(stock('product:p_bank', 'container3')).toHaveAccessibleName(
-      'Stock of product Bank One (p_bank): deposits · p_card · settlement 4,321.50 USD',
-    )
+    // A stock is named, and titled, with its kind words (handoff 96).
+    const named: [HTMLElement, string][] = [
+      [stock('pop:pop_a', 'cash_in_hand'), 'Stock of pop Pop A (pop_a): Cash in hand 1,200.00 USD'],
+      [stock('pop:pop_a', 'bank_claim'), 'Stock of pop Pop A (pop_a): Bank claim 48,800.00 USD'],
+      [stock('product:p_bank', 'container3'), 'Stock of product Bank One (p_bank): Claim of p_card · settlement 4,321.50 USD'],
+      [stock('product:p_bank', 'container5'), 'Stock of product Bank One (p_bank): Custodian cash 99,000.00 USD'],
+      [stock('product:p_card', 'container0'), 'Stock of product Card One (p_card): Instrument balance of pop_a 9,000.00 USD'],
+      [stock('product:p_card', 'held_amount'), 'Stock of product Card One (p_card): held 265.50 USD'],
+    ]
+    for (const [button, spoken] of named) {
+      expect(button).toHaveAccessibleName(spoken)
+      expect(button).toHaveAttribute('title', spoken)
+    }
     expect(head('vendor:v_zeta')).toHaveAccessibleName('vendor Zeta Issuer (v_zeta)')
     // Each node is a group; each label box says which two nodes it lies between.
     expect(screen.getByRole('group', { name: 'pop Pop A (pop_a)' })).toBe(nodeEl('pop:pop_a'))
@@ -1751,14 +2017,16 @@ describe('Flows: structure for the keyboard and for assistive technology', () =>
     const snapshot = world()
     snapshot.vendors!.v_zeta.vendor_label = hostile
     snapshot.vendors!.v_zeta.products!.p_card.product_label = '<b>Card</b>'
-    snapshot.containers![2] = { ...snapshot.containers![2], container_ref: '<i>own</i>' }
+    // A stock label carries the holder and the claim ref of its row.
+    snapshot.containers![3] = { ...snapshot.containers![3], claim_ref: '<i>own</i>' }
     const records = [rec(1, 5, 'transaction_intent_event', intent(5, 'executed', 'p_scheme', 'p_card', '<script>x</script>', money('1.00')))]
     const { session, user } = await mount({ snapshot, records })
     await user.click(layerButton('Messages'))
     expect(document.querySelector('img, b, i, script')).toBeNull()
     expect(head('vendor:v_zeta')).toHaveTextContent(hostile)
     expect(focusText()).toBe(`Focus vendor · ${hostile} (v_zeta)`)
-    expect(stocksOf('product:p_card')).toContain('<i>own</i> | 15,100.25 USD')
+    expect(stocksOf('product:p_bank')).toContain('Claim of p_card · <i>own</i> | 4,321.50 USD')
+    expect(stock('product:p_bank', 'container3')).toHaveAccessibleName('Stock of product Bank One (p_bank): Claim of p_card · <i>own</i> 4,321.50 USD')
     expect(flowButtons('messages')[0]).toHaveTextContent('<script>x</script>')
     expect(flowButtons('messages')[0].getAttribute('aria-label')).toBe(
       'Message flow of tick 5 from Scheme One (p_scheme) to <b>Card</b> (p_card): <script>x</script> 1.00 USD (1 intent)',

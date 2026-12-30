@@ -2,18 +2,21 @@
 // §Books and Accounts) and its handoff 94 additions: the Movements filters
 // (criteria 2 and 7; spec 60 §Web client filters and World layout) and the
 // links from Balances to Movements (criterion 9; spec 60 §In-app links,
-// Accounts). The ids below are fixture data of an invented world.
+// Accounts), and the handoff 96 additions: the kind of each Balances row in
+// words and its links (criteria 5, 6, 8; spec 60 §Container kinds). The ids
+// below are fixture data of an invented world.
 
 import { act, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import App from '../App'
-import { filterKey } from '../filters'
+import { filterKey, filterKeys } from '../filters'
 import { NO_ROW_SELECTED } from '../format'
 import { SCOPE_ALL } from '../scope'
 import { SessionContext } from '../session/context'
 import { LINE_CAP } from '../session/session'
 import type { Session } from '../session/session'
+import { rowKey } from '../containers'
 import { MockEventSource, connect, createServer, makeSnapshot, rec, settle } from '../test/harness'
 import type { ContainerRow, Envelope, Snapshot } from '../types'
 import { Accounts } from './Accounts'
@@ -1475,7 +1478,14 @@ async function mountApp(snapshot: Snapshot = makeSnapshot({ containers: containe
 }
 
 const headingLink = (productId: string) => within(balancesRegion()).getByRole('heading', { name: productId }).querySelector('button')!
-const rowLink = (path: string) => within(rowOf(path)).getByRole('button')
+/** The Movements button of a row. Since handoff 96 the row also holds the
+ *  links of its kind line, which are its siblings. */
+function movementsButton(row: HTMLElement): HTMLButtonElement {
+  const buttons = within(row).getAllByTitle('Open the movements of this container')
+  expect(buttons).toHaveLength(1)
+  return buttons[0] as HTMLButtonElement
+}
+const rowLink = (path: string) => movementsButton(rowOf(path))
 /** The link of the row of `path` whose claim tag is `claim`. */
 function claimLink(path: string, claim: string): HTMLElement {
   const row = screen
@@ -1486,7 +1496,7 @@ function claimLink(path: string, claim: string): HTMLElement {
         el.querySelector('[data-field="claim_ref"]')?.textContent === `claim=${claim}`,
     )
   if (!row) throw new Error(`no container row for ${path} / ${claim}`)
-  return within(row).getByRole('button')
+  return movementsButton(row)
 }
 const onMovements = () => {
   expect(screen.getByRole('tab', { name: /Accounts$/ })).toHaveAttribute('aria-selected', 'true')
@@ -1497,20 +1507,24 @@ const backToBalances = (user: User) => user.click(screen.getByRole('tab', { name
 describe('Accounts / Balances links to Movements (handoff 94 criterion 9)', () => {
   beforeEach(() => MockEventSource.reset())
 
-  it('makes each product heading and each container row one button that keeps the row as its text', async () => {
+  it('makes each product heading one button and gives each container row one Movements button that keeps the row as its text', async () => {
     const { session } = await mountApp()
     await choose(productSelect(), 'All', session)
     expect(screen.getAllByRole('heading', { level: 3 }).map((h) => within(h).getByRole('button').textContent)).toEqual(ALL_IDS)
     for (const row of screen.getAllByTestId('container-row')) {
-      const buttons = within(row).getAllByRole('button')
-      // The whole row is the link: one button, and no control inside it.
-      expect(buttons).toHaveLength(1)
-      expect(buttons[0].tagName).toBe('BUTTON')
-      expect(buttons[0]).toHaveAttribute('type', 'button')
-      expect(buttons[0].querySelector('[data-field="container_ref"]')).not.toBeNull()
-      expect(buttons[0].querySelector('button, a, select, input, [tabindex]')).toBeNull()
+      // One Movements button per row, and no control inside it. The kind line
+      // of handoff 96 is its sibling: its links are not inside the button.
+      const link = movementsButton(row)
+      expect(link.tagName).toBe('BUTTON')
+      expect(link).toHaveAttribute('type', 'button')
+      expect(link.parentElement).toBe(row)
+      expect(link.querySelector('[data-field="container_ref"]')).not.toBeNull()
+      expect(link.querySelector('button, a, select, input, [tabindex]')).toBeNull()
       // A button holds phrasing content only.
-      expect(buttons[0].querySelector('div, dl, dt, dd, p, ul, li')).toBeNull()
+      expect(link.querySelector('div, dl, dt, dd, p, ul, li')).toBeNull()
+      const kind = within(row).getByTestId('container-kind')
+      expect(kind.parentElement).toBe(row)
+      expect(link.contains(kind)).toBe(false)
     }
     // The link text is the row: path, tags and figures.
     expect(rowLink(PATH_CARD_A)).toHaveAccessibleName(
@@ -1725,9 +1739,17 @@ describe('Accounts / Balances links to Movements (handoff 94 criterion 9)', () =
     balancesRegion().focus()
     await user.tab()
     expect(headingLink('p_card')).toHaveFocus()
-    await user.tab()
-    expect(rowLink(PATH_CARD_OWN)).toHaveFocus()
-    await user.tab()
+    // Each row: the links of its kind line, then its Movements button.
+    const tabThrough = async (row: HTMLElement) => {
+      for (const link of within(within(row).getByTestId('container-kind')).queryAllByRole('button')) {
+        await user.tab()
+        expect(link).toHaveFocus()
+      }
+      await user.tab()
+      expect(movementsButton(row)).toHaveFocus()
+    }
+    await tabThrough(rowOf(PATH_CARD_OWN))
+    await tabThrough(rowOf(PATH_CARD_A))
     expect(rowLink(PATH_CARD_A)).toHaveFocus()
     await user.keyboard('{Enter}')
     onMovements()
@@ -1893,6 +1915,941 @@ describe('Accounts / Movements detail-pane links (handoff 94 criterion 10)', () 
     expect(session.getState().ui.subtab.world).toBe('agents')
     expect(session.getState().ui.scope.worldAgent).toBe('v_issuer')
     expect(session.getState().ui.scope.worldProduct).toBe('p_card')
+    session.stop()
+  })
+})
+
+// ---- Container kinds (handoff 96 criteria 5, 6, 8; spec 60 §Gate actions and
+// container kinds, Container kinds). An invented world shaped like the default
+// one after handoff 92: a Pop with cash in hand and a claim at a custodian, an
+// issuer whose instrument keeps the Pop's balance and its customer-funds cash,
+// a custodian with its cash and the claims of the Pop and of the instrument, a
+// sink product, the MAL sink, and a product that is none of those.
+
+const K_POP_CASH = '[Kind][pop_a][Cash]'
+const K_CARD_CASH = '[Kind][p_card][CustomerFundsCash]'
+const K_CARD_BALANCE = '[Kind][p_card][CustomerFunds][pop_a]'
+const K_BANK_CASH = '[Kind][p_bank][Cash]'
+const K_BANK_POP = '[Kind][p_bank][Deposit][pop_a][pop_a_deposit]'
+const K_BANK_SETTLEMENT = '[Kind][p_bank][Deposit][p_card][settlement]'
+const K_BANK_FEES = '[Kind][p_bank][Deposit][p_card][fees]'
+const K_SINK = '[Kind][p_sink][Sink]'
+const K_MAL = '[Kind][MAL_X][Sink]'
+const K_RAIL = '[Kind][p_rail][Vault]'
+
+function kindRow(product: string, ref: string, path: string, extra: Partial<ContainerRow> = {}): ContainerRow {
+  return {
+    agent_id: null,
+    product_id: product,
+    container_ref: ref,
+    pop_id: null,
+    holder_id: null,
+    claim_ref: null,
+    path,
+    currency: 'USD',
+    is_sink: false,
+    current_balance: 100,
+    movement_net: money('100.00'),
+    movement_count: 1,
+    ...extra,
+  }
+}
+
+/** One row of each kind, and two issuer claims that differ in `claim_ref`.
+ *  The order is not the display order. */
+function kindContainers(): ContainerRow[] {
+  return [
+    kindRow('p_rail', 'rail_vault', K_RAIL, { agent_id: 'v_rail' }),
+    kindRow('MAL_X', 'mal_sink_container', K_MAL, { agent_id: 'MAL_X', is_sink: true }),
+    kindRow('p_sink', 'sink_vault', K_SINK, { agent_id: 'v_sink', is_sink: true }),
+    kindRow('p_bank', 'deposit_container', K_BANK_FEES, { agent_id: 'v_bank', holder_id: 'p_card', claim_ref: 'fees' }),
+    kindRow('p_bank', 'deposit_container', K_BANK_SETTLEMENT, {
+      agent_id: 'v_bank',
+      holder_id: 'p_card',
+      claim_ref: 'settlement',
+    }),
+    kindRow('p_bank', 'deposit_container', K_BANK_POP, {
+      agent_id: 'v_bank',
+      pop_id: 'pop_a',
+      holder_id: 'pop_a',
+      claim_ref: 'pop_a_deposit',
+    }),
+    kindRow('p_bank', 'custodian_cash_container', K_BANK_CASH, { agent_id: 'v_bank', current_balance: 5000 }),
+    // The Pop's balance on the instrument: a holder and no claim.
+    kindRow('p_card', 'customer_funds_container', K_CARD_BALANCE, { agent_id: 'v_issuer', pop_id: 'pop_a', holder_id: 'pop_a' }),
+    kindRow('p_card', 'customer_funds_cash_container', K_CARD_CASH, { agent_id: 'v_issuer' }),
+    kindRow('pop_a', 'pop_cash', K_POP_CASH, { agent_id: 'pop_a' }),
+  ]
+}
+
+const kindProduct = (id: string, productClass: string) => ({ product_id: id, product_label: id, product_class: productClass })
+const kindVendor = (id: string, product: string, productClass: string) => ({
+  vendor_id: id,
+  vendor_label: id,
+  operational: true,
+  products: { [product]: kindProduct(product, productClass) },
+})
+
+function kindVendors(): NonNullable<Snapshot['vendors']> {
+  return {
+    v_issuer: kindVendor('v_issuer', 'p_card', 'RetailPayment-Card-Prepaid'),
+    v_bank: kindVendor('v_bank', 'p_bank', 'CustodianProduct'),
+    v_sink: kindVendor('v_sink', 'p_sink', 'SinkProduct'),
+    v_rail: kindVendor('v_rail', 'p_rail', 'GenericProduct'),
+  }
+}
+
+function kindWorld(rows: ContainerRow[] = kindContainers(), over: Partial<Snapshot> = {}): Snapshot {
+  const base = makeSnapshot()
+  return makeSnapshot({
+    containers: rows,
+    vendors: kindVendors(),
+    pops: {
+      pop_a: { ...base.pops!.pop_a, custodian_vendor_id: 'v_bank', custodian_product_id: 'p_bank' },
+      pop_b: { pop_id: 'pop_b', pop_label: 'Pop B', pop_count: 10 },
+    },
+    ...over,
+  })
+}
+
+const kindLine = (path: string) => within(rowOf(path)).getByTestId('container-kind')
+const statementOf = (path: string) => within(rowOf(path)).getByTestId('container-statement').textContent
+/** `kind id | statement` of every shown row, in display order. */
+const shownKinds = () =>
+  screen.getAllByTestId('container-row').map((row) => {
+    const lines = within(row).getAllByTestId('container-kind')
+    // Exactly one kind per row.
+    expect(lines).toHaveLength(1)
+    return `${lines[0].getAttribute('data-kind')} | ${within(lines[0]).getByTestId('container-statement').textContent}`
+  })
+/** `link kind:text` of every link on the kind line of a row, in order. */
+const kindLinks = (path: string) =>
+  within(kindLine(path))
+    .queryAllByRole('button')
+    .map((el) => `${el.getAttribute('data-link-kind') ?? 'action'}:${el.textContent}`)
+const kindLink = (path: string, name: string) => within(kindLine(path)).getByRole('button', { name })
+const backingCash = (path: string) => within(kindLine(path)).getByRole('button', { name: 'Backing cash' })
+const markedPaths = () =>
+  screen
+    .getAllByTestId('container-row')
+    .filter((row) => row.getAttribute('aria-current') === 'true')
+    .map((row) => row.querySelector('[data-field="path"]')?.textContent ?? '')
+/** The Accounts / Movements filters that are set, whatever their value. */
+const accountsFilterKeys = (session: Session) => {
+  const keys = new Set(filterKeys('accounts'))
+  return Object.keys(session.getState().ui.scope).filter((key) => keys.has(key))
+}
+const onBalances = (session: Session) => {
+  expect(session.getState().ui.section).toBe('accounts')
+  expect(session.getState().ui.subtab.accounts).toBe('balances')
+  expect(screen.getByRole('tab', { name: /Accounts$/ })).toHaveAttribute('aria-selected', 'true')
+  expect(screen.getByRole('tab', { name: 'Balances' })).toHaveAttribute('aria-selected', 'true')
+}
+/** The operator is on World, and no link opened Movements on the way. */
+const onWorld = (session: Session, subtab: 'agents' | 'pops') => {
+  const ui = session.getState().ui
+  expect(ui.section).toBe('world')
+  expect(ui.subtab.world).toBe(subtab)
+  expect(ui.subtab.accounts).toBe('balances')
+  expect(accountsFilterKeys(session)).toEqual([])
+  expect(screen.getByRole('tab', { name: /World$/ })).toHaveAttribute('aria-selected', 'true')
+  expect(screen.queryByRole('listbox', { name: 'Accounts movements' })).toBeNull()
+  expect(screen.queryByTestId('link-notice')).not.toBeInTheDocument()
+}
+const backToAccounts = (user: User) => user.click(screen.getByRole('tab', { name: /Accounts$/ }))
+
+describe('Accounts / Balances container kinds (handoff 96 criterion 5)', () => {
+  beforeEach(() => MockEventSource.reset())
+
+  it('states exactly one kind on every row, each of the eight kinds with its statement', async () => {
+    const { session } = await mount(kindWorld())
+    await choose(productSelect(), 'All', session)
+    expect(shownKinds()).toEqual([
+      'mal_sink | MAL sink',
+      'custodian_cash | Custodian cash of p_bank',
+      'claim | Claim of p_card · fees, held at p_bank',
+      'claim | Claim of p_card · settlement, held at p_bank',
+      'claim | Claim of pop_a · pop_a_deposit, held at p_bank',
+      'customer_funds_cash | Customer-funds cash of p_card',
+      'instrument_balance | Instrument balance of pop_a, held at p_card',
+      'cash | Cash of p_rail',
+      'sink | Sink of p_sink',
+      'cash_in_hand | Cash in hand of pop_a',
+    ])
+    expect(new Set(shownKinds().map((line) => line.split(' | ')[0])).size).toBe(8)
+    session.stop()
+  })
+
+  // Criterion 11: each container kind on the default world. The rows below
+  // are the `containers[]` identity fields the server emits for its default
+  // config (read from `SimulationEngine.build_snapshot()` after three ticks),
+  // with the vendors' product classes, the Pop and the `MAL` id of that
+  // snapshot. They are fixture data: the client names none of these ids.
+  it('states the kind of every container row of the default world', async () => {
+    type Wire = [agent: string, product: string, ref: string, holder: string | null, claim: string | null, pop: string | null, sink: boolean, path: string]
+    const wire: Wire[] = [
+      ['MAL', 'MAL', 'mal_sink_container', null, null, null, true, '[Sink][MAL]'],
+      ['pop_main', 'pop_main', 'pop_cash', null, null, null, false, '[Cash][pop_main]'],
+      ['vendor_funding_row', 'prod_bank_transfer', 'rail_settlement_container', null, null, null, true, '[Container][prod_bank_transfer][Settlement]'],
+      ['vendor_alpha', 'prod_prepaid_alpha', 'customer_funds_cash_container', null, null, null, false, '[Container][prod_prepaid_alpha][Customer-Cash]'],
+      ['vendor_alpha', 'prod_prepaid_alpha', 'customer_funds_container', 'pop_main', null, 'pop_main', false, '[Container][prod_prepaid_alpha][Customer][pop_main]'],
+      ['vendor_beta', 'prod_prepaid_beta', 'customer_funds_cash_container', null, null, null, false, '[Container][prod_prepaid_beta][Customer-Cash]'],
+      ['vendor_beta', 'prod_prepaid_beta', 'customer_funds_container', 'pop_main', null, 'pop_main', false, '[Container][prod_prepaid_beta][Customer][pop_main]'],
+      ['vendor_processor', 'prod_processor_services', 'processor_settlement_container', null, null, null, true, '[Container][prod_processor_services][Settlement]'],
+      ['vendor_proto_bank', 'prod_proto_bank_deposits', 'custodian_cash_container', null, null, null, false, '[Container][prod_proto_bank_deposits][Cash]'],
+      ['vendor_proto_bank', 'prod_proto_bank_deposits', 'deposit_container', 'pop_main', 'own_funds', 'pop_main', false, '[Container][prod_proto_bank_deposits][Deposit][pop_main][own_funds]'],
+      ['vendor_proto_bank', 'prod_proto_bank_deposits', 'deposit_container', 'prod_prepaid_alpha', 'fees', null, false, '[Container][prod_proto_bank_deposits][Deposit][prod_prepaid_alpha][fees]'],
+      ['vendor_proto_bank', 'prod_proto_bank_deposits', 'deposit_container', 'prod_prepaid_alpha', 'settlement', null, false, '[Container][prod_proto_bank_deposits][Deposit][prod_prepaid_alpha][settlement]'],
+      ['vendor_proto_bank', 'prod_proto_bank_deposits', 'deposit_container', 'prod_prepaid_beta', 'fees', null, false, '[Container][prod_proto_bank_deposits][Deposit][prod_prepaid_beta][fees]'],
+      ['vendor_proto_bank', 'prod_proto_bank_deposits', 'deposit_container', 'prod_prepaid_beta', 'settlement', null, false, '[Container][prod_proto_bank_deposits][Deposit][prod_prepaid_beta][settlement]'],
+      ['vendor_scheme', 'prod_scheme_access', 'scheme_settlement_container', null, null, null, true, '[Container][prod_scheme_access][Settlement]'],
+    ]
+    const rows: ContainerRow[] = wire.map(([agent, product, ref, holder, claim, pop, sink, path]) => ({
+      agent_id: agent,
+      product_id: product,
+      container_ref: ref,
+      pop_id: pop,
+      holder_id: holder,
+      claim_ref: claim,
+      path,
+      currency: 'USD',
+      is_sink: sink,
+      current_balance: 100,
+      opening_balance: 0,
+      scheduled_total: 0,
+      scheduled_count: 0,
+      movement_net: money('100.00'),
+      movement_count: 1,
+    }))
+    const classes: [vendor: string, product: string, productClass: string][] = [
+      ['vendor_acquirer_row', 'prod_acquiring', 'SinkProduct'],
+      ['vendor_alpha', 'prod_prepaid_alpha', 'RetailPayment-Card-Prepaid'],
+      ['vendor_beta', 'prod_prepaid_beta', 'RetailPayment-Card-Prepaid'],
+      ['vendor_funding_row', 'prod_bank_transfer', 'SinkProduct'],
+      ['vendor_merchants_row', 'prod_card_acceptance', 'SinkChannelProduct'],
+      ['vendor_processor', 'prod_processor_services', 'SinkProduct'],
+      ['vendor_proto_bank', 'prod_proto_bank_deposits', 'CustodianProduct'],
+      ['vendor_scheme', 'prod_scheme_access', 'SinkProduct'],
+    ]
+    const base = makeSnapshot()
+    const world = makeSnapshot({
+      containers: rows,
+      vendors: Object.fromEntries(classes.map(([vendor, product, productClass]) => [vendor, kindVendor(vendor, product, productClass)])),
+      pops: {
+        pop_main: {
+          pop_id: 'pop_main',
+          pop_label: 'Main',
+          pop_count: 10,
+          custodian_vendor_id: 'vendor_proto_bank',
+          custodian_product_id: 'prod_proto_bank_deposits',
+        },
+      },
+      mal: { ...base.mal, mal_id: 'MAL' },
+    })
+    const { session } = await mount(world)
+    await choose(productSelect(), 'All', session)
+    expect(shownKinds()).toEqual([
+      'mal_sink | MAL sink',
+      'cash_in_hand | Cash in hand of pop_main',
+      'sink | Sink of prod_bank_transfer',
+      'customer_funds_cash | Customer-funds cash of prod_prepaid_alpha',
+      'instrument_balance | Instrument balance of pop_main, held at prod_prepaid_alpha',
+      'customer_funds_cash | Customer-funds cash of prod_prepaid_beta',
+      'instrument_balance | Instrument balance of pop_main, held at prod_prepaid_beta',
+      'sink | Sink of prod_processor_services',
+      'custodian_cash | Custodian cash of prod_proto_bank_deposits',
+      'claim | Claim of pop_main · own_funds, held at prod_proto_bank_deposits',
+      'claim | Claim of prod_prepaid_alpha · fees, held at prod_proto_bank_deposits',
+      'claim | Claim of prod_prepaid_alpha · settlement, held at prod_proto_bank_deposits',
+      'claim | Claim of prod_prepaid_beta · fees, held at prod_proto_bank_deposits',
+      'claim | Claim of prod_prepaid_beta · settlement, held at prod_proto_bank_deposits',
+      'sink | Sink of prod_scheme_access',
+    ])
+    // The Pop's claim: holder, custodian product, custodian vendor, backing cash.
+    const claim = '[Container][prod_proto_bank_deposits][Deposit][pop_main][own_funds]'
+    expect(kindLine(claim)).toHaveTextContent(
+      /^Claim of pop_main · own_funds, held at prod_proto_bank_deposits \(vendor vendor_proto_bank\) · Backing cash$/,
+    )
+    expect(kindLinks(claim)).toEqual(['party:pop_main', 'product:prod_proto_bank_deposits', 'party:vendor_proto_bank', 'action:Backing cash'])
+    // An issuer's claim is held by the instrument, a product.
+    expect(kindLinks('[Container][prod_proto_bank_deposits][Deposit][prod_prepaid_beta][fees]')[0]).toBe('product:prod_prepaid_beta')
+    session.stop()
+  })
+
+  it('sets the kind word apart and keeps the row figures under it', async () => {
+    const { session } = await mount(kindWorld())
+    await choose(productSelect(), 'All', session)
+    const words = (path: string) => within(kindLine(path)).getByTestId('container-kind-word')
+    expect(words(K_POP_CASH)).toHaveTextContent(/^Cash in hand$/)
+    expect(words(K_BANK_POP)).toHaveTextContent(/^Claim$/)
+    expect(words(K_CARD_BALANCE)).toHaveTextContent(/^Instrument balance$/)
+    expect(words(K_CARD_CASH)).toHaveTextContent(/^Customer-funds cash$/)
+    expect(words(K_BANK_CASH)).toHaveTextContent(/^Custodian cash$/)
+    expect(words(K_MAL)).toHaveTextContent(/^MAL sink$/)
+    expect(words(K_SINK)).toHaveTextContent(/^Sink$/)
+    expect(words(K_RAIL)).toHaveTextContent(/^Cash$/)
+    expect(words(K_BANK_POP)).toHaveClass('font-bold')
+    // The statement is the kind line's own text; the row keeps its path, tags
+    // and figures in the Movements button.
+    expect(rowLink(K_BANK_CASH)).toHaveAccessibleName(
+      `${K_BANK_CASH} ref=custodian_cash_container agent=v_bank Current balance 5,000.00 USD ` +
+        'Movement net (diagnostic total) 100.00 USD · n=1',
+    )
+    expect(rowLink(K_BANK_CASH)).not.toHaveTextContent('Custodian cash')
+    session.stop()
+  })
+
+  it('names the holder, the claim ref and the custodian product of a claim, and its vendor when the snapshot names one', async () => {
+    const { session } = await mount(kindWorld())
+    await choose(productSelect(), 'p_bank', session)
+    await choose(popSelect()!, 'All Pops', session)
+    expect(statementOf(K_BANK_POP)).toBe('Claim of pop_a · pop_a_deposit, held at p_bank')
+    expect(kindLine(K_BANK_POP)).toHaveTextContent(/^Claim of pop_a · pop_a_deposit, held at p_bank \(vendor v_bank\) · Backing cash$/)
+    expect(kindLinks(K_BANK_POP)).toEqual(['party:pop_a', 'product:p_bank', 'party:v_bank', 'action:Backing cash'])
+    // Two claims of one holder differ in the claim ref they name.
+    expect(statementOf(K_BANK_SETTLEMENT)).toBe('Claim of p_card · settlement, held at p_bank')
+    expect(statementOf(K_BANK_FEES)).toBe('Claim of p_card · fees, held at p_bank')
+    // A holder that is a Pop is a party link; a holder that is a product is a
+    // product link.
+    expect(kindLinks(K_BANK_FEES)).toEqual(['product:p_card', 'product:p_bank', 'party:v_bank', 'action:Backing cash'])
+    // The claim ref is text, not a link.
+    expect(within(kindLine(K_BANK_FEES)).queryByRole('button', { name: 'fees' })).toBeNull()
+    session.stop()
+  })
+
+  it('links the ids of every other kind, and offers Backing cash only where a holder is named', async () => {
+    const { session } = await mount(kindWorld())
+    await choose(productSelect(), 'All', session)
+    // Cash in hand: the Pop. There is no custodian and no vendor.
+    expect(kindLinks(K_POP_CASH)).toEqual(['party:pop_a'])
+    expect(kindLine(K_POP_CASH)).toHaveTextContent(/^Cash in hand of pop_a$/)
+    // The cash kinds and the sink: the product, and the vendor that owns it.
+    expect(kindLinks(K_CARD_CASH)).toEqual(['product:p_card', 'party:v_issuer'])
+    expect(kindLine(K_CARD_CASH)).toHaveTextContent(/^Customer-funds cash of p_card \(vendor v_issuer\)$/)
+    expect(kindLinks(K_BANK_CASH)).toEqual(['product:p_bank', 'party:v_bank'])
+    expect(kindLinks(K_SINK)).toEqual(['product:p_sink', 'party:v_sink'])
+    expect(kindLinks(K_RAIL)).toEqual(['product:p_rail', 'party:v_rail'])
+    // The MAL sink names MAL as a party.
+    expect(kindLinks(K_MAL)).toEqual(['party:MAL_X'])
+    expect(kindLine(K_MAL)).toHaveTextContent(/^MAL sink \(party MAL_X\)$/)
+    // An instrument balance: holder, instrument, vendor, backing cash.
+    expect(kindLinks(K_CARD_BALANCE)).toEqual(['party:pop_a', 'product:p_card', 'party:v_issuer', 'action:Backing cash'])
+    expect(kindLine(K_CARD_BALANCE)).toHaveTextContent(
+      /^Instrument balance of pop_a, held at p_card \(vendor v_issuer\) · Backing cash$/,
+    )
+    const offered = screen
+      .getAllByTestId('container-row')
+      .filter((row) => within(row).queryByRole('button', { name: 'Backing cash' }) !== null)
+      .map((row) => row.querySelector('[data-field="path"]')?.textContent)
+    expect(offered).toEqual([K_BANK_FEES, K_BANK_SETTLEMENT, K_BANK_POP, K_CARD_BALANCE])
+    session.stop()
+  })
+
+  it('reads the table top to bottom', async () => {
+    const rows = [
+      // A Pop's own product is cash in hand, sink flag or not, holder or not.
+      kindRow('pop_a', 'pop_cash', '[P][pop sink]', { is_sink: true }),
+      kindRow('pop_a', 'pop_other', '[P][pop holder]', { holder_id: 'p_card', claim_ref: 'odd' }),
+      // A holder and a claim ref make a claim, on a sink product too, on the
+      // MAL product too, and whatever the container ref says.
+      kindRow('p_sink', 'sink_vault', '[P][sink claim]', { is_sink: true, holder_id: 'pop_a', claim_ref: 'c1' }),
+      kindRow('MAL_X', 'mal_sink_container', '[P][mal claim]', { is_sink: true, holder_id: 'pop_a', claim_ref: 'c2' }),
+      kindRow('p_card', 'customer_funds_cash_container', '[P][cfc claim]', { holder_id: 'pop_a', claim_ref: 'c3' }),
+      // `customer_funds_cash_container` with a holder is not customer-funds cash.
+      kindRow('p_card', 'customer_funds_cash_container', '[P][cfc holder]', { holder_id: 'pop_a' }),
+      // A row that names its holder in `pop_id` alone has a holder.
+      kindRow('p_card', 'customer_funds_cash_container', '[P][cfc pop]', { pop_id: 'pop_b' }),
+      // Customer-funds cash goes before custodian cash and before the sinks.
+      kindRow('p_bank', 'customer_funds_cash_container', '[P][bank cfc]'),
+      kindRow('p_sink', 'customer_funds_cash_container', '[P][sink cfc]', { is_sink: true }),
+      // A custodian's row that is a sink is a sink, not custodian cash.
+      kindRow('p_bank', 'drain', '[P][bank sink]', { is_sink: true }),
+      kindRow('p_bank', 'other_cash', '[P][bank other]'),
+      // The MAL product is the MAL sink whether or not the row says sink.
+      kindRow('MAL_X', 'mal_other', '[P][mal plain]'),
+      // A holder that is an empty string or null is no holder.
+      kindRow('p_rail', 'rail_vault', '[P][rail empty holder]', { holder_id: '', claim_ref: 'c4' }),
+    ]
+    const { session } = await mount(kindWorld(rows))
+    await choose(productSelect(), 'All', session)
+    const byPath = Object.fromEntries(
+      screen
+        .getAllByTestId('container-row')
+        .map((row) => [
+          row.querySelector('[data-field="path"]')?.textContent ?? '',
+          within(row).getByTestId('container-statement').textContent,
+        ]),
+    )
+    expect(byPath).toEqual({
+      '[P][pop sink]': 'Cash in hand of pop_a',
+      '[P][pop holder]': 'Cash in hand of pop_a',
+      '[P][sink claim]': 'Claim of pop_a · c1, held at p_sink',
+      '[P][mal claim]': 'Claim of pop_a · c2, held at MAL_X',
+      '[P][cfc claim]': 'Claim of pop_a · c3, held at p_card',
+      '[P][cfc holder]': 'Instrument balance of pop_a, held at p_card',
+      '[P][cfc pop]': 'Instrument balance of pop_b, held at p_card',
+      '[P][bank cfc]': 'Customer-funds cash of p_bank',
+      '[P][sink cfc]': 'Customer-funds cash of p_sink',
+      '[P][bank sink]': 'Sink of p_bank',
+      '[P][bank other]': 'Custodian cash of p_bank',
+      '[P][mal plain]': 'MAL sink',
+      '[P][rail empty holder]': 'Cash of p_rail',
+    })
+    session.stop()
+  })
+
+  it('follows the snapshot: the kind changes when the snapshot does', async () => {
+    const { session, es } = await mount(kindWorld())
+    await choose(productSelect(), 'All', session)
+    expect(statementOf(K_BANK_CASH)).toBe('Custodian cash of p_bank')
+    expect(statementOf(K_POP_CASH)).toBe('Cash in hand of pop_a')
+    expect(statementOf(K_MAL)).toBe('MAL sink')
+    expect(kindLinks(K_BANK_CASH)).toEqual(['product:p_bank', 'party:v_bank'])
+
+    // The same rows in another world: the bank is no custodian and belongs to
+    // another vendor, the first Pop is gone, MAL has another id.
+    const vendors = kindVendors()
+    delete vendors.v_bank
+    vendors.v_other = kindVendor('v_other', 'p_bank', 'GenericProduct')
+    const base = makeSnapshot()
+    await emit(es, {
+      event: 'state_snapshot',
+      seq: 1,
+      data: kindWorld(kindContainers(), {
+        vendors,
+        pops: { pop_b: { pop_id: 'pop_b', pop_label: 'Pop B', pop_count: 10 } },
+        mal: { ...base.mal, mal_id: 'MAL_Y' },
+      }),
+    })
+    expect(statementOf(K_BANK_CASH)).toBe('Cash of p_bank')
+    expect(kindLinks(K_BANK_CASH)).toEqual(['product:p_bank', 'party:v_other'])
+    expect(statementOf(K_POP_CASH)).toBe('Cash of pop_a')
+    expect(kindLinks(K_POP_CASH)).toEqual(['product:pop_a'])
+    // The row still says sink, so it is a sink; it is no longer MAL's.
+    expect(statementOf(K_MAL)).toBe('Sink of MAL_X')
+    // A claim is a claim whatever the product: its vendor follows the snapshot.
+    expect(kindLine(K_BANK_POP)).toHaveTextContent(/^Claim of pop_a · pop_a_deposit, held at p_bank \(vendor v_other\) · Backing cash$/)
+
+    // No vendor carries the product: the vendor is left out, not invented.
+    await emit(es, { event: 'state_snapshot', seq: 2, data: kindWorld(kindContainers(), { vendors: {} }) })
+    expect(kindLine(K_BANK_CASH)).toHaveTextContent(/^Cash of p_bank$/)
+    expect(kindLinks(K_BANK_POP)).toEqual(['party:pop_a', 'product:p_bank', 'action:Backing cash'])
+    // The instrument left the snapshot with its vendor: its id is no longer a
+    // product the client knows, so the session resolves it, or says so.
+    expect(kindLinks(K_BANK_FEES)).toEqual(['any:p_card', 'product:p_bank', 'action:Backing cash'])
+    expect(within(rowOf(K_BANK_POP)).queryByTestId('container-vendor')).toBeNull()
+    session.stop()
+  })
+
+  it('omits what a row does not carry and shows ids as literal text', async () => {
+    const odd = '<b>p_odd</b>'
+    const rows = [
+      // No product at all: nothing to link, nothing to back.
+      { path: '[O][nothing]', currency: 'USD', current_balance: 1 },
+      { path: '[O][holder only]', holder_id: 'pop_a', claim_ref: 'c', currency: 'USD' },
+      kindRow(odd, 'vault', '[O][markup]', { holder_id: '<i>h</i>', claim_ref: '<u>c</u>' }),
+    ]
+    const { session, view } = await mount(kindWorld(rows))
+    await choose(productSelect(), 'All', session)
+    expect(statementOf('[O][nothing]')).toBe('Cash of (no product)')
+    expect(kindLinks('[O][nothing]')).toEqual([])
+    expect(within(rowOf('[O][nothing]')).queryByRole('button')).toBeNull()
+    expect(statementOf('[O][holder only]')).toBe('Claim of pop_a · c, held at (no product)')
+    // The holder is known; there is no product to open or to back.
+    expect(kindLinks('[O][holder only]')).toEqual(['party:pop_a'])
+    expect(statementOf('[O][markup]')).toBe(`Claim of <i>h</i> · <u>c</u>, held at ${odd}`)
+    expect(kindLinks('[O][markup]')).toEqual(['any:<i>h</i>', `product:${odd}`, 'action:Backing cash'])
+    expect(view.container.querySelector('b, i, u')).toBeNull()
+    session.stop()
+  })
+
+  it('nests no interactive element in another', async () => {
+    const { session, view } = await mount(kindWorld())
+    await choose(productSelect(), 'All', session)
+    const region = balancesRegion()
+    expect(region.querySelectorAll('button').length).toBeGreaterThan(20)
+    for (const button of region.querySelectorAll('button')) {
+      expect(button.querySelector('button, a, select, input, [tabindex]')).toBeNull()
+      expect(button.parentElement?.closest('button, a')).toBeNull()
+      expect(button).toHaveAttribute('type', 'button')
+    }
+    expect(view.container.querySelector('button button, a button, button a')).toBeNull()
+    for (const row of screen.getAllByTestId('container-row')) {
+      // The row is a list item, not a control of its own.
+      expect(row.tagName).toBe('LI')
+      expect(row).not.toHaveAttribute('role')
+      expect(row).not.toHaveAttribute('tabindex')
+      expect(within(row).getByTestId('container-kind').nextElementSibling).toBe(movementsButton(row))
+    }
+    session.stop()
+  })
+})
+
+describe('Accounts / Balances kind-line links (handoff 96 criteria 6 and 8)', () => {
+  beforeEach(() => MockEventSource.reset())
+
+  /** Activate a link of the kind line by click or by keyboard. */
+  const activate = async (user: User, link: HTMLElement, how: 'click' | 'keyboard') => {
+    if (how === 'click') {
+      await user.click(link)
+      return
+    }
+    link.focus()
+    expect(link).toHaveFocus()
+    await user.keyboard('{Enter}')
+  }
+
+  async function onBank() {
+    const ctx = await mountApp(kindWorld())
+    await choose(productSelect(), 'p_bank', ctx.session)
+    await choose(popSelect()!, 'All Pops', ctx.session)
+    return ctx
+  }
+
+  it.each(['click', 'keyboard'] as const)('the holder of a Pop-held claim opens World / Pops with that Pop (%s)', async (how) => {
+    const { session, user } = await onBank()
+    const opened = vi.spyOn(session, 'openAccountsMovements')
+    await activate(user, kindLink(K_BANK_POP, 'pop_a'), how)
+    onWorld(session, 'pops')
+    expect(session.getState().ui.scope.worldPop).toBe('pop_a')
+    expect(screen.getByRole('tabpanel', { name: 'World Pops' })).toBeInTheDocument()
+    expect(opened).not.toHaveBeenCalled()
+    session.stop()
+  })
+
+  it.each(['click', 'keyboard'] as const)(
+    'the holder of an issuer-held claim opens World / Agents with that product selected (%s)',
+    async (how) => {
+      const { session, user } = await onBank()
+      const opened = vi.spyOn(session, 'openAccountsMovements')
+      await activate(user, kindLink(K_BANK_SETTLEMENT, 'p_card'), how)
+      onWorld(session, 'agents')
+      expect(session.getState().ui.scope.worldAgent).toBe('v_issuer')
+      expect(session.getState().ui.scope.worldProduct).toBe('p_card')
+      expect(opened).not.toHaveBeenCalled()
+      session.stop()
+    },
+  )
+
+  it.each(['click', 'keyboard'] as const)('the custodian product opens World / Agents with that product selected (%s)', async (how) => {
+    const { session, user } = await onBank()
+    const opened = vi.spyOn(session, 'openAccountsMovements')
+    await activate(user, kindLink(K_BANK_FEES, 'p_bank'), how)
+    onWorld(session, 'agents')
+    expect(session.getState().ui.scope.worldAgent).toBe('v_bank')
+    expect(session.getState().ui.scope.worldProduct).toBe('p_bank')
+    expect(opened).not.toHaveBeenCalled()
+    session.stop()
+  })
+
+  it.each(['click', 'keyboard'] as const)('the vendor that owns the custodian opens World / Agents with that vendor selected (%s)', async (how) => {
+    const { session, user } = await onBank()
+    const opened = vi.spyOn(session, 'openAccountsMovements')
+    await activate(user, kindLink(K_BANK_POP, 'v_bank'), how)
+    onWorld(session, 'agents')
+    expect(session.getState().ui.scope.worldAgent).toBe('v_bank')
+    // The vendor, not one of its products.
+    expect(session.getState().ui.scope.worldProduct).toBeUndefined()
+    expect(opened).not.toHaveBeenCalled()
+    session.stop()
+  })
+
+  it.each(['click', 'keyboard'] as const)(
+    'a holder that is a product opens that product also when a vendor carries the same id (%s)',
+    async (how) => {
+      // Spec 60: a vendor and a product may carry the same id. The holder of
+      // an issuer claim is the instrument, so the link selects the product.
+      const vendors = kindVendors()
+      vendors.p_card = kindVendor('p_card', 'p_other', 'GenericProduct')
+      const { session, user } = await mountApp(kindWorld(kindContainers(), { vendors }))
+      await choose(productSelect(), 'p_bank', session)
+      await choose(popSelect()!, 'All Pops', session)
+      expect(kindLinks(K_BANK_SETTLEMENT)).toEqual(['product:p_card', 'product:p_bank', 'party:v_bank', 'action:Backing cash'])
+      await activate(user, kindLink(K_BANK_SETTLEMENT, 'p_card'), how)
+      onWorld(session, 'agents')
+      expect(session.getState().ui.scope.worldAgent).toBe('v_issuer')
+      expect(session.getState().ui.scope.worldProduct).toBe('p_card')
+      session.stop()
+    },
+  )
+
+  it('the links of the other kinds open the Pop, the product, the vendor and MAL', async () => {
+    const { session, user } = await mountApp(kindWorld())
+    await choose(productSelect(), 'All', session)
+    await user.click(kindLink(K_POP_CASH, 'pop_a'))
+    onWorld(session, 'pops')
+    expect(session.getState().ui.scope.worldPop).toBe('pop_a')
+
+    await backToAccounts(user)
+    await user.click(kindLink(K_CARD_CASH, 'p_card'))
+    onWorld(session, 'agents')
+    expect(session.getState().ui.scope.worldProduct).toBe('p_card')
+
+    await backToAccounts(user)
+    await user.click(kindLink(K_CARD_BALANCE, 'pop_a'))
+    onWorld(session, 'pops')
+
+    await backToAccounts(user)
+    await user.click(kindLink(K_SINK, 'v_sink'))
+    onWorld(session, 'agents')
+    expect(session.getState().ui.scope.worldAgent).toBe('v_sink')
+    expect(session.getState().ui.scope.worldProduct).toBeUndefined()
+
+    await backToAccounts(user)
+    await user.click(kindLink(K_MAL, 'MAL_X'))
+    onWorld(session, 'agents')
+    expect(session.getState().ui.scope.worldAgent).toBe('MAL_X')
+    session.stop()
+  })
+
+  it('a holder the snapshot does not carry leaves the operator on Balances and says so', async () => {
+    const rows = [...kindContainers(), kindRow('p_bank', 'deposit_container', '[Kind][stranger]', { holder_id: 'gone', claim_ref: 'x' })]
+    const { session, user } = await mountApp(kindWorld(rows))
+    await choose(productSelect(), 'p_bank', session)
+    await user.click(kindLink('[Kind][stranger]', 'gone'))
+    onBalances(session)
+    expect(screen.getByTestId('link-notice')).toHaveTextContent('gone is not in the snapshot')
+    expect(accountsFilterKeys(session)).toEqual([])
+    session.stop()
+  })
+
+  it('the Movements button, and a click on the row outside any link, open Movements with the filters of the row', async () => {
+    const { session, user } = await onBank()
+    const opened = vi.spyOn(session, 'openAccountsMovements')
+    const expected = { product: 'p_bank', container: 'deposit_container', holder: 'pop_a', claim: 'pop_a_deposit' }
+
+    await user.click(rowLink(K_BANK_POP))
+    onMovements()
+    expect(filterValues()).toEqual(['p_bank', 'deposit_container', ALL, 'pop_a', 'pop_a_deposit', ALL])
+    expect(movementList()).toHaveFocus()
+    // Once: the button does not also fire the row.
+    expect(opened.mock.calls).toEqual([[expected]])
+
+    // The kind word, the plain words of the statement, the claim ref, the
+    // vendor's bracket and the row itself are not links: each opens Movements.
+    const spots: ((row: HTMLElement) => HTMLElement)[] = [
+      (row) => within(row).getByTestId('container-kind-word'),
+      (row) => within(row).getByText(/pop_a_deposit, held at/),
+      (row) => within(row).getByTestId('container-vendor'),
+      (row) => within(row).getByTestId('container-kind'),
+      (row) => row,
+      (row) => row.querySelector<HTMLElement>('[data-field="path"]')!,
+    ]
+    for (const spot of spots) {
+      opened.mockClear()
+      await backToBalances(user)
+      await user.click(spot(rowOf(K_BANK_POP)))
+      onMovements()
+      expect(opened.mock.calls).toEqual([[expected]])
+      expect(filterValues()).toEqual(['p_bank', 'deposit_container', ALL, 'pop_a', 'pop_a_deposit', ALL])
+    }
+
+    // By keyboard: Enter on the Movements button, once.
+    opened.mockClear()
+    await backToBalances(user)
+    rowLink(K_BANK_SETTLEMENT).focus()
+    await user.keyboard('{Enter}')
+    onMovements()
+    expect(opened.mock.calls).toEqual([[{ product: 'p_bank', container: 'deposit_container', holder: 'p_card', claim: 'settlement' }]])
+    session.stop()
+  })
+
+  it('a row with no holder still takes the Pop that Balances is scoped to', async () => {
+    const { session, user } = await mountApp(kindWorld())
+    await choose(productSelect(), 'p_bank', session)
+    expect(popSelect()!.value).toBe('pop_a')
+    await user.click(within(rowOf(K_BANK_CASH)).getByTestId('container-kind-word'))
+    onMovements()
+    expect(filterValues()).toEqual(['p_bank', 'custodian_cash_container', ALL, 'pop_a', ALL, ALL])
+    session.stop()
+  })
+
+  it('no link of the kind line opens Movements, and the Movements button fires no link', async () => {
+    const { session, user } = await onBank()
+    const movements = vi.spyOn(session, 'openAccountsMovements')
+    const party = vi.spyOn(session, 'openParty')
+    const product = vi.spyOn(session, 'openProduct')
+    const any = vi.spyOn(session, 'openId')
+    const row = vi.spyOn(session, 'openBalancesRow')
+    const names = ['pop_a', 'p_bank', 'v_bank', 'Backing cash']
+    for (const name of names) {
+      await user.click(kindLink(K_BANK_POP, name))
+      expect(movements).not.toHaveBeenCalled()
+      expect(accountsFilterKeys(session)).toEqual([])
+      expect(session.getState().ui.subtab.accounts).toBe('balances')
+      await backToAccounts(user)
+    }
+    expect(party.mock.calls).toEqual([['pop_a'], ['v_bank']])
+    expect(product.mock.calls).toEqual([['p_bank']])
+    expect(any).not.toHaveBeenCalled()
+    expect(row).toHaveBeenCalledTimes(1)
+
+    for (const spy of [party, product, any, row]) spy.mockClear()
+    await user.click(rowLink(K_BANK_POP))
+    onMovements()
+    expect(movements).toHaveBeenCalledTimes(1)
+    for (const spy of [party, product, any, row]) expect(spy).not.toHaveBeenCalled()
+    session.stop()
+  })
+})
+
+describe('Accounts / Balances: Backing cash and the row a link asks for (handoff 96 criterion 6)', () => {
+  beforeEach(() => MockEventSource.reset())
+
+  it.each(['click', 'keyboard'] as const)('Backing cash of a claim shows the cash row of the same product (%s)', async (how) => {
+    const { server, session, user } = await mountApp(kindWorld())
+    await choose(productSelect(), 'p_bank', session)
+    await choose(popSelect()!, 'All Pops', session)
+    expect(markedPaths()).toEqual([])
+    const requests = server.calls.length
+    const link = backingCash(K_BANK_SETTLEMENT)
+    if (how === 'click') await user.click(link)
+    else {
+      link.focus()
+      await user.keyboard('{Enter}')
+    }
+    onBalances(session)
+    expect(productSelect().value).toBe('p_bank')
+    // The Pop selector stays where the operator put it.
+    expect(popSelect()!.value).toBe(SCOPE_ALL)
+    expect(markedPaths()).toEqual([K_BANK_CASH])
+    expect(rowLink(K_BANK_CASH)).toHaveFocus()
+    expect(accountsFilterKeys(session)).toEqual([])
+    // Navigation inside the page: nothing is asked of the server.
+    expect(server.calls.length).toBe(requests)
+
+    // The mark is visible, and only on that row.
+    const cash = rowOf(K_BANK_CASH)
+    expect(cash).toHaveClass('border-l-[var(--color-accent)]')
+    expect(within(cash).getByTestId('container-row-mark')).toHaveClass('tone-accent')
+    expect(within(cash).getByTestId('container-row-mark')).toHaveAttribute('aria-hidden', 'true')
+    // The mark is not part of the statement.
+    expect(statementOf(K_BANK_CASH)).toBe('Custodian cash of p_bank')
+    for (const row of screen.getAllByTestId('container-row')) {
+      if (row === cash) continue
+      expect(row).not.toHaveAttribute('aria-current')
+      expect(row).toHaveClass('border-l-transparent')
+      expect(within(row).queryByTestId('container-row-mark')).toBeNull()
+    }
+    session.stop()
+  })
+
+  it('Backing cash works from the All scope, from a Pop claim and from an instrument balance', async () => {
+    const { session, user } = await mountApp(kindWorld())
+    await choose(productSelect(), 'All', session)
+    await user.click(backingCash(K_BANK_POP))
+    onBalances(session)
+    // Balances moves to the product of the claim.
+    expect(productSelect().value).toBe('p_bank')
+    expect(groupIds()).toEqual(['p_bank'])
+    expect(markedPaths()).toEqual([K_BANK_CASH])
+    expect(rowLink(K_BANK_CASH)).toHaveFocus()
+
+    // An instrument balance is backed by the instrument's cash row.
+    await choose(productSelect(), 'p_card', session)
+    expect(markedPaths()).toEqual([])
+    await user.click(backingCash(K_CARD_BALANCE))
+    expect(productSelect().value).toBe('p_card')
+    expect(markedPaths()).toEqual([K_CARD_CASH])
+    expect(rowLink(K_CARD_CASH)).toHaveFocus()
+    session.stop()
+  })
+
+  it('keeps the Pop the operator scoped Balances to', async () => {
+    const rows = [
+      ...kindContainers(),
+      kindRow('p_bank', 'deposit_container', '[Kind][p_bank][Deposit][pop_b]', { pop_id: 'pop_b', holder_id: 'pop_b', claim_ref: 'pop_b_deposit' }),
+    ]
+    const { session, user } = await mountApp(kindWorld(rows))
+    await choose(productSelect(), 'p_bank', session)
+    await choose(popSelect()!, 'pop_b', session)
+    await user.click(backingCash('[Kind][p_bank][Deposit][pop_b]'))
+    expect(popSelect()!.value).toBe('pop_b')
+    expect(markedPaths()).toEqual([K_BANK_CASH])
+    // The claim the operator came from is still shown.
+    expect(screen.getByText('[Kind][p_bank][Deposit][pop_b]')).toBeInTheDocument()
+    expect(screen.queryByText(K_BANK_POP)).toBeNull()
+    session.stop()
+  })
+
+  it('marks no row when two rows of the product have no holder and are not sinks', async () => {
+    const rows = [...kindContainers(), kindRow('p_bank', 'reserve', '[Kind][p_bank][Reserve]', { agent_id: 'v_bank' })]
+    const { session, user } = await mountApp(kindWorld(rows))
+    await choose(productSelect(), 'p_bank', session)
+    await user.click(backingCash(K_BANK_FEES))
+    onBalances(session)
+    expect(productSelect().value).toBe('p_bank')
+    expect(markedPaths()).toEqual([])
+    expect(session.getState().ui.scope.accountsRow).toBeUndefined()
+    // Focus goes to the containers, as for any link that lands on Balances.
+    expect(balancesRegion()).toHaveFocus()
+    // The cash rows are the ones with no holder: both are shown.
+    expect(statementOf(K_BANK_CASH)).toBe('Custodian cash of p_bank')
+    expect(statementOf('[Kind][p_bank][Reserve]')).toBe('Custodian cash of p_bank')
+    session.stop()
+  })
+
+  it('does not count a sink row as backing cash', async () => {
+    const rows = [...kindContainers(), kindRow('p_bank', 'drain', '[Kind][p_bank][Drain]', { agent_id: 'v_bank', is_sink: true })]
+    const { session, user } = await mountApp(kindWorld(rows))
+    await choose(productSelect(), 'p_bank', session)
+    await user.click(backingCash(K_BANK_FEES))
+    expect(markedPaths()).toEqual([K_BANK_CASH])
+    session.stop()
+  })
+
+  it('brings the row into view where the browser can, and takes the focus request once', async () => {
+    const scrolled: Element[] = []
+    const proto = Element.prototype as { scrollIntoView?: (arg?: unknown) => void }
+    const before = proto.scrollIntoView
+    proto.scrollIntoView = function (this: Element) {
+      scrolled.push(this)
+    }
+    try {
+      const { session, user } = await mountApp(kindWorld())
+      await choose(productSelect(), 'p_bank', session)
+      await user.click(backingCash(K_BANK_FEES))
+      expect(scrolled).toEqual([rowOf(K_BANK_CASH)])
+      expect(rowLink(K_BANK_CASH)).toHaveFocus()
+
+      // Leaving and returning keeps the mark and does not take focus again.
+      await user.click(screen.getByRole('tab', { name: 'Movements' }))
+      await backToBalances(user)
+      expect(markedPaths()).toEqual([K_BANK_CASH])
+      expect(rowLink(K_BANK_CASH)).not.toHaveFocus()
+      expect(scrolled).toHaveLength(1)
+      session.stop()
+    } finally {
+      if (before) proto.scrollIntoView = before
+      else delete proto.scrollIntoView
+    }
+  })
+
+  it('still puts focus on the row where the browser has no scrollIntoView', async () => {
+    const proto = Element.prototype as { scrollIntoView?: (arg?: unknown) => void }
+    const before = proto.scrollIntoView
+    delete proto.scrollIntoView
+    try {
+      const { session, user } = await mountApp(kindWorld())
+      await choose(productSelect(), 'p_bank', session)
+      await user.click(backingCash(K_BANK_FEES))
+      expect(markedPaths()).toEqual([K_BANK_CASH])
+      expect(rowLink(K_BANK_CASH)).toHaveFocus()
+      session.stop()
+    } finally {
+      if (before) proto.scrollIntoView = before
+    }
+  })
+
+  it('marks the row a link names with a Pop, and nothing when the scope hides it or the snapshot lost it', async () => {
+    const { session, es, user } = await mountApp(kindWorld())
+    const claim = kindContainers().find((row) => row.path === K_BANK_POP)!
+    await user.click(screen.getByRole('tab', { name: /World$/ }))
+    await act(async () => {
+      session.openBalancesRow({ productId: 'p_bank', popId: 'pop_a', row: rowKey(claim) })
+      await settle(1)
+    })
+    onBalances(session)
+    expect(popSelect()!.value).toBe('pop_a')
+    expect(markedPaths()).toEqual([K_BANK_POP])
+    expect(rowLink(K_BANK_POP)).toHaveFocus()
+
+    // The row leaves the snapshot: nothing is marked.
+    const without = kindContainers().filter((row) => row.path !== K_BANK_POP)
+    await emit(es, { event: 'state_snapshot', seq: 20, data: kindWorld(without) })
+    expect(markedPaths()).toEqual([])
+    expect(screen.queryByTestId('container-row-mark')).toBeNull()
+
+    // A link whose row the Pop scope hides: the row is not shown, nothing is
+    // marked, and focus goes to the containers.
+    const both = [
+      ...kindContainers(),
+      kindRow('p_bank', 'deposit_container', '[Kind][p_bank][Deposit][pop_b]', { pop_id: 'pop_b', holder_id: 'pop_b', claim_ref: 'pop_b_deposit' }),
+    ]
+    await emit(es, { event: 'state_snapshot', seq: 21, data: kindWorld(both) })
+    await user.click(screen.getByRole('tab', { name: /World$/ }))
+    await act(async () => {
+      session.openBalancesRow({ productId: 'p_bank', popId: 'pop_b', row: rowKey(claim) })
+      await settle(1)
+    })
+    expect(popSelect()!.value).toBe('pop_b')
+    expect(screen.queryByText(K_BANK_POP)).toBeNull()
+    expect(markedPaths()).toEqual([])
+    expect(balancesRegion()).toHaveFocus()
+
+    // A link with no row: Balances on the product, nothing marked.
+    await act(async () => {
+      session.openBalancesRow({ productId: 'p_card' })
+      await settle(1)
+    })
+    expect(productSelect().value).toBe('p_card')
+    expect(markedPaths()).toEqual([])
+    expect(balancesRegion()).toHaveFocus()
+    session.stop()
+  })
+
+  it('clears the mark when the operator changes the Product or the Pop selector', async () => {
+    const rows = [
+      ...kindContainers(),
+      kindRow('p_bank', 'deposit_container', '[Kind][p_bank][Deposit][pop_b]', { pop_id: 'pop_b', holder_id: 'pop_b', claim_ref: 'pop_b_deposit' }),
+    ]
+    const { session, user } = await mountApp(kindWorld(rows))
+    await choose(productSelect(), 'p_bank', session)
+    await user.click(backingCash(K_BANK_FEES))
+    expect(markedPaths()).toEqual([K_BANK_CASH])
+    expect(session.getState().ui.scope.accountsRow).toBeDefined()
+
+    // The Pop selector: the cash row is still shown, and no longer marked.
+    await choose(popSelect()!, 'pop_b', session)
+    expect(screen.getByText(K_BANK_CASH)).toBeInTheDocument()
+    expect(markedPaths()).toEqual([])
+    expect(session.getState().ui.scope.accountsRow).toBeUndefined()
+
+    await user.click(backingCash(K_BANK_FEES))
+    expect(markedPaths()).toEqual([K_BANK_CASH])
+    // The Product selector, away and back: the mark does not return.
+    await choose(productSelect(), 'p_card', session)
+    expect(session.getState().ui.scope.accountsRow).toBeUndefined()
+    await choose(productSelect(), 'p_bank', session)
+    expect(markedPaths()).toEqual([])
+
+    // A link that names no row clears it too.
+    await user.click(backingCash(K_BANK_FEES))
+    expect(markedPaths()).toEqual([K_BANK_CASH])
+    await act(async () => {
+      session.openAccountsBalances('p_bank')
+      await settle(1)
+    })
+    expect(markedPaths()).toEqual([])
+    session.stop()
+  })
+
+  it('clears the mark on a world reset', async () => {
+    const { session, es, user } = await mountApp(kindWorld())
+    await choose(productSelect(), 'p_bank', session)
+    await user.click(backingCash(K_BANK_FEES))
+    expect(markedPaths()).toEqual([K_BANK_CASH])
+
+    const fresh = kindWorld(kindContainers(), { world_generation: 1, tick_id: 0 })
+    await emit(es, { event: 'world_restarted', seq: 30, data: { world_generation: 1, tick_id: 0, snapshot: fresh } })
+    expect(session.getState().ui.scope).toEqual({})
+    await user.click(screen.getByRole('tab', { name: /Accounts$/ }))
+    await choose(productSelect(), 'p_bank', session)
+    expect(screen.getByText(K_BANK_CASH)).toBeInTheDocument()
+    expect(markedPaths()).toEqual([])
+    session.stop()
+  })
+
+  it('keeps Backing cash and the kind links available while no stream is live', async () => {
+    const { session, user } = await mountApp(kindWorld())
+    await choose(productSelect(), 'p_bank', session)
+    await user.click(screen.getByRole('button', { name: 'Exit' }))
+    expect(session.getState().conn).toBe('exited')
+    expect(backingCash(K_BANK_FEES)).toBeEnabled()
+    await user.click(backingCash(K_BANK_FEES))
+    expect(markedPaths()).toEqual([K_BANK_CASH])
+    await user.click(kindLink(K_BANK_CASH, 'p_bank'))
+    onWorld(session, 'agents')
     session.stop()
   })
 })

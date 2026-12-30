@@ -1,19 +1,23 @@
 // World section. Handoff 93 criterion 7 (criteria 14–18 as they apply) and
 // handoff 94 criteria 8 and 10: three sub-tabs, the gate panel on the selected
 // product of Agents, the World links and the product jumps (spec 60 §World /
-// Agents on the web client, §In-app links).
+// Agents on the web client, §In-app links). Handoff 96 criteria 1–4, 7 and 11:
+// the two named gate groups, the blocked current action, and the three Pop
+// figures that open their rows in Accounts / Balances (spec 60 §Gate actions
+// and container kinds).
 // The ids below are fixture data of an invented world (src/test/harness.ts).
 
 import { render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import App from '../App'
+import { rowKey } from '../containers'
 import { filterKey, filterKeys } from '../filters'
 import { SCOPE_ALL, SCOPE_NONE } from '../scope'
 import { SessionContext } from '../session/context'
 import type { Session } from '../session/session'
 import { MockEventSource, connect, createServer, makeSnapshot, newSession, settle } from '../test/harness'
-import type { Snapshot } from '../types'
+import type { ContainerRow, Snapshot } from '../types'
 import { World } from './World'
 
 function show(session: Session) {
@@ -114,14 +118,65 @@ const CARD = 'Card One (p_card)'
 const CARD_B = 'Card Two (p_card_b)'
 const SCHEME = 'Scheme Access (p_scheme)'
 
-const GATE_BUTTONS = [
-  'Open Onboarding',
-  'Close Onboarding',
-  'Open Transacting',
-  'Close Transacting',
-  'Disable Tx',
-  'Enable Tx',
-]
+// Spec 60 §Gate actions: the two groups and the labels that name their scope.
+const EVERYONE = 'This product, every counterparty'
+const ONE_PARTY = 'This product, one counterparty'
+const OPEN_ONBOARD = 'Open onboarding for everyone'
+const CLOSE_ONBOARD = 'Close onboarding for everyone'
+const OPEN_TRANSACT = 'Open transacting for everyone'
+const CLOSE_TRANSACT = 'Close transacting for everyone'
+const PRODUCT_BUTTONS = [OPEN_ONBOARD, CLOSE_ONBOARD, OPEN_TRANSACT, CLOSE_TRANSACT]
+/** The counterparty buttons name the selected counterparty, or the scope alone. */
+const disableFor = (id?: string) => `Disable transactions with ${id ?? 'one counterparty'}`
+const enableFor = (id?: string) => `Enable transactions with ${id ?? 'one counterparty'}`
+const gateButtons = (id?: string) => [...PRODUCT_BUTTONS, disableFor(id), enableFor(id)]
+/** The labels handoff 96 retires. */
+const OLD_LABELS = ['Open Onboarding', 'Close Onboarding', 'Open Transacting', 'Close Transacting', 'Disable Tx', 'Enable Tx']
+const SELECT_PARTY_NOTE = 'Select a counterparty'
+
+function gate(name: string): HTMLElement {
+  return screen.getByRole('button', { name })
+}
+
+/** Blocked: `aria-disabled`, never the native attribute, so the label stays
+ *  readable and the button keeps keyboard focus. */
+function expectBlocked(...names: string[]) {
+  for (const name of names) {
+    expect(gate(name), name).toHaveAttribute('aria-disabled', 'true')
+    expect(gate(name), name).not.toBeDisabled()
+  }
+}
+
+function expectAvailable(...names: string[]) {
+  for (const name of names) {
+    expect(gate(name), name).not.toHaveAttribute('aria-disabled')
+    expect(gate(name), name).not.toBeDisabled()
+  }
+}
+
+/** The gate buttons that are blocked now, by label. */
+function blockedGates(id?: string): string[] {
+  return gateButtons(id).filter((name) => gate(name).getAttribute('aria-disabled') === 'true')
+}
+
+function gateGroup(heading: string): HTMLElement {
+  return screen.getByRole('group', { name: heading })
+}
+
+/** What the one-counterparty group says of the gate of counterparty `id`:
+ *  `allowed` or `disabled`, read beside `transactions with <id>`; null when
+ *  the group makes no such statement. */
+function partyGate(id: string): string | null {
+  const dt = [...gateGroup(ONE_PARTY).querySelectorAll('dt')].find((el) => el.textContent === `transactions with ${id}`)
+  return dt ? (dt.parentElement?.querySelector('dd')?.textContent ?? null) : null
+}
+
+/** The party links of one id inside a scope, in document order. */
+function partyLinks(scope: HTMLElement, id: string): HTMLElement[] {
+  return within(scope)
+    .queryAllByRole('button', { name: id })
+    .filter((el) => el.classList.contains('link') && el.dataset.linkKind === 'party')
+}
 const JUMP_BUTTONS = ['Pipeline', 'Books / Ledgers', 'Accounts / Balances']
 const NO_STREAM_NOTE = /No live stream: gate commands are disabled/
 const NO_PRODUCT_NOTE = 'Select a product to open its gates.'
@@ -210,17 +265,30 @@ describe('World sub-tabs', () => {
     await user.tab()
     expect(link(block('Product p_card'), 'pop_a')).toHaveFocus()
     const gates = block('Gate panel p_card')
-    await user.tab()
-    expect(link(gates, 'pop_a')).toHaveFocus()
-    for (const name of ['Open Onboarding', 'Close Onboarding', 'Open Transacting', 'Close Transacting']) {
+    // Every gate button is a tab stop, the blocked ones too: two of these
+    // four are the current state of the product.
+    expect(blockedGates()).toContain(OPEN_ONBOARD)
+    for (const name of PRODUCT_BUTTONS) {
       await user.tab()
       expect(within(gates).getByRole('button', { name })).toHaveFocus()
     }
+    // In the counterparty group the selector comes first.
     await user.tab()
     expect(select('Counterparty')).toHaveFocus()
     await user.selectOptions(select('Counterparty'), 'pop · Pop A (pop_a)')
     await settle()
-    for (const name of ['Disable Tx', 'Enable Tx', ...JUMP_BUTTONS]) {
+    // The group names the counterparty by a party link, then its two buttons.
+    const [named, listed] = partyLinks(gates, 'pop_a')
+    await user.tab()
+    expect(named).toHaveFocus()
+    for (const name of [disableFor('pop_a'), enableFor('pop_a')]) {
+      await user.tab()
+      expect(within(gates).getByRole('button', { name })).toHaveFocus()
+    }
+    // Then the disabled-counterparty list of that group, then the jumps.
+    await user.tab()
+    expect(listed).toHaveFocus()
+    for (const name of JUMP_BUTTONS) {
       await user.tab()
       expect(within(gates).getByRole('button', { name })).toHaveFocus()
     }
@@ -229,7 +297,7 @@ describe('World sub-tabs', () => {
     expect(screen.getByRole('button', { name: CARD_B })).toHaveFocus()
 
     // Enter activates a link: the party link of the panel opens that Pop.
-    link(gates, 'pop_a').focus()
+    listed.focus()
     await user.keyboard('{Enter}')
     await settle()
     expect(session.getState().ui.subtab.world).toBe('pops')
@@ -598,8 +666,14 @@ describe('World / Agents', () => {
       expect(field(block(name), 'transacting'), name).toBe('closed')
       expect(within(block(name)).queryByRole('button', { name: 'pop_a' })).toBeNull()
     }
-    // The gate commands of the panel do not depend on those fields.
-    expect(within(block('Gate panel p_card')).getByRole('button', { name: 'Open Onboarding' })).toBeEnabled()
+    // A state the snapshot does not carry blocks neither button of its pair.
+    expectAvailable(OPEN_ONBOARD, CLOSE_ONBOARD)
+    await user.selectOptions(select('Counterparty'), 'pop_a')
+    await settle()
+    expectAvailable(disableFor('pop_a'), enableFor('pop_a'))
+    // The counterparty is named; its state is not stated.
+    expect(field(gateGroup(ONE_PARTY), 'counterparty')).toBe('pop_a')
+    expect(gateGroup(ONE_PARTY).textContent).not.toMatch(/allowed|disabled/)
 
     await pick(user, CARD_B)
     for (const name of ['Product p_card_b', 'Gate panel p_card_b']) {
@@ -968,10 +1042,8 @@ describe('World / Agents gate panel', () => {
     expect(screen.queryByRole('region', { name: /^Gate panel / })).toBeNull()
     expect(screen.getByText(NO_PRODUCT_NOTE)).toBeInTheDocument()
     // No gate button can be used: none is offered without a target.
-    for (const name of GATE_BUTTONS) {
-      const enabled = screen.queryAllByRole('button', { name }).filter((b) => !(b as HTMLButtonElement).disabled)
-      expect(enabled, name).toHaveLength(0)
-    }
+    for (const name of [...gateButtons(), ...OLD_LABELS]) expect(screen.queryByRole('button', { name }), name).toBeNull()
+    for (const name of [EVERYONE, ONE_PARTY]) expect(screen.queryByRole('group', { name })).toBeNull()
     for (const name of JUMP_BUTTONS) expect(screen.queryByRole('button', { name })).toBeNull()
     expect(screen.queryByRole('combobox', { name: 'Counterparty' })).toBeNull()
     session.stop()
@@ -990,10 +1062,10 @@ describe('World / Agents gate panel', () => {
     // The panel names the product and shows its gates from the snapshot.
     const gates = block('Gate panel p_card')
     expect(screen.getAllByRole('region', { name: /^Gate panel / })).toHaveLength(1)
-    expect(within(gates).getByRole('heading')).toHaveTextContent('Gates · Card One (p_card)')
-    expect(field(gates, 'onboarding')).toBe('open')
-    expect(field(gates, 'transacting')).toBe('closed')
-    expect(field(gates, 'tx disabled for')).toBe('pop_a')
+    expect(within(gates).getByRole('heading', { level: 3 })).toHaveTextContent('Gates · Card One (p_card)')
+    expect(field(gateGroup(EVERYONE), 'onboarding')).toBe('open')
+    expect(field(gateGroup(EVERYONE), 'transacting')).toBe('closed')
+    expect(field(gateGroup(ONE_PARTY), 'tx disabled for')).toBe('pop_a')
     expect(screen.getByText(/apply at a tick boundary/)).toBeInTheDocument()
     expect(screen.queryByRole('status', { name: ACK })).toBeNull()
 
@@ -1005,11 +1077,11 @@ describe('World / Agents gate panel', () => {
     expect(optionValues(party)).not.toContain('MAL_X')
     expect(session.getState().ui.scope.worldCounterparty).toBeUndefined()
 
-    for (const name of ['Open Onboarding', 'Close Onboarding', 'Open Transacting', 'Close Transacting']) {
-      expect(within(gates).getByRole('button', { name })).toBeEnabled()
-    }
-    expect(within(gates).getByRole('button', { name: 'Disable Tx' })).toBeDisabled()
-    expect(within(gates).getByRole('button', { name: 'Enable Tx' })).toBeDisabled()
+    // The action that is the current state is the blocked one of its pair.
+    expectBlocked(OPEN_ONBOARD, CLOSE_TRANSACT)
+    expectAvailable(CLOSE_ONBOARD, OPEN_TRANSACT)
+    expect(within(gates).getByText(SELECT_PARTY_NOTE)).toBeInTheDocument()
+    expectBlocked(disableFor(), enableFor())
     for (const name of JUMP_BUTTONS) expect(within(gates).getByRole('button', { name })).toBeEnabled()
 
     // Document order: the product, its panel, the next product. On a narrow
@@ -1021,10 +1093,12 @@ describe('World / Agents gate panel', () => {
     await pick(user, CARD_B)
     expect(screen.queryByRole('region', { name: 'Gate panel p_card' })).toBeNull()
     const second = block('Gate panel p_card_b')
-    expect(within(second).getByRole('heading')).toHaveTextContent('Gates · Card Two (p_card_b)')
+    expect(within(second).getByRole('heading', { level: 3 })).toHaveTextContent('Gates · Card Two (p_card_b)')
     expect(field(second, 'onboarding')).toBe('closed')
     expect(field(second, 'transacting')).toBe('open')
     expect(field(second, 'tx disabled for')).toBe('none')
+    expectBlocked(CLOSE_ONBOARD, OPEN_TRANSACT)
+    expectAvailable(OPEN_ONBOARD, CLOSE_TRANSACT)
     expect(before(block('Product p_card_b'), second)).toBe(true)
     session.stop()
   })
@@ -1058,34 +1132,380 @@ describe('World / Agents gate panel', () => {
     session.stop()
   })
 
-  it('keeps Disable Tx and Enable Tx disabled until a counterparty is chosen', async () => {
+  it('has two groups, each named by its heading, and every button names its scope', async () => {
+    // Handoff 96 criteria 1 and 2. Spec 60 §Gate actions: a product-wide close
+    // and a counterparty disable are never shown as the same kind of control.
     const { session, user } = await mount()
     await openTab(user, 'Agents')
     await pick(user, CARD)
-    for (const name of ['Open Onboarding', 'Close Onboarding', 'Open Transacting', 'Close Transacting']) {
-      expect(screen.getByRole('button', { name })).toBeEnabled()
-    }
-    expect(screen.getByRole('button', { name: 'Disable Tx' })).toBeDisabled()
-    expect(screen.getByRole('button', { name: 'Enable Tx' })).toBeDisabled()
+    const gates = block('Gate panel p_card')
+    const everyone = gateGroup(EVERYONE)
+    const oneParty = gateGroup(ONE_PARTY)
+    expect(within(gates).getAllByRole('group').slice(0, 2)).toEqual([everyone, oneParty])
+    expect(within(everyone).getByRole('heading', { name: EVERYONE })).toBeInTheDocument()
+    expect(within(oneParty).getByRole('heading', { name: ONE_PARTY })).toBeInTheDocument()
+    // Two separate bordered groups, neither inside the other.
+    expect(everyone.contains(oneParty) || oneParty.contains(everyone)).toBe(false)
+    for (const group of [everyone, oneParty]) expect(group).toHaveClass('border')
 
+    const labels = (group: HTMLElement) => within(group).getAllByRole('button').map((b) => b.textContent)
+    expect(labels(everyone)).toEqual(PRODUCT_BUTTONS)
+    for (const label of labels(everyone)) expect(label).toMatch(/ for everyone$/)
+    // The party link of the disabled-counterparty list follows the two buttons.
+    expect(labels(oneParty)).toEqual([disableFor(), enableFor(), 'pop_a'])
+    // The selector belongs to the counterparty group and comes before its buttons.
+    expect(oneParty.contains(select('Counterparty'))).toBe(true)
+    expect(before(select('Counterparty'), gate(disableFor()))).toBe(true)
+    expect(before(within(oneParty).getByText(SELECT_PARTY_NOTE), gate(disableFor()))).toBe(true)
+
+    // With a counterparty the two buttons name it.
+    await user.selectOptions(select('Counterparty'), 'v_scheme')
+    await settle()
+    // The group names it first, by its party link.
+    expect(labels(oneParty)).toEqual(['v_scheme', disableFor('v_scheme'), enableFor('v_scheme'), 'pop_a'])
+
+    // No button of the page carries a retired label, in any World sub-tab.
+    for (const tab of ['Agents', 'Summary', 'Pops']) {
+      await openTab(user, tab)
+      const names = screen.getAllByRole('button').map((b) => b.textContent ?? '')
+      for (const old of OLD_LABELS) expect(names.filter((n) => n.toLowerCase() === old.toLowerCase()), `${tab} ${old}`).toEqual([])
+    }
+    session.stop()
+  })
+
+  it('writes none of the retired gate labels into the client', async () => {
+    // Handoff 96 criterion 2, checked on the sources: the old labels are in
+    // no file of the client outside its tests. The Node modules are loaded by
+    // a computed name because the project carries no Node typings.
+    interface Fs {
+      readFileSync(path: string, encoding: 'utf8'): string
+      readdirSync(path: string, options: { withFileTypes: true }): { name: string; isDirectory(): boolean }[]
+    }
+    const node = async <T,>(name: string): Promise<T> => (await import(/* @vite-ignore */ `node:${name}`)) as T
+    const fs = await node<Fs>('fs')
+    const path = await node<{ dirname(p: string): string; join(...parts: string[]): string }>('path')
+    const url = await node<{ fileURLToPath(u: string): string }>('url')
+    const srcDir = path.dirname(path.dirname(url.fileURLToPath(import.meta.url)))
+    const found: string[] = []
+    let scanned = 0
+    const walk = (dir: string, prefix: string): void => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const key = `${prefix}/${entry.name}`
+        if (entry.isDirectory()) {
+          if (key !== 'src/test') walk(path.join(dir, entry.name), key)
+        } else if (/\.tsx?$/.test(entry.name) && !/\.test\.tsx?$/.test(entry.name)) {
+          scanned += 1
+          const text = fs.readFileSync(path.join(dir, entry.name), 'utf8')
+          for (const old of OLD_LABELS) if (text.includes(old)) found.push(`${key}: ${old}`)
+        }
+      }
+    }
+    walk(srcDir, 'src')
+    expect(scanned).toBeGreaterThan(20)
+    expect(found).toEqual([])
+  })
+
+  it.each([
+    { flag: 'accepting_onboard', value: true, current: OPEN_ONBOARD, other: CLOSE_ONBOARD, type: 'CloseOnboarding' },
+    { flag: 'accepting_onboard', value: false, current: CLOSE_ONBOARD, other: OPEN_ONBOARD, type: 'OpenOnboarding' },
+    { flag: 'accepting_transact', value: true, current: OPEN_TRANSACT, other: CLOSE_TRANSACT, type: 'CloseTransacting' },
+    { flag: 'accepting_transact', value: false, current: CLOSE_TRANSACT, other: OPEN_TRANSACT, type: 'OpenTransacting' },
+  ])('blocks "$current" while $flag is $value and sends $type from the other button', async ({ flag, value, current, other, type }) => {
+    // Handoff 96 criterion 3. The current state is the disabled action.
+    const snapshot = makeSnapshot()
+    snapshot.vendors!.v_issuer.products!.p_card[flag] = value
+    const { session, server, user } = await mount(snapshot)
+    await openTab(user, 'Agents')
+    await pick(user, CARD)
+    const noun = flag === 'accepting_onboard' ? 'onboarding' : 'transacting'
+    expect(field(gateGroup(EVERYONE), noun)).toBe(value ? 'open' : 'closed')
+    expectBlocked(current)
+    expectAvailable(other)
+    // The blocked label is still on the page, as text.
+    expect(gate(current)).toBeVisible()
+    expect(gate(current)).toHaveTextContent(current)
+
+    // A press on the blocked button sends nothing, by pointer or by keyboard.
+    await user.click(gate(current))
+    gate(current).focus()
+    await user.keyboard('{Enter}')
+    await user.keyboard(' ')
+    await settle()
+    expect(server.callsTo('POST', '/command')).toHaveLength(0)
+    expect(screen.queryByRole('status', { name: ACK })).toBeNull()
+
+    await user.click(gate(other))
+    await settle()
+    const calls = server.callsTo('POST', '/command')
+    expect(calls).toHaveLength(1)
+    const body = calls[0].body ?? {}
+    expect(Object.keys(body).sort()).toEqual(['command_id', 'command_type', 'product_id', 'vendor_id'])
+    expect(body).toMatchObject({ command_type: type, vendor_id: 'v_issuer', product_id: 'p_card' })
+    session.stop()
+  })
+
+  it('blocks neither button of a pair whose flag the snapshot does not carry', async () => {
+    // Spec 60 §Web client, Sections: a field is shown when present; null
+    // counts as absent. An unknown state is not stated and blocks nothing.
+    const snapshot = makeSnapshot()
+    const card = snapshot.vendors!.v_issuer.products!.p_card
+    delete card.accepting_onboard
+    card.accepting_transact = null
+    const { session, server, user } = await mount(snapshot)
+    await openTab(user, 'Agents')
+    await pick(user, CARD)
+    const everyone = gateGroup(EVERYONE)
+    expect(field(everyone, 'onboarding')).toBeNull()
+    expect(field(everyone, 'transacting')).toBeNull()
+    expect(everyone.textContent).not.toMatch(/\bopen\b|\bclosed\b/)
+    expectAvailable(...PRODUCT_BUTTONS)
+    for (const name of PRODUCT_BUTTONS) await user.click(gate(name))
+    await settle()
+    expect(server.callsTo('POST', '/command').map((c) => c.body?.command_type)).toEqual([
+      'OpenOnboarding',
+      'CloseOnboarding',
+      'OpenTransacting',
+      'CloseTransacting',
+    ])
+    session.stop()
+  })
+
+  it('keeps both counterparty buttons blocked until a counterparty is selected, then names it and states its gate', async () => {
+    // Handoff 96 criteria 3 and 4.
+    const { session, server, user } = await mount()
+    await openTab(user, 'Agents')
+    await pick(user, CARD)
+    const oneParty = gateGroup(ONE_PARTY)
+    expect(within(oneParty).getByText(SELECT_PARTY_NOTE)).toBeInTheDocument()
+    expect(oneParty.textContent).not.toMatch(/allowed/)
+    // The labels name the scope without an id.
+    expectBlocked(disableFor(), enableFor())
+    expect(gate(disableFor())).toHaveTextContent('Disable transactions with one counterparty')
+    expect(gate(enableFor())).toHaveTextContent('Enable transactions with one counterparty')
+    for (const name of [disableFor(), enableFor()]) await user.click(gate(name))
+    await settle()
+    expect(server.callsTo('POST', '/command')).toHaveLength(0)
+    // Each of the two points at the text that says why it is blocked.
+    const needParty = within(oneParty).getByText(SELECT_PARTY_NOTE)
+    expect(needParty.id).not.toBe('')
+    for (const name of [disableFor(), enableFor()]) expect(gate(name)).toHaveAttribute('aria-describedby', needParty.id)
+    // The product-wide group does not wait for a counterparty.
+    expectAvailable(CLOSE_ONBOARD, OPEN_TRANSACT)
+    for (const name of PRODUCT_BUTTONS) expect(gate(name)).not.toHaveAttribute('aria-describedby')
+
+    // A counterparty the product has not disabled: allowed, so Enable is the
+    // current state and Disable is the action on offer.
     await user.selectOptions(select('Counterparty'), 'v_scheme')
     await settle()
     expect(session.getState().ui.scope.worldCounterparty).toBe('v_scheme')
-    expect(screen.getByRole('button', { name: 'Disable Tx' })).toBeEnabled()
-    expect(screen.getByRole('button', { name: 'Enable Tx' })).toBeEnabled()
+    expect(within(oneParty).queryByText(SELECT_PARTY_NOTE)).toBeNull()
+    expect(partyGate('v_scheme')).toBe('allowed')
+    expect(screen.queryByRole('button', { name: disableFor() })).toBeNull()
+    for (const name of [disableFor('v_scheme'), enableFor('v_scheme')]) expect(gate(name)).not.toHaveAttribute('aria-describedby')
+    expectBlocked(enableFor('v_scheme'))
+    expectAvailable(disableFor('v_scheme'))
+    await user.click(gate(enableFor('v_scheme')))
+    await settle()
+    expect(server.callsTo('POST', '/command')).toHaveLength(0)
+    await user.click(gate(disableFor('v_scheme')))
+    await settle()
+    expect(server.callsTo('POST', '/command').map((c) => c.body)).toEqual([
+      expect.objectContaining({
+        command_type: 'DisableTx',
+        vendor_id: 'v_issuer',
+        product_id: 'p_card',
+        counterparty_id: 'v_scheme',
+      }),
+    ])
+
+    // A counterparty in `disabled_counterparties`: disabled, so Disable is
+    // the current state and Enable is on offer.
+    await user.selectOptions(select('Counterparty'), 'pop_a')
+    await settle()
+    expect(partyGate('pop_a')).toBe('disabled')
+    expect(partyGate('v_scheme')).toBeNull()
+    expectBlocked(disableFor('pop_a'))
+    expectAvailable(enableFor('pop_a'))
+    await user.click(gate(disableFor('pop_a')))
+    await settle()
+    expect(server.callsTo('POST', '/command')).toHaveLength(1)
+    await user.click(gate(enableFor('pop_a')))
+    await settle()
+    const calls = server.callsTo('POST', '/command')
+    expect(calls).toHaveLength(2)
+    expect(Object.keys(calls[1].body ?? {}).sort()).toEqual([
+      'command_id',
+      'command_type',
+      'counterparty_id',
+      'product_id',
+      'vendor_id',
+    ])
+    expect(calls[1].body).toMatchObject({
+      command_type: 'EnableTx',
+      vendor_id: 'v_issuer',
+      product_id: 'p_card',
+      counterparty_id: 'pop_a',
+    })
+    // The list of disabled counterparties stays, each id a party link.
+    expect(field(oneParty, 'tx disabled for')).toBe('pop_a')
+    // Two party links of that id: the counterparty the group names, and the list.
+    expect(partyLinks(oneParty, 'pop_a')).toHaveLength(2)
 
     // Back to no counterparty: nothing is stored and the two close again.
     await user.selectOptions(select('Counterparty'), SCOPE_NONE)
     await settle()
     expect(session.getState().ui.scope.worldCounterparty).toBeUndefined()
-    expect(screen.getByRole('button', { name: 'Disable Tx' })).toBeDisabled()
-    expect(screen.getByRole('button', { name: 'Enable Tx' })).toBeDisabled()
-    expect(screen.getByRole('button', { name: 'Open Onboarding' })).toBeEnabled()
+    expect(within(oneParty).getByText(SELECT_PARTY_NOTE)).toBeInTheDocument()
+    expectBlocked(disableFor(), enableFor())
+    expectAvailable(CLOSE_ONBOARD)
+    session.stop()
+  })
+
+  it('names the selected counterparty by a party link that opens its World view', async () => {
+    // Spec 60 §In-app links, World: a vendor id or Pop id shown on Agents
+    // opens that party. The counterparty the group names is such an id.
+    const { session, es, user } = await mount(twoProducts())
+    await openTab(user, 'Agents')
+    await pick(user, CARD)
+    const oneParty = gateGroup(ONE_PARTY)
+    // No counterparty is named before one is selected: the only party link
+    // of the group is the one of the disabled-counterparty list.
+    expect(partyLinks(oneParty, 'pop_a')).toHaveLength(1)
+    expect(partyLinks(oneParty, 'pop_b')).toHaveLength(0)
+
+    await user.selectOptions(select('Counterparty'), 'pop_b')
+    await settle()
+    const [named] = partyLinks(oneParty, 'pop_b')
+    expect(partyLinks(oneParty, 'pop_b')).toHaveLength(1)
+    expect(named.tagName).toBe('BUTTON')
+    expect(named.tabIndex).toBe(0)
+    expect(named).toHaveTextContent(/^pop_b$/)
+    // It sits in the statement, after the selector and before the two buttons.
+    expect(before(select('Counterparty'), named)).toBe(true)
+    expect(before(named, gate(disableFor('pop_b')))).toBe(true)
+    expect(named.closest('dt')).toHaveTextContent('transactions with pop_b')
+    expect(partyGate('pop_b')).toBe('allowed')
+    // No interactive element is nested inside another.
+    expect(named.querySelector('button, a, select, input')).toBeNull()
+    expect(named.parentElement?.closest('button, a, select')).toBeNull()
+
+    // A tick that closes the gate for it keeps the link, and focus on it.
+    named.focus()
+    const gated = twoProducts()
+    Object.assign(gated, { tick_id: 6, last_event_seq: 1 })
+    gated.vendors!.v_issuer.products!.p_card.disabled_counterparties = ['pop_a', 'pop_b']
+    es.emit({ event: 'state_snapshot', data: gated, seq: 2 })
+    await settle()
+    expect(partyGate('pop_b')).toBe('disabled')
+    expect(partyLinks(oneParty, 'pop_b')[0]).toBe(named)
+    expect(named).toHaveFocus()
+
+    // Enter opens the Pop on Pops.
+    await user.keyboard('{Enter}')
+    await settle()
+    expect(session.getState().ui.subtab.world).toBe('pops')
+    expect(session.getState().ui.scope.worldPop).toBe('pop_b')
+    expect(block('Pop pop_b')).toBeInTheDocument()
+    expect(panel('Pops')).toHaveFocus()
+
+    // A vendor counterparty opens Agents on that vendor.
+    await openTab(user, 'Agents')
+    expect(select('Counterparty').value).toBe('pop_b')
+    await user.selectOptions(select('Counterparty'), 'v_scheme')
+    await settle()
+    await user.click(partyLinks(gateGroup(ONE_PARTY), 'v_scheme')[0])
+    await settle()
+    expect(session.getState().ui.subtab.world).toBe('agents')
+    expect(session.getState().ui.scope.worldAgent).toBe('v_scheme')
+    expect(select('Agent').value).toBe('v_scheme')
+    expect(block('Vendor v_scheme')).toBeInTheDocument()
+    session.stop()
+  })
+
+  it('names the counterparty by its link and states nothing when the snapshot carries no disabled-counterparty list', async () => {
+    const snapshot = twoProducts()
+    delete snapshot.vendors!.v_issuer.products!.p_card.disabled_counterparties
+    const { session, user } = await mount(snapshot)
+    await openTab(user, 'Agents')
+    await pick(user, CARD)
+    await user.selectOptions(select('Counterparty'), 'pop_b')
+    await settle()
+    const oneParty = gateGroup(ONE_PARTY)
+    expect(field(oneParty, 'counterparty')).toBe('pop_b')
+    expect(partyLinks(oneParty, 'pop_b')).toHaveLength(1)
+    expect(partyGate('pop_b')).toBeNull()
+    expect(oneParty.textContent).not.toMatch(/allowed|disabled/)
+    await user.click(partyLinks(oneParty, 'pop_b')[0])
+    await settle()
+    expect(session.getState().ui.subtab.world).toBe('pops')
+    expect(session.getState().ui.scope.worldPop).toBe('pop_b')
+    session.stop()
+  })
+
+  it('moves the block to the pressed button, which keeps keyboard focus, when the next snapshot shows the new state', async () => {
+    // Handoff 96 criterion 3. The button is `aria-disabled`, not `disabled`:
+    // a natively disabled button would drop focus to the page.
+    const { session, server, es, user } = await mountApp()
+    await openTab(user, 'Agents')
+    await user.selectOptions(select('Agent'), 'v_scheme')
+    await pick(user, SCHEME)
+    await user.selectOptions(select('Counterparty'), 'v_issuer')
+    await settle()
+    expectBlocked(OPEN_TRANSACT, enableFor('v_issuer'))
+    expectAvailable(CLOSE_TRANSACT, disableFor('v_issuer'))
+
+    const close = gate(CLOSE_TRANSACT)
+    close.focus()
+    await user.keyboard('{Enter}')
+    await settle()
+    expect(server.callsTo('POST', '/command')).toHaveLength(1)
+    expect(screen.getByRole('status', { name: ACK })).toHaveTextContent('CloseTransacting: OK T6')
+    // The command changed nothing yet: it applies at a tick boundary.
+    expectAvailable(CLOSE_TRANSACT)
+
+    const closed = makeSnapshot({ tick_id: 6, last_event_seq: 1 })
+    closed.vendors!.v_scheme.products!.p_scheme.accepting_transact = false
+    es.emit({ event: 'state_snapshot', data: closed, seq: 2 })
+    await settle()
+    expect(field(gateGroup(EVERYONE), 'transacting')).toBe('closed')
+    expectBlocked(CLOSE_TRANSACT)
+    expectAvailable(OPEN_TRANSACT)
+    // The same element, still focused.
+    expect(gate(CLOSE_TRANSACT)).toBe(close)
+    expect(close).toHaveFocus()
+    expect(document.body).not.toHaveFocus()
+    // Enter on it now sends nothing.
+    await user.keyboard('{Enter}')
+    await settle()
+    expect(server.callsTo('POST', '/command')).toHaveLength(1)
+
+    // The same for the counterparty pair.
+    const disable = gate(disableFor('v_issuer'))
+    disable.focus()
+    await user.keyboard('{Enter}')
+    await settle()
+    expect(server.callsTo('POST', '/command')).toHaveLength(2)
+    const gated = makeSnapshot({ tick_id: 7, last_event_seq: 2 })
+    Object.assign(gated.vendors!.v_scheme.products!.p_scheme, { accepting_transact: false, disabled_counterparties: ['v_issuer'] })
+    es.emit({ event: 'state_snapshot', data: gated, seq: 3 })
+    await settle()
+    expect(partyGate('v_issuer')).toBe('disabled')
+    expectBlocked(disableFor('v_issuer'))
+    expectAvailable(enableFor('v_issuer'))
+    expect(gate(disableFor('v_issuer'))).toBe(disable)
+    expect(disable).toHaveFocus()
     session.stop()
   })
 
   it('posts each of the six commands to POST /command for the selected product', async () => {
-    const { session, server, user } = await mount()
+    // A product whose snapshot states no gate: no action is the current state,
+    // so each of the six buttons sends its command.
+    const snapshot = makeSnapshot()
+    const card = snapshot.vendors!.v_issuer.products!.p_card
+    delete card.accepting_onboard
+    delete card.accepting_transact
+    delete card.disabled_counterparties
+    const { session, server, user } = await mount(snapshot)
     await openTab(user, 'Agents')
     await pick(user, CARD)
     await user.selectOptions(select('Counterparty'), 'pop_a')
@@ -1093,10 +1513,10 @@ describe('World / Agents gate panel', () => {
     expect(screen.queryByRole('status', { name: ACK })).toBeNull()
 
     const gates: [string, string][] = [
-      ['Open Onboarding', 'OpenOnboarding'],
-      ['Close Onboarding', 'CloseOnboarding'],
-      ['Open Transacting', 'OpenTransacting'],
-      ['Close Transacting', 'CloseTransacting'],
+      [OPEN_ONBOARD, 'OpenOnboarding'],
+      [CLOSE_ONBOARD, 'CloseOnboarding'],
+      [OPEN_TRANSACT, 'OpenTransacting'],
+      [CLOSE_TRANSACT, 'CloseTransacting'],
     ]
     for (const [name, type] of gates) {
       await user.click(screen.getByRole('button', { name }))
@@ -1111,8 +1531,8 @@ describe('World / Agents gate panel', () => {
     }
 
     const partyGates: [string, string][] = [
-      ['Disable Tx', 'DisableTx'],
-      ['Enable Tx', 'EnableTx'],
+      [disableFor('pop_a'), 'DisableTx'],
+      [enableFor('pop_a'), 'EnableTx'],
     ]
     for (const [name, type] of partyGates) {
       await user.click(screen.getByRole('button', { name }))
@@ -1152,8 +1572,8 @@ describe('World / Agents gate panel', () => {
     await user.selectOptions(select('Agent'), 'v_scheme')
     await pick(user, SCHEME)
     await user.selectOptions(select('Counterparty'), 'v_issuer')
-    await user.click(screen.getByRole('button', { name: 'Close Transacting' }))
-    await user.click(screen.getByRole('button', { name: 'Disable Tx' }))
+    await user.click(gate(CLOSE_TRANSACT))
+    await user.click(gate(disableFor('v_issuer')))
     await settle()
     const bodies = server.callsTo('POST', '/command').map((c) => c.body ?? {})
     expect(bodies).toHaveLength(2)
@@ -1176,16 +1596,24 @@ describe('World / Agents gate panel', () => {
     await pick(user, CARD)
     await user.selectOptions(select('Counterparty'), 'pop_a')
     await settle()
-    for (const name of GATE_BUTTONS) expect(screen.getByRole('button', { name })).toBeEnabled()
+    // Live: only the three actions that are the current state are blocked.
+    const byState = [OPEN_ONBOARD, CLOSE_TRANSACT, disableFor('pop_a')]
+    expect(blockedGates('pop_a')).toEqual(byState)
     expect(screen.queryByText(NO_STREAM_NOTE)).toBeNull()
+    for (const name of gateButtons('pop_a')) expect(gate(name)).not.toHaveAttribute('aria-describedby')
 
     session.exit()
     await settle()
     expect(session.getState().conn).toBe('exited')
-    for (const name of GATE_BUTTONS) expect(screen.getByRole('button', { name })).toBeDisabled()
-    // The reason is on the page, beside the buttons.
-    expect(within(block('Gate panel p_card')).getByText(NO_STREAM_NOTE)).toBeInTheDocument()
-    for (const name of GATE_BUTTONS) await user.click(screen.getByRole('button', { name }))
+    expectBlocked(...gateButtons('pop_a'))
+    // The reason is on the page, in the panel, and every button points at it.
+    const note = within(block('Gate panel p_card')).getByText(NO_STREAM_NOTE)
+    expect(note.id).not.toBe('')
+    for (const name of gateButtons('pop_a')) expect(gate(name)).toHaveAttribute('aria-describedby', note.id)
+    // The state is still shown: it is the last snapshot.
+    expect(field(gateGroup(EVERYONE), 'onboarding')).toBe('open')
+    expect(partyGate('pop_a')).toBe('disabled')
+    for (const name of gateButtons('pop_a')) await user.click(gate(name))
     await settle()
     expect(server.callsTo('POST', '/command')).toHaveLength(0)
     expect(server.calls.filter((c) => c.method !== 'GET')).toHaveLength(0)
@@ -1198,12 +1626,22 @@ describe('World / Agents gate panel', () => {
     expect(select('Counterparty').value).toBe('pop_a')
     expect(screen.getByRole('button', { name: CARD })).toBeEnabled()
     for (const name of JUMP_BUTTONS) expect(screen.getByRole('button', { name })).toBeEnabled()
-    expect(link(block('Gate panel p_card'), 'pop_a')).toBeEnabled()
+    for (const el of partyLinks(block('Gate panel p_card'), 'pop_a')) expect(el).toBeEnabled()
+    expect(partyLinks(block('Gate panel p_card'), 'pop_a')).toHaveLength(2)
 
     await user.selectOptions(select('Agent'), 'v_scheme')
     await settle()
-    for (const name of GATE_BUTTONS) expect(screen.queryByRole('button', { name })).toBeNull()
+    for (const name of [...gateButtons(), ...gateButtons('pop_a')]) expect(screen.queryByRole('button', { name })).toBeNull()
     await pick(user, SCHEME)
+    // No stream and no counterparty: the two counterparty buttons point at
+    // both reasons, the product-wide ones at the stream alone.
+    const offline = within(block('Gate panel p_scheme')).getByText(NO_STREAM_NOTE)
+    const needParty = within(gateGroup(ONE_PARTY)).getByText(SELECT_PARTY_NOTE)
+    expectBlocked(...gateButtons())
+    for (const name of PRODUCT_BUTTONS) expect(gate(name)).toHaveAttribute('aria-describedby', offline.id)
+    for (const name of [disableFor(), enableFor()]) {
+      expect(gate(name).getAttribute('aria-describedby')?.split(' ').sort()).toEqual([offline.id, needParty.id].sort())
+    }
     await user.selectOptions(select('Counterparty'), 'v_issuer')
     await settle()
     expect(session.getState().ui.scope).toMatchObject({
@@ -1212,15 +1650,20 @@ describe('World / Agents gate panel', () => {
       worldCounterparty: 'v_issuer',
     })
     // A complete selection still enables nothing without a stream.
-    for (const name of GATE_BUTTONS) expect(screen.getByRole('button', { name })).toBeDisabled()
+    expectBlocked(...gateButtons('v_issuer'))
+    for (const name of gateButtons('v_issuer')) await user.click(gate(name))
+    await settle()
     expect(server.calls.filter((c) => c.method !== 'GET')).toHaveLength(0)
 
     await reconnect(session)
     expect(session.getState().conn).toBe('live')
     expect(screen.queryByText(NO_STREAM_NOTE)).toBeNull()
-    for (const name of GATE_BUTTONS) expect(screen.getByRole('button', { name })).toBeEnabled()
+    // Enabled again by state: this product is open to everyone and has
+    // disabled no counterparty.
+    expect(blockedGates('v_issuer')).toEqual([OPEN_ONBOARD, OPEN_TRANSACT, enableFor('v_issuer')])
+    for (const name of gateButtons('v_issuer')) expect(gate(name)).not.toHaveAttribute('aria-describedby')
     // The selection made without a stream is the one the command names.
-    await user.click(screen.getByRole('button', { name: 'Disable Tx' }))
+    await user.click(gate(disableFor('v_issuer')))
     await settle()
     const calls = server.callsTo('POST', '/command')
     expect(calls).toHaveLength(1)
@@ -1239,28 +1682,30 @@ describe('World / Agents gate panel', () => {
     await pick(user, CARD)
     await user.selectOptions(select('Counterparty'), 'pop_a')
     await settle()
-    for (const name of GATE_BUTTONS) expect(screen.getByRole('button', { name })).toBeEnabled()
+    const byState = [OPEN_ONBOARD, CLOSE_TRANSACT, disableFor('pop_a')]
+    expect(blockedGates('pop_a')).toEqual(byState)
 
     // The stream is lost: the client waits for its next automatic attempt.
     es.fail()
     await settle()
     expect(session.getState().conn).toBe('waiting')
-    for (const name of GATE_BUTTONS) expect(screen.getByRole('button', { name })).toBeDisabled()
+    expectBlocked(...gateButtons('pop_a'))
     expect(screen.getByText(NO_STREAM_NOTE)).toBeInTheDocument()
 
     // The attempt has read the snapshot but its stream is not open yet.
     session.reconnect()
     await settle()
     expect(session.getState().conn).toBe('connecting')
-    for (const name of GATE_BUTTONS) expect(screen.getByRole('button', { name })).toBeDisabled()
-    for (const name of GATE_BUTTONS) await user.click(screen.getByRole('button', { name }))
+    expectBlocked(...gateButtons('pop_a'))
+    for (const name of gateButtons('pop_a')) await user.click(gate(name))
     await settle()
     expect(server.callsTo('POST', '/command')).toHaveLength(0)
 
     MockEventSource.last.open()
     await settle()
     expect(session.getState().conn).toBe('live')
-    for (const name of GATE_BUTTONS) expect(screen.getByRole('button', { name })).toBeEnabled()
+    expect(blockedGates('pop_a')).toEqual(byState)
+    expect(screen.queryByText(NO_STREAM_NOTE)).toBeNull()
     // The product and the counterparty outlived the lost stream.
     expect(block('Gate panel p_card')).toBeInTheDocument()
     expect(select('Counterparty').value).toBe('pop_a')
@@ -1276,7 +1721,7 @@ describe('World / Agents gate panel', () => {
     await user.selectOptions(select('Agent'), 'v_scheme')
     await pick(user, SCHEME)
     await user.selectOptions(select('Counterparty'), 'v_issuer')
-    await user.click(screen.getByRole('button', { name: 'Disable Tx' }))
+    await user.click(gate(disableFor('v_issuer')))
     await settle()
     expect(screen.getByRole('status', { name: ACK })).toHaveTextContent('DisableTx: REJECTED T- (unknown_counterparty)')
     session.stop()
@@ -1294,8 +1739,9 @@ describe('World / Agents gate panel', () => {
     expect(session.getState().ui.scope.worldProduct).toBe('p_card_b')
     expect(session.getState().ui.scope.worldCounterparty).toBeUndefined()
     expect(select('Counterparty').value).toBe(SCOPE_NONE)
-    expect(screen.getByRole('button', { name: 'Disable Tx' })).toBeDisabled()
-    expect(screen.getByRole('button', { name: 'Open Onboarding' })).toBeEnabled()
+    expect(screen.getByText(SELECT_PARTY_NOTE)).toBeInTheDocument()
+    expectBlocked(disableFor(), enableFor())
+    expectAvailable(OPEN_ONBOARD)
 
     await user.selectOptions(select('Counterparty'), 'v_scheme')
     await user.selectOptions(select('Agent'), 'v_scheme')
@@ -1331,7 +1777,8 @@ describe('World / Agents gate panel', () => {
     expect(screen.queryByRole('region', { name: /^Gate panel / })).toBeNull()
     expect(screen.queryByText(NO_PRODUCT_NOTE)).toBeNull()
     expect(screen.queryByRole('combobox', { name: 'Counterparty' })).toBeNull()
-    for (const name of [...GATE_BUTTONS, ...JUMP_BUTTONS]) expect(screen.queryByRole('button', { name })).toBeNull()
+    for (const name of [...gateButtons(), ...OLD_LABELS, ...JUMP_BUTTONS]) expect(screen.queryByRole('button', { name })).toBeNull()
+    for (const name of [EVERYONE, ONE_PARTY]) expect(screen.queryByRole('group', { name })).toBeNull()
     // Its only control is the party link of its own id.
     expect(within(panel('Agents')).getAllByRole('button').map((b) => b.textContent)).toEqual(['MAL_X'])
     session.stop()
@@ -1369,7 +1816,8 @@ describe('World / Agents gate panel', () => {
     expect(screen.getByRole('button', { name: CARD })).toHaveAttribute('aria-pressed', 'true')
     expect(block('Gate panel p_card')).toBeInTheDocument()
     expect(select('Counterparty').value).toBe('pop_a')
-    expect(screen.getByRole('button', { name: 'Disable Tx' })).toBeEnabled()
+    expectBlocked(disableFor('pop_a'))
+    expectAvailable(enableFor('pop_a'))
 
     // The same holds across the World sub-tabs.
     await openTab(user, 'Summary')
@@ -1390,7 +1838,7 @@ describe('World selectors follow the snapshot', () => {
     await pick(user, SCHEME)
     await user.selectOptions(select('Counterparty'), 'v_scheme')
     await settle()
-    expect(screen.getByRole('button', { name: 'Disable Tx' })).toBeEnabled()
+    expectAvailable(disableFor('v_scheme'))
 
     // The next snapshot of the same world no longer carries that vendor.
     const without = makeSnapshot({ tick_id: 6, last_event_seq: 1 })
@@ -1402,7 +1850,7 @@ describe('World selectors follow the snapshot', () => {
     expect(block('Vendor v_issuer')).toBeInTheDocument()
     expect(screen.queryByRole('region', { name: /^Gate panel / })).toBeNull()
     expect(screen.getByRole('button', { name: CARD })).toHaveAttribute('aria-pressed', 'false')
-    for (const name of GATE_BUTTONS) expect(screen.queryByRole('button', { name })).toBeNull()
+    for (const name of [...gateButtons(), ...gateButtons('v_scheme')]) expect(screen.queryByRole('button', { name })).toBeNull()
     expect(session.getState().ui.scope.worldAgent).toBeUndefined()
     expect(session.getState().ui.scope.worldProduct).toBeUndefined()
     expect(session.getState().ui.scope.worldCounterparty).toBeUndefined()
@@ -1426,7 +1874,8 @@ describe('World selectors follow the snapshot', () => {
     await pick(user, CARD_B)
     await user.selectOptions(select('Counterparty'), 'pop_b')
     await settle()
-    expect(screen.getByRole('button', { name: 'Enable Tx' })).toBeEnabled()
+    expectAvailable(disableFor('pop_b'))
+    expectBlocked(enableFor('pop_b'))
 
     // The counterparty leaves: the product stays selected, the party does not.
     const noPop = twoProducts()
@@ -1438,8 +1887,10 @@ describe('World selectors follow the snapshot', () => {
     expect(block('Gate panel p_card_b')).toBeInTheDocument()
     expect(select('Counterparty').value).toBe(SCOPE_NONE)
     expect(session.getState().ui.scope.worldCounterparty).toBeUndefined()
-    expect(screen.getByRole('button', { name: 'Enable Tx' })).toBeDisabled()
-    expect(screen.getByRole('button', { name: 'Open Onboarding' })).toBeEnabled()
+    // The buttons no longer name the party that left, and both are blocked.
+    expect(screen.queryByRole('button', { name: disableFor('pop_b') })).toBeNull()
+    expectBlocked(disableFor(), enableFor())
+    expectAvailable(OPEN_ONBOARD)
 
     // The product leaves: its vendor stays, with no product selected.
     es.emit({ event: 'state_snapshot', data: makeSnapshot({ tick_id: 7, last_event_seq: 2 }), seq: 3 })
@@ -1471,7 +1922,7 @@ describe('World selectors follow the snapshot', () => {
     await user.selectOptions(select('Agent'), 'v_scheme')
     await pick(user, SCHEME)
     await user.selectOptions(select('Counterparty'), 'pop_a')
-    await user.click(screen.getByRole('button', { name: 'Close Onboarding' }))
+    await user.click(gate(CLOSE_ONBOARD))
     await settle()
     expect(screen.getByRole('status', { name: ACK })).toBeInTheDocument()
     expect(session.getState().ui.scope).toMatchObject({
@@ -1517,13 +1968,14 @@ describe('World selectors follow the snapshot', () => {
     expect(screen.getByRole('button', { name: 'New Product (p_new)' })).toHaveAttribute('aria-pressed', 'false')
     expect(screen.queryByRole('region', { name: /^Gate panel / })).toBeNull()
     expect(screen.queryByRole('status', { name: ACK })).toBeNull()
-    for (const name of GATE_BUTTONS) expect(screen.queryByRole('button', { name })).toBeNull()
+    for (const name of [...gateButtons(), ...gateButtons('pop_a')]) expect(screen.queryByRole('button', { name })).toBeNull()
 
     await pick(user, 'New Product (p_new)')
     expect(select('Counterparty').value).toBe(SCOPE_NONE)
     expect(optionValues(select('Counterparty'))).toEqual([SCOPE_NONE, 'v_new', 'pop_new'])
-    expect(screen.getByRole('button', { name: 'Close Onboarding' })).toBeEnabled()
-    expect(screen.getByRole('button', { name: 'Disable Tx' })).toBeDisabled()
+    // The new product states one flag: onboarding is open.
+    expectBlocked(OPEN_ONBOARD, disableFor(), enableFor())
+    expectAvailable(CLOSE_ONBOARD, OPEN_TRANSACT, CLOSE_TRANSACT)
 
     await openTab(user, 'Pops')
     expect(select('Pop').value).toBe('pop_new')
@@ -1720,7 +2172,7 @@ describe('World in-app links', () => {
       expect(select('Agent').value).toBe(c.vendor)
       expect(screen.getByRole('button', { name: c.heading })).toHaveAttribute('aria-pressed', 'true')
       const gates = block(`Gate panel ${c.product}`)
-      expect(within(gates).getByRole('button', { name: 'Open Onboarding' })).toBeEnabled()
+      for (const name of [EVERYONE, ONE_PARTY]) expect(within(gates).getByRole('group', { name })).toBeInTheDocument()
       expect(select('Counterparty').value).toBe(SCOPE_NONE)
       expect(panel('Agents')).toHaveFocus()
     }
@@ -1821,7 +2273,11 @@ describe('World in-app links', () => {
     expect(links().map((b) => b.textContent)).toEqual(['v_issuer', 'pop_a'])
 
     await openTab(user, 'Pops')
-    expect(links().map((b) => b.textContent)).toEqual(['pop_a', 'v_bank', 'p_deposits', 'v_issuer', 'p_card', 'v_scheme', 'p_scheme'])
+    // An id link reads as its literal id. The one link that is not an id is
+    // the instrument balance, which reads as its figure (handoff 96).
+    const idLinks = links().filter((b) => b.dataset.linkKind !== 'balances')
+    expect(idLinks.map((b) => b.textContent)).toEqual(['pop_a', 'v_bank', 'p_deposits', 'v_issuer', 'p_card', 'v_scheme', 'p_scheme'])
+    expect(links().filter((b) => b.dataset.linkKind === 'balances').map((b) => b.textContent)).toEqual(['9,000.00 USD'])
     for (const b of links()) {
       expect(b.type).toBe('button')
       expect(b.tabIndex).toBe(0)
@@ -1830,6 +2286,340 @@ describe('World in-app links', () => {
       expect(b.parentElement?.closest('button, a')).toBeNull()
     }
     expect(view.container.querySelector('a')).toBeNull()
+    session.stop()
+  })
+})
+
+describe('World / Pops links to Accounts / Balances', () => {
+  beforeEach(() => MockEventSource.reset())
+
+  // Handoff 96 criterion 7. Spec 60 §Container kinds, Links: cash in hand
+  // opens Balances on the Pop's cash-in-hand row; bank claim opens Balances
+  // on the custodian product with the Pop selector set to that Pop; an
+  // instrument balance opens Balances on that instrument with the Pop
+  // selector set to that Pop.
+
+  const POP_CASH: ContainerRow = {
+    agent_id: 'pop_a',
+    product_id: 'pop_a',
+    container_ref: 'pop_cash',
+    pop_id: null,
+    path: '[Container][Cash][pop_a]',
+    currency: 'USD',
+    current_balance: 760000,
+  }
+  const POP_CLAIM: ContainerRow = {
+    agent_id: 'v_bank',
+    product_id: 'p_deposits',
+    container_ref: 'deposits',
+    pop_id: 'pop_a',
+    holder_id: 'pop_a',
+    claim_ref: 'pop_deposit',
+    path: '[Container][Deposits][pop_a][pop_deposit]',
+    currency: 'USD',
+    current_balance: 2336403.32,
+  }
+  /** The issuer's claim at the same custodian: its holder is a product. */
+  const ISSUER_CLAIM: ContainerRow = {
+    agent_id: 'v_bank',
+    product_id: 'p_deposits',
+    container_ref: 'deposits',
+    pop_id: null,
+    holder_id: 'p_card',
+    claim_ref: 'fee_account',
+    path: '[Container][Deposits][p_card][fee_account]',
+    currency: 'USD',
+    current_balance: 15000,
+  }
+  const BANK_CASH: ContainerRow = {
+    agent_id: 'v_bank',
+    product_id: 'p_deposits',
+    container_ref: 'custodian_cash_container',
+    pop_id: null,
+    path: '[Vault][p_deposits]',
+    currency: 'USD',
+    current_balance: 2351403.32,
+  }
+
+  /** A banked Pop: cash in hand, a claim at a custodian that also keeps the
+   *  issuer's claim and its own cash, and a balance on one instrument. */
+  function bankedWorld(): Snapshot {
+    const snapshot = makeSnapshot()
+    snapshot.vendors!.v_bank = {
+      vendor_id: 'v_bank',
+      vendor_label: 'Bank One',
+      operational: true,
+      products: {
+        p_deposits: { product_id: 'p_deposits', product_label: 'Deposits One', product_class: 'CustodianProduct' },
+      },
+    }
+    snapshot.pops!.pop_a = {
+      ...snapshot.pops!.pop_a,
+      own_funds: money('3096403.32'),
+      cash_in_hand: money('760000.00'),
+      bank_claim: money('2336403.32'),
+      custodian_vendor_id: 'v_bank',
+      custodian_product_id: 'p_deposits',
+    }
+    snapshot.containers = [...snapshot.containers!, POP_CASH, POP_CLAIM, ISSUER_CLAIM, BANK_CASH]
+    return snapshot
+  }
+
+  /** The instrument's row of the Pop, as the harness world carries it. */
+  const instrumentRow = (snapshot: Snapshot): ContainerRow =>
+    snapshot.containers!.find((row) => row.product_id === 'p_card' && row.pop_id === 'pop_a') as ContainerRow
+
+  const IN_BALANCES = 'in Accounts / Balances'
+  const CASH_LINK = `cash in hand 760,000.00 USD: open this row ${IN_BALANCES}`
+  const CLAIM_LINK = `bank claim 2,336,403.32 USD: open this Pop's claim at p_deposits ${IN_BALANCES}`
+  const BALANCE_LINK = `balance 9,000.00 USD: open this Pop's balance on p_card ${IN_BALANCES}`
+
+  const main = () => screen.getByRole('main', { name: 'Section content' })
+  const combo = (name: string) => within(main()).queryByRole('combobox', { name }) as HTMLSelectElement | null
+
+  async function openPops(snapshot: Snapshot) {
+    const mounted = await mountApp(snapshot)
+    await openTab(mounted.user, 'Pops')
+    return mounted
+  }
+
+  async function backToPops(session: Session, user: User) {
+    session.setSection('world')
+    await settle()
+    await openTab(user, 'Pops')
+  }
+
+  it('writes the three figures as link buttons that say where they lead, with the figure text unchanged', async () => {
+    const { session } = await openPops(bankedWorld())
+    const head = block('Pop pop_a')
+    const row = block('Link v_issuer/p_card')
+    const cases: [HTMLElement, string, string, string][] = [
+      [head, 'cash in hand', CASH_LINK, '760,000.00 USD'],
+      [head, 'bank claim', CLAIM_LINK, '2,336,403.32 USD'],
+      [row, 'balance', BALANCE_LINK, '9,000.00 USD'],
+    ]
+    for (const [scope, label, name, figure] of cases) {
+      expect(field(scope, label), label).toBe(figure)
+      const el = within(scope).getByRole('button', { name }) as HTMLButtonElement
+      expect(el.type).toBe('button')
+      expect(el.tabIndex).toBe(0)
+      expect(el).toHaveClass('link')
+      expect(el).toHaveTextContent(figure)
+      // The visible figure is part of the accessible name.
+      expect(name).toContain(figure)
+      // No interactive element is nested inside another.
+      expect(el.querySelector('button, a, select, input')).toBeNull()
+      expect(el.parentElement?.closest('button, a')).toBeNull()
+    }
+    // The other figures stay plain text.
+    for (const label of ['own funds', 'wallet funds']) {
+      const dd = within(head).getByText(label, { selector: 'dt' }).parentElement?.querySelector('dd')
+      expect(dd?.querySelector('button'), label).toBeNull()
+    }
+    for (const label of ['available', 'held']) {
+      const dd = within(row).getByText(label, { selector: 'dt' }).parentElement?.querySelector('dd')
+      expect(dd?.querySelector('button'), label).toBeNull()
+    }
+    // The party and product links of the Pop are still there.
+    expect(link(head, 'pop_a')).toBeInTheDocument()
+    expect(link(head, 'v_bank')).toBeInTheDocument()
+    expect(link(head, 'p_deposits')).toBeInTheDocument()
+    expect(link(row, 'p_card')).toBeInTheDocument()
+    expect(main().querySelector('a')).toBeNull()
+    session.stop()
+  })
+
+  it.each(['click', 'keyboard'])('opens the cash-in-hand row of the Pop from "cash in hand" (%s)', async (how) => {
+    const snapshot = bankedWorld()
+    const { session, user } = await openPops(snapshot)
+    // Scopes the operator left on Balances before.
+    session.setScope('accountsProduct', 'p_scheme')
+    session.setScope('accountsPop', 'pop_a')
+    await settle()
+    const el = within(block('Pop pop_a')).getByRole('button', { name: CASH_LINK })
+    if (how === 'click') await user.click(el)
+    else {
+      el.focus()
+      await user.keyboard('{Enter}')
+    }
+    await settle()
+    const state = session.getState()
+    expect(state.ui.section).toBe('accounts')
+    expect(state.ui.subtab.accounts).toBe('balances')
+    // The product of a Pop's built-in container is the Pop id.
+    expect(state.ui.scope.accountsProduct).toBe('pop_a')
+    expect(state.ui.scope.accountsPop).toBeUndefined()
+    expect(state.ui.scope.accountsRow).toBe(rowKey(POP_CASH))
+    expect(combo('Product')?.value).toBe('pop_a')
+    // Keyboard focus moved into Balances with the operator.
+    await waitFor(() => expect(main().contains(document.activeElement)).toBe(true))
+    expect(document.body).not.toHaveFocus()
+    expect(main().textContent).toContain('pop_cash')
+    expect(main().textContent).not.toContain('scheme_vault')
+    // The World selection is untouched.
+    expect(state.ui.scope.worldPop ?? 'pop_a').toBe('pop_a')
+    session.stop()
+  })
+
+  it.each(['click', 'keyboard'])('opens the custodian product with the Pop selected from "bank claim" (%s)', async (how) => {
+    const snapshot = bankedWorld()
+    const { session, user } = await openPops(snapshot)
+    const el = within(block('Pop pop_a')).getByRole('button', { name: CLAIM_LINK })
+    if (how === 'click') await user.click(el)
+    else {
+      el.focus()
+      await user.keyboard('{Enter}')
+    }
+    await settle()
+    const state = session.getState()
+    expect(state.ui.section).toBe('accounts')
+    expect(state.ui.subtab.accounts).toBe('balances')
+    expect(state.ui.scope.accountsProduct).toBe('p_deposits')
+    expect(state.ui.scope.accountsPop).toBe('pop_a')
+    // One row of that custodian is this Pop's claim: the issuer's claim and
+    // the custodian's cash are other rows.
+    expect(state.ui.scope.accountsRow).toBe(rowKey(POP_CLAIM))
+    expect(state.ui.scope.accountsRow).not.toBe(rowKey(ISSUER_CLAIM))
+    expect(combo('Product')?.value).toBe('p_deposits')
+    // Keyboard focus moved into Balances with the operator.
+    await waitFor(() => expect(main().contains(document.activeElement)).toBe(true))
+    expect(document.body).not.toHaveFocus()
+    expect(combo('Pop')?.value).toBe('pop_a')
+    expect(main().textContent).toContain('pop_deposit')
+    session.stop()
+  })
+
+  it.each(['click', 'keyboard'])('opens the instrument with the Pop selected from an instrument "balance" (%s)', async (how) => {
+    const snapshot = bankedWorld()
+    const { session, user } = await openPops(snapshot)
+    session.setScope('accountsProduct', 'p_scheme')
+    await settle()
+    const el = within(block('Link v_issuer/p_card')).getByRole('button', { name: BALANCE_LINK })
+    if (how === 'click') await user.click(el)
+    else {
+      el.focus()
+      await user.keyboard('{Enter}')
+    }
+    await settle()
+    const state = session.getState()
+    expect(state.ui.section).toBe('accounts')
+    expect(state.ui.subtab.accounts).toBe('balances')
+    expect(state.ui.scope.accountsProduct).toBe('p_card')
+    expect(state.ui.scope.accountsPop).toBe('pop_a')
+    expect(state.ui.scope.accountsRow).toBe(rowKey(instrumentRow(snapshot)))
+    expect(combo('Product')?.value).toBe('p_card')
+    // Keyboard focus moved into Balances with the operator.
+    await waitFor(() => expect(main().contains(document.activeElement)).toBe(true))
+    expect(document.body).not.toHaveFocus()
+    expect(combo('Pop')?.value).toBe('pop_a')
+    expect(main().textContent).toContain('customer_funds')
+    session.stop()
+  })
+
+  it('opens the balance of the instrument and the Pop of the link that was used', async () => {
+    // Two instruments and two Pops: nothing is taken from a default.
+    const snapshot = bankedWorld()
+    snapshot.vendors!.v_issuer.products!.p_card_b = {
+      product_id: 'p_card_b',
+      product_label: 'Card Two',
+      product_class: 'RetailPayment-Card-Prepaid',
+    }
+    const rowB: ContainerRow = {
+      agent_id: 'v_issuer',
+      product_id: 'p_card_b',
+      container_ref: 'customer_funds',
+      pop_id: 'pop_b',
+      holder_id: 'pop_b',
+      path: '[Container][p_card_b][Customer][pop_b]',
+      currency: 'USD',
+      current_balance: 55,
+    }
+    const cashB: ContainerRow = { ...POP_CASH, agent_id: 'pop_b', product_id: 'pop_b', current_balance: 70 }
+    snapshot.pops!.pop_b = {
+      pop_id: 'pop_b',
+      pop_label: 'Pop B',
+      pop_count: 250,
+      cash_in_hand: money('70.00'),
+      product_links: [
+        { vendor_id: 'v_issuer', product_id: 'p_card', known: true, instrument_balance: money('0.00') },
+        { vendor_id: 'v_issuer', product_id: 'p_card_b', known: true, instrument_balance: money('55.00') },
+      ],
+    }
+    snapshot.containers = [...snapshot.containers!, rowB, cashB]
+    const { session, user } = await openPops(snapshot)
+    await user.selectOptions(select('Pop'), 'pop_b')
+    await settle()
+
+    await user.click(
+      within(block('Link v_issuer/p_card_b')).getByRole('button', {
+        name: `balance 55.00 USD: open this Pop's balance on p_card_b ${IN_BALANCES}`,
+      }),
+    )
+    await settle()
+    expect(session.getState().ui.scope).toMatchObject({
+      accountsProduct: 'p_card_b',
+      accountsPop: 'pop_b',
+      accountsRow: rowKey(rowB),
+    })
+
+    // The other instrument of the same Pop has no row of this Pop: Balances
+    // opens on that instrument and that Pop, and no row is named.
+    await backToPops(session, user)
+    await user.click(
+      within(block('Link v_issuer/p_card')).getByRole('button', {
+        name: `balance 0.00 USD: open this Pop's balance on p_card ${IN_BALANCES}`,
+      }),
+    )
+    await settle()
+    expect(session.getState().ui.scope.accountsProduct).toBe('p_card')
+    expect(session.getState().ui.scope.accountsRow).toBeUndefined()
+
+    // Cash in hand of the second Pop is that Pop's own row.
+    await backToPops(session, user)
+    expect(select('Pop').value).toBe('pop_b')
+    await user.click(
+      within(block('Pop pop_b')).getByRole('button', { name: `cash in hand 70.00 USD: open this row ${IN_BALANCES}` }),
+    )
+    await settle()
+    expect(session.getState().ui.scope.accountsProduct).toBe('pop_b')
+    expect(session.getState().ui.scope.accountsRow).toBe(rowKey(cashB))
+    session.stop()
+  })
+
+  it('shows bank claim as plain text for a Pop that names no custodian', async () => {
+    const snapshot = bankedWorld()
+    snapshot.pops!.pop_a = { ...snapshot.pops!.pop_a, custodian_vendor_id: null, custodian_product_id: null }
+    const { session } = await openPops(snapshot)
+    const head = block('Pop pop_a')
+    expect(field(head, 'bank claim')).toBe('2,336,403.32 USD')
+    expect(within(head).queryByRole('button', { name: /^bank claim/ })).toBeNull()
+    const dd = within(head).getByText('bank claim', { selector: 'dt' }).parentElement?.querySelector('dd')
+    expect(dd?.querySelector('button')).toBeNull()
+    // Cash in hand is still a link: its row is in the snapshot.
+    expect(within(head).getByRole('button', { name: CASH_LINK })).toBeInTheDocument()
+    session.stop()
+  })
+
+  it('shows cash in hand as plain text when the snapshot has no container row of that Pop', async () => {
+    const snapshot = bankedWorld()
+    snapshot.containers = snapshot.containers!.filter((row) => row.product_id !== 'pop_a')
+    const { session } = await openPops(snapshot)
+    const head = block('Pop pop_a')
+    expect(field(head, 'cash in hand')).toBe('760,000.00 USD')
+    expect(within(head).queryByRole('button', { name: /^cash in hand/ })).toBeNull()
+    const dd = within(head).getByText('cash in hand', { selector: 'dt' }).parentElement?.querySelector('dd')
+    expect(dd?.querySelector('button')).toBeNull()
+    expect(within(head).getByRole('button', { name: CLAIM_LINK })).toBeInTheDocument()
+    session.stop()
+  })
+
+  it('omits a figure the snapshot does not carry: no link is invented', async () => {
+    // The harness Pop carries neither `cash_in_hand` nor `bank_claim`.
+    const { session } = await openPops(makeSnapshot())
+    const head = block('Pop pop_a')
+    expect(field(head, 'cash in hand')).toBeNull()
+    expect(field(head, 'bank claim')).toBeNull()
+    expect(within(head).queryByRole('button', { name: /Accounts \/ Balances/ })).toBeNull()
     session.stop()
   })
 })
@@ -1926,7 +2716,7 @@ describe('World / Agents product jumps', () => {
     const { session, user } = await openPanel()
     session.exit()
     await settle()
-    expect(screen.getByRole('button', { name: 'Open Onboarding' })).toBeDisabled()
+    expectBlocked(...gateButtons())
     await user.click(within(block('Gate panel p_scheme')).getByRole('button', { name: 'Books / Ledgers' }))
     await settle()
     expect(session.getState().ui.section).toBe('books')

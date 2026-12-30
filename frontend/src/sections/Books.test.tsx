@@ -1,7 +1,8 @@
 // Books section (handoff 93 criterion 9; spec 60 View C, §Section layout) and
 // its handoff 94 additions: the Movements filters (criteria 1 and 7; spec 60
 // §Web client filters and World layout) and the links from Ledgers to
-// Movements (criterion 9; spec 60 §In-app links, Books).
+// Movements (criterion 9; spec 60 §In-app links, Books), and the holder of a
+// ledger kept per holder (spec 52 `ledgers`; spec 60 §Web client).
 // Ids below are fixture data of the harness world.
 
 import { act, render, screen, waitFor, within } from '@testing-library/react'
@@ -204,6 +205,98 @@ describe('Books', () => {
     })
     const { session } = await start(snapshot)
     expect(rowCells()).toEqual([['[Bare][p_card]', 'bare_ref', '', '']])
+    session.stop()
+  })
+
+  // Handoff 96 merge: spec 52 keys a ledger kept per holder by
+  // (product_id, ledger_ref, holder_id); spec 60 §Web client, Session and
+  // history: Books shows one row per ledgers[] entry, with its holder.
+  it('names the holder of a ledger kept per holder, and omits it on a product-wide ledger', async () => {
+    const ledger = (ref: string, path: string, extra: Record<string, unknown>) => ({
+      product_id: 'p_card',
+      ledger_ref: ref,
+      path,
+      currency: 'USD',
+      net_amount: { amount: '5.00', currency: 'USD' },
+      posting_count: 1,
+      ...extra,
+    })
+    const snapshot = makeSnapshot({
+      ledgers: [
+        ledger('customer_funds', '[L][1]', { holder_id: 'pop_a' }),
+        ledger('wide_null', '[L][2]', { holder_id: null }),
+        ledger('wide_absent', '[L][3]', {}),
+        ledger('wide_empty', '[L][4]', { holder_id: '' }),
+        ledger('markup', '[L][5]', { holder_id: '<b>h</b>' }),
+      ],
+    })
+    const { session } = await start(snapshot)
+    expect(rowCells()).toEqual([
+      ['[L][1]', 'customer_funds holder=pop_a', '1', '5.00 USD'],
+      ['[L][2]', 'wide_null', '1', '5.00 USD'],
+      ['[L][3]', 'wide_absent', '1', '5.00 USD'],
+      ['[L][4]', 'wide_empty', '1', '5.00 USD'],
+      ['[L][5]', 'markup holder=<b>h</b>', '1', '5.00 USD'],
+    ])
+    const tags = within(ledgerRegion())
+      .getAllByTestId('ledger-row')
+      .map((row) => row.querySelector('[data-field="holder_id"]')?.textContent ?? null)
+    expect(tags).toEqual([' holder=pop_a', null, null, null, ' holder=<b>h</b>'])
+    // The holder is payload text, never markup.
+    expect(ledgerRegion().querySelector('b')).toBeNull()
+    // The line still has its four cells; the holder sits in the ref cell.
+    for (const row of within(ledgerRegion()).getAllByTestId('ledger-row')) {
+      expect(row.querySelectorAll('[data-cell]')).toHaveLength(4)
+    }
+    session.stop()
+  })
+
+  it('shows two ledger rows that differ only in holder_id as two rows, each kept by its holder', async () => {
+    const PATH = '[Customer][p_card][Funds]'
+    const held = (holder: string, net: string, count: number) => ({
+      product_id: 'p_card',
+      ledger_ref: 'customer_funds',
+      path: PATH,
+      currency: 'USD',
+      net_amount: { amount: net, currency: 'USD' },
+      posting_count: count,
+      holder_id: holder,
+    })
+    // Listed out of holder order.
+    const { session, es, user } = await start(makeSnapshot({ ledgers: [held('pop_b', '20.00', 2), held('pop_a', '10.00', 1)] }))
+    expect(rowCells()).toEqual([
+      [PATH, 'customer_funds holder=pop_a', '1', '10.00 USD'],
+      [PATH, 'customer_funds holder=pop_b', '2', '20.00 USD'],
+    ])
+    const buttonOf = (holder: string) => {
+      const row = within(ledgerRegion())
+        .getAllByTestId('ledger-row')
+        .find((el) => el.querySelector('[data-field="holder_id"]')?.textContent === ` holder=${holder}`)
+      if (!row) throw new Error(`no ledger row for holder ${holder}`)
+      return within(row).getByRole('button')
+    }
+    expect(buttonOf('pop_a')).not.toBe(buttonOf('pop_b'))
+
+    // The row is identified by its holder: a holder that sorts above it does
+    // not hand its button to another row.
+    const focused = buttonOf('pop_b')
+    focused.focus()
+    await emit(es, {
+      event: 'state_snapshot',
+      seq: 1,
+      data: makeSnapshot({ tick_id: 6, ledgers: [held('pop_b', '21.00', 3), held('pop_a', '10.00', 1), held('pop_a2', '1.00', 1)] }),
+    })
+    expect(rowCells()).toEqual([
+      [PATH, 'customer_funds holder=pop_a', '1', '10.00 USD'],
+      [PATH, 'customer_funds holder=pop_a2', '1', '1.00 USD'],
+      [PATH, 'customer_funds holder=pop_b', '3', '21.00 USD'],
+    ])
+    expect(buttonOf('pop_b')).toBe(focused)
+    expect(focused).toHaveFocus()
+    // The link of a per-holder row is the ledger link it always was.
+    await user.keyboard('{Enter}')
+    expect(session.getState().ui.scope[filterKey('books', 'product')]).toBe('p_card')
+    expect(session.getState().ui.scope[filterKey('books', 'ledger')]).toBe('customer_funds')
     session.stop()
   })
 
