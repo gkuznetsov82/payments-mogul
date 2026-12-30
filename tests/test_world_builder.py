@@ -1401,6 +1401,44 @@ def _wb_cash_only_pop_with_an_opening_row(cfg: dict) -> None:
     pop["own_funds"]["cash_share"] = 1.0
 
 
+def _wb_instrument_without_a_balance_container_on_a_holder_profile(cfg: dict) -> None:
+    """ADR-0008 decision 84: the instrument names no balance container and
+    its profile still declares the `{ctx.holder}` container."""
+    card = next(p for _, p in _products(cfg) if p.get("balance_container_ref"))
+    del card["balance_container_ref"]
+    for pop in cfg["world"]["pops"]:
+        for link in pop["product_links"]:
+            if link["product_id"] == card["product_id"]:
+                link["opening_balance"] = 0.0
+
+
+def _wb_empty_opening_rows_on_a_non_custodian(cfg: dict) -> None:
+    """Decision 91: the authored key, with an empty list."""
+    _plain_product(cfg)["deposit_opening_balances"] = []
+
+
+def _wb_creditor_without_a_receipt(cfg: dict) -> None:
+    """Decision 85: the product issues fees and its profile names no receipt."""
+    profile = _profile_of(cfg, _plain_product(cfg))
+    assert profile["fee_sequences"] and profile["settlement_payment_policies"]
+    profile["settlement_payment_policies"] = []
+
+
+def _wb_side_naming_a_vendor_with_two_products(cfg: dict) -> None:
+    """Decision 86: the vendor of a product that names itself by agent only
+    on a settlement demand gains a second product."""
+    plain = _plain_product(cfg)
+    vendor = next(v for v in cfg["world"]["vendor_agents"] if plain in v["products"])
+    roles = plain["pipeline_role_bindings"]["entity_roles"]
+    by_agent = {r for r, sel in roles.items() if sel.get("agent_id") == vendor["vendor_id"]}
+    assert any(d["creditor_role"] in by_agent or d["debtor_role"] in by_agent
+               for seq in _profile_of(cfg, plain)["settlement_demand_sequences"]
+               for d in seq["settlement_demands"])
+    twin = yamlio.load(yamlio.dump(plain))
+    twin["product_id"] = plain["product_id"] + "_2"
+    vendor["products"].append(twin)
+
+
 DELIVERY_REVIEW_CASES = [
     ("E_CLAIM_REF_INVALID", _wb_settlement_ref_bare_string),
     ("E_CLAIM_REF_INVALID", _wb_fee_ref_bare_string),
@@ -1424,6 +1462,10 @@ DELIVERY_REVIEW_CASES = [
     ("E_DEPOSIT_OPENING_INVALID", _wb_opening_rows_on_a_non_custodian),
     ("E_DEPOSIT_OPENING_INVALID", _wb_opening_rows_nested_in_the_bindings),
     ("E_POP_CLAIM_OPENING_INVALID", _wb_cash_only_pop_with_an_opening_row),
+    ("E_HOLDER_CONTAINER_INVALID", _wb_instrument_without_a_balance_container_on_a_holder_profile),
+    ("E_DEPOSIT_OPENING_INVALID", _wb_empty_opening_rows_on_a_non_custodian),
+    ("E_CREDITOR_RECEIPT_MISSING", _wb_creditor_without_a_receipt),
+    ("E_INVOICE_PARTY_PRODUCT_MISSING", _wb_side_naming_a_vendor_with_two_products),
 ]
 _DELIVERY_REVIEW_IDS = [f"{c}:{m.__name__}" for c, m in DELIVERY_REVIEW_CASES]
 
@@ -1441,6 +1483,9 @@ def test_migrated_worlds_validate_normalize_and_analyze(client: TestClient, conf
     kept = yamlio.load(normalized.json()["normalized_yaml"])
     assert [(p["settlement_claim_ref"], p["fee_claim_ref"]) for p in _holders(kept)] == [
         (p["settlement_claim_ref"], p["fee_claim_ref"]) for p in _holders(yamlio.load(body))]
+    # ADR-0008 decision 91: the key is a custodian's; normalize authors it nowhere else.
+    assert {p["product_class"] for _, p in _products(kept) if "deposit_opening_balances" in p} == {
+        CUSTODIAN_CLASS}
     analyzed = client.post("/analyze", json={"yaml_text": body})
     assert analyzed.status_code == 200, analyzed.text
     report = analyzed.json()

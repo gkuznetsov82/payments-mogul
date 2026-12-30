@@ -668,10 +668,16 @@ pipeline:
               currency_mode: "inherit"
               routing_completion_mode: "synchronous"
       ledger_construction:
+        # ADR-0008 decisions 93, 94: customer funds are kept per holder. This
+        # ledger row, not the correspondent transfer, decides what the holder
+        # can still spend or withdraw.
         - ledger_ref: "customer_funds"
-          path_pattern: "[Funds][{product_role}][Customer]"
+          path_pattern: "[Funds][{product_role}][Customer][{ctx.holder}]"
         - ledger_ref: "settlement_funds"
           path_pattern: "[Funds][{product_role}][Settlement]"
+        # Product-wide; opens at 0. Withdrawals the issuer has paid to the rail.
+        - ledger_ref: "withdrawn_funds"
+          path_pattern: "[Funds][{product_role}][Withdrawn]"
         - ledger_ref: "own_funds"
           path_pattern: "[Funds][OwnFunds][{self_agent}]"
       posting_rules:
@@ -683,6 +689,26 @@ pipeline:
         - trigger_id: "Refund-Clearing-Issuer"
           source_ledger_ref: "settlement_funds"
           destination_ledger_ref: "customer_funds"
+          amount_basis: "transaction_intent_amount"
+          value_date_policy: "same_day"
+        # The load credit: posted when the rail has paid the issuer.
+        - trigger_id: "sd_load_rail_to_issuer"
+          source_ledger_ref: "settlement_funds"
+          destination_ledger_ref: "customer_funds"
+          amount_basis: "transaction_intent_amount"
+          value_date_policy: "same_day"
+        # An accepted Withdraw leaves the holder's ledger in the acceptance
+        # tick and places no hold. When the issuer has paid the rail the
+        # amount is posted to withdrawn_funds. If that payment fails for
+        # good the engine reverses the acceptance posting.
+        - trigger_id: "Withdraw"
+          source_ledger_ref: "customer_funds"
+          destination_ledger_ref: "settlement_funds"
+          amount_basis: "transaction_intent_amount"
+          value_date_policy: "same_day"
+        - trigger_id: "sd_withdraw_issuer_to_rail"
+          source_ledger_ref: "settlement_funds"
+          destination_ledger_ref: "withdrawn_funds"
           amount_basis: "transaction_intent_amount"
           value_date_policy: "same_day"
         - trigger_id: "fee_issuer_cardholder_2pct"

@@ -29,9 +29,11 @@ Stage 3 (spec 31 §Stage 3 contracts, spec 33 §Stage 3):
   instrument product and adjudicated along their route like any root. The
   instrument's own ratio for them follows spec 33 §Issuer-directed roots.
 - The instrument balance is the Pop's balance in the product's
-  `balance_container_ref` (a context-scoped container of the balance store);
-  available balance = balance − holds. A `Spend` approval at the instrument
-  is `(1 − friction) × min(1, available / requested)`.
+  `balance_container_ref` (a context-scoped container of the balance store).
+  Available balance is the Pop's row of the instrument's `customer_funds`
+  ledger minus open authorization holds (ADR-0008 decisions 93 and 94); the
+  container row does not decide it. A `Spend` approval at the instrument is
+  `(1 − friction) × min(1, available / requested)`.
 """
 
 from __future__ import annotations
@@ -54,6 +56,7 @@ from engine.pipeline.intents import (
     MESSAGE_KIND_FINANCIAL,
     IntentContext,
 )
+from engine.pipeline.postings import CUSTOMER_FUNDS_LEDGER_REF
 
 
 # Reason codes (spec 50 §Runtime reason codes introduced + existing gate codes).
@@ -176,16 +179,21 @@ class GenericProduct:
         # here; the product reads balances through it and never copies them.
         self.balance_container_ref: Optional[str] = cfg.balance_container_ref
         self._balance_store = None
+        # Spec 33 §Available balance (ADR-0008 decisions 93, 94): the ledger
+        # rows of every product; this product reads its holders'
+        # `customer_funds` rows there.
+        self._ledger_store = None
         self._amount_scale_dp: int = 2
-        # ADR-0008 decision 71: pop_id -> instruction -> amount held for an
-        # accepted Spend or Withdraw whose customer-funds debit is waiting.
-        self._pending_debits: dict[str, dict[tuple, float]] = {}
         # ADR-0007 per-counterparty gate (spec 31 §Non-payment consequences).
         # A counterparty is closed by the operator (`DisableTx`), by one or
         # more non-payment sequences, or both. `accepting_transact` is a
         # separate gate and is never changed from here.
+        # A sequence closes the gate for one debtor: a Pop, keyed
+        # `(pop_id, None)`, or one product of a vendor, keyed
+        # `(vendor_id, product_id)` (ADR-0007 decision 19). The operator
+        # closes it for a whole counterparty.
         self._tx_disabled_by_operator: set[str] = set()
-        self._tx_disabled_by_sequence: dict[str, set[tuple]] = {}
+        self._tx_disabled_by_sequence: dict[tuple[str, Optional[str]], set[tuple]] = {}
 
     # Control methods — applied during tick_user_inputs_processed
     def close_onboarding(self) -> None:
@@ -212,26 +220,46 @@ class GenericProduct:
 
     def enable_tx(self, counterparty_id: str) -> None:
         """`EnableTx`: lifts the gate for one counterparty, whoever closed it
-        (ADR-0007 decision 13). A sequence whose conditions still hold closes
-        it again at its next evaluation."""
+        (ADR-0007 decision 13), for every product of that counterparty a
+        sequence closed it for. A sequence whose conditions still hold
+        closes it again at its next evaluation."""
         self._tx_disabled_by_operator.discard(counterparty_id)
-        self._tx_disabled_by_sequence.pop(counterparty_id, None)
+        for key in [k for k in self._tx_disabled_by_sequence if k[0] == counterparty_id]:
+            del self._tx_disabled_by_sequence[key]
 
-    def sequence_disable_tx(self, counterparty_id: str, contract_key: tuple) -> None:
-        """A `disable_tx` step of the contract `contract_key` fired."""
-        self._tx_disabled_by_sequence.setdefault(counterparty_id, set()).add(contract_key)
+    def sequence_disable_tx(self, counterparty_id: str, contract_key: tuple,
+                            counterparty_product_id: Optional[str] = None) -> None:
+        """A `disable_tx` step of the contract `contract_key` fired. When the
+        debtor is a vendor the gate closes for the debtor product named on
+        the overdue invoices only (ADR-0007 decision 19)."""
+        self._tx_disabled_by_sequence.setdefault(
+            (counterparty_id, counterparty_product_id), set()).add(contract_key)
 
-    def sequence_lift_tx(self, counterparty_id: str, contract_key: tuple) -> None:
+    def sequence_lift_tx(self, counterparty_id: str, contract_key: tuple,
+                         counterparty_product_id: Optional[str] = None) -> None:
         """The unpaid aggregate of `contract_key` was paid (ADR-0007 decision
         6). An operator `DisableTx` and other contracts' closures stay."""
-        closers = self._tx_disabled_by_sequence.get(counterparty_id)
+        key = (counterparty_id, counterparty_product_id)
+        closers = self._tx_disabled_by_sequence.get(key)
         if closers is None:
             return
         closers.discard(contract_key)
         if not closers:
-            del self._tx_disabled_by_sequence[counterparty_id]
+            del self._tx_disabled_by_sequence[key]
 
-    def tx_disabled_only_by(self, counterparty_id: str, contract_keys: set) -> bool:
+    def _sequence_closers(self, counterparty_id: str,
+                          counterparty_product_id: Optional[str]) -> set[tuple]:
+        """The contracts whose sequence closed the gate for this
+        counterparty: for the counterparty as a whole, or for the product of
+        it this service is delivered to."""
+        closers = set(self._tx_disabled_by_sequence.get((counterparty_id, None), ()))
+        if counterparty_product_id is not None:
+            closers |= self._tx_disabled_by_sequence.get(
+                (counterparty_id, counterparty_product_id), set())
+        return closers
+
+    def tx_disabled_only_by(self, counterparty_id: str, contract_keys: set,
+                            counterparty_product_id: Optional[str] = None) -> bool:
         """Whether the gate is closed for `counterparty_id` by sequences only,
         one of them among `contract_keys`. A payment that settles such a
         contract's overdue aggregate is accepted through the closed gate
@@ -239,17 +267,22 @@ class GenericProduct:
         lifted by paying, so it still refuses."""
         if counterparty_id in self._tx_disabled_by_operator:
             return False
-        closers = self._tx_disabled_by_sequence.get(counterparty_id)
+        closers = self._sequence_closers(counterparty_id, counterparty_product_id)
         return bool(closers) and bool(closers & set(contract_keys))
 
-    def is_tx_disabled(self, counterparty_id: Optional[str]) -> bool:
+    def is_tx_disabled(self, counterparty_id: Optional[str],
+                       counterparty_product_id: Optional[str] = None) -> bool:
+        """Whether this product refuses its service to `counterparty_id`.
+        `counterparty_product_id`: the product of that counterparty the
+        service is delivered to, when the counterparty is a vendor."""
         return bool(counterparty_id) and (
             counterparty_id in self._tx_disabled_by_operator
-            or counterparty_id in self._tx_disabled_by_sequence)
+            or bool(self._sequence_closers(counterparty_id, counterparty_product_id)))
 
     @property
     def disabled_counterparties(self) -> list[str]:
-        return sorted(self._tx_disabled_by_operator | set(self._tx_disabled_by_sequence))
+        return sorted(self._tx_disabled_by_operator
+                      | {key[0] for key in self._tx_disabled_by_sequence})
 
     def counterparty_of(self, ctx: IntentContext, funding_rail: bool = False) -> str:
         """Spec 31 §Non-payment consequences: the party this product serves
@@ -267,14 +300,19 @@ class GenericProduct:
 
     def counterparty_gate_reason(self, ctx: IntentContext,
                                  funding_rail: bool = False) -> Optional[str]:
-        if self.is_tx_disabled(self.counterparty_of(ctx, funding_rail)):
+        counterparty = self.counterparty_of(ctx, funding_rail)
+        # When the counterparty is the issuer, the service is delivered to
+        # the instrument of the intent.
+        product_id = None if counterparty == ctx.pop_id else ctx.instrument_product_id
+        if self.is_tx_disabled(counterparty, product_id):
             return REASON_COUNTERPARTY_TX_DISABLED
         return None
 
     # ------------------------------------------------------------------ balances (Stage 3)
 
-    def bind_balance_store(self, store, amount_scale_dp: int) -> None:
+    def bind_balance_store(self, store, amount_scale_dp: int, ledger_store) -> None:
         self._balance_store = store
+        self._ledger_store = ledger_store
         self._amount_scale_dp = int(amount_scale_dp)
 
     @property
@@ -287,71 +325,33 @@ class GenericProduct:
             return 0.0
         return self._balance_store.balance(self.product_id, self.balance_container_ref, holder_id=pop_id)
 
-    # Holds (spec 31 §Holds, ADR-0008 decision 71). An accepted `Spend` that
-    # moves money, or an accepted `Withdraw`, is an instruction waiting for
-    # its customer-funds debit. Its amount stays held, per Pop and per
-    # instruction, until that debit executes or is terminally rejected.
-
-    def hold_pending_debit(self, pop_id: str, instruction: tuple, amount: float) -> None:
-        if amount <= 0.0:
-            return
-        held = self._pending_debits.setdefault(pop_id, {})
-        held[instruction] = held.get(instruction, 0.0) + float(amount)
-
-    def hold_pending_debit_at_least(self, pop_id: str, instruction: tuple, amount: float) -> None:
-        """Hold no less than `amount` for one instruction: the amount of its
-        debit that is waiting, as it will be drawn from the row."""
-        if amount <= 0.0:
-            return
-        held = self._pending_debits.setdefault(pop_id, {})
-        if amount > held.get(instruction, 0.0):
-            held[instruction] = float(amount)
-
-    def reduce_pending_debit(self, pop_id: str, instruction: tuple, amount: float,
-                             tolerance: float = 0.0) -> None:
-        """A debit of `amount` for one instruction executed or was rejected
-        for good: that much of its hold ends. A remainder within `tolerance`
-        (the rounding of the transfer) ends with it."""
-        held = self._pending_debits.get(pop_id)
-        if not held or instruction not in held:
-            return
-        left = held[instruction] - float(amount)
-        if left <= tolerance:
-            self.release_pending_debit(pop_id, instruction)
-        else:
-            held[instruction] = left
-
-    def release_pending_debit(self, pop_id: str, instruction: tuple) -> float:
-        """End the hold of one instruction. Returns the amount released."""
-        held = self._pending_debits.get(pop_id)
-        if not held or instruction not in held:
+    def customer_funds_ledger(self, pop_id: str) -> float:
+        """The holder's row of this instrument's `customer_funds` ledger
+        (spec 31 §Holds). It opens at the link's opening balance, rises when
+        a load credit or a refund is posted, and falls in the tick a `Spend`
+        that moves money or a `Withdraw` is accepted, whether or not the
+        asset transfer of that message has run."""
+        if not self.has_balance_container or self._ledger_store is None:
             return 0.0
-        amount = held.pop(instruction)
-        if not held:
-            del self._pending_debits[pop_id]
-        return amount
+        return self._ledger_store.balance(self.product_id, CUSTOMER_FUNDS_LEDGER_REF, pop_id)
 
-    def pending_debit_instructions(self) -> list[tuple[str, tuple]]:
-        """Every `(pop_id, instruction)` that still holds an amount, sorted."""
-        return sorted(((pop_id, instruction) for pop_id, held in self._pending_debits.items()
-                       for instruction in held), key=repr)
-
-    def pending_debit_for_pop(self, pop_id: str) -> float:
-        return sum(self._pending_debits.get(pop_id, {}).values())
+    # Holds (spec 31 §Holds). Only an open `Spend` authorization is held; the
+    # card product keeps those. An accepted clearing, single-message `Spend`
+    # or `Withdraw` has already left the ledger and places no hold.
 
     @property
     def held_amount(self) -> float:
         """Total held over Pops."""
-        return sum(sum(held.values()) for held in self._pending_debits.values())
+        return 0.0
 
     def held_for_pop(self, pop_id: str) -> float:
-        return self.pending_debit_for_pop(pop_id)
+        return 0.0
 
     def available_balance(self, pop_id: str) -> float:
-        """Spec 33 §Available balance: the Pop's balance − its holds (open
-        authorizations, and accepted instructions whose customer-funds debit
-        has not yet executed)."""
-        return max(0.0, self.instrument_balance(pop_id) - self.held_for_pop(pop_id))
+        """Spec 33 §Available balance: the Pop's `customer_funds` ledger
+        balance − its open authorization holds. The correspondent asset
+        transfer does not decide it."""
+        return max(0.0, self.customer_funds_ledger(pop_id) - self.held_for_pop(pop_id))
 
     @property
     def customer_balance_amount(self) -> float:
@@ -529,10 +529,10 @@ class RetailPaymentCardPrepaid(_FrictionMixin, GenericProduct):
       the approval is further limited by the Pop's available balance.
     - `onboarding_friction` is drawn on `Onboard`.
     - Holds per Pop: an accepted Spend authorization adds its authorized
-      amount; its clearing subtracts the authorized amount it closes and the
-      cleared amount stays held until its customer-funds debit executes
-      (`GenericProduct.hold_pending_debit`, ADR-0008 decision 71). Holds
-      are product state, not a value container (ADR-0005 decision 20).
+      amount; its accepted clearing subtracts the authorized amount it
+      closes. Nothing else is held: the cleared amount has left the Pop's
+      `customer_funds` ledger (ADR-0008 decision 93). Holds are product
+      state, not a value container (ADR-0005 decision 20).
     """
 
     def __init__(
@@ -554,10 +554,10 @@ class RetailPaymentCardPrepaid(_FrictionMixin, GenericProduct):
 
     @property
     def held_amount(self) -> float:
-        return sum(self._holds.values()) + super().held_amount
+        return sum(self._holds.values())
 
     def held_for_pop(self, pop_id: str) -> float:
-        return self._holds.get(pop_id, 0.0) + self.pending_debit_for_pop(pop_id)
+        return self._holds.get(pop_id, 0.0)
 
     def commit_transact(self, ctx: IntentContext, count: float, amount: float,
                         authorized_amount: float = 0.0) -> None:
