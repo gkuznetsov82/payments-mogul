@@ -1,7 +1,7 @@
 """Money storage, handoff 92: the delivery-review fixes (ADR-0008 decisions
-72-94, criteria 16-19, 21, 23, 26, 28, 29, 32). Criteria 20, 22 and 31 are in
-`tests/test_money_storage.py`; the load-time criteria 24, 25, 27 and 30 are
-in `tests/test_money_storage_validation.py`.
+72-99 and 104, criteria 16-19, 21, 23, 26, 28, 29, 32, 34). Criteria 20, 22
+and 31 are in `tests/test_money_storage.py`; the load-time criteria 24, 25,
+27, 30, 33, 35 and 36 are in `tests/test_money_storage_validation.py`.
 
 - 16, 32: an accepted `Spend` posts the Pop's `customer_funds` ledger to
   `settlement_funds` in its tick, also when the correspondent cannot act;
@@ -9,8 +9,13 @@ in `tests/test_money_storage_validation.py`.
   no clearing, single-message `Spend` or `Withdraw` places a hold
   (decision 93).
 - 23: an accepted `Withdraw` posts `customer_funds` to `settlement_funds`
-  in its tick and on to `withdrawn_funds` when the rail is paid; a payment
-  to the rail that fails for good returns it, with its fee (decision 94).
+  in its tick and on to `withdrawn_funds` when the rail is paid (decision
+  94); an unpaid payment to the rail is retried and nothing is returned
+  (decision 95); a `Withdraw` the available balance cannot cover with the
+  fees it takes from the same row is rejected whole (decision 97).
+- 32, 34: a clearing posts even when it drives the row below zero, and
+  available balance stays at zero (decision 98); snapshot `ledgers[]` is
+  one entry per ledger row, with the opening amount (decision 99).
 - 17: on a custodian, the counterparty of an issuer's claim is the issuer
   vendor (decision 72).
 - 18: on the default world, a payment the Pop's claim covers leaves
@@ -23,8 +28,9 @@ in `tests/test_money_storage_validation.py`.
 - 28: demands whose creditor and debtor are the same vendor are not netted
   (decision 87).
 - 29: the non-payment aggregate, the penalty and sequence `disable_tx` are
-  per debtor product; a fixed penalty fires once per unpaid episode
-  (decision 88, ADR-0007 decision 19).
+  per debtor product; a fixed penalty fires once per unpaid episode, and
+  again for the same amount on each recurrence date when it recurs
+  (decisions 88 and 104, ADR-0007 decision 19).
 - Decision 79: the same demand id of two Pops paid in different rounds of
   one pass is not a cycle.
 
@@ -267,9 +273,12 @@ async def test_an_accepted_withdraw_leaves_the_ledger_in_its_tick_and_is_posted_
     assert _ledger(eng, LEDGER_WITHDRAWN, None) == 0.0
     assert _postings(events, 2, trigger_id=WITHDRAW_DEMAND) == []
     assert _store(eng).balance(POP, POP_CASH) == 0.0
-    # A closed correspondent reverses nothing.
+    # A closed correspondent reverses nothing: the payment is retried each
+    # tick and the acceptance postings stay (decision 95).
     assert not [p for p in _postings(events) if p["destination_ledger_ref"] == LEDGER_CUSTOMER]
-    assert eng._pipeline_executor._withdraw_postings, "the unpaid withdrawals are still open"
+    assert Counter((r["settlement_demand_id"], r["final_status"])
+                   for r in _events(events, "settlement_resolution_event", tick=2)) == {
+        (WITHDRAW_DEMAND, "failed"): 2}, "the first unpaid payment is attempted again beside the second"
 
     assert (await eng.submit_command(_cmd("OpenTransacting", BANK, command_id="c2"))).accepted
     events = await _run_ticks(eng)
@@ -286,7 +295,6 @@ async def test_an_accepted_withdraw_leaves_the_ledger_in_its_tick_and_is_posted_
     assert len({t["transfer_id"] for t in debits}) == 3
     assert _unpaid(events) == []
     assert _row(eng) == 1250.0 == _ledger(eng)
-    assert eng._pipeline_executor._withdraw_postings == {}
     assert _store(eng).balance(POP, POP_CASH) == pytest.approx(8750.0, abs=0.01)
     assert customer_cash_before - _store(eng).balance(ISSUER[1], CUSTOMER_CASH) == pytest.approx(
         8750.0, abs=0.01), "the cash behind the row left with it, once"
@@ -294,24 +302,35 @@ async def test_an_accepted_withdraw_leaves_the_ledger_in_its_tick_and_is_posted_
     _bank_is_whole(eng)
 
 
-def _withdraw_fee_from_customer_funds(data: dict) -> None:
-    """A cardholder fee of 1% the issuer takes from the holder's customer
-    funds when a `Withdraw` is accepted."""
+def _cardholder_fee(data: dict, fee_id: str, trigger_id: str, source_ledger_ref: str | None,
+                    **driver) -> None:
+    """A cardholder fee the issuer charges on `trigger_id` as a non-payable
+    statement. With `source_ledger_ref` the profile posts the fee from that
+    ledger to fee income when it is taken."""
     profile = _profile(data, "prepaid_card_pipeline")
-    profile["fee_sequences"][0]["fees"].append({
-        "fee_id": WITHDRAW_FEE, "trigger_ids": ["Withdraw"],
+    profile["fee_sequences"][0]["fees"].append(dict({
+        "fee_id": fee_id, "trigger_ids": [trigger_id],
         "beneficiary_role": "self_agent", "beneficiary_product_role": "product_role",
         "payer_role": "cardholder_counterparty", "non_payable_statement": True,
         "invoice_issue_date_policy": "same_day", "invoice_issue_date_offset_days": 0,
         "payment_due_date_policy": "same_day", "payment_due_date_offset_days": 0,
         "settlement_value_date_policy": "same_day", "settlement_value_date_offset_days": 0,
-        "settlement_trigger_event": "invoice_transaction_event", "amount_percentage": 0.01})
-    profile["ledger_construction"].append({
-        "ledger_ref": LEDGER_FEE_INCOME, "path_pattern": "[Funds][{product_role}][FeeIncome]"})
+        "settlement_trigger_event": "invoice_transaction_event"}, **driver))
+    if source_ledger_ref is None:
+        return
+    if LEDGER_FEE_INCOME not in {l["ledger_ref"] for l in profile["ledger_construction"]}:
+        profile["ledger_construction"].append({
+            "ledger_ref": LEDGER_FEE_INCOME, "path_pattern": "[Funds][{product_role}][FeeIncome]"})
     profile["posting_rules"].append({
-        "trigger_id": WITHDRAW_FEE, "source_ledger_ref": LEDGER_CUSTOMER,
+        "trigger_id": fee_id, "source_ledger_ref": source_ledger_ref,
         "destination_ledger_ref": LEDGER_FEE_INCOME, "amount_basis": "fee_amount",
         "value_date_policy": "same_day"})
+
+
+def _withdraw_fee_from_customer_funds(data: dict, rate: float = 0.01) -> None:
+    """A cardholder fee of `rate` the issuer takes from the holder's
+    customer funds when a `Withdraw` is accepted."""
+    _cardholder_fee(data, WITHDRAW_FEE, "Withdraw", LEDGER_CUSTOMER, amount_percentage=rate)
 
 
 @pytest.mark.asyncio
@@ -328,78 +347,479 @@ async def test_a_withdraw_fee_leaves_the_ledger_when_it_is_taken(tmp_path):
     fee, = _postings(events, 1, trigger_id=WITHDRAW_FEE)
     assert (fee["source_ledger_ref"], _amount(fee["amount"])) == (LEDGER_CUSTOMER, 50.0)
     assert _ledger(eng) == 10000.0 - 5000.0 - 50.0
-    assert _unpaid(events) == [], "the rail was paid: nothing is left to reverse"
-    assert eng._pipeline_executor._withdraw_postings == {}
+    assert _ledger(eng, LEDGER_FEE_INCOME, None) == 50.0
+    assert _unpaid(events) == []
 
 
 @pytest.mark.asyncio
-async def test_a_payment_to_the_rail_that_fails_for_good_returns_the_withdraw_to_the_ledger(tmp_path):
-    """Criterion 23: when the payment of `sd_withdraw_issuer_to_rail` fails
-    for good the engine posts the acceptance posting back to the Pop's
-    `customer_funds`, and the fee of that `Withdraw` with it. A payment that
-    only waits does not. No rule of this delivery ends a payment for good,
-    so the test ends it through the engine's entry point."""
+async def test_an_unpaid_payment_to_the_rail_is_retried_and_the_withdraw_is_never_reversed(tmp_path):
+    """Criterion 23 (decision 95): this delivery has no payment that fails
+    for good. While `sd_withdraw_issuer_to_rail` is unpaid the payment is
+    attempted on every tick, `settlement_funds` keeps the amount, and neither
+    the acceptance posting nor the fee of the `Withdraw` returns. The engine
+    has no entry point that ends a payment."""
     data = _one_pop(opening_balance=10000.0, loads_per_month=0)
     _link(data)["withdraws_per_month"] = 15
     _own_funds(data, 0.0, 0.0)
     _withdraw_fee_from_customer_funds(data)
     eng = _engine_for(_write(tmp_path, data))
-    ex, issuer = eng._pipeline_executor, _issuer(eng)
+    ex = eng._pipeline_executor
+    assert not hasattr(ex, "payment_failed_for_good")
     assert (await eng.submit_command(_cmd("CloseTransacting", BANK))).accepted
     events = await _run_ticks(eng)
     assert _withdrawn(events, 1) == 5000.0
-    assert _ledger(eng) == 4950.0 and _ledger(eng, LEDGER_SETTLEMENT, None) == 5000.0
-    assert _ledger(eng, LEDGER_FEE_INCOME, None) == 50.0
     eng.model.pops[POP].products[ISSUER[0]][ISSUER[1]].withdraws_per_month = 0.0  # one Withdraw is enough
-    events = await _run_ticks(eng)                          # tick 2: retried, still closed
-    assert _unpaid(events) == [(WITHDRAW_DEMAND, "failed")]
-    assert _ledger(eng) == 4950.0, "a payment that will be attempted again reverses nothing"
     invoice_id, = [o["invoice_id"] for o in eng.build_snapshot()["obligations"]
                    if o.get("settlement_demand_id") == WITHDRAW_DEMAND]
-
-    # A rule that ends a payment for good acts inside the tick's settlement
-    # pass. No rule of this delivery does, so the test declares the failure
-    # at the start of tick 3's pass.
-    assert ex.payment_failed_for_good("inv_unknown") is False
-    run_pass, declared = ex.run_post_adjudication, []
-
-    def failing_pass(tick_id, simulation_date):
-        if not declared:
-            declared.append(ex.payment_failed_for_good(invoice_id))
-            declared.append(ex.payment_failed_for_good(invoice_id))
-        return run_pass(tick_id, simulation_date)
-
-    ex.run_post_adjudication = failing_pass
-    events = await _run_ticks(eng)                          # tick 3: still closed, fails for good
-    assert declared == [True, False], "it fails for good once"
-    reversals = _postings(events, 3)
-    assert all(p["posting_id"].endswith("_reversal") for p in reversals)
-    assert sorted((p["source_ledger_ref"], p["destination_ledger_ref"], _amount(p["amount"]))
-                  for p in reversals) == [(LEDGER_FEE_INCOME, LEDGER_CUSTOMER, 50.0),
-                                          (LEDGER_SETTLEMENT, LEDGER_CUSTOMER, 5000.0)]
-    assert all(POP in p["destination_ledger_path"] for p in reversals)
-    assert _ledger(eng) == 10000.0 == issuer.available_balance(POP)
-    assert _ledger(eng, LEDGER_SETTLEMENT, None) == 0.0
-    assert _ledger(eng, LEDGER_FEE_INCOME, None) == 0.0
-    assert _ledger(eng, LEDGER_WITHDRAWN, None) == 0.0
-    assert ex._withdraw_postings == {}
-    # The stream carried the reversals, so the snapshot totals agree.
-    totals = {l["ledger_ref"]: _amount(l["net_amount"]) for l in eng.build_snapshot()["ledgers"]
-              if l["product_id"] == ISSUER[1]}
-    assert totals[LEDGER_CUSTOMER] == totals[LEDGER_SETTLEMENT] == totals[LEDGER_FEE_INCOME] == 0.0
-    # Nothing was attempted for it in the tick it failed for good.
-    assert [r for r in _events(events, "settlement_resolution_event", tick=3)
-            if r["invoice_id"] == invoice_id] == []
+    for tick in range(2, 8):
+        events = await _run_ticks(eng)
+        attempts = [r for r in _events(events, "settlement_resolution_event", tick=tick)
+                    if r["invoice_id"] == invoice_id]
+        assert [r["final_status"] for r in attempts] == ["failed"], f"retried in tick {tick}"
+        assert _postings(events, tick) == [], "nothing is posted back"
+        assert _ledger(eng) == 4950.0 and _ledger(eng, LEDGER_SETTLEMENT, None) == 5000.0
+        assert _ledger(eng, LEDGER_FEE_INCOME, None) == 50.0
+        assert _ledger(eng, LEDGER_WITHDRAWN, None) == 0.0
+    assert not [p["posting_id"] for p in _postings(events) if "reversal" in p["posting_id"]]
 
     assert (await eng.submit_command(_cmd("OpenTransacting", BANK, command_id="c2"))).accepted
-    events = await _run_ticks(eng)                          # tick 4: the bank can act again
-    assert _postings(events, 4) == [], "nothing is posted twice"
-    # It is not attempted again and stays an open obligation.
-    assert [r for r in _events(events, "settlement_resolution_event", tick=4)
-            if r["invoice_id"] == invoice_id] == []
-    assert invoice_id in {o["invoice_id"] for o in eng.build_snapshot()["obligations"]}
-    assert _row(eng) == 10000.0 == _ledger(eng), "the container row never moved"
+    events = await _run_ticks(eng)                          # tick 8: paid at last
+    paid = [r for r in _events(events, "settlement_resolution_event", tick=8)
+            if r["invoice_id"] == invoice_id]
+    assert [r["final_status"] for r in paid] == ["paid"]
+    assert _posted(events, 8, WITHDRAW_DEMAND) == 5000.0
+    assert _ledger(eng) == 4950.0
+    assert _ledger(eng, LEDGER_WITHDRAWN, None) == 5000.0 and _ledger(eng, LEDGER_SETTLEMENT, None) == 0.0
+    assert _store(eng).balance(POP, POP_CASH) == 5000.0
+
+
+def _withdraw_outcome(events: list[dict], tick: int) -> dict:
+    outcome, = _outcomes(events, "Withdraw", tick=tick)
+    return outcome
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rate,accepted", [(0.25, True), (0.26, False)])
+async def test_a_withdraw_must_cover_its_amount_and_the_fee_taken_from_the_same_row(tmp_path, rate, accepted):
+    """Criterion 23 (decision 97). A `Withdraw` of 8,000 from an available
+    balance of 10,000, with a fee the issuer takes from the holder's
+    `customer_funds` row: a fee of 2,000 is covered exactly and the
+    `Withdraw` is accepted in full; a fee of 2,080 is not, and the
+    `Withdraw` is rejected with `INSUFFICIENT_BALANCE`. The amount is not
+    reduced to leave room for the fee, and a rejected `Withdraw` posts
+    nothing, accrues nothing and moves no money."""
+    data = _one_pop(opening_balance=10000.0, loads_per_month=0)
+    _link(data)["withdraws_per_month"] = 24                 # 80% of the available balance a tick
+    _own_funds(data, 0.0, 0.0)
+    _withdraw_fee_from_customer_funds(data, rate)
+    eng = _engine_for(_write(tmp_path, data))
+    issuer = _issuer(eng)
+    events = await _run_ticks(eng)
+    outcome = _withdraw_outcome(events, 1)
+    assert _amount(outcome["successful_total_amount"]) + _amount(outcome["failed_total_amount"]) == 8000.0
+    if accepted:
+        assert (outcome["status"], _amount(outcome["successful_total_amount"])) == ("success", 8000.0)
+        assert _posted(events, 1, "Withdraw") == 8000.0 and _posted(events, 1, WITHDRAW_FEE) == 2000.0
+        assert _ledger(eng) == 0.0 == issuer.available_balance(POP)
+        assert _store(eng).balance(POP, POP_CASH) == 8000.0
+        return
+    assert (outcome["status"], outcome["reason_code"]) == ("failure", "INSUFFICIENT_BALANCE")
+    assert _amount(outcome["successful_total_amount"]) == 0.0
+    assert _postings(events, 1) == []
+    assert _events(events, "fee_accrual_event", tick=1, fee_id=WITHDRAW_FEE) == []
+    assert not [e for e in _events(events, "fee_accrual_event", tick=1) if e.get("trigger_id") == "Withdraw"]
+    assert _events(events, "settlement_demand_event", tick=1) == []
+    assert not [i for i in _events(events, "invoice_transaction_event", tick=1)
+                if i.get("settlement_demand_id") or i.get("fee_id") == WITHDRAW_FEE]
+    assert _legs(events, tick=1) == []
+    assert _ledger(eng) == 10000.0 == _row(eng) == issuer.available_balance(POP)
+    assert _ledger(eng, LEDGER_SETTLEMENT, None) == 0.0 == _ledger(eng, LEDGER_FEE_INCOME, None)
     assert _store(eng).balance(POP, POP_CASH) == 0.0
+    assert eng.build_snapshot()["obligations"] == []
+    # It is a rejection before acceptance, every tick, not a reduced amount.
+    events = await _run_ticks(eng)
+    assert _withdraw_outcome(events, 2)["reason_code"] == "INSUFFICIENT_BALANCE"
+    assert _ledger(eng) == 10000.0
+
+
+@pytest.mark.asyncio
+async def test_a_withdraw_covers_a_fee_charged_per_withdrawal(tmp_path):
+    """Decision 97 with a fee priced per transaction: the cover is worked out
+    from the count of the `Withdraw` as well as its amount."""
+    data = _one_pop(opening_balance=10000.0, loads_per_month=0)
+    _link(data)["withdraws_per_month"] = 24
+    _own_funds(data, 0.0, 0.0)
+    _cardholder_fee(data, WITHDRAW_FEE, "Withdraw", LEDGER_CUSTOMER,
+                    count_cost={"amount": 6.0, "currency": "USD"})
+    eng = _engine_for(_write(tmp_path, data))
+    events = await _run_ticks(eng)
+    outcome = _withdraw_outcome(events, 1)
+    assert outcome["failed_txn_count"] * 6.0 > 2000.0, "six per withdrawal is more than the 2,000 left"
+    assert _amount(outcome["failed_total_amount"]) == 8000.0
+    assert (outcome["status"], outcome["reason_code"]) == ("failure", "INSUFFICIENT_BALANCE")
+    assert _postings(events, 1) == [] and _ledger(eng) == 10000.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fee", ["from_another_ledger", "not_posted", "payable_invoice",
+                                 "credited_to_the_row", "on_an_asynchronous_leg"])
+async def test_a_withdraw_fee_that_does_not_come_from_the_row_needs_no_cover(tmp_path, fee):
+    """Decision 97 counts the fees the acceptance takes from the same
+    `customer_funds` row. A fee posted from another ledger, a fee with no
+    posting, a fee invoiced to the Pop, a fee whose posting credits the row,
+    and a fee keyed on an asynchronous leg (not charged at acceptance) leave
+    the row alone: a `Withdraw` of the whole available balance is
+    accepted."""
+    data = _one_pop(opening_balance=10000.0, loads_per_month=0)
+    _link(data)["withdraws_per_month"] = 30                 # the whole available balance
+    _own_funds(data, 0.0, 0.0)
+    if fee == "from_another_ledger":
+        _cardholder_fee(data, WITHDRAW_FEE, "Withdraw", LEDGER_SETTLEMENT, amount_percentage=0.5)
+    elif fee == "not_posted":
+        _cardholder_fee(data, WITHDRAW_FEE, "Withdraw", None, amount_percentage=0.5)
+    elif fee == "credited_to_the_row":
+        _cardholder_fee(data, WITHDRAW_FEE, "Withdraw", LEDGER_SETTLEMENT, amount_percentage=0.5)
+        _profile(data, "prepaid_card_pipeline")["posting_rules"][-1][
+            "destination_ledger_ref"] = LEDGER_CUSTOMER
+    elif fee == "on_an_asynchronous_leg":
+        intent = _withdraw_intent(data)
+        intent["destinations"].append(dict(intent["destinations"][0],
+                                           outgoing_intent_id="Withdraw-Advice",
+                                           routing_completion_mode="asynchronous"))
+        _cardholder_fee(data, WITHDRAW_FEE, "Withdraw-Advice", LEDGER_CUSTOMER, amount_percentage=0.5)
+    else:
+        _cardholder_fee(data, WITHDRAW_FEE, "Withdraw", None, amount_percentage=0.5)
+        charged = _fee_cfg(data, "prepaid_card_pipeline", WITHDRAW_FEE)
+        charged.update({"payer_role": "ctx.pop", "non_payable_statement": False})
+    eng = _engine_for(_write(tmp_path, data))
+    events = await _run_ticks(eng)
+    outcome = _withdraw_outcome(events, 1)
+    assert (outcome["status"], _amount(outcome["successful_total_amount"])) == ("success", 10000.0)
+    assert _posted(events, 1, "Withdraw") == 10000.0
+    if fee == "credited_to_the_row":
+        assert _ledger(eng) == 5000.0, "the row was credited with the fee posting"
+    else:
+        assert _ledger(eng) == 0.0
+    if fee == "on_an_asynchronous_leg":
+        assert _events(events, "fee_accrual_event", tick=1, fee_id=WITHDRAW_FEE) == []
+
+
+@pytest.mark.asyncio
+async def test_a_withdraw_fee_cover_is_judged_on_the_balance_less_open_holds(tmp_path):
+    """Decision 97 speaks of available balance: the ledger row minus open
+    authorization holds. Row 6,000, held 4,000, a fee of 25% from the row:
+    a `Withdraw` of 1,600 with its fee of 400 is covered exactly; one cent
+    more is not, although the row itself could pay it."""
+    data = _one_pop(opening_balance=6000.0, loads_per_month=0, daily_active=0.4)
+    _pop(data)["daily_transact_amount"] = 1.0              # authorizes 4,000 in tick 1
+    _own_funds(data, 0.0, 0.0)
+    _withdraw_fee_from_customer_funds(data, 0.25)
+    eng = _engine_for(_write(tmp_path, data))
+    await _run_ticks(eng)
+    vendor, issuer = eng.model.vendors[ISSUER[0]], _issuer(eng)
+    assert (_ledger(eng), issuer.held_for_pop(POP), issuer.available_balance(POP)) == (6000.0, 4000.0, 2000.0)
+    short = vendor._route_issuer_root(POP, issuer, "Withdraw", 1.0, 1600.01)
+    assert (short.successful_total_amount, short.reason_code) == (0.0, "INSUFFICIENT_BALANCE")
+    assert _ledger(eng) == 6000.0
+    exact = vendor._route_issuer_root(POP, issuer, "Withdraw", 1.0, 1600.0)
+    assert (exact.successful_total_amount, exact.reason_code) == (1600.0, "OK")
+    assert _ledger(eng) == 4000.0 and issuer.available_balance(POP) == 0.0
+
+
+def _withdraw_intent(data: dict) -> dict:
+    return next(i for i in _profile(data, "prepaid_card_pipeline")["transaction_intents"]
+                if i["intent_id"] == "Withdraw")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape", ["on_the_outgoing_leg", "fee_on_fee"])
+async def test_a_withdraw_covers_every_fee_its_acceptance_takes_from_the_row(tmp_path, shape):
+    """Decision 97: "every fee that acceptance will take". A fee keyed on the
+    synchronous leg the instrument forwards, and a fee charged on another
+    fee, are taken in the same acceptance and are covered with it. A
+    `Withdraw` of 8,000 from 10,000 with 2,080 of such fees is rejected;
+    with 2,000 it is accepted and the row ends at zero."""
+    leg_id = _withdraw_intent(_fixture_data())["destinations"][0]["outgoing_intent_id"]
+
+    def world(short: bool) -> dict:
+        data = _one_pop(opening_balance=10000.0, loads_per_month=0)
+        _link(data)["withdraws_per_month"] = 24             # asks for 8,000
+        _own_funds(data, 0.0, 0.0)
+        if shape == "on_the_outgoing_leg":
+            _cardholder_fee(data, WITHDRAW_FEE, leg_id, LEDGER_CUSTOMER,
+                            amount_percentage=0.26 if short else 0.25)
+        else:
+            # 20% of the amount, then 25% (or 30%) of that fee: 2,000 (2,080).
+            _cardholder_fee(data, WITHDRAW_FEE, "Withdraw", LEDGER_CUSTOMER, amount_percentage=0.2)
+            _cardholder_fee(data, "fee_on_withdraw_fee", WITHDRAW_FEE, LEDGER_CUSTOMER,
+                            amount_percentage=0.3 if short else 0.25)
+        return data
+
+    eng = _engine_for(_write(tmp_path, world(short=False), "covered.yaml"))
+    events = await _run_ticks(eng)
+    outcome = _withdraw_outcome(events, 1)
+    assert (outcome["status"], _amount(outcome["successful_total_amount"])) == ("success", 8000.0)
+    from_the_row = [p for p in _postings(events, 1) if p["source_ledger_ref"] == LEDGER_CUSTOMER]
+    assert sum(_amount(p["amount"]) for p in from_the_row) == 10000.0
+    assert _ledger(eng) == 0.0
+
+    eng = _engine_for(_write(tmp_path, world(short=True), "short.yaml"))
+    events = await _run_ticks(eng)
+    outcome = _withdraw_outcome(events, 1)
+    assert (outcome["status"], outcome["reason_code"]) == ("failure", "INSUFFICIENT_BALANCE")
+    assert _postings(events, 1) == [] and _ledger(eng) == 10000.0
+    assert _events(events, "transaction_intent_event", tick=1, intent_id=leg_id) == [], \
+        "the instrument forwards nothing for a Withdraw it rejects"
+
+
+@pytest.mark.asyncio
+async def test_a_fee_on_a_leg_the_instrument_does_not_forward_needs_no_cover(tmp_path):
+    """Decision 97 counts the fees the acceptance takes. A destination that
+    resolves to the product itself forwards nothing, so a fee keyed on its
+    outgoing id is never charged and a `Withdraw` of the whole available
+    balance is accepted."""
+    data = _one_pop(opening_balance=10000.0, loads_per_month=0)
+    _link(data)["withdraws_per_month"] = 30
+    _own_funds(data, 0.0, 0.0)
+    _product(data, *ISSUER)["pipeline_role_bindings"]["entity_roles"]["booked_here"] = {"local": True}
+    intent = _withdraw_intent(data)
+    intent["destinations"].append(dict(intent["destinations"][0], destination_role="booked_here",
+                                       outgoing_intent_id="Withdraw-Booked"))
+    _cardholder_fee(data, WITHDRAW_FEE, "Withdraw-Booked", LEDGER_CUSTOMER, amount_percentage=0.5)
+    eng = _engine_for(_write(tmp_path, data))
+    events = await _run_ticks(eng)
+    outcome = _withdraw_outcome(events, 1)
+    assert (outcome["status"], _amount(outcome["successful_total_amount"])) == ("success", 10000.0)
+    assert _postings(events, 1, trigger_id=WITHDRAW_FEE) == [] and _ledger(eng) == 0.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("second_fee,accepted", [(0.10, True), (0.11, False)])
+async def test_a_withdraw_whose_route_returns_to_the_instrument_is_covered_once(
+        tmp_path, second_fee, accepted):
+    """Decision 97 is one decision for the `Withdraw`. When its synchronous
+    route comes back to the instrument (the rail confirms the payout to the
+    card), the fees of both visits are added before the balance is compared.
+    8,000 from 10,000 with 15% at acceptance and 10% at the confirmation is
+    covered exactly; 15% and 11% is rejected, and the row never goes below
+    zero on an accepted `Withdraw`."""
+    data = _one_pop(opening_balance=10000.0, loads_per_month=0)
+    _link(data)["withdraws_per_month"] = 24
+    _own_funds(data, 0.0, 0.0)
+    leg = dict(_withdraw_intent(data)["destinations"][0])
+    payout_id = leg["outgoing_intent_id"]
+    leg.update({"destination_role": "ctx.instrument", "outgoing_intent_id": "Withdraw-Confirm"})
+    _profile(data, "funding_rail_pipeline")["transaction_intents"].append(
+        {"intent_id": payout_id, "destinations": [leg]})
+    _profile(data, "prepaid_card_pipeline")["transaction_intents"].append(
+        {"intent_id": "Withdraw-Confirm", "destinations": []})
+    _cardholder_fee(data, WITHDRAW_FEE, "Withdraw", LEDGER_CUSTOMER, amount_percentage=0.15)
+    _cardholder_fee(data, "fee_withdraw_confirmation", "Withdraw-Confirm", LEDGER_CUSTOMER,
+                    amount_percentage=second_fee)
+    eng = _engine_for(_write(tmp_path, data))
+    events = await _run_ticks(eng)
+    outcome = _withdraw_outcome(events, 1)
+    if accepted:
+        assert (outcome["status"], _amount(outcome["successful_total_amount"])) == ("success", 8000.0)
+        assert _posted(events, 1, WITHDRAW_FEE) == 1200.0
+        assert _posted(events, 1, "fee_withdraw_confirmation") == 800.0
+        assert _ledger(eng) == 0.0
+        return
+    assert (outcome["status"], outcome["reason_code"]) == ("failure", "INSUFFICIENT_BALANCE")
+    assert _postings(events, 1) == [] and _ledger(eng) == 10000.0
+    assert _events(events, "transaction_intent_event", tick=1, intent_id="Withdraw-Confirm") == []
+
+
+@pytest.mark.asyncio
+async def test_a_withdraw_for_more_than_the_available_balance_is_rejected_whole(tmp_path):
+    """Spec 33 §Issuer-directed roots: the ratio of a `Withdraw` is `0` when
+    the available balance is less than the requested amount (plus its fees,
+    here none). The Pop never asks for more than it has, so the request is
+    put to the issuer directly."""
+    data = _one_pop(opening_balance=10000.0, loads_per_month=0)
+    _own_funds(data, 0.0, 0.0)
+    eng = _engine_for(_write(tmp_path, data))
+    await _run_ticks(eng)
+    vendor, issuer = eng.model.vendors[ISSUER[0]], _issuer(eng)
+    over = vendor._route_issuer_root(POP, issuer, "Withdraw", 1.0, 10000.01)
+    assert (over.successful_total_amount, over.reason_code) == (0.0, "INSUFFICIENT_BALANCE")
+    assert _ledger(eng) == 10000.0
+    exact = vendor._route_issuer_root(POP, issuer, "Withdraw", 1.0, 10000.0)
+    assert (exact.successful_total_amount, exact.reason_code) == (10000.0, "OK")
+    assert _ledger(eng) == 0.0
+
+
+@pytest.mark.asyncio
+async def test_a_withdraw_is_rejected_whole_on_the_ledger_less_open_holds(tmp_path):
+    """The same rule with no fee, where the three stocks differ. The balance
+    a `Withdraw` is compared with is the ledger row less open authorization
+    holds: not the row alone while a hold is open, and not the container
+    row while a cleared amount still waits to leave it."""
+    data = _one_pop(opening_balance=6000.0, loads_per_month=0, daily_active=0.4)
+    _pop(data)["daily_transact_amount"] = 1.0              # authorizes 4,000 in tick 1
+    _own_funds(data, 0.0, 0.0)
+    eng = _engine_for(_write(tmp_path, data))
+    await _run_ticks(eng)
+    vendor, issuer = eng.model.vendors[ISSUER[0]], _issuer(eng)
+    assert (_ledger(eng), issuer.held_for_pop(POP), issuer.available_balance(POP)) == (6000.0, 4000.0, 2000.0)
+    over = vendor._route_issuer_root(POP, issuer, "Withdraw", 1.0, 2000.01)
+    assert (over.successful_total_amount, over.reason_code) == (0.0, "INSUFFICIENT_BALANCE")
+    assert _ledger(eng) == 6000.0
+
+    # Tick 2: the clearing posts while the correspondent is closed, so the
+    # ledger row is 2,000 and the container row still 6,000.
+    eng.model.pops[POP].daily_active = 0.0
+    assert (await eng.submit_command(_cmd("CloseTransacting", BANK))).accepted
+    await _run_ticks(eng)
+    assert (_ledger(eng), _row(eng), issuer.held_for_pop(POP)) == (2000.0, 6000.0, 0.0)
+    over = vendor._route_issuer_root(POP, issuer, "Withdraw", 1.0, 2000.01)
+    assert (over.successful_total_amount, over.reason_code) == (0.0, "INSUFFICIENT_BALANCE")
+    assert _ledger(eng) == 2000.0
+    exact = vendor._route_issuer_root(POP, issuer, "Withdraw", 1.0, 2000.0)
+    assert (exact.successful_total_amount, exact.reason_code) == (2000.0, "OK")
+    assert _ledger(eng) == 0.0
+
+
+AUTHORIZATION_RULE = "Purchase-Authorization-Issuer"
+AUTHORIZATION_FEE = "fee_authorization_cardholder"
+
+
+@pytest.mark.asyncio
+async def test_a_clearing_posts_even_when_it_drives_the_ledger_row_below_zero(tmp_path):
+    """Criteria 32 and 34 (decisions 98, 99). The Pop authorizes its whole
+    balance and the issuer takes a fee from the same `customer_funds` row at
+    authorization. The clearing is not refused for the shortfall: it posts
+    the cleared amount and the row ends below zero. Available balance for a
+    later `Spend` or `Withdraw` is `0`, not the negative row. The snapshot
+    shows the negative row with its holder."""
+    data = _one_pop(opening_balance=3000.0, loads_per_month=0, daily_active=0.4)
+    _pop(data)["daily_transact_amount"] = 1.0              # asks for 4,000 a day
+    _link(data)["withdraws_per_month"] = 15
+    _own_funds(data, 0.0, 0.0)
+    _cardholder_fee(data, AUTHORIZATION_FEE, AUTHORIZATION_RULE, LEDGER_CUSTOMER, amount_percentage=0.01)
+    eng = _engine_for(_write(tmp_path, data))
+    issuer = _issuer(eng)
+
+    events = await _run_ticks(eng)                          # tick 1: all it can use is authorized
+    authorized, fee = _authorized(events, 1), _posted(events, 1, AUTHORIZATION_FEE)
+    fee_postings = len(_postings(events, 1, trigger_id=AUTHORIZATION_FEE))
+    assert fee > 0 and authorized > 3000.0 - fee, "the holds are more than the fee left on the row"
+    assert _ledger(eng) == pytest.approx(3000.0 - fee) and issuer.held_for_pop(POP) == authorized
+    assert issuer.available_balance(POP) == 0.0, "not below zero"
+    assert _outcomes(events, "Withdraw", tick=1) == [], "nothing is available to withdraw"
+
+    events = await _run_ticks(eng)                          # tick 2: the clearings
+    clearings = _postings(events, 2, trigger_id=CLEARING_RULE)
+    assert {(p["source_ledger_ref"], p["destination_ledger_ref"]) for p in clearings} == {
+        (LEDGER_CUSTOMER, LEDGER_SETTLEMENT)}
+    assert sum(_amount(p["amount"]) for p in clearings) == pytest.approx(authorized), "cleared in full"
+    below = 3000.0 - fee - authorized
+    assert below < 0 and _ledger(eng) == pytest.approx(below)
+    assert issuer.held_for_pop(POP) == 0.0 and issuer.available_balance(POP) == 0.0
+    assert eng.model.pops[POP].available_balance(*ISSUER) == 0.0
+    assert _authorized(events, 2) == 0.0 and _outcomes(events, "Withdraw", tick=2) == []
+    assert _row(eng) == pytest.approx(3000.0 - authorized) and _row(eng) >= 0.0, \
+        "the container row is not below zero"
+    row, = [l for l in eng.build_snapshot()["ledgers"]
+            if (l["product_id"], l["ledger_ref"]) == (ISSUER[1], LEDGER_CUSTOMER)]
+    assert (row["holder_id"], _amount(row["net_amount"])) == (POP, pytest.approx(below, abs=0.005))
+    assert row["net_amount"]["amount"].startswith("-")
+    assert row["posting_count"] == len(clearings) + fee_postings
+
+    # A later request is judged on zero, not on the negative row.
+    vendor = eng.model.vendors[ISSUER[0]]
+    late = vendor._route_issuer_root(POP, issuer, "Withdraw", 1.0, 0.01)
+    assert (late.successful_total_amount, late.reason_code) == (0.0, "INSUFFICIENT_BALANCE")
+    assert _ledger(eng) == pytest.approx(below)
+
+
+@pytest.mark.asyncio
+async def test_a_load_after_the_row_went_below_zero_is_sized_on_zero_and_refills_the_row(tmp_path):
+    """Criterion 32 (decision 98; spec 31 Load pass: the gap is the target
+    minus available balance). After a clearing left the row below zero the
+    Pop's next `Load` asks for the target, with nothing added for the
+    negative row. The load credit lands on the negative row, and available
+    balance is the row less open holds, not below zero."""
+    data = _one_pop(opening_balance=3000.0, loads_per_month=0, daily_active=0.4)
+    _pop(data)["daily_transact_amount"] = 1.0
+    _own_funds(data, 0.0, 0.0)
+    _cardholder_fee(data, AUTHORIZATION_FEE, AUTHORIZATION_RULE, LEDGER_CUSTOMER, amount_percentage=0.01)
+    eng = _engine_for(_write(tmp_path, data))
+    issuer, pop = _issuer(eng), eng.model.pops[POP]
+    await _run_ticks(eng, 2)
+    below = _ledger(eng)
+    assert below < 0 and issuer.held_for_pop(POP) == 0.0
+    # From tick 3 the Pop has cash, stops spending and closes the whole gap
+    # to its target in one load.
+    link = pop.products[ISSUER[0]][ISSUER[1]]
+    link.load_target_amount = 0.5
+    link.loads_per_month = 30.0
+    pop.daily_active = 0.0
+    _store(eng).adjust(POP, POP_CASH, 10000.0)
+    events = await _run_ticks(eng)
+    target = link.onboarded_count * link.load_target_amount
+    load, = _outcomes(events, "Load", tick=3)
+    assert _amount(load["successful_total_amount"]) == target, \
+        "the gap is the target less an available balance of zero"
+    assert _posted(events, 3, "sd_load_rail_to_issuer") == target
+    assert _ledger(eng) == pytest.approx(below + target)
+    assert issuer.available_balance(POP) == pytest.approx(max(0.0, below + target))
+    assert issuer.available_balance(POP) < target
+
+
+@pytest.mark.asyncio
+async def test_snapshot_ledgers_have_one_entry_per_row_with_the_opening_amount(tmp_path):
+    """Criterion 34 (decision 99, spec 52 §Snapshot additions). On a card two
+    Pops hold, `ledgers[]` has one `customer_funds` entry per holder, each
+    with `holder_id`, its own path and a `net_amount` that starts at the
+    link's `opening_balance`; a product-wide ledger is one entry with
+    `holder_id` null. The state snapshot event and `build_snapshot` agree."""
+    path = _write(tmp_path, _fixture_data())
+    cfg, _ = load_config(path)
+    opening = {pop.pop_id: float(pop.product_links[0].opening_balance) for pop in cfg.world.pops}
+    assert len(opening) == 2 and all(v > 0 for v in opening.values())
+    eng = SimulationEngine(cfg, config_path=path)
+    eng.state_from_idle()
+
+    def rows(snapshot: dict) -> dict:
+        return {(l["ledger_ref"], l["holder_id"]): l for l in snapshot["ledgers"]
+                if l["product_id"] == ISSUER[1]}
+
+    # Before any tick: the opened rows only, at their opening amounts.
+    before = rows(eng.build_snapshot())
+    assert set(before) == {(LEDGER_CUSTOMER, pop_id) for pop_id in opening}
+    for pop_id, amount in opening.items():
+        row = before[(LEDGER_CUSTOMER, pop_id)]
+        assert (_amount(row["net_amount"]), row["posting_count"]) == (amount, 0)
+        assert pop_id in row["path"] and row["currency"] == "USD"
+        assert set(row) == {"product_id", "ledger_ref", "holder_id", "path", "currency",
+                            "net_amount", "posting_count"}
+
+    events = await _run_ticks(eng, 3)
+    snapshot = eng.build_snapshot()
+    streamed = [e["data"] for e in events if e["event"] == "state_snapshot"][-1]
+    assert streamed["ledgers"] == snapshot["ledgers"]
+    after = rows(snapshot)
+    net, count = Counter(), Counter()
+    for p in _postings(events):
+        if p["product_id"] != ISSUER[1]:
+            continue
+        for side, sign in (("source", -1.0), ("destination", 1.0)):
+            if p[f"{side}_ledger_ref"] == LEDGER_CUSTOMER:
+                holder, = [pop_id for pop_id in opening if pop_id in p[f"{side}_ledger_path"]]
+                net[holder] += sign * _amount(p["amount"])
+                count[holder] += 1
+    assert all(net[pop_id] < 0 for pop_id in opening), "each Pop spent from its row"
+    for pop_id, amount in opening.items():
+        row = after[(LEDGER_CUSTOMER, pop_id)]
+        assert _amount(row["net_amount"]) == pytest.approx(amount + net[pop_id], abs=0.005)
+        assert _amount(row["net_amount"]) == pytest.approx(_ledger(eng, pop_id=pop_id), abs=0.005)
+        assert row["posting_count"] == count[pop_id]
+    settlement = after[(LEDGER_SETTLEMENT, None)]
+    assert _amount(settlement["net_amount"]) == pytest.approx(-sum(net.values()), abs=0.005)
+    assert {holder for ref, holder in after if ref != LEDGER_CUSTOMER} == {None}
+    assert len(snapshot["ledgers"]) == len({(l["product_id"], l["ledger_ref"], l["holder_id"])
+                                            for l in snapshot["ledgers"]})
 
 
 @pytest.mark.asyncio
@@ -557,48 +977,6 @@ async def test_default_world_withdrawals_keep_the_ledger_rows_with_the_container
     assert sum(_amount(p["amount"]) for p in accepted) == pytest.approx(withdrawn, abs=0.01)
     assert sum(ex.ledger_store.balance(c, LEDGER_WITHDRAWN, None) for c in cards) == pytest.approx(
         withdrawn, abs=0.01)
-
-
-@pytest.mark.asyncio
-async def test_of_two_waiting_withdraws_only_the_one_that_fails_for_good_returns(tmp_path):
-    """Criterion 23: the postings to return are kept per `Withdraw`. Two
-    accepted `Withdraw`s of one Pop wait unpaid; the payment of the first
-    fails for good and returns its amount, the second is still retried, keeps
-    its posting and is paid when the correspondent reopens."""
-    data = _one_pop(opening_balance=10000.0, loads_per_month=0)
-    _link(data)["withdraws_per_month"] = 15
-    _own_funds(data, 0.0, 0.0)
-    eng = _engine_for(_write(tmp_path, data))
-    ex = eng._pipeline_executor
-    assert (await eng.submit_command(_cmd("CloseTransacting", BANK))).accepted
-    await _run_ticks(eng, 2)                                # 5,000 then 2,500 accepted, both unpaid
-    eng.model.pops[POP].products[ISSUER[0]][ISSUER[1]].withdraws_per_month = 0.0
-    waiting = {_amount(o["amount"]): o["invoice_id"] for o in eng.build_snapshot()["obligations"]
-               if o.get("settlement_demand_id") == WITHDRAW_DEMAND}
-    assert set(waiting) == {5000.0, 2500.0} and _ledger(eng) == 2500.0
-    run_pass, declared = ex.run_post_adjudication, []
-
-    def failing_pass(tick_id, simulation_date):
-        if not declared:
-            declared.append(ex.payment_failed_for_good(waiting[5000.0]))
-        return run_pass(tick_id, simulation_date)
-
-    ex.run_post_adjudication = failing_pass
-    events = await _run_ticks(eng)                          # tick 3
-    assert [_amount(p["amount"]) for p in _postings(events, 3)] == [5000.0]
-    assert _ledger(eng) == 7500.0 and _ledger(eng, LEDGER_SETTLEMENT, None) == 2500.0
-    assert len(ex._withdraw_postings) == 1, "the second Withdraw can still be returned"
-
-    assert (await eng.submit_command(_cmd("OpenTransacting", BANK, command_id="c2"))).accepted
-    events = await _run_ticks(eng)                          # tick 4: the second is paid
-    paid = [r["invoice_id"] for r in _events(events, "settlement_resolution_event", tick=4)
-            if r["final_status"] == "paid" and r["settlement_demand_id"] == WITHDRAW_DEMAND]
-    assert paid == [waiting[2500.0]]
-    assert _posted(events, 4, WITHDRAW_DEMAND) == 2500.0
-    assert _ledger(eng) == 7500.0 == _row(eng)
-    assert _ledger(eng, LEDGER_WITHDRAWN, None) == 2500.0 and _ledger(eng, LEDGER_SETTLEMENT, None) == 0.0
-    assert _store(eng).balance(POP, POP_CASH) == 2500.0
-    assert ex._withdraw_postings == {}
 
 
 @pytest.mark.asyncio
@@ -1182,6 +1560,49 @@ async def test_non_payment_consequences_are_per_debtor_product(tmp_path):
     assert (await eng.submit_command(_cmd("DisableTx", PROCESSOR, ISSUER[0]))).accepted
     events = await _run_ticks(eng)                          # tick 9
     assert set(_onboard_reasons(events, 9).values()) == {f"SYNC_SUBDEP_FAILED:{DISABLED}"}
+
+
+@pytest.mark.asyncio
+async def test_a_fixed_penalty_is_charged_once_or_again_on_each_recurrence_date():
+    """Decision 104 (spec 33 §Non-payment consequences). A penalty with a
+    fixed amount and `continue_while_unpaid` false is charged once per
+    unpaid episode. With the flag true the same fixed amount is charged
+    again on each recurrence date, although the unpaid aggregate grows; a
+    new episode starts the series again."""
+    from tests import test_non_payment_consequences as npc
+    fixed = {"amount": 40.0, "currency": "USD"}
+
+    once = npc._engine(npc._world([npc._penalty(amount_percentage=None, fixed_amount=fixed)]))
+    events = await npc._run(once, 5)
+    assert [(i["tick_id"], _amount(i["amount"])) for i in npc._penalties(events)] == [(1, 40.0)]
+    npc._fund_alpha(once)
+    events = await npc._run(once)                           # paid: the episode ends
+    assert npc._penalties(events) == [] and once._pipeline_executor._non_payment_episodes == {}
+
+    recurring = npc._engine(npc._world([npc._penalty(
+        amount_percentage=None, fixed_amount=fixed, continue_while_unpaid=True,
+        recurrence_date_policy="next_day_plus_x", recurrence_date_offset_days=1,
+        recurrence_anchor="previous_fire")]))
+    events = await npc._run(recurring, 5)
+    charged = npc._penalties(events)
+    assert [(i["tick_id"], _amount(i["amount"])) for i in charged] == [(1, 40.0), (3, 40.0), (5, 40.0)]
+    assert len({i["invoice_id"] for i in charged}) == 3
+    originating = [o for o in recurring.build_snapshot()["obligations"]
+                   if o.get("fee_id") == npc.FEE and o["debtor_agent_id"] == npc.ALPHA[0]]
+    assert sum(_amount(o["amount"]) for o in originating) == 5 * 250.0, \
+        "the unpaid aggregate grew each tick; the charge did not"
+    npc._fund_alpha(recurring)
+    assert npc._penalties(await npc._run(recurring, 4)) == [], "paid: the recurrence stops"
+
+    # A recurring step with both drivers charges the percentage of the
+    # aggregate at each fire plus the same fixed amount.
+    both = npc._engine(npc._world([npc._penalty(
+        amount_percentage=0.1, fixed_amount=fixed, continue_while_unpaid=True,
+        recurrence_date_policy="next_day_plus_x", recurrence_date_offset_days=1,
+        recurrence_anchor="previous_fire")]))
+    events = await npc._run(both, 5)
+    assert [(i["tick_id"], _amount(i["amount"])) for i in npc._penalties(events)] == [
+        (1, 65.0), (3, 115.0), (5, 165.0)]
 
 
 @pytest.mark.asyncio

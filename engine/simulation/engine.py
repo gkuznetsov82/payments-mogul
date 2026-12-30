@@ -125,8 +125,9 @@ class SimulationEngine:
         # carries `seq`, counted from 1 per world generation; every emitted
         # event except the lifecycle ones is recorded in full in the event
         # history store, which belongs to every world, pipeline or not. The
-        # accumulator keeps the snapshot additions (open obligations, ledger
-        # and movement totals) from the emitted events since tick 0.
+        # accumulator keeps the snapshot additions that come from emitted
+        # events since tick 0 (open obligations, movement totals); the
+        # ledger rows come from the executor's ledger store.
         self._seq: int = 0
         # Spec 52 §Sequence numbers: `last_event_seq` is the `seq` of the last
         # event emitted before a snapshot is built, the snapshot events' own
@@ -1091,17 +1092,22 @@ class SimulationEngine:
                 "movement_net": self._money_payload(movement.net_amount, entry["currency"]),
                 "movement_count": int(movement.movement_count),
             })
-        # Spec 52 §Snapshot additions: ledger totals per (product_id,
-        # ledger_ref) over every posting_entry_event of the world generation,
-        # and the open obligations with their hold state and last settlement.
+        # Spec 52 §Snapshot additions: one entry per ledger row. A ledger
+        # kept per holder is one row per holder; `net_amount` is the row's
+        # opening amount plus the net of its postings, and may be negative.
         ledgers_payload = [{
-            "product_id": total.product_id,
-            "ledger_ref": total.ledger_ref,
-            "path": total.path,
-            "currency": total.currency or self.default_currency,
-            "net_amount": self._money_payload(total.net_amount, total.currency),
-            "posting_count": int(total.posting_count),
-        } for total in self._snapshot_state.ledger_totals()]
+            "product_id": row.product_id,
+            "ledger_ref": row.ledger_ref,
+            "holder_id": row.holder_id,
+            "path": row.path,
+            "currency": row.currency or self.default_currency,
+            # `+ 0.0`: a row that nets to nothing is `0.00`, never `-0.00`.
+            "net_amount": self._money_payload(
+                round_amount(row.balance, self.cfg.simulation.amount_scale_dp,
+                             self.cfg.simulation.amount_rounding_mode) + 0.0, row.currency),
+            "posting_count": int(row.posting_count),
+        } for row in self._pipeline_executor.ledger_store.rows()]
+        # The open obligations with their hold state and last settlement.
         obligations_payload = self._snapshot_state.open_obligations(
             self._pipeline_executor.held_invoice_ids)
         return {

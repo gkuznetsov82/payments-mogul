@@ -25,6 +25,8 @@ from engine.config.models import (
     LOAD_PAYER_ROLE,
     ISSUER_ROOT_INTENT_IDS,
     POP_ROOT_INTENT_IDS,
+    RESERVED_INTENT_IDS,
+    SETTLEMENT_FUNDS_LEDGER_REF,
     SD_LOAD_POP_TO_RAIL,
     SD_LOAD_RAIL_TO_ISSUER,
     SD_WITHDRAW_ISSUER_TO_RAIL,
@@ -38,6 +40,7 @@ from engine.config.models import (
     is_currency_code,
     is_holder_scoped_pattern,
 )
+from engine.pipeline.postings import CUSTOMER_FUNDS_LEDGER_REF
 from engine.pipeline.intents import (
     MESSAGE_KIND_AUTHORIZATION,
     MESSAGE_KIND_CLEARING,
@@ -176,11 +179,17 @@ def load_config_from_string(raw: str) -> tuple[PrototypeConfig, list[ConfigWarni
             )
         )
 
+    # Spec 50 §Static route walk. One walker serves the money-storage checks
+    # on the parties of fees and settlement demands (a side that is a
+    # context reference names its party on a walk) and the channel-directed
+    # set below; a walk is made once and its outcome kept.
+    walker = _RouteWalker(cfg)
+
     # v2 foundations cross-entity validation (spec 40 §regions/§fx).
-    _validate_v2_foundations(cfg, collected)
+    _validate_v2_foundations(cfg, collected, walker)
 
     # ADR-0005 channel-directed spend validation set (spec 50).
-    _validate_channel_directed(cfg, collected)
+    _validate_channel_directed(cfg, collected, walker)
 
     # ADR-0007 non-payment consequences (spec 50), cross-entity part.
     _validate_non_payment(cfg)
@@ -188,7 +197,8 @@ def load_config_from_string(raw: str) -> tuple[PrototypeConfig, list[ConfigWarni
     return cfg, collected
 
 
-def _validate_v2_foundations(cfg: PrototypeConfig, collected: list[ConfigWarning]) -> None:
+def _validate_v2_foundations(cfg: PrototypeConfig, collected: list[ConfigWarning],
+                             walker: "_RouteWalker") -> None:
     """Cross-entity v2 checks for region_id/calendar_id/fx source_refs.
 
     If v2 sections are absent, skip silently. v2 sections present but
@@ -315,7 +325,7 @@ def _validate_v2_foundations(cfg: PrototypeConfig, collected: list[ConfigWarning
                 )
 
     # 6. Pipeline contract validation (spec 40 §pipeline, ADR-0002).
-    _validate_pipeline_contracts(cfg)
+    _validate_pipeline_contracts(cfg, walker)
 
 
 # ---------------------------------------------------------------------------
@@ -401,7 +411,7 @@ def _custodian_role_error(ref: str) -> Optional[str]:
     return None
 
 
-def _validate_pipeline_contracts(cfg: PrototypeConfig) -> None:
+def _validate_pipeline_contracts(cfg: PrototypeConfig, walker: "_RouteWalker") -> None:
     """Cross-entity validation for the pipeline section + per-product bindings."""
     pipeline = cfg.pipeline
     profile_ids: set[str] = set()
@@ -433,6 +443,15 @@ def _validate_pipeline_contracts(cfg: PrototypeConfig) -> None:
             for prof in pipeline.pipeline_profiles
             for i in prof.transaction_intents
         }
+        # The intents a trigger may name. Besides what profiles author, the
+        # ids the run time itself hands to the first product of a route: the
+        # Pop root ids and the channel message ids (the reserved ids of
+        # `E_PIPELINE_INTENT_ID_RESERVED`). A product receives its incoming
+        # intent as a trigger of its stages whether or not its profile
+        # authors a `transaction_intents` entry for it
+        # (`PipelineExecutor._commit_path`); with no entry it is the last
+        # product of the route and still runs its stages.
+        known_intent_ids: set[str] = all_intent_ids | all_outgoing_ids | set(RESERVED_INTENT_IDS)
 
         # Spec 50 §Stage 5 `E_POP_FUNDS_REF_INVALID`: `ctx.pop.own_funds` is
         # retired and may appear nowhere. Checked first: a profile that still
@@ -470,14 +489,12 @@ def _validate_pipeline_contracts(cfg: PrototypeConfig) -> None:
             # of a path_pattern and of nothing else; `load_payer` is the
             # debtor of `sd_load_pop_to_rail` and nothing else, whatever
             # `entity_roles` binds (spec 40 §Context role references).
+            # A context reference in a `custodian_role` is the same code; it
+            # is reported with the money-storage checks, in the place spec 50
+            # §Money storage gives it (`_MoneyStorageChecks`).
             checked = [(ref, where, _narrow_reference_error(ref, where)
                         or (None if ref == CTX_HOLDER_PLACEHOLDER else context_ref_error(ref)))
                        for ref, where in _profile_role_references(prof)]
-            # A `custodian_role` is a bound role: no context reference
-            # stands there. Whether the role names a custodian is judged per
-            # product (`E_CLAIM_SOURCE_INVALID`).
-            checked += [(ref, where, _custodian_role_error(ref))
-                        for ref, where in _profile_claim_role_references(prof)]
             for ref, where, err in checked:
                 if err is not None:
                     raise ConfigValidationError(
@@ -546,17 +563,14 @@ def _validate_pipeline_contracts(cfg: PrototypeConfig) -> None:
                         "pipeline.pipeline_profiles[].ledger_value_container_map[].container_ref",
                     )
 
-            # Fee triggers must reference a defined intent (any profile's
+            # Fee triggers must reference a known intent (any profile's
             # intent_id or outgoing_intent_id; downstream profiles trigger on
-            # routed upstream intents) OR a fee_id earlier in the same sequence.
+            # routed upstream intents; a Pop root id or channel message id)
+            # OR a fee_id earlier in the same sequence.
             for seq in prof.fee_sequences:
                 seen_in_seq: set[str] = set()
                 for fee in seq.fees:
-                    valid_triggers = (
-                        all_intent_ids
-                        | all_outgoing_ids
-                        | seen_in_seq
-                    )
+                    valid_triggers = known_intent_ids | seen_in_seq
                     for tid in fee.trigger_ids:
                         if tid not in valid_triggers:
                             raise ConfigValidationError(
@@ -568,21 +582,18 @@ def _validate_pipeline_contracts(cfg: PrototypeConfig) -> None:
                     seen_in_seq.add(fee.fee_id)
 
             # Settlement-demand triggers (spec 40 §settlement_demand_sequences,
-            # §Stage 5): may reference any intent/outgoing-intent id or any
-            # settlement demand id, of this or another profile.
+            # §Stage 5): may reference any known intent id or any settlement
+            # demand id, of this or another profile. The code is the one
+            # spec 50 §Money storage, **Validation order**, names for a
+            # settlement-demand trigger.
             for seq in prof.settlement_demand_sequences:
                 seen_demand_ids: set[str] = set()
                 for demand in seq.settlement_demands:
-                    valid_triggers = (
-                        all_intent_ids
-                        | all_outgoing_ids
-                        | all_demand_ids
-                        | seen_demand_ids
-                    )
+                    valid_triggers = known_intent_ids | all_demand_ids | seen_demand_ids
                     for tid in demand.trigger_ids:
                         if tid not in valid_triggers:
                             raise ConfigValidationError(
-                                "E_SETTLEMENT_DEMAND_TRIGGER_UNKNOWN",
+                                "E_FEE_TRIGGER_UNKNOWN",
                                 f"Profile '{prof.pipeline_profile_id}' settlement demand "
                                 f"'{demand.settlement_demand_id}' references unknown "
                                 f"trigger '{tid}'",
@@ -590,6 +601,39 @@ def _validate_pipeline_contracts(cfg: PrototypeConfig) -> None:
                                 ".settlement_demands[].trigger_ids",
                             )
                     seen_demand_ids.add(demand.settlement_demand_id)
+
+            # Posting and asset-transfer triggers (spec 40 §posting_rules,
+            # §asset_transfer_rules, ADR-0008 decision 102): a `trigger_id`
+            # is a transaction intent, a fee or a settlement demand that can
+            # run the rule (`PipelineExecutor._run_profile_stages`).
+            #   intent: an authored intent id or outgoing intent id of any
+            #     profile (a downstream profile triggers on a routed
+            #     upstream intent), a Pop root id or a channel message id:
+            #     the same set a fee trigger is matched against above.
+            #   fee: a fee of this profile. A stage run prices the fees of
+            #     its own profile only, so a fee id of another profile, and
+            #     a `penalty_fee_id` (invoiced by the non-payment pass, with
+            #     no stage run), never fire a rule.
+            #   settlement demand: a demand of any profile. The rule runs
+            #     when that demand is `paid`, at the products of its chain.
+            #     The built-in demand of `MAL` absorption has no chain and
+            #     fires nothing.
+            rule_triggers = (
+                known_intent_ids
+                | {f.fee_id for seq in prof.fee_sequences for f in seq.fees}
+                | all_demand_ids
+            )
+            for section, rules in (("posting_rules", prof.posting_rules),
+                                   ("asset_transfer_rules", prof.asset_transfer_rules)):
+                for r in rules:
+                    if r.trigger_id not in rule_triggers:
+                        raise ConfigValidationError(
+                            "E_FEE_TRIGGER_UNKNOWN",
+                            f"Profile '{prof.pipeline_profile_id}' {section} trigger_id "
+                            f"'{r.trigger_id}' matches no transaction intent, outgoing intent, "
+                            "fee of this profile, or settlement demand",
+                            f"pipeline.pipeline_profiles[].{section}[].trigger_id",
+                        )
 
             # Settlement payment policy source_container_ref must exist in the
             # same profile's container construction (spec 40 §settlement_payment_policies)
@@ -610,19 +654,10 @@ def _validate_pipeline_contracts(cfg: PrototypeConfig) -> None:
                     )
                 if policy.source_container_ref in pop_scoped_refs:
                     if prof.pipeline_profile_id in custodian_profile_ids:
-                        # Spec 50 §Money storage: a custodian pays from its
-                        # cash container, which is what its payment policies
-                        # are sourced from.
-                        raise ConfigValidationError(
-                            "E_CUSTODIAN_CASH_MISSING",
-                            f"Profile '{prof.pipeline_profile_id}' of a CustodianProduct: "
-                            f"settlement_payment_policies[{policy.applies_to_category}]."
-                            f"source_container_ref '{policy.source_container_ref}' is context-scoped "
-                            f"(its path has '{{{CTX_HOLDER_PLACEHOLDER}}}'); the cash container of a "
-                            "custodian is not context-scoped",
-                            "pipeline.pipeline_profiles[].settlement_payment_policies[]"
-                            ".source_container_ref",
-                        )
+                        # Spec 50 §Money storage: on a custodian profile this
+                        # is `E_CUSTODIAN_CASH_MISSING`, reported with the
+                        # money-storage checks, in the place of that code.
+                        continue
                     raise ConfigValidationError(
                         "E_CONTEXT_CONTAINER_MISUSE",
                         f"Profile '{prof.pipeline_profile_id}': settlement_payment_policies."
@@ -753,14 +788,9 @@ def _validate_pipeline_contracts(cfg: PrototypeConfig) -> None:
                             ".value_container_balances[].opening_amount",
                         )
 
-    # Spec 50 §Money storage validation set (ADR-0008), then
-    # `E_OPENING_CASH_SHORT`, once the opening balances themselves have been
-    # validated.
-    _validate_money_storage(cfg, profiles_by_id)
-    _validate_opening_cash(cfg, profiles_by_id)
-    # The parties of fees and settlement demands (ADR-0008 decisions 85, 86),
-    # once the claims and policies they are judged against are valid.
-    _validate_invoice_parties(cfg, profiles_by_id)
+    # Spec 50 §Money storage validation set (ADR-0008), in the order that
+    # chapter states (decision 103).
+    _validate_money_storage(cfg, profiles_by_id, walker)
 
 
 def _profile_own_funds_mentions(profile: PipelineProfileConfig) -> list[tuple[str, str]]:
@@ -857,39 +887,92 @@ def _validate_funding_settlement(cfg: PrototypeConfig,
 
 
 def _validate_money_storage(cfg: PrototypeConfig,
-                            profiles_by_id: dict[str, PipelineProfileConfig]) -> None:
-    """Spec 50 §Money storage validation set (ADR-0008): context-scoped
-    containers, custodians and their cash and deposit containers,
-    correspondents, claims and their opening rows, a banked Pop's opening
-    claim, and the rail triggers of `Load-Funding`."""
-    products: dict[tuple[str, str], ProductConfig] = {
-        (v.vendor_id, p.product_id): p for v in cfg.world.vendor_agents for p in v.products}
-    by_product_id: dict[str, list[tuple[str, ProductConfig]]] = {}
-    for (vid, pid), product in products.items():
-        by_product_id.setdefault(pid, []).append((vid, product))
+                            profiles_by_id: dict[str, PipelineProfileConfig],
+                            walker: "_RouteWalker") -> None:
+    """Spec 50 §Money storage validation set (ADR-0008). One code is
+    reported: the first that holds, in the order that chapter states
+    (decision 103)."""
+    checks = _MoneyStorageChecks(cfg, profiles_by_id, walker)
+    for check in _MoneyStorageChecks.ORDER:
+        check(checks)
 
-    def bound(product: ProductConfig, role: str) -> Optional[tuple[str, ProductConfig]]:
+
+class _MoneyStorageChecks:
+    """The money-storage checks of spec 50, one method per place of the
+    order under **Validation order** there. Each method reads the whole
+    world for its own condition and raises on the first case it meets, so a
+    code of an earlier place is reported whatever product, Pop or profile
+    shows a code of a later one. `ORDER`, at the end of the class, is that
+    order; nothing else decides it.
+
+    Every condition of a code the order names is checked here, in that
+    code's place, and nowhere earlier: the model accepts what these checks
+    report (a claim side with both ends or none, a negative opening claim
+    amount, a context reference in a `custodian_role`)."""
+
+    def __init__(self, cfg: PrototypeConfig,
+                 profiles_by_id: dict[str, PipelineProfileConfig],
+                 walker: "_RouteWalker") -> None:
+        self.cfg = cfg
+        self.profiles = profiles_by_id
+        self.walker = walker
+        self.products: dict[tuple[str, str], ProductConfig] = {
+            (v.vendor_id, p.product_id): p for v in cfg.world.vendor_agents for p in v.products}
+        self.by_product_id: dict[str, list[tuple[str, ProductConfig]]] = {}
+        for (vid, pid), product in self.products.items():
+            self.by_product_id.setdefault(pid, []).append((vid, product))
+        # Claims per custodian product: `(holder_id, claim_ref)` is the key
+        # of a claim row (spec 40 §Money storage), whatever role names the
+        # custodian. Filled by `claim_ref_per_custodian`.
+        self.declared: dict[tuple[str, str], set[tuple[str, str]]] = {}
+
+    # ------------------------------------------------------------------ helpers
+
+    def _all_products(self):
+        for vendor in self.cfg.world.vendor_agents:
+            for product in vendor.products:
+                yield vendor, product
+
+    def _custodians(self):
+        """Every custodian product with its profile (None when it binds none)."""
+        for vendor, product in self._all_products():
+            if product.is_custodian:
+                yield vendor, product, self.profiles.get(product.pipeline_profile_id or "")
+
+    def _balance_instruments(self):
+        """Every instrument that has a balance container and a profile."""
+        for vendor, product in self._all_products():
+            if not product.is_instrument or product.balance_container_ref is None:
+                continue
+            profile = self.profiles.get(product.pipeline_profile_id or "")
+            if profile is not None:
+                yield vendor, product, profile
+
+    def _bound(self, product: ProductConfig, role: str) -> Optional[tuple[str, ProductConfig]]:
         """The (vendor_id, product) a bound role of `product` names, if it exists."""
         bindings = product.pipeline_role_bindings
         sel = bindings.entity_roles.get(role) if bindings is not None else None
         if sel is None or not sel.product_id:
             return None
-        owners = by_product_id.get(sel.product_id, [])
+        owners = self.by_product_id.get(sel.product_id, [])
         if sel.agent_id:
             owners = [o for o in owners if o[0] == sel.agent_id]
         return owners[0] if owners else None
 
-    # E_HOLDER_CONTAINER_INVALID: a `{ctx.holder}` container holds one row
-    # per depositor. It is the deposit container of a custodian or the
-    # balance container of an instrument, and nothing else. How many deposit
-    # containers a custodian declares is E_CUSTODIAN_DEPOSIT_CONTAINER_INVALID
-    # below. An instrument that names no balance container has no balance
-    # container, so a holder container of its profile is an error too
-    # (ADR-0008 decision 84); `W_INSTRUMENT_NO_BALANCE_CONTAINER` is left for
-    # the instrument whose profile declares no holder container.
-    for vendor in cfg.world.vendor_agents:
-        for product in vendor.products:
-            profile = profiles_by_id.get(product.pipeline_profile_id or "")
+    # ------------------------------------------------------------------ the checks
+
+    def holder_container(self) -> None:
+        """E_HOLDER_CONTAINER_INVALID: a `{ctx.holder}` container holds one
+        row per depositor. It is the deposit container of a custodian or the
+        balance container of an instrument, and nothing else. How many
+        deposit containers a custodian declares is
+        E_CUSTODIAN_DEPOSIT_CONTAINER_INVALID. An instrument that names no
+        balance container has no balance container, so a holder container of
+        its profile is an error too (ADR-0008 decision 84);
+        `W_INSTRUMENT_NO_BALANCE_CONTAINER` is left for the instrument whose
+        profile declares no holder container."""
+        for vendor, product in self._all_products():
+            profile = self.profiles.get(product.pipeline_profile_id or "")
             if profile is None or product.is_custodian:
                 continue
             for container_ref in profile.holder_scoped_refs():
@@ -908,26 +991,26 @@ def _validate_money_storage(cfg: PrototypeConfig,
                     "pipeline.pipeline_profiles[].value_container_construction[].path_pattern",
                 )
 
-    # E_CUSTODIAN_INVALID: a Pop's custodian and every correspondent exist
-    # and are CustodianProducts.
-    for pop in cfg.world.pops:
-        ref = pop.own_funds.custodian_product
-        if ref is None:
-            continue
-        target = products.get((ref.vendor_id, ref.product_id))
-        if target is None or not target.is_custodian:
-            raise ConfigValidationError(
-                "E_CUSTODIAN_INVALID",
-                f"Pop '{pop.pop_id}' own_funds.custodian_product ({ref.vendor_id}, "
-                f"{ref.product_id}) is not an existing CustodianProduct",
-                "world.pops[].own_funds.custodian_product",
-            )
-    for vendor in cfg.world.vendor_agents:
-        for product in vendor.products:
+    def custodian(self) -> None:
+        """E_CUSTODIAN_INVALID: a Pop's custodian and every correspondent
+        exist and are CustodianProducts."""
+        for pop in self.cfg.world.pops:
+            ref = pop.own_funds.custodian_product
+            if ref is None:
+                continue
+            target = self.products.get((ref.vendor_id, ref.product_id))
+            if target is None or not target.is_custodian:
+                raise ConfigValidationError(
+                    "E_CUSTODIAN_INVALID",
+                    f"Pop '{pop.pop_id}' own_funds.custodian_product ({ref.vendor_id}, "
+                    f"{ref.product_id}) is not an existing CustodianProduct",
+                    "world.pops[].own_funds.custodian_product",
+                )
+        for vendor, product in self._all_products():
             bindings = product.pipeline_role_bindings
             if bindings is None or CORRESPONDENT_ROLE not in bindings.entity_roles:
                 continue
-            target = bound(product, CORRESPONDENT_ROLE)
+            target = self._bound(product, CORRESPONDENT_ROLE)
             if target is None or not target[1].is_custodian:
                 raise ConfigValidationError(
                     "E_CUSTODIAN_INVALID",
@@ -937,14 +1020,10 @@ def _validate_money_storage(cfg: PrototypeConfig,
                     ".correspondent_product",
                 )
 
-    # E_CORRESPONDENT_UNBOUND: an issuer instrument that holds balances binds
-    # a correspondent. Checked before the claims, which are declared at it.
-    for vendor in cfg.world.vendor_agents:
-        for product in vendor.products:
-            if not product.is_instrument or product.balance_container_ref is None:
-                continue
-            if profiles_by_id.get(product.pipeline_profile_id or "") is None:
-                continue
+    def correspondent_unbound(self) -> None:
+        """E_CORRESPONDENT_UNBOUND: an issuer instrument that holds balances
+        binds a correspondent. Before the claims, which are declared at it."""
+        for vendor, product, _profile in self._balance_instruments():
             bindings = product.pipeline_role_bindings
             if bindings is None or CORRESPONDENT_ROLE not in bindings.entity_roles:
                 raise ConfigValidationError(
@@ -956,11 +1035,14 @@ def _validate_money_storage(cfg: PrototypeConfig,
                     ".correspondent_product",
                 )
 
-    # E_PIPELINE_CONTEXT_REF_INVALID, extended (decision 75): `custodian_role`
-    # is a bound role, on a product as in a profile. Reported before the
-    # claim refs are matched, which a context reference never passes.
-    for vendor in cfg.world.vendor_agents:
-        for product in vendor.products:
+    def custodian_role_context_ref(self) -> None:
+        """E_PIPELINE_CONTEXT_REF_INVALID, extended (decision 75):
+        `custodian_role` is a bound role, on a product as in a profile.
+        Before the claim refs are matched, which a context reference never
+        passes. Whether the role names a custodian is
+        E_CLAIM_CUSTODIAN_INVALID on a product and E_CLAIM_SOURCE_INVALID on
+        a claim end."""
+        for vendor, product in self._all_products():
             roles = [(claim.custodian_role, "claims[].custodian_role")
                      for claim in product.claims]
             roles += [(getattr(product, key).custodian_role, f"{key}.custodian_role")
@@ -975,15 +1057,23 @@ def _validate_money_storage(cfg: PrototypeConfig,
                         f"{role_where}: {err}",
                         f"world.vendor_agents[].products[].{role_where}",
                     )
+        for prof in (self.cfg.pipeline.pipeline_profiles if self.cfg.pipeline is not None else ()):
+            for ref, where in _profile_claim_role_references(prof):
+                err = _custodian_role_error(ref)
+                if err is not None:
+                    raise ConfigValidationError(
+                        "E_PIPELINE_CONTEXT_REF_INVALID",
+                        f"Profile '{prof.pipeline_profile_id}' {where}: {err}",
+                        f"pipeline.pipeline_profiles[].{where}",
+                    )
 
-    # E_CLAIM_REF_INVALID, the conditions one product or one Pop shows on its
-    # own, and E_DEPOSIT_OPENING_INVALID. They are reported here and not on
-    # the model, so that E_CORRESPONDENT_UNBOUND above is reported even when
-    # one of them also holds (spec 50 §Money storage, validation order).
-    # Nothing before this point reads a claim, a claim ref or an opening
-    # claim row.
-    for vendor in cfg.world.vendor_agents:
-        for product in vendor.products:
+    def own_claim_refs(self) -> None:
+        """E_CLAIM_REF_INVALID, the conditions one product or one Pop shows
+        on its own. Reported here and not on the model, so that
+        E_CORRESPONDENT_UNBOUND is reported even when one of them also
+        holds. Nothing before this place reads a claim, a claim ref or an
+        opening claim row."""
+        for vendor, product in self._all_products():
             where = f"Vendor '{vendor.vendor_id}' product '{product.product_id}'"
             field = "world.vendor_agents[].products[]"
             seen: set[tuple[str, str]] = set()
@@ -1025,43 +1115,51 @@ def _validate_money_storage(cfg: PrototypeConfig,
                         f"'{value.claim_ref}') matches no entry of its claims[]",
                         f"{field}.{key}",
                     )
-            # Decision 91: the key itself is what is not allowed, an empty
-            # list included; a product that omits it loads.
+        for pop in self.cfg.world.pops:
+            claim_ref = pop.own_funds.claim_ref
+            if not isinstance(claim_ref, str) or not claim_ref.strip():
+                raise ConfigValidationError(
+                    "E_CLAIM_REF_INVALID",
+                    f"Pop '{pop.pop_id}': own_funds.claim_ref must not be empty",
+                    "world.pops[].own_funds.claim_ref",
+                )
+
+    def deposit_opening_key(self) -> None:
+        """E_DEPOSIT_OPENING_INVALID (decision 91): the key itself is what
+        is not allowed on a non-custodian, an empty list included; a product
+        that omits it loads. Then the rows of one custodian on their own:
+        the same `(holder_id, claim_ref)` twice is E_CLAIM_REF_INVALID."""
+        field = "world.vendor_agents[].products[]"
+        for vendor, product in self._all_products():
             if ("deposit_opening_balances" in product.model_fields_set
                     and not product.is_custodian):
                 raise ConfigValidationError(
                     "E_DEPOSIT_OPENING_INVALID",
-                    f"{where} is a '{product.product_class}'; deposit_opening_balances is "
+                    f"Vendor '{vendor.vendor_id}' product '{product.product_id}' is a "
+                    f"'{product.product_class}'; deposit_opening_balances is "
                     f"allowed on a {CUSTODIAN_PRODUCT_CLASS} only, an empty list included",
                     f"{field}.deposit_opening_balances",
                 )
+        for vendor, product in self._all_products():
             opening_keys: set[tuple[str, str]] = set()
             for row in product.deposit_opening_balances:
                 key = (row.holder_id, row.claim_ref)
                 if key in opening_keys:
                     raise ConfigValidationError(
                         "E_CLAIM_REF_INVALID",
-                        f"{where} deposit_opening_balances[] names ({row.holder_id}, "
+                        f"Vendor '{vendor.vendor_id}' product '{product.product_id}' "
+                        f"deposit_opening_balances[] names ({row.holder_id}, "
                         f"{row.claim_ref}) twice",
                         f"{field}.deposit_opening_balances[]",
                     )
                 opening_keys.add(key)
-    for pop in cfg.world.pops:
-        claim_ref = pop.own_funds.claim_ref
-        if not isinstance(claim_ref, str) or not claim_ref.strip():
-            raise ConfigValidationError(
-                "E_CLAIM_REF_INVALID",
-                f"Pop '{pop.pop_id}': own_funds.claim_ref must not be empty",
-                "world.pops[].own_funds.claim_ref",
-            )
 
-    # Claims, per custodian product: `(holder_id, claim_ref)` is the key of a
-    # claim row (spec 40 §Money storage), whatever role names the custodian.
-    declared: dict[tuple[str, str], set[tuple[str, str]]] = {}
-    for vendor in cfg.world.vendor_agents:
-        for product in vendor.products:
+    def claim_custodian(self) -> None:
+        """E_CLAIM_CUSTODIAN_INVALID: the role of every claim of a product
+        resolves to a custodian."""
+        for vendor, product in self._all_products():
             for claim in product.claims:
-                target = bound(product, claim.custodian_role)
+                target = self._bound(product, claim.custodian_role)
                 if target is None or not target[1].is_custodian:
                     raise ConfigValidationError(
                         "E_CLAIM_CUSTODIAN_INVALID",
@@ -1070,7 +1168,15 @@ def _validate_money_storage(cfg: PrototypeConfig,
                         f"not resolve to a {CUSTODIAN_PRODUCT_CLASS}",
                         "world.vendor_agents[].products[].claims[].custodian_role",
                     )
-                rows = declared.setdefault((target[0], target[1].product_id), set())
+
+    def claim_ref_per_custodian(self) -> None:
+        """E_CLAIM_REF_INVALID: `claim_ref` is unique per custodian and
+        holder, whatever roles name the custodian. Also records the claims
+        each custodian holds, for the checks that follow."""
+        for vendor, product in self._all_products():
+            for claim in product.claims:
+                target = self._bound(product, claim.custodian_role)
+                rows = self.declared.setdefault((target[0], target[1].product_id), set())
                 if (product.product_id, claim.claim_ref) in rows:
                     raise ConfigValidationError(
                         "E_CLAIM_REF_INVALID",
@@ -1080,39 +1186,58 @@ def _validate_money_storage(cfg: PrototypeConfig,
                         "world.vendor_agents[].products[].claims[].claim_ref",
                     )
                 rows.add((product.product_id, claim.claim_ref))
-    for pop in cfg.world.pops:
-        ref = pop.own_funds.custodian_product
-        if ref is not None:
-            declared.setdefault((ref.vendor_id, ref.product_id), set()).add(
-                (pop.pop_id, pop.own_funds.claim_ref))
+        for pop in self.cfg.world.pops:
+            ref = pop.own_funds.custodian_product
+            if ref is not None:
+                self.declared.setdefault((ref.vendor_id, ref.product_id), set()).add(
+                    (pop.pop_id, pop.own_funds.claim_ref))
 
-    default_currency = cfg.money.default_currency if cfg.money is not None else None
-    for vendor in cfg.world.vendor_agents:
-        for product in vendor.products:
-            if not product.is_custodian:
-                continue
-            where = f"Vendor '{vendor.vendor_id}' product '{product.product_id}'"
-            profile = profiles_by_id.get(product.pipeline_profile_id or "")
+    def custodian_deposits(self) -> None:
+        """E_CUSTODIAN_DEPOSIT_CONTAINER_INVALID: exactly one context-scoped
+        deposit container per custodian profile."""
+        for vendor, product, profile in self._custodians():
             scoped = profile.holder_scoped_refs() if profile is not None else []
             if len(scoped) != 1:
                 raise ConfigValidationError(
                     "E_CUSTODIAN_DEPOSIT_CONTAINER_INVALID",
-                    f"{where}: a CustodianProduct profile declares exactly one context-scoped "
+                    f"Vendor '{vendor.vendor_id}' product '{product.product_id}': a "
+                    "CustodianProduct profile declares exactly one context-scoped "
                     f"deposit container (path with '{{{CTX_HOLDER_PLACEHOLDER}}}'); found {len(scoped)}",
                     "pipeline.pipeline_profiles[].value_container_construction[]",
                 )
-            # `E_CUSTODIAN_CASH_MISSING`: the profile declares a cash
-            # container, one that is not context-scoped. A payment policy
-            # sourced from a context-scoped container is reported with the
-            # profile's policies.
-            cash_ref = profile.cash_container_ref()
-            if cash_ref is None:
+
+    def custodian_cash(self) -> None:
+        """E_CUSTODIAN_CASH_MISSING: the profile declares a cash container,
+        one that is not context-scoped. A custodian pays from its cash
+        container, which is what its payment policies are sourced from, so
+        a policy sourced from the deposit container is the same error."""
+        for vendor, product, profile in self._custodians():
+            where = f"Vendor '{vendor.vendor_id}' product '{product.product_id}'"
+            scoped = set(profile.holder_scoped_refs())
+            for policy in profile.settlement_payment_policies:
+                if policy.source_container_ref in scoped:
+                    raise ConfigValidationError(
+                        "E_CUSTODIAN_CASH_MISSING",
+                        f"{where}: profile '{profile.pipeline_profile_id}' of a CustodianProduct: "
+                        f"settlement_payment_policies[{policy.applies_to_category}]."
+                        f"source_container_ref '{policy.source_container_ref}' is context-scoped "
+                        f"(its path has '{{{CTX_HOLDER_PLACEHOLDER}}}'); the cash container of a "
+                        "custodian is not context-scoped",
+                        "pipeline.pipeline_profiles[].settlement_payment_policies[]"
+                        ".source_container_ref",
+                    )
+            if profile.cash_container_ref() is None:
                 raise ConfigValidationError(
                     "E_CUSTODIAN_CASH_MISSING",
                     f"{where}: profile '{profile.pipeline_profile_id}' declares no cash "
                     f"container (a container whose path has no '{{{CTX_HOLDER_PLACEHOLDER}}}')",
                     "pipeline.pipeline_profiles[].value_container_construction[]",
                 )
+
+    def load_funding_forwarded(self) -> None:
+        """E_LOAD_FUNDING_UNFORWARDED: a custodian forwards `Load` as
+        `Load-Funding` to the funding rail of the instrument."""
+        for vendor, product, profile in self._custodians():
             forwards = any(
                 intent.intent_id == "Load" and any(
                     d.outgoing_intent_id == LOAD_FUNDING_INTENT_ID
@@ -1122,99 +1247,127 @@ def _validate_money_storage(cfg: PrototypeConfig,
             if not forwards:
                 raise ConfigValidationError(
                     "E_LOAD_FUNDING_UNFORWARDED",
-                    f"{where}: profile '{profile.pipeline_profile_id}' does not forward 'Load' "
+                    f"Vendor '{vendor.vendor_id}' product '{product.product_id}': profile "
+                    f"'{profile.pipeline_profile_id}' does not forward 'Load' "
                     f"as '{LOAD_FUNDING_INTENT_ID}' to 'ctx.instrument.{FUNDING_RAIL_ROLE}'",
                     "pipeline.pipeline_profiles[].transaction_intents[].destinations[]",
                 )
-            holders = declared.get((vendor.vendor_id, product.product_id), set())
+
+    def _opening_rows(self):
+        """Every opening claim row, with a text that names it and the claims
+        declared at its custodian."""
+        for vendor, product, _profile in self._custodians():
+            holders = self.declared.get((vendor.vendor_id, product.product_id), set())
             for row in product.deposit_opening_balances:
-                if (row.holder_id, row.claim_ref) not in holders:
-                    raise ConfigValidationError(
-                        "E_CLAIM_REF_INVALID",
-                        f"{where}: deposit_opening_balances[] names ({row.holder_id}, "
-                        f"{row.claim_ref}), a claim no holder declares at this custodian",
-                        "world.vendor_agents[].products[].deposit_opening_balances[]",
-                    )
-                # E_CLAIM_OPENING_CURRENCY_INVALID (spec 40 §Money storage):
-                # every row carries `currency`, and that currency is
-                # `money.default_currency`. A Pop's row is a row like any
-                # other. A world with no `money` section has no currency a
-                # row could be in (decision 90). Reported before any check of
-                # an opening amount (decision 89).
-                row_where = (f"{where}: deposit_opening_balances[] row ({row.holder_id}, "
-                             f"{row.claim_ref})")
-                if default_currency is None:
-                    problem = ("is authored in a world with no money section; an opening "
-                               "claim row requires money.default_currency")
-                elif row.currency is None:
-                    problem = "omits currency"
-                elif not is_currency_code(row.currency):
-                    problem = f"has currency {row.currency!r}, which is not an ISO 4217 alpha-3 code"
-                elif row.currency != default_currency:
-                    problem = (f"is in '{row.currency}', not money.default_currency "
-                               f"'{default_currency}'")
-                else:
-                    continue
+                yield row, holders, (
+                    f"Vendor '{vendor.vendor_id}' product '{product.product_id}': "
+                    f"deposit_opening_balances[] row ({row.holder_id}, {row.claim_ref})")
+
+    def opening_row_claim(self) -> None:
+        """E_CLAIM_REF_INVALID: an opening row names a claim a holder
+        declares at that custodian."""
+        for row, holders, row_where in self._opening_rows():
+            if (row.holder_id, row.claim_ref) not in holders:
                 raise ConfigValidationError(
-                    "E_CLAIM_OPENING_CURRENCY_INVALID",
-                    f"{row_where} {problem}",
-                    "world.vendor_agents[].products[].deposit_opening_balances[].currency",
+                    "E_CLAIM_REF_INVALID",
+                    f"{row_where} names a claim no holder declares at this custodian",
+                    "world.vendor_agents[].products[].deposit_opening_balances[]",
                 )
 
-    # E_POP_CLAIM_OPENING_INVALID: a banked Pop whose `cash_share` is below 1
-    # opens with a claim, authored as the custodian's row for `(pop_id,
-    # claim_ref)`: the non-cash share of `opening_amount × pop_count`. A
-    # banked Pop whose `cash_share` is 1 opens with no claim, and the
-    # custodian authors no row for it (decision 80).
-    half_unit = 0.5 * 10 ** -cfg.simulation.amount_scale_dp
-    for pop in cfg.world.pops:
-        ref = pop.own_funds.custodian_product
-        if ref is None:
-            continue
-        cash_share = pop.own_funds.effective_cash_share
-        where = (f"Pop '{pop.pop_id}' (cash_share {cash_share:g}) at custodian "
-                 f"({ref.vendor_id}, {ref.product_id})")
-        field = "world.vendor_agents[].products[].deposit_opening_balances[]"
-        custodian = products[(ref.vendor_id, ref.product_id)]
-        row = next((r for r in custodian.deposit_opening_balances
-                    if (r.holder_id, r.claim_ref) == (pop.pop_id, pop.own_funds.claim_ref)), None)
-        if cash_share >= 1.0:
-            if row is not None:
+    def opening_row_currency(self) -> None:
+        """E_CLAIM_OPENING_CURRENCY_INVALID (spec 40 §Money storage): every
+        row carries `currency`, and that currency is
+        `money.default_currency`. A Pop's row is a row like any other. A
+        world with no `money` section has no currency a row could be in
+        (decision 90). Before any check of an opening amount."""
+        default_currency = (self.cfg.money.default_currency
+                            if self.cfg.money is not None else None)
+        for row, _holders, row_where in self._opening_rows():
+            if default_currency is None:
+                problem = ("is authored in a world with no money section; an opening "
+                           "claim row requires money.default_currency")
+            elif row.currency is None:
+                problem = "omits currency"
+            elif not is_currency_code(row.currency):
+                problem = f"has currency {row.currency!r}, which is not an ISO 4217 alpha-3 code"
+            elif row.currency != default_currency:
+                problem = (f"is in '{row.currency}', not money.default_currency "
+                           f"'{default_currency}'")
+            else:
+                continue
+            raise ConfigValidationError(
+                "E_CLAIM_OPENING_CURRENCY_INVALID",
+                f"{row_where} {problem}",
+                "world.vendor_agents[].products[].deposit_opening_balances[].currency",
+            )
+
+    def opening_row_amount(self) -> None:
+        """A negative opening claim amount stays
+        E_OPENING_BALANCE_NEGATIVE_FOR_NON_SINK, reported after the currency
+        of the rows (decision 103)."""
+        for row, _holders, row_where in self._opening_rows():
+            if row.opening_amount < 0:
+                raise ConfigValidationError(
+                    "E_OPENING_BALANCE_NEGATIVE_FOR_NON_SINK",
+                    f"{row_where}: opening_amount must be >= 0, got {row.opening_amount}",
+                    "world.vendor_agents[].products[].deposit_opening_balances[].opening_amount",
+                )
+
+    def pop_claim_opening(self) -> None:
+        """E_POP_CLAIM_OPENING_INVALID: a banked Pop whose `cash_share` is
+        below 1 opens with a claim, authored as the custodian's row for
+        `(pop_id, claim_ref)`: the non-cash share of `opening_amount ×
+        pop_count`. A banked Pop whose `cash_share` is 1 opens with no
+        claim, and the custodian authors no row for it (decision 80)."""
+        cfg = self.cfg
+        half_unit = 0.5 * 10 ** -cfg.simulation.amount_scale_dp
+        for pop in cfg.world.pops:
+            ref = pop.own_funds.custodian_product
+            if ref is None:
+                continue
+            cash_share = pop.own_funds.effective_cash_share
+            where = (f"Pop '{pop.pop_id}' (cash_share {cash_share:g}) at custodian "
+                     f"({ref.vendor_id}, {ref.product_id})")
+            field = "world.vendor_agents[].products[].deposit_opening_balances[]"
+            custodian = self.products[(ref.vendor_id, ref.product_id)]
+            row = next((r for r in custodian.deposit_opening_balances
+                        if (r.holder_id, r.claim_ref) == (pop.pop_id, pop.own_funds.claim_ref)), None)
+            if cash_share >= 1.0:
+                if row is not None:
+                    raise ConfigValidationError(
+                        "E_POP_CLAIM_OPENING_INVALID",
+                        f"{where}: the Pop keeps everything as cash and opens with no claim; the "
+                        f"custodian must author no deposit_opening_balances[] row for "
+                        f"({pop.pop_id}, {pop.own_funds.claim_ref})",
+                        field,
+                    )
+                continue
+            if row is None:
                 raise ConfigValidationError(
                     "E_POP_CLAIM_OPENING_INVALID",
-                    f"{where}: the Pop keeps everything as cash and opens with no claim; the "
-                    f"custodian must author no deposit_opening_balances[] row for "
+                    f"{where}: the custodian has no deposit_opening_balances[] row for "
                     f"({pop.pop_id}, {pop.own_funds.claim_ref})",
                     field,
                 )
-            continue
-        if row is None:
-            raise ConfigValidationError(
-                "E_POP_CLAIM_OPENING_INVALID",
-                f"{where}: the custodian has no deposit_opening_balances[] row for "
-                f"({pop.pop_id}, {pop.own_funds.claim_ref})",
-                field,
-            )
-        expected = (1.0 - cash_share) * float(pop.own_funds.opening_amount) * pop.pop_count
-        # Written so that a NaN amount fails: no comparison with NaN holds.
-        if not (abs(float(row.opening_amount) - expected) <= half_unit + 1e-9):
-            raise ConfigValidationError(
-                "E_POP_CLAIM_OPENING_INVALID",
-                f"{where}: the row ({pop.pop_id}, {pop.own_funds.claim_ref}) opens at "
-                f"{row.opening_amount}; the non-cash share of opening_amount x pop_count "
-                f"is {expected:.{cfg.simulation.amount_scale_dp}f}",
-                f"{field}.opening_amount",
-            )
+            expected = (1.0 - cash_share) * float(pop.own_funds.opening_amount) * pop.pop_count
+            # Written so that a NaN amount fails: no comparison with NaN holds.
+            if not (abs(float(row.opening_amount) - expected) <= half_unit + 1e-9):
+                raise ConfigValidationError(
+                    "E_POP_CLAIM_OPENING_INVALID",
+                    f"{where}: the row ({pop.pop_id}, {pop.own_funds.claim_ref}) opens at "
+                    f"{row.opening_amount}; the non-cash share of opening_amount x pop_count "
+                    f"is {expected:.{cfg.simulation.amount_scale_dp}f}",
+                    f"{field}.opening_amount",
+                )
 
-    # E_CUSTODIAN_CASH_SHORT: a custodian's opening cash covers the sum of its
-    # opening claim rows. Checked once every row has been checked on its own,
-    # so that a Pop's row with a bad amount is reported as that row. Written
-    # so that a NaN on either side fails: no comparison with NaN holds.
-    for vendor in cfg.world.vendor_agents:
-        for product in vendor.products:
-            if not product.is_custodian:
-                continue
-            cash_ref = profiles_by_id[product.pipeline_profile_id].cash_container_ref()
+    def custodian_cash_short(self) -> None:
+        """E_CUSTODIAN_CASH_SHORT: a custodian's opening cash covers the sum
+        of its opening claim rows. After every row has been checked on its
+        own, so that a Pop's row with a bad amount is reported as that row.
+        Written so that a NaN on either side fails: no comparison with NaN
+        holds."""
+        for vendor, product, profile in self._custodians():
+            cash_ref = profile.cash_container_ref()
             bindings = product.pipeline_role_bindings
             opening_cash = sum(
                 float(ob.opening_amount)
@@ -1230,48 +1383,64 @@ def _validate_money_storage(cfg: PrototypeConfig,
                     "world.vendor_agents[].products[].pipeline_role_bindings.value_container_balances[]",
                 )
 
-    # E_LOAD_FUNDING_UNTRIGGERED: a banked Pop's Load reaches the rail as
-    # `Load-Funding`. A rail that can receive it is the funding rail of an
-    # instrument a banked Pop links to and that holds balances; its load
-    # demand, and its load fee when the profile has one, trigger on that
-    # intent. An instrument without a balance container rejects every Load
-    # (`NO_BALANCE_CONTAINER`) before it reaches a rail.
-    for pop in cfg.world.pops:
-        if pop.own_funds.custodian_product is None:
-            continue
-        for link in pop.product_links:
-            instrument = products.get((link.vendor_id, link.product_id))
-            if instrument is None or instrument.balance_container_ref is None:
+    def load_funding_triggered(self) -> None:
+        """E_LOAD_FUNDING_UNTRIGGERED: a banked Pop's Load reaches the rail
+        as `Load-Funding`. A rail that can receive it is the funding rail of
+        an instrument a banked Pop links to and that holds balances; its
+        load demand, and its load fee when the profile has one, trigger on
+        that intent. An instrument without a balance container rejects
+        every Load (`NO_BALANCE_CONTAINER`) before it reaches a rail."""
+        for pop in self.cfg.world.pops:
+            if pop.own_funds.custodian_product is None:
                 continue
-            rail = bound(instrument, FUNDING_RAIL_ROLE)
-            rail_profile = profiles_by_id.get(rail[1].pipeline_profile_id or "") if rail else None
-            if rail_profile is None:
-                continue
-            contracts = [(d.settlement_demand_id, d.trigger_ids, "settlement demand",
-                          "settlement_demand_sequences[].settlement_demands[]")
-                         for seq in rail_profile.settlement_demand_sequences
-                         for d in seq.settlement_demands
-                         if d.settlement_demand_id == SD_LOAD_POP_TO_RAIL]
-            contracts += [(f.fee_id, f.trigger_ids, "fee", "fee_sequences[].fees[]")
-                          for seq in rail_profile.fee_sequences for f in seq.fees
-                          if f.fee_id == FEE_FUNDING_RAIL_LOAD]
-            for contract_id, trigger_ids, kind, contract_field in contracts:
-                if LOAD_FUNDING_INTENT_ID not in trigger_ids:
-                    raise ConfigValidationError(
-                        "E_LOAD_FUNDING_UNTRIGGERED",
-                        f"Vendor '{rail[0]}' product '{rail[1].product_id}' is the funding rail "
-                        f"of ({link.vendor_id}, {link.product_id}), which banked Pop "
-                        f"'{pop.pop_id}' links to: {kind} '{contract_id}' of profile "
-                        f"'{rail_profile.pipeline_profile_id}' does not list "
-                        f"'{LOAD_FUNDING_INTENT_ID}' in its trigger_ids",
-                        f"pipeline.pipeline_profiles[].{contract_field}.trigger_ids",
-                    )
+            for link in pop.product_links:
+                instrument = self.products.get((link.vendor_id, link.product_id))
+                if instrument is None or instrument.balance_container_ref is None:
+                    continue
+                rail = self._bound(instrument, FUNDING_RAIL_ROLE)
+                rail_profile = (self.profiles.get(rail[1].pipeline_profile_id or "")
+                                if rail else None)
+                if rail_profile is None:
+                    continue
+                contracts = [(d.settlement_demand_id, d.trigger_ids, "settlement demand",
+                              "settlement_demand_sequences[].settlement_demands[]")
+                             for seq in rail_profile.settlement_demand_sequences
+                             for d in seq.settlement_demands
+                             if d.settlement_demand_id == SD_LOAD_POP_TO_RAIL]
+                contracts += [(f.fee_id, f.trigger_ids, "fee", "fee_sequences[].fees[]")
+                              for seq in rail_profile.fee_sequences for f in seq.fees
+                              if f.fee_id == FEE_FUNDING_RAIL_LOAD]
+                for contract_id, trigger_ids, kind, contract_field in contracts:
+                    if LOAD_FUNDING_INTENT_ID not in trigger_ids:
+                        raise ConfigValidationError(
+                            "E_LOAD_FUNDING_UNTRIGGERED",
+                            f"Vendor '{rail[0]}' product '{rail[1].product_id}' is the funding rail "
+                            f"of ({link.vendor_id}, {link.product_id}), which banked Pop "
+                            f"'{pop.pop_id}' links to: {kind} '{contract_id}' of profile "
+                            f"'{rail_profile.pipeline_profile_id}' does not list "
+                            f"'{LOAD_FUNDING_INTENT_ID}' in its trigger_ids",
+                            f"pipeline.pipeline_profiles[].{contract_field}.trigger_ids",
+                        )
 
-    # Claim ends of policies and asset-transfer rules, per product that binds
-    # the profile; issuer instruments that hold balances.
-    for vendor in cfg.world.vendor_agents:
-        for product in vendor.products:
-            profile = profiles_by_id.get(product.pipeline_profile_id or "")
+    def claim_sources(self) -> None:
+        """E_CLAIM_SOURCE_INVALID: each side of a payment policy, an
+        asset-transfer rule or a ledger map names a container or a claim,
+        never both and never neither; a claim end names a role the product
+        binds to a custodian and a claim the product declares there."""
+        for prof in (self.cfg.pipeline.pipeline_profiles if self.cfg.pipeline is not None else ()):
+            sided = [("settlement_payment_policies[]", prof.settlement_payment_policies),
+                     ("asset_transfer_rules[]", prof.asset_transfer_rules),
+                     ("ledger_value_container_map[]", prof.ledger_value_container_map)]
+            for section, entries in sided:
+                for entry in entries:
+                    for message in entry.claim_side_errors():
+                        raise ConfigValidationError(
+                            "E_CLAIM_SOURCE_INVALID",
+                            f"Profile '{prof.pipeline_profile_id}': {message}",
+                            f"pipeline.pipeline_profiles[].{section}",
+                        )
+        for vendor, product in self._all_products():
+            profile = self.profiles.get(product.pipeline_profile_id or "")
             if profile is None:
                 continue
             where = f"Vendor '{vendor.vendor_id}' product '{product.product_id}'"
@@ -1287,7 +1456,7 @@ def _validate_money_storage(cfg: PrototypeConfig,
             for end, end_where in ends:
                 if end is None:
                     continue
-                target = bound(product, end.custodian_role)
+                target = self._bound(product, end.custodian_role)
                 if target is None or not target[1].is_custodian:
                     raise ConfigValidationError(
                         "E_CLAIM_SOURCE_INVALID",
@@ -1295,7 +1464,7 @@ def _validate_money_storage(cfg: PrototypeConfig,
                         "resolve to a CustodianProduct",
                         f"pipeline.pipeline_profiles[].{end_where}",
                     )
-                if (product.product_id, end.claim_ref) not in declared.get(
+                if (product.product_id, end.claim_ref) not in self.declared.get(
                         (target[0], target[1].product_id), set()):
                     raise ConfigValidationError(
                         "E_CLAIM_SOURCE_INVALID",
@@ -1303,29 +1472,75 @@ def _validate_money_storage(cfg: PrototypeConfig,
                         f"'{end.claim_ref}' at '{end.custodian_role}'",
                         f"pipeline.pipeline_profiles[].{end_where}",
                     )
-            if not product.is_instrument or product.balance_container_ref is None:
-                continue
+
+    def customer_funds_cash(self) -> None:
+        """E_CUSTOMER_FUNDS_CASH_MISSING: an issuer instrument that holds
+        balances declares its local customer-funds cash container."""
+        for vendor, product, profile in self._balance_instruments():
             if profile.container_pattern(CUSTOMER_FUNDS_CASH_CONTAINER_REF) is None:
                 raise ConfigValidationError(
                     "E_CUSTOMER_FUNDS_CASH_MISSING",
-                    f"{where}: profile '{profile.pipeline_profile_id}' does not declare "
+                    f"Vendor '{vendor.vendor_id}' product '{product.product_id}': profile "
+                    f"'{profile.pipeline_profile_id}' does not declare "
                     f"'{CUSTOMER_FUNDS_CASH_CONTAINER_REF}'",
                     "pipeline.pipeline_profiles[].value_container_construction[]",
                 )
 
+    def customer_funds_ledger(self) -> None:
+        """E_CUSTOMER_FUNDS_LEDGER_INVALID (decision 96): an instrument with
+        a balance container keeps `customer_funds` per holder. Its profile
+        declares that ledger, the ledger's path contains `{ctx.holder}`, and
+        a posting triggered by `sd_load_rail_to_issuer` credits it from
+        `settlement_funds`. Available balance reads that row (spec 33
+        §Available balance), so without any of the three a holder's balance
+        is not kept."""
+        holder = "{" + CTX_HOLDER_PLACEHOLDER + "}"
+        for vendor, product, profile in self._balance_instruments():
+            where = (f"Vendor '{vendor.vendor_id}' product '{product.product_id}' has "
+                     f"balance_container_ref '{product.balance_container_ref}' and its profile "
+                     f"'{profile.pipeline_profile_id}'")
+            # Every declaration under that ref is judged. Nothing rejects a
+            # ref declared twice, and a posting then uses one of the paths:
+            # the ledger is per holder only when each of them is.
+            ledgers = [l for l in profile.ledger_construction
+                       if l.ledger_ref == CUSTOMER_FUNDS_LEDGER_REF]
+            if not ledgers:
+                raise ConfigValidationError(
+                    "E_CUSTOMER_FUNDS_LEDGER_INVALID",
+                    f"{where} declares no '{CUSTOMER_FUNDS_LEDGER_REF}' ledger",
+                    "pipeline.pipeline_profiles[].ledger_construction[]",
+                )
+            for ledger in ledgers:
+                if holder not in ledger.path_pattern:
+                    raise ConfigValidationError(
+                        "E_CUSTOMER_FUNDS_LEDGER_INVALID",
+                        f"{where} declares '{CUSTOMER_FUNDS_LEDGER_REF}' with path "
+                        f"'{ledger.path_pattern}', which does not contain '{holder}': the ledger "
+                        "keeps one row per holder",
+                        "pipeline.pipeline_profiles[].ledger_construction[].path_pattern",
+                    )
+            if not any(rule.trigger_id == SD_LOAD_RAIL_TO_ISSUER
+                       and rule.source_ledger_ref == SETTLEMENT_FUNDS_LEDGER_REF
+                       and rule.destination_ledger_ref == CUSTOMER_FUNDS_LEDGER_REF
+                       for rule in profile.posting_rules):
+                raise ConfigValidationError(
+                    "E_CUSTOMER_FUNDS_LEDGER_INVALID",
+                    f"{where} has no posting rule triggered by '{SD_LOAD_RAIL_TO_ISSUER}' from "
+                    f"'{SETTLEMENT_FUNDS_LEDGER_REF}' to '{CUSTOMER_FUNDS_LEDGER_REF}': a paid "
+                    "load would not reach the holder's ledger row",
+                    "pipeline.pipeline_profiles[].posting_rules[]",
+                )
 
-def _validate_opening_cash(cfg: PrototypeConfig,
-                           profiles_by_id: dict[str, PipelineProfileConfig]) -> None:
-    """Spec 50 §Money storage `E_OPENING_CASH_SHORT`: opening balances on
-    links are settled customer funds; the issuer must already hold that cash
-    in its `customer_funds_cash_container`."""
-    for vendor in cfg.world.vendor_agents:
-        for product in vendor.products:
+    def opening_cash(self) -> None:
+        """E_OPENING_CASH_SHORT: opening balances on links are settled
+        customer funds; the issuer must already hold that cash in its
+        `customer_funds_cash_container`."""
+        for vendor, product in self._all_products():
             if not product.is_instrument or product.balance_container_ref is None:
                 continue
             opening_links = sum(
                 float(link.opening_balance)
-                for pop in cfg.world.pops
+                for pop in self.cfg.world.pops
                 for link in pop.product_links
                 if (link.vendor_id, link.product_id) == (vendor.vendor_id, product.product_id)
             )
@@ -1346,10 +1561,68 @@ def _validate_opening_cash(cfg: PrototypeConfig,
                     "world.vendor_agents[].products[].pipeline_role_bindings.value_container_balances[]",
                 )
 
+    def invoice_parties(self) -> None:
+        """E_INVOICE_PARTY_PRODUCT_MISSING, E_INVOICE_PARTY_PRODUCT_INVALID,
+        E_FEE_PAYER_MISSING, E_CREDITOR_RECEIPT_MISSING, in that order
+        (`_PARTY_CODE_ORDER`), for every fee and settlement demand of every
+        product that binds a profile.
+
+        A side that resolves from the product's own bindings is judged
+        here. A side that is a context reference names a party only for an
+        intent, so it is judged on every walk of the static route walk that
+        triggers the contract (`_RouteWalker.party_errors_of_walks`). The
+        errors of both are gathered before one is reported, so the order of
+        the four codes holds between a side bound on one product and a side
+        resolved on a walk."""
+        parties = self.walker.parties
+        found: list[ConfigValidationError] = []
+        for vendor, product in self._all_products():
+            profile = self.profiles.get(product.pipeline_profile_id or "")
+            if profile is None:
+                continue
+            where = (f"Vendor '{vendor.vendor_id}' product '{product.product_id}' profile "
+                     f"'{profile.pipeline_profile_id}'")
+            found += parties.check_contracts(
+                where, vendor.vendor_id, product,
+                [f for seq in profile.fee_sequences for f in seq.fees],
+                [d for seq in profile.settlement_demand_sequences for d in seq.settlement_demands],
+                RoleResolver(product.pipeline_role_bindings))
+        found += self.walker.party_errors_of_walks()
+        if found:
+            raise _first_party_error(found)
+
+    # Spec 50 §Money storage, **Validation order**. The place of each method
+    # in this tuple is the place of its code in that paragraph.
+    ORDER = (
+        holder_container,              # E_HOLDER_CONTAINER_INVALID
+        custodian,                     # E_CUSTODIAN_INVALID
+        correspondent_unbound,         # E_CORRESPONDENT_UNBOUND
+        custodian_role_context_ref,    # E_PIPELINE_CONTEXT_REF_INVALID in custodian_role
+        own_claim_refs,                # E_CLAIM_REF_INVALID, a product's own claim refs
+        deposit_opening_key,           # E_DEPOSIT_OPENING_INVALID, key on a non-custodian
+        claim_custodian,               # E_CLAIM_CUSTODIAN_INVALID
+        claim_ref_per_custodian,       # E_CLAIM_REF_INVALID, same claim_ref at one custodian
+        custodian_deposits,            # E_CUSTODIAN_DEPOSIT_CONTAINER_INVALID
+        custodian_cash,                # E_CUSTODIAN_CASH_MISSING
+        load_funding_forwarded,        # E_LOAD_FUNDING_UNFORWARDED
+        opening_row_claim,             # E_CLAIM_REF_INVALID, a row no holder declares
+        opening_row_currency,          # E_CLAIM_OPENING_CURRENCY_INVALID
+        opening_row_amount,            # E_OPENING_BALANCE_NEGATIVE_FOR_NON_SINK
+        pop_claim_opening,             # E_POP_CLAIM_OPENING_INVALID
+        custodian_cash_short,          # E_CUSTODIAN_CASH_SHORT
+        load_funding_triggered,        # E_LOAD_FUNDING_UNTRIGGERED
+        claim_sources,                 # E_CLAIM_SOURCE_INVALID
+        customer_funds_cash,           # E_CUSTOMER_FUNDS_CASH_MISSING
+        customer_funds_ledger,         # E_CUSTOMER_FUNDS_LEDGER_INVALID
+        opening_cash,                  # E_OPENING_CASH_SHORT
+        invoice_parties,               # E_INVOICE_PARTY_PRODUCT_MISSING, _INVALID,
+                                       # E_FEE_PAYER_MISSING, E_CREDITOR_RECEIPT_MISSING
+    )
+
 
 # ---------------------------------------------------------------------------
 # Parties of fees and settlement demands (spec 50 §Money storage, ADR-0008
-# decisions 85 and 86)
+# decisions 85, 86, 100 and 101)
 # ---------------------------------------------------------------------------
 
 # Spec 40 §Intent of payer_role: a fee that authors no `payer_role` is paid by
@@ -1359,33 +1632,62 @@ _PENALTY_EVENT_TYPE = "penalty"
 _FEE_CATEGORY = "fee"
 # A side whose party cannot be told outside a walk of the static route walk.
 _NOT_TOLD = object()
+# Spec 50 §Money storage, **Validation order**: the last four codes.
+_PARTY_CODE_ORDER = (
+    "E_INVOICE_PARTY_PRODUCT_MISSING",
+    "E_INVOICE_PARTY_PRODUCT_INVALID",
+    "E_FEE_PAYER_MISSING",
+    "E_CREDITOR_RECEIPT_MISSING",
+)
+
+
+def _first_party_error(found: list[ConfigValidationError]) -> ConfigValidationError:
+    """The error to report among those found: the first code of
+    `_PARTY_CODE_ORDER`, and among errors of one code the first met."""
+    return min(found, key=lambda exc: _PARTY_CODE_ORDER.index(exc.code))
 
 
 class _InvoiceParties:
-    """The two load-time rules on the vendor sides of a fee or a settlement
-    demand, judged for one product that binds the profile and, where a side
-    is a context reference, for one walk of the static route walk.
+    """The load-time rules on the sides of a fee or a settlement demand,
+    judged for one product that binds the profile and, where a side is a
+    context reference, for one walk of the static route walk. Each `check_*`
+    returns every error it finds and raises none: the caller reports the
+    first in the order of spec 50 (`_first_party_error`).
 
-    `E_INVOICE_PARTY_PRODUCT_MISSING` (decision 86): a side that names a
-    vendor owning more than one product names the product too. A side names
-    its product when its role resolves to one: a `product_id` selector,
-    `local` (the product that accrues the item), `ctx.instrument`,
+    A side is the vendor it stands for and the product it names, read as a
+    payment reads them (spec 40 §pipeline_role_bindings, `_party_of_side`).
+    A role names its product when it resolves to one: a `product_id`
+    selector, `local` (the product that accrues the item), `ctx.instrument`,
     `ctx.origin`, `ctx.upstream`. The beneficiary of a fee also names it
-    through `beneficiary_product_role`. A role that names the vendor only is
-    the error. A Pop and `MAL` own no product and are never judged.
+    through `beneficiary_product_role` (decision 100). A Pop and `MAL` own
+    no product and are never judged.
+
+    `E_INVOICE_PARTY_PRODUCT_MISSING` (decision 86): a side that stands for
+    a vendor owning more than one product names the product too.
+
+    `E_INVOICE_PARTY_PRODUCT_INVALID` (decision 101): the product a side
+    names is a product of the vendor the side stands for. A vendor with one
+    product may be named by agent only; once the side names a product, that
+    product is the vendor's, however many it owns. A product id that no
+    vendor owns is a product the side's vendor does not own.
+
+    `E_FEE_PAYER_MISSING` (decision 101): a payable fee names its payer,
+    through `payer_role` or through the product's binding of the role
+    `payer_role`. A non-payable statement may omit it.
 
     `E_CREDITOR_RECEIPT_MISSING` (decision 85): the creditor product of a
     contract has a receipt for the category of the invoice the contract
     issues. The creditor product and its receipt are found as a payment
-    finds them (spec 33 §Money storage): the product the side names when
-    the creditor vendor owns it, else that vendor's only product, else no
-    product; then its `fee_claim_ref` / `settlement_claim_ref`, else an
-    entry of its own profile's `settlement_payment_policies[]` for the
-    category, whose claim or container the payment lands in. A creditor
-    for which no product is found receives nothing, so it has no receipt.
-    A contract that authors a `penalty` step also issues a fee invoice
-    (spec 33 §Non-payment consequences), so its creditor needs a `fee`
-    receipt."""
+    finds them (spec 33 §Money storage): the product the side names, else
+    the vendor's only product; then its `fee_claim_ref` /
+    `settlement_claim_ref`, else an entry of its own profile's
+    `settlement_payment_policies[]` for the category, whose claim or
+    container the payment lands in. A creditor that is no vendor, Pop or
+    `MAL` of the world receives nothing, so it has no receipt. A contract
+    that authors a `penalty` step also issues a fee invoice (spec 33
+    §Non-payment consequences), so its creditor needs a `fee` receipt. A
+    creditor side that already broke one of the two product rules is not
+    asked for a receipt: which product receives is not settled."""
 
     def __init__(self, cfg: PrototypeConfig,
                  profiles_by_id: dict[str, PipelineProfileConfig]) -> None:
@@ -1415,46 +1717,57 @@ class _InvoiceParties:
                 return vendor_id
         return None
 
-    def _vendor_named_alone(self, side) -> Optional[str]:
-        """The vendor a side names without a product, when that vendor owns
-        more than one product."""
-        if side is _NOT_TOLD or side.local or side.product_id or not side.agent_id:
+    def _party_of_side(self, side, own_vendor_id: str,
+                       own_product_id: str) -> tuple[Optional[str], Optional[str]]:
+        """The `(agent, product)` a resolved side names, as the run time
+        reads it (`PipelineExecutor._party_of`): `local` is the product that
+        accrues the item and its vendor; a role that names an agent stands
+        for that agent, with the product it names when it names one; a role
+        that names a product only stands for the vendor that owns it, and
+        for no vendor when none does."""
+        if side.local and not side.agent_id and not side.product_id:
+            return own_vendor_id, own_product_id
+        agent_id = side.agent_id or (self._owner_of(side.product_id) if side.product_id else None)
+        return agent_id, side.product_id
+
+    def _side_error(self, where: str, side: str,
+                    vendor_id: Optional[str], product_id: Optional[str],
+                    hint: str, field: str) -> Optional[ConfigValidationError]:
+        """The product rule a side breaks, if any. `side` is the text that
+        names the side: the contract, the field and the role it authors.
+        `vendor_id` is the vendor the side stands for (None when it names
+        only a product no vendor owns), `product_id` the product it names
+        (None when it names none)."""
+        if vendor_id in self.builtin_parties:
             return None
-        return self._if_many_products(side.agent_id)
-
-    def _if_many_products(self, vendor_id: Optional[str]) -> Optional[str]:
-        if not vendor_id or vendor_id in self.builtin_parties:
+        owned = self.products_of.get(vendor_id) if vendor_id else None
+        if product_id is None:
+            if owned is not None and len(owned) > 1:
+                return ConfigValidationError(
+                    "E_INVOICE_PARTY_PRODUCT_MISSING",
+                    f"{where}: {side} names vendor '{vendor_id}', which owns "
+                    f"{len(owned)} products, and does not name the product; {hint}",
+                    f"pipeline.pipeline_profiles[].{field}",
+                )
             return None
-        return vendor_id if len(self.products_of.get(vendor_id, ())) > 1 else None
-
-    def _vendor_of_side(self, side, own_vendor_id: str) -> Optional[str]:
-        """The vendor a resolved side stands for: the agent it names, else
-        the owner of the product it names (spec 40 §pipeline_role_bindings),
-        else, for `local`, the vendor of the product that binds the role."""
-        if side.agent_id:
-            return side.agent_id
-        if side.product_id:
-            return self._owner_of(side.product_id)
-        return own_vendor_id if side.local else None
-
-    @staticmethod
-    def _product_of_side(side, own_product_id: str) -> Optional[str]:
-        """The product a resolved side names (spec 40
-        §pipeline_role_bindings): the product of a `product_id` selector or
-        of a context reference, and for `local` the product that accrues the
-        item. None for a role that names an agent only."""
-        if side.product_id:
-            return side.product_id
-        return own_product_id if side.local else None
-
-    def _party_missing(self, where: str, role_field: str, role: str, vendor_id: str,
-                       hint: str, field: str) -> ConfigValidationError:
-        return ConfigValidationError(
-            "E_INVOICE_PARTY_PRODUCT_MISSING",
-            f"{where}: {role_field} '{role}' names vendor '{vendor_id}', which owns "
-            f"{len(self.products_of[vendor_id])} products, and does not name the product; {hint}",
-            f"pipeline.pipeline_profiles[].{field}",
-        )
+        if vendor_id is None:
+            return ConfigValidationError(
+                "E_INVOICE_PARTY_PRODUCT_INVALID",
+                f"{where}: {side} names product '{product_id}', which no "
+                "vendor of this world owns",
+                f"pipeline.pipeline_profiles[].{field}",
+            )
+        if owned is not None and product_id not in owned:
+            return ConfigValidationError(
+                "E_INVOICE_PARTY_PRODUCT_INVALID",
+                f"{where}: {side} names vendor '{vendor_id}' with product "
+                f"'{product_id}', which that vendor does not own (it owns {sorted(owned)})",
+                f"pipeline.pipeline_profiles[].{field}",
+            )
+        # `owned is None`: the agent is no vendor of this world. No vendor is
+        # named, so neither product rule applies; a creditor of that kind
+        # has no receipt.
+        return None
 
     # ------------------------------------------------------------------ receipts
 
@@ -1486,42 +1799,28 @@ class _InvoiceParties:
                 return True
         return False
 
-    def _creditor_product(self, vendor_id: str,
-                          named_product_id: Optional[str]) -> Optional[ProductConfig]:
-        """The product of `vendor_id` a payment to that creditor is received
-        by (spec 33 §Money storage): the product the invoice names when the
-        vendor owns it, else the vendor's one product (decision 86). None
-        when the vendor owns no such product and not exactly one: nothing
-        receives."""
-        owned = self.products_of.get(vendor_id) or {}
-        if named_product_id in owned:
-            return owned[named_product_id]
-        if len(owned) == 1:
-            return next(iter(owned.values()))
-        return None
-
-    def _check_receipt(self, where: str, contract: str, creditor_id: Optional[str],
+    def _receipt_error(self, where: str, contract: str, creditor_id: Optional[str],
                        named_product_id: Optional[str], categories: list[str],
-                       field: str) -> None:
+                       field: str) -> Optional[ConfigValidationError]:
         """`creditor_id` and `named_product_id` are the creditor agent and
-        product the invoice of `contract` carries. A Pop and `MAL` receive
-        on their built-in stocks and are not judged."""
+        product the invoice of `contract` carries, already judged by the
+        product rules. A Pop and `MAL` receive on their built-in stocks and
+        are not judged. The receiving product is the one the invoice names,
+        else the vendor's one product (decision 86)."""
         if not creditor_id or creditor_id in self.builtin_parties:
-            return
-        product = self._creditor_product(creditor_id, named_product_id)
+            return None
+        owned = self.products_of.get(creditor_id)
+        product = None
+        if owned is not None:
+            product = owned.get(named_product_id) if named_product_id else None
+            if product is None and len(owned) == 1:
+                product = next(iter(owned.values()))
         if product is None:
-            owned = self.products_of.get(creditor_id)
-            named = f" product '{named_product_id}'" if named_product_id else ""
-            if owned is None:
-                why = f"'{creditor_id}' is no vendor, Pop or MAL of this world"
-            elif named_product_id:
-                why = (f"vendor '{creditor_id}' owns {len(owned)} products and "
-                       f"'{named_product_id}' is not one of them")
-            else:
-                why = f"vendor '{creditor_id}' owns {len(owned)} products and none is named"
-            raise ConfigValidationError(
+            why = (f"'{creditor_id}' is no vendor, Pop or MAL of this world" if owned is None
+                   else f"vendor '{creditor_id}' owns {len(owned)} products")
+            return ConfigValidationError(
                 "E_CREDITOR_RECEIPT_MISSING",
-                f"{where}: {contract} names creditor '{creditor_id}'{named}; {why}, "
+                f"{where}: {contract} names creditor '{creditor_id}'; {why}, "
                 f"so no product receives a '{categories[0]}' payment for it",
                 f"pipeline.pipeline_profiles[].{field}",
             )
@@ -1529,7 +1828,7 @@ class _InvoiceParties:
             if self.has_receipt(product, category):
                 continue
             claim_key = "fee_claim_ref" if category == _FEE_CATEGORY else "settlement_claim_ref"
-            raise ConfigValidationError(
+            return ConfigValidationError(
                 "E_CREDITOR_RECEIPT_MISSING",
                 f"{where}: {contract} is issued by vendor '{creditor_id}' product "
                 f"'{product.product_id}', which has no receipt for a '{category}' payment: "
@@ -1537,102 +1836,105 @@ class _InvoiceParties:
                 f"profile for '{category}'",
                 f"pipeline.pipeline_profiles[].{field}",
             )
+        return None
 
     # ------------------------------------------------------------------ contracts
 
     def check_fee(self, where: str, vendor_id: str, product: ProductConfig, fee,
-                  resolver: RoleResolver) -> None:
+                  resolver: RoleResolver) -> list[ConfigValidationError]:
         field = "fee_sequences[].fees[]"
+        contract = f"fee '{fee.fee_id}'"
+        found: list[Optional[ConfigValidationError]] = []
+
         beneficiary = self._resolve(resolver, fee.beneficiary_role)
         product_side = (self._resolve(resolver, fee.beneficiary_product_role)
                         if fee.beneficiary_product_role else None)
         # The side is told here when the role is, and the product role too
         # when the fee authors one.
-        told = beneficiary is not _NOT_TOLD and product_side is not _NOT_TOLD
-        if told:
+        if beneficiary is not _NOT_TOLD and product_side is not _NOT_TOLD:
             # The beneficiary of a fee is the vendor `beneficiary_role` names,
             # else the vendor of the product that accrues it. Its product is
             # the one `beneficiary_product_role` names, else the one
-            # `beneficiary_role` itself names, else the accruing product
-            # (spec 40 §Intent of `beneficiary_product_role`).
-            beneficiary_vendor = self._vendor_of_side(beneficiary, vendor_id) or vendor_id
-            named = ((self._product_of_side(product_side, product.product_id)
-                      if product_side is not None else None)
-                     or self._product_of_side(beneficiary, product.product_id))
-            alone = None if named else self._if_many_products(beneficiary_vendor)
-            if alone is not None:
-                raise self._party_missing(
-                    where, f"fee '{fee.fee_id}' beneficiary_role", fee.beneficiary_role, alone,
-                    "author beneficiary_product_role, or bind the role to the product "
-                    "that receives", f"{field}.beneficiary_product_role")
+            # `beneficiary_role` itself names (spec 40 §Intent of
+            # `beneficiary_product_role`).
+            named_vendor, named_by_role = self._party_of_side(
+                beneficiary, vendor_id, product.product_id)
+            beneficiary_vendor = named_vendor or vendor_id
+            named = ((self._party_of_side(product_side, vendor_id, product.product_id)[1]
+                      if product_side is not None else None) or named_by_role)
+            side = f"{contract} beneficiary_role '{fee.beneficiary_role}'"
+            if fee.beneficiary_product_role:
+                side += f" with beneficiary_product_role '{fee.beneficiary_product_role}'"
+            side_error = self._side_error(
+                where, side, beneficiary_vendor, named,
+                "author beneficiary_product_role, or bind the role to the product "
+                "that receives", f"{field}.beneficiary_product_role")
+            found.append(side_error)
+            if side_error is None:
+                found.append(self._receipt_error(where, contract, beneficiary_vendor, named,
+                                                 [_FEE_CATEGORY], field))
+
         payer_role = fee.payer_role or _IMPLIED_PAYER_ROLE
-        alone = self._vendor_named_alone(self._resolve(resolver, payer_role))
-        if alone is not None:
-            raise self._party_missing(
-                where, f"fee '{fee.fee_id}' payer_role", payer_role, alone,
-                "bind the role to the product that pays", f"{field}.payer_role")
-        if told:
-            self._check_receipt(where, f"fee '{fee.fee_id}'", beneficiary_vendor,
-                                named or product.product_id, [_FEE_CATEGORY], field)
+        payer = self._resolve(resolver, payer_role)
+        if payer is not _NOT_TOLD:
+            found.append(self._side_error(
+                where, f"{contract} payer_role '{payer_role}'",
+                *self._party_of_side(payer, vendor_id, product.product_id),
+                "bind the role to the product that pays", f"{field}.payer_role"))
+        if (fee.is_payable and not fee.payer_role
+                and _IMPLIED_PAYER_ROLE not in resolver.bindings.entity_roles):
+            found.append(ConfigValidationError(
+                "E_FEE_PAYER_MISSING",
+                f"{where}: {contract} is payable and has no payer: it authors no payer_role "
+                f"and the product binds no role '{_IMPLIED_PAYER_ROLE}'",
+                f"pipeline.pipeline_profiles[].{field}.payer_role",
+            ))
+        return [exc for exc in found if exc is not None]
 
     def check_demand(self, where: str, vendor_id: str, product: ProductConfig, demand,
-                     resolver: RoleResolver) -> None:
+                     resolver: RoleResolver) -> list[ConfigValidationError]:
         field = "settlement_demand_sequences[].settlement_demands[]"
         contract = f"settlement demand '{demand.settlement_demand_id}'"
+        found: list[Optional[ConfigValidationError]] = []
+
         creditor = self._resolve(resolver, demand.creditor_role)
+        if creditor is not _NOT_TOLD:
+            creditor_vendor, creditor_product = self._party_of_side(
+                creditor, vendor_id, product.product_id)
+            side_error = self._side_error(
+                where, f"{contract} creditor_role '{demand.creditor_role}'",
+                creditor_vendor, creditor_product,
+                "bind the role to the product that settles", f"{field}.creditor_role")
+            found.append(side_error)
+            if side_error is None:
+                # A contract with a `penalty` step also issues a fee invoice,
+                # from the same creditor product (spec 33 §Non-payment
+                # consequences).
+                categories = [demand.invoice_category]
+                if any(step.event_type == _PENALTY_EVENT_TYPE
+                       for step in demand.non_payment_sequence or []):
+                    categories.append(_FEE_CATEGORY)
+                found.append(self._receipt_error(where, contract, creditor_vendor,
+                                                 creditor_product, categories, field))
+
         debtor = self._resolve(resolver, demand.debtor_role,
                                allow_load_payer=demand.settlement_demand_id == SD_LOAD_POP_TO_RAIL)
-        for side, role_field, role in ((creditor, "creditor_role", demand.creditor_role),
-                                       (debtor, "debtor_role", demand.debtor_role)):
-            alone = self._vendor_named_alone(side)
-            if alone is not None:
-                raise self._party_missing(
-                    where, f"{contract} {role_field}", role, alone,
-                    "bind the role to the product that settles", f"{field}.{role_field}")
-        if creditor is _NOT_TOLD:
-            return
-        # A contract with a `penalty` step also issues a fee invoice, from
-        # the same creditor product (spec 33 §Non-payment consequences).
-        categories = [demand.invoice_category]
-        if any(step.event_type == _PENALTY_EVENT_TYPE
-               for step in demand.non_payment_sequence or []):
-            categories.append(_FEE_CATEGORY)
-        # The creditor of a demand is the vendor its role names, else the
-        # vendor of the product that accrues it; its product is the one the
-        # role names.
-        self._check_receipt(
-            where, contract, self._vendor_of_side(creditor, vendor_id) or vendor_id,
-            self._product_of_side(creditor, product.product_id), categories, field)
+        if debtor is not _NOT_TOLD:
+            found.append(self._side_error(
+                where, f"{contract} debtor_role '{demand.debtor_role}'",
+                *self._party_of_side(debtor, vendor_id, product.product_id),
+                "bind the role to the product that settles", f"{field}.debtor_role"))
+        return [exc for exc in found if exc is not None]
 
     def check_contracts(self, where: str, vendor_id: str, product: ProductConfig,
-                        fees: list, demands: list, resolver: RoleResolver) -> None:
+                        fees: list, demands: list,
+                        resolver: RoleResolver) -> list[ConfigValidationError]:
+        found: list[ConfigValidationError] = []
         for fee in fees:
-            self.check_fee(where, vendor_id, product, fee, resolver)
+            found += self.check_fee(where, vendor_id, product, fee, resolver)
         for demand in demands:
-            self.check_demand(where, vendor_id, product, demand, resolver)
-
-
-def _validate_invoice_parties(cfg: PrototypeConfig,
-                              profiles_by_id: dict[str, PipelineProfileConfig]) -> None:
-    """Spec 50 §Money storage `E_INVOICE_PARTY_PRODUCT_MISSING` and
-    `E_CREDITOR_RECEIPT_MISSING`, for every product that binds a profile and
-    every fee and settlement demand of that profile whose sides resolve from
-    the product's own bindings. A side that is a context reference names a
-    party only for an intent; the static route walk judges it
-    (`_RouteWalker._check_rules`)."""
-    parties = _InvoiceParties(cfg, profiles_by_id)
-    for vendor in cfg.world.vendor_agents:
-        for product in vendor.products:
-            profile = profiles_by_id.get(product.pipeline_profile_id or "")
-            if profile is None:
-                continue
-            where = (f"Vendor '{vendor.vendor_id}' product '{product.product_id}' profile "
-                     f"'{profile.pipeline_profile_id}'")
-            parties.check_contracts(
-                where, vendor.vendor_id, product,
-                [f for seq in profile.fee_sequences for f in seq.fees],
-                [d for seq in profile.settlement_demand_sequences for d in seq.settlement_demands],
-                RoleResolver(product.pipeline_role_bindings))
+            found += self.check_demand(where, vendor_id, product, demand, resolver)
+        return found
 
 
 # ---------------------------------------------------------------------------
@@ -1640,14 +1942,11 @@ def _validate_invoice_parties(cfg: PrototypeConfig,
 # ---------------------------------------------------------------------------
 
 
-def _validate_channel_directed(cfg: PrototypeConfig, collected: list[ConfigWarning]) -> None:
+def _validate_channel_directed(cfg: PrototypeConfig, collected: list[ConfigWarning],
+                               walker: "_RouteWalker") -> None:
     """Spec 50 §Channel-directed spend validation set: channel links, context
     references and the static route walk. Required for every config."""
-    products: dict[tuple[str, str], tuple[VendorAgentConfig, ProductConfig]] = {
-        (v.vendor_id, p.product_id): (v, p)
-        for v in cfg.world.vendor_agents
-        for p in v.products
-    }
+    products = walker.products
 
     # Channel links: targets exist and are channels.
     for pop in cfg.world.pops:
@@ -1668,8 +1967,6 @@ def _validate_channel_directed(cfg: PrototypeConfig, collected: list[ConfigWarni
                     "not a SinkChannelProduct",
                     "world.pops[].channel_links[].product_id",
                 )
-
-    walker = _RouteWalker(cfg, products)
 
     # Spec 50 §Stage 3: instruments, balances and funding behavior.
     profiles = ({p.pipeline_profile_id: p for p in cfg.pipeline.pipeline_profiles}
@@ -1726,21 +2023,9 @@ def _validate_channel_directed(cfg: PrototypeConfig, collected: list[ConfigWarni
                 # Withdraw are walked from the instrument; Load from the
                 # Pop's custodian, or from the instrument's funding rail.
                 for root_id in ISSUER_ROOT_INTENT_IDS:
-                    start = key
-                    if root_id == "Load":
-                        custodian = pop.own_funds.custodian_product
-                        if custodian is not None:
-                            # Spec 50 §Money storage: a banked Pop's Load walk
-                            # starts at its custodian.
-                            start = (custodian.vendor_id, custodian.product_id)
-                            if start not in products:
-                                continue
-                        else:
-                            rail_pid = instrument.bound_product_id(FUNDING_RAIL_ROLE)
-                            owners = [k for k in products if k[1] == rail_pid] if rail_pid else []
-                            if len(owners) != 1:
-                                continue
-                            start = owners[0]
+                    start = _issuer_root_start(pop, key, root_id, products)
+                    if start is None:
+                        continue
                     walker.walk(
                         pop_id=pop.pop_id,
                         channel=start,
@@ -1771,12 +2056,7 @@ def _validate_channel_directed(cfg: PrototypeConfig, collected: list[ConfigWarni
             continue
         for clink in known_channels:
             channel_vendor, channel = products[(clink.vendor_id, clink.product_id)]
-            accepted = set(channel.accepted_instrument_classes or ())
-            eligible = [
-                il for il in pop.product_links
-                if (il.vendor_id, il.product_id) in products
-                and products[(il.vendor_id, il.product_id)][1].product_class in accepted
-            ]
+            eligible = _eligible_instrument_links(pop, channel, products)
             if not eligible:
                 collected.append(ConfigWarning(
                     "W_CHANNEL_NO_ELIGIBLE_INSTRUMENT",
@@ -1819,6 +2099,65 @@ def _validate_channel_directed(cfg: PrototypeConfig, collected: list[ConfigWarni
                             ))
 
 
+def _issuer_root_start(pop, instrument_key: tuple[str, str], root_id: str,
+                       products: dict) -> Optional[tuple[str, str]]:
+    """Spec 50 §Stage 3 / §Stage 5 / §Money storage: the product the static
+    walk of an issuer-directed root starts at. `Onboard` and `Withdraw` start
+    at the instrument; `Load` at the Pop's custodian when it binds one, else
+    at the instrument's funding rail. None when that product does not exist
+    (another check reports it)."""
+    if root_id != "Load":
+        return instrument_key
+    custodian = pop.own_funds.custodian_product
+    if custodian is not None:
+        start = (custodian.vendor_id, custodian.product_id)
+        return start if start in products else None
+    rail_pid = products[instrument_key][1].bound_product_id(FUNDING_RAIL_ROLE)
+    owners = [k for k in products if k[1] == rail_pid] if rail_pid else []
+    return owners[0] if len(owners) == 1 else None
+
+
+def _eligible_instrument_links(pop, channel: ProductConfig, products: dict) -> list:
+    """The instrument links of a Pop a channel accepts (spec 50 §Channel
+    links): the links whose product is of a class the channel lists."""
+    accepted = set(channel.accepted_instrument_classes or ())
+    return [il for il in pop.product_links
+            if (il.vendor_id, il.product_id) in products
+            and products[(il.vendor_id, il.product_id)][1].product_class in accepted]
+
+
+def _planned_walks(cfg: PrototypeConfig, products: dict):
+    """Every walk of the static route walk (spec 50 §Static route walk), as
+    the keyword arguments of `_RouteWalker.walk`, in the order
+    `_validate_channel_directed` makes them: per Pop the issuer-directed
+    roots of every known instrument link, then per Pop the channel messages
+    of every known channel link and eligible instrument. A link whose target
+    does not exist or is not a channel plans no walk; the check of that link
+    reports it."""
+    for pop in cfg.world.pops:
+        for link in pop.product_links:
+            key = (link.vendor_id, link.product_id)
+            if key not in products or not link.known:
+                continue
+            for root_id in ISSUER_ROOT_INTENT_IDS:
+                start = _issuer_root_start(pop, key, root_id, products)
+                if start is not None:
+                    yield dict(pop_id=pop.pop_id, channel=start, instrument=key, root_id=root_id)
+    for pop in cfg.world.pops:
+        for clink in pop.channel_links:
+            entry = products.get((clink.vendor_id, clink.product_id))
+            if not clink.known or entry is None or entry[1].product_class != "SinkChannelProduct":
+                continue
+            channel_vendor, channel = entry
+            for il in _eligible_instrument_links(pop, channel, products):
+                for root_id in POP_ROOT_INTENT_IDS:
+                    for message_id, message_kind in _channel_messages(channel, root_id):
+                        yield dict(pop_id=pop.pop_id,
+                                   channel=(channel_vendor.vendor_id, channel.product_id),
+                                   instrument=(il.vendor_id, il.product_id), root_id=root_id,
+                                   message_id=message_id, message_kind=message_kind)
+
+
 def _channel_messages(channel: ProductConfig, root_id: str) -> list[tuple[str, str]]:
     """Spec 33 §Channel messages: the `(message id, message kind)` pairs a
     channel produces for a root under its `message_pattern`."""
@@ -1836,12 +2175,23 @@ class _RouteWalker:
     async) to any depth, and at each visited product resolve every role and
     context reference that the incoming or outgoing intent ids of this walk
     can trigger. Detects cycles over (product, incoming intent id).
+
+    A walk is made once: `walk` keeps its outcome, the answer or the error
+    it ended on, and gives it again when the same walk is asked for. The
+    money-storage checks make every planned walk first, to gather what the
+    walks say about the parties of fees and settlement demands
+    (`party_errors_of_walks`); the channel-directed set then reads the same
+    walks in its own place, where every other error of a walk is reported.
     """
 
-    def __init__(self, cfg: PrototypeConfig,
-                 products: dict[tuple[str, str], tuple[VendorAgentConfig, ProductConfig]]) -> None:
+    def __init__(self, cfg: PrototypeConfig) -> None:
         self.cfg = cfg
-        self.products = products
+        self.products: dict[tuple[str, str], tuple[VendorAgentConfig, ProductConfig]] = {
+            (v.vendor_id, p.product_id): (v, p)
+            for v in cfg.world.vendor_agents
+            for p in v.products
+        }
+        products = self.products
         self.profiles: dict[str, PipelineProfileConfig] = (
             {p.pipeline_profile_id: p for p in cfg.pipeline.pipeline_profiles}
             if cfg.pipeline is not None else {}
@@ -1854,6 +2204,12 @@ class _RouteWalker:
         # Spec 50 §Money storage: the sides of a fee or a settlement demand
         # that are context references name their party on a walk.
         self.parties = _InvoiceParties(cfg, self.profiles)
+        # Outcome per walk: whether it reached the instrument, or the error
+        # it ended on.
+        self._outcomes: dict[tuple, object] = {}
+        # While the planned walks are made for the money-storage checks: the
+        # party errors met. None otherwise, and a party error is raised.
+        self._gathering: Optional[list[ConfigValidationError]] = None
 
     def _bindings_lookup(self, vendor_id: str, product_id: str) -> Optional[PipelineRoleBindings]:
         entry = self.products.get((vendor_id, product_id))
@@ -1865,6 +2221,44 @@ class _RouteWalker:
         """Return True when the walk reaches the instrument product. The walk
         starts at the channel with `message_id` (spec 50 §Stage 2; the root id
         itself when omitted) as the incoming intent."""
+        key = (pop_id, channel, instrument, root_id, message_id, message_kind)
+        if key not in self._outcomes:
+            try:
+                self._outcomes[key] = self._walk(pop_id, channel, instrument, root_id,
+                                                 message_id, message_kind)
+            except ConfigValidationError as exc:
+                self._outcomes[key] = exc
+        outcome = self._outcomes[key]
+        if isinstance(outcome, ConfigValidationError):
+            raise outcome
+        return bool(outcome)
+
+    def party_errors_of_walks(self) -> list[ConfigValidationError]:
+        """Spec 50 §Money storage: every error the planned walks find on the
+        parties of fees and settlement demands, in walk order. A walk that
+        ends on another error is left there: that error belongs to the
+        static route walk and is reported in its place, when the
+        channel-directed set asks for the same walk."""
+        self._gathering = []
+        try:
+            for planned in _planned_walks(self.cfg, self.products):
+                try:
+                    self.walk(**planned)
+                except ConfigValidationError:
+                    pass
+            return self._gathering
+        finally:
+            self._gathering = None
+
+    def _party_errors(self, found: list[ConfigValidationError]) -> None:
+        if not found:
+            return
+        if self._gathering is None:
+            raise _first_party_error(found)
+        self._gathering.extend(found)
+
+    def _walk(self, pop_id: str, channel: tuple[str, str], instrument: tuple[str, str],
+              root_id: str, message_id: Optional[str], message_kind: Optional[str]) -> bool:
         ctx = IntentContext(
             root_kind=root_id,
             pop_id=pop_id,
@@ -2052,7 +2446,8 @@ class _RouteWalker:
                     check_ref(fee.beneficiary_product_role, f"fees[{fee.fee_id}].beneficiary_product_role")
                 if fee.payer_role:
                     check_ref(fee.payer_role, f"fees[{fee.fee_id}].payer_role")
-                self.parties.check_fee(where_prefix, vendor_id, product, fee, resolver)
+                self._party_errors(
+                    self.parties.check_fee(where_prefix, vendor_id, product, fee, resolver))
         triggered_demand_ids: set[str] = set()
         for seq in profile.settlement_demand_sequences:
             for demand in seq.settlement_demands:
@@ -2063,7 +2458,8 @@ class _RouteWalker:
                 check_ref(demand.debtor_role,
                           f"settlement_demands[{demand.settlement_demand_id}].debtor_role",
                           allow_load_payer=demand.settlement_demand_id == SD_LOAD_POP_TO_RAIL)
-                self.parties.check_demand(where_prefix, vendor_id, product, demand, resolver)
+                self._party_errors(
+                    self.parties.check_demand(where_prefix, vendor_id, product, demand, resolver))
         triggers = pool | triggered_fee_ids
         for rule in profile.posting_rules:
             if rule.trigger_id not in triggers:

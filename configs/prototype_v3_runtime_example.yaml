@@ -699,8 +699,8 @@ pipeline:
           value_date_policy: "same_day"
         # An accepted Withdraw leaves the holder's ledger in the acceptance
         # tick and places no hold. When the issuer has paid the rail the
-        # amount is posted to withdrawn_funds. If that payment fails for
-        # good the engine reverses the acceptance posting.
+        # amount is posted to withdrawn_funds. An unpaid payment to the rail
+        # is retried; an accepted Withdraw is not reversed.
         - trigger_id: "Withdraw"
           source_ledger_ref: "customer_funds"
           destination_ledger_ref: "settlement_funds"

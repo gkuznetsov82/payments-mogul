@@ -59,6 +59,7 @@ from typing import Callable, Optional
 
 from engine.agents.product import (
     REASON_COUNTERPARTY_TX_DISABLED,
+    REASON_INSUFFICIENT_BALANCE,
     GenericProduct,
     OpenAuthorization,
     SinkChannelProduct,
@@ -75,7 +76,6 @@ from engine.config.models import (
     MAL_SINK_CONTAINER_REF,
     POP_CASH_CONTAINER_REF,
     SD_MAL_ABSORB,
-    SD_WITHDRAW_ISSUER_TO_RAIL,
     AssetTransferRuleConfig,
     ClaimEndpointConfig,
     FeeConfig,
@@ -252,9 +252,6 @@ class _OpenPayable:
     # ADR-0008 decision 63: the failure was a custodian that could not act.
     # Such a payable is attempted again once the custodian can.
     failed_on_gate: bool = False
-    # Spec 33 §Available balance (decision 94): the payment failed for good
-    # and is not attempted again. The invoice stays unpaid.
-    failed_for_good: bool = False
     # ADR-0007: the product whose profile authored the contract, and whether
     # this invoice is a penalty. A penalty invoice is outside every unpaid
     # aggregate and starts or advances no sequence (decision 14).
@@ -438,11 +435,6 @@ class PipelineExecutor:
         # instrument reads its holder's `customer_funds` row as the balance
         # the holder can still use.
         self.ledger_store = LedgerBalanceStore()
-        # Decision 94: per accepted `Withdraw` (its chain), the postings that
-        # took its amount and its fees out of the holder's `customer_funds`
-        # row, kept until the issuer has paid the rail. They are reversed if
-        # that payment fails for good.
-        self._withdraw_postings: dict[tuple, list[tuple[PostingEntry, tuple, tuple]]] = {}
         # Spec 52 (decision 74): per-tick serial of asset transfers, keyed
         # (owning product, trigger, Pop).
         self._transfer_serials: dict[tuple, int] = {}
@@ -992,7 +984,9 @@ class PipelineExecutor:
                                     # at the amount of the container row.
                                     self.ledger_store.open_row(
                                         product.product_id, CUSTOMER_FUNDS_LEDGER_REF,
-                                        pop_cfg.pop_id, opening)
+                                        pop_cfg.pop_id, opening,
+                                        path=self._customer_funds_path(profile, product, ctx),
+                                        currency=self.default_currency)
                         continue
                     try:
                         path = resolver.expand_path(c_cfg.path_pattern)
@@ -1489,6 +1483,9 @@ class PipelineExecutor:
             simulation_date=simulation_date,
             requested_amount=requested_total_amount,
         )
+        if ctx.root_kind == "Withdraw" and node.path_ratio > 0.0:
+            self._refuse_uncovered_withdraw(node, ctx, requested_txn_count, requested_total_amount,
+                                            tick_id, simulation_date)
         # The root is still emitted once, as original_incoming with the root
         # id (spec 33 §Channel messages); legs carry the message id as parent.
         original = self._original_intent(
@@ -1659,7 +1656,8 @@ class PipelineExecutor:
         depth-first along the route, legs in authoring order; one friction
         draw per product per incoming intent). `requested_amount` is the
         root's requested amount, which every leg carries, for the balance
-        factor at the instrument (spec 33 §Stage 3). Nothing is mutated here."""
+        factor at the instrument (spec 33 §Stage 3). Nothing is mutated
+        here."""
         profile = (self._profile_index.get(product.cfg_profile_id)
                    if product.cfg_profile_id else None)
         key = (vendor.vendor_id, product.product_id, incoming_intent_id)
@@ -1796,7 +1794,6 @@ class PipelineExecutor:
                 tick_id=tick_id,
                 simulation_date=simulation_date,
                 trigger_amounts=triggers,
-                acceptance=True,
             )
 
     def _emit_rejected_legs(self, node: _PathNode, root_intent_id: str,
@@ -1973,53 +1970,19 @@ class PipelineExecutor:
                             resolver: RoleResolver,
                             tick_id: int,
                             simulation_date: _date_t,
-                            trigger_amounts: dict[str, tuple[float, float]],
-                            acceptance: bool = False) -> None:
-        """Stages 2-4 of v3_runtime (fees / postings / transfers).
-        `acceptance` says these are the stages of a message a product has
-        just accepted on its route, not the follow-up of a paid demand."""
+                            trigger_amounts: dict[str, tuple[float, float]]) -> None:
+        """Stages 2-4 of v3_runtime (fees / postings / transfers)."""
         cal = self._calendar_for_vendor(owning_vendor_id)
         fee_amounts: dict[str, tuple[int, float]] = {}
-        for seq in profile.fee_sequences:
-            for fee_cfg in seq.fees:
-                total_count = 0
-                total_basis = 0.0
-                fired: Optional[str] = None
-                for tid in fee_cfg.trigger_ids:
-                    if tid in trigger_amounts:
-                        c, a = trigger_amounts[tid]
-                    elif tid in fee_amounts:
-                        c, a = fee_amounts[tid]
-                    else:
-                        continue
-                    total_count += c
-                    total_basis += a
-                    fired = fired or tid
-                if total_count == 0 and total_basis == 0:
-                    continue
-                fee = self._compute_fee(
-                    fee_cfg=fee_cfg,
-                    sequence_id=seq.sequence_id,
-                    profile=profile,
-                    owning_product=owning_product,
-                    owning_vendor_id=owning_vendor_id,
-                    resolver=resolver,
-                    tick_id=tick_id,
-                    simulation_date=simulation_date,
-                    txn_count=total_count,
-                    amount_basis=total_basis,
-                    calendar=cal,
-                    trigger_id=fired,
-                )
-                if fee is None:
-                    continue
-                fee_amounts[fee_cfg.fee_id] = (total_count, fee.fee_amount)
-                self._emit_fee(fee)
-                # Deferred-settlement fees (including non-payable advisements)
-                # fold into the fee invoice aggregation table. Aggregation key
-                # is invoice_issue_date, emission happens on that date.
-                if fee.settlement_trigger_event == "invoice_transaction_event":
-                    self._queue_fee_invoice_component(fee, fee_cfg)
+        for fee_cfg, fee in self._stage_fees(profile, owning_product, owning_vendor_id, resolver,
+                                             tick_id, simulation_date, trigger_amounts, cal,
+                                             fee_amounts):
+            self._emit_fee(fee)
+            # Deferred-settlement fees (including non-payable advisements)
+            # fold into the fee invoice aggregation table. Aggregation key
+            # is invoice_issue_date, emission happens on that date.
+            if fee.settlement_trigger_event == "invoice_transaction_event":
+                self._queue_fee_invoice_component(fee, fee_cfg)
 
         # Spec 40 §settlement_demand_sequences (v4): settlement-demand accruals
         # execute after fees in the profile so fee amounts can feed demand
@@ -2069,13 +2032,121 @@ class PipelineExecutor:
 
         for rule in profile.posting_rules:
             self._maybe_post(rule, profile, owning_product, resolver, tick_id,
-                             simulation_date, trigger_amounts, fee_amounts, cal,
-                             acceptance=acceptance)
+                             simulation_date, trigger_amounts, fee_amounts, cal)
 
         for rule in profile.asset_transfer_rules:
             self._maybe_transfer(rule, profile, owning_product, owning_vendor_id,
                                  resolver, tick_id, simulation_date,
                                  trigger_amounts, fee_amounts, cal)
+
+    def _stage_fees(self,
+                    profile: PipelineProfileConfig,
+                    owning_product: GenericProduct,
+                    owning_vendor_id: str,
+                    resolver: RoleResolver,
+                    tick_id: int,
+                    simulation_date: _date_t,
+                    trigger_amounts: dict[str, tuple[float, float]],
+                    calendar: Optional[Calendar],
+                    fee_amounts: dict[str, tuple[int, float]]):
+        """The fees a stage accrues for `trigger_amounts`, in authoring
+        order, as `(fee config, accrual)`. A fee may be triggered by an
+        earlier fee of the profile; `fee_amounts` is filled as fees accrue.
+        Nothing is emitted or queued here."""
+        for seq in profile.fee_sequences:
+            for fee_cfg in seq.fees:
+                total_count = 0
+                total_basis = 0.0
+                fired: Optional[str] = None
+                for tid in fee_cfg.trigger_ids:
+                    if tid in trigger_amounts:
+                        c, a = trigger_amounts[tid]
+                    elif tid in fee_amounts:
+                        c, a = fee_amounts[tid]
+                    else:
+                        continue
+                    total_count += c
+                    total_basis += a
+                    fired = fired or tid
+                if total_count == 0 and total_basis == 0:
+                    continue
+                fee = self._compute_fee(
+                    fee_cfg=fee_cfg,
+                    sequence_id=seq.sequence_id,
+                    profile=profile,
+                    owning_product=owning_product,
+                    owning_vendor_id=owning_vendor_id,
+                    resolver=resolver,
+                    tick_id=tick_id,
+                    simulation_date=simulation_date,
+                    txn_count=total_count,
+                    amount_basis=total_basis,
+                    calendar=calendar,
+                    trigger_id=fired,
+                )
+                if fee is None:
+                    continue
+                fee_amounts[fee_cfg.fee_id] = (total_count, fee.fee_amount)
+                yield fee_cfg, fee
+
+    def _refuse_uncovered_withdraw(self, node: _PathNode, ctx: IntentContext,
+                                   requested_count: float, requested_amount: float,
+                                   tick_id: int, simulation_date: _date_t) -> None:
+        """Spec 33 §Issuer-directed roots (ADR-0008 decision 97): a `Withdraw`
+        is accepted only when the holder's available balance covers the
+        amount that would be accepted plus every fee that acceptance takes
+        from the same `customer_funds` row. The instrument has already
+        compared the balance with the amount; the fees are known once the
+        route is evaluated, so the rule is completed here, once for the
+        whole synchronous path. A `Withdraw` that is short is rejected at
+        the instrument with `INSUFFICIENT_BALANCE`: nothing is committed and
+        the instrument forwards nothing."""
+        visits = [n for n in _path_nodes(node) if n.product.key == ctx.instrument]
+        if not visits:
+            return
+        count = requested_count * node.path_ratio
+        amount = requested_amount * node.path_ratio
+        fees = sum(self._withdraw_fee_cover(n, count, amount, tick_id, simulation_date)
+                   for n in visits)
+        if fees <= 0.0 or visits[0].product.covers_withdraw(ctx.pop_id, amount, fees):
+            return
+        _reject_at(node, visits[0], REASON_INSUFFICIENT_BALANCE)
+
+    def _withdraw_fee_cover(self, node: _PathNode, count: float, amount: float,
+                            tick_id: int, simulation_date: _date_t) -> float:
+        """The fees an accepted `Withdraw` of this size takes from the
+        holder's `customer_funds` row at one visit of the instrument. The
+        fees are priced as the fee stage of that visit will price them, with
+        the triggers its commit will give it (`_commit_path`): the incoming
+        intent and each synchronous leg. A fee is taken from the row when a
+        posting rule of the profile, triggered by that fee, has the holder's
+        `customer_funds` row as its source. Nothing is emitted or kept."""
+        profile = node.profile
+        if profile is None:
+            return 0.0
+        triggers: dict[str, tuple[float, float]] = {node.incoming_intent_id: (count, amount)}
+        for leg in node.legs:
+            if leg.sync:
+                triggers[leg.intent.intent_id] = (count, amount)
+        fee_amounts: dict[str, tuple[int, float]] = {}
+        for _cfg, _fee in self._stage_fees(profile, node.product, node.vendor_id,
+                                           self._resolver_for(node.product, node.ctx),
+                                           tick_id, simulation_date, triggers,
+                                           self._calendar_for_vendor(node.vendor_id), fee_amounts):
+            pass
+        ledger_paths = {l.ledger_ref: l.path_pattern for l in profile.ledger_construction}
+        sim = self.cfg.simulation
+        cover = 0.0
+        for rule in profile.posting_rules:
+            if rule.trigger_id not in fee_amounts or rule.trigger_id in triggers:
+                continue
+            if (rule.source_ledger_ref != CUSTOMER_FUNDS_LEDGER_REF
+                    or not is_holder_scoped_pattern(ledger_paths.get(rule.source_ledger_ref, ""))):
+                continue
+            amt = self._amount_for_trigger(rule.trigger_id, rule.amount_basis, triggers, fee_amounts)
+            if amt is not None and amt > 0.0:
+                cover += round_amount(amt, sim.amount_scale_dp, sim.amount_rounding_mode)
+        return cover
 
     # ------------------------------------------------------------------ fee / posting / transfer
 
@@ -2322,8 +2393,7 @@ class PipelineExecutor:
                     simulation_date: _date_t,
                     trigger_amounts: dict[str, tuple[int, float]],
                     fee_amounts: dict[str, tuple[int, float]],
-                    calendar: Optional[Calendar],
-                    acceptance: bool = False) -> None:
+                    calendar: Optional[Calendar]) -> None:
         """One posting of a rule whose trigger fired: an intent the product
         accepted, a fee it accrued, or a settlement demand that was `paid`
         (spec 40 §posting_rules). The posting is emitted and moves the two
@@ -2367,42 +2437,29 @@ class PipelineExecutor:
         )
         self._emit_posting(posting)
         # A ledger whose path names `{ctx.holder}` keeps one row per holder;
-        # the holder of a posting is the Pop of its chain.
+        # the holder of a posting is the Pop of its chain. A row may go
+        # below zero: a clearing posts whatever the row holds (decision 98).
         ctx = resolver.ctx
         holder = ctx.pop_id if ctx is not None else None
-        src_row = (rule.source_ledger_ref, holder if is_holder_scoped_pattern(src_pattern) else None)
-        dst_row = (rule.destination_ledger_ref,
-                   holder if is_holder_scoped_pattern(dst_pattern) else None)
-        self.ledger_store.post(owning_product.product_id, src_row, dst_row, posting.amount)
-        if (acceptance and ctx is not None and ctx.root_kind == "Withdraw"
-                and ctx.instrument == owning_product.key
-                and src_row == (CUSTOMER_FUNDS_LEDGER_REF, ctx.pop_id)):
-            # Decision 94: what this accepted `Withdraw` (its amount, and a
-            # fee it takes) took out of the holder's customer funds.
-            self._withdraw_postings.setdefault(self._chain_key(ctx), []).append(
-                (posting, src_row, dst_row))
+        self.ledger_store.post(
+            posting,
+            source_holder_id=holder if is_holder_scoped_pattern(src_pattern) else None,
+            destination_holder_id=holder if is_holder_scoped_pattern(dst_pattern) else None)
 
-    def _reverse_withdraw_postings(self, ctx: IntentContext, tick_id: int,
-                                   simulation_date: _date_t) -> None:
-        """Spec 33 §Available balance (ADR-0008 decision 94): the payment to
-        the rail of this `Withdraw` failed for good. Every posting that took
-        its amount, or a fee, out of the holder's `customer_funds` row is
-        posted back. The profile authors no rule for this."""
-        for entry, src_row, dst_row in self._withdraw_postings.pop(self._chain_key(ctx), []):
-            reversal = replace(
-                entry,
-                posting_id=f"{entry.posting_id}_reversal",
-                tick_id=tick_id,
-                simulation_date=simulation_date,
-                source_ledger_ref=entry.destination_ledger_ref,
-                destination_ledger_ref=entry.source_ledger_ref,
-                source_ledger_path=entry.destination_ledger_path,
-                destination_ledger_path=entry.source_ledger_path,
-                value_date_policy="same_day",
-                resolved_value_date=simulation_date,
-            )
-            self._emit_posting(reversal)
-            self.ledger_store.post(entry.product_id, dst_row, src_row, entry.amount)
+    def _customer_funds_path(self, profile: PipelineProfileConfig, product,
+                             ctx: IntentContext) -> str:
+        """The expanded path of a holder's `customer_funds` ledger row, from
+        the declaration a posting uses (`_maybe_post`)."""
+        pattern = {l.ledger_ref: l.path_pattern
+                   for l in profile.ledger_construction}.get(CUSTOMER_FUNDS_LEDGER_REF)
+        if pattern is None:
+            return ""
+        resolver = RoleResolver(product.pipeline_role_bindings, ctx=ctx,
+                                bindings_lookup=self._bindings_lookup)
+        try:
+            return resolver.expand_path(pattern)
+        except RoleResolutionError:
+            return pattern.replace("{" + CTX_HOLDER_PLACEHOLDER + "}", ctx.pop_id)
 
     def _maybe_transfer(self,
                         rule: AssetTransferRuleConfig,
@@ -3090,7 +3147,7 @@ class PipelineExecutor:
         self._pending_pay_now.clear()
         for eid in pay_now_ids:
             payable = self._open_payables.get(eid)
-            if payable is None or payable.resolved or payable.failed_for_good:
+            if payable is None or payable.resolved:
                 continue
             if self._execute_payment(payable, tick_id, simulation_date,
                                      reason="operator_pay_now"):
@@ -3100,7 +3157,7 @@ class PipelineExecutor:
         # simulation_date AND not on hold AND not already resolved.
         due_payables: list[_OpenPayable] = []
         for payable in self._open_payables.values():
-            if payable.resolved or payable.failed_for_good:
+            if payable.resolved:
                 continue
             if payable.payment_due_date > simulation_date:
                 continue
@@ -3417,28 +3474,6 @@ class PipelineExecutor:
             self._settle_components(payable.components, tick_id, simulation_date)
         return True
 
-    def payment_failed_for_good(self, invoice_id: str) -> bool:
-        """Spec 33 §Available balance (ADR-0008 decision 94): the payment of
-        this invoice has failed for good and will not be attempted again.
-        The invoice stays unpaid. For each `Withdraw` whose payment to the
-        rail it carried, the engine posts the acceptance posting, and every
-        fee posting of that `Withdraw`, back to the holder's customer funds.
-
-        No rule of this delivery ends a payment this way: a payment that is
-        waiting, short, held or without a receipt is attempted again on the
-        next tick. A rule that does must call this inside the tick's
-        settlement pass: the reversal postings are events of the running
-        tick. Returns False for an unknown or already settled invoice."""
-        payable = self._open_payables.get(invoice_id)
-        if payable is None or payable.resolved or payable.failed_for_good:
-            return False
-        payable.failed_for_good = True
-        tick_id, simulation_date = self._current_tick()
-        for comp in payable.components:
-            if comp.ctx is not None and comp.demand_id == SD_WITHDRAW_ISSUER_TO_RAIL:
-                self._reverse_withdraw_postings(comp.ctx, tick_id, simulation_date)
-        return True
-
     # ------------------------------------------------------------------ demand-triggered items (Stage 5)
 
     def _settle_components(self, components: tuple["_DemandComponent", ...],
@@ -3451,10 +3486,6 @@ class PipelineExecutor:
         for comp in components:
             if comp.ctx is None:
                 continue
-            if comp.demand_id == SD_WITHDRAW_ISSUER_TO_RAIL:
-                # The rail is paid: the acceptance posting of this
-                # `Withdraw` can no longer be reversed (decision 94).
-                self._withdraw_postings.pop(self._chain_key(comp.ctx), None)
             trigger_amounts = {comp.demand_id: (comp.txn_count, comp.amount)}
             for vendor_id, product_id in self._followup_products(comp):
                 vendor = self.model.vendors.get(vendor_id)
@@ -3964,6 +3995,31 @@ def _profile_triggers_on(profile: PipelineProfileConfig, trigger_id: str) -> boo
     if any(r.trigger_id == trigger_id for r in profile.posting_rules):
         return True
     return any(r.trigger_id == trigger_id for r in profile.asset_transfer_rules)
+
+
+def _path_nodes(node: "_PathNode"):
+    """The products of the synchronous path under `node`, depth first, legs
+    in authoring order."""
+    yield node
+    for leg in node.legs:
+        if leg.sync and leg.child is not None:
+            yield from _path_nodes(leg.child)
+
+
+def _reject_at(node: "_PathNode", target: "_PathNode", reason: str) -> bool:
+    """Make `target` the failing product of the path under `node`: its own
+    ratio is `0` with `reason`, it forwards nothing, and every product above
+    it has path ratio `0`."""
+    if node is target:
+        node.own_ratio, node.own_reason = 0.0, reason
+        node.path_ratio, node.fail_reason = 0.0, reason
+        node.legs = []
+        return True
+    for leg in node.legs:
+        if leg.sync and leg.child is not None and _reject_at(leg.child, target, reason):
+            node.path_ratio, node.fail_reason = 0.0, reason
+            return True
+    return False
 
 
 def _path_reaches(node: "_PathNode", key: tuple[str, str]) -> bool:

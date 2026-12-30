@@ -170,22 +170,6 @@ def _money_amount(value) -> float:
     return float(value or 0.0)
 
 
-def _money_currency(value) -> Optional[str]:
-    if isinstance(value, dict):
-        return value.get("currency")
-    return None
-
-
-@dataclass
-class LedgerTotal:
-    product_id: str
-    ledger_ref: str
-    path: str
-    currency: Optional[str]
-    net_amount: float = 0.0
-    posting_count: int = 0
-
-
 @dataclass
 class MovementTotal:
     net_amount: float = 0.0
@@ -199,19 +183,16 @@ class SnapshotAccumulator:
 
     - open obligations: every payable invoice without a `paid` settlement,
       with the payload of its latest settlement;
-    - ledger totals per `(product_id, ledger_ref)` from `posting_entry_event`;
     - movement totals per `(product_id, container path)` from every
       `value_transfer_event` whose status is not `failed`.
     """
 
     def __init__(self) -> None:
         self.obligations: dict[str, dict] = {}
-        self.ledgers: dict[tuple[str, str], LedgerTotal] = {}
         self.movements: dict[tuple[str, str], MovementTotal] = {}
 
     def clear(self) -> None:
         self.obligations.clear()
-        self.ledgers.clear()
         self.movements.clear()
 
     def on_event(self, event: str, data: dict) -> None:
@@ -219,8 +200,6 @@ class SnapshotAccumulator:
             self._on_invoice(data)
         elif event == "settlement_resolution_event":
             self._on_resolution(data)
-        elif event == "posting_entry_event":
-            self._on_posting(data)
         elif event == "value_transfer_event":
             self._on_transfer(data)
 
@@ -243,24 +222,6 @@ class SnapshotAccumulator:
             del self.obligations[str(invoice_id)]
             return
         entry["last_resolution"] = dict(data)
-
-    def _on_posting(self, data: dict) -> None:
-        product_id = str(data.get("product_id") or "")
-        amount = _money_amount(data.get("amount"))
-        currency = _money_currency(data.get("amount"))
-        for ref_key, path_key, sign in (("destination_ledger_ref", "destination_ledger_path", 1.0),
-                                        ("source_ledger_ref", "source_ledger_path", -1.0)):
-            ref = data.get(ref_key)
-            if ref is None:
-                continue
-            key = (product_id, str(ref))
-            total = self.ledgers.get(key)
-            if total is None:
-                total = LedgerTotal(product_id=product_id, ledger_ref=str(ref),
-                                    path=str(data.get(path_key) or ""), currency=currency)
-                self.ledgers[key] = total
-            total.net_amount += sign * amount
-            total.posting_count += 1
 
     def _on_transfer(self, data: dict) -> None:
         if data.get("status") == "failed":
@@ -289,9 +250,6 @@ class SnapshotAccumulator:
             row["on_hold"] = invoice_id in held
             out.append(row)
         return out
-
-    def ledger_totals(self) -> list[LedgerTotal]:
-        return [self.ledgers[k] for k in sorted(self.ledgers)]
 
     def movement_total(self, product_id: str, path: str) -> MovementTotal:
         return self.movements.get((str(product_id), str(path)), MovementTotal())

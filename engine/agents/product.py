@@ -426,11 +426,24 @@ class GenericProduct:
             if not self.has_balance_container:
                 return 0.0, REASON_NO_BALANCE_CONTAINER
             return 1.0, "OK"
-        # Withdraw: min(1, available / requested).
+        # Withdraw (spec 33 §Issuer-directed roots, ADR-0008 decision 97):
+        # `0` when the available balance is less than the requested amount;
+        # otherwise min(1, available / requested). The amount is not reduced.
+        # The fees the `Withdraw` takes from the same row are known once its
+        # route is: the executor adds them (`covers_withdraw`).
+        if self.has_balance_container and not self.covers_withdraw(ctx.pop_id, requested_amount):
+            return 0.0, REASON_INSUFFICIENT_BALANCE
         factor = self._balance_factor(ctx.pop_id, requested_amount)
         if factor <= 0.0:
             return 0.0, REASON_INSUFFICIENT_BALANCE
         return factor, "OK"
+
+    def covers_withdraw(self, pop_id: str, amount: float, fees: float = 0.0) -> bool:
+        """Spec 33 §Issuer-directed roots (ADR-0008 decision 97): whether the
+        holder's available balance covers a `Withdraw` of `amount` plus the
+        `fees` its acceptance takes from the same `customer_funds` row."""
+        available = floor_amount(self.available_balance(pop_id), self._amount_scale_dp)
+        return available + 1e-9 >= float(amount) + float(fees)
 
     def _balance_factor(self, pop_id: str, requested_amount: float) -> float:
         """`min(1, available / requested)`; `1` when nothing is requested; `0`

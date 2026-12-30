@@ -1138,13 +1138,15 @@ async def test_v4_config_load_rejects_non_same_day_sync_leg(tmp_path):
 
 @pytest.mark.asyncio
 async def test_v4_settlement_demand_trigger_validation(tmp_path):
-    """Settlement-demand with unknown trigger must fail config load."""
+    """Settlement-demand with unknown trigger must fail config load, with
+    the code spec 50 §Money storage (Validation order) names for it."""
     data = _yaml_data()
     (_profile(data, "scheme_access_pipeline")["settlement_demand_sequences"][0]
      ["settlement_demands"][0]["trigger_ids"]) = ["no_such_trigger"]
     with pytest.raises(ConfigValidationError) as exc:
         load_config(_write_tmp(tmp_path, data))
-    assert exc.value.code == "E_SETTLEMENT_DEMAND_TRIGGER_UNKNOWN"
+    assert exc.value.code == "E_FEE_TRIGGER_UNKNOWN"
+    assert "settlement demand" in exc.value.message and "no_such_trigger" in exc.value.message
 
 
 @pytest.mark.asyncio

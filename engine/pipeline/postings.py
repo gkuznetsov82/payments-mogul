@@ -31,30 +31,71 @@ class PostingEntry:
 CUSTOMER_FUNDS_LEDGER_REF = "customer_funds"
 
 
+@dataclass
+class LedgerRow:
+    """One ledger row (spec 52 §Snapshot additions): a product-wide ledger
+    is one row with `holder_id` None, a ledger whose path names
+    `{ctx.holder}` is one row per holder."""
+    product_id: str
+    ledger_ref: str
+    holder_id: str | None
+    path: str
+    currency: str | None
+    opening_amount: float = 0.0
+    balance: float = 0.0
+    posting_count: int = 0
+
+
 class LedgerBalanceStore:
-    """Balance of every ledger row since the world opened, keyed
+    """Every ledger row since the world opened, keyed
     `(product_id, ledger_ref, holder_id)`. `holder_id` is None for a
     product-wide ledger. A posting lowers its source row and raises its
-    destination row by the posted amount; a row not yet posted to is `0`.
+    destination row by the posted amount; a row not yet opened or posted to
+    is `0` and is not listed.
 
     The store is simulation state: the instrument reads its holder's
     `customer_funds` row as the balance the holder can still use. It holds
     posted amounts only (what `posting_entry_event` carried), so a row
-    equals the opening amount plus the net of its postings."""
+    equals its opening amount plus the net of its postings, and may be
+    negative (spec 33 §Available balance). The snapshot `ledgers[]` is
+    `rows()`."""
 
     def __init__(self) -> None:
-        self._rows: dict[tuple[str, str, str | None], float] = {}
+        self._rows: dict[tuple[str, str, str | None], LedgerRow] = {}
+
+    def _row(self, product_id: str, ledger_ref: str, holder_id: str | None,
+             path: str, currency: str | None) -> LedgerRow:
+        key = (product_id, ledger_ref, holder_id)
+        row = self._rows.get(key)
+        if row is None:
+            row = LedgerRow(product_id=product_id, ledger_ref=ledger_ref, holder_id=holder_id,
+                            path=path, currency=currency)
+            self._rows[key] = row
+        return row
 
     def open_row(self, product_id: str, ledger_ref: str, holder_id: str | None,
-                 amount: float) -> None:
-        self._rows[(product_id, ledger_ref, holder_id)] = float(amount)
+                 amount: float, path: str = "", currency: str | None = None) -> None:
+        row = self._row(product_id, ledger_ref, holder_id, path, currency)
+        row.opening_amount = row.balance = float(amount)
 
     def balance(self, product_id: str, ledger_ref: str, holder_id: str | None = None) -> float:
-        return self._rows.get((product_id, ledger_ref, holder_id), 0.0)
+        row = self._rows.get((product_id, ledger_ref, holder_id))
+        return row.balance if row is not None else 0.0
 
-    def post(self, product_id: str, source: tuple[str, str | None],
-             destination: tuple[str, str | None], amount: float) -> None:
-        src = (product_id, source[0], source[1])
-        dst = (product_id, destination[0], destination[1])
-        self._rows[src] = self._rows.get(src, 0.0) - float(amount)
-        self._rows[dst] = self._rows.get(dst, 0.0) + float(amount)
+    def post(self, entry: PostingEntry, source_holder_id: str | None,
+             destination_holder_id: str | None) -> None:
+        """Move the two rows of one emitted posting by its amount."""
+        src = self._row(entry.product_id, entry.source_ledger_ref, source_holder_id,
+                        entry.source_ledger_path, entry.currency)
+        dst = self._row(entry.product_id, entry.destination_ledger_ref, destination_holder_id,
+                        entry.destination_ledger_path, entry.currency)
+        src.balance -= float(entry.amount)
+        src.posting_count += 1
+        dst.balance += float(entry.amount)
+        dst.posting_count += 1
+
+    def rows(self) -> list[LedgerRow]:
+        """Every row, in `(product_id, ledger_ref, holder_id)` order, a
+        product-wide row before the holder rows of the same ledger."""
+        return [self._rows[k] for k in sorted(
+            self._rows, key=lambda k: (k[0], k[1], k[2] is not None, k[2] or ""))]

@@ -251,6 +251,259 @@ Results at delivery (2026-12-28, Node 22.24, Python 3.13):
 
 ---
 
+## Money storage, third delivery-review fixes (handoff 92, ADR-0008 decisions 95–104)
+
+**Handoff:** `docs/spec/92-money-storage-handoff.md`, criteria 16–36; ADR-0008 decisions
+95–104; spec 31 `RetailPayment-Card-Prepaid`; spec 33 §Issuer-directed roots, §Available
+balance and the approval rule, §Non-payment consequences; spec 40 §Money storage; spec 50
+§Money storage (Validation order); spec 52 §Snapshot additions.
+**Delivered:** 2026-12-30 on `main`. The delivery review did not accept `e13af62`; this
+entry is the fix pass for it. The TUI-suite failures are left out by owner instruction.
+Income, fee prices and load targets are unchanged; in the shipped world and the fixture
+only one comment changed.
+Where this entry and the entries below disagree, this one is current.
+
+### What changed
+
+- **No payment fails for good (decision 95).** An accepted `Withdraw` is never reversed.
+  While `sd_withdraw_issuer_to_rail` is unpaid the payment is attempted on every tick,
+  `settlement_funds` keeps the amount and the acceptance postings stay. The engine has no
+  entry point that ends a payment.
+- **A `Withdraw` covers its amount and its fees, or is rejected (decision 97).** A
+  `Withdraw` is rejected with `INSUFFICIENT_BALANCE` when the holder's available balance
+  is below the amount plus every fee the acceptance takes from the same `customer_funds`
+  row. Nothing posts, accrues or moves, and the instrument forwards nothing. The amount is
+  never cut: a `Withdraw` for more than the available balance is rejected whole, with or
+  without a fee. The instrument compares the balance with the amount
+  (`GenericProduct.covers_withdraw`); the executor completes the rule once the route is
+  evaluated (`PipelineExecutor._refuse_uncovered_withdraw`). It prices the fees of the
+  `Withdraw` exactly as the fee stage will (`_stage_fees`, which the stage itself now
+  runs), emits nothing, and adds up the fees a posting rule takes from the holder's
+  `customer_funds` ledger, over every visit of the instrument on the synchronous route.
+- **A clearing may drive the ledger row below zero (decision 98).** The clearing posts
+  the cleared amount whatever the row holds. Available balance is
+  `max(0, row − open authorization holds)`, so a later `Spend`, `Withdraw` or `Load` is
+  sized on zero, and a load credit refills the negative row first.
+- **Snapshot `ledgers[]` is one entry per ledger row (decision 99).** Each entry carries
+  `product_id`, `ledger_ref`, `holder_id` (null on a product-wide row), `path`,
+  `currency`, `net_amount` and `posting_count`. `net_amount` is the row's opening amount
+  plus postings in minus postings out, and is negative when the row is. The rows are read
+  from the executor's ledger store (`LedgerBalanceStore.rows()`); the event accumulator no
+  longer keeps ledger totals.
+- **A recurring fixed penalty (decision 104)** already charged the same fixed amount on
+  each recurrence date, and a penalty without `continue_while_unpaid` once per unpaid
+  episode. Both are now pinned by a test. No code changed.
+
+### Validation and config
+
+- **`E_CUSTOMER_FUNDS_LEDGER_INVALID` (decision 96).** An instrument with a balance
+  container whose profile has no `customer_funds` ledger, whose `customer_funds` path
+  has no `{ctx.holder}`, or that has no posting triggered by `sd_load_rail_to_issuer`
+  from `settlement_funds` to `customer_funds`. Every declaration of `customer_funds` in
+  the profile is judged, so a second one without the holder does not slip through.
+- **`E_INVOICE_PARTY_PRODUCT_INVALID` (decision 101).** A side of a fee or a settlement
+  demand that names a product its vendor does not own, for a vendor with one product as
+  with several. A creditor side of that kind was `E_CREDITOR_RECEIPT_MISSING` before.
+- **`E_FEE_PAYER_MISSING` (decision 101).** A payable fee with no `payer_role` on a
+  product that binds no role of that name. A non-payable statement may omit the payer.
+- **`E_FEE_TRIGGER_UNKNOWN` (decision 102)** now also answers a posting or
+  asset-transfer `trigger_id` that matches no intent, outgoing intent, fee or settlement
+  demand, and a settlement-demand trigger that matches nothing (spec 50 §Money storage,
+  Validation order). The older code `E_SETTLEMENT_DEMAND_TRIGGER_UNKNOWN`, which no
+  chapter names, is retired. The three trigger checks (fee, demand, rule) share one set
+  of known intents: authored intent ids, outgoing intent ids, and the Pop root ids and
+  channel message ids the engine itself emits.
+- **One code, in the order of spec 50 (decision 103).** The money-storage checks are one
+  ordered list (`_MoneyStorageChecks.ORDER` in `engine/config/loader.py`); each check runs
+  over the whole world before the next starts, so the first code of the order is
+  reported whichever product, Pop or profile shows it. Four conditions moved to the
+  loader so they sit at their place in the order: a claim side with both ends or
+  neither (`E_CLAIM_SOURCE_INVALID`) and a negative opening claim row
+  (`E_OPENING_BALANCE_NEGATIVE_FOR_NON_SINK`) left the Pydantic models; a context
+  reference in a profile-level `custodian_role` and a custodian payment policy sourced
+  from its deposit container left the profile loop. Party errors found on the static
+  route walk are reported with those found from bindings.
+- The World Builder answers with the loader's code for every new case; no file under
+  `engine/world_builder/` changed.
+
+### Retired (no flag, no fallback)
+
+- `PipelineExecutor.payment_failed_for_good`, `_withdraw_postings`,
+  `_reverse_withdraw_postings`, `_OpenPayable.failed_for_good` and the reversal postings.
+- Partial acceptance of a `Withdraw` at the instrument.
+- Ledger totals in `SnapshotAccumulator` (`LedgerTotal`, `ledger_totals`).
+- `E_SETTLEMENT_DEMAND_TRIGGER_UNKNOWN`; the reporting order of decision 89.
+
+### Readings where the chapters leave room
+
+1. **The `Withdraw` rule is the table of spec 33 §Issuer-directed roots, read
+   literally.** The ratio is `0` when available balance is below the requested amount
+   plus the fees, also when there is no fee. The fees are priced on the quantity that
+   would be accepted (the request, since the ratio is then `1`), with the rounding the
+   fee stage uses.
+2. **Which fees "the acceptance takes from the same row"** (decision 97): a fee accrued
+   at the instrument in the acceptance tick (triggered by the `Withdraw`, by a
+   synchronous leg the instrument forwards, or by another such fee) for which a posting
+   rule of the instrument's profile has the holder's `customer_funds` ledger as its
+   source. A fee posted from another ledger, a fee with no posting, a fee invoiced to
+   the Pop, a fee of another product, and a fee keyed on a leg that is not forwarded are
+   not counted.
+3. **One decision per `Withdraw`.** When the synchronous route comes back to the
+   instrument, the fees of every visit are added before the balance is compared.
+4. **Which rows `ledgers[]` lists** (spec 52 §Snapshot additions): a row exists once a
+   link's `opening_balance` opened it (also at `0`) or a posting moved it. A declared
+   ledger nothing has touched is not listed, so `withdrawn_funds` is absent in a world
+   that never withdraws.
+5. **The `path` of a product-wide row whose pattern has a context placeholder** (the
+   shipped fee-receivable ledgers, `[...][From-{ctx.instrument}]`): spec 52 keys the row
+   `(product_id, ledger_ref)`, so it is one row; it carries the first path posted, and
+   its totals are those of every expanded path.
+6. **`posting_count` counts posting sides.** A posting from a row to the same row counts
+   twice, as it did before this pass.
+7. **Rule triggers** (decision 102). "Fee" is a fee of the same profile, because a stage
+   prices only its own profile's fees; a fee id of another profile, a `penalty_fee_id`
+   and the built-in `sd_mal_absorb` never fire a rule and are rejected. "Transaction
+   intent" is an authored `transaction_intents[].intent_id` or `outgoing_intent_id` of
+   any profile, or a Pop root id or channel message id: the run time hands those to the
+   first product of a route whether or not a profile authors an entry for them. The
+   fee-trigger and demand-trigger checks now accept the same ids; before this pass a fee
+   on a root id that no profile authored was `E_FEE_TRIGGER_UNKNOWN`.
+8. **A product nobody owns** on a side is `E_INVOICE_PARTY_PRODUCT_INVALID`. A side whose
+   agent id is no vendor, Pop or `MAL` is judged by neither product rule: as creditor it
+   stays `E_CREDITOR_RECEIPT_MISSING`, as payer or debtor it loads, as before.
+9. **Where the order joins two codes** (spec 50, Validation order): of
+   "`E_CLAIM_REF_INVALID` for a product's own claim refs, and `E_DEPOSIT_OPENING_INVALID`
+   when a non-custodian authors the key", the claim-ref code is reported first; one
+   custodian authoring the same opening row twice is reported right after. Within one
+   code the first case in authored order is reported. `E_FEE_PAYER_MISSING` is judged per
+   product that binds the profile.
+
+### Still open
+
+Each of these needs a line in a chapter; none is resolved in code.
+
+1. **The customer-funds asset transfer of a clearing that drove the row below zero**
+   (spec 33 §Available balance and the approval rule against §Invoice and settlement
+   lifecycle: container balances are not negative and a transfer is all-or-nothing).
+   When the holder's balance-container row cannot cover the cleared amount, the whole
+   transfer fails `INSUFFICIENT_FUNDS` and is not retried: the ledger row is negative, the
+   container row and its cash stay, and the settlement claim never receives the amount.
+   This needs a fee that also moves the balance container, or the cent case below. No
+   shipped world reaches it.
+2. **Cent rounding across several clearings of one Pop**, as in the previous entry
+   (Still open 4): the last transfer can fail for want of a cent.
+3. **A `Withdraw`-rooted intent that arrives at the instrument later** (spec 33
+   §Issuer-directed roots gives the ratio for the root; "products downstream of the
+   instrument apply gates only"). An asynchronous leg of an accepted `Withdraw` that
+   comes back to the instrument is judged by the `Withdraw` rule again and is rejected,
+   because the amount has already left the ledger. No shipped route does this.
+4. **A Pop that can never withdraw** (spec 31 Withdraw pass: the request is available
+   balance × share; decision 97: the instrument does not reduce it). With
+   `withdraws_per_month` 30 and any fee taken from the row, every `Withdraw` is rejected.
+   No warning code covers such a world. No shipped profile takes a fee from the row.
+5. **A world-authored opening amount for a product-wide ledger** (spec 52: "opens at `0`
+   unless the world authors another opening amount"). No config field authors one.
+6. **The validation order** (spec 50 §Money storage, Validation order; ADR-0008
+   decision 103):
+   - Decision 103 calls the order "the order the loader already uses, with three
+     placements", and the paragraph says profile checks that already ran earlier keep
+     their place. The paragraph's list gives each code one place. The list is followed:
+     every condition of a listed code is checked at that code's place. That moved four
+     conditions beyond the three placements: a claim side with both ends or neither
+     (was a model error, reported first), a context reference in a profile-level
+     `custodian_role`, a custodian payment policy sourced from its deposit container
+     (both were profile-loop checks), and party errors found on a route walk (were
+     reported after the channel-link checks).
+   - The item "`E_CLAIM_REF_INVALID` when two holders declare the same `claim_ref` at
+     one custodian" contradicts the paragraph's last sentence (uniqueness is per
+     custodian and holder) and would reject the shipped world, where two cards each
+     declare `settlement` and `fees` at one bank. The last sentence is followed.
+   - The paragraph does not place `E_CLAIM_REF_INVALID` for one custodian authoring the
+     same opening row twice (kept right after the non-custodian key check), does not
+     order the two cases it puts before the list against each other, and does not say
+     where a party code is reported when only a route walk resolves its side.
+   - The paragraph names `E_FEE_TRIGGER_UNKNOWN` for a settlement-demand trigger;
+     decision 102 and criterion 35 name posting and asset-transfer triggers only. The
+     paragraph is followed.
+7. **A side with no vendor that names a product** (decision 101 speaks of a product
+   "its vendor" does not own). A side whose agent is an unknown id or a Pop, together
+   with a real product, is judged by neither product rule: an unknown agent as creditor
+   is `E_CREDITOR_RECEIPT_MISSING`, as payer or debtor it loads; a Pop with a product
+   loads on every side.
+8. **A payable fee with no payer in a profile no product binds** loads: the rule is
+   judged per product that binds the profile, and the profile never runs.
+9. **A settlement demand triggered by a fee of its own profile** is still
+   `E_FEE_TRIGGER_UNKNOWN`, although the run time would accrue it. Spec 40 lists intent
+   ids and earlier demand ids for a demand's `trigger_ids`.
+10. **Web client Books** (spec 60: Books shows `holder_id`). The web table shows one row
+   per `ledgers[]` entry and the holder only inside the path. It belongs to the
+   `web-client` workstream; nothing under `frontend/` changed here.
+
+Items 1, 2, 3, 5, 6 and 8 of the previous entry's list are ruled by decisions 95, 96,
+97, 99, 101 and 102, and item 7 by decision 103.
+
+### Tests and checks
+
+- `tests/test_money_storage_delivery.py` (46 tests):
+  - 23, decision 95: an unpaid payment to the rail is attempted on each of six ticks
+    with the correspondent closed, nothing is posted back, and it is paid once on
+    reopening; the engine has no `payment_failed_for_good`.
+  - 23, decision 97: a `Withdraw` with a fee from the row is accepted at exact cover and
+    rejected one step short, with no posting, accrual, demand, invoice or transfer; the
+    same for a fee priced per withdrawal, a fee on the forwarded leg, a fee on a fee,
+    and a route that returns to the instrument; the cover is judged on the row less
+    open holds. Fees that do not come from the row need no cover (another ledger, no
+    posting, invoiced to the Pop, credited to the row, an asynchronous leg, a leg that
+    is not forwarded). A `Withdraw` for more than the available balance is rejected
+    whole, also where the ledger row, the holds and the container row differ.
+  - 32, 34, decision 98: a clearing drives the row below zero and still posts in full;
+    available balance stays `0` for the instrument and the Pop; the snapshot shows the
+    negative row with its holder; a later `Load` is sized on zero and refills the row.
+  - 34, decision 99: `ledgers[]` on a card two Pops hold, before any tick and after
+    three, per holder and product-wide, equal to the `state_snapshot` event.
+  - 29, decision 104: a fixed penalty once per episode; a recurring fixed penalty the
+    same amount on each recurrence date while the aggregate grows; a recurring step
+    with both drivers.
+  - Criteria 16–19, 21, 26, 28, 29 as before. Two tests of the retired reversal are
+    deleted.
+- `tests/test_money_storage_validation.py` (534 tests): criteria 33, 35 and 36 beside
+  24, 25, 27 and 30. The order test reads the paragraph from spec 50, gives each of the
+  25 places its code alone, and runs all 300 ordered pairs in both authoring orders on
+  the default world. `tests/test_world_builder.py`: the builder answers with the
+  loader's code for each new case. `tests/test_pipeline.py`: the demand-trigger test
+  migrated to `E_FEE_TRIGGER_UNKNOWN`.
+- `tests/test_event_history.py`: the ledger-totals test now checks one entry per row
+  with the opening amount, every tick.
+- **Reviews.** A read-only review of the run-time side (four lenses, each finding
+  verified by a second reader) and a review of the load-time side (probes and 110
+  mutants of the loader). Confirmed defects fixed in this pass: the fee cover counted a
+  fee on a leg that is not forwarded, and was judged per visit when a route returned to
+  the instrument; a second `customer_funds` declaration without the holder loaded; a
+  rule on a root or message id no profile authors was rejected. Every surviving mutant
+  the reviews reported is now killed by a test.
+- **Regression:** `python -m pytest -q -p no:cacheprovider --ignore=tests/test_tui.py`:
+  1518 passed, 1 skipped. `tests/test_tui.py`, outside this pass by owner instruction:
+  109 passed, 4 failed (the four `test_selectable_log_*` cases that fail on a clean
+  `main` in this container).
+- **Default config through 2026-02-01:** funds-share sum `0.24113803024124408` (Alpha
+  `0.1490`, Beta `0.0921`), inside the band `0.22`–`0.28` and the same as before this
+  pass. No operator message and no failed transfer. Against the previous commit the
+  default world's event stream is equal for 40 ticks apart from `ledgers[]` in the
+  snapshots.
+- All four shipped worlds load with the warnings they had.
+
+### Agency Boundary Audit (ADR-0003)
+
+| # | Check | Result | Evidence |
+|---|---|---|---|
+| 1 | **Static boundary**: no pipeline module contains intent-generation behavior rules. | Pass | The executor lost the reversal and gained a rejection rule for a `Withdraw` the Pop sent. It creates no root and sizes no request. |
+| 2 | **Contract**: Pop contract sections remain the sole authority for intent generation. | Pass | The Pop still sizes `Withdraw` as available balance × share. The instrument accepts it whole or rejects it; it never changes the amount. |
+| 3 | **Config**: behavior-generation knobs sit under Pop config; pipeline config carries no behavior coefficients. | Pass | No config key was added. The new load-time rules reject worlds; they add no behavior. |
+| 4 | **Test**: tests demonstrate Pop-originated intent generation and pipeline non-generation. | Pass | The delivery tests drive the cases through Pop roots, or put a `Withdraw` to the vendor's Pop-facing entry point where a request larger than the Pop would send is needed. |
+| 5 | **Regression**: no new event implies pipeline-authored economic intent creation. | Pass | No new event type. Reversal postings no longer exist. Snapshot `ledgers[]` gained `holder_id`. |
+
+---
+
 ## Money storage, second delivery-review fixes (handoff 92, ADR-0008 decisions 83–94)
 
 **Handoff:** `docs/spec/92-money-storage-handoff.md` (status "Fix pass implemented and

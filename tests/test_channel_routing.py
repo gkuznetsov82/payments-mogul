@@ -676,10 +676,10 @@ async def test_return_is_never_reduced_by_friction_and_only_stopped_by_gates(tmp
     issuer = eng2.model.vendors[ISSUER[0]].products[ISSUER[1]]
     original_own_ratio = issuer.own_ratio
 
-    def gate_returns(ctx, rng, requested_amount=0.0):
+    def gate_returns(ctx, rng, requested_amount=0.0, **kwargs):
         if ctx.root_kind == "Return":
             return 0.0, "TRANSACT_CLOSED"
-        return original_own_ratio(ctx, rng, requested_amount)
+        return original_own_ratio(ctx, rng, requested_amount, **kwargs)
 
     issuer.own_ratio = gate_returns  # type: ignore[method-assign]
     events2 = await _run_ticks(eng2, 1)

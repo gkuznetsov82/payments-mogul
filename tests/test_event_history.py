@@ -511,15 +511,24 @@ async def test_failed_settlement_keeps_the_obligation_and_on_hold_follows_the_ac
 
 @pytest.mark.asyncio
 async def test_ledger_totals_equal_the_sums_over_all_postings_since_tick_0():
-    """Criterion 19, in every tick."""
+    """Criterion 19, in every tick, in the shape of spec 52 §Snapshot
+    additions (ADR-0008 decision 99): one entry per ledger row, keyed
+    `(product_id, ledger_ref, holder_id)`; `net_amount` is the row's opening
+    amount plus the net of its postings. In this fixture every row has one
+    expanded path, so the events are summed per path."""
     eng = _engine()
+    cfg = eng.cfg
+    # The rows the world opens: each link's `opening_balance` opens the
+    # holder's `customer_funds` row of that instrument.
+    opening = {(link.product_id, pop.pop_id): float(link.opening_balance)
+               for pop in cfg.world.pops for link in pop.product_links}
     q = eng.subscribe()
     seen: list[dict] = []
     for _ in range(5):
         tick_events = await _run(eng, 1, q)
         seen.extend(tick_events)
         snap = [e for e in tick_events if e["event"] == "state_snapshot"][-1]["data"]
-        expected: dict[tuple[str, str], list] = {}
+        posted: dict[tuple[str, str], list] = {}
         for e in seen:
             if e["event"] != "posting_entry_event":
                 continue
@@ -527,18 +536,28 @@ async def test_ledger_totals_equal_the_sums_over_all_postings_since_tick_0():
             amt = _amount(d["amount"])
             for ref_key, path_key, sign in (("destination_ledger_ref", "destination_ledger_path", 1),
                                             ("source_ledger_ref", "source_ledger_path", -1)):
-                key = (d["product_id"], d[ref_key])
-                row = expected.setdefault(key, [0.0, 0, d[path_key], d["amount"]["currency"]])
+                row = posted.setdefault((d["product_id"], d[path_key]),
+                                        [0.0, 0, d[ref_key], d["amount"]["currency"]])
                 row[0] += sign * amt
                 row[1] += 1
-        got = {(l["product_id"], l["ledger_ref"]): l for l in snap["ledgers"]}
-        assert set(got) == set(expected)
-        assert list(got) == sorted(got)
-        for key, (net, count, path, currency) in expected.items():
-            row = got[key]
-            assert abs(_amount(row["net_amount"]) - round(net, 2)) < 1e-6, key
+        got = {(l["product_id"], l["path"]): l for l in snap["ledgers"]}
+        assert len(got) == len(snap["ledgers"]), "one entry per ledger row"
+        order = [(l["product_id"], l["ledger_ref"], l["holder_id"] is not None, l["holder_id"] or "")
+                 for l in snap["ledgers"]]
+        assert order == sorted(order)
+        opened = {key for key, row in got.items() if row["holder_id"] is not None
+                  and (row["product_id"], row["holder_id"]) in opening
+                  and row["ledger_ref"] == "customer_funds"}
+        assert set(got) == set(posted) | opened
+        assert {(got[k]["product_id"], got[k]["holder_id"]) for k in opened} == set(opening)
+        for key, row in got.items():
+            net, count, ref, currency = posted.get(key, [0.0, 0, row["ledger_ref"], "USD"])
+            start = opening[(row["product_id"], row["holder_id"])] if key in opened else 0.0
+            assert abs(_amount(row["net_amount"]) - round(start + net, 2)) < 1e-6, key
             assert row["posting_count"] == count
-            assert row["path"] == path and row["currency"] == currency
+            assert row["ledger_ref"] == ref and row["currency"] == currency
+            # A per-holder row names its holder; its path carries the id.
+            assert row["holder_id"] is None or row["holder_id"] in row["path"]
     assert snap["ledgers"], "the fixture must post to a ledger within 5 ticks"
 
 
@@ -643,7 +662,7 @@ def test_store_paging_filters_and_prune_directly():
     assert len(store) == 0 and store.retained_range() == (None, None)
 
 
-def test_accumulator_tracks_obligations_ledgers_and_movements():
+def test_accumulator_tracks_obligations_and_movements():
     acc = SnapshotAccumulator()
     usd = lambda v: {"amount": f"{v:.2f}", "currency": "USD"}
     acc.on_event("invoice_transaction_event", {"invoice_id": "i1", "payable": True, "amount": usd(10)})
@@ -656,15 +675,6 @@ def test_accumulator_tracks_obligations_ledgers_and_movements():
     rows = acc.open_obligations(holds=())
     assert [o["invoice_id"] for o in rows] == ["i1"]
     assert rows[0]["last_resolution"] == {"invoice_id": "i1", "final_status": "failed"}
-    acc.on_event("posting_entry_event", {"product_id": "p", "source_ledger_ref": "a",
-                                         "destination_ledger_ref": "b", "source_ledger_path": "[A]",
-                                         "destination_ledger_path": "[B]", "amount": usd(3)})
-    acc.on_event("posting_entry_event", {"product_id": "p", "source_ledger_ref": "b",
-                                         "destination_ledger_ref": "c", "source_ledger_path": "[B]",
-                                         "destination_ledger_path": "[C]", "amount": usd(1)})
-    totals = {(t.product_id, t.ledger_ref): (round(t.net_amount, 2), t.posting_count, t.path)
-              for t in acc.ledger_totals()}
-    assert totals == {("p", "a"): (-3.0, 1, "[A]"), ("p", "b"): (2.0, 2, "[B]"), ("p", "c"): (1.0, 1, "[C]")}
     acc.on_event("value_transfer_event", {"product_id": "p", "status": "executed", "amount": usd(4),
                                           "source_product_id": "p", "source_container_path": "[S]",
                                           "destination_product_id": "q", "destination_container_path": "[D]"})
@@ -675,7 +685,7 @@ def test_accumulator_tracks_obligations_ledgers_and_movements():
     assert (acc.movement_total("q", "[D]").net_amount, acc.movement_total("q", "[D]").movement_count) == (4.0, 1)
     assert acc.movement_total("x", "[Y]").movement_count == 0
     acc.clear()
-    assert acc.open_obligations(()) == [] and acc.ledger_totals() == []
+    assert acc.open_obligations(()) == [] and acc.movement_total("p", "[S]").movement_count == 0
 
 
 def test_the_per_family_tables_are_gone():

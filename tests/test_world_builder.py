@@ -1439,6 +1439,91 @@ def _wb_side_naming_a_vendor_with_two_products(cfg: dict) -> None:
     vendor["products"].append(twin)
 
 
+def _instrument_with_balances(cfg: dict) -> dict:
+    return next(p for _, p in _products(cfg) if p.get("balance_container_ref"))
+
+
+def _wb_customer_funds_ledger_without_a_holder(cfg: dict) -> None:
+    """Decision 96: the `customer_funds` path keeps no row per holder."""
+    profile = _profile_of(cfg, _instrument_with_balances(cfg))
+    ledger, = [l for l in profile["ledger_construction"] if l["ledger_ref"] == "customer_funds"]
+    assert "[{ctx.holder}]" in ledger["path_pattern"]
+    ledger["path_pattern"] = ledger["path_pattern"].replace("[{ctx.holder}]", "")
+
+
+def _wb_customer_funds_ledger_declared_again_without_a_holder(cfg: dict) -> None:
+    """Decision 96: `customer_funds` declared a second time, product-wide.
+    A posting reads the last path declared for a ref."""
+    profile = _profile_of(cfg, _instrument_with_balances(cfg))
+    ledger, = [l for l in profile["ledger_construction"] if l["ledger_ref"] == "customer_funds"]
+    profile["ledger_construction"].append(
+        {**ledger, "path_pattern": ledger["path_pattern"].replace("[{ctx.holder}]", "")})
+
+
+def _wb_no_posting_that_credits_a_paid_load(cfg: dict) -> None:
+    """Decision 96: no posting on `sd_load_rail_to_issuer` credits `customer_funds`."""
+    profile = _profile_of(cfg, _instrument_with_balances(cfg))
+    kept = [r for r in profile["posting_rules"] if r["trigger_id"] != "sd_load_rail_to_issuer"]
+    assert len(kept) == len(profile["posting_rules"]) - 1
+    profile["posting_rules"] = kept
+
+
+def _wb_side_naming_a_product_its_vendor_does_not_own(cfg: dict) -> None:
+    """Decision 101: the role a product names itself by on its fees is bound
+    to its own vendor together with a product of another vendor."""
+    plain = _plain_product(cfg)
+    vendor = next(v for v in cfg["world"]["vendor_agents"] if plain in v["products"])
+    fee = _profile_of(cfg, plain)["fee_sequences"][0]["fees"][0]
+    other = next(p["product_id"] for vid, p in _products(cfg) if vid != vendor["vendor_id"])
+    plain["pipeline_role_bindings"]["entity_roles"][fee["beneficiary_role"]] = {
+        "agent_id": vendor["vendor_id"], "product_id": other}
+    fee.pop("beneficiary_product_role", None)
+
+
+def _wb_payable_fee_with_no_payer(cfg: dict) -> None:
+    """Decision 101: a payable fee authors no `payer_role` and its product
+    binds no role of that name."""
+    plain = _plain_product(cfg)
+    fee = _profile_of(cfg, plain)["fee_sequences"][0]["fees"][0]
+    assert not fee.get("non_payable_statement")
+    assert "payer_role" not in plain["pipeline_role_bindings"]["entity_roles"]
+    del fee["payer_role"]
+
+
+def _wb_posting_on_an_unknown_trigger(cfg: dict) -> None:
+    """Decision 102."""
+    profile = _profile_of(cfg, _instrument_with_balances(cfg))
+    profile["posting_rules"].append({**profile["posting_rules"][0], "trigger_id": "no_such_trigger"})
+
+
+def _wb_asset_transfer_on_an_unknown_trigger(cfg: dict) -> None:
+    """Decision 102."""
+    profile = _profile_of(cfg, _instrument_with_balances(cfg))
+    profile["asset_transfer_rules"].append(
+        {**profile["asset_transfer_rules"][0], "trigger_id": "no_such_trigger"})
+
+
+def _wb_settlement_demand_on_an_unknown_trigger(cfg: dict) -> None:
+    """Spec 50 §Money storage, validation order: the code of a
+    settlement-demand trigger that matches nothing."""
+    profile = _profile_of(cfg, _instrument_with_balances(cfg))
+    demand = profile["settlement_demand_sequences"][0]["settlement_demands"][0]
+    demand["trigger_ids"] = ["no_such_trigger"]
+
+
+def _wb_claim_end_with_a_container_too(cfg: dict) -> None:
+    """Spec 50 `E_CLAIM_SOURCE_INVALID`: one side of a rule names a claim
+    and a container."""
+    profile = _profile_of(cfg, _instrument_with_balances(cfg))
+    rule = next(r for r in profile["asset_transfer_rules"] if "source_claim" in r)
+    rule["source_container_ref"] = profile["value_container_construction"][0]["container_ref"]
+
+
+def _wb_negative_opening_row(cfg: dict) -> None:
+    """Decision 103: reported by the loader, after the currency of the rows."""
+    _opening_row(cfg)["opening_amount"] = -1.0
+
+
 DELIVERY_REVIEW_CASES = [
     ("E_CLAIM_REF_INVALID", _wb_settlement_ref_bare_string),
     ("E_CLAIM_REF_INVALID", _wb_fee_ref_bare_string),
@@ -1466,6 +1551,16 @@ DELIVERY_REVIEW_CASES = [
     ("E_DEPOSIT_OPENING_INVALID", _wb_empty_opening_rows_on_a_non_custodian),
     ("E_CREDITOR_RECEIPT_MISSING", _wb_creditor_without_a_receipt),
     ("E_INVOICE_PARTY_PRODUCT_MISSING", _wb_side_naming_a_vendor_with_two_products),
+    ("E_CUSTOMER_FUNDS_LEDGER_INVALID", _wb_customer_funds_ledger_without_a_holder),
+    ("E_CUSTOMER_FUNDS_LEDGER_INVALID", _wb_customer_funds_ledger_declared_again_without_a_holder),
+    ("E_CUSTOMER_FUNDS_LEDGER_INVALID", _wb_no_posting_that_credits_a_paid_load),
+    ("E_INVOICE_PARTY_PRODUCT_INVALID", _wb_side_naming_a_product_its_vendor_does_not_own),
+    ("E_FEE_PAYER_MISSING", _wb_payable_fee_with_no_payer),
+    ("E_FEE_TRIGGER_UNKNOWN", _wb_posting_on_an_unknown_trigger),
+    ("E_FEE_TRIGGER_UNKNOWN", _wb_asset_transfer_on_an_unknown_trigger),
+    ("E_FEE_TRIGGER_UNKNOWN", _wb_settlement_demand_on_an_unknown_trigger),
+    ("E_CLAIM_SOURCE_INVALID", _wb_claim_end_with_a_container_too),
+    ("E_OPENING_BALANCE_NEGATIVE_FOR_NON_SINK", _wb_negative_opening_row),
 ]
 _DELIVERY_REVIEW_IDS = [f"{c}:{m.__name__}" for c, m in DELIVERY_REVIEW_CASES]
 

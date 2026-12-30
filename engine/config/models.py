@@ -87,6 +87,10 @@ FEE_FUNDING_RAIL_LOAD = "fee_funding_rail_load"
 CUSTOMER_FUNDS_CASH_CONTAINER_REF = "customer_funds_cash_container"
 CORRESPONDENT_ROLE = "correspondent_product"
 DEFAULT_POP_CLAIM_REF = "own_funds"
+# Spec 40 §Money storage (ADR-0008 decision 96): the ledger the load credit
+# of an instrument is posted from. The per-holder ledger it is posted to is
+# `CUSTOMER_FUNDS_LEDGER_REF` (`engine/pipeline/postings.py`).
+SETTLEMENT_FUNDS_LEDGER_REF = "settlement_funds"
 # Spec 31 §Stage 5 §Spending needs: the closed value sets of a need.
 NEED_GEOGRAPHIES = ("domestic", "overseas")
 NEED_PRESENCES = ("in_person", "e_com")
@@ -326,21 +330,14 @@ class DepositOpeningBalanceConfig(BaseModel):
     typed here: a row that omits it, or carries anything else, is
     `E_CLAIM_OPENING_CURRENCY_INVALID`, which the loader reports
     (`_validate_money_storage`) with the other checks on the rows (spec 50
-    §Money storage). A loaded config always carries an ISO 4217 code."""
+    §Money storage). A loaded config always carries an ISO 4217 code.
+    A negative `opening_amount` is `E_OPENING_BALANCE_NEGATIVE_FOR_NON_SINK`,
+    also reported by the loader, after the currency of the row (ADR-0008
+    decision 103): a loaded config never carries a negative amount."""
     holder_id: str
     claim_ref: str
     opening_amount: float
     currency: Any = None
-
-    @field_validator("opening_amount")
-    @classmethod
-    def non_negative(cls, v: float) -> float:
-        if v < 0:
-            raise ValueError(
-                f"E_OPENING_BALANCE_NEGATIVE_FOR_NON_SINK: deposit_opening_balances[]."
-                f"opening_amount must be >= 0, got {v}"
-            )
-        return v
 
 
 class ProductConfig(BaseModel):
@@ -1708,15 +1705,17 @@ class ValueContainerConstructionConfig(BaseModel):
     path_pattern: str
 
 
-def _check_claim_side(side: str, container_ref, claim, where: str) -> None:
+def claim_side_error(side: str, container_ref, claim, where: str) -> Optional[str]:
     """Spec 50 `E_CLAIM_SOURCE_INVALID`: one side names a container or a
-    claim, never both and never neither."""
+    claim, never both and never neither. Returns the message when the side
+    breaks that. The loader reports it (`_validate_money_storage`), in the
+    place spec 50 §Money storage gives the code (ADR-0008 decision 103), so
+    the models below accept the side as authored."""
     if (container_ref is None) == (claim is None):
         both = "both" if claim is not None else "neither"
-        raise ValueError(
-            f"E_CLAIM_SOURCE_INVALID: {where} authors {both} of {side}_container_ref "
-            f"and {side}_claim; exactly one is required"
-        )
+        return (f"{where} authors {both} of {side}_container_ref "
+                f"and {side}_claim; exactly one is required")
+    return None
 
 
 class AssetTransferRuleConfig(BaseModel):
@@ -1731,13 +1730,13 @@ class AssetTransferRuleConfig(BaseModel):
     value_date_policy: str
     value_date_offset_days: Optional[int] = None
 
-    @model_validator(mode="after")
-    def one_end_per_side(self) -> "AssetTransferRuleConfig":
+    def claim_side_errors(self) -> list[str]:
+        """`E_CLAIM_SOURCE_INVALID` messages of this rule's two sides."""
         where = f"asset_transfer_rules[{self.trigger_id}]"
-        _check_claim_side("source", self.source_container_ref, self.source_claim, where)
-        _check_claim_side("destination", self.destination_container_ref,
-                          self.destination_claim, where)
-        return self
+        errors = [claim_side_error("source", self.source_container_ref, self.source_claim, where),
+                  claim_side_error("destination", self.destination_container_ref,
+                                   self.destination_claim, where)]
+        return [e for e in errors if e is not None]
 
     @field_validator("value_date_policy")
     @classmethod
@@ -1759,8 +1758,11 @@ class FeeConfig(BaseModel):
     fee_id: str
     trigger_ids: list[str] = []
     beneficiary_role: str
-    # Spec 40 §Intent of payer_role: optional for one-direction contracts;
-    # explicit for bilateral contracts where direction can flip.
+    # Spec 40 §Intent of payer_role (ADR-0008 decision 101): a payable fee
+    # names its payer here, or the product binds the role `payer_role`. A
+    # payable fee with neither is `E_FEE_PAYER_MISSING`, which the loader
+    # reports per product that binds the profile. A non-payable statement
+    # (`non_payable_statement`) may omit it.
     payer_role: Optional[str] = None
     beneficiary_product_role: Optional[str] = None
     # Legacy v3 settlement fields retained for back-compat. When the explicit
@@ -1792,6 +1794,12 @@ class FeeConfig(BaseModel):
     # ADR-0007: the creditor's non-payment steps for this fee contract.
     # Omitted means no non-payment consequences.
     non_payment_sequence: Optional[list[NonPaymentStepConfig]] = None
+
+    @property
+    def is_payable(self) -> bool:
+        """Spec 33 §Cardholder fee statement rule: a fee is payable unless it
+        is authored as a non-payable statement."""
+        return not self.non_payable_statement
 
     @field_validator("settlement_value_date_policy")
     @classmethod
@@ -1980,11 +1988,11 @@ class SettlementPaymentPolicyConfig(BaseModel):
             )
         return v
 
-    @model_validator(mode="after")
-    def one_source(self) -> "SettlementPaymentPolicyConfig":
-        _check_claim_side("source", self.source_container_ref, self.source_claim,
-                          f"settlement_payment_policies[{self.applies_to_category}]")
-        return self
+    def claim_side_errors(self) -> list[str]:
+        """`E_CLAIM_SOURCE_INVALID` messages of this policy's source."""
+        error = claim_side_error("source", self.source_container_ref, self.source_claim,
+                                 f"settlement_payment_policies[{self.applies_to_category}]")
+        return [] if error is None else [error]
 
     @field_validator("grace_ticks")
     @classmethod
@@ -2026,20 +2034,17 @@ class LedgerValueContainerMapConfig(BaseModel):
     claim_ref: Optional[str] = None
     mapping_mode: str = "one_to_one"
 
-    @model_validator(mode="after")
-    def one_target(self) -> "LedgerValueContainerMapConfig":
+    def claim_side_errors(self) -> list[str]:
+        """`E_CLAIM_SOURCE_INVALID` messages of this entry's target: one of
+        a container and a claim, and a claim names both of its parts."""
         claim = self.custodian_role is not None or self.claim_ref is not None
         if claim and (self.custodian_role is None or self.claim_ref is None):
-            raise ValueError(
-                f"E_CLAIM_SOURCE_INVALID: ledger_value_container_map[{self.ledger_ref}] "
-                "names a claim and must author both custodian_role and claim_ref"
-            )
+            return [f"ledger_value_container_map[{self.ledger_ref}] "
+                    "names a claim and must author both custodian_role and claim_ref"]
         if (self.container_ref is None) == (not claim):
-            raise ValueError(
-                f"E_CLAIM_SOURCE_INVALID: ledger_value_container_map[{self.ledger_ref}] "
-                "must author exactly one of container_ref and a claim"
-            )
-        return self
+            return [f"ledger_value_container_map[{self.ledger_ref}] "
+                    "must author exactly one of container_ref and a claim"]
+        return []
 
     @field_validator("mapping_mode")
     @classmethod
