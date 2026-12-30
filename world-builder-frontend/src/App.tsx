@@ -65,6 +65,7 @@ import {
   type GraphView,
   type NormalizationReport,
   type PipelineScope,
+  type PipelineView,
   type Section,
   type ValidationReport,
 } from "./lib/types";
@@ -105,6 +106,15 @@ function emptyState(): RunState {
   };
 }
 
+// What the page shows while it has no analysis: no session is open and nothing
+// has been run, or the session was closed. These are the same arrays on every
+// render. The graph memos and the layout effect below compare their inputs by
+// identity, so a new `[]` per render would lay the empty graph out again on
+// every render, and the layout pass ends in a state update: a loop.
+const NO_NODES: AnalyzeNode[] = [];
+const NO_EDGES: AnalyzeEdge[] = [];
+const NO_PIPELINE_VIEWS: PipelineView[] = [];
+
 /** The template `New world` opens: the blank `v3_runtime` skeleton (spec 97 §Session API). */
 const BLANK_TEMPLATE = "blank_v3";
 
@@ -120,6 +130,15 @@ interface FormState {
 interface DirtyPrompt {
   reason: string;
   next: (() => void | Promise<void>) | null;
+}
+
+/** The confirmed previews at the top of the draft's undo and redo stacks, as
+ *  far as the page knows them, and the revision they are known for. */
+interface KnownHistory {
+  sessionId: string;
+  revision: number;
+  undo: PreviewBody[];
+  redo: PreviewBody[];
 }
 
 interface ManualOverrides {
@@ -202,6 +221,15 @@ export default function App() {
   // The preview that was last confirmed: its graph diff and rebound list say
   // where a renamed node went (read when the revision it made is rendered).
   const confirmedPreviewRef = useRef<PreviewBody | null>(null);
+  // What the page knows of the top of the draft's undo and redo stacks: the
+  // previews it confirmed itself, newest last, for one revision of one
+  // session. An undo or a redo of a batch the page holds the preview of can
+  // follow a renamed node to its other id (`stepHistory`). The service does
+  // not say which batch an undo took back, so this is trusted only while the
+  // revision is the one the page left the draft at; anything else that moved
+  // the draft (the assistant, an MCP host, a reopened draft's own history)
+  // makes the page know nothing, and then nothing is followed.
+  const knownHistoryRef = useRef<KnownHistory | null>(null);
 
   const graphRef = useRef<GraphCanvasHandle>(null);
   // Mental-map continuity (spec 74 §Mental-map continuity): cache positions
@@ -220,24 +248,19 @@ export default function App() {
   const analysis = session ? session.analysis : run.analysis;
   const validation = session ? session.validation : run.validation;
   const effectiveYaml = session ? session.document.yaml_text : yamlText;
-  const topologyNodes = analysis?.graph.nodes ?? [];
-  const topologyEdges = analysis?.graph.edges ?? [];
-  const pipelineViews = analysis?.pipeline_views ?? [];
+  const topologyNodes = analysis?.graph.nodes ?? NO_NODES;
+  const topologyEdges = analysis?.graph.edges ?? NO_EDGES;
+  const pipelineViews = analysis?.pipeline_views ?? NO_PIPELINE_VIEWS;
   const pipelineAggregate = analysis?.pipeline_aggregate ?? null;
 
   const isAggregateScope = pipelineScope === PIPELINE_SCOPE_AGGREGATE;
 
   // Every node id a view of this analysis can show: the topology graph, the
   // stage nodes of each profile, and the supernode of each profile.
-  const knownNodeIds = useMemo(() => {
-    const ids = new Set<string>(topologyNodes.map((n) => n.id));
-    for (const view of pipelineViews) {
-      ids.add(superNodeId(view.profile_id));
-      for (const n of view.nodes) ids.add(n.id);
-    }
-    for (const n of pipelineAggregate?.nodes ?? []) ids.add(n.id);
-    return ids;
-  }, [topologyNodes, pipelineViews, pipelineAggregate]);
+  const knownNodeIds = useMemo(
+    () => nodeIdsOfViews(topologyNodes, pipelineViews, pipelineAggregate),
+    [topologyNodes, pipelineViews, pipelineAggregate],
+  );
 
   // -------------------------------------------------- active drill-down view
   const activePipelineView = useMemo(() => {
@@ -394,11 +417,15 @@ export default function App() {
     });
   }, [knownNodeIds, overrides]);
 
+  // The ids the last base layout drew (see the cache update below).
+  const shownIdsRef = useRef<ReadonlySet<string>>(new Set());
+
   const baseLayout = useMemo(() => {
     return layoutGraph(layoutNodes, layoutEdges, {
       flavor,
       overrides: activeOverrides,
       hintPositions: positionCacheRef.current,
+      shownBefore: shownIdsRef.current,
       profileBands: pipelineAggregate?.profiles,
       focusNodeId: focusActive ? selectedNodeId : null,
       focusDepth: neighborhoodDepth,
@@ -478,6 +505,10 @@ export default function App() {
         positionCacheRef.current[n.id] = n.position;
       }
     }
+    // What this layout drew. The next layout reads it to tell a node that
+    // comes back into view (a profile expanded again) from one that stayed:
+    // only the first may be moved off a place the author dropped a node on.
+    shownIdsRef.current = new Set(baseLayout.nodes.map((n) => n.id));
   }
 
   const laidOut = elkOverlay ?? baseLayout;
@@ -490,6 +521,13 @@ export default function App() {
   const pendingFitRef = useRef(false);
   const lastNodeCountRef = useRef(0);
   const laidOutCount = laidOut.nodes.length;
+
+  // The whole graph was replaced: a new analysis arrived with no session open
+  // (the viewer of spec 74), or Expand all / Collapse all was pressed in the
+  // aggregate Pipeline view. The viewport of the graph that was shown says
+  // nothing about this one, so the view is fitted (see the effect below). An
+  // ordinary edit of an open session never asks for this.
+  const fitReplacedGraphRef = useRef(false);
 
   // The viewport the author set. One viewport serves every view, so what is
   // kept is where it was last set by hand (a pan, a zoom, the controls, Fit
@@ -504,6 +542,8 @@ export default function App() {
   });
   if (viewerRunRef.current.analysis !== run.analysis) {
     viewerRunRef.current = { analysis: run.analysis, serial: viewerRunRef.current.serial + 1 };
+    // A new analysis with no session open replaces the whole graph.
+    if (run.analysis && !session) fitReplacedGraphRef.current = true;
   }
   const documentKey = session
     ? `session|${session.session_id}|${session.revision}`
@@ -538,11 +578,34 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [laidOutCount, session?.session_id, layoutNonce]);
 
+  // The fit of a replaced graph waits until the layout that is shown is the
+  // layout of that graph: the asynchronous pass keeps showing the earlier
+  // graph until it lands. Its timers are not tied to the node count, which
+  // changes when the pass lands; a later fit of this kind replaces them.
+  const replacedFitTimersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
+  useEffect(() => () => replacedFitTimersRef.current.forEach(clearTimeout), []);
+  useEffect(() => {
+    if (!fitReplacedGraphRef.current) return;
+    if (layoutNodes.length === 0) {
+      // Nothing to show, so nothing to fit.
+      fitReplacedGraphRef.current = false;
+      return;
+    }
+    const shown = new Set(laidOut.nodes.map((n) => n.id));
+    if (shown.size !== layoutNodes.length || !layoutNodes.every((n) => shown.has(n.id))) return;
+    fitReplacedGraphRef.current = false;
+    replacedFitTimersRef.current.forEach(clearTimeout);
+    // Twice, as above: once the nodes are measured, and once more after it.
+    replacedFitTimersRef.current = [80, 600].map((ms) => setTimeout(fitByPage, ms));
+  }, [laidOut, layoutNodes, fitByPage]);
+
   // After a confirmed batch, an undo, a redo or a refresh the page shows
   // another revision of the draft, and the selection must name a node that is
   // still there. A renamed node is followed to its new id when the confirmed
   // preview says where it went; any other selection of a node that is gone is
-  // cleared. This is settled while rendering the new revision (React renders
+  // cleared (an undo or a redo of a rename the page confirmed selects the
+  // node under its other id afterwards: `stepHistory`). This is settled while
+  // rendering the new revision (React renders
   // again at once with the new selection), so the details pane never asks
   // for, or describes, an entity the draft no longer has.
   const [reconciled, setReconciled] = useState<{ sessionId: string; revision: number } | null>(
@@ -791,10 +854,13 @@ export default function App() {
 
   function expandAllProfiles() {
     const all = new Set<string>(pipelineViews.map((v) => v.profile_id));
+    // Every supernode gives way to its stage nodes: another graph, fitted.
+    fitReplacedGraphRef.current = true;
     setExpandedProfiles(all);
   }
 
   function collapseAllProfiles() {
+    fitReplacedGraphRef.current = true;
     setExpandedProfiles(new Set());
   }
 
@@ -1137,10 +1203,77 @@ export default function App() {
     const open = editor.currentPreview;
     confirmedPreviewRef.current = open?.kind === "proposed" ? open.body : null;
     const fromTray = trayPreviewOpen;
+    const body = confirmedPreviewRef.current;
     const state = await editor.apply();
     if (!state) return;
+    // The batch is now the top of the undo stack, and nothing can be redone.
+    // What the page knew below it still holds when the preview was made on
+    // the revision the page knew (a stale preview is refused by the service).
+    const known = knownHistoryRef.current;
+    const below =
+      known && body && known.sessionId === state.session_id && known.revision === body.base_revision
+        ? known.undo
+        : [];
+    knownHistoryRef.current =
+      body && state.applied_preview_id === body.preview_id
+        ? { sessionId: state.session_id, revision: state.revision, undo: [...below, body], redo: [] }
+        : null;
     setTrayPreviewOpen(false);
     if (fromTray) setBatch([]);
+  }
+
+  /** Undo or redo the last batch. When the selected node is gone afterwards
+   *  and the batch was a rename of it, the selection follows the node to its
+   *  other id. That is done only for a batch the page holds the confirmed
+   *  preview of (`knownHistoryRef`); otherwise the selection of a node that
+   *  is gone is cleared, as for any other revision (see `reconciled`). */
+  async function stepHistory(direction: "undo" | "redo") {
+    const before = editor.session;
+    if (!before) return;
+    const selected = selectedNodeId;
+    const focused = focusedNodeId;
+    const known = knownHistoryRef.current;
+    const usable =
+      known !== null &&
+      known.sessionId === before.session_id &&
+      known.revision === before.revision;
+    const stack = usable ? (direction === "undo" ? known.undo : known.redo) : [];
+    const body = stack.length > 0 ? stack[stack.length - 1] : null;
+    const state = direction === "undo" ? await editor.undo() : await editor.redo();
+    if (!state) return;
+    // One step of this page and nothing else moved the draft: the service
+    // counts one revision for it.
+    if (
+      !known ||
+      !body ||
+      state.session_id !== before.session_id ||
+      state.revision !== before.revision + 1
+    ) {
+      knownHistoryRef.current = null;
+      return;
+    }
+    knownHistoryRef.current =
+      direction === "undo"
+        ? { ...known, revision: state.revision, undo: known.undo.slice(0, -1), redo: [...known.redo, body] }
+        : { ...known, revision: state.revision, undo: [...known.undo, body], redo: known.redo.slice(0, -1) };
+    if (!selected) return;
+    const present = nodeIdsOfViews(
+      state.analysis.graph.nodes,
+      state.analysis.pipeline_views ?? NO_PIPELINE_VIEWS,
+      state.analysis.pipeline_aggregate ?? null,
+    );
+    if (present.has(selected)) return;
+    const other =
+      direction === "undo"
+        ? nodeIdBeforeRename(selected, body, present)
+        : renamedNodeId(selected, body, present);
+    if (!other) return;
+    // The render of the new revision may already have cleared the selection;
+    // a selection the author made meanwhile is left alone.
+    const follow = (current: string | null) =>
+      current === null || current === selected ? other : current;
+    setSelectedNodeId(follow);
+    if (focused === selected) setFocusedNodeId(follow);
   }
 
   /** Close the preview dialog. Nothing is applied; the tray keeps its batch. */
@@ -1396,7 +1529,7 @@ export default function App() {
           data-testid="btn-undo"
           disabled={!session || session.undo_depth === 0 || editor.busy}
           title={session?.undo_label ? `Undo: ${session.undo_label}` : "Nothing to undo"}
-          onClick={() => void editor.undo()}
+          onClick={() => void stepHistory("undo")}
         >
           Undo
         </button>
@@ -1404,7 +1537,7 @@ export default function App() {
           data-testid="btn-redo"
           disabled={!session || session.redo_depth === 0 || editor.busy}
           title={session?.redo_label ? `Redo: ${session.redo_label}` : "Nothing to redo"}
-          onClick={() => void editor.redo()}
+          onClick={() => void stepHistory("redo")}
         >
           Redo
         </button>
@@ -2151,6 +2284,42 @@ export function renamedNodeId(
     return candidates[0];
   }
   return null;
+}
+
+/**
+ * Where a node was before a confirmed batch renamed it: the inverse of
+ * `renamedNodeId`, for the undo of that batch. `selected` is a node the batch
+ * added; the answer is the one node the batch removed that `renamedNodeId`
+ * follows to `selected`, when the document has it again (`present`). Null
+ * when the batch did not rename the node.
+ */
+export function nodeIdBeforeRename(
+  selected: string,
+  applied: Pick<PreviewBody, "graph_diff" | "rebound" | "removed">,
+  present: Set<string>,
+): string | null {
+  const added = new Set(applied.graph_diff?.nodes_added ?? []);
+  if (!added.has(selected)) return null;
+  const origins = (applied.graph_diff?.nodes_removed ?? []).filter(
+    (old) => present.has(old) && renamedNodeId(old, applied, added) === selected,
+  );
+  return origins.length === 1 ? origins[0] : null;
+}
+
+/** Every node id a view of an analysis can show: the topology graph, the
+ *  stage nodes of each profile, and the supernode of each profile. */
+function nodeIdsOfViews(
+  topologyNodes: AnalyzeNode[],
+  pipelineViews: PipelineView[],
+  pipelineAggregate: AnalysisReport["pipeline_aggregate"],
+): Set<string> {
+  const ids = new Set<string>(topologyNodes.map((n) => n.id));
+  for (const view of pipelineViews) {
+    ids.add(superNodeId(view.profile_id));
+    for (const n of view.nodes) ids.add(n.id);
+  }
+  for (const n of pipelineAggregate?.nodes ?? []) ids.add(n.id);
+  return ids;
 }
 
 /** True when a drawn node of the graph pane lies, in whole or in part,

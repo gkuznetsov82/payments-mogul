@@ -57,7 +57,7 @@ from engine.config.models import (
 from engine.world_builder.editor import document as d
 from engine.world_builder.editor.errors import OperationError
 from engine.world_builder.editor.registry import (
-    BOOLEAN, INTEGER, MONEY, NUMBER, STRING, OpContext, array_of, described, enum, operation,
+    BOOLEAN, INTEGER, MONEY, NUMBER, STRING, FinalIds, OpContext, array_of, described, enum, operation,
 )
 
 #: The class a channel link must point at (spec 50 `E_CHANNEL_LINK_CLASS_INVALID`).
@@ -353,19 +353,26 @@ def _check_claim_opening(doc: dict[str, Any], pop: dict[str, Any], op: str) -> N
                      "found": copy.deepcopy(rows[0]), "codes": codes})
 
 
+def _final_pop(ctx: OpContext, doc: dict[str, Any], pop_id: Any) -> Optional[dict[str, Any]]:
+    """For a deferred check: the Pop an operation knew as `pop_id`, under the
+    id it has at the end of the batch. None when the batch deleted it."""
+    return d.find_pop(doc, ctx.ids.of("pop", pop_id))
+
+
 def _defer_claim_opening(ctx: OpContext, pop_id: str, op: str) -> None:
     def check(doc: dict[str, Any]) -> None:
-        pop = d.find_pop(doc, pop_id)
-        if pop is not None:  # a Pop deleted or renamed later in the batch is not checked here
+        pop = _final_pop(ctx, doc, pop_id)
+        if pop is not None:  # a Pop deleted later in the batch is not checked here
             _check_claim_opening(doc, pop, op)
     ctx.defer(check)
 
 
-def _defer_need_shares(ctx: OpContext, pop_id: str, op: str) -> None:
+def _defer_need_shares(ctx: OpContext, operated_pop_id: str, op: str) -> None:
     def check(doc: dict[str, Any]) -> None:
-        pop = d.find_pop(doc, pop_id)
+        pop = _final_pop(ctx, doc, operated_pop_id)
         if pop is None:
             return
+        pop_id = pop.get("pop_id")
         needs = [n for n in _pop_list(pop, "spending_needs") if isinstance(n, dict)]
         total = sum(_number(n.get("share")) or 0.0 for n in needs)
         if not needs or abs(total - 1.0) > _NEED_SUM_TOLERANCE:
@@ -379,11 +386,12 @@ def _defer_need_shares(ctx: OpContext, pop_id: str, op: str) -> None:
     ctx.defer(check)
 
 
-def _defer_channel_shares(ctx: OpContext, pop_id: str, op: str) -> None:
+def _defer_channel_shares(ctx: OpContext, operated_pop_id: str, op: str) -> None:
     def check(doc: dict[str, Any]) -> None:
-        pop = d.find_pop(doc, pop_id)
+        pop = _final_pop(ctx, doc, operated_pop_id)
         if pop is None:
             return
+        pop_id = pop.get("pop_id")
         total = sum(_number(link.get("spend_share")) or 0.0
                     for link in _pop_list(pop, "channel_links") if isinstance(link, dict))
         if total > 1.0 + _CHANNEL_SUM_TOLERANCE:
@@ -405,58 +413,78 @@ def _own_funds_facts(ctx: OpContext, pop: dict[str, Any]) -> None:
     own = _own_funds(pop)
     if own is None:
         return
-    pop_id = pop.get("pop_id")
+    # The values are those of this moment; the ids are asked again after the
+    # batch, so a Pop or a custodian renamed later is named by its final id.
+    operated_pop_id = pop.get("pop_id")
     count = _number(pop.get("pop_count"))
+    pop_count = pop.get("pop_count")
     per_unit = d.money_amount(own.get("opening_amount"))
     share = _effective_cash_share(own)
     scale = _amount_scale_dp(ctx.doc)
-    ctx.money_fact(
-        amount="Pop cash",
-        profile_and_field=(f"built-in container '{POP_CASH_CONTAINER_REF}' (not authored); "
-                           "world.pops[].own_funds.opening_amount and cash_share"),
-        holder=f"Pop '{pop_id}'",
-        opening_amount=None if count is None else round(share * per_unit * count, scale),
-        payment_source="the Pop's cash in hand",
-        runtime_resolution=("income is split by cash_share; cash pays the remainder of a Load "
-                            "after the claim, and MAL absorption"),
-        pop_id=pop_id, cash_share=share, opening_amount_per_unit=per_unit, pop_count=pop.get("pop_count"),
-    )
-    ref = _custodian_of(own)
-    if ref is None:
+
+    def cash(ids: FinalIds) -> dict[str, Any]:
+        pop_id = ids.of("pop", operated_pop_id)
+        return dict(
+            amount="Pop cash",
+            profile_and_field=(f"built-in container '{POP_CASH_CONTAINER_REF}' (not authored); "
+                               "world.pops[].own_funds.opening_amount and cash_share"),
+            holder=f"Pop '{pop_id}'",
+            opening_amount=None if count is None else round(share * per_unit * count, scale),
+            payment_source="the Pop's cash in hand",
+            runtime_resolution=("income is split by cash_share; cash pays the remainder of a Load "
+                                "after the claim, and MAL absorption"),
+            pop_id=pop_id, cash_share=share, opening_amount_per_unit=per_unit, pop_count=pop_count,
+        )
+
+    ctx.money_fact_by(cash)
+    operated_ref = copy.deepcopy(_custodian_of(own))
+    if operated_ref is None:
         return
-    ctx.money_fact(
-        amount="Pop bank claim",
-        profile_and_field=(f"deposit_opening_balances[] on custodian product "
-                           f"({ref.get('vendor_id')}, {ref.get('product_id')})"),
-        holder=f"holder_id '{pop_id}', claim_ref '{_claim_ref(own)}'",
-        opening_amount=(None if count is None
-                        else round((1.0 - share) * per_unit * count, scale) if share < 1.0 else 0.0),
-        payment_source="the custodian's cash behind that row",
-        runtime_resolution=("claim first, then cash; a row exists only while cash_share is below 1 "
-                            "(E_POP_CLAIM_OPENING_INVALID)"),
-        pop_id=pop_id, cash_share=share, claim_ref=_claim_ref(own),
-        custodian_product=copy.deepcopy(ref),
-    )
-    _defer_single_claim_fact(ctx, ctx.money_facts[-1])
+    claim_ref = _claim_ref(own)
+
+    def claim(ids: FinalIds) -> dict[str, Any]:
+        pop_id = ids.of("pop", operated_pop_id)
+        ref = ids.ref(operated_ref)
+        return dict(
+            amount="Pop bank claim",
+            profile_and_field=(f"deposit_opening_balances[] on custodian product "
+                               f"({ref.get('vendor_id')}, {ref.get('product_id')})"),
+            holder=f"holder_id '{pop_id}', claim_ref '{claim_ref}'",
+            opening_amount=(None if count is None
+                            else round((1.0 - share) * per_unit * count, scale) if share < 1.0 else 0.0),
+            payment_source="the custodian's cash behind that row",
+            runtime_resolution=("claim first, then cash; a row exists only while cash_share is below 1 "
+                                "(E_POP_CLAIM_OPENING_INVALID)"),
+            pop_id=pop_id, cash_share=share, claim_ref=claim_ref,
+            custodian_product=ref,
+        )
+
+    _defer_single_claim_fact(ctx, ctx.money_fact_by(claim))
 
 
 def _defer_single_claim_fact(ctx: OpContext, fact: dict[str, Any]) -> None:
     """Name the Pop bank claim once per batch. When the same batch writes the
     Pop's row with `set_deposit_opening`, that operation names the row with
-    the amount it wrote, and the `fact` this family emitted is dropped."""
-    pop_id, claim_ref, ref = fact["pop_id"], fact["claim_ref"], fact["custodian_product"]
+    the amount it wrote, and the `fact` this family emitted is dropped.
+
+    Read after the batch: the fact then names the Pop and the custodian by
+    their final ids, and the ids in the arguments of each applied
+    `set_deposit_opening` are followed to their final ids the same way."""
 
     def check(doc: dict[str, Any]) -> None:
+        pop_id, claim_ref, ref = fact["pop_id"], fact["claim_ref"], fact["custodian_product"]
         found = d.find_product(doc, ref.get("product_id"), ref.get("vendor_id"))
         if found is None or not _claim_rows(found[1], pop_id, claim_ref):
             return  # no row at the end of the batch: nothing else names the claim
         vendor, custodian = found
-        for entry in ctx.expanded:
+        for entry, ids in ctx.applied():
             args = entry.get("args") or {}
-            if (entry.get("op") == _SET_DEPOSIT_OPENING
-                    and args.get("holder_id") == pop_id and args.get("claim_ref") == claim_ref
-                    and args.get("product_id") == custodian.get("product_id")
-                    and args.get("vendor_id") in (None, vendor.get("vendor_id"))):
+            if entry.get("op") != _SET_DEPOSIT_OPENING or args.get("claim_ref") != claim_ref:
+                continue
+            vendor_id, product_id = ids.product(args.get("product_id"), args.get("vendor_id"))
+            if (ids.of(("pop", "product"), args.get("holder_id")) == pop_id
+                    and product_id == custodian.get("product_id")
+                    and vendor_id in (None, vendor.get("vendor_id"))):
                 ctx.money_facts[:] = [f for f in ctx.money_facts if f is not fact]
                 return
     ctx.defer(check)
@@ -480,26 +508,34 @@ def _opening_balance_fact(ctx: OpContext, pop: dict[str, Any], link: dict[str, A
                 links_total += d.money_amount(entry.get("opening_balance"))
     # An instrument that is in the document and holds no balances.
     has_balance = found is None or bool(found[1].get("balance_container_ref"))
-    ctx.money_fact(
-        amount="Instrument opening balance",
-        profile_and_field="world.pops[].product_links[].opening_balance",
-        holder=(f"Pop '{pop.get('pop_id')}' on instrument "
-                f"({link.get('vendor_id')}, {link.get('product_id')})"),
-        opening_amount=d.money_amount(link.get("opening_balance")),
-        payment_source=(
-            (f"the issuer's '{CUSTOMER_FUNDS_CASH_CONTAINER_REF}' opening in "
-             "value_container_balances of that instrument") if has_balance else
-            ("none: the instrument has no balance_container_ref, so it holds no balance for "
-             "the Pop and no issuer cash stands behind one")),
-        runtime_resolution=(
-            ("already settled funds: opens the Pop's customer_funds row; "
-             "E_OPENING_CASH_SHORT when the issuer's opening cash is below the sum "
-             "of the link opening balances") if has_balance else
-            ("no balance opens: an opening_balance above 0 on this link is "
-             "E_OPENING_BALANCE_WITHOUT_CONTAINER")),
-        pop_id=pop.get("pop_id"), vendor_id=link.get("vendor_id"), product_id=link.get("product_id"),
-        issuer_cash_opening=issuer_cash, link_opening_balances_total=links_total,
-    )
+    operated = (pop.get("pop_id"), link.get("vendor_id"), link.get("product_id"))
+    opening = d.money_amount(link.get("opening_balance"))
+
+    def fact(ids: FinalIds) -> dict[str, Any]:
+        # The Pop and the instrument by the ids they have after the batch.
+        pop_id = ids.of("pop", operated[0])
+        vendor_id, product_id = ids.product(operated[2], operated[1])
+        return dict(
+            amount="Instrument opening balance",
+            profile_and_field="world.pops[].product_links[].opening_balance",
+            holder=f"Pop '{pop_id}' on instrument ({vendor_id}, {product_id})",
+            opening_amount=opening,
+            payment_source=(
+                (f"the issuer's '{CUSTOMER_FUNDS_CASH_CONTAINER_REF}' opening in "
+                 "value_container_balances of that instrument") if has_balance else
+                ("none: the instrument has no balance_container_ref, so it holds no balance for "
+                 "the Pop and no issuer cash stands behind one")),
+            runtime_resolution=(
+                ("already settled funds: opens the Pop's customer_funds row; "
+                 "E_OPENING_CASH_SHORT when the issuer's opening cash is below the sum "
+                 "of the link opening balances") if has_balance else
+                ("no balance opens: an opening_balance above 0 on this link is "
+                 "E_OPENING_BALANCE_WITHOUT_CONTAINER")),
+            pop_id=pop_id, vendor_id=vendor_id, product_id=product_id,
+            issuer_cash_opening=issuer_cash, link_opening_balances_total=links_total,
+        )
+
+    ctx.money_fact_by(fact)
 
 
 def _load_route(doc: dict[str, Any], link: dict[str, Any]) -> dict[str, Any]:

@@ -73,6 +73,9 @@ How this module reads the document:
   `world.vendor_agents[<vendor_id>].products[<product_id>].product_label`. A
   derived value has no path of its own: its path is the object it is computed
   from, then `#` and its key.
+- An integer no float can hold (a long `0x...` scalar, say) is read as the
+  text `int_text` gives, wherever the draft has it: no pane is refused for a
+  number that cannot be formatted or computed with (`_showable`).
 - An edit hint and an action are offered only when the live registry has the
   operation and declares every argument the hint uses. Nothing here names an
   operation the registry does not hold, and kits are looked up at call time.
@@ -450,10 +453,96 @@ def _at(base: str, list_key: str, rows: Any, index: int) -> str:
     return f"{prefix}[{index}]"
 
 
+def int_text(value: int) -> str:
+    """A short text for an integer too large to be shown as a number.
+
+    It carries the sign, the size in bits and the first and last 32 bits in
+    hex, so two such integers of one size seldom read the same. Nothing here
+    converts the integer to decimal digits, which Python refuses for an
+    integer of more than a few thousand of them.
+    """
+    bits = value.bit_length()
+    magnitude = abs(value)
+    head = magnitude >> max(bits - 32, 0)
+    return (f"<integer too large to show: {'-' if value < 0 else ''}0x{head:08x}...{magnitude & 0xFFFFFFFF:08x}, "
+            f"{bits} bits; see the YAML text>")
+
+
+def _beyond_float(value: Any) -> bool:
+    """Whether the value is an integer no float can hold. Such an integer
+    cannot be computed with here, and a longer one cannot even be written as
+    digits: both are shown as text (`int_text`)."""
+    if isinstance(value, bool) or not isinstance(value, int) or value.bit_length() < 1000:
+        return False
+    try:
+        float(value)
+    except OverflowError:
+        return True
+    return False
+
+
+def _showable(doc: Any) -> Any:
+    """The draft as the panes read it: the same object when every integer in
+    it fits a float, else a copy in which each integer that does not is the
+    text `int_text` gives, as a value, as a mapping key and inside a YAML set
+    or pair. So no label, path or derived amount is ever formatted or computed
+    from a number Python cannot format or convert."""
+    pending: list[Any] = [doc]
+    found = False
+    while pending and not found:
+        node = pending.pop()
+        if isinstance(node, dict):
+            found = any(_beyond_float(key) for key in node)
+            pending.extend(node.values())
+        elif isinstance(node, (list, tuple, set, frozenset)):
+            pending.extend(node)
+        else:
+            found = _beyond_float(node)
+    if not found:
+        return doc
+
+    def leaf(value: Any) -> Any:
+        if isinstance(value, tuple):
+            return tuple(leaf(item) for item in value)
+        if isinstance(value, (set, frozenset)):
+            return type(value)(leaf(item) for item in value)
+        return int_text(value) if _beyond_float(value) else value
+
+    root: list[Any] = [None]
+    work: list[tuple[Any, Any, Any]] = [(doc, root, 0)]
+    while work:
+        source, parent, key = work.pop()
+        if isinstance(source, dict):
+            copied: Any = {}
+            for name, child in source.items():
+                name = leaf(name)
+                copied[name] = None      # the key order of the draft is kept
+                work.append((child, copied, name))
+        elif isinstance(source, list):
+            copied = [None] * len(source)
+            work.extend((child, copied, index) for index, child in enumerate(source))
+        else:
+            copied = leaf(source)
+        parent[key] = copied
+    return root[0]
+
+
 def _number(value: Any) -> Optional[float]:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return float(value)
+    try:
+        return float(value)
+    except OverflowError:  # an integer no float holds is no number to compute with
+        return None
+
+
+def _amount(value: Any) -> float:
+    """The number of a money-typed value (`document.money_amount`); zero for
+    an amount no float holds."""
+    try:
+        return d.money_amount(value)
+    except OverflowError:
+        return 0.0
 
 
 def _is_money_object(value: Any) -> bool:
@@ -464,7 +553,7 @@ class _Inspector:
     """Reads one draft document for one inspect call."""
 
     def __init__(self, doc: dict[str, Any], analysis: dict[str, Any]) -> None:
-        self.doc = doc
+        self.doc = _showable(doc)
         self.analysis = analysis or {}
         self._pv: Optional[dict[str, tuple[Any, ...]]] = None
 
@@ -1069,7 +1158,7 @@ class _Inspector:
         count = _number(pop.get("pop_count"))
         share = _number(own.get("cash_share"))
         effective_share = share if custodian_ref is not None and share is not None else 1.0
-        opening = d.money_amount(own.get("opening_amount"))
+        opening = _amount(own.get("opening_amount"))
         scale = self.amount_scale_dp()
         cash = round(effective_share * opening * count, scale) if count is not None else None
         claim = round((1.0 - effective_share) * opening * count, scale) if count is not None else None

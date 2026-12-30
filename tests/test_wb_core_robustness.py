@@ -1253,13 +1253,15 @@ def test_diagnostic_without_an_index_names_nothing_when_the_row_is_in_doubt() ->
         enriched("E_REGION_INVALID", message, region_id="region_nowhere"),
         # No row holds the value the message quotes.
         enriched("E_REGION_NOT_FOUND", message, region_id="region_elsewhere"),
-        # The value resolves: the message is not about this row.
-        enriched("E_REGION_NOT_FOUND", f"Pop '{pop_id}' references unknown region 'region_here'",
-                 region_id="region_here"),
         # No message to read.
         enriched("E_REGION_NOT_FOUND", "", region_id="region_nowhere"),
     ):
         assert given["node_id"] is None and "field_path" not in given, given
+    # Whether the quoted value resolves is not judged: the loader said it does
+    # not, and the one row that holds it is the row the message means.
+    resolving = enriched("E_REGION_NOT_FOUND", f"Pop '{pop_id}' references unknown region 'region_here'",
+                         region_id="region_here")
+    assert resolving["node_id"] == f"pop:{pop_id}" and resolving["field_path"] == f"world.pops[{pop_id}].region_id"
     # A last key that is no reference to the rows of another list.
     plain = {"code": "E_POP_NOT_FOUND", "message": f"Pop '{pop_id}' has no label '{pops[0].get('pop_label')}'",
              "path": "world.pops[].pop_label", "node_id": None}
@@ -1270,3 +1272,273 @@ def test_diagnostic_without_an_index_names_nothing_when_the_row_is_in_doubt() ->
            "path": "regions[].region_id", "node_id": None}
     diagnostic_targets.enrich({"errors": [own]}, analysis, doc)
     assert own["node_id"] is None and "field_path" not in own
+
+
+# ===================================================== round 3 of the review
+
+# ------------------------- a-path-without-an-index-never-names-the-wrong-row
+
+
+def _profile_with_posting_rules(doc: dict[str, Any], at_least: int) -> dict[str, Any]:
+    return next(p for p in doc["pipeline"]["pipeline_profiles"] if len(p.get("posting_rules") or []) >= at_least)
+
+
+def test_diagnostic_without_an_index_is_not_misled_by_a_row_that_quotes_the_owner() -> None:
+    """The rule that holds the undefined ledger sits beside a rule whose
+    ledger is the profile's own id (quoted in the message as the owner) and a
+    map row that names the same undefined ledger. The other rule is never
+    the target."""
+    doc = fixture_doc()
+    profile = _profile_with_posting_rules(doc, 2)
+    profile_id = profile["pipeline_profile_id"]
+    profile["posting_rules"][0]["source_ledger_ref"] = "ghost"
+    profile["posting_rules"][1]["source_ledger_ref"] = profile_id
+    profile.setdefault("ledger_value_container_map", []).append(
+        {"ledger_ref": "ghost", "container_ref": "x", "mapping_mode": "one_to_one"})
+    session, error = _one_error(doc, "E_LEDGER_REF_NOT_FOUND")
+    assert error["message"] == f"Profile '{profile_id}': posting_rules.source_ledger_ref 'ghost' not defined"
+    assert error["field_path"] == f"pipeline.pipeline_profiles[{profile_id}].posting_rules[0].source_ledger_ref"
+    assert inspect_mod.inspect_node(session, error["node_id"])["kind"] == "pv_posting"
+    assert error["node_id"].endswith(":0")
+
+
+def test_diagnostic_without_an_index_names_nothing_when_two_rows_hold_quoted_values() -> None:
+    """An opening row names a container another profile defines; a second
+    row of the same product names the product's own profile id, which the
+    message quotes too. Two rows hold a quoted value: no row is named."""
+    doc = fixture_doc()
+    profiles = doc["pipeline"]["pipeline_profiles"]
+    vendor, product = next(
+        (v, p) for v in doc["world"]["vendor_agents"] for p in v["products"]
+        if (p.get("pipeline_role_bindings") or {}).get("value_container_balances"))
+    own = product["pipeline_profile_id"]
+    own_refs = {c["container_ref"] for pr in profiles if pr["pipeline_profile_id"] == own
+                for c in pr.get("value_container_construction") or []}
+    foreign = next(c["container_ref"] for pr in profiles if pr["pipeline_profile_id"] != own
+                   for c in pr.get("value_container_construction") or [] if c["container_ref"] not in own_refs)
+    balances = product["pipeline_role_bindings"]["value_container_balances"]
+    row0, row1 = copy.deepcopy(balances[0]), copy.deepcopy(balances[0])
+    row0["container_ref"], row1["container_ref"] = foreign, own
+    product["pipeline_role_bindings"]["value_container_balances"] = [row0, row1] + balances
+    _, error = _one_error(doc, "E_CONTAINER_REF_NOT_FOUND")
+    assert f"'{foreign}'" in error["message"] and f"'{own}'" in error["message"]
+    assert error["path"].endswith("value_container_balances[].container_ref")
+    assert error["node_id"] is None and "field_path" not in error, error
+
+    # One row alone that holds the quoted value is named, whatever defines it elsewhere.
+    doc = fixture_doc()
+    vendor, product = next(
+        (v, p) for v in doc["world"]["vendor_agents"] for p in v["products"]
+        if (p.get("pipeline_role_bindings") or {}).get("value_container_balances"))
+    product["pipeline_role_bindings"]["value_container_balances"][0]["container_ref"] = foreign
+    _, error = _one_error(doc, "E_CONTAINER_REF_NOT_FOUND")
+    assert error["node_id"] == f"product:{vendor['vendor_id']}/{product['product_id']}"
+    assert error["field_path"].startswith(
+        f"world.vendor_agents[{vendor['vendor_id']}].products[{product['product_id']}]"
+        ".pipeline_role_bindings.value_container_balances[")
+    assert error["field_path"].endswith(".container_ref")
+
+
+def test_diagnostic_without_an_index_reads_the_owner_before_the_value() -> None:
+    """Two Pops name each other's id as their region. The message is about
+    the first: its id is quoted as the owner, the other's as the value."""
+    doc = fixture_doc()
+    first, second = doc["world"]["pops"][0], doc["world"]["pops"][1]
+    first["region_id"], second["region_id"] = second["pop_id"], first["pop_id"]
+    _, error = _one_error(doc, "E_REGION_NOT_FOUND")
+    assert error["message"] == f"Pop '{first['pop_id']}' references unknown region '{second['pop_id']}'"
+    assert error["node_id"] == f"pop:{first['pop_id']}"
+    assert error["field_path"] == f"world.pops[{first['pop_id']}].region_id"
+
+    # A Pop whose region is its own id: one quote names it, the next is its value.
+    doc = fixture_doc()
+    pop = doc["world"]["pops"][-1]
+    pop["region_id"] = pop["pop_id"]
+    _, error = _one_error(doc, "E_REGION_NOT_FOUND")
+    assert error["node_id"] == f"pop:{pop['pop_id']}"
+
+
+def test_diagnostic_without_an_index_names_the_row_in_the_plain_cases() -> None:
+    def with_regions(doc: dict[str, Any]) -> None:
+        doc["calendars"] = [{"calendar_id": "calendar_here", "weekend_profile": "sat_sun"}]
+        doc["regions"] = [{"region_id": "region_here", "calendar_id": "calendar_here"},
+                          {"region_id": "region_there", "calendar_id": "calendar_here"}]
+
+    # A vendor's region, among vendors and Pops whose region is defined.
+    doc = fixture_doc()
+    with_regions(doc)
+    for entity in doc["world"]["vendor_agents"] + doc["world"]["pops"]:
+        entity["region_id"] = "region_here"
+    vendor = doc["world"]["vendor_agents"][-1]
+    vendor["region_id"] = "region_nowhere"
+    session, error = _one_error(doc, "E_REGION_NOT_FOUND")
+    assert error["path"] == "world.vendor_agents[].region_id"
+    assert error["node_id"] == f"vendor:{vendor['vendor_id']}" and error["graph_view"] == "topology"
+    assert error["field_path"] == f"world.vendor_agents[{vendor['vendor_id']}].region_id"
+    assert error["node_id"] in {n["id"] for n in session.analysis["graph"]["nodes"]}
+
+    # A Pop's region, likewise.
+    doc = fixture_doc()
+    with_regions(doc)
+    for entity in doc["world"]["vendor_agents"] + doc["world"]["pops"]:
+        entity["region_id"] = "region_there"
+    pop = doc["world"]["pops"][-1]
+    pop["region_id"] = "region_nowhere"
+    _, error = _one_error(doc, "E_REGION_NOT_FOUND")
+    assert error["node_id"] == f"pop:{pop['pop_id']}" and error["field_path"] == f"world.pops[{pop['pop_id']}].region_id"
+
+    # A region's calendar.
+    doc = fixture_doc()
+    with_regions(doc)
+    doc["regions"][1]["calendar_id"] = "calendar_nowhere"
+    _, error = _one_error(doc, "E_CALENDAR_NOT_FOUND")
+    assert error["path"] == "regions[].calendar_id"
+    assert error["node_id"] == "region:region_there" and error["field_path"] == "regions[region_there].calendar_id"
+
+    # A posting rule's source and destination ledger.
+    for side in ("source_ledger_ref", "destination_ledger_ref"):
+        doc = fixture_doc()
+        profile = _profile_with_posting_rules(doc, 3)
+        profile["posting_rules"][2][side] = "ledger_nowhere"
+        session, error = _one_error(doc, "E_LEDGER_REF_NOT_FOUND")
+        assert error["path"] == f"pipeline.pipeline_profiles[].posting_rules[].{side}"
+        assert error["field_path"] == (
+            f"pipeline.pipeline_profiles[{profile['pipeline_profile_id']}].posting_rules[2].{side}")
+        assert inspect_mod.inspect_node(session, error["node_id"])["kind"] == "pv_posting"
+
+
+# ------------------------------------------- exportable-says-what-export-does
+
+
+def _huge_seed_text() -> str:
+    text = template_yaml(FIXTURE)
+    assert text.count("seed:") == 1
+    return text.replace("seed:", f"seed: {HUGE_HEX} #", 1)
+
+
+def test_exportable_is_false_when_the_export_would_be_refused(client: TestClient) -> None:
+    """The loader accepts a seed too long to be written as digits and the
+    normalizer cannot write it: the draft is valid, as `POST /validate`
+    says, and it is not exportable. The refusal names the value."""
+    text = _huge_seed_text()
+    report = client.post("/validate", json={"yaml_text": text}).json()
+    assert report["valid"] is True
+    state = open_ok(client, yaml_text=text)
+    assert state["valid"] is True and state["validation"]["valid"] is True
+    assert state["validation"]["errors"] == []
+    assert state["exportable"] is False
+    blockers = state["export_blockers"]
+    assert [b["code"] for b in blockers] == ["EXPORT_VALUE_UNWRITABLE"]
+    assert blockers[0]["path"] == "scenario.seed" and blockers[0]["severity"] == "error"
+    assert "scenario.seed" in blockers[0]["message"] and "24000 bits" in blockers[0]["message"]
+    assert not blockers[0]["code"].startswith("E_")            # no validation code
+    session_id = state["session_id"]
+    assert get_state(client, session_id)["exportable"] is False
+
+    answer = client.post(f"/session/{session_id}/export")
+    assert answer.status_code == 409, answer.text
+    body = answer.json()
+    assert body["ok"] is False and body["reason"] == "export_refused"
+    assert body["errors"] == blockers                         # the list the UI shows
+    # The same from the store, which the MCP server and the assistant call.
+    session = store.get(session_id)
+    assert session.valid is True and session.exportable is False
+    with pytest.raises(EditorError) as refusal:
+        session.export()
+    assert refusal.value.to_dict()["errors"] == session.export_blockers
+
+
+def test_exportable_agrees_with_export_for_valid_and_invalid_drafts(client: TestClient) -> None:
+    fine = open_ok(client, template=FIXTURE)
+    assert fine["valid"] is True and fine["exportable"] is True and fine["export_blockers"] == []
+    assert client.post(f"/session/{fine['session_id']}/export").status_code == 200
+
+    broken = open_ok(client, template=BLANK)
+    assert broken["valid"] is False and broken["exportable"] is False
+    # Hard errors are in `validation`; they are not repeated as blockers.
+    assert broken["export_blockers"] == []
+    answer = client.post(f"/session/{broken['session_id']}/export")
+    assert answer.status_code == 409
+    assert [e["code"] for e in answer.json()["errors"]] == [e["code"] for e in broken["validation"]["errors"]]
+
+    # An unwritable value in a draft with hard errors: the loader's errors come first.
+    odd = open_ok(client, yaml_text=f"config_version: v0\nx: {HUGE_HEX}\n")
+    assert odd["valid"] is False and odd["exportable"] is False and odd["export_blockers"] == []
+
+
+def test_exportable_follows_the_document_through_undo_and_redo(client: TestClient) -> None:
+    session = SessionStore().open(template=FIXTURE)
+    assert session.exportable is True
+    pop_id = session.doc["world"]["pops"][0]["pop_id"]
+    session.apply(session.preview([op("update_pop", pop_id=pop_id, region_id="region_nowhere")])["preview_id"])
+    assert session.valid is False and session.exportable is False
+    assert session.undo_last()["exportable"] is True
+    assert session.redo_last()["exportable"] is False
+
+
+def test_exportable_is_decided_when_the_document_is_set_not_when_the_state_is_read(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    from engine.world_builder.editor import session as session_mod
+
+    calls: list[int] = []
+    normalize = session_mod.normalize_yaml_string
+
+    def counted(text: str) -> Any:
+        calls.append(1)
+        return normalize(text)
+
+    monkeypatch.setattr(session_mod, "normalize_yaml_string", counted)
+    session = SessionStore().open(template=FIXTURE)
+    assert len(calls) == 1
+    for _ in range(3):
+        assert session.state()["exportable"] is True
+    assert len(calls) == 1
+    pop_id = session.doc["world"]["pops"][0]["pop_id"]
+    body = session.preview([op("update_pop", pop_id=pop_id, pop_label="Renamed for the count")])
+    assert len(calls) == 1                                   # a preview is not the document
+    session.apply(body["preview_id"])
+    assert len(calls) == 2 and session.state()["exportable"] is True and len(calls) == 2
+
+
+# ----------------------------------------- json_safe-on-sets-and-huge-keys
+
+
+def test_json_safe_writes_a_set_that_holds_an_integer_too_long_to_write() -> None:
+    for members in ({HUGE}, {HUGE, -HUGE, 3, "a"}, frozenset({(1, HUGE), (2, 3)})):
+        shown = editor_api.json_safe({"x": members})
+        json.dumps(shown)                                      # nothing in it raises
+        assert len(shown["x"]) == len(members)
+    assert editor_api.json_safe({HUGE, 3}) == sorted(
+        [editor_api.json_safe(HUGE), 3], key=repr)
+    # The order of a set that could always be written is unchanged.
+    assert editor_api.json_safe({"b", "a", 3}) == [json.loads(json.dumps(v)) for v in sorted({"b", "a", 3}, key=repr)]
+
+
+def test_json_safe_keeps_distinct_integers_too_long_to_write_distinct() -> None:
+    values = [HUGE, -HUGE, HUGE - 1, HUGE >> 1, HUGE ^ (0xF << 23990)]
+    texts = [editor_api.json_safe(v) for v in values]
+    assert all(isinstance(t, str) and "integer too large to show" in t and len(t) < 100 for t in texts)
+    assert len(set(texts)) == len(values)                      # sign, size, first and last digits
+    assert "-0x" in texts[1] and "-0x" not in texts[0]
+    keyed = editor_api.json_safe({v: i for i, v in enumerate(values)})
+    assert sorted(keyed.values()) == list(range(len(values)))  # no key collapsed
+    # Two keys that read the same stay two entries, whatever they are.
+    twins = editor_api.json_safe({HUGE: "a", HUGE ^ (1 << 12000): "b", 1: "one", "1": "text one"})
+    assert sorted(twins.values()) == ["a", "b", "one", "text one"]
+    assert twins["1"] == "one" and twins["1 (2)"] == "text one"
+
+
+def test_a_set_of_integers_too_long_to_write_opens_as_a_draft(client: TestClient) -> None:
+    text = "config_version: v0\nx: !!set\n  ? " + HUGE_HEX + "\n"
+    response = client.post("/session/open", json={"yaml_text": text})
+    assert response.status_code == 200, response.text
+    state = response.json()
+    assert state["document"]["parses"] is True and state["document"]["yaml_text"] == text
+    assert len(state["document"]["parsed"]["x"]) == 1
+    assert "integer too large to show" in state["document"]["parsed"]["x"][0]
+    assert client.get("/session/current").json()["session_id"] == state["session_id"]
+
+    # Two keys too long to write, of one size and opposite sign, stay two keys.
+    text = f"config_version: v0\nx:\n  ? {HUGE_HEX}\n  : plus\n  ? -{HUGE_HEX}\n  : minus\n"
+    state = open_ok(client, yaml_text=text)
+    assert sorted(state["document"]["parsed"]["x"].values()) == ["minus", "plus"]

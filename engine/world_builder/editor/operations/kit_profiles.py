@@ -169,7 +169,7 @@ def _funding_demand(profile_id: str, sequence_id: str, demand_id: str, trigger_i
 
 
 def custodian_profile(profile_id: str, *, self_product_role: str, cash_container_ref: str,
-                      deposit_container_ref: str) -> list[Op]:
+                      deposits_container_ref: str) -> list[Op]:
     """Spec 40 §Money storage: a cash container, exactly one `{ctx.holder}`
     deposit container, both payment policies sourced from the cash, and
     `Load` forwarded as `Load-Funding` to the instrument's funding rail."""
@@ -180,7 +180,7 @@ def custodian_profile(profile_id: str, *, self_product_role: str, cash_container
                             CUSTODIAN_LOAD_DESTINATION),
         ("add_container", {"pipeline_profile_id": profile_id, "container_ref": cash_container_ref,
                            "path_pattern": _path("Container", own, "Cash")}),
-        ("add_container", {"pipeline_profile_id": profile_id, "container_ref": deposit_container_ref,
+        ("add_container", {"pipeline_profile_id": profile_id, "container_ref": deposits_container_ref,
                            "path_pattern": _path("Container", own, "Deposit",
                                                  _role(CTX_HOLDER_PLACEHOLDER))}),
         ("add_payment_policy", {"pipeline_profile_id": profile_id, "applies_to_category": FEE_CATEGORY,

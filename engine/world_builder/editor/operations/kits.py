@@ -81,6 +81,7 @@ from engine.world_builder.editor.registry import (
     MONEY,
     NUMBER,
     STRING,
+    FinalIds,
     OpContext,
     array_of,
     described,
@@ -352,7 +353,7 @@ def _container_opening(product: dict[str, Any], container_ref: Any) -> Optional[
 
 
 def _deposit_rows(custodian: dict[str, Any]) -> list[dict[str, Any]]:
-    return [row for row in (custodian.get("deposit_opening_balances") or []) if isinstance(row, dict)]
+    return d.rows(custodian, "deposit_opening_balances")
 
 
 def _any_banked(doc: dict[str, Any]) -> bool:
@@ -410,8 +411,15 @@ def _backing_plan(
     return None
 
 
-def _apply_backing(ctx: OpContext, kit: str, plan: Optional[dict[str, Any]], what: str) -> None:
-    """Raise the backing cash a plan decided on, and say so."""
+def _final_container(ids: FinalIds, container_ref: Any, profile_id: Any) -> Any:
+    """A container of a profile by the reference it has after the batch."""
+    return ids.of("container", container_ref, profile_id) if profile_id else container_ref
+
+
+def _apply_backing(ctx: OpContext, kit: str, plan: Optional[dict[str, Any]], what: Any) -> None:
+    """Raise the backing cash a plan decided on, and say so. `what` is the
+    text of what the cash stands behind, or `what(ids)` when that text names a
+    party by id: the fact names every party by its id after the batch."""
     if plan is None:
         return
     op_args = {"product_id": plan["product_id"], "vendor_id": plan["vendor_id"],
@@ -419,18 +427,27 @@ def _apply_backing(ctx: OpContext, kit: str, plan: Optional[dict[str, Any]], wha
     if plan["currency"]:
         op_args["currency"] = plan["currency"]
     ctx.apply("set_container_opening", op_args)
-    ctx.money_fact(
-        amount="Backing cash top-up",
-        profile_and_field=(f"product '{plan['product_id']}' pipeline_role_bindings."
-                           f"value_container_balances[container_ref={plan['container_ref']}]"
-                           ".opening_amount"),
-        holder=f"product '{plan['product_id']}' of vendor '{plan['vendor_id']}'",
-        opening_amount={"from": plan["from"], "raised_by": plan["by"], "to": plan["to"]},
-        payment_source=(f"new opening cash of container '{plan['container_ref']}': the kit raises "
-                        f"it by the amount it opens ({what})"),
-        runtime_resolution=(f"the cash behind {what}; it must cover {plan['needed']:g} after "
-                            f"this kit, else {plan['code']}"),
-        kit=kit, product_id=plan["product_id"], container_ref=plan["container_ref"])
+    found = d.find_product(ctx.doc, plan["product_id"], plan["vendor_id"])
+    profile_id = found[1].get("pipeline_profile_id") if found is not None else None
+
+    def fact(ids: FinalIds) -> dict[str, Any]:
+        vendor_id, product_id = ids.product(plan["product_id"], plan["vendor_id"])
+        container_ref = _final_container(ids, plan["container_ref"], profile_id)
+        what_text = what(ids) if callable(what) else what
+        return dict(
+            amount="Backing cash top-up",
+            profile_and_field=(f"product '{product_id}' pipeline_role_bindings."
+                               f"value_container_balances[container_ref={container_ref}]"
+                               ".opening_amount"),
+            holder=f"product '{product_id}' of vendor '{vendor_id}'",
+            opening_amount={"from": plan["from"], "raised_by": plan["by"], "to": plan["to"]},
+            payment_source=(f"new opening cash of container '{container_ref}': the kit raises "
+                            f"it by the amount it opens ({what_text})"),
+            runtime_resolution=(f"the cash behind {what_text}; it must cover {plan['needed']:g} after "
+                                f"this kit, else {plan['code']}"),
+            kit=kit, product_id=product_id, container_ref=container_ref)
+
+    ctx.money_fact_by(fact)
     if plan["to"] + 1e-9 < plan["needed"]:
         ctx.note(
             "backing_cash_still_short",
@@ -542,30 +559,50 @@ def _author_fee(ctx: OpContext, kit: str, where: str, plan: dict[str, Any], *, p
         beneficiary_role=self_agent_role, beneficiary_product_role=self_product_role,
         payer_role=plan["payer_role"], price=plan["price"],
         terms=_fee_terms(ctx, kit, where, plan)))
-    ctx.money_fact(
-        amount="Fee",
-        profile_and_field=(f"profile '{profile_id}' fee_sequences[{sequence_id}].fees[{fee_id}]: "
-                           f"{_price_text(plan['price'])}, triggers {trigger_ids}"),
-        holder=f"creditor product '{product_id}' of vendor '{vendor_id}'",
-        opening_amount=None,
-        payment_source=(f"the payer '{plan['payer_role']}' pays from its own fee payment source "
-                        "(its fee claim or its fee payment policy); the creditor's receipt is the "
-                        f"fee payment policy of profile '{profile_id}', container "
-                        f"'{receipt_container_ref}'"),
-        runtime_resolution=("nothing opens at authoring: the fee accrues on each trigger, is "
-                            f"folded into a fee invoice ({kp.FEE_SETTLEMENT_TRIGGER_EVENT}), then "
-                            "paid by autopay or by the operator (ADR-0005, ADR-0008 decision 81)"),
-        kit=kit, pipeline_profile_id=profile_id, fee_id=fee_id, product_id=product_id)
+    operated = dict(profile_id=profile_id, fee_id=fee_id, vendor_id=vendor_id, product_id=product_id,
+                    container_ref=receipt_container_ref)
+    price_text, triggers = _price_text(plan["price"]), list(trigger_ids)
+
+    def fact(ids: FinalIds) -> dict[str, Any]:
+        # The profile, the fee, the creditor and its container by the ids
+        # they have after the batch.
+        profile_id, fee_id = ids.pair("fee", operated["fee_id"], operated["profile_id"])
+        vendor_id, product_id = ids.product(operated["product_id"], operated["vendor_id"])
+        container_ref = _final_container(ids, operated["container_ref"], operated["profile_id"])
+        return dict(
+            amount="Fee",
+            profile_and_field=(f"profile '{profile_id}' fee_sequences[{sequence_id}].fees[{fee_id}]: "
+                               f"{price_text}, triggers {triggers}"),
+            holder=f"creditor product '{product_id}' of vendor '{vendor_id}'",
+            opening_amount=None,
+            payment_source=(f"the payer '{plan['payer_role']}' pays from its own fee payment source "
+                            "(its fee claim or its fee payment policy); the creditor's receipt is the "
+                            f"fee payment policy of profile '{profile_id}', container "
+                            f"'{container_ref}'"),
+            runtime_resolution=("nothing opens at authoring: the fee accrues on each trigger, is "
+                                f"folded into a fee invoice ({kp.FEE_SETTLEMENT_TRIGGER_EVENT}), then "
+                                "paid by autopay or by the operator (ADR-0005, ADR-0008 decision 81)"),
+            kit=kit, pipeline_profile_id=profile_id, fee_id=fee_id, product_id=product_id)
+
+    ctx.money_fact_by(fact)
 
 
 def _demand_fact(ctx: OpContext, kit: str, *, amount: str, profile_id: str, demand_id: str,
-                 holder: str, payment_source: str, runtime_resolution: str) -> None:
-    ctx.money_fact(
-        amount=amount,
-        profile_and_field=f"profile '{profile_id}' settlement demand '{demand_id}'",
-        holder=holder, opening_amount=None, payment_source=payment_source,
-        runtime_resolution=runtime_resolution,
-        kit=kit, pipeline_profile_id=profile_id, settlement_demand_id=demand_id)
+                 texts: Any) -> None:
+    """Name one settlement demand a kit authors. `texts(ids)` gives `holder`,
+    `payment_source` and `runtime_resolution`, with every party named by the
+    id `ids` gives for it: the id it has after the batch."""
+    operated = (profile_id, demand_id)
+
+    def fact(ids: FinalIds) -> dict[str, Any]:
+        profile_id, demand_id = ids.pair("demand", operated[1], operated[0])
+        return dict(
+            amount=amount,
+            profile_and_field=f"profile '{profile_id}' settlement demand '{demand_id}'",
+            opening_amount=None, **texts(ids),
+            kit=kit, pipeline_profile_id=profile_id, settlement_demand_id=demand_id)
+
+    ctx.money_fact_by(fact)
 
 
 # ---------------------------------------------------------------- shared params
@@ -711,7 +748,7 @@ def _check_intent_id(kit: str, argument: str, value: Any) -> None:
         "names": _names_param({
             **_SELF_NAMES,
             "cash_container_ref": "Cash container of the profile; suggested 'cash_container'",
-            "deposit_container_ref": (
+            "deposits_container_ref": (
                 "The {ctx.holder} deposit container of the profile; suggested 'deposits_container'"),
         }),
     },
@@ -738,14 +775,14 @@ def kit_custodian_bank(ctx: OpContext, args: dict[str, Any]) -> None:
     names = _Names(ctx, kit, args, {
         **_SELF_SUGGESTIONS,
         "cash_container_ref": "cash_container",
-        "deposit_container_ref": "deposits_container",
+        "deposits_container_ref": "deposits_container",
     })
     vendor_id, product_id, profile_id = args["vendor_id"], args["product_id"], args["pipeline_profile_id"]
     _ensure_pipeline(ctx)
     _apply(ctx, kp.custodian_profile(
         profile_id, self_product_role=names["self_product_role"],
         cash_container_ref=names["cash_container_ref"],
-        deposit_container_ref=names["deposit_container_ref"]))
+        deposits_container_ref=names["deposits_container_ref"]))
     ctx.apply(*kp.create_vendor(
         vendor_id, _label(ctx, kit, args, "vendor_label", vendor_id),
         _vendor_product(vendor_id, product_id, _label(ctx, kit, args, "product_label", product_id),
@@ -878,27 +915,32 @@ def kit_funding_rail(ctx: OpContext, args: dict[str, Any]) -> None:
         "product_id": product_id, "vendor_id": vendor_id, "container_ref": container,
         "opening_amount": opening, "currency": currency})
 
-    rail = f"rail product '{product_id}' of vendor '{vendor_id}'"
+    def rail(ids: FinalIds) -> str:
+        final_vendor_id, final_product_id = ids.product(product_id, vendor_id)
+        return f"rail product '{final_product_id}' of vendor '{final_vendor_id}'"
+
     _demand_fact(
         ctx, kit, amount="Load", profile_id=profile_id, demand_id=SD_LOAD_POP_TO_RAIL,
-        holder=(f"creditor: {rail}; debtor '{debtor}': "
-                + ("the custodian of a banked Pop, for the Pop; the Pop itself when it is unbanked"
-                   if banked else "the Pop of the Load")),
-        payment_source=("the Pop's claim at its custodian, then the Pop's cash" if banked
-                        else "the Pop's cash"),
-        runtime_resolution=(
-            "nothing opens at authoring: the amount is each accepted Load (triggers "
-            f"{kp.LOAD_ROOT} and {LOAD_FUNDING_INTENT_ID}); same_day, netting false; when it is "
-            f"paid the issuer's {SD_LOAD_RAIL_TO_ISSUER} accrues against this rail (ADR-0008)"))
+        texts=lambda ids: dict(
+            holder=(f"creditor: {rail(ids)}; debtor '{debtor}': "
+                    + ("the custodian of a banked Pop, for the Pop; the Pop itself when it is unbanked"
+                       if banked else "the Pop of the Load")),
+            payment_source=("the Pop's claim at its custodian, then the Pop's cash" if banked
+                            else "the Pop's cash"),
+            runtime_resolution=(
+                "nothing opens at authoring: the amount is each accepted Load (triggers "
+                f"{kp.LOAD_ROOT} and {LOAD_FUNDING_INTENT_ID}); same_day, netting false; when it is "
+                f"paid the issuer's {SD_LOAD_RAIL_TO_ISSUER} accrues against this rail (ADR-0008)")))
     _demand_fact(
         ctx, kit, amount="Withdraw", profile_id=profile_id, demand_id=SD_WITHDRAW_RAIL_TO_POP,
-        holder=f"creditor '{CTX_POP_PLACEHOLDER}': the Pop of the Withdraw; debtor: {rail}",
-        payment_source=(f"the rail's container '{container}', named by its settlement_demand "
-                        "payment policy"),
-        runtime_resolution=(
-            "nothing opens at authoring: it accrues when the issuer has paid "
-            f"{SD_WITHDRAW_ISSUER_TO_RAIL}; when paid the Pop's claim rises if it binds a "
-            "custodian, otherwise its cash (ADR-0008 decisions 93-95)"))
+        texts=lambda ids: dict(
+            holder=f"creditor '{CTX_POP_PLACEHOLDER}': the Pop of the Withdraw; debtor: {rail(ids)}",
+            payment_source=(f"the rail's container '{_final_container(ids, container, profile_id)}', "
+                            "named by its settlement_demand payment policy"),
+            runtime_resolution=(
+                "nothing opens at authoring: it accrues when the issuer has paid "
+                f"{SD_WITHDRAW_ISSUER_TO_RAIL}; when paid the Pop's claim rises if it binds a "
+                "custodian, otherwise its cash (ADR-0008 decisions 93-95)")))
 
 
 # ============================================================ kit_prepaid_issuer
@@ -1142,30 +1184,48 @@ def kit_prepaid_issuer(ctx: OpContext, args: dict[str, Any]) -> None:
             "opening_amount": amount})
     _apply_backing(ctx, kit, backing, "the issuer's settlement and fee claim openings")
 
-    issuer = f"issuer product '{product_id}' of vendor '{vendor_id}'"
-    rail_text = f"rail product '{rail.get('product_id')}' of vendor '{rail_vendor.get('vendor_id')}'"
-    claim_text = (f"claim '{settlement_ref}' at correspondent '{custodian.get('product_id')}' "
-                  "(settlement_claim_ref)")
+    # The parties of the two demands, as (vendor_id, product_id) of this moment.
+    rail_key = (rail_vendor.get("vendor_id"), rail.get("product_id"))
+    custodian_key = (custodian_vendor.get("vendor_id"), custodian.get("product_id"))
+
+    def issuer(ids: FinalIds) -> str:
+        final_vendor_id, final_product_id = ids.product(product_id, vendor_id)
+        return f"issuer product '{final_product_id}' of vendor '{final_vendor_id}'"
+
+    def rail_text(ids: FinalIds) -> str:
+        final_vendor_id, final_product_id = ids.product(rail_key[1], rail_key[0])
+        return f"rail product '{final_product_id}' of vendor '{final_vendor_id}'"
+
+    def claim_text(ids: FinalIds) -> str:
+        return (f"claim '{settlement_ref}' at correspondent "
+                f"'{ids.product(custodian_key[1], custodian_key[0])[1]}' (settlement_claim_ref)")
+
+    def balance(ids: FinalIds) -> Any:
+        return _final_container(ids, balance_ref, profile_id)
+
     _demand_fact(
         ctx, kit, amount="Load", profile_id=profile_id, demand_id=SD_LOAD_RAIL_TO_ISSUER,
-        holder=f"creditor: {issuer}, received in its {claim_text}; debtor: {rail_text}",
-        payment_source="the rail's settlement_demand payment policy (its settlement container)",
-        runtime_resolution=(
-            f"nothing opens at authoring: it accrues when {SD_LOAD_POP_TO_RAIL} is paid; when "
-            f"it is paid the settlement claim and the correspondent's cash rise, then "
-            f"'{CUSTOMER_FUNDS_LEDGER_REF}' and container '{balance_ref}' of the Pop rise, cash "
-            f"moves to '{CUSTOMER_FUNDS_CASH_CONTAINER_REF}' and the settlement claim falls "
-            "(ADR-0008)"))
+        texts=lambda ids: dict(
+            holder=(f"creditor: {issuer(ids)}, received in its {claim_text(ids)}; "
+                    f"debtor: {rail_text(ids)}"),
+            payment_source="the rail's settlement_demand payment policy (its settlement container)",
+            runtime_resolution=(
+                f"nothing opens at authoring: it accrues when {SD_LOAD_POP_TO_RAIL} is paid; when "
+                f"it is paid the settlement claim and the correspondent's cash rise, then "
+                f"'{CUSTOMER_FUNDS_LEDGER_REF}' and container '{balance(ids)}' of the Pop rise, cash "
+                f"moves to '{CUSTOMER_FUNDS_CASH_CONTAINER_REF}' and the settlement claim falls "
+                "(ADR-0008)")))
     _demand_fact(
         ctx, kit, amount="Withdraw", profile_id=profile_id, demand_id=SD_WITHDRAW_ISSUER_TO_RAIL,
-        holder=f"the Pop of the Withdraw; creditor: {rail_text}; debtor: {issuer}",
-        payment_source=f"the issuer's settlement path: its {claim_text}",
-        runtime_resolution=(
-            f"nothing opens at authoring: acceptance posts the Pop's '{CUSTOMER_FUNDS_LEDGER_REF}' "
-            f"to '{kp.SETTLEMENT_FUNDS_LEDGER_REF}'; the demand accrues on {kp.WITHDRAW_ROOT}; "
-            f"when paid it posts to '{kp.WITHDRAWN_FUNDS_LEDGER_REF}', the Pop's row of "
-            f"'{balance_ref}' falls and the rail's {SD_WITHDRAW_RAIL_TO_POP} accrues; an unpaid "
-            "payment is retried (ADR-0008 decisions 93-95)"))
+        texts=lambda ids: dict(
+            holder=f"the Pop of the Withdraw; creditor: {rail_text(ids)}; debtor: {issuer(ids)}",
+            payment_source=f"the issuer's settlement path: its {claim_text(ids)}",
+            runtime_resolution=(
+                f"nothing opens at authoring: acceptance posts the Pop's '{CUSTOMER_FUNDS_LEDGER_REF}' "
+                f"to '{kp.SETTLEMENT_FUNDS_LEDGER_REF}'; the demand accrues on {kp.WITHDRAW_ROOT}; "
+                f"when paid it posts to '{kp.WITHDRAWN_FUNDS_LEDGER_REF}', the Pop's row of "
+                f"'{balance(ids)}' falls and the rail's {SD_WITHDRAW_RAIL_TO_POP} accrues; an unpaid "
+                "payment is retried (ADR-0008 decisions 93-95)")))
 
 
 # ================================================================= kit_path_sink
@@ -1502,14 +1562,15 @@ def _money_postings(profile: dict[str, Any]) -> tuple[list[str], list[str]]:
     the triggers of its postings between `customer_funds` and
     `settlement_funds` that are neither a root, a fee nor a settlement demand."""
     not_intents = set(RESERVED_INTENT_IDS)
-    not_intents |= {fee.get("fee_id") for _, fee in d.iter_fees(profile)}
-    not_intents |= {demand.get("settlement_demand_id") for _, demand in d.iter_demands(profile)}
     not_intents |= {SD_LOAD_POP_TO_RAIL, SD_LOAD_RAIL_TO_ISSUER, SD_WITHDRAW_ISSUER_TO_RAIL,
                     SD_WITHDRAW_RAIL_TO_POP}
     spends: list[str] = []
     refunds: list[str] = []
-    for rule in d.profile_list(profile, "posting_rules"):
-        if not isinstance(rule, dict) or rule.get("trigger_id") in not_intents:
+    for rule in d.rows(profile, "posting_rules"):
+        # An intent id is a string; a fee or a demand of the profile is not one.
+        trigger_id = rule.get("trigger_id")
+        if (not isinstance(trigger_id, str) or trigger_id in not_intents
+                or d.contract_kind_of(profile, trigger_id) is not None):
             continue
         ends = (rule.get("source_ledger_ref"), rule.get("destination_ledger_ref"))
         if ends == (CUSTOMER_FUNDS_LEDGER_REF, kp.SETTLEMENT_FUNDS_LEDGER_REF):
@@ -1890,7 +1951,8 @@ def kit_bank_pop(ctx: OpContext, args: dict[str, Any]) -> None:
         # Decision 80: a banked Pop that keeps everything as cash has no row.
         ctx.apply("clear_deposit_opening", {**custodian_address, "holder_id": pop_id,
                                             "claim_ref": claim_ref})
-    _apply_backing(ctx, kit, backing, f"the opening claim of Pop '{pop_id}'")
+    _apply_backing(ctx, kit, backing,
+                   lambda ids: f"the opening claim of Pop '{ids.of('pop', pop_id)}'")
 
     # Spec 40 §Money storage: once a Pop is banked the load demand names
     # `load_payer`, and a rail that can receive Load-Funding triggers on it.
@@ -1940,11 +2002,8 @@ def kit_bank_pop(ctx: OpContext, args: dict[str, Any]) -> None:
 def _links_opening_total(doc: dict[str, Any], vendor_id: Any, product_id: Any) -> float:
     total = 0.0
     for pop in d.pops(doc):
-        if not isinstance(pop, dict):
-            continue
-        for link in pop.get("product_links") or []:
-            if (isinstance(link, dict) and link.get("vendor_id") == vendor_id
-                    and link.get("product_id") == product_id):
+        for link in d.rows(pop, "product_links"):
+            if link.get("vendor_id") == vendor_id and link.get("product_id") == product_id:
                 total += d.money_amount(link.get("opening_balance"))
     return total
 
@@ -2062,8 +2121,10 @@ def kit_attach_instrument(ctx: OpContext, args: dict[str, Any]) -> None:
         if args.get(key) is not None:
             link[key] = args[key]
     # The cash first, so the link's own money fact reads the covering amount.
-    _apply_backing(ctx, kit, backing,
-                   f"the opening balance of Pop '{pop_id}' at instrument '{product_id}'")
+    _apply_backing(
+        ctx, kit, backing,
+        lambda ids: (f"the opening balance of Pop '{ids.of('pop', pop_id)}' at instrument "
+                     f"'{ids.product(product_id, vendor_id)[1]}'"))
     # Names "Instrument opening balance" and "Load".
     ctx.apply("create_product_link", link)
 

@@ -354,6 +354,48 @@ describe("connection form", () => {
     expect(document.documentElement.outerHTML).not.toContain(FAKE_KEY);
   });
 
+  // The rule of the service (engine/world_builder/assistant_adapter.py
+  // MIN_SCRUB_KEY_LENGTH = 8): a key shorter than 8 characters is a placeholder
+  // for an endpoint that needs none, and is not looked for in text.
+  it.each([
+    ["1", "the port of base_url must be between 1 and 65535"],
+    ["x", "the model endpoint did not answer: connection refused (proxy)"],
+    ["1234567", "upstream said 1234567 is not a number it knows"],
+  ])("does not mask a placeholder key ('%s') in a refusal", async (key, message) => {
+    assistantService({
+      connect: () => ({ status: 400, body: { ok: false, reason: "invalid_request", message } }),
+    });
+    const { user } = renderPanel();
+    await fillForm(user, key);
+    await user.click(screen.getByTestId("assistant-connect"));
+    const error = await screen.findByTestId("assistant-error");
+    expect(error.textContent).toContain(message);
+    expect(error.textContent).not.toContain("[redacted]");
+  });
+
+  it("masks a key of 8 characters, the shortest the service masks, also in the upstream detail", async () => {
+    const key = "12345678";
+    assistantService({
+      connect: (body) => ({
+        status: 502,
+        body: {
+          ok: false,
+          reason: "assistant_upstream_error",
+          message: `the endpoint refused ${String(body.api_key)} on port 1`,
+          upstream_status: 401,
+          upstream_detail: `key ${String(body.api_key)} is not valid; 1 attempt`,
+        },
+      }),
+    });
+    const { user } = renderPanel();
+    await fillForm(user, key);
+    await user.click(screen.getByTestId("assistant-connect"));
+    const error = await screen.findByTestId("assistant-error");
+    expect(error.textContent).toContain("the endpoint refused [redacted] on port 1");
+    expect(error.textContent).toContain("key [redacted] is not valid; 1 attempt");
+    expect(document.documentElement.outerHTML).not.toContain(key);
+  });
+
   it("shows a failed status read and reads again on request", async () => {
     const service = assistantService({
       status: (_sessionId, nth) => (nth === 1 ? fx<RefusalBody>("status_unknown_session") : undefined),

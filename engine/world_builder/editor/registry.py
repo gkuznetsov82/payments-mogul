@@ -293,7 +293,8 @@ def _matches(schema: dict[str, Any], value: Any) -> Optional[str]:
     if isinstance(value, dict):
         for key in schema.get("required", ()):
             if key not in value:
-                return f"is missing '{key}'"
+                # Also a key given as `null`: it was dropped as not given.
+                return _Mismatch(f"is missing '{key}'", details={"missing": [key]})
         properties = schema.get("properties") or {}
         if schema.get("additionalProperties") is False:
             # An object with a fixed shape: a key it does not declare would be
@@ -360,6 +361,17 @@ def _unwritable(value: Any, where: str = "") -> Optional[str]:
     return None
 
 
+def _without_null_keys(value: Any) -> Any:
+    """`value` without the keys of its mappings that hold `null`, at any depth
+    and inside lists. A `null` that is an element of a list is not a key and
+    stays, for the schema to judge."""
+    if isinstance(value, dict):
+        return {key: _without_null_keys(sub) for key, sub in value.items() if sub is not None}
+    if isinstance(value, list):
+        return [_without_null_keys(sub) for sub in value]
+    return value
+
+
 def check_arguments(spec: OperationSpec, args: Any) -> dict[str, Any]:
     """Check a submitted argument mapping against the operation's declaration.
 
@@ -367,14 +379,22 @@ def check_arguments(spec: OperationSpec, args: Any) -> dict[str, Any]:
     instead of having the value silently dropped; the same holds inside a
     nested object whose schema says `"additionalProperties": False`. A value
     that holds a non-finite number, a number of a magnitude above 2**63 or a
-    string that is not Unicode text is refused wherever it sits. A `null`
-    value means "not given" for an optional argument.
+    string that is not Unicode text is refused wherever it sits.
+
+    A `null` value means "not given", for every operation and at every depth.
+    A top-level `null` reads as an optional argument that was not passed. A
+    key of a nested object argument that holds `null` (also in an object
+    inside a list) is dropped before the value is checked and before the
+    handler sees it, so no handler writes a `null` field into the draft and a
+    required key given as `null` is reported as missing. No operation gives a
+    nested `null` another meaning.
     """
     if args is None:
         args = {}
     if not isinstance(args, dict):
         raise OperationError(
             "invalid_argument", f"{spec.name}: arguments must be a mapping, got {type(args).__name__}")
+    args = {key: _without_null_keys(value) for key, value in args.items()}
     unknown = sorted(k for k in args if k not in spec.params)
     if unknown:
         raise OperationError(
@@ -408,6 +428,94 @@ def check_arguments(spec: OperationSpec, args: Any) -> dict[str, Any]:
     return dict(args)
 
 
+# -------------------------------------------------------------------- renames
+
+
+#: The kind whose id scopes the ids of a kind: a product is addressed inside
+#: its vendor, an entity of a profile inside that profile. A kind that is not
+#: here is addressed by its id alone.
+PARENT_KIND: dict[str, str] = {
+    "product": "vendor",
+    "intent": "profile",
+    "ledger": "profile",
+    "container": "profile",
+    "fee": "profile",
+    "demand": "profile",
+    "fee_sequence": "profile",
+    "demand_sequence": "profile",
+}
+
+
+@dataclass(frozen=True)
+class Rename:
+    """One id a rename operation of the batch changed."""
+
+    kind: str
+    old: Any
+    new: Any
+    #: The id of the vendor (for a product) or of the profile (for an entity
+    #: of a profile) that held the entity when it was renamed, else None.
+    parent_id: Any = None
+
+
+class FinalIds:
+    """Which id an entity has at the end of the batch.
+
+    An operation knows an entity by the id it had when the operation ran. A
+    later operation of the same batch may rename it, and rename it again. The
+    resolver follows the renames the batch recorded after one moment (`since`,
+    a position in the rename log), in order, so a chain `a -> b -> c` gives
+    `c`. A rename recorded before that moment is about an earlier entity and
+    is not followed. An id nothing renamed comes back unchanged, so an entity
+    that was deleted keeps its last id and a lookup by it finds nothing.
+    """
+
+    def __init__(self, renames: list[Rename], since: int) -> None:
+        self._renames = renames
+        self._since = since
+
+    def pair(self, kind: str, entity_id: Any, parent_id: Any = None) -> tuple[Any, Any]:
+        """`(parent id, id)` of an entity at the end of the batch. `parent_id`
+        is the vendor of a product or the profile of an entity of a profile,
+        as the operation knew it; None follows the id whatever its parent."""
+        parent_kind = PARENT_KIND.get(kind)
+        for rename in self._renames[self._since:]:
+            if (rename.kind == kind and rename.old == entity_id
+                    and (parent_id is None or rename.parent_id is None or rename.parent_id == parent_id)):
+                entity_id = rename.new
+            elif parent_id is not None and rename.kind == parent_kind and rename.old == parent_id:
+                parent_id = rename.new
+        return parent_id, entity_id
+
+    def of(self, kind: Any, entity_id: Any, parent_id: Any = None) -> Any:
+        """The id at the end of the batch. `kind` may be several kinds, for an
+        id that names an entity of one of them (the `holder_id` of a claim is
+        a Pop or a product): the renames of each are followed."""
+        if isinstance(kind, str):
+            return self.pair(kind, entity_id, parent_id)[1]
+        for rename in self._renames[self._since:]:
+            if rename.kind in kind and rename.old == entity_id:
+                entity_id = rename.new
+        return entity_id
+
+    def product(self, product_id: Any, vendor_id: Any = None) -> tuple[Any, Any]:
+        """`(vendor_id, product_id)` of a product at the end of the batch."""
+        return self.pair("product", product_id, vendor_id)
+
+    def ref(self, selector: Any) -> Any:
+        """A `{vendor_id, product_id}` mapping with the ids of the end of the
+        batch (a copy; another value comes back as it is)."""
+        if not isinstance(selector, dict):
+            return selector
+        vendor_id, product_id = self.product(selector.get("product_id"), selector.get("vendor_id"))
+        out = dict(selector)
+        if "vendor_id" in out:
+            out["vendor_id"] = vendor_id
+        if "product_id" in out:
+            out["product_id"] = product_id
+        return out
+
+
 # -------------------------------------------------------------------- context
 
 
@@ -432,9 +540,17 @@ class OpContext:
         self.removed: list[dict[str, Any]] = []
         #: References a delete rebinds: {"path", "from", "to"}.
         self.rebound: list[dict[str, Any]] = []
-        self._deferred: list[tuple[str, int, Optional[str], Callable[[dict[str, Any]], None]]] = []
+        self._deferred: list[tuple[str, int, Optional[str], int, Callable[[dict[str, Any]], None]]] = []
         self._kit_stack: list[str] = []
         self._current_op: Optional[str] = None
+        #: Every id a rename operation of the batch changed, in order.
+        self._renames: list[Rename] = []
+        #: Position in `_renames` when each entry of `expanded` was applied.
+        self._expanded_marks: list[int] = []
+        #: Position in `_renames` the running deferred check was deferred at.
+        self._since: Optional[int] = None
+        #: Money facts to name again after the batch: (fact, render, position).
+        self._rendered: list[tuple[dict[str, Any], Callable[[FinalIds], dict[str, Any]], int]] = []
 
     # -- kits -----------------------------------------------------------------
 
@@ -456,7 +572,30 @@ class OpContext:
         `delete_product` and the vendor's last product, need shares that must
         sum to 1 after the batch). `check` raises `OperationError`.
         """
-        self._deferred.append((self._current_op or "?", self.index, self.in_kit, check))
+        self._deferred.append(
+            (self._current_op or "?", self.index, self.in_kit, len(self._renames), check))
+
+    # -- ids renamed in the batch ---------------------------------------------
+
+    def renamed(self, kind: str, old: Any, new: Any, *, parent_id: Any = None) -> None:
+        """Record that a rename operation changed the id of an entity. A copy
+        (a clone) is another entity and is not recorded."""
+        self._renames.append(Rename(kind, old, new, parent_id))
+
+    @property
+    def ids(self) -> FinalIds:
+        """The ids of the end of the batch, for the code that is running. A
+        deferred check asks it for the id an entity has now, given the id it
+        had when the check was deferred: every lookup of a deferred check by
+        an id captured earlier goes through it. Inside a handler nothing has
+        been renamed since, and every id comes back as it is."""
+        return FinalIds(self._renames, len(self._renames) if self._since is None else self._since)
+
+    def applied(self) -> list[tuple[dict[str, Any], FinalIds]]:
+        """Every primitive of `expanded` with the resolver of its moment: the
+        ids in its arguments are those of the time it ran."""
+        return [(entry, FinalIds(self._renames, mark))
+                for entry, mark in zip(self.expanded, self._expanded_marks)]
 
     # -- preview annotations --------------------------------------------------
 
@@ -473,10 +612,15 @@ class OpContext:
         payment_source: str,
         runtime_resolution: str,
         **extra: Any,
-    ) -> None:
+    ) -> dict[str, Any]:
         """Name one amount the batch writes (spec 97 §Kits: profile and field,
-        holder, opening amount, payment source, runtime resolution)."""
-        self.money_facts.append({
+        holder, opening amount, payment source, runtime resolution).
+
+        The text is kept as given. A fact that names an entity by an id a
+        later operation of the batch may change is named with
+        `money_fact_by`, unless it is named from a deferred check, which
+        already reads the document the batch leaves."""
+        fact = {
             "amount": amount,
             "profile_and_field": profile_and_field,
             "holder": holder,
@@ -486,7 +630,29 @@ class OpContext:
             "operation": self._current_op,
             "from_kit": self.in_kit,
             **extra,
-        })
+        }
+        self.money_facts.append(fact)
+        return fact
+
+    def money_fact_by(self, render: Callable[[FinalIds], dict[str, Any]]) -> dict[str, Any]:
+        """Name one amount whose text names entities by id.
+
+        `render(ids)` returns the arguments of `money_fact`; every id it
+        writes into them is asked from `ids`, given the id the operation
+        knows. It is called now, and once more after the last operation of
+        the batch when a later operation renamed something, so the fact names
+        every entity by the id it has at the end of the batch. Amounts and
+        other values are those the operation captured: `render` does not read
+        the document."""
+        fact = self.money_fact(**render(self.ids))
+        self._rendered.append((fact, render, len(self._renames)))
+        return fact
+
+    def _name_facts_by_final_ids(self) -> None:
+        for fact, render, mark in self._rendered:
+            if mark == len(self._renames):
+                continue  # nothing was renamed after the fact was named
+            fact.update(render(FinalIds(self._renames, mark)))
 
     def will_remove(self, kind: str, entity_id: str, path: str, why: str) -> None:
         self.removed.append({"kind": kind, "id": entity_id, "path": path, "why": why,
@@ -512,6 +678,7 @@ def _dispatch(ctx: OpContext, name: Any, args: Any) -> None:
         ctx._kit_stack.append(name)
     else:
         ctx.expanded.append({"op": name, "args": copy.deepcopy(checked), "from_kit": ctx.in_kit})
+        ctx._expanded_marks.append(len(ctx._renames))
     try:
         spec.handler(ctx, checked)
     except OperationError as exc:
@@ -554,7 +721,9 @@ def run_batch(doc: dict[str, Any], operations: Any) -> OpContext:
             if exc.operation is None:
                 exc.operation = entry.get("op") if isinstance(entry, dict) else None
             raise
-    for op_name, index, kit, check in ctx._deferred:
+    ctx._name_facts_by_final_ids()
+    for op_name, index, kit, since, check in ctx._deferred:
+        ctx._since = since
         try:
             check(ctx.doc)
         except OperationError as exc:
@@ -562,4 +731,6 @@ def run_batch(doc: dict[str, Any], operations: Any) -> OpContext:
             exc.operation = exc.operation or op_name
             exc.from_kit = exc.from_kit or kit
             raise
+        finally:
+            ctx._since = None
     return ctx

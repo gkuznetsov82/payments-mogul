@@ -83,10 +83,16 @@ export interface LayoutOptions {
   /** Mental-map cache: positions from the previous layout that are
    *  preserved when the same node id appears in this layout (spec 74 §Mental-map
    *  continuity). A node the cache does not hold, or holds on a spot another
-   *  node has taken, is placed relative to the nodes that keep theirs, on a
-   *  spot no other node has (`placeAmongAnchored`). With no cached node in the
-   *  graph the layout is a fresh one. */
+   *  cached node has taken, is placed relative to the nodes that keep theirs,
+   *  on a spot no other node has (`placeAmongAnchored`). With no cached node
+   *  in the graph the layout is a fresh one. */
   hintPositions?: Record<string, { x: number; y: number }>;
+  /** The ids the previous layout drew. A cached node that is not among them
+   *  is coming back into view (a collapsed profile expanded again), and its
+   *  cached place may have been given away meanwhile: it keeps that place
+   *  only while no node the author dragged covers it. When this is not given,
+   *  every cached node counts as drawn before. */
+  shownBefore?: ReadonlySet<string>;
   flavor?: Flavor;
   /** For aggregate flavor: profile id stack order. */
   profileBands?: string[];
@@ -215,48 +221,70 @@ export function prunePositions(positions: Positions, present: ReadonlySet<string
  *   2. if a node of the group would then cover another node, the whole group
  *      steps sideways, nearest free place first.
  *
- * A cached position is a place only while it is free. The cache may hold the
- * position of a node that was not in the graph for a while (a collapsed
- * profile, another pipeline scope), and another node may have been put there
- * since. So the cached positions are taken in node order, after the dragged
- * ones, and a cached position whose rectangle covers a node already anchored
- * is given up: that node is NEW.
+ * A cached position is a place only while no other cached node has it. The
+ * cache may hold the position of a node that was not in the graph for a while
+ * (a collapsed profile, another pipeline scope), and another node may have
+ * been put there since. So the cached positions are taken in node order, and
+ * a cached position whose rectangle covers a cached node taken before it is
+ * given up: that node is NEW.
  *
- * So no node is drawn on another node, and a group keeps the arrangement the
- * computed layout gave it. The one exception is the author's own: two nodes
- * the user dragged onto each other stay where they were dropped. With no
- * cached node in the graph the layout is a fresh one: offsets are zero, and
- * only a node the user pinned can push the computed positions aside.
+ * A dragged node is not looked at there. Where the author drops a node never
+ * moves another node: a cached node the dragged one now covers, in whole or
+ * in part, stays where it is, and so does an overlap of two dragged nodes.
+ * An overlap the author made by hand is the author's.
+ *
+ * The one exception is a cached node that was not drawn by the previous
+ * layout (`shownBefore` is given and does not hold it): it is coming back
+ * into view, and the author may have dropped a node on its empty place while
+ * it was hidden. Such a node keeps its cached place only while no dragged
+ * node covers it; otherwise it is NEW.
+ *
+ * So among the nodes the author did not drag no node is drawn on another, a
+ * NEW node is never drawn on any node (a dragged one included), and a group
+ * keeps the arrangement the computed layout gave it. With no cached node in
+ * the graph the layout is a fresh one: offsets are zero, and only a node the
+ * user pinned can push the computed positions aside.
  */
 export function placeAmongAnchored(
   layoutNodes: { id: string }[],
   layoutEdges: { source: string; target: string }[],
   computed: Positions,
-  options: Pick<LayoutOptions, "overrides" | "hintPositions" | "spacingFactor"> = {},
+  options: Pick<
+    LayoutOptions,
+    "overrides" | "hintPositions" | "spacingFactor" | "shownBefore"
+  > = {},
 ): Positions {
   const overrides = options.overrides ?? {};
   const hints = options.hintPositions ?? {};
+  const shownBefore = options.shownBefore;
   const at = (id: string): Position => computed[id] ?? { x: 0, y: 0 };
 
   const placed: Positions = {};
   const fresh = new Set<string>();
   let anyHint = false;
   // The nodes the user dragged are where the user put them.
-  const anchoredAt: Position[] = [];
   for (const n of layoutNodes) {
     const pinned = overrides[n.id];
     if (!pinned) continue;
     placed[n.id] = pinned;
-    anchoredAt.push(pinned);
     if (hints[n.id]) anyHint = true;
   }
-  // Then the cached positions, each one only while no anchored node covers it.
+  // Then the cached positions, each one only while no cached node taken
+  // before it covers it. The dragged nodes are not compared with: a drop
+  // moves no other node.
+  const keptAt: Position[] = [];
+  const droppedAt: Position[] = Object.keys(placed).map((id) => placed[id]);
   for (const n of layoutNodes) {
     if (overrides[n.id]) continue;
     const hint = hints[n.id];
-    if (hint && !anchoredAt.some((q) => covers(hint, q))) {
+    const returning = shownBefore !== undefined && !shownBefore.has(n.id);
+    if (
+      hint &&
+      !keptAt.some((q) => covers(hint, q)) &&
+      !(returning && droppedAt.some((q) => covers(hint, q)))
+    ) {
       placed[n.id] = hint;
-      anchoredAt.push(hint);
+      keptAt.push(hint);
       anyHint = true;
     } else {
       fresh.add(n.id);

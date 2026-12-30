@@ -29,6 +29,16 @@ and a non-payment step the step contract forbids. Whether a role is bound, a
 ref is declared or a trigger exists is the loader's to report after the batch:
 a draft may be invalid.
 
+One id has one reading. A trigger names a fee, a settlement demand or an
+intent by id alone, so a new fee or demand id is not an intent id or an
+outgoing intent id of any profile, and a new intent id or outgoing intent id
+is not a fee id, a settlement demand id or a `penalty_fee_id` of any profile.
+The rule is `document.require_unused_trigger_id`, which the renames call too.
+
+An operation that adds a row into a list of the draft creates the list when it
+is absent or null. When the draft holds a value of another type there, the
+operation is refused (`not_allowed`, with the path) and replaces nothing.
+
 This family writes rules, not opening amounts, so it names no money fact.
 Renames, the deletes that follow §Delete (profile, intent, ledger, container,
 sequences, fee, demand) and the pricing `set_*` operations live in their own
@@ -330,7 +340,9 @@ def create_pipeline(ctx: OpContext, args: dict[str, Any]) -> None:
     if d.pipeline(ctx.doc) is not None:
         raise _refuse(
             "nothing_to_change", "create_pipeline: the document already has a pipeline section")
-    ctx.doc["pipeline"] = {"pipeline_schema_version": _SCHEMA_VERSION, "pipeline_profiles": []}
+    # Created when absent or null; a value of another type is not replaced.
+    pipeline = d.child(ctx.doc, "pipeline", path="pipeline", create=True)
+    pipeline.update({"pipeline_schema_version": _SCHEMA_VERSION, "pipeline_profiles": []})
 
 
 def _require_unused_profile_id(doc: dict[str, Any], profile_id: str) -> None:
@@ -415,7 +427,8 @@ _DESTINATION_KEY = {
     "outgoing_intent_id": described(
         STRING,
         "destinations[].outgoing_intent_id: the intent id the destination product receives. "
-        "Never a channel message id or a Pop-emitted root id"),
+        "Never a channel message id or a Pop-emitted root id, and not a fee_id, "
+        "settlement_demand_id or penalty_fee_id of any profile"),
 }
 
 _DESTINATION_ITEM = {
@@ -461,7 +474,15 @@ def _check_destination(
                         "value_date_policy", "value_date_offset_days")
 
 
-def _new_destination(op: str, given: dict[str, Any]) -> dict[str, Any]:
+def _require_unused_intent_id(ctx: OpContext, profile: dict[str, Any], kind: str, intent_id: Any) -> None:
+    """An id an intent takes (`intent`) or a destination relabels into
+    (`outgoing intent`) is not a fee id, a settlement demand id or a
+    `penalty_fee_id` of any profile: a trigger on it would read two ways. The
+    same rule, from the other side, keeps a new contract id off intent ids."""
+    d.require_unused_trigger_id(ctx.doc, profile, kind, intent_id)
+
+
+def _new_destination(ctx: OpContext, profile: dict[str, Any], op: str, given: dict[str, Any]) -> dict[str, Any]:
     _only_known(op, given, _DESTINATION_ORDER, "a destination")
     missing = [k for k in ("destination_role", "outgoing_intent_id") if given.get(k) is None]
     if missing:
@@ -473,13 +494,15 @@ def _new_destination(op: str, given: dict[str, Any]) -> dict[str, Any]:
         values["value_date_policy"] = _SAME_DAY
     leg = _ordered(values, _DESTINATION_ORDER)
     _check_destination(op, leg)
+    _require_unused_intent_id(ctx, profile, "outgoing intent", leg["outgoing_intent_id"])
     return leg
 
 
-def _new_destinations(op: str, given: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _new_destinations(ctx: OpContext, profile: dict[str, Any], op: str,
+                      given: list[dict[str, Any]]) -> list[dict[str, Any]]:
     legs: list[dict[str, Any]] = []
     for item in given:
-        leg = _new_destination(op, item)
+        leg = _new_destination(ctx, profile, op, item)
         key = (leg["destination_role"], leg["outgoing_intent_id"])
         if any((other["destination_role"], other["outgoing_intent_id"]) == key for other in legs):
             raise _taken("destination", f"{key[0]} / {key[1]}")
@@ -491,12 +514,15 @@ def _require_intent(profile: dict[str, Any], intent_id: str) -> dict[str, Any]:
     return _require_row(profile, "transaction_intents", "intent_id", intent_id, "intent")
 
 
-def _destinations(intent: dict[str, Any]) -> list[Any]:
-    legs = intent.get("destinations")
-    if not isinstance(legs, list):
-        legs = []
-        intent["destinations"] = legs
-    return legs
+def _destinations(intent: dict[str, Any], *, create: Optional[dict[str, Any]] = None) -> list[Any]:
+    """`destinations` of an intent. A reader gets an empty list when the draft
+    holds none there. The operation that adds one passes the profile as
+    `create`: the list is created when absent or null, and the operation is
+    refused when the draft holds a value of another type, which it does not
+    replace."""
+    where = f"transaction_intents[{intent.get('intent_id')}].destinations"
+    return d.child(intent, "destinations", kind=list, create=create is not None,
+                   path=_path(create, where) if create is not None else where)
 
 
 @operation(
@@ -506,7 +532,9 @@ def _destinations(intent: dict[str, Any]) -> list[Any]:
     params={
         "pipeline_profile_id": _PROFILE_ID,
         "intent_id": described(
-            STRING, "transaction_intents[].intent_id: the incoming intent id, matched exactly"),
+            STRING,
+            "transaction_intents[].intent_id: the incoming intent id, matched exactly; not a "
+            "fee_id, settlement_demand_id or penalty_fee_id of any profile"),
         "destinations": array_of(
             _DESTINATION_ITEM, "The destinations of the intent; omitted means none"),
     },
@@ -518,9 +546,10 @@ def add_intent(ctx: OpContext, args: dict[str, Any]) -> None:
     profile = _profile(ctx, args)
     _require_id("add_intent", "intent_id", args["intent_id"])
     _require_unused_row(profile, "transaction_intents", "intent_id", args["intent_id"], "intent")
+    _require_unused_intent_id(ctx, profile, "intent", args["intent_id"])
     _rows(profile, "transaction_intents").append({
         "intent_id": args["intent_id"],
-        "destinations": _new_destinations("add_intent", args.get("destinations") or []),
+        "destinations": _new_destinations(ctx, profile, "add_intent", args.get("destinations") or []),
     })
 
 
@@ -544,7 +573,7 @@ def update_intent(ctx: OpContext, args: dict[str, Any]) -> None:
     profile = _profile(ctx, args)
     intent = _require_intent(profile, args["intent_id"])
     d.require_any(args, ("destinations",), "update_intent")
-    intent["destinations"] = _new_destinations("update_intent", args["destinations"])
+    intent["destinations"] = _new_destinations(ctx, profile, "update_intent", args["destinations"])
 
 
 def _locate_destination(op: str, intent: dict[str, Any], args: dict[str, Any], profile: dict[str, Any]) -> int:
@@ -603,9 +632,9 @@ def _require_unused_destination(intent: dict[str, Any], role: Any, outgoing: Any
 def add_destination(ctx: OpContext, args: dict[str, Any]) -> None:
     profile = _profile(ctx, args)
     intent = _require_intent(profile, args["intent_id"])
-    leg = _new_destination("add_destination", {k: args.get(k) for k in _DESTINATION_ORDER})
+    leg = _new_destination(ctx, profile, "add_destination", {k: args.get(k) for k in _DESTINATION_ORDER})
     _require_unused_destination(intent, leg["destination_role"], leg["outgoing_intent_id"])
-    _destinations(intent).append(leg)
+    _destinations(intent, create=profile).append(leg)
 
 
 _DESTINATION_CLEARABLE = (
@@ -629,7 +658,9 @@ _DESTINATION_CLEARABLE = (
             "intent's destinations"),
         "new_destination_role": described(STRING, "New destinations[].destination_role"),
         "new_outgoing_intent_id": described(
-            STRING, "New destinations[].outgoing_intent_id; never a reserved id"),
+            STRING,
+            "New destinations[].outgoing_intent_id; never a reserved id, and not a fee_id, "
+            "settlement_demand_id or penalty_fee_id of any profile"),
         **_DESTINATION_FIELDS,
         "clear": _clear_param(_DESTINATION_CLEARABLE),
     },
@@ -654,6 +685,8 @@ def update_destination(ctx: OpContext, args: dict[str, Any]) -> None:
         reserved="outgoing_intent_id" in touched,
         sync=bool(touched & {"value_date_policy", "routing_completion_mode"}),
         offset=bool(touched & {"value_date_policy", "value_date_offset_days"}))
+    if "outgoing_intent_id" in touched:
+        _require_unused_intent_id(ctx, profile, "outgoing intent", leg.get("outgoing_intent_id"))
 
 
 @operation(
@@ -1199,78 +1232,16 @@ def _check_step(op: str, step: dict[str, Any], where: str) -> None:
             codes=codes, argument=where) from None
 
 
-def _contract_ids(profile: dict[str, Any]) -> dict[str, str]:
-    """Every `fee_id` and `settlement_demand_id` of the profile, with its kind."""
-    ids: dict[str, str] = {}
-    for _, fee in d.iter_fees(profile):
-        if fee.get("fee_id") is not None:
-            ids[fee["fee_id"]] = "fee"
-    for _, demand in d.iter_demands(profile):
-        if demand.get("settlement_demand_id") is not None:
-            ids.setdefault(demand["settlement_demand_id"], "settlement demand")
-    return ids
-
-
-def _penalty_ids(profile: dict[str, Any]) -> set[str]:
-    ids: set[str] = set()
-    contracts = [f for _, f in d.iter_fees(profile)] + [x for _, x in d.iter_demands(profile)]
-    for contract in contracts:
-        for step in contract.get("non_payment_sequence") or []:
-            if isinstance(step, dict) and step.get("penalty_fee_id"):
-                ids.add(step["penalty_fee_id"])
-    return ids
-
-
-def _intent_id_use(doc: dict[str, Any], entity_id: str) -> Optional[tuple[str, Any]]:
-    """Where an id is known as an intent: `(field, pipeline_profile_id)` of the
-    first profile that declares it as an `intent_id`, else of the first that
-    relabels into it as an `outgoing_intent_id`. The loader reads both, of
-    every profile, as triggers."""
-    intents = [(profile, intent) for profile in d.profiles(doc) if isinstance(profile, dict)
-               for intent in d.profile_list(profile, "transaction_intents") if isinstance(intent, dict)]
-    for profile, intent in intents:
-        if intent.get("intent_id") == entity_id:
-            return "intent_id", _pid(profile)
-    for profile, intent in intents:
-        for leg in intent.get("destinations") or []:
-            if isinstance(leg, dict) and leg.get("outgoing_intent_id") == entity_id:
-                return "outgoing_intent_id", _pid(profile)
-    return None
-
-
-def _require_unused_contract_id(doc: dict[str, Any], profile: dict[str, Any], kind: str, entity_id: str) -> None:
-    """A fee id and a demand id share one space in a profile, with the
-    penalty fee ids its non-payment steps issue. A trigger names a fee, a
-    demand or an intent by id alone, so the id of a new contract is also not
-    an intent id or an outgoing intent id of any profile: a trigger that names
-    that intent would otherwise read as naming the contract too."""
-    taken = _contract_ids(profile).get(entity_id)
-    if taken is not None:
-        raise _taken(kind, entity_id, pipeline_profile_id=_pid(profile), used_by=taken)
-    if entity_id in _penalty_ids(profile):
-        raise _taken(
-            kind, entity_id, "E_NON_PAYMENT_PENALTY_ID_INVALID",
-            pipeline_profile_id=_pid(profile), used_by="penalty_fee_id")
-    intent = _intent_id_use(doc, entity_id)
-    if intent is not None:
-        field_name, profile_id = intent
-        raise _refuse(
-            "id_in_use",
-            f"{kind} id '{entity_id}' is already an {field_name} of profile '{profile_id}'; a "
-            "trigger names a fee, a settlement demand or an intent by id alone, so one id is "
-            "not both",
-            kind=kind, id=entity_id, pipeline_profile_id=_pid(profile), used_by=field_name,
-            used_in_profile=profile_id)
-
-
 def _check_penalty_ids(profile: dict[str, Any], steps: Iterable[Any]) -> None:
-    taken = _contract_ids(profile)
+    """A `penalty_fee_id` is not the id of a fee or of a settlement demand of
+    the profile."""
     for step in steps:
         penalty_id = step.get("penalty_fee_id") if isinstance(step, dict) else None
-        if penalty_id is not None and penalty_id in taken:
+        taken_by = d.contract_kind_of(profile, penalty_id) if penalty_id is not None else None
+        if taken_by is not None:
             raise _taken(
                 "penalty fee", penalty_id, "E_NON_PAYMENT_PENALTY_ID_INVALID",
-                pipeline_profile_id=_pid(profile), used_by=taken[penalty_id])
+                pipeline_profile_id=_pid(profile), used_by=taken_by)
 
 
 def _new_sequence(op: str, given: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1448,16 +1419,13 @@ def add_fee(ctx: OpContext, args: dict[str, Any]) -> None:
     profile = _profile(ctx, args)
     sequence = _sequence(profile, "fee_sequences", args["sequence_id"], "add_fee_sequence")
     _require_id(op, "fee_id", args["fee_id"])
-    _require_unused_contract_id(ctx.doc, profile, "fee", args["fee_id"])
+    d.require_unused_trigger_id(ctx.doc, profile, "fee", args["fee_id"])
     fee = _ordered(args, _FEE_ORDER)
     _require_driver(op, fee, "E_FEE_DRIVER_MISSING")
     for policy_field, offset_field in _FEE_DATES:
         _require_offset(op, fee.get(policy_field), fee.get(offset_field), policy_field, offset_field)
-    fees = sequence.get("fees")
-    if not isinstance(fees, list):
-        fees = []
-        sequence["fees"] = fees
-    fees.append(fee)
+    # Created when absent or null; a value of another type is not replaced.
+    d.fees_of(profile, sequence, create=True).append(fee)
     _write_sequence(op, profile, fee, args)
 
 
@@ -1599,16 +1567,13 @@ def add_settlement_demand(ctx: OpContext, args: dict[str, Any]) -> None:
     sequence = _sequence(
         profile, "settlement_demand_sequences", args["sequence_id"], "add_settlement_demand_sequence")
     _require_id(op, "settlement_demand_id", args["settlement_demand_id"])
-    _require_unused_contract_id(ctx.doc, profile, "settlement demand", args["settlement_demand_id"])
+    d.require_unused_trigger_id(ctx.doc, profile, "settlement demand", args["settlement_demand_id"])
     demand = _ordered(args, _DEMAND_ORDER)
     _require_driver(op, demand, "E_SETTLEMENT_DEMAND_DRIVER_MISSING")
     for policy_field, offset_field in _DEMAND_DATES:
         _require_offset(op, demand.get(policy_field), demand.get(offset_field), policy_field, offset_field)
-    demands = sequence.get("settlement_demands")
-    if not isinstance(demands, list):
-        demands = []
-        sequence["settlement_demands"] = demands
-    demands.append(demand)
+    # Created when absent or null; a value of another type is not replaced.
+    d.demands_of(profile, sequence, create=True).append(demand)
     _write_sequence(op, profile, demand, args)
 
 
@@ -1945,13 +1910,14 @@ def _step_contract(op: str, profile: dict[str, Any], args: dict[str, Any]) -> tu
         demand_id, contract)
 
 
-def _steps(contract: dict[str, Any], *, create: bool = False) -> list[Any]:
-    steps = contract.get("non_payment_sequence")
-    if not isinstance(steps, list):
-        steps = []
-        if create:
-            contract["non_payment_sequence"] = steps
-    return steps
+def _steps(contract: dict[str, Any], *, create: Optional[str] = None) -> list[Any]:
+    """`non_payment_sequence` of a contract. A reader gets an empty list when
+    the draft holds none there. The operation that adds a step passes the path
+    of the contract as `create`: the list is created when absent or null, and
+    the operation is refused when the draft holds a value of another type,
+    which it does not replace."""
+    return d.child(contract, "non_payment_sequence", kind=list, create=create is not None,
+                   path=f"{create}.non_payment_sequence" if create is not None else "non_payment_sequence")
 
 
 def _require_step(steps: list[Any], index: int, contract_id: str, profile: dict[str, Any]) -> dict[str, Any]:
@@ -1987,7 +1953,7 @@ def _require_step(steps: list[Any], index: int, contract_id: str, profile: dict[
 def add_non_payment_step(ctx: OpContext, args: dict[str, Any]) -> None:
     op = "add_non_payment_step"
     profile = _profile(ctx, args)
-    _, contract_id, contract = _step_contract(op, profile, args)
+    where, contract_id, contract = _step_contract(op, profile, args)
     step = _ordered(args, _STEP_ORDER)
     _check_step(op, step, "the step")
     _check_penalty_ids(profile, [step])
@@ -2000,7 +1966,7 @@ def add_non_payment_step(ctx: OpContext, args: dict[str, Any]) -> None:
             "invalid_argument",
             f"{op}: index {index} is outside the sequence of '{contract_id}' (0..{len(steps)})",
             argument="index", count=len(steps))
-    _steps(contract, create=True).insert(index, step)
+    _steps(contract, create=_path(profile, where)).insert(index, step)
 
 
 @operation(

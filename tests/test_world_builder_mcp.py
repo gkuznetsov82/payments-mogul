@@ -48,6 +48,7 @@ from engine.world_builder.mcp.protocol import (
     INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, LATEST_PROTOCOL_VERSION, METHOD_NOT_FOUND,
     PARSE_ERROR, PROTOCOL_VERSIONS, RESOURCE_NOT_FOUND,
 )
+from engine.world_builder.mcp.protocol import dumps as protocol_dumps
 from engine.world_builder.mcp import __main__ as mcp_main
 from engine.world_builder.mcp import server as mcp_server
 from engine.world_builder.mcp.server import EditorUiThread, McpServer, tool_result
@@ -1451,7 +1452,9 @@ def test_mcp_with_ui_shutdown_drops_dirty_draft(tmp_path: Path, in_flight: bool,
             code = host.proc.wait(timeout=60)
         elapsed = time.monotonic() - started
         assert code == 0, host.stderr_text()
-        assert elapsed < 30
+        # About 1.2 s when the UI cannot stop, 2.5 s at the most on a machine
+        # with three busy processes a core. A wait of 5 s is a regression.
+        assert elapsed < 5, elapsed
 
         drafts = sorted(host.drafts_dir.glob("*.draft.json"))
         assert len(drafts) == 1, [d.name for d in drafts]
@@ -1530,6 +1533,239 @@ def test_mcp_a_signal_that_arrives_as_shutdown_begins_does_not_skip_the_autosave
     assert "Traceback" not in stderr
 
 
+_KEPT_FROM_EXITING = """
+import os, runpy, signal, sys, threading, time
+from engine.world_builder.mcp import server as mcp_server
+
+entry, held = sys.argv[1], sys.argv[2]
+sys.argv = sys.argv[:1]
+
+def call(mcp, name, arguments):
+    message = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}}
+    return mcp.handle_message(message)["result"]["structuredContent"]
+
+def serve(mcp, reader, writer):
+    # A host that leaves a dirty draft and disconnects, and a thread that is
+    # not a daemon thread: the exit of the interpreter waits for it, as it
+    # does for the thread of a slow name lookup of the assistant's provider.
+    opened = call(mcp, "open_session", {"template": "blank_v3"})
+    preview = call(mcp, "preview_operations", {
+        "session_id": opened["session_id"], "operations": [{"op": "set_scenario", "args": {"seed": 43}}]})
+    applied = call(mcp, "apply_preview", {
+        "session_id": opened["session_id"], "preview_id": preview["preview_id"], "confirm": True})
+    assert applied["dirty"] is True
+    threading.Thread(target=time.sleep, args=(90,)).start()
+    if held != "none":
+        # The signal arrives while the drafts are being written.
+        store = mcp.host.store
+        autosave = store.autosave_dirty
+
+        def autosave_under_a_signal():
+            os.kill(os.getpid(), getattr(signal, held))
+            time.sleep(0.2)
+            return autosave()
+
+        store.autosave_dirty = autosave_under_a_signal
+
+mcp_server.serve = serve
+if entry == "module":  # python -m engine.world_builder.mcp
+    runpy.run_module("engine.world_builder.mcp", run_name="__main__")
+else:  # a wrapper that calls main() itself
+    from engine.world_builder.mcp import __main__ as mcp_main
+    raise SystemExit(mcp_main.main([]))
+"""
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX signals")
+@pytest.mark.parametrize("entry", ["module", "main"])
+@pytest.mark.parametrize("signal_name", ["SIGTERM", "SIGINT"])
+@pytest.mark.parametrize("arrives", ["after_shutdown", "while_held"])
+def test_mcp_a_signal_ends_a_process_that_a_thread_keeps_from_exiting(
+        tmp_path: Path, entry: str, signal_name: str, arrives: str) -> None:
+    """SIGTERM and SIGINT are held only while the autosave drafts are being
+    written. Afterwards the exit of the interpreter can wait for a thread
+    that is not a daemon thread, and a signal then ends the process at once:
+    one that arrives after the shutdown, and one that arrived while the
+    signals were held. The draft is on disk either way, once."""
+    if signal_name == "SIGINT" and _sigint_is_ignored():
+        pytest.skip("SIGINT is ignored in this process and in the children it starts")
+    env = dict(os.environ)
+    env[drafts_store.DRAFTS_DIR_ENV] = str(tmp_path / "drafts")
+    stderr_path = tmp_path / "stderr.log"
+    held = signal_name if arrives == "while_held" else "none"
+    with open(stderr_path, "wb") as stderr_file:
+        proc = subprocess.Popen([sys.executable, "-c", _KEPT_FROM_EXITING, entry, held],
+                                cwd=str(REPO), env=env, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=stderr_file)
+        try:
+            def stderr() -> str:
+                return stderr_path.read_text(encoding="utf-8", errors="replace")
+
+            if arrives == "while_held":
+                # Nothing is sent from here: the held signal ends the process
+                # when the drafts are written.
+                try:
+                    code = proc.wait(timeout=20)
+                except subprocess.TimeoutExpired:
+                    raise AssertionError(f"the held {signal_name} did not end the process\n{stderr()}") from None
+                assert "written as autosave draft" in stderr(), stderr()
+            else:
+                deadline = time.monotonic() + 60
+                while "written as autosave draft" not in stderr():
+                    assert proc.poll() is None and time.monotonic() < deadline, stderr()
+                    time.sleep(0.02)
+                time.sleep(0.5)  # the shutdown is over; the thread keeps the process
+                assert proc.poll() is None, stderr()
+                started = time.monotonic()
+                proc.send_signal(getattr(signal, signal_name))
+                try:
+                    code = proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    raise AssertionError(f"{signal_name} did not end the process\n{stderr()}") from None
+                assert time.monotonic() - started < 5
+            assert proc.stdout is not None and proc.stdout.read() == b""
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=10)
+    if entry == "module" or arrives == "while_held":
+        assert code == 0, stderr()
+        assert "Traceback" not in stderr(), stderr()
+    else:
+        # After main() has returned to a wrapper the handlers are the ones
+        # of before the call: the default ones here.
+        assert code in (0, -signal.SIGTERM), stderr()
+    drafts = sorted((tmp_path / "drafts").glob("*.draft.json"))
+    assert len(drafts) == 1, (stderr(), [d.name for d in drafts])
+    record = json.loads(drafts[0].read_text(encoding="utf-8"))
+    assert record["autosave"] is True
+    assert yaml.safe_load(record["yaml_text"])["scenario"]["seed"] == 43
+    assert stderr().count("written as autosave draft") == 1, stderr()
+
+
+_SLOW_INTERPRETER_EXIT = """
+import os, runpy, sys, time
+
+class Slow:
+    # Deleted when the interpreter clears the modules on its way out: by
+    # then it runs no Python signal handler any more.
+    def __del__(self, write=os.write, sleep=time.sleep):
+        write(2, b"INTERPRETER EXIT\\n")
+        sleep(1.5)
+
+keep = Slow()
+sys.argv = sys.argv[:1]
+runpy.run_module("engine.world_builder.mcp", run_name="__main__")  # python -m
+"""
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX signals")
+@pytest.mark.parametrize("signal_name", ["SIGTERM", "SIGINT"])
+def test_mcp_a_signal_during_the_exit_of_the_interpreter_leaves_the_exit_status(
+        tmp_path: Path, signal_name: str) -> None:
+    """A host that closes stdin and terminates a moment later. The server
+    has shut down cleanly and the interpreter is on its way out: the signal
+    does not turn the exit status 0 into the status of the signal."""
+    if signal_name == "SIGINT" and _sigint_is_ignored():
+        pytest.skip("SIGINT is ignored in this process and in the children it starts")
+    env = dict(os.environ)
+    env[drafts_store.DRAFTS_DIR_ENV] = str(tmp_path / "drafts")
+    stderr_path = tmp_path / "stderr.log"
+    with open(stderr_path, "wb") as stderr_file:
+        proc = subprocess.Popen([sys.executable, "-c", _SLOW_INTERPRETER_EXIT],
+                                cwd=str(REPO), env=env, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=stderr_file)
+        try:
+            deadline = time.monotonic() + 60
+            while b"INTERPRETER EXIT" not in stderr_path.read_bytes():
+                assert proc.poll() is None and time.monotonic() < deadline, stderr_path.read_bytes()
+                time.sleep(0.02)
+            proc.send_signal(getattr(signal, signal_name))
+            code = proc.wait(timeout=30)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=10)
+    stderr = stderr_path.read_text(encoding="utf-8", errors="replace")
+    assert code == 0, stderr
+    assert "Traceback" not in stderr, stderr
+
+
+_HANDLERS_AROUND_MAIN = """
+import signal, sys
+from engine.world_builder.mcp import __main__ as mcp_main
+
+def mine(signum, frame):
+    pass
+
+if sys.argv[1] == "handler":
+    signal.signal(signal.SIGINT, mine)
+elif sys.argv[1] == "ignored":
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+before = (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT))
+code = mcp_main.main([])
+after = (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT))
+assert code == 0, code
+assert before[0] is signal.SIG_DFL, before
+assert after == before, (before, after)
+sys.stderr.write("HANDLERS AS BEFORE\\n")
+"""
+
+
+@pytest.mark.parametrize("sigint", ["handler", "ignored"])
+def test_mcp_main_returns_with_the_signal_handlers_it_found(tmp_path: Path, sigint: str) -> None:
+    """A caller of `main()` in its own process gets its SIGTERM and SIGINT
+    handlers back when `main()` returns: none is left ignored or replaced,
+    and an ignored one stays ignored."""
+    env = dict(os.environ)
+    env[drafts_store.DRAFTS_DIR_ENV] = str(tmp_path / "drafts")
+    done = subprocess.run([sys.executable, "-c", _HANDLERS_AROUND_MAIN, sigint],
+                          cwd=str(REPO), env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
+    stderr = done.stderr.decode("utf-8", errors="replace")
+    assert done.returncode == 0, stderr
+    assert done.stdout == b""
+    assert "HANDLERS AS BEFORE" in stderr, stderr
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX signals")
+def test_mcp_a_held_signal_is_delivered_when_the_hold_is_released() -> None:
+    """`_hold_signals`: a signal that arrives while held is not acted on and
+    is not lost. It is delivered, once, to the handlers the release puts
+    back; under an enclosing hold it stays noted until that one releases."""
+    assert threading.current_thread() is threading.main_thread()
+    got: list[int] = []
+    mine = lambda signum, frame: got.append(signum)  # noqa: E731
+    found = (signal.signal(signal.SIGTERM, mine), signal.signal(signal.SIGINT, mine))
+    try:
+        outer = mcp_main._hold_signals()
+        inner = mcp_main._hold_signals()
+        os.kill(os.getpid(), signal.SIGTERM)
+        os.kill(os.getpid(), signal.SIGTERM)
+        time.sleep(0.2)
+        assert got == []
+        inner()
+        os.kill(os.getpid(), signal.SIGINT)
+        time.sleep(0.2)
+        assert got == []
+        outer()
+        assert sorted(got) == sorted([signal.SIGTERM, signal.SIGINT])
+        assert (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT)) == (mine, mine)
+
+        # An ignored signal stays ignored while held and afterwards.
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        del got[:]
+        release = mcp_main._hold_signals()
+        assert signal.getsignal(signal.SIGINT) is signal.SIG_IGN
+        os.kill(os.getpid(), signal.SIGINT)
+        time.sleep(0.2)
+        release()
+        assert got == [] and signal.getsignal(signal.SIGINT) is signal.SIG_IGN
+        assert signal.getsignal(signal.SIGTERM) is mine
+    finally:
+        signal.signal(signal.SIGTERM, found[0])
+        signal.signal(signal.SIGINT, found[1])
+
+
 def _apply_seeds(port: int, session_id: str, sent: list[int], acknowledged: list[int],
                  stop: threading.Event) -> None:
     """A browser that keeps changing the draft: preview and apply
@@ -1601,7 +1837,7 @@ def test_mcp_with_ui_shutdown_keeps_every_acknowledged_change(tmp_path: Path, in
             assert not browser.is_alive(), "the editor UI still answers after the process exited"
             stderr = host.stderr_text()
             assert code == 0, stderr
-            assert elapsed < 15, elapsed
+            assert elapsed < 5, elapsed  # see test_mcp_with_ui_shutdown_drops_dirty_draft
 
             drafts = sorted(host.drafts_dir.glob("*.draft.json"))
             assert len(drafts) == 1, [d.name for d in drafts]
@@ -1863,3 +2099,44 @@ def test_world_builder_readme_says_the_log_never_holds_http_headers() -> None:
     readme = (REPO / "engine" / "world_builder" / "README.md").read_text(encoding="utf-8")
     assert "--log-level" in readme
     assert "`httpx`, `httpcore`" in readme and "no request or response header" in readme
+
+
+# ------------------------------------------------- huge integers over MCP
+
+
+def _huge_seed_world() -> str:
+    text = (REPO / "tests" / "fixtures" / "v3_pipeline_full.yaml").read_text(encoding="utf-8")
+    assert text.count("seed:") == 1
+    return text.replace("seed:", "seed: 0x" + "f" * 6000 + " #", 1)
+
+
+def test_mcp_writes_an_integer_too_long_for_digits_as_text() -> None:
+    """Python refuses to write an integer of more than a few thousand digits.
+    The protocol writer gives such a value, as a value, a set member or a
+    mapping key, the text the editor shows for it, and still writes strict
+    JSON."""
+    huge = 10 ** 5000
+    for value in ({"a": huge}, {"members": {huge, 1}}, {huge: 1, -huge: 2}, [huge, -huge]):
+        text = protocol_dumps(value)
+        parsed = json.loads(text)
+        assert "integer too large to show" in text
+        assert parsed is not None
+    assert json.loads(protocol_dumps({"small": 2 ** 64, "n": -7})) == {"small": 2 ** 64, "n": -7}
+
+
+def test_mcp_says_exportable_as_the_session_does(tool_host: ToolHost) -> None:
+    """A draft the loader accepts and the export cannot write (a seed too long
+    to be written as digits) is valid and not exportable, in the session
+    status and in the diagnostics list alike; every read tool still answers."""
+    opened, is_error = tool_host.call("open_session", {"yaml_text": _huge_seed_world()})
+    assert not is_error and opened["valid"] is True and opened["exportable"] is False
+    session_id = opened["session_id"]
+    diagnostics, is_error = tool_host.call("list_diagnostics", {"session_id": session_id})
+    assert not is_error and diagnostics["valid"] is True and diagnostics["exportable"] is False
+    for name, arguments in (
+        ("get_world_summary", {"session_id": session_id}),
+        ("get_entity", {"session_id": session_id, "kind": "scenario", "id": "scenario"}),
+    ):
+        body, is_error = tool_host.call(name, arguments)
+        assert not is_error, (name, body)
+        assert result_text(body)  # the answer can be written as strict JSON

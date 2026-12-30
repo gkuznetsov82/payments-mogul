@@ -795,8 +795,9 @@ def test_the_parties_of_both_worlds_have_their_kit_shape(session):
             if len(vendor["products"]) == 1:
                 assert shape_of(f"vendor:{vendor['vendor_id']}")["kit"] == shape_of(node_id)["kit"]
     assert issuers >= 1 and path_sinks == 3
-    assert shape_of(product_node(session, "CustodianProduct"))["label"] == (
-        getattr(registry.get_spec("kit_custodian_bank"), "shape", None) or "Custodian bank")
+    registered = registry.get_spec("kit_custodian_bank").shape
+    assert isinstance(registered, str) and registered.strip()
+    assert shape_of(product_node(session, "CustodianProduct"))["label"] == registered
 
 
 def test_a_shape_does_not_depend_on_ids_or_labels(session):
@@ -1193,6 +1194,171 @@ def test_a_text_that_does_not_parse_is_409():
     assert refused.value.status == 409 and refused.value.reason == "document_unparsed"
 
 
+# ------------------------------------------- numbers too large to compute with
+
+#: An integer Python cannot write as digits, as YAML writes it, and its value.
+HUGE_HEX = "0x" + "F" * 6000
+HUGE = int("F" * 6000, 16)
+#: An integer that can be written as digits and that no float holds.
+BEYOND_FLOAT = 10 ** 400
+#: Stands in the dumped YAML for the number under test.
+MARKER = 918273645546372819
+
+
+def numeric_leaves(node: Any, trail: tuple[Any, ...] = ()) -> Iterator[tuple[Any, ...]]:
+    if isinstance(node, dict):
+        for key, child in node.items():
+            yield from numeric_leaves(child, trail + (key,))
+    elif isinstance(node, list):
+        for index, child in enumerate(node):
+            yield from numeric_leaves(child, trail + (index,))
+    elif isinstance(node, (int, float)) and not isinstance(node, bool):
+        yield trail
+
+
+def text_with(doc: dict[str, Any], trails: list[tuple[Any, ...]], literal: str) -> str:
+    """The YAML of `doc` with `literal` written at each of the given places."""
+    changed = copy.deepcopy(doc)
+    for trail in trails:
+        holder: Any = changed
+        for token in trail[:-1]:
+            holder = holder[token]
+        holder[trail[-1]] = MARKER
+    text = yamlio.dump(changed, sort_keys=False)
+    assert text.count(str(MARKER)) == len(trails)
+    return text.replace(str(MARKER), literal)
+
+
+def beyond_float(value: Any) -> bool:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return False
+    try:
+        float(value)
+    except OverflowError:
+        return True
+    return False
+
+
+def shown_values(node: Any) -> Iterator[Any]:
+    """Every value of the labeled part of a payload (`raw` is the analysis' own)."""
+    if isinstance(node, dict):
+        for key, child in node.items():
+            if key != "raw":
+                yield key
+                yield from shown_values(child)
+    elif isinstance(node, list):
+        for child in node:
+            yield from shown_values(child)
+    else:
+        yield node
+
+
+#: The panes that read a Pop, its links or a fee price.
+READING_KINDS = {"pop", "product", "vendor", "pipeline_profile", "pv_fee"}
+
+
+def inspect_everything(sess, analysis: dict[str, Any], kinds: Optional[set[str]] = None) -> list[dict[str, Any]]:
+    """Every node and topology edge of `analysis` (or the nodes of the given
+    kinds and the edges of the Pops), inspected on the draft of `sess`.
+    Nothing may raise, whatever the draft holds."""
+    import types
+
+    from engine.world_builder.editor import api as editor_api
+
+    view = types.SimpleNamespace(doc=sess.doc, analysis=analysis, session_id=sess.session_id)
+    payloads = []
+    for node in all_nodes(view):
+        if kinds is not None and node["kind"] not in kinds:
+            continue
+        try:
+            payloads.append(inspect_node(view, node["id"]))
+        except EditorError:        # a node this draft no longer has
+            continue
+    for edge in analysis["graph"]["edges"]:
+        if kinds is not None and not edge["source"].startswith("pop:"):
+            continue
+        try:
+            payloads.append(inspect_edge(view, edge["source"], edge["target"], edge["kind"]))
+        except EditorError:
+            continue
+    for payload in payloads:
+        assert not [v for v in shown_values(payload) if beyond_float(v)], payload["node_id"]
+        json.dumps(editor_api.json_safe(payload))               # the route can answer it
+    return payloads
+
+
+def pop_fee_and_link_numbers(doc: dict[str, Any]) -> list[tuple[Any, ...]]:
+    """Where the numbers of the first Pop (its links and needs included) and
+    of the first priced fee are."""
+    trails = [("world", "pops", 0) + t for t in numeric_leaves(doc["world"]["pops"][0])]
+    assert any("product_links" in t for t in trails) and any("own_funds" in t for t in trails)
+    for pi, profile in enumerate(doc["pipeline"]["pipeline_profiles"]):
+        for si, sequence in enumerate(profile.get("fee_sequences") or []):
+            for fi, fee in enumerate(sequence.get("fees") or []):
+                priced = list(numeric_leaves(fee))
+                if any("count_cost" in t or "amount_percentage" in t for t in priced):
+                    return trails + [("pipeline", "pipeline_profiles", pi, "fee_sequences", si, "fees", fi) + t
+                                     for t in priced]
+    raise AssertionError("no priced fee")
+
+
+@pytest.mark.parametrize("literal, value", [(HUGE_HEX, HUGE), (str(BEYOND_FLOAT), BEYOND_FLOAT),
+                                            ("-" + HUGE_HEX, -HUGE)],
+                         ids=["too_long_to_write", "beyond_float", "negative"])
+def test_a_number_too_large_to_compute_with_never_breaks_a_pane(fixture_session, literal, value):
+    """A huge integer in each numeric field of a Pop, of its product links
+    and of a fee price, one at a time and all at once: every pane answers,
+    and shows the number as text."""
+    doc = fixture_session.doc
+    trails = pop_fee_and_link_numbers(doc)
+    assert len(trails) > 15
+    pop_id = doc["world"]["pops"][0]["pop_id"]
+    for chosen in [[t] for t in trails] + [trails]:
+        sess = store.open(yaml_text=text_with(doc, chosen, literal))
+        try:
+            assert sess.doc is not None
+            holder: Any = sess.doc
+            for token in chosen[0]:
+                holder = holder[token]
+            assert holder == value                            # the draft holds the number itself
+            # One number: the panes that read it. All at once: every pane.
+            kinds = READING_KINDS if len(chosen) == 1 else None
+            payloads = inspect_everything(sess, fixture_session.analysis, kinds)
+            if sess.analysis["graph"]["nodes"]:               # and on the graph of the draft itself
+                payloads += inspect_everything(sess, sess.analysis, kinds)
+            texts = [v for p in payloads for v in shown_values(p)
+                     if isinstance(v, str) and "integer too large to show" in v]
+            assert texts, chosen
+            assert all(("-0x" in t) is (value < 0) and f"{value.bit_length()} bits" in t for t in texts)
+        finally:
+            store.close(sess.session_id, on_dirty="discard")
+
+    # The field itself reads as text, and what is derived from it is not computed.
+    sess = store.open(yaml_text=text_with(doc, [("world", "pops", 0, "pop_count")], literal))
+    try:
+        view = __import__("types").SimpleNamespace(doc=sess.doc, analysis=fixture_session.analysis, session_id="s")
+        pane = inspect_node(view, f"pop:{pop_id}")
+        shown = field_of(pane, "pop_count")
+        assert isinstance(shown["value"], str) and "integer too large to show" in shown["value"]
+        assert field_of(pane, "opening_cash", "Own funds")["value"] is None
+        assert sess.doc["world"]["pops"][0]["pop_count"] == value   # the draft is not changed
+    finally:
+        store.close(sess.session_id, on_dirty="discard")
+
+
+def test_a_draft_without_such_a_number_is_read_as_it_is(fixture_session):
+    assert inspect_mod._showable(fixture_session.doc) is fixture_session.doc
+    doc = {"a": [1, {"b": HUGE, HUGE: "key"}], "c": {HUGE, 2}, "d": (BEYOND_FLOAT, "x"), "e": 2 ** 1000, "f": 1.5}
+    shown = inspect_mod._showable(doc)
+    assert shown is not doc and doc["a"][1]["b"] == HUGE
+    assert list(shown) == list(doc) and shown["e"] == 2 ** 1000 and shown["f"] == 1.5 and shown["a"][0] == 1
+    text = inspect_mod.int_text(HUGE)
+    assert shown["a"][1] == {"b": text, text: "key"}
+    assert shown["c"] == {text, 2} and shown["d"] == (inspect_mod.int_text(BEYOND_FLOAT), "x")
+    assert inspect_mod._number(BEYOND_FLOAT) is None and inspect_mod._number(HUGE) is None
+    assert inspect_mod._number(7) == 7.0 and inspect_mod._amount({"amount": HUGE}) == 0.0
+
+
 # ---------------------------------------------------------------------- REST
 
 
@@ -1224,6 +1390,26 @@ def test_rest_inspect_node_and_edge(client):
         body = res.json()
         assert body["kind"] == {"linked_to": "product_link", "spends_at": "channel_link"}[kind]
         assert body == inspect_edge(store.get(sid), edge["source"], edge["target"], kind)
+
+
+@pytest.mark.parametrize("literal", [HUGE_HEX, str(BEYOND_FLOAT)], ids=["too_long_to_write", "beyond_float"])
+def test_rest_inspect_answers_for_a_pop_count_no_float_holds(client, fixture_session, literal):
+    text = text_with(fixture_session.doc, [("world", "pops", 0, "pop_count")], literal)
+    opened = client.post("/session/open", json={"yaml_text": text})
+    assert opened.status_code == 200, opened.text
+    sid = opened.json()["session_id"]
+    pop_id = fixture_session.doc["world"]["pops"][0]["pop_id"]
+    assert f"pop:{pop_id}" in {n["id"] for n in opened.json()["analysis"]["graph"]["nodes"]}
+    res = client.get(f"/session/{sid}/inspect", params={"node_id": f"pop:{pop_id}"})
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["ok"] is True and body["kind"] == "pop"
+    assert "integer too large to show" in field_of(body, "pop_count")["value"]
+    for edge in opened.json()["analysis"]["graph"]["edges"]:
+        res = client.get(f"/session/{sid}/inspect", params={
+            "edge_source": edge["source"], "edge_target": edge["target"], "edge_kind": edge["kind"]})
+        assert res.status_code == 200, (edge, res.text)
+    client.post(f"/session/{sid}/close", json={"on_dirty": "discard"})
 
 
 def test_rest_inspect_refusals(client):

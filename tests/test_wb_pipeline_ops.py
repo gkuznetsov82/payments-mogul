@@ -1535,3 +1535,208 @@ def test_empty_string_ids_accepted_are_refused(world, empty, case):
     assert err.reason == "invalid_argument", (name, err.reason, err.message)
     assert "must not be empty" in err.message
 
+
+
+# ------------------------------------------------- one id, one reading
+#
+# The loader reads intent ids, outgoing intent ids, fee ids and settlement
+# demand ids of every profile as one pool of trigger ids. No operation writes
+# an id that is already in the pool under another reading; one function
+# refuses for every door (`document.require_unused_trigger_id`).
+
+_FEE_ARGS = {
+    "pipeline_profile_id": SCHEME, "sequence_id": "scheme_fee_sequence",
+    "trigger_ids": ["Purchase-Clearing-Scheme"], "beneficiary_role": "self_agent",
+    "beneficiary_product_role": "self_product", "payer_role": "ctx.instrument",
+    "settlement_value_date_policy": "same_day", "amount_percentage": 0.1,
+}
+_DEMAND_ARGS = {
+    "pipeline_profile_id": SCHEME, "sequence_id": "scheme_settlement_demand_sequence",
+    "trigger_ids": ["Purchase-Clearing-Scheme"], "creditor_role": "self_agent",
+    "debtor_role": "ctx.instrument", "invoice_issue_date_policy": "same_day",
+    "payment_due_date_policy": "same_day", "amount_percentage": 1.0,
+}
+# (id, what holds it, the profile that holds it): contract ids of the default world.
+_CONTRACT_IDS = [
+    ("fee_scheme_access", "fee", SCHEME),
+    ("sd_scheme_purchase_clearing", "settlement demand", SCHEME),
+    ("fee_scheme_missed_settlement", "penalty_fee_id", SCHEME),
+    ("fee_processor_services", "fee", "processor_services_pipeline"),
+]
+
+
+@pytest.mark.parametrize("taken,used_by,holder", _CONTRACT_IDS)
+def test_one_id_one_reading_an_intent_does_not_take_a_contract_id(world, taken, used_by, holder):
+    """The reverse door: an intent id and an outgoing intent id are not a fee
+    id, a settlement demand id or a penalty_fee_id of any profile."""
+    leg = {"destination_role": "ctx.instrument", "outgoing_intent_id": taken}
+    existing = "Purchase-Presentment"
+    doors = {
+        "intent": [
+            ("add_intent", {"pipeline_profile_id": ACQUIRER, "intent_id": taken}),
+        ],
+        "outgoing intent": [
+            ("add_intent", {"pipeline_profile_id": ACQUIRER, "intent_id": "Probe-In", "destinations": [leg]}),
+            ("update_intent", {"pipeline_profile_id": ACQUIRER, "intent_id": existing, "destinations": [leg]}),
+            ("add_destination", {"pipeline_profile_id": ACQUIRER, "intent_id": existing, **leg}),
+            ("update_destination", {"pipeline_profile_id": ACQUIRER, "intent_id": existing, "index": 0,
+                                    "new_outgoing_intent_id": taken}),
+        ],
+    }
+    assert intent_of(world, ACQUIRER, existing)["destinations"], "the default world forwards this intent"
+    messages = set()
+    for kind, operations in doors.items():
+        for operation in operations:
+            err = refusal(world, operation)
+            assert err.reason == "id_in_use", (operation[0], err.reason, err.message)
+            assert err.details == {"kind": kind, "id": taken, "pipeline_profile_id": ACQUIRER,
+                                   "used_by": used_by, "used_in_profile": holder}, operation[0]
+            assert f"is already {'an' if used_by[0] in 'io' else 'a'} {used_by} of profile '{holder}'" in err.message
+            assert err.message.startswith(f"{kind} id '{taken}' ")
+            messages.add(err.message[len(kind):])
+    assert len(messages) == 1, "every door refuses with the same words"
+
+
+def test_one_id_one_reading_an_intent_may_share_an_id_with_another_intent(world):
+    """Intents meet across profiles by id: an id another profile already
+    forwards or receives is what a new intent is for."""
+    out = apply(
+        world,
+        ("add_intent", {"pipeline_profile_id": SCHEME, "intent_id": "Purchase-Presentment",
+                        "destinations": [{"destination_role": "ctx.instrument",
+                                          "outgoing_intent_id": "Purchase-Clearing-Issuer"}]}),
+        ("update_destination", {"pipeline_profile_id": SCHEME, "intent_id": "Purchase-Presentment",
+                                "index": 0, "value_date_policy": "same_day"}))
+    assert intent_of(out, SCHEME, "Purchase-Presentment")["destinations"][0][
+        "outgoing_intent_id"] == "Purchase-Clearing-Issuer"
+    # A destination that is changed without touching its outgoing id is not judged again.
+    doc = copy.deepcopy(world)
+    intent_of(doc, ACQUIRER, "Purchase-Presentment")["destinations"][0][
+        "outgoing_intent_id"] = "fee_scheme_access"
+    apply(doc, ("update_destination", {"pipeline_profile_id": ACQUIRER, "intent_id": "Purchase-Presentment",
+                                       "index": 0, "value_date_policy": "same_day"}))
+
+
+def test_one_id_one_reading_a_kit_is_refused_through_the_same_door(world):
+    kit = ("kit_path_sink", {
+        "vendor_id": "v_switch", "product_id": "p_switch", "pipeline_profile_id": "switch_profile",
+        "forwards": [{"intent_id": "fee_scheme_access", "outgoing_intent_id": "Purchase"}],
+        "destination_role": "ctx.instrument"})
+    err = refusal(world, kit)
+    assert (err.reason, err.operation, err.from_kit) == ("id_in_use", "add_intent", "kit_path_sink")
+    assert err.details["used_by"] == "fee" and err.details["used_in_profile"] == SCHEME
+    kit[1]["forwards"] = [{"intent_id": "Switch-Purchase", "outgoing_intent_id": "sd_scheme_purchase_clearing"}]
+    err = refusal(world, kit)
+    assert (err.reason, err.from_kit, err.details["kind"]) == ("id_in_use", "kit_path_sink", "outgoing intent")
+
+
+@pytest.mark.parametrize("taken,used_by,used_in", [
+    ("fee_scheme_access", "fee", None),
+    ("sd_scheme_purchase_clearing", "settlement demand", None),
+    ("fee_scheme_missed_settlement", "penalty_fee_id", None),
+    ("Purchase-Clearing-Scheme", "intent_id", SCHEME),
+    ("Purchase-Clearing-Issuer", "outgoing_intent_id", "processor_services_pipeline"),
+])
+def test_one_id_one_reading_a_contract_id_names_its_holder_and_the_profile(world, taken, used_by, used_in):
+    """The add side says what the rename side says: what holds the id, and in
+    which profile."""
+    for name, args, kind in (("add_fee", {**_FEE_ARGS, "fee_id": taken}, "fee"),
+                             ("add_settlement_demand", {**_DEMAND_ARGS, "settlement_demand_id": taken},
+                              "settlement demand")):
+        err = refusal(world, (name, args))
+        assert err.reason == "id_in_use" and err.details["used_by"] == used_by
+        assert err.details.get("used_in_profile") == used_in
+        article = "an" if used_by[0] in "io" else "a"
+        assert err.message.startswith(
+            f"{kind} id '{taken}' is already {article} {used_by} of profile '{used_in or SCHEME}'"), err.message
+        assert "already used in the document" not in err.message
+    # A fee of that id in another profile is not a collision for a contract.
+    apply(world, ("add_fee", {**_FEE_ARGS, "fee_id": "fee_processor_services"}))
+
+
+# ------------------------------------- a draft section of another type
+#
+# An operation that adds into a list of the draft refuses when the draft holds
+# a value of another type there; it does not replace what the author wrote.
+
+_WRONG = [5, True, "x", {"a": 1}]
+
+
+def _wrong_typed_writes(doc: dict[str, Any], wrong: Any) -> list[tuple[str, tuple[str, dict[str, Any]]]]:
+    """Put `wrong` where each list belongs; return (path fragment, operation)."""
+    scheme = profile_of(doc, SCHEME)
+    scheme["fee_sequences"][0]["fees"] = wrong
+    scheme["settlement_demand_sequences"][0]["settlement_demands"] = wrong
+    intent_of(doc, ACQUIRER, "Purchase-Presentment")["destinations"] = wrong
+    fee_of(doc, "processor_services_pipeline", "fee_processor_services")["non_payment_sequence"] = wrong
+    return [
+        (f"fee_sequences[{scheme['fee_sequences'][0]['sequence_id']}].fees",
+         ("add_fee", {**_FEE_ARGS, "fee_id": "fee_probe"})),
+        (f"settlement_demand_sequences[{scheme['settlement_demand_sequences'][0]['sequence_id']}].settlement_demands",
+         ("add_settlement_demand", {**_DEMAND_ARGS, "settlement_demand_id": "sd_probe"})),
+        (f"pipeline.pipeline_profiles[{ACQUIRER}].transaction_intents[Purchase-Presentment].destinations",
+         ("add_destination", {"pipeline_profile_id": ACQUIRER, "intent_id": "Purchase-Presentment",
+                              "destination_role": "ctx.instrument", "outgoing_intent_id": "Probe-Out"})),
+        ("pipeline.pipeline_profiles[processor_services_pipeline].fee_sequences[processor_fee_sequence]"
+         ".fees[fee_processor_services].non_payment_sequence",
+         ("add_non_payment_step", {"pipeline_profile_id": "processor_services_pipeline",
+                                   "fee_id": "fee_processor_services", "event_type": "warning",
+                                   "date_policy": "same_day", "text": "Late."})),
+    ]
+
+
+@pytest.mark.parametrize("wrong", _WRONG, ids=repr)
+def test_wrong_typed_section_write_is_refused_not_replaced(world, wrong):
+    for fragment, operation in _wrong_typed_writes(world, wrong):
+        err = refusal(world, operation)
+        assert err.reason == "not_allowed", (operation[0], err.reason, err.message)
+        assert fragment in err.details["path"] and err.details["expected"] == "list"
+        assert err.details["path"].startswith("pipeline.pipeline_profiles[") and fragment in err.message
+        assert err.details["found"] == type(wrong).__name__
+    # The whole pipeline section of another type: create_pipeline does not replace it.
+    world["pipeline"] = wrong
+    err = refusal(world, ("create_pipeline", {}))
+    if isinstance(wrong, dict):
+        assert err.reason == "nothing_to_change"  # a mapping is a pipeline section
+    else:
+        assert err.reason == "not_allowed" and err.details == {
+            "path": "pipeline", "expected": "mapping", "found": type(wrong).__name__}
+
+
+def test_wrong_typed_section_an_absent_or_null_list_is_still_created(world):
+    for value in (None, "absent"):
+        doc = copy.deepcopy(world)
+        operations = _wrong_typed_writes(doc, None)
+        if value == "absent":
+            scheme = profile_of(doc, SCHEME)
+            del scheme["fee_sequences"][0]["fees"]
+            del scheme["settlement_demand_sequences"][0]["settlement_demands"]
+            del intent_of(doc, ACQUIRER, "Purchase-Presentment")["destinations"]
+            del fee_of(doc, "processor_services_pipeline", "fee_processor_services")["non_payment_sequence"]
+        out = apply(doc, *(operation for _, operation in operations))
+        scheme = profile_of(out, SCHEME)
+        assert [fee["fee_id"] for fee in scheme["fee_sequences"][0]["fees"]] == ["fee_probe"]
+        assert [x["settlement_demand_id"] for x in
+                scheme["settlement_demand_sequences"][0]["settlement_demands"]] == ["sd_probe"]
+        assert len(intent_of(out, ACQUIRER, "Purchase-Presentment")["destinations"]) == 1
+        assert len(fee_of(out, "processor_services_pipeline", "fee_processor_services")["non_payment_sequence"]) == 1
+        doc = copy.deepcopy(world)
+        if value is None:
+            doc["pipeline"] = None
+        else:
+            del doc["pipeline"]
+        assert apply(doc, ("create_pipeline", {}))["pipeline"] == {
+            "pipeline_schema_version": "v3_runtime", "pipeline_profiles": []}
+
+
+def test_wrong_typed_ids_do_not_break_the_penalty_id_check(world):
+    """A fee id of the draft that is a mapping is compared, not hashed."""
+    scheme = profile_of(world, SCHEME)
+    scheme["fee_sequences"][0]["fees"][0]["fee_id"] = {"a": 1}
+    scheme["settlement_demand_sequences"][0]["settlement_demands"][0]["settlement_demand_id"] = [5, "x", None]
+    step = {"event_type": "penalty", "date_policy": "same_day", "text": "Late charge.",
+            "fixed_amount": {"amount": 5, "currency": "USD"}}
+    target = {"pipeline_profile_id": SCHEME, "fee_id": "fee_scheme_access_refund"}
+    err = refusal(world, ("add_non_payment_step", {**target, **step, "penalty_fee_id": "sd_scheme_refund_clearing"}))
+    assert err.reason == "id_in_use" and err.details["used_by"] == "settlement demand"
+    apply(world, ("add_non_payment_step", {**target, **step, "penalty_fee_id": "fee_probe_penalty"}))

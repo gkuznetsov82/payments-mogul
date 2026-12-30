@@ -26,6 +26,8 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -593,7 +595,7 @@ EXPECTED_SUGGESTIONS = {
     "kit_custodian_bank": {
         "vendor_label": BANK_V, "product_label": BANK, "names.self_agent_role": "self_agent",
         "names.self_product_role": "self_product", "names.cash_container_ref": "cash_container",
-        "names.deposit_container_ref": "deposits_container"},
+        "names.deposits_container_ref": "deposits_container"},
     "kit_funding_rail": {
         "vendor_label": RAIL_V, "product_label": RAIL, "names.self_agent_role": "self_agent",
         "names.self_product_role": "self_product",
@@ -660,7 +662,7 @@ def test_the_four_party_path_notes_the_ids_and_roles_it_suggests():
 
 def test_a_name_the_author_gives_is_written_and_is_not_noted_as_a_suggestion():
     names = {"self_agent_role": "bank_vendor", "self_product_role": "bank_product",
-             "cash_container_ref": "till", "deposit_container_ref": "books"}
+             "cash_container_ref": "till", "deposits_container_ref": "books"}
     ctx = run(blank(), without(CUSTODIAN_OP, vendor_label="Harbor Bank",
                                product_label="Harbor Deposits", names=names))
     assert suggested_fields(ctx) == {}
@@ -1181,3 +1183,134 @@ def test_empty_string_ids_accepted_are_refused(kit, changed):
     error = refused(doc, without(kit_op, **changed))
     assert error.reason == "invalid_argument", (error.reason, error.message)
 
+
+
+# ------------------------------------------------- renames later in the batch
+
+
+def _renames_of_the_direct_world() -> tuple[dict[str, str], list[dict[str, Any]]]:
+    """Every vendor, product, profile and Pop of the direct world under a new
+    id, as the renames that follow the kits in one batch."""
+    new_ids: dict[str, str] = {}
+    renames: list[dict[str, Any]] = []
+    for field, kind, ids in (
+            ("product_id", "product", (BANK, RAIL, CARD, SHOPS)),
+            ("vendor_id", "vendor", (BANK_V, RAIL_V, ISSUER_V, SHOPS_V)),
+            ("pipeline_profile_id", "profile", ("harbor_bank_profile", "wire_profile", CARD_PROFILE,
+                                                "shops_profile")),
+            ("pop_id", "pop", (POP,))):
+        for old in ids:
+            new_ids[old] = f"renamed_{len(new_ids)}"
+            renames.append(op(f"rename_{kind}", **{field: old, f"new_{field}": new_ids[old]}))
+    return new_ids, renames
+
+
+def test_rename_in_batch_every_kit_fact_names_the_final_ids():
+    """A kit names its money facts when it runs. A rename later in the same
+    batch changes an id the fact names: the fact follows it, and nothing else
+    about the fact changes."""
+    plain = run(blank(), *DIRECT_WORLD)
+    new_ids, renames = _renames_of_the_direct_world()
+    renamed = run(blank(), *DIRECT_WORLD, *renames)
+    assert renamed.doc != plain.doc and len(renamed.money_facts) == len(plain.money_facts) > 10
+
+    text = json.dumps(plain.money_facts)
+    named = 0
+    for old, new in new_ids.items():
+        text, count = re.subn(rf"(?<![A-Za-z0-9_]){re.escape(old)}(?![A-Za-z0-9_])", new, text)
+        named += count
+    assert named > 40, "the facts of the kits name the parties by id"
+    expected = json.loads(text)
+    for got, want in zip(renamed.money_facts, expected):
+        assert got == want
+    # The same holds for a chain: each id renamed twice.
+    again = [op(o["op"], **{k: (v + "_b" if k.startswith("new_") else new_ids[v])
+                            for k, v in o["args"].items()}) for o in renames]
+    chained = run(blank(), *DIRECT_WORLD, *renames, *again)
+    assert chained.money_facts == json.loads(re.sub(r"(renamed_\d+)", r"\1_b", text))
+
+
+def test_rename_in_batch_a_fee_and_a_demand_fact_follow_their_own_rename():
+    doc, kit_op = staged("kit_path_sink")
+    ctx = run(doc, kit_op,
+              op("rename_fee", pipeline_profile_id="switch_profile", fee_id="fee_p_switch", new_fee_id="fee_x"),
+              op("rename_container", pipeline_profile_id="switch_profile",
+                 container_ref="settlement_container", new_container_ref="till"),
+              op("rename_profile", pipeline_profile_id="switch_profile", new_pipeline_profile_id="switch_x"))
+    fee = next(f for f in ctx.money_facts if f["amount"] == "Fee")
+    assert (fee["pipeline_profile_id"], fee["fee_id"]) == ("switch_x", "fee_x")
+    assert "profile 'switch_x' fee_sequences" in fee["profile_and_field"] and ".fees[fee_x]" in fee["profile_and_field"]
+    assert "container 'till'" in fee["payment_source"]
+
+    doc, kit_op = staged("kit_funding_rail")
+    ctx = run(doc, kit_op, op("rename_demand", pipeline_profile_id="wire_profile",
+                              settlement_demand_id=models.SD_WITHDRAW_RAIL_TO_POP,
+                              new_settlement_demand_id="sd_payout"))
+    withdraw = next(f for f in ctx.money_facts if f["amount"] == "Withdraw")
+    assert withdraw["settlement_demand_id"] == "sd_payout"
+    assert withdraw["profile_and_field"] == "profile 'wire_profile' settlement demand 'sd_payout'"
+    # The other demand of the profile kept its id.
+    load = next(f for f in ctx.money_facts if f["amount"] == "Load")
+    assert load["settlement_demand_id"] == models.SD_LOAD_POP_TO_RAIL
+
+
+# ------------------------------------- a draft section of another type
+#
+# A kit reads the document it is applied to. A section, a row or an id of
+# another type in a part it only reads is passed over: the kit answers with
+# what it would answer without it, or with a named refusal.
+
+_NEW_POP = op(
+    "create_pop", pop_id="pop_n", pop_label="N", pop_count=10, daily_onboard=0, daily_active=0,
+    daily_transact_amount=1, refund_to_purchase_ratio=0, own_funds={"opening_amount": 1, "daily_income": 1},
+    spending_needs=[{**NEED, "share": 1, "avg_ticket": 1}])
+_ATTACH_ALPHA = op("kit_attach_instrument", pop_id="pop_n", product_id="prod_prepaid_alpha",
+                   load_target_amount=5, opening_balance=2, top_up_backing_cash=True)
+_BANK_NEW_POP = op("kit_bank_pop", pop_id="pop_n", custodian_product={"product_id": "prod_proto_bank_deposits"},
+                   cash_share=0.5, top_up_backing_cash=True)
+_SECOND_PATH = op(
+    "kit_four_party_card_path",
+    channel=dict(vendor_id=SHOPS_V, product_id=SHOPS, pipeline_profile_id="shops_profile",
+                 accepted_instrument_classes=[PREPAID], message_pattern="dual_message",
+                 capture_delay_days=1, served_needs=[NEED], coding_table=CODING),
+    acquirer=dict(vendor_id="v_acq", product_id="p_acq", pipeline_profile_id="acq_profile"),
+    scheme=dict(vendor_id="v_net", product_id="p_net", pipeline_profile_id="net_profile"),
+    processor=dict(vendor_id="v_proc", product_id="p_proc", pipeline_profile_id="proc_profile"),
+    instrument_profile_id="prepaid_card_pipeline")
+
+
+def _default_world() -> dict[str, Any]:
+    return d.parse_yaml(DEFAULT_PATH.read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("wrong", [5, True, "x", {"a": 1}, [5, "x", None], None], ids=repr)
+def test_wrong_typed_section_read_a_kit_passes_over_it(wrong):
+    def put(change) -> dict[str, Any]:
+        doc = _default_world()
+        change(doc)
+        return doc
+
+    def bank(doc: dict[str, Any]) -> dict[str, Any]:
+        return d.require_product(doc, "prod_proto_bank_deposits")[1]
+
+    def issuer_profile(doc: dict[str, Any]) -> dict[str, Any]:
+        return d.require_profile(doc, "prepaid_card_pipeline")
+
+    cases = [
+        # The links of another Pop, read for the cash that covers opening balances.
+        (lambda doc: d.pops(doc)[0].__setitem__("product_links", wrong), [_NEW_POP, _ATTACH_ALPHA]),
+        # The opening rows of the custodian, read for the cash that covers a new claim.
+        (lambda doc: bank(doc).__setitem__("deposit_opening_balances", wrong), [_NEW_POP, _BANK_NEW_POP]),
+        # A trigger and a fee id of the instrument's profile, read for its money-moving intents.
+        (lambda doc: issuer_profile(doc)["posting_rules"][0].__setitem__("trigger_id", wrong), [_SECOND_PATH]),
+        (lambda doc: issuer_profile(doc)["fee_sequences"][0]["fees"][0].__setitem__("fee_id", wrong),
+         [_SECOND_PATH]),
+    ]
+    for change, operations in cases:
+        doc = put(change)
+        before = copy.deepcopy(doc)
+        try:
+            registry.run_batch(doc, operations)
+        except OperationError as refusal:
+            assert refusal.reason and refusal.message
+        assert doc == before

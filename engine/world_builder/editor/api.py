@@ -92,15 +92,25 @@ def _int_safe(value: int) -> Any:
     Python refuses to convert an integer of more than a few thousand digits to
     text (4300 unless the interpreter is told otherwise), so JSON could not
     carry it. A YAML document can hold one all the same: a long `0x...`
-    scalar. Such a value is shown by its size.
+    scalar. Such a value is shown by its sign, its size and its first and
+    last hex digits (`inspect.int_text`).
     """
     if value.bit_length() <= 2000:  # under 640 digits, the lowest limit there is
         return value
     try:
         str(value)
     except ValueError:
-        return f"<integer too large to show: {value.bit_length()} bits; see the YAML text>"
+        return inspect_mod.int_text(value)
     return value
+
+
+def _sort_text(value: Any) -> str:
+    """What the members of a set are ordered by: their `repr`, or that of
+    their shown form when Python cannot write the member itself."""
+    try:
+        return repr(value)
+    except ValueError:  # an integer too long to be written as digits
+        return repr(json_safe(value))
 
 
 def _key_text(key: Any) -> str:
@@ -122,8 +132,10 @@ def json_safe(value: Any, _depth: int = 0) -> Any:
     `".inf"` or `"-.inf"`; bytes become `"!!binary <base64>"`; a date becomes
     its ISO text; a set becomes a list; a string that is not Unicode text has
     its lone surrogates escaped; an integer too long to be written as digits
-    becomes a text that gives its size; a non-string key becomes text.
-    Everything else is unchanged. It never raises on a value a parsed YAML document or a
+    becomes a text that gives its sign, its size and its first and last hex
+    digits; a non-string key becomes text, and a key whose text another key
+    of the mapping already has is numbered (`1`, `1 (2)`), so no entry is
+    lost. Everything else is unchanged. It never raises on a value a parsed YAML document or a
     session body can hold.
     """
     if value is None or isinstance(value, bool):
@@ -145,12 +157,19 @@ def json_safe(value: Any, _depth: int = 0) -> Any:
     if _depth >= MAX_JSON_DEPTH:
         return _TOO_DEEP
     if isinstance(value, dict):
-        return {(k if isinstance(k, str) and k.isascii() else _key_text(k)): json_safe(v, _depth + 1)
-                for k, v in value.items()}
+        shown: dict[str, Any] = {}
+        for k, v in value.items():
+            text = k if isinstance(k, str) and k.isascii() else _key_text(k)
+            name, count = text, 1
+            while name in shown:  # two keys that read the same stay two entries
+                count += 1
+                name = f"{text} ({count})"
+            shown[name] = json_safe(v, _depth + 1)
+        return shown
     if isinstance(value, (list, tuple)):
         return [json_safe(v, _depth + 1) for v in value]
     if isinstance(value, (set, frozenset)):
-        return [json_safe(v, _depth + 1) for v in sorted(value, key=repr)]
+        return [json_safe(v, _depth + 1) for v in sorted(value, key=_sort_text)]
     try:  # a dataclass, a model, an enum: FastAPI's own encoding, then checked again
         encoded = jsonable_encoder(value)
     except Exception:  # noqa: BLE001

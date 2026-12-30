@@ -193,7 +193,7 @@ def session_brief(session: EditorSession) -> dict[str, Any]:
         "parses": session.doc is not None,
         "dirty": session.dirty,
         "valid": session.valid,
-        "exportable": session.valid,
+        "exportable": session.exportable,
         "error_count": len(errors),
         "warning_count": len(warnings),
         "error_codes": sorted({str(e.get("code")) for e in errors if isinstance(e, dict)}),
@@ -379,7 +379,7 @@ def _list_diagnostics(host: ToolHost, args: dict[str, Any]) -> dict[str, Any]:
         "parses": session.doc is not None,
         **diagnostics_of(session.validation),
     }
-    body["exportable"] = body["valid"]
+    body["exportable"] = session.exportable
     return body
 
 

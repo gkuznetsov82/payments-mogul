@@ -15,7 +15,9 @@ to an id an intent carries: a trigger names fee, demand and intent ids alike.
 An `id_in_use` raised here carries the details the operation that adds an
 entity of that kind gives for the same id: `kind`, `id`, the
 `pipeline_profile_id` the entity is in and, for a fee or a demand, `used_by`
-(what holds the id) with `used_in_profile` when an intent holds it.
+(what holds the id) with `used_in_profile` when an intent holds it. For a fee
+or a demand the refusal is the one function the add side calls too
+(`document.require_unused_trigger_id`), so message and details are equal.
 Nothing else is judged: renaming a demand
 whose id the contract fixes (a funding demand, for one) is written, and the
 loader reports what the world then lacks.
@@ -54,7 +56,12 @@ def _taken(kind: str, new_id: str, message: Optional[str] = None, *,
 
 
 def _rewrite(ctx: OpContext, entity: refs.Entity, new_key: dict[str, Any], shown: str) -> None:
-    """Rewrite every field that names `entity`, then its own id."""
+    """Rewrite every field that names `entity`, then its own id, and tell the
+    batch: a check or a money fact an earlier operation deferred knows the
+    entity by its old id (`OpContext.ids`)."""
+    id_fields = refs.ID_FIELDS[entity.kind]
+    ctx.renamed(entity.kind, entity.own_id, new_key[id_fields[-1]],
+                parent_id=entity.key[id_fields[0]] if len(id_fields) > 1 else None)
     seen: set[tuple[Any, ...]] = set()
     for ref in refs.references_to(ctx.doc, entity):
         if ref.slot in seen:
@@ -173,62 +180,6 @@ def rename_profile(ctx: OpContext, args: dict[str, Any]) -> None:
     _rewrite(ctx, entity, {"pipeline_profile_id": new_id}, new_id)
 
 
-def _contract_id_holder(profile: dict[str, Any], entity_id: str) -> Optional[str]:
-    """What holds an id among the contract ids of a profile: a fee, a
-    settlement demand or the `penalty_fee_id` of a non-payment step."""
-    if any(fee.get("fee_id") == entity_id for _seq, fee in d.iter_fees(profile)):
-        return "fee"
-    if any(demand.get("settlement_demand_id") == entity_id for _seq, demand in d.iter_demands(profile)):
-        return "settlement demand"
-    if entity_id in refs.contract_ids(profile):
-        return "penalty_fee_id"
-    return None
-
-
-def _intent_id_holder(doc: dict[str, Any], entity_id: str) -> Optional[tuple[str, Any]]:
-    """Where an id is known as an intent: `(field, pipeline_profile_id)` of the
-    first profile that declares it as an `intent_id`, else of the first whose
-    destination relabels into it as an `outgoing_intent_id`."""
-    intents = [(profile, intent) for profile in d.profiles(doc) if isinstance(profile, dict)
-               for intent in d.profile_list(profile, "transaction_intents") if isinstance(intent, dict)]
-    for profile, intent in intents:
-        if intent.get("intent_id") == entity_id:
-            return "intent_id", profile.get("pipeline_profile_id")
-    for profile, intent in intents:
-        if entity_id in refs.intent_trigger_ids(intent):
-            return "outgoing_intent_id", profile.get("pipeline_profile_id")
-    return None
-
-
-def _require_unused_contract_id(doc: dict[str, Any], profile: dict[str, Any], kind: str, new_id: str) -> None:
-    """A fee id, a settlement demand id and a penalty fee id of one profile
-    share the ids a trigger may name; the loader keeps them distinct. A
-    trigger names an intent id the same way, in any profile, so an id an
-    intent entry declares or forwards is taken too: a fee or a demand of that
-    id would make every trigger on it read two ways.
-
-    The refusal has the details `add_fee` and `add_settlement_demand` give for
-    a taken id: `used_by` names what holds it, `used_in_profile` the profile
-    of the intent that does."""
-    profile_id = profile.get("pipeline_profile_id")
-    held_by = _contract_id_holder(profile, new_id)
-    if held_by is not None:
-        raise _taken(
-            kind, new_id,
-            f"{kind} id '{new_id}' is already a {held_by} of profile '{profile_id}'",
-            codes=("E_NON_PAYMENT_PENALTY_ID_INVALID",) if held_by == "penalty_fee_id" else (),
-            pipeline_profile_id=profile_id, used_by=held_by)
-    intent = _intent_id_holder(doc, new_id)
-    if intent is not None:
-        field_name, holder_id = intent
-        raise _taken(
-            kind, new_id,
-            f"{kind} id '{new_id}' is already an {field_name} of profile '{holder_id}'; a "
-            "trigger names a fee, a settlement demand or an intent by id alone, so one id is "
-            "not both",
-            pipeline_profile_id=profile_id, used_by=field_name, used_in_profile=holder_id)
-
-
 def _note_triggers_left_alone(ctx: OpContext, op: str, entity: refs.Entity, noun: str) -> None:
     """Say which triggers on the old id the rename does not rewrite, and why."""
     left_alone = refs.triggers_left_alone(ctx.doc, entity)
@@ -271,7 +222,7 @@ def rename_fee(ctx: OpContext, args: dict[str, Any]) -> None:
         ctx.doc, "fee", {"pipeline_profile_id": args["pipeline_profile_id"], "fee_id": args["fee_id"]})
     new_id = args["new_fee_id"]
     _require_change("rename_fee", entity.own_id, new_id, "new_fee_id")
-    _require_unused_contract_id(ctx.doc, entity.profile, "fee", new_id)
+    d.require_unused_trigger_id(ctx.doc, entity.profile, "fee", new_id)
     _note_triggers_left_alone(ctx, "rename_fee", entity, "fee")
     _rewrite(ctx, entity, {**entity.key, "fee_id": new_id}, new_id)
 
@@ -303,7 +254,7 @@ def rename_demand(ctx: OpContext, args: dict[str, Any]) -> None:
         "settlement_demand_id": args["settlement_demand_id"]})
     new_id = args["new_settlement_demand_id"]
     _require_change("rename_demand", entity.own_id, new_id, "new_settlement_demand_id")
-    _require_unused_contract_id(ctx.doc, entity.profile, "settlement demand", new_id)
+    d.require_unused_trigger_id(ctx.doc, entity.profile, "settlement demand", new_id)
     _note_triggers_left_alone(ctx, "rename_demand", entity, "settlement demand")
     _rewrite(ctx, entity, {**entity.key, "settlement_demand_id": new_id}, new_id)
 

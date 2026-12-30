@@ -394,7 +394,7 @@ def _cash_container_ref(profile: dict[str, Any]) -> Any:
 
 
 def _claims(product: dict[str, Any]) -> list[dict[str, Any]]:
-    return [c for c in (product.get("claims") or []) if isinstance(c, dict)]
+    return d.rows(product, "claims")
 
 
 def _has_claim(product: dict[str, Any], custodian_role: Any, claim_ref: Any) -> bool:
@@ -403,7 +403,7 @@ def _has_claim(product: dict[str, Any], custodian_role: Any, claim_ref: Any) -> 
 
 
 def _deposit_rows(product: dict[str, Any]) -> list[dict[str, Any]]:
-    return [r for r in (product.get("deposit_opening_balances") or []) if isinstance(r, dict)]
+    return d.rows(product, "deposit_opening_balances")
 
 
 def _find_deposit_row(product: dict[str, Any], holder_id: Any, claim_ref: Any) -> Optional[dict[str, Any]]:
@@ -416,25 +416,25 @@ def _find_container_opening(product: dict[str, Any], container_ref: Any) -> Opti
                  if isinstance(r, dict) and r.get("container_ref") == container_ref), None)
 
 
-def _declared_at(doc: dict[str, Any], custodian: dict[str, Any]) -> set[tuple[Any, Any]]:
+def _declared_at(doc: dict[str, Any], custodian: dict[str, Any]) -> list[tuple[Any, Any]]:
     """Every `(holder_id, claim_ref)` a holder declares at this custodian
     product: a product through `claims[]` and the role it binds to the
     custodian, a Pop through `own_funds.custodian_product` (spec 40 §Money
-    storage)."""
+    storage). A list, compared by equality: an id or a reference of a draft
+    may be a value that cannot be a member of a set."""
     owner = _owner_of(doc, custodian)
-    declared: set[tuple[Any, Any]] = set()
+    declared: list[tuple[Any, Any]] = []
     for _, product in d.iter_products(doc):
         for claim in _claims(product):
             target = d.resolve_role_product(doc, product, claim.get("custodian_role"))
             if target is not None and target[1] is custodian:
-                declared.add((product.get("product_id"), claim.get("claim_ref")))
+                declared.append((product.get("product_id"), claim.get("claim_ref")))
     for pop in d.pops(doc):
-        own = pop.get("own_funds") if isinstance(pop, dict) else None
-        ref = own.get("custodian_product") if isinstance(own, dict) else None
-        if (isinstance(ref, dict) and owner is not None
+        ref = d.mapping(d.mapping(pop, "own_funds"), "custodian_product")
+        if (ref and owner is not None
                 and ref.get("vendor_id") == owner.get("vendor_id")
                 and ref.get("product_id") == custodian.get("product_id")):
-            declared.add((pop.get("pop_id"), own.get("claim_ref", DEFAULT_POP_CLAIM_REF)))
+            declared.append((pop.get("pop_id"), pop["own_funds"].get("claim_ref", DEFAULT_POP_CLAIM_REF)))
     return declared
 
 
@@ -689,10 +689,9 @@ def _container_fact(ctx: OpContext, doc: dict[str, Any], product: dict[str, Any]
     if product_class in INSTRUMENT_PRODUCT_CLASSES and container_ref == CUSTOMER_FUNDS_CASH_CONTAINER_REF:
         links_total = sum(
             d.money_amount(link.get("opening_balance"))
-            for pop in d.pops(doc) if isinstance(pop, dict)
-            for link in (pop.get("product_links") or [])
-            if isinstance(link, dict) and link.get("vendor_id") == vendor_id
-            and link.get("product_id") == product_id)
+            for pop in d.pops(doc)
+            for link in d.rows(pop, "product_links")
+            if link.get("vendor_id") == vendor_id and link.get("product_id") == product_id)
         opening["at_least"] = links_total
         ctx.money_fact(
             amount="Issuer customer-funds cash", profile_and_field=field, holder=holder,
@@ -814,13 +813,39 @@ def _deposit_fact(ctx: OpContext, doc: dict[str, Any], custodian: dict[str, Any]
             runtime_resolution=resolution, **extra)
 
 
-def _defer_container_check(ctx: OpContext, product: dict[str, Any], container_ref: Any, op: str) -> None:
+def _defer_copied_fact(ctx: OpContext, name_fact: Any, product: dict[str, Any], row: dict[str, Any],
+                       rows_of: Any, op: str, kit: Optional[str]) -> None:
+    """Name the opening row a copy carries, on the document the batch leaves:
+    a later operation of the batch may rename the copy, its vendor or the
+    row's holder, and the fact names each by its final id. The product and
+    the row are followed as objects; a row the batch has since removed is not
+    named."""
+
+    def name(doc: dict[str, Any]) -> None:
+        if _owner_of(doc, product) is not None and _is_row_of(rows_of(product), row):
+            name_fact(ctx, doc, product, row, op, kit)
+
+    ctx.defer(name)
+
+
+def _defer_container_check(ctx: OpContext, product: dict[str, Any], operated_ref: Any, op: str) -> None:
     """After the batch, the opening row names a container the bound profile
     declares, and that container is not context-scoped. The amount is then
-    named in the preview."""
+    named in the preview.
+
+    The product is followed as the object the operation wrote into. The
+    container is known by the reference it had then: a later `rename_container`
+    of the product's profile rewrites the row, so the reference is asked from
+    `ctx.ids`."""
     kit = ctx.in_kit
+    operated_profile_id = product.get("pipeline_profile_id")
 
     def check(doc: dict[str, Any]) -> None:
+        # A product that bound its profile later in the batch is followed
+        # through the profile it binds now.
+        profile_then = operated_profile_id or product.get("pipeline_profile_id")
+        container_ref = (ctx.ids.of("container", operated_ref, profile_then)
+                         if profile_then else operated_ref)
         row = _find_container_opening(product, container_ref)
         if _owner_of(doc, product) is None or row is None:
             return
@@ -855,13 +880,18 @@ def _defer_container_check(ctx: OpContext, product: dict[str, Any], container_re
     ctx.defer(check)
 
 
-def _defer_deposit_check(ctx: OpContext, custodian: dict[str, Any], holder_id: Any,
+def _defer_deposit_check(ctx: OpContext, custodian: dict[str, Any], operated_holder_id: Any,
                          claim_ref: Any, op: str) -> None:
     """After the batch, a holder declares the claim the opening row names at
-    this custodian. The amount is then named in the preview."""
+    this custodian. The amount is then named in the preview.
+
+    The custodian is followed as the object the operation wrote into. The
+    holder is known by the id it had then: a later rename of that Pop or
+    product rewrites the row, so the id is asked from `ctx.ids`."""
     kit = ctx.in_kit
 
     def check(doc: dict[str, Any]) -> None:
+        holder_id = ctx.ids.of(("pop", "product"), operated_holder_id)
         row = _find_deposit_row(custodian, holder_id, claim_ref)
         if _owner_of(doc, custodian) is None or row is None:
             return
@@ -1278,7 +1308,8 @@ def _rewrite_selectors(product: dict[str, Any], id_map: dict[str, str], source_v
         if not isinstance(selector, dict):
             continue
         agent_id, product_id = selector.get("agent_id"), selector.get("product_id")
-        names_product = product_id in id_map and agent_id in (None, source_vendor_id)
+        names_product = (isinstance(product_id, str) and product_id in id_map
+                         and agent_id in (None, source_vendor_id))
         names_vendor = agent_id is not None and agent_id == source_vendor_id
         if names_product:
             selector["product_id"] = id_map[product_id]
@@ -1297,14 +1328,14 @@ def _finish_copy(ctx: OpContext, product: dict[str, Any], id_map: dict[str, str]
     named. Opening claim rows of a copied custodian are kept only for holders
     copied with it: any other holder declares its claim at the source
     custodian, not at the copy."""
-    doc = ctx.doc
     kit = ctx.in_kit
     new_id = product.get("product_id")
     if "deposit_opening_balances" in product:
         kept, dropped = [], []
         for row in _deposit_rows(product):
-            if row.get("holder_id") in id_map:
-                row["holder_id"] = id_map[row["holder_id"]]
+            holder = row.get("holder_id")
+            if isinstance(holder, str) and holder in id_map:
+                row["holder_id"] = id_map[holder]
                 kept.append(row)
             else:
                 dropped.append({"holder_id": row.get("holder_id"), "claim_ref": row.get("claim_ref")})
@@ -1317,7 +1348,7 @@ def _finish_copy(ctx: OpContext, product: dict[str, Any], id_map: dict[str, str]
                 "with set_deposit_opening",
                 product_id=new_id, rows=dropped)
         for row in kept:
-            _deposit_fact(ctx, doc, product, row, op, kit)
+            _defer_copied_fact(ctx, _deposit_fact, product, row, _deposit_rows, op, kit)
     if _claims(product):
         ctx.note(
             "claim_openings_not_copied",
@@ -1328,7 +1359,7 @@ def _finish_copy(ctx: OpContext, product: dict[str, Any], id_map: dict[str, str]
                     for c in _claims(product)])
     for row in d.container_openings(product):
         if isinstance(row, dict):
-            _container_fact(ctx, doc, product, row, op, kit)
+            _defer_copied_fact(ctx, _container_fact, product, row, d.container_openings, op, kit)
 
 
 @operation(
@@ -1366,6 +1397,13 @@ def clone_vendor(ctx: OpContext, args: dict[str, Any]) -> None:
     d.require_unused_vendor_id(doc, new_id)
     id_map = args["product_id_map"]
     source_ids = [p.get("product_id") for p in d.products_of(source) if isinstance(p, dict)]
+    unreadable = [pid for pid in source_ids if not isinstance(pid, str)]
+    if unreadable:
+        raise OperationError(
+            "not_allowed",
+            f"clone_vendor: vendor '{source_id}' has a product whose product_id is not text; "
+            "repair the product ids before copying the vendor",
+            details={"vendor_id": source_id})
     missing = [pid for pid in source_ids if pid not in id_map]
     if missing:
         raise OperationError(
@@ -1771,7 +1809,7 @@ def clear_container_opening(ctx: OpContext, args: dict[str, Any]) -> None:
     codes=("E_CLAIM_REF_INVALID", "E_CLAIM_CUSTODIAN_INVALID", "E_PIPELINE_CONTEXT_REF_INVALID"),
 )
 def set_product_claim(ctx: OpContext, args: dict[str, Any]) -> None:
-    _, product = _addressed(ctx, args)
+    vendor, product = _addressed(ctx, args)
     claim_ref, custodian_role = args["claim_ref"], args["custodian_role"]
     if not claim_ref.strip():
         raise OperationError(
@@ -1783,10 +1821,9 @@ def set_product_claim(ctx: OpContext, args: dict[str, Any]) -> None:
             f"set_product_claim: product '{product.get('product_id')}' already declares claim "
             f"'{claim_ref}' at '{custodian_role}'",
             details={"claim_ref": claim_ref, "custodian_role": custodian_role})
-    claims = product.get("claims")
-    if not isinstance(claims, list):
-        claims = []
-        product["claims"] = claims
+    # Created when absent or null; a value of another type is not replaced.
+    claims = d.child(product, "claims", kind=list, create=True,
+                     path=f"{_product_path(vendor, product)}.claims")
     claims.append({"claim_ref": claim_ref, "custodian_role": custodian_role})
     _defer_claim_role_check(ctx, product, custodian_role, claim_ref, "set_product_claim")
 
@@ -1994,7 +2031,7 @@ def _require_custodian(product: dict[str, Any], op: str) -> None:
     ),
 )
 def set_deposit_opening(ctx: OpContext, args: dict[str, Any]) -> None:
-    _, custodian = _addressed(ctx, args)
+    vendor, custodian = _addressed(ctx, args)
     _require_custodian(custodian, "set_deposit_opening")
     holder_id, claim_ref = args["holder_id"], args["claim_ref"]
     row = _find_deposit_row(custodian, holder_id, claim_ref)
@@ -2002,10 +2039,10 @@ def set_deposit_opening(ctx: OpContext, args: dict[str, Any]) -> None:
         ctx.doc, args.get("currency") or (row or {}).get("currency"),
         f"set_deposit_opening: opening claim row ({holder_id}, {claim_ref})")
     if row is None:
-        rows = custodian.get("deposit_opening_balances")
-        if not isinstance(rows, list):
-            rows = []
-            custodian["deposit_opening_balances"] = rows
+        # Created when absent or null; a value of another type is not replaced.
+        rows = d.child(
+            custodian, "deposit_opening_balances", kind=list, create=True,
+            path=f"{_product_path(vendor, custodian)}.deposit_opening_balances")
         row = {"holder_id": holder_id, "claim_ref": claim_ref}
         rows.append(row)
     row["opening_amount"] = args["opening_amount"]

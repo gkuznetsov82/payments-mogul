@@ -686,3 +686,285 @@ def test_remove_with_other_arguments_set_money_keeps_the_section_under_an_openin
         if "deposit_opening_balances" in product:
             product["deposit_opening_balances"] = []
     assert "money" not in run(default_doc, op("set_money", remove=True)).doc
+
+
+# ------------------------------------------------- a null inside an argument
+#
+# One rule for every operation (`registry.check_arguments`): a null means "not
+# given". At the top level the argument reads as not passed; a key of a nested
+# object that holds null is dropped before the handler sees the arguments.
+
+
+def test_nested_null_is_dropped_before_the_handler_sees_it():
+    spec = registry.get_spec("set_fx")
+    checked = registry.check_arguments(spec, {
+        "source_policy": None,
+        "local_file": {"path": "x", "enabled": None, "format": None},
+        "frankfurter_sources": [{"source_id": "a", "base_country": "US", "default_provider": None,
+                                 "country_provider_map": {"US": None, "DE": "BBK"}}],
+    })
+    assert checked == {
+        "source_policy": None,                              # top level: kept, read as not given
+        "local_file": {"path": "x"},
+        "frankfurter_sources": [{"source_id": "a", "base_country": "US",
+                                 "country_provider_map": {"DE": "BBK"}}],
+    }
+    # A null that is an element of a list is not a key: the schema judges it.
+    with pytest.raises(OperationError) as caught:
+        registry.check_arguments(spec, {"source_refs": ["a", None]})
+    assert caught.value.reason == "invalid_argument"
+    # A required key given as null is a missing key.
+    with pytest.raises(OperationError) as caught:
+        registry.check_arguments(spec, {"local_file": {"path": None, "enabled": True}})
+    assert caught.value.reason == "invalid_argument" and caught.value.details["missing"] == ["path"]
+
+
+def test_nested_null_set_fx_does_not_write_a_null_field(v2_doc):
+    """The reproduction: `enabled: null` inside `local_file` was written into
+    the draft, and the loader then reported the document as invalid."""
+    ctx = run(v2_doc, op("set_fx", local_file={"path": "x", "enabled": None}))
+    assert v2_doc["fx"]["sources"]["local_file"]["enabled"] is True
+    assert ctx.doc["fx"]["sources"]["local_file"] == {"path": "x"}  # the object given, without the null
+    assert ctx.expanded[0]["args"] == {"local_file": {"path": "x"}}
+    assert "E_CONFIG_INVALID" not in error_codes(ctx.doc)
+    assert "null" not in d.dump_yaml(ctx.doc["fx"])
+
+
+def _null_keys(value: Any, path: str = "") -> list[str]:
+    found: list[str] = []
+    if isinstance(value, dict):
+        for key, sub in value.items():
+            if sub is None:
+                found.append(f"{path}.{key}")
+            found += _null_keys(sub, f"{path}.{key}")
+    elif isinstance(value, list):
+        for i, sub in enumerate(value):
+            found += _null_keys(sub, f"{path}[{i}]")
+    return found
+
+
+@pytest.mark.parametrize("operation", [
+    op("create_pop", pop_id="pop_n", pop_label="N", pop_count=10, daily_onboard=0, daily_active=0,
+       daily_transact_amount=1, refund_to_purchase_ratio=0, region_id=None,
+       own_funds={"opening_amount": 1, "daily_income": 1, "claim_ref": None, "custodian_product": None},
+       spending_needs=[{"geography": "domestic", "category": "c", "presence": "e_com", "share": 1,
+                        "avg_ticket": 1}],
+       product_links=[{"product_id": "prod_prepaid_alpha", "vendor_id": None, "known": None,
+                       "load_target_amount": 5, "daily_attrition": None}]),
+    op("create_calendar", calendar_id="cal_n", weekend_profile="sat_sun",
+       holiday_sources={"local_file": {"path": "h.yaml", "enabled": None}}),
+    op("set_non_payment_sequence", pipeline_profile_id="scheme_access_pipeline", fee_id="fee_scheme_access",
+       steps=[{"event_type": "warning", "date_policy": "same_day", "text": "Late.",
+               "date_offset_days": None, "overdue_amount": None}]),
+    op("add_intent", pipeline_profile_id="acquiring_pipeline", intent_id="Probe-In",
+       destinations=[{"destination_role": "ctx.instrument", "outgoing_intent_id": "Probe-Out",
+                      "value_date_offset_days": None, "amount_basis": None}]),
+    op("set_role_binding", product_id="prod_prepaid_alpha", role="probe_role",
+       selector={"product_id": "prod_acquiring", "agent_id": None, "local": None}),
+], ids=lambda o: o["op"])
+def test_nested_null_no_operation_writes_a_null_from_its_arguments(default_doc, operation):
+    assert _null_keys(default_doc) == []
+    ctx = run(default_doc, operation)
+    assert ctx.doc != default_doc
+    assert _null_keys(ctx.doc) == []
+    assert _null_keys(ctx.expanded[0]["args"]) == [k for k in _null_keys(operation["args"]) if k.count(".") == 1]
+
+
+# -------------------------------------- every operation on a malformed draft
+#
+# A draft is whatever its text parses to: a section, a row or an id may hold a
+# value of any type. No operation may answer that with anything but success or
+# a named refusal. The fuzz puts wrong-typed values at the paths of the default
+# world and runs the cheapest valid call of every registered operation (the
+# criterion-2 table) and calls that reach the existing entities of the world.
+
+try:  # the criterion-2 table: one applicable batch per registered operation
+    from tests.test_world_builder_editor import CATALOG_CASES
+except ImportError:  # pragma: no cover - the table is importable in this repository
+    CATALOG_CASES = {}
+
+_WRONG_VALUES = (5, True, "x", {"a": 1}, [5, "x", None], None)
+_BANK = {"vendor_id": "vendor_proto_bank", "product_id": "prod_proto_bank_deposits"}
+_ALPHA = {"vendor_id": "vendor_alpha", "product_id": "prod_prepaid_alpha"}
+_ISSUER, _SCHEME = "prepaid_card_pipeline", "scheme_access_pipeline"
+
+#: Calls on entities the default world already holds, one or more per module.
+_EXISTING_ENTITY_CALLS: dict[str, list[dict[str, Any]]] = {
+    "delete_pop/cascade": [op("delete_pop", pop_id="pop_main", on_reference="cascade")],
+    "delete_vendor/custodian cascade": [op("delete_vendor", vendor_id="vendor_proto_bank", on_reference="cascade")],
+    "delete_vendor/custodian remove_dependents": [
+        op("delete_vendor", vendor_id="vendor_proto_bank", on_reference="remove_dependents")],
+    "delete_vendor/custodian rebind": [
+        op("clone_vendor", vendor_id="vendor_proto_bank", new_vendor_id="v_c",
+           product_id_map={"prod_proto_bank_deposits": "p_c"}),
+        op("delete_vendor", vendor_id="vendor_proto_bank", on_reference="rebind",
+           rebind_map={"*": {"product_id": "p_c", "vendor_id": "v_c"}})],
+    "delete_vendor/issuer cascade": [op("delete_vendor", vendor_id="vendor_alpha", on_reference="cascade")],
+    "delete_product/issuer rebind": [
+        op("delete_product", **_ALPHA, on_reference="rebind",
+           rebind_map={"*": {"product_id": "prod_prepaid_beta", "vendor_id": "vendor_beta"}})],
+    "delete_profile/cascade": [op("delete_profile", pipeline_profile_id=_SCHEME, on_reference="cascade")],
+    "delete_profile/issuer": [op("delete_profile", pipeline_profile_id=_ISSUER, on_reference="remove_dependents")],
+    "rename_pop": [op("rename_pop", pop_id="pop_main", new_pop_id="pop_x")],
+    "rename_product/issuer": [op("rename_product", product_id="prod_prepaid_alpha", new_product_id="p_x")],
+    "rename_product/custodian": [op("rename_product", product_id="prod_proto_bank_deposits", new_product_id="p_b")],
+    "rename_vendor": [op("rename_vendor", vendor_id="vendor_proto_bank", new_vendor_id="v_b")],
+    "rename_profile": [op("rename_profile", pipeline_profile_id=_ISSUER, new_pipeline_profile_id="pp")],
+    "rename_container": [op("rename_container", pipeline_profile_id=_ISSUER,
+                            container_ref="customer_funds_cash_container", new_container_ref="cc")],
+    "clone_pop": [op("clone_pop", pop_id="pop_main", new_pop_id="pop_c")],
+    "clone_vendor/custodian": [op("clone_vendor", vendor_id="vendor_proto_bank", new_vendor_id="v_c",
+                                  product_id_map={"prod_proto_bank_deposits": "p_c"})],
+    "clone_product/issuer": [op("clone_product", **_ALPHA, new_product_id="p_c2")],
+    "unbind_pop_custodian": [op("unbind_pop_custodian", pop_id="pop_main")],
+    "set_own_funds": [op("set_own_funds", pop_id="pop_main", cash_share=0.9)],
+    "update_product_link": [op("update_product_link", pop_id="pop_main", product_id="prod_prepaid_alpha",
+                               opening_balance=1, load_target_amount=3)],
+    "set_container_opening/issuer cash": [
+        op("set_container_opening", **_ALPHA, container_ref="customer_funds_cash_container", opening_amount=5)],
+    "set_container_opening/custodian cash": [
+        op("set_container_opening", **_BANK, container_ref="custodian_cash_container", opening_amount=5)],
+    "set_deposit_opening/pop": [op("set_deposit_opening", **_BANK, holder_id="pop_main", claim_ref="own_funds",
+                                   opening_amount=5)],
+    "set_deposit_opening/issuer": [op("set_deposit_opening", **_BANK, holder_id="prod_prepaid_alpha",
+                                      claim_ref="settlement", opening_amount=5)],
+    "clear_product_claim": [op("clear_product_claim", **_ALPHA, claim_ref="settlement",
+                               custodian_role="correspondent_product", on_reference="remove_dependents")],
+    "set_product_claim": [op("set_product_claim", **_ALPHA, claim_ref="zz", custodian_role="correspondent_product")],
+    "update_product/issuer": [op("update_product", **_ALPHA, product_label="x")],
+    "update_product/custodian": [op("update_product", **_BANK, product_label="x")],
+    "set_non_payment_sequence": [op("set_non_payment_sequence", pipeline_profile_id=_SCHEME,
+                                    fee_id="fee_scheme_access",
+                                    steps=[{"event_type": "warning", "date_policy": "same_day", "text": "t"}])],
+    "kit_bank_pop": [op("unbind_pop_custodian", pop_id="pop_main"),
+                     op("kit_bank_pop", pop_id="pop_main", custodian_product={"product_id": "prod_proto_bank_deposits"},
+                        cash_share=0.5, top_up_backing_cash=True)],
+    "kit_attach_instrument": [
+        op("delete_product_link", pop_id="pop_main", product_id="prod_prepaid_alpha"),
+        op("kit_attach_instrument", pop_id="pop_main", product_id="prod_prepaid_alpha", load_target_amount=5,
+           opening_balance=2, top_up_backing_cash=True)],
+    "kit_attach_channel": [
+        op("delete_channel_link", pop_id="pop_main", product_id="prod_card_acceptance"),
+        op("kit_attach_channel", pop_id="pop_main", product_id="prod_card_acceptance", spend_share=0.2)],
+}
+
+
+def _fuzz_batches() -> dict[str, list[dict[str, Any]]]:
+    batches = {name: batch for name, (batch, _outcome) in CATALOG_CASES.items()}
+    batches.update({f"on an existing entity: {name}": batch for name, batch in _EXISTING_ENTITY_CALLS.items()})
+    return batches
+
+
+def _paths(node: Any, prefix: tuple[Any, ...] = ()) -> list[tuple[Any, ...]]:
+    """Every path of a document. Of the entries of a list one per shape is
+    entered (the first with each set of keys): the others are read by the
+    same code."""
+    out: list[tuple[Any, ...]] = []
+    if isinstance(node, dict):
+        for key, value in node.items():
+            out.append(prefix + (key,))
+            out += _paths(value, prefix + (key,))
+    elif isinstance(node, list):
+        shapes: set[Any] = set()
+        for index, value in enumerate(node):
+            shape = (type(value).__name__, tuple(sorted(value)) if isinstance(value, dict) else None)
+            if shape not in shapes:
+                shapes.add(shape)
+                out.append(prefix + (index,))
+                out += _paths(value, prefix + (index,))
+    return out
+
+
+def _mutated(doc: dict[str, Any], path: tuple[Any, ...], value: Any) -> dict[str, Any]:
+    out = copy.deepcopy(doc)
+    node = out
+    for key in path[:-1]:
+        node = node[key]
+    node[path[-1]] = copy.deepcopy(value)
+    return out
+
+
+def _crashes(doc: dict[str, Any], batches: dict[str, list[dict[str, Any]]]) -> list[str]:
+    found = []
+    for name, batch in batches.items():
+        try:
+            registry.run_batch(doc, batch)
+        except OperationError:
+            pass
+        except Exception as exc:  # noqa: BLE001 - the point of the test
+            found.append(f"{name}: {type(exc).__name__}: {exc}")
+    return found
+
+
+def test_malformed_draft_fuzz_the_table_covers_every_registered_operation(default_doc):
+    batches = _fuzz_batches()
+    assert len(batches) == len(CATALOG_CASES) + len(_EXISTING_ENTITY_CALLS)
+    called = {entry["op"] for batch in batches.values() for entry in batch}
+    assert called >= {spec.name for spec in registry.all_specs()}
+    # On the well-formed world the calls on existing entities do something.
+    applied = 0
+    for name, batch in _EXISTING_ENTITY_CALLS.items():
+        try:
+            registry.run_batch(default_doc, batch)
+            applied += 1
+        except OperationError:
+            pass
+    assert applied >= len(_EXISTING_ENTITY_CALLS) - 6
+    assert len(_paths(default_doc)) > 250
+
+
+_FUZZ_SLICES = 4
+
+
+@pytest.mark.parametrize("part", range(_FUZZ_SLICES))
+def test_malformed_draft_fuzz_no_operation_raises_anything_but_a_refusal(default_doc, part):
+    """Every path of the default world takes two wrong-typed values, one
+    scalar and one of (mapping, list of junk, null), rotating with the
+    position of the path so that neighbouring paths take different ones. The
+    choice is fixed: the same documents on every run."""
+    batches = _fuzz_batches()
+    paths = _paths(default_doc)
+    failures: list[str] = []
+    for index, path in enumerate(paths):
+        if index % _FUZZ_SLICES != part:
+            continue
+        turn = index // _FUZZ_SLICES
+        for wrong in (_WRONG_VALUES[turn % 3], _WRONG_VALUES[3 + (turn // 3) % 3]):
+            doc = _mutated(default_doc, path, wrong)
+            failures += [f"{'.'.join(map(str, path))} = {wrong!r}: {crash}" for crash in _crashes(doc, batches)]
+    assert not failures, f"{len(failures)} crash(es), first: {failures[:5]}"
+
+
+@pytest.mark.parametrize("path, wrong, batch", [
+    # The reported reproduction and the other reads the sweep found.
+    (("world", "pops", 0, "product_links"), 5, "set_container_opening/issuer cash"),
+    (("world", "pops", 0, "pop_id"), {"a": 1}, "set_deposit_opening/pop"),
+    (("world", "pops", 0, "own_funds", "claim_ref"), {"a": 1}, "set_deposit_opening/issuer"),
+    (("world", "vendor_agents", 0, "products", 0, "claims"), 5, "update_product/issuer"),
+    (("world", "vendor_agents", 0, "products", 0, "claims", 0, "custodian_role"), {"a": 1},
+     "set_deposit_opening/issuer"),
+    (("world", "vendor_agents", 0, "products", 0, "product_id"), [5, "x", None], "set_deposit_opening/pop"),
+    (("world", "vendor_agents", 0, "products", 0, "pipeline_role_bindings", "entity_roles", "product_role",
+      "product_id"), {"a": 1}, "clone_product/issuer"),
+    (("world", "vendor_agents", 7, "products", 0, "deposit_opening_balances"), 5,
+     "delete_vendor/custodian cascade"),
+], ids=lambda value: ".".join(map(str, value)) if isinstance(value, tuple) else None)
+def test_malformed_draft_the_reads_the_sweep_found(default_doc, path, wrong, batch):
+    assert _crashes(_mutated(default_doc, path, wrong), {batch: _EXISTING_ENTITY_CALLS[batch]}) == []
+
+
+def test_malformed_draft_guarded_readers_of_document():
+    assert d.rows({"k": [{"a": 1}, 5, "x", None, {"b": 2}]}, "k") == [{"a": 1}, {"b": 2}]
+    for holder in (5, "x", None, [1], {"k": 5}, {"k": "xy"}, {"k": {"a": 1}}, {"k": None}, {}):
+        assert d.rows(holder, "k") == []
+    assert d.mapping({"k": {"a": 1}}, "k") == {"a": 1}
+    for holder in (5, None, [1], {"k": 5}, {"k": [1]}, {"k": None}, {}):
+        assert d.mapping(holder, "k") == {}
+    # An id of another type is compared, never hashed.
+    profile = {"pipeline_profile_id": "p", "fee_sequences": [{"sequence_id": "s", "fees": [
+        {"fee_id": {"a": 1}}, {"fee_id": "fee_a", "non_payment_sequence": [5, {"penalty_fee_id": "pen"}]}]}]}
+    assert d.contract_kind_of(profile, "fee_a") == "fee" and d.contract_kind_of(profile, {"a": 1}) == "fee"
+    assert d.contract_id_holder(profile, "pen") == "penalty_fee_id"
+    assert d.contract_id_holder(profile, "other") is None
+    product = {"pipeline_role_bindings": {"entity_roles": {"r": {"product_id": "x"}}}}
+    assert d.resolve_role_product({}, product, {"a": 1}) is None

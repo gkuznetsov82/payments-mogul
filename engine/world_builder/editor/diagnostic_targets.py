@@ -34,8 +34,9 @@ at all (the diagnostic keeps its `graph_view`, `node_id` stays null and no
 A path with no index (`pipeline.pipeline_profiles[].posting_rules[]
 .source_ledger_ref`, the form the loader's cross-entity checks use) names no
 single row. For a reference the loader did not find (a code that ends in
-`_NOT_FOUND` or `_MISSING`) the row can still be found when the draft leaves
-no doubt: see `_Targets.locate`. Otherwise such a path gets no target.
+`_NOT_FOUND` or `_MISSING`) the row is the one that holds the value the
+message quotes, when exactly one row under the path does: see
+`_Targets.locate`. Otherwise such a path gets no target.
 """
 
 from __future__ import annotations
@@ -198,32 +199,28 @@ def _rows_of(node: Any, tokens: list[str], trail: tuple[Any, ...] = (),
             yield from _rows_of(row, tokens[1:], trail + (key, index), chain + ((key, row),))
 
 
-def _definitions(node: Any, id_keys: dict[str, str],
-                 trail: tuple[Any, ...] = ()) -> Iterator[tuple[tuple[Any, ...], Any]]:
-    """Every id a list of one of the given kinds defines: `(path of the list, id)`."""
-    if isinstance(node, dict):
-        for key, child in node.items():
-            if isinstance(child, list) and key in id_keys:
-                for row in child:
-                    if isinstance(row, dict):
-                        yield trail + (key,), row.get(id_keys[key])
-            yield from _definitions(child, id_keys, trail + (key,))
-    elif isinstance(node, list):
-        for index, child in enumerate(node):
-            yield from _definitions(child, id_keys, trail + (index,))
+def _quoted(message: str, text: str, start: int = 0) -> int:
+    """Where the first quoted occurrence of `text` at or after `start` ends in
+    the message, or -1 when it is not quoted there."""
+    at = message.find(f"'{text}'", start)
+    return -1 if at < 0 else at + len(text) + 2
 
 
-def _in_scope(definition: tuple[Any, ...], row: tuple[Any, ...]) -> bool:
-    """Whether a defining list is one the row's reference is resolved in: the
-    two sit under the same row of every list their paths have in common (a
-    ledger of the same profile; a region of the same document)."""
-    shared = 0
-    for position, (a, b) in enumerate(zip(definition, row)):
-        if isinstance(a, int) and isinstance(b, int):
-            shared = position + 1
-        elif a != b:
+def _named_depth(message: str, owners: list[str], value: Optional[str]) -> int:
+    """How many of the rows that hold a row the message names: the ids of the
+    holding rows, outermost first, quoted in that order. For a candidate the
+    quoted value comes after them, each quote read once: a row whose value
+    is the id of its own holder is not named by one quote of that id."""
+    ends = [0]
+    for owner in owners:
+        end = _quoted(message, owner, ends[-1])
+        if end < 0:
             break
-    return definition[:shared] == row[:shared]
+        ends.append(end)
+    if value is not None:
+        while len(ends) > 1 and _quoted(message, value, ends[-1]) < 0:
+            ends.pop()
+    return len(ends) - 1
 
 
 class _Targets:
@@ -277,11 +274,17 @@ class _Targets:
         `_NOT_FOUND` or `_MISSING`) whose path ends in a reference field: a
         key that is, or ends in, the id key of the rows of another list
         (`region_id` is the id of `regions`, `source_ledger_ref` ends in the
-        id of `ledger_construction`). A row is the one meant when its value
-        of that field is quoted in the loader's message and no such list in
-        its scope defines it (`_in_scope`). When the message quotes the ids of the rows
-        that hold some of those rows, only those are considered. Exactly one
-        row must be left; with none or several, nothing is named.
+        id of `ledger_construction`).
+
+        The candidates are the rows under the path whose value of that field
+        is quoted in the loader's message. Whether the value resolves is not
+        judged here: the loader said it does not, and the row it means holds
+        the value it quotes, so that row is always a candidate. When the
+        message names the rows that hold some rows under the path (the
+        profile, the vendor and product, the Pop: their ids quoted outermost
+        first, `_named_depth`), only the rows inside what it names most deeply
+        are candidates. Exactly one candidate must be left; with none or
+        several, nothing is named.
         """
         code, message, path = diagnostic.get("code"), diagnostic.get("message"), diagnostic.get("path")
         if not (isinstance(code, str) and code.endswith(("_NOT_FOUND", "_MISSING"))
@@ -294,24 +297,27 @@ class _Targets:
             return None
         parts = field.split("_")
         endings = {"_".join(parts[start:]) for start in range(len(parts))}
-        id_keys = {key: ids[0] for key, ids in _ROW_KEYS.items()
-                   if len(ids) == 1 and ids[0] in endings and key != lists[-1]}
-        if not id_keys:
+        if not any(len(ids) == 1 and ids[0] in endings and key != lists[-1] for key, ids in _ROW_KEYS.items()):
             return None
-        candidates = []
+        rows = []           # (index path, depth the message names, whether a candidate)
         for trail, chain, row in _rows_of(self.doc, holders):
             value = row.get(field) if isinstance(row, dict) else None
-            if isinstance(value, str) and value and f"'{value}'" in message:
-                owners = [row_id for row_id in (_row_id(key, entry) for key, entry in chain) if row_id]
-                candidates.append((trail, value, bool(owners) and all(f"'{o}'" in message for o in owners)))
-        if any(named for _, _, named in candidates):
-            candidates = [c for c in candidates if c[2]]
-        defined = list(_definitions(self.doc, id_keys))
-        dangling = [trail for trail, value, _ in candidates
-                    if not any(row_id == value and _in_scope(where, trail) for where, row_id in defined)]
-        if len(dangling) != 1:
+            quoted = isinstance(value, str) and _quoted(message, value) >= 0
+            owners = []
+            for position, (key, entry) in enumerate(chain):
+                if position == len(chain) - 1 and field in _ROW_KEYS.get(key, ()):
+                    continue        # a row whose id is the value itself
+                row_id = _row_id(key, entry)
+                if row_id:
+                    owners.append(row_id)
+            rows.append((trail, _named_depth(message, owners, value if quoted else None), quoted))
+        if not rows:
             return None
-        return ".".join(str(token) for token in (*dangling[0], field))
+        deepest = max(depth for _, depth, _ in rows)
+        candidates = [trail for trail, depth, quoted in rows if quoted and depth == deepest]
+        if len(candidates) != 1:
+            return None
+        return ".".join(str(token) for token in (*candidates[0], field))
 
     def of(self, diagnostic: dict[str, Any]) -> Optional[dict[str, Any]]:
         """The target of one diagnostic, from its path or, when the path has

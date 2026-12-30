@@ -1434,3 +1434,138 @@ def test_non_mapping_section_crash_a_pop_field_of_another_type_is_refused(key, v
     word = "mapping" if key == "own_funds" else "list"
     assert f"world.pops[{POP}].{key} is not a {word} in the draft" in error.message
     assert error.details["path"] == f"world.pops[{POP}].{key}"
+
+
+# ------------------------------------------------- renames later in the batch
+#
+# A deferred check and a money fact know a Pop by the id it had when their
+# operation ran. A rename later in the same batch changes that id; the check
+# and the fact follow the Pop to its final id (`OpContext.ids`).
+
+RENAME_POP = op("rename_pop", pop_id=POP, new_pop_id="pop_x")
+REFUSED_ALONE = [
+    op("create_spending_need", pop_id=POP, geography="domestic", category="zz", presence="e_com",
+       share=0.5, avg_ticket=5),
+    op("update_channel_link", pop_id=POP, product_id=CHANNEL, spend_share=5),
+    op("set_own_funds", pop_id=POP, cash_share=0.9),
+]
+BANK_HALF = [
+    op("bind_pop_custodian", pop_id=POP, custodian_product={"product_id": BANK}, cash_share=0.5),
+    op("set_deposit_opening", vendor_id=BANK_VENDOR, product_id=BANK, holder_id=POP,
+       claim_ref="own_funds", opening_amount=1000000),
+]
+
+
+def facts_of(ctx: registry.OpContext, amount: str) -> list[dict[str, Any]]:
+    return [fact for fact in ctx.money_facts if fact["amount"] == amount]
+
+
+@pytest.mark.parametrize("operation", REFUSED_ALONE, ids=[o["op"] for o in REFUSED_ALONE])
+def test_rename_in_batch_a_deferred_check_follows_the_pop_to_its_new_id(default_doc, operation):
+    alone = refused(default_doc, operation)
+    assert f"'{POP}'" in alone.message
+    renamed = refused(default_doc, operation, RENAME_POP)
+    assert (renamed.reason, renamed.operation, renamed.index) == (alone.reason, operation["op"], 0)
+    assert renamed.details.get("codes") == alone.details.get("codes")
+    # The refusal names the Pop by the id it has in the document the batch leaves.
+    assert "'pop_x'" in renamed.message and POP not in renamed.message
+    # A chain of two renames is followed to its end.
+    chained = refused(default_doc, operation, RENAME_POP, op("rename_pop", pop_id="pop_x", new_pop_id="pop_y"))
+    assert chained.reason == alone.reason and "'pop_y'" in chained.message
+
+
+@pytest.mark.parametrize("operation", REFUSED_ALONE, ids=[o["op"] for o in REFUSED_ALONE])
+def test_rename_in_batch_a_pop_deleted_later_is_not_checked(default_doc, operation):
+    ctx = run(default_doc, operation, op("delete_pop", pop_id=POP, on_reference="cascade"))
+    assert d.find_pop(ctx.doc, POP) is None
+    # Renamed and then deleted: still nothing to check.
+    ctx = run(default_doc, operation, RENAME_POP, op("delete_pop", pop_id="pop_x", on_reference="cascade"))
+    assert d.pops(ctx.doc) == []
+
+
+def test_rename_in_batch_an_earlier_rename_is_not_followed(default_doc):
+    """`pop_main` is renamed away and a new Pop takes the id. A check deferred
+    by an operation on the new Pop is about the new Pop: the rename happened
+    before it and is not followed."""
+    need = op("create_spending_need", pop_id=POP, geography="domestic", category="zz", presence="e_com",
+              share=0.5, avg_ticket=5)
+    clone = op("clone_pop", pop_id="pop_x", new_pop_id=POP)
+    amount = refused(default_doc, RENAME_POP, clone).details["expected"]["opening_amount"]
+    row = op("set_deposit_opening", vendor_id=BANK_VENDOR, product_id=BANK, holder_id=POP,
+             claim_ref="own_funds", opening_amount=amount)
+    assert d.find_pop(run(default_doc, RENAME_POP, clone, row).doc, "pop_x") is not None
+    error = refused(default_doc, RENAME_POP, clone, row, need)
+    assert (error.operation, error.index) == ("create_spending_need", 3)
+    assert error.details["pop_id"] == POP
+    # A copy is not a rename: the check of the source does not move to the clone.
+    error = refused(default_doc, need, op("clone_pop", pop_id=POP, new_pop_id="pop_copy"))
+    assert (error.operation, error.details["pop_id"]) == ("create_spending_need", POP)
+
+
+def test_rename_in_batch_money_facts_name_the_pop_by_its_final_id(default_doc):
+    before = run(default_doc, *BANK_HALF)
+    assert [f["holder"] for f in facts_of(before, "Pop cash")] == [f"Pop '{POP}'"]
+    ctx = run(default_doc, *BANK_HALF, RENAME_POP)
+    assert d.find_pop(ctx.doc, "pop_x") is not None
+    assert POP not in json.dumps(ctx.money_facts)
+    (cash,) = facts_of(ctx, "Pop cash")
+    assert cash["holder"] == "Pop 'pop_x'" and cash["pop_id"] == "pop_x"
+    assert cash["operation"] == "bind_pop_custodian"
+    # The claim is named once, by the operation that wrote its row, under the new id.
+    (claim,) = facts_of(ctx, "Pop bank claim")
+    assert claim["operation"] == "set_deposit_opening" and claim["holder_id"] == "pop_x"
+    assert "Pop 'pop_x'" in claim["holder"]
+    # Same facts as without the rename, but for the id.
+    assert json.loads(json.dumps(ctx.money_facts).replace("pop_x", POP)) == before.money_facts
+
+
+def test_rename_in_batch_a_created_pop_is_named_by_its_final_id(default_doc):
+    create = op(
+        "create_pop", pop_id="pop_new", pop_label="New", pop_count=100, daily_onboard=0, daily_active=0,
+        daily_transact_amount=1, refund_to_purchase_ratio=0,
+        own_funds={"opening_amount": 10, "daily_income": 1},
+        spending_needs=[{**GROCERY, "share": 1, "avg_ticket": 1}],
+        product_links=[{"product_id": ALPHA, "load_target_amount": 5, "opening_balance": 1}])
+    ctx = run(default_doc, create, op("rename_pop", pop_id="pop_new", new_pop_id="pop_n1"),
+              op("rename_pop", pop_id="pop_n1", new_pop_id="pop_n2"))
+    assert {f["amount"] for f in ctx.money_facts} == {"Pop cash", "Instrument opening balance", "Load"}
+    assert "pop_new" not in json.dumps(ctx.money_facts) and "pop_n1" not in json.dumps(ctx.money_facts)
+    for fact in ctx.money_facts:
+        assert fact["pop_id"] == "pop_n2" and "'pop_n2'" in fact["holder"], fact
+
+
+def test_rename_in_batch_money_facts_name_a_renamed_instrument_and_vendor(default_doc):
+    link = op("update_product_link", pop_id=POP, product_id=ALPHA, opening_balance=1, load_target_amount=3)
+    ctx = run(default_doc, link, op("rename_product", product_id=ALPHA, new_product_id="prod_x"))
+    assert ALPHA not in json.dumps(ctx.money_facts)
+    (opening,) = facts_of(ctx, "Instrument opening balance")
+    assert opening["product_id"] == "prod_x" and "(vendor_alpha, prod_x)" in opening["holder"]
+    (load,) = facts_of(ctx, "Load")
+    assert load["product_id"] == "prod_x"
+
+    ctx = run(default_doc, link, op("rename_vendor", vendor_id="vendor_alpha", new_vendor_id="v_x"),
+              op("rename_product", product_id=ALPHA, new_product_id="prod_x"))
+    (opening,) = facts_of(ctx, "Instrument opening balance")
+    assert (opening["vendor_id"], opening["product_id"]) == ("v_x", "prod_x")
+    assert "(v_x, prod_x)" in opening["holder"]
+    assert "vendor_alpha" not in json.dumps(ctx.money_facts)
+
+
+def test_rename_in_batch_the_pop_bank_claim_names_a_renamed_custodian(default_doc):
+    bind_only = op("set_own_funds", pop_id=POP, opening_amount=100)
+    amount = refused(default_doc, bind_only).details["expected"]["opening_amount"]
+    row = op("set_deposit_opening", vendor_id=BANK_VENDOR, product_id=BANK, holder_id=POP,
+             claim_ref="own_funds", opening_amount=amount)
+    rename_bank = [op("rename_product", product_id=BANK, new_product_id="bank_x"),
+                   op("rename_vendor", vendor_id=BANK_VENDOR, new_vendor_id="bank_v")]
+    # Named by this family when no operation of the batch writes the row ...
+    ctx = run(default_doc, op("update_pop", pop_id=POP, pop_label="Same claim"),
+              op("set_own_funds", pop_id=POP, daily_income=2), *rename_bank)
+    assert BANK not in json.dumps(ctx.money_facts) and BANK_VENDOR not in json.dumps(ctx.money_facts)
+    # ... and dropped for the one `set_deposit_opening` names, whatever the ids became.
+    ctx = run(default_doc, bind_only, row, *rename_bank, RENAME_POP)
+    (claim,) = facts_of(ctx, "Pop bank claim")
+    assert claim["operation"] == "set_deposit_opening"
+    assert (claim["vendor_id"], claim["product_id"], claim["holder_id"]) == ("bank_v", "bank_x", "pop_x")
+    for old_id in (BANK, BANK_VENDOR, POP):
+        assert old_id not in json.dumps(ctx.money_facts)

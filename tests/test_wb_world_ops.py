@@ -1507,3 +1507,211 @@ def test_empty_string_ids_accepted_on_the_blank_template(blank):
         err = refused(blank, (name, args))
         assert err.reason == "invalid_argument", name
         assert "must not be empty" in err.message
+
+
+# ------------------------------------------------- renames later in the batch
+#
+# A deferred check and the money fact it names know the container and the
+# claim holder by the id of the moment of the operation. A rename later in the
+# batch rewrites the row; the check follows it through `OpContext.ids`.
+
+ISSUER_PROFILE = "prepaid_card_pipeline"
+CASH_REF, BALANCE_REF = "customer_funds_cash_container", "customer_funds_container"
+ALPHA_ADDR = {"vendor_id": ALPHA, "product_id": ALPHA_CARD}
+BANK_ADDR = {"vendor_id": BANK, "product_id": BANK_DEPOSITS}
+RENAME_POP = ("rename_pop", {"pop_id": POP, "new_pop_id": "pop_x"})
+
+
+def test_rename_in_batch_the_container_check_follows_a_renamed_container(example):
+    scoped = ("set_container_opening", {**ALPHA_ADDR, "container_ref": BALANCE_REF, "opening_amount": 5})
+    alone = refused(example, scoped)
+    assert alone.reason == "not_allowed" and alone.details["codes"] == ["E_CONTEXT_CONTAINER_MISUSE"]
+    renamed = refused(example, scoped, ("rename_container", {
+        "pipeline_profile_id": ISSUER_PROFILE, "container_ref": BALANCE_REF, "new_container_ref": "balances"}))
+    assert (renamed.reason, renamed.operation, renamed.index) == ("not_allowed", "set_container_opening", 0)
+    assert renamed.details["container_ref"] == "balances"
+    # The profile renamed as well, and the container twice.
+    chained = refused(
+        example, scoped,
+        ("rename_container", {"pipeline_profile_id": ISSUER_PROFILE, "container_ref": BALANCE_REF,
+                              "new_container_ref": "balances"}),
+        ("rename_profile", {"pipeline_profile_id": ISSUER_PROFILE, "new_pipeline_profile_id": "issuer_x"}),
+        ("rename_container", {"pipeline_profile_id": "issuer_x", "container_ref": "balances",
+                              "new_container_ref": "balances_2"}))
+    assert chained.details["container_ref"] == "balances_2"
+    assert chained.details["pipeline_profile_id"] == "issuer_x"
+    # A container of that reference in another profile is another container.
+    other = refused(example, scoped, ("add_container", {
+        "pipeline_profile_id": "acquiring_pipeline", "container_ref": BALANCE_REF, "path_pattern": "[X]"}),
+        ("rename_container", {"pipeline_profile_id": "acquiring_pipeline", "container_ref": BALANCE_REF,
+                              "new_container_ref": "elsewhere"}))
+    assert other.details["container_ref"] == BALANCE_REF
+
+
+def test_rename_in_batch_the_container_fact_names_the_final_ids(example):
+    opening = ("set_container_opening", {**ALPHA_ADDR, "container_ref": CASH_REF, "opening_amount": 9000000})
+    assert [f["container_ref"] for f in run(example, opening).money_facts] == [CASH_REF]
+    ctx = run(
+        example, opening,
+        ("rename_container", {"pipeline_profile_id": ISSUER_PROFILE, "container_ref": CASH_REF,
+                              "new_container_ref": "cash_x"}),
+        ("rename_product", {"product_id": ALPHA_CARD, "new_product_id": "prod_x"}),
+        ("rename_vendor", {"vendor_id": ALPHA, "new_vendor_id": "v_x"}))
+    (fact,) = ctx.money_facts
+    assert (fact["vendor_id"], fact["product_id"], fact["container_ref"]) == ("v_x", "prod_x", "cash_x")
+    assert fact["holder"] == "product 'prod_x' of vendor 'v_x'"
+    assert fact["opening_amount"]["amount"] == 9000000
+    # The product deleted later: nothing is left to check or to name.
+    ctx = run(example, opening, ("delete_vendor", {"vendor_id": ALPHA, "on_reference": "cascade"}))
+    assert ctx.money_facts == [] or all(f.get("product_id") != ALPHA_CARD for f in ctx.money_facts)
+
+
+def test_rename_in_batch_the_deposit_check_follows_a_renamed_holder(example):
+    undeclared = ("set_deposit_opening", {**BANK_ADDR, "holder_id": POP, "claim_ref": "savings",
+                                          "opening_amount": 5})
+    alone = refused(example, undeclared)
+    assert alone.reason == "missing_companion" and alone.details["holder_id"] == POP
+    renamed = refused(example, undeclared, RENAME_POP,
+                      ("rename_pop", {"pop_id": "pop_x", "new_pop_id": "pop_y"}))
+    assert (renamed.reason, renamed.operation, renamed.index) == ("missing_companion", "set_deposit_opening", 0)
+    assert renamed.details["holder_id"] == "pop_y" and "Pop 'pop_y'" in renamed.message
+
+    undeclared = ("set_deposit_opening", {**BANK_ADDR, "holder_id": ALPHA_CARD, "claim_ref": "reserve",
+                                          "opening_amount": 5})
+    assert refused(example, undeclared).details["companion"] == "set_product_claim"
+    renamed = refused(example, undeclared, ("rename_product", {"product_id": ALPHA_CARD,
+                                                               "new_product_id": "prod_x"}))
+    assert renamed.details["holder_id"] == "prod_x" and renamed.details["companion"] == "set_product_claim"
+
+
+def test_rename_in_batch_the_deposit_fact_names_the_final_holder_and_custodian(example):
+    row = d.require_product(example, BANK_DEPOSITS)[1]["deposit_opening_balances"]
+    pop_amount = next(r for r in row if r["holder_id"] == POP)["opening_amount"]
+    pop_row = ("set_deposit_opening", {**BANK_ADDR, "holder_id": POP, "claim_ref": "own_funds",
+                                       "opening_amount": pop_amount})
+    issuer_row = ("set_deposit_opening", {**BANK_ADDR, "holder_id": ALPHA_CARD, "claim_ref": "settlement",
+                                          "opening_amount": 7})
+    assert len(run(example, pop_row, issuer_row).money_facts) == 2
+    ctx = run(example, pop_row, issuer_row, RENAME_POP,
+              ("rename_product", {"product_id": ALPHA_CARD, "new_product_id": "prod_x"}),
+              ("rename_product", {"product_id": BANK_DEPOSITS, "new_product_id": "bank_x"}))
+    (claim,) = facts(ctx, "Pop bank claim")
+    assert (claim["holder_id"], claim["product_id"]) == ("pop_x", "bank_x")
+    assert claim["holder"].startswith("Pop 'pop_x'")
+    (settlement,) = facts(ctx, "Issuer settlement claim")
+    assert (settlement["holder_id"], settlement["product_id"]) == ("prod_x", "bank_x")
+    assert settlement["holder"].startswith("product 'prod_x' of vendor")
+    for old_id in (POP, ALPHA_CARD, BANK_DEPOSITS):
+        assert old_id not in repr(ctx.money_facts)
+    # The holder deleted later in the batch: the row went with it, nothing is named.
+    ctx = run(example, pop_row, ("delete_pop", {"pop_id": POP, "on_reference": "cascade"}))
+    assert facts(ctx, "Pop bank claim") == []
+
+
+def test_rename_in_batch_a_copy_is_named_by_its_final_id(example):
+    clone = ("clone_product", {**ALPHA_ADDR, "new_product_id": "prod_copy"})
+    assert {f["product_id"] for f in run(example, clone).money_facts} == {"prod_copy"}
+    ctx = run(example, clone, ("rename_product", {"product_id": "prod_copy", "new_product_id": "prod_copy_2"}),
+              ("rename_vendor", {"vendor_id": ALPHA, "new_vendor_id": "v_x"}))
+    assert ctx.money_facts and "prod_copy'" not in repr(ctx.money_facts)
+    for fact in ctx.money_facts:
+        assert (fact["vendor_id"], fact["product_id"]) == ("v_x", "prod_copy_2")
+        assert fact["holder"] == "product 'prod_copy_2' of vendor 'v_x'"
+    # A copy is not a rename: nothing about the source moved to the copy.
+    assert d.find_product(ctx.doc, ALPHA_CARD, "v_x") is not None
+
+
+# ------------------------------------- a draft section of another type
+#
+# The draft is whatever its text parses to. A reader passes over a section of
+# another type; an operation that adds into one refuses and does not replace it.
+
+
+def test_wrong_typed_section_read_the_issuer_cash_fact_passes_over_bad_product_links(example):
+    """The reproduction: `world.pops[0].product_links` is a number, and the
+    preview of an issuer cash opening names the amount all the same."""
+    opening = ("set_container_opening", {**ALPHA_ADDR, "container_ref": CASH_REF, "opening_amount": 9000000})
+    for wrong in (5, True, "x", {"a": 1}, [5, "x", None], None):
+        doc = copy.deepcopy(example)
+        d.require_pop(doc, POP)["product_links"] = wrong
+        (fact,) = run(doc, opening).money_facts
+        assert fact["amount"] == "Issuer customer-funds cash" and fact["opening_amount"]["at_least"] == 0.0
+
+
+@pytest.mark.parametrize("wrong", [5, True, "x", {"a": 1}], ids=repr)
+def test_wrong_typed_section_write_is_refused_not_replaced(example, wrong):
+    bank = d.require_product(example, BANK_DEPOSITS)[1]
+    bank["deposit_opening_balances"] = wrong
+    err = refused(example, ("set_deposit_opening", {**BANK_ADDR, "holder_id": ALPHA_CARD,
+                                                    "claim_ref": "settlement", "opening_amount": 7}))
+    assert err.reason == "not_allowed" and err.details == {
+        "path": f"world.vendor_agents[{BANK}].products[{BANK_DEPOSITS}].deposit_opening_balances",
+        "expected": "list", "found": type(wrong).__name__}
+    assert err.details["path"] in err.message
+
+    d.require_product(example, ALPHA_CARD)[1]["claims"] = wrong
+    err = refused(example, ("set_product_claim", {**ALPHA_ADDR, "claim_ref": "reserve",
+                                                  "custodian_role": "correspondent_product"}))
+    assert err.reason == "not_allowed"
+    assert err.details["path"] == f"world.vendor_agents[{ALPHA}].products[{ALPHA_CARD}].claims"
+
+
+def test_wrong_typed_section_an_absent_or_null_list_is_still_created(example):
+    alpha = d.require_product(example, ALPHA_CARD)[1]
+    for value in (None, "absent"):
+        doc = copy.deepcopy(example)
+        card = d.require_product(doc, ALPHA_CARD)[1]
+        bank = d.require_product(doc, BANK_DEPOSITS)[1]
+        for holder, key in ((card, "claims"), (bank, "deposit_opening_balances")):
+            if value is None:
+                holder[key] = None
+            else:
+                del holder[key]
+        for key in ("settlement_claim_ref", "fee_claim_ref"):
+            del card[key]
+        ctx = run(doc,
+                  ("set_product_claim", {**ALPHA_ADDR, "claim_ref": "reserve",
+                                         "custodian_role": "correspondent_product"}),
+                  ("set_deposit_opening", {**BANK_ADDR, "holder_id": ALPHA_CARD, "claim_ref": "reserve",
+                                           "opening_amount": 7}))
+        assert product(ctx, ALPHA_CARD)["claims"] == [
+            {"claim_ref": "reserve", "custodian_role": "correspondent_product"}]
+        assert [r["holder_id"] for r in product(ctx, BANK_DEPOSITS)["deposit_opening_balances"]] == [ALPHA_CARD]
+    assert alpha["claims"]  # the fixture document itself was not touched
+
+
+# ---------------------------------------- clone_vendor on ids that are not text
+
+
+def _custodian_of(doc: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    for vendor in doc["world"]["vendor_agents"]:
+        for prod in vendor["products"]:
+            if "deposit_opening_balances" in prod:
+                return vendor, prod
+    raise AssertionError("the example world has a custodian with opening rows")
+
+
+@pytest.mark.parametrize("holder", [{"x": 1}, ["a"]])
+def test_clone_vendor_drops_an_opening_row_whose_holder_is_not_text(example, holder):
+    """A draft may hold anything. An opening row whose holder is a mapping or
+    a list is no holder copied with the vendor: the copy drops it, by name."""
+    vendor, custodian = _custodian_of(example)
+    custodian["deposit_opening_balances"][0]["holder_id"] = holder
+    id_map = {p["product_id"]: f"copy_{i}" for i, p in enumerate(vendor["products"])}
+    ctx = run(example, ("clone_vendor", {
+        "vendor_id": vendor["vendor_id"], "new_vendor_id": "vendor_copy_x", "product_id_map": id_map}))
+    assert "opening_rows_not_copied" in note_kinds(ctx)
+    copy_of_custodian = product(ctx, id_map[custodian["product_id"]])
+    assert all(isinstance(row.get("holder_id"), str)
+               for row in copy_of_custodian.get("deposit_opening_balances", []))
+
+
+@pytest.mark.parametrize("product_id", [{"x": 1}, ["a"]])
+def test_clone_vendor_refuses_a_source_product_whose_id_is_not_text(example, product_id):
+    vendor, custodian = _custodian_of(example)
+    custodian["product_id"] = product_id
+    id_map = {p["product_id"]: f"copy_{i}" for i, p in enumerate(vendor["products"])
+              if isinstance(p["product_id"], str)}
+    error = refused(example, ("clone_vendor", {
+        "vendor_id": vendor["vendor_id"], "new_vendor_id": "vendor_copy_x", "product_id_map": id_map}))
+    assert error.reason == "not_allowed" and "product_id is not text" in str(error)

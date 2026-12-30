@@ -506,8 +506,9 @@ def test_rename_onto_a_taken_contract_id_is_refused_as_the_add_is(default_doc, t
         assert renamed.details.get("used_in_profile") == used_in
         holder = used_in or "scheme_access_pipeline"
         assert f"profile '{holder}'" in renamed.message, renamed.message
-        if used_in is not None:
-            assert renamed.message == added.message
+        # One function refuses for both sides: the message is the same too.
+        assert renamed.message == added.message
+        assert f"is already {'an' if used_by[0] in 'io' else 'a'} {used_by} of profile '{holder}'" in added.message
 
 
 @pytest.mark.parametrize("add,rename", [
@@ -1798,3 +1799,137 @@ def test_catalog_declares_the_operations(default_doc):
 def test_unknown_argument_is_refused_before_the_handler(default_doc):
     assert refused(default_doc, "delete_pop", pop_id="pop_main", force=True).reason == "unknown_argument"
     assert refused(default_doc, "rename_pop", pop_id="pop_main").reason == "missing_argument"
+
+
+# ------------------------------------------------- renames later in the batch
+#
+# The batch records every id a rename changes (`OpContext.renamed`), and a
+# deferred check or a money fact of an earlier operation asks `OpContext.ids`
+# for the id an entity has at the end of the batch.
+
+
+def batch(doc: dict[str, Any], *operations: tuple[str, dict[str, Any]]) -> registry.OpContext:
+    return registry.run_batch(doc, [{"op": name, "args": args} for name, args in operations])
+
+
+def test_final_ids_follow_a_chain_from_the_moment_asked():
+    renames = [
+        registry.Rename("pop", "a", "b"),
+        registry.Rename("pop", "b", "c"),
+        registry.Rename("vendor", "a", "z"),          # another kind with the same id
+        registry.Rename("pop", "c", "a"),             # back to the first id
+        registry.Rename("pop", "a", "d"),
+    ]
+    assert registry.FinalIds(renames, 0).of("pop", "a") == "d"
+    assert registry.FinalIds(renames, 1).of("pop", "a") == "d"   # the Pop that was `a` after the first rename
+    assert registry.FinalIds(renames, 2).of("pop", "c") == "d"
+    assert registry.FinalIds(renames, 5).of("pop", "a") == "a"   # nothing renamed since
+    assert registry.FinalIds(renames, 0).of("pop", "never") == "never"
+    assert registry.FinalIds(renames, 0).of("vendor", "a") == "z"
+    # An id that names an entity of one of several kinds.
+    assert registry.FinalIds(renames[:3], 0).of(("pop", "product"), "a") == "c"
+
+
+def test_final_ids_scope_a_product_by_its_vendor_and_a_contract_by_its_profile():
+    renames = [
+        registry.Rename("product", "p", "q", parent_id="v1"),
+        registry.Rename("vendor", "v1", "v2"),
+        registry.Rename("product", "q", "r", parent_id="v2"),
+        registry.Rename("product", "p", "other", parent_id="v9"),
+        registry.Rename("fee", "f", "g", parent_id="profile_a"),
+        registry.Rename("profile", "profile_a", "profile_b"),
+        registry.Rename("fee", "g", "h", parent_id="profile_b"),
+    ]
+    ids = registry.FinalIds(renames, 0)
+    assert ids.product("p", "v1") == ("v2", "r")
+    assert ids.product("p") == (None, "r")              # no vendor given: the id is followed
+    assert ids.product("p", "v9") == ("v9", "other")
+    assert ids.ref({"vendor_id": "v1", "product_id": "p"}) == {"vendor_id": "v2", "product_id": "r"}
+    assert ids.ref({"product_id": "untouched"}) == {"product_id": "untouched"}
+    assert ids.pair("fee", "f", "profile_a") == ("profile_b", "h")
+    assert ids.pair("fee", "f", "profile_z") == ("profile_z", "f")   # a fee of that id in another profile
+    assert ids.of("profile", "profile_a") == "profile_b"
+
+
+@pytest.mark.parametrize("name,args,kind,old,new,parent", [
+    ("rename_vendor", {"vendor_id": "vendor_alpha", "new_vendor_id": "v_x"}, "vendor", "vendor_alpha", "v_x", None),
+    ("rename_product", {"product_id": "prod_prepaid_alpha", "new_product_id": "p_x"},
+     "product", "prod_prepaid_alpha", "p_x", "vendor_alpha"),
+    ("rename_pop", {"pop_id": "pop_main", "new_pop_id": "pop_x"}, "pop", "pop_main", "pop_x", None),
+    ("rename_profile", {"pipeline_profile_id": "scheme_access_pipeline", "new_pipeline_profile_id": "s_x"},
+     "profile", "scheme_access_pipeline", "s_x", None),
+    ("rename_fee", {**_SCHEME, "fee_id": "fee_scheme_access", "new_fee_id": "fee_x"},
+     "fee", "fee_scheme_access", "fee_x", "scheme_access_pipeline"),
+    ("rename_demand", {**_SCHEME, "settlement_demand_id": "sd_scheme_purchase_clearing",
+                       "new_settlement_demand_id": "sd_x"},
+     "demand", "sd_scheme_purchase_clearing", "sd_x", "scheme_access_pipeline"),
+    ("rename_ledger", {**_ISSUER, "ledger_ref": "withdrawn_funds", "new_ledger_ref": "l_x"},
+     "ledger", "withdrawn_funds", "l_x", "prepaid_card_pipeline"),
+    ("rename_container", {**_ISSUER, "container_ref": "customer_funds_cash_container", "new_container_ref": "c_x"},
+     "container", "customer_funds_cash_container", "c_x", "prepaid_card_pipeline"),
+])
+def test_every_rename_operation_reports_the_id_it_changed(default_doc, name, args, kind, old, new, parent):
+    ctx = apply(default_doc, name, **args)
+    assert ctx._renames == [registry.Rename(kind, old, new, parent)]
+    assert ctx.ids.of(kind, old, parent) == old, "inside a handler nothing was renamed since"
+    assert registry.FinalIds(ctx._renames, 0).pair(kind, old, parent) == (parent, new)
+
+
+def test_every_rename_operation_of_the_catalog_reports(default_doc):
+    reported = {"rename_vendor", "rename_product", "rename_pop", "rename_profile", "rename_fee",
+                "rename_demand", "rename_ledger", "rename_container"}
+    assert {spec.name for spec in registry.all_specs() if spec.group == "rename"} == reported
+    # A copy is another entity: a clone reports no rename.
+    ctx = batch(default_doc,
+                ("clone_product", {"product_id": "prod_prepaid_alpha", "new_product_id": "prod_copy"}),
+                ("clone_profile", {"pipeline_profile_id": "acquiring_pipeline", "new_pipeline_profile_id": "a2"}))
+    assert ctx._renames == []
+
+
+def test_rename_in_batch_the_facts_of_a_delete_name_the_final_ids(default_doc):
+    unbind = ("delete_vendor", {"vendor_id": "vendor_proto_bank", "on_reference": "remove_dependents"})
+    ctx = batch(default_doc, unbind, ("rename_pop", {"pop_id": "pop_main", "new_pop_id": "pop_x"}),
+                ("rename_pop", {"pop_id": "pop_x", "new_pop_id": "pop_y"}))
+    (fact,) = ctx.money_facts
+    assert (fact["amount"], fact["holder"], fact["pop_id"]) == ("Pop cash", "Pop 'pop_y'", "pop_y")
+    assert (fact["operation"], fact["opening_amount"]) == ("delete_vendor", 2000000.0)
+
+    # An opening claim row handed to another holder, then that holder renamed.
+    doc = with_spare_product(default_doc, "vendor_alpha")
+    _v, issuer = d.require_product(doc, "prod_prepaid_alpha")
+    _v, spare = d.require_product(doc, "prod_spare")
+    spare["claims"] = copy.deepcopy(issuer["claims"])
+    spare["pipeline_role_bindings"] = {"entity_roles": {
+        "correspondent_product": dict(d.entity_roles(issuer)["correspondent_product"])}}
+    paths = sorted(reference_paths(refused(doc, "delete_product", product_id="prod_prepaid_alpha")))
+    ctx = batch(
+        doc,
+        ("delete_product", {"product_id": "prod_prepaid_alpha", "on_reference": "rebind",
+                            "rebind_map": {path: {"product_id": "prod_spare", "vendor_id": "vendor_alpha"}
+                                           for path in paths}}),
+        ("rename_product", {"product_id": "prod_spare", "new_product_id": "prod_heir"}),
+        ("rename_product", {"product_id": "prod_proto_bank_deposits", "new_product_id": "bank_x"}))
+    assert sorted((f["amount"], f["holder"], f["profile_and_field"]) for f in ctx.money_facts) == [
+        ("Opening claim at a custodian", "holder_id 'prod_heir', claim_ref 'fees'",
+         "deposit_opening_balances[] on custodian product (vendor_proto_bank, bank_x)"),
+        ("Opening claim at a custodian", "holder_id 'prod_heir', claim_ref 'settlement'",
+         "deposit_opening_balances[] on custodian product (vendor_proto_bank, bank_x)")]
+
+    # A container opening handed to another container, then everything renamed.
+    key = {"pipeline_profile_id": "custodian_deposit_pipeline", "container_ref": "custodian_cash_container"}
+    doc = copy.deepcopy(default_doc)
+    d.require_profile(doc, "custodian_deposit_pipeline")["value_container_construction"].append(
+        {"container_ref": "second_cash_container", "path_pattern": "[Container][{product_role}][Cash-2]"})
+    ctx = batch(
+        doc,
+        ("delete_container", {**key, "on_reference": "rebind",
+                              "rebind_map": {"*": {"container_ref": "second_cash_container"}}}),
+        ("rename_container", {"pipeline_profile_id": "custodian_deposit_pipeline",
+                              "container_ref": "second_cash_container", "new_container_ref": "till"}),
+        ("rename_profile", {"pipeline_profile_id": "custodian_deposit_pipeline",
+                            "new_pipeline_profile_id": "bank_profile"}),
+        ("rename_vendor", {"vendor_id": "vendor_proto_bank", "new_vendor_id": "bank_v"}))
+    (fact,) = ctx.money_facts
+    assert fact["holder"] == "product (bank_v, prod_proto_bank_deposits)"
+    assert fact["payment_source"] == "container 'till' of that product"
+    assert "container 'till' of profile 'bank_profile'" in fact["profile_and_field"]

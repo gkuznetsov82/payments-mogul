@@ -749,10 +749,76 @@ describe("EntityPanel and the session", () => {
     );
 
     inspectAnswers({ status: 404, body: { detail: "Not Found" } });
-    rerenderWith({ nodeId: "pv_super:gone" });
-    await waitFor(() => expect(screen.getByTestId("entity-id")).toHaveTextContent("pv_super:gone"));
+    rerenderWith({ nodeId: "pv:gone:intent:Spend" });
+    await waitFor(() =>
+      expect(screen.getByTestId("entity-id")).toHaveTextContent("pv:gone:intent:Spend"),
+    );
     expect(await screen.findByTestId("entity-fallback")).toHaveAttribute("data-status", "404");
     expect(screen.queryByTestId("entity-section")).toBeNull();
+  });
+
+  // A pipeline supernode (a collapsed profile of the aggregate Pipeline view)
+  // is a node the page makes: the service does not know its id, and answered
+  // every click on one with a 404.
+  describe("a pipeline supernode is never asked for by its own id", () => {
+    const PROFILE_NODE = profilePayload.node_id;
+    const SUPER_NODE = `pv_super:${profilePayload.id}`;
+
+    /** The session with the profile of `profilePayload` in its topology graph. */
+    function sessionWithProfile(): SessionState {
+      const state = session();
+      state.analysis.graph.nodes.push({
+        id: PROFILE_NODE,
+        kind: "pipeline_profile",
+        label: profilePayload.id,
+        attrs: {},
+      });
+      return state;
+    }
+
+    const askedFor = (calls: RecordedCall[]) =>
+      calls.filter(isInspect).map((c) => new URLSearchParams(c.path.split("?")[1]).get("node_id"));
+
+    it("the pane shows the profile the supernode stands for", async () => {
+      const { calls } = inspectAnswers((call) =>
+        call.path === inspectPath(session().session_id, { type: "node", nodeId: PROFILE_NODE })
+          ? { status: 200, body: contract(profilePayload) }
+          : { status: 404, body: { ok: false, reason: "node_not_found", message: "no such node" } },
+      );
+      renderPanel({ session: sessionWithProfile(), nodeId: SUPER_NODE });
+      expect(await screen.findByTestId("entity-title")).toHaveTextContent(profilePayload.title);
+      expect(screen.getByTestId("entity-panel")).toHaveAttribute("data-state", "ready");
+      expect(screen.getByTestId("entity-kind")).toHaveTextContent("Pipeline profile");
+      expect(screen.queryByTestId("entity-fallback")).toBeNull();
+      expect(askedFor(calls)).toEqual([PROFILE_NODE]);
+    });
+
+    it("a supernode whose profile the topology graph does not hold asks for nothing", async () => {
+      const { calls } = inspectAnswers({
+        status: 404,
+        body: { ok: false, reason: "node_not_found", message: "no such node" },
+      });
+      // The captured world has no pipeline profile.
+      const { rerenderWith } = renderPanel({ nodeId: SUPER_NODE });
+      await act(async () => {});
+      expect(screen.getByTestId("entity-panel")).toHaveAttribute("data-state", "empty");
+      expect(screen.queryByTestId("entity-fallback")).toBeNull();
+      expect(screen.queryByTestId("entity-header")).toBeNull();
+      expect(calls.filter(isInspect)).toEqual([]);
+
+      // Two profile nodes that both answer to the id: not one node to show.
+      const twice = sessionWithProfile();
+      twice.analysis.graph.nodes.push({
+        id: PROFILE_NODE,
+        kind: "pipeline_profile",
+        label: "a second one",
+        attrs: {},
+      });
+      rerenderWith({ session: twice, nodeId: SUPER_NODE });
+      await act(async () => {});
+      expect(screen.getByTestId("entity-panel")).toHaveAttribute("data-state", "empty");
+      expect(calls.filter(isInspect)).toEqual([]);
+    });
   });
 
   it("fetches again when the revision changes and when the selection changes", async () => {

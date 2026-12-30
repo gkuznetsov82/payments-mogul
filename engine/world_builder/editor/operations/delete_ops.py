@@ -57,7 +57,7 @@ from engine.world_builder.editor import document as d
 from engine.world_builder.editor import references as refs
 from engine.world_builder.editor.errors import OperationError
 from engine.world_builder.editor.registry import (
-    ON_REFERENCE, REBIND_MAP, STRING, OpContext, described, operation,
+    ON_REFERENCE, REBIND_MAP, STRING, FinalIds, OpContext, described, operation,
 )
 
 #: The class a channel link names (spec 50 `E_CHANNEL_LINK_CLASS_INVALID`).
@@ -273,9 +273,9 @@ class _Plan:
         holder_id = entity.own_id
         key = (id(custodian), holder_id, claim_ref)
         has_row = any(
-            isinstance(other, dict) and other is not row
+            other is not row
             and other.get("holder_id") == holder_id and other.get("claim_ref") == claim_ref
-            for other in custodian.get("deposit_opening_balances") or [])
+            for other in d.rows(custodian, "deposit_opening_balances"))
         if has_row or key in self._rebound_rows:
             raise bad(f"{at} already has an opening row for claim '{claim_ref}' of {noun} "
                       f"'{entity.label}'; remove this row with remove_dependents and change the "
@@ -300,8 +300,8 @@ class _Plan:
         if ref.kind in ("product_link", "channel_link"):
             link, pop = ref.holders[0], ref.holders[1]
             list_key = "product_links" if ref.kind == "product_link" else "channel_links"
-            for other in pop.get(list_key) or []:
-                if (isinstance(other, dict) and other is not link
+            for other in d.rows(pop, list_key):
+                if (other is not link
                         and other.get("vendor_id") == entity.key["vendor_id"]
                         and other.get("product_id") == entity.key["product_id"]):
                     raise bad(
@@ -384,14 +384,13 @@ class _Plan:
                 self.ctx.will_remove(entity.kind, entity.label, entity.path, item.why)
             if entity.kind == "product" and refs.is_custodian(entity.obj):
                 # Other parties' opening claims are rows of the custodian.
-                for row in entity.obj.get("deposit_opening_balances") or []:
-                    if isinstance(row, dict):
-                        row_id = f"{row.get('holder_id')}/{row.get('claim_ref')}"
-                        self.ctx.will_remove(
-                            "deposit_opening", row_id,
-                            f"{entity.path}.deposit_opening_balances[{row_id}]",
-                            f"opening claim row of the deleted custodian '{entity.label}' "
-                            f"(opening_amount {row.get('opening_amount')})")
+                for row in d.rows(entity.obj, "deposit_opening_balances"):
+                    row_id = f"{row.get('holder_id')}/{row.get('claim_ref')}"
+                    self.ctx.will_remove(
+                        "deposit_opening", row_id,
+                        f"{entity.path}.deposit_opening_balances[{row_id}]",
+                        f"opening claim row of the deleted custodian '{entity.label}' "
+                        f"(opening_amount {row.get('opening_amount')})")
 
     def delete(self) -> None:
         for item in self.items:
@@ -424,52 +423,75 @@ def _amount_scale(doc: dict[str, Any]) -> int:
 
 
 def _name_pop_cash(ctx: OpContext, pop: dict[str, Any]) -> None:
+    # The amounts are those of this moment. The ids are asked from `ids`, so
+    # a party a later operation of the batch renames is named by its final id.
     own = pop.get("own_funds") if isinstance(pop.get("own_funds"), dict) else {}
-    pop_id, count = pop.get("pop_id"), pop.get("pop_count")
+    operated_pop_id, count = pop.get("pop_id"), pop.get("pop_count")
     per_unit = d.money_amount(own.get("opening_amount"))
     counted = isinstance(count, (int, float)) and not isinstance(count, bool)
-    ctx.money_fact(
-        amount="Pop cash",
-        profile_and_field=(f"built-in container '{POP_CASH_CONTAINER_REF}' (not authored); "
-                           "world.pops[].own_funds.opening_amount and cash_share, which is now 1"),
-        holder=f"Pop '{pop_id}'",
-        opening_amount=round(per_unit * count, _amount_scale(ctx.doc)) if counted else None,
-        payment_source="the Pop's cash in hand",
-        runtime_resolution=("with no custodian the whole opening amount and all income are cash; "
-                            "cash pays a Load and MAL absorption"),
-        pop_id=pop_id, cash_share=1.0, opening_amount_per_unit=per_unit, pop_count=count,
-    )
+    opening = round(per_unit * count, _amount_scale(ctx.doc)) if counted else None
+
+    def fact(ids: FinalIds) -> dict[str, Any]:
+        pop_id = ids.of("pop", operated_pop_id)
+        return dict(
+            amount="Pop cash",
+            profile_and_field=(f"built-in container '{POP_CASH_CONTAINER_REF}' (not authored); "
+                               "world.pops[].own_funds.opening_amount and cash_share, which is now 1"),
+            holder=f"Pop '{pop_id}'",
+            opening_amount=opening,
+            payment_source="the Pop's cash in hand",
+            runtime_resolution=("with no custodian the whole opening amount and all income are cash; "
+                                "cash pays a Load and MAL absorption"),
+            pop_id=pop_id, cash_share=1.0, opening_amount_per_unit=per_unit, pop_count=count,
+        )
+
+    ctx.money_fact_by(fact)
 
 
 def _name_rebound_amount(ctx: OpContext, ref: refs.Reference) -> None:
     if ref.kind not in ("deposit_opening_holder", "container_opening"):
         return
     row, product, vendor = ref.holders[0], ref.holders[1], ref.holders[2]
-    owner = f"({vendor.get('vendor_id')}, {product.get('product_id')})"
+    operated = (vendor.get("vendor_id"), product.get("product_id"))
+    opening_amount, currency, rebound_from = row.get("opening_amount"), row.get("currency"), ref.current
+
+    def owner(ids: FinalIds) -> str:
+        vendor_id, product_id = ids.product(operated[1], operated[0])
+        return f"({vendor_id}, {product_id})"
+
     if ref.kind == "deposit_opening_holder":
-        ctx.money_fact(
+        operated_holder_id, claim_ref = row.get("holder_id"), row.get("claim_ref")
+        ctx.money_fact_by(lambda ids: dict(
             amount="Opening claim at a custodian",
-            profile_and_field=f"deposit_opening_balances[] on custodian product {owner}",
-            holder=f"holder_id '{row.get('holder_id')}', claim_ref '{row.get('claim_ref')}'",
-            opening_amount=row.get("opening_amount"),
+            profile_and_field=f"deposit_opening_balances[] on custodian product {owner(ids)}",
+            holder=(f"holder_id '{ids.of(('pop', 'product'), operated_holder_id)}', "
+                    f"claim_ref '{claim_ref}'"),
+            opening_amount=opening_amount,
             payment_source="the custodian's cash behind that row",
             runtime_resolution=("claim first, then cash (ADR-0008); the row must name a claim the "
                                 "holder declares at this custodian (E_CLAIM_REF_INVALID)"),
-            currency=row.get("currency"), rebound_from=ref.current,
-        )
+            currency=currency, rebound_from=rebound_from,
+        ))
         return
-    ctx.money_fact(
-        amount="Container opening balance",
-        profile_and_field=(f"pipeline_role_bindings.value_container_balances[] of product {owner}, "
-                           f"container '{row.get('container_ref')}' of profile "
-                           f"'{product.get('pipeline_profile_id')}'"),
-        holder=f"product {owner}",
-        opening_amount=row.get("opening_amount"),
-        payment_source=f"container '{row.get('container_ref')}' of that product",
-        runtime_resolution=("the container opens at that amount; the payment policies and "
-                            "asset-transfer rules of the profile that name the container draw on it"),
-        currency=row.get("currency"), rebound_from=ref.current,
-    )
+    operated_profile_id, operated_ref = product.get("pipeline_profile_id"), row.get("container_ref")
+
+    def container(ids: FinalIds) -> dict[str, Any]:
+        container_ref = (ids.of("container", operated_ref, operated_profile_id)
+                         if operated_profile_id else operated_ref)
+        return dict(
+            amount="Container opening balance",
+            profile_and_field=(f"pipeline_role_bindings.value_container_balances[] of product "
+                               f"{owner(ids)}, container '{container_ref}' of profile "
+                               f"'{ids.of('profile', operated_profile_id)}'"),
+            holder=f"product {owner(ids)}",
+            opening_amount=opening_amount,
+            payment_source=f"container '{container_ref}' of that product",
+            runtime_resolution=("the container opens at that amount; the payment policies and "
+                                "asset-transfer rules of the profile that name the container draw on it"),
+            currency=currency, rebound_from=rebound_from,
+        )
+
+    ctx.money_fact_by(container)
 
 
 def _guided_delete(ctx: OpContext, op: str, kind: str, key: dict[str, Any], args: dict[str, Any]) -> _Plan:

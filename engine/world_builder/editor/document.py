@@ -75,6 +75,26 @@ def child(parent: dict[str, Any], key: str, *, path: str, kind: type = dict, cre
     return value
 
 
+def rows(holder: Any, key: str) -> list[dict[str, Any]]:
+    """The mapping entries of the list at `holder[key]`, for a reader. A
+    draft is whatever its text parses to, so `holder` may not be a mapping,
+    the value may not be a list and an entry may not be a mapping: each of
+    those reads as nothing there. An operation that only reads a section goes
+    through this (or through `child` / `mapping`), never through
+    `holder.get(key) or []`."""
+    value = holder.get(key) if isinstance(holder, dict) else None
+    if not isinstance(value, list):
+        return []
+    return [row for row in value if isinstance(row, dict)]
+
+
+def mapping(holder: Any, key: str) -> dict[str, Any]:
+    """The mapping at `holder[key]`, for a reader: empty when `holder` is not
+    a mapping or holds another type there."""
+    value = holder.get(key) if isinstance(holder, dict) else None
+    return value if isinstance(value, dict) else {}
+
+
 def section(doc: dict[str, Any], key: str, *, create: bool = False, kind: type = dict) -> Any:
     """A top-level section. A reader gets None when the section is absent or
     is not a `kind`; with `create` it is created empty when absent, and the
@@ -254,7 +274,7 @@ def resolve_role_product(
 ) -> Optional[tuple[dict[str, Any], dict[str, Any]]]:
     """The `(vendor, product)` a bound role of `product` names, when the
     selector names a product."""
-    selector = entity_roles(product).get(role)
+    selector = entity_roles(product).get(role) if isinstance(role, str) else None
     if not isinstance(selector, dict) or not selector.get("product_id"):
         return None
     return find_product(doc, selector["product_id"], selector.get("agent_id"))
@@ -374,6 +394,109 @@ def require_demand(profile: dict[str, Any], demand_id: str) -> dict[str, Any]:
         raise not_found("settlement demand", demand_id,
                         pipeline_profile_id=profile.get("pipeline_profile_id"))
     return found[1]
+
+
+# ------------------------------------------------------------ ids a trigger names
+#
+# A trigger names a fee, a settlement demand or an intent by id alone, and the
+# loader reads the ids of every profile as one pool: intent ids, outgoing
+# intent ids, fee ids and settlement demand ids. One id with two readings
+# makes every trigger on it ambiguous, so no operation writes one. The rule
+# has one home: the operations that add a contract or an intent and the
+# renames all ask `require_unused_trigger_id`.
+
+#: What `require_unused_trigger_id` calls the two kinds of contract.
+CONTRACT_KINDS = ("fee", "settlement demand")
+
+
+def contract_kind_of(profile: dict[str, Any], entity_id: Any) -> Optional[str]:
+    """`fee` or `settlement demand` when a contract of the profile has that
+    id, else None. Ids are compared, never hashed: a draft may hold any value
+    where an id belongs."""
+    if any(fee.get("fee_id") == entity_id for _seq, fee in iter_fees(profile)):
+        return "fee"
+    if any(demand.get("settlement_demand_id") == entity_id for _seq, demand in iter_demands(profile)):
+        return "settlement demand"
+    return None
+
+
+def contract_id_holder(profile: dict[str, Any], entity_id: Any) -> Optional[str]:
+    """What holds an id among the contract ids of a profile: a `fee`, a
+    `settlement demand`, or the `penalty_fee_id` of a non-payment step. The
+    loader keeps the three distinct within a profile."""
+    kind = contract_kind_of(profile, entity_id)
+    if kind is not None:
+        return kind
+    contracts = [fee for _seq, fee in iter_fees(profile)] + [x for _seq, x in iter_demands(profile)]
+    if any(step.get("penalty_fee_id") == entity_id
+           for contract in contracts for step in rows(contract, "non_payment_sequence")):
+        return "penalty_fee_id"
+    return None
+
+
+def intent_id_holder(doc: dict[str, Any], entity_id: Any) -> Optional[tuple[str, Any]]:
+    """Where an id is known as an intent: `(field, pipeline_profile_id)` of the
+    first profile that declares it as an `intent_id`, else of the first whose
+    destination relabels into it as an `outgoing_intent_id`."""
+    intents = [(profile, intent) for profile in profiles(doc) if isinstance(profile, dict)
+               for intent in rows(profile, "transaction_intents")]
+    for profile, intent in intents:
+        if intent.get("intent_id") == entity_id:
+            return "intent_id", profile.get("pipeline_profile_id")
+    for profile, intent in intents:
+        if any(leg.get("outgoing_intent_id") == entity_id for leg in rows(intent, "destinations")):
+            return "outgoing_intent_id", profile.get("pipeline_profile_id")
+    return None
+
+
+def require_unused_trigger_id(doc: dict[str, Any], profile: dict[str, Any], kind: str, entity_id: Any) -> None:
+    """Refuse (`id_in_use`) an id a trigger would read two ways.
+
+    `kind` says what takes the id in `profile`: a `fee` or a `settlement
+    demand` (`CONTRACT_KINDS`), or an `intent` / `outgoing intent`.
+
+    - A new contract id is not a fee id, a settlement demand id or a
+      `penalty_fee_id` of its own profile, and not an `intent_id` or an
+      `outgoing_intent_id` of any profile.
+    - A new intent id or outgoing intent id is not a fee id, a settlement
+      demand id or a `penalty_fee_id` of any profile. Another intent of the
+      same id is not a collision: intents meet across profiles by id.
+
+    The refusal is the same whichever operation asks. Its details: `kind`,
+    `id`, `pipeline_profile_id` (the profile written into), `used_by` (what
+    holds the id) and, when the holder is in the trigger pool of every
+    profile rather than a contract of the same profile, `used_in_profile`.
+    """
+    profile_id = profile.get("pipeline_profile_id")
+    is_contract = kind in CONTRACT_KINDS
+
+    def refuse(used_by: str, holder_profile_id: Any, *, cross: bool) -> OperationError:
+        article = "an" if used_by[:1] in "aeio" else "a"
+        details: dict[str, Any] = {
+            "kind": kind, "id": entity_id, "pipeline_profile_id": profile_id, "used_by": used_by}
+        if cross:
+            details["used_in_profile"] = holder_profile_id
+        if used_by == "penalty_fee_id" and is_contract:
+            details["codes"] = ["E_NON_PAYMENT_PENALTY_ID_INVALID"]
+        return OperationError(
+            "id_in_use",
+            f"{kind} id '{entity_id}' is already {article} {used_by} of profile '{holder_profile_id}'"
+            + ("; a trigger names a fee, a settlement demand or an intent by id alone, so one id "
+               "is not both" if cross else ""),
+            details=details)
+
+    if is_contract:
+        held_by = contract_id_holder(profile, entity_id)
+        if held_by is not None:
+            raise refuse(held_by, profile_id, cross=False)
+        intent = intent_id_holder(doc, entity_id)
+        if intent is not None:
+            raise refuse(intent[0], intent[1], cross=True)
+        return
+    for other in profiles(doc):
+        held_by = contract_id_holder(other, entity_id) if isinstance(other, dict) else None
+        if held_by is not None:
+            raise refuse(held_by, other.get("pipeline_profile_id"), cross=True)
 
 
 # ---------------------------------------------------------------------- money

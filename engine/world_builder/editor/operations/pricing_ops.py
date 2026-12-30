@@ -477,13 +477,6 @@ _STEP = {
 }
 
 
-def _taken_contract_ids(profile: dict[str, Any]) -> set[str]:
-    taken = {str(f.get("fee_id")) for _, f in d.iter_fees(profile) if f.get("fee_id")}
-    taken |= {str(x.get("settlement_demand_id")) for _, x in d.iter_demands(profile)
-              if x.get("settlement_demand_id")}
-    return taken
-
-
 def _sequence_summary(sequence: Any) -> Optional[list[dict[str, Any]]]:
     if not isinstance(sequence, list):
         return None
@@ -533,12 +526,11 @@ def set_non_payment_sequence(ctx: OpContext, args: dict[str, Any]) -> None:
         _note(ctx, op, kind, entity_id, args,
               {"non_payment_sequence": before}, {"non_payment_sequence": None})
         return
-    taken = _taken_contract_ids(profile)
     # A misnamed step field never reaches here: the step schema is closed
     # (`additionalProperties: False`), so the registry refuses it.
     for index, step in enumerate(steps):
         penalty_fee_id = step.get("penalty_fee_id")
-        if penalty_fee_id is not None and penalty_fee_id in taken:
+        if penalty_fee_id is not None and d.contract_kind_of(profile, penalty_fee_id) is not None:
             raise OperationError(
                 "id_in_use",
                 f"{op}: steps[{index}].penalty_fee_id '{penalty_fee_id}' is already a fee or "

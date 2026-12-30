@@ -11,7 +11,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import App, { renamedNodeId } from "../App";
+import App, { nodeIdBeforeRename, renamedNodeId } from "../App";
 import type { PreviewBody, RefusalBody, SessionState } from "../lib/editorTypes";
 import { layoutGraph } from "../lib/layout";
 import type { AnalyzeEdge, AnalyzeNode, Diagnostic, EdgeKind, NodeKind } from "../lib/types";
@@ -45,6 +45,24 @@ vi.mock("@xyflow/react", async (importOriginal) => {
         };
       }
       return flow;
+    },
+  };
+});
+
+// The asynchronous layout pass is counted, and capped: a page that asks for
+// it in a loop is stopped by the cap, so such a test fails and does not hang.
+// The pass itself is the real one (in jsdom it resolves at once with the
+// synchronous layout). The page asks for it only where the test says the
+// runtime is not a test runner (`liveLayoutPass`).
+const layoutPass = vi.hoisted(() => ({ calls: 0, cap: 400 }));
+vi.mock("../lib/layout", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../lib/layout")>();
+  return {
+    ...actual,
+    elkLayoutGraph: (...args: Parameters<typeof actual.elkLayoutGraph>) => {
+      layoutPass.calls += 1;
+      if (layoutPass.calls > layoutPass.cap) return new Promise<never>(() => {});
+      return actual.elkLayoutGraph(...args);
     },
   };
 });
@@ -456,7 +474,7 @@ describe("graph nodes stack when an id comes back", () => {
     expect(nodePositions()).toEqual(opened);
   });
 
-  it("a node dropped on another stays where it was dropped; the node it covers steps aside, once", async () => {
+  it("a node dropped on another stays where it was dropped, and the node it covers does not move", async () => {
     replayService([BANK_GRAPH]);
     const user = userEvent.setup();
     render(<App />);
@@ -471,17 +489,17 @@ describe("graph nodes stack when an id comes back", () => {
     const dropped = { x: onto.x + 30, y: onto.y - 20 };
     dragNode("vendor:bank_v", dropped.x - from.x, dropped.y - from.y);
     await waitFor(() => expect(nodePositions()["vendor:bank_v"]).toEqual(dropped));
-    const shown = nodePositions();
-    expect(overlappingPairs(shown)).toEqual([]);
-    expect(shown["product:bank_v/bank_p"]).not.toEqual(onto);
-    expect(shown["pipeline_profile:bank_profile"]).toEqual(before["pipeline_profile:bank_profile"]);
+    // The overlap is the author's own: no other node moved for it.
+    expect(nodePositions()).toEqual({ ...before, "vendor:bank_v": dropped });
+    const covering = overlappingPairs(nodePositions());
+    expect(covering).toHaveLength(1);
+    expect([...covering[0]].sort()).toEqual(["product:bank_v/bank_p", "vendor:bank_v"]);
 
-    // The dragged node is taken away again: the other node does not jump back.
+    // The dragged node is taken away again: nothing else moved meanwhile.
     dragNode("vendor:bank_v", 0, -400);
-    await waitFor(() =>
-      expect(nodePositions()["vendor:bank_v"]).toEqual({ x: dropped.x, y: dropped.y - 400 }),
-    );
-    expect(nodePositions()["product:bank_v/bank_p"]).toEqual(shown["product:bank_v/bank_p"]);
+    const away = { x: dropped.x, y: dropped.y - 400 };
+    await waitFor(() => expect(nodePositions()["vendor:bank_v"]).toEqual(away));
+    expect(nodePositions()).toEqual({ ...before, "vendor:bank_v": away });
     expect(overlappingPairs(nodePositions())).toEqual([]);
   });
 });
@@ -864,6 +882,140 @@ describe("stale-selection-after-delete-or-rename", () => {
     expect(inspectCalls(svc.calls.slice(asked))).toEqual([]);
   });
 
+  describe("an undo or a redo of a rename", () => {
+    const renameGraph = (state: SessionState): SessionState => {
+      const graph = state.analysis.graph;
+      for (const n of graph.nodes) if (n.id === OLD) n.id = NEW;
+      for (const e of graph.edges) {
+        if (e.source === OLD) e.source = NEW;
+        if (e.target === OLD) e.target = NEW;
+      }
+      return state;
+    };
+    const RENAME = previewBody({
+      graph_diff: {
+        nodes_added: [NEW],
+        nodes_removed: [OLD],
+        nodes_changed: [],
+        edges_added: [],
+        edges_removed: [],
+      },
+      removed: [],
+      rebound: [
+        {
+          path: "world.pops[pop_main].product_links[vendor_alpha/prod_prepaid_alpha]",
+          from: "vendor_alpha/prod_prepaid_alpha",
+          to: "vendor_alpha/prod_alpha_renamed",
+          operation: "rename_product",
+        },
+      ],
+    });
+
+    /** The rename is confirmed at revision 1. An undo answers the next
+     *  revision with the old id again, a redo the next with the new one, as
+     *  the service counts them. `elsewhere.state`, once set, is what a refresh
+     *  answers: the draft as another party left it. */
+    function renameService(elsewhere: { state: SessionState | null } = { state: null }) {
+      let revision = 0;
+      const next = (renamed: boolean, extra: Partial<SessionState>) => {
+        const state = captured.openValid().body;
+        revision = (elsewhere.state?.revision ?? revision) + 1;
+        return { ...(renamed ? renameGraph(state) : state), revision, dirty: true, ...extra };
+      };
+      return openValidWorld({
+        preview: () => ok(RENAME),
+        extra: (call) => {
+          const path = call.path.split("?")[0];
+          const to = (end: string) => call.method === "POST" && path.endsWith(end);
+          if (to("/apply")) {
+            return ok(next(true, { undo_depth: 1, applied_preview_id: PREVIEW_ID }));
+          }
+          if (to("/undo")) return ok(next(false, { undo_depth: 0, redo_depth: 1 }));
+          if (to("/redo")) return ok(next(true, { undo_depth: 1, redo_depth: 0 }));
+          if (elsewhere.state && call.method === "GET" && /^\/session\/[^/]+$/.test(path)) {
+            return ok(elsewhere.state);
+          }
+          return undefined;
+        },
+      });
+    }
+
+    const selected = () => screen.getByTestId("graph-selection-actions").getAttribute("data-node-id");
+
+    async function confirmTheRename(user: User, calls: RecordedCall[]) {
+      await editMode(user);
+      selectNode(OLD);
+      await waitFor(() => expect(inspectCalls(calls)).toContain(OLD));
+      await confirmABatch(user);
+      await waitFor(() => expect(selected()).toBe(NEW));
+    }
+
+    it("the selection follows the node back to its old id, and forward again", async () => {
+      const { service: svc, user } = await renameService();
+      await confirmTheRename(user, svc.calls);
+
+      let asked = svc.calls.length;
+      await user.click(screen.getByTestId("btn-undo"));
+      await waitFor(() => expect(graphNodeIds()).toContain(OLD));
+      expect(graphNodeIds()).not.toContain(NEW);
+      await waitFor(() => expect(selected()).toBe(OLD));
+      expect(document.querySelector(`.react-flow__node[data-id="${OLD}"]`)).toHaveClass(
+        "wb-node-focused",
+      );
+      // The pane is about the node under its old id; the id that is gone is
+      // not asked for.
+      await waitFor(() => expect(inspectCalls(svc.calls.slice(asked))).toContain(OLD));
+      expect(inspectCalls(svc.calls.slice(asked))).not.toContain(NEW);
+
+      asked = svc.calls.length;
+      await user.click(screen.getByTestId("btn-redo"));
+      await waitFor(() => expect(graphNodeIds()).toContain(NEW));
+      await waitFor(() => expect(selected()).toBe(NEW));
+      await waitFor(() => expect(inspectCalls(svc.calls.slice(asked))).toContain(NEW));
+      expect(inspectCalls(svc.calls.slice(asked))).not.toContain(OLD);
+
+      // And back once more: the page still knows what the undo takes back.
+      await user.click(screen.getByTestId("btn-undo"));
+      await waitFor(() => expect(selected()).toBe(OLD));
+    });
+
+    it("a selection of another node is left alone", async () => {
+      const { service: svc, user } = await renameService();
+      await confirmTheRename(user, svc.calls);
+      selectNode("vendor:vendor_alpha");
+      await waitFor(() => expect(selected()).toBe("vendor:vendor_alpha"));
+      await user.click(screen.getByTestId("btn-undo"));
+      await waitFor(() => expect(graphNodeIds()).toContain(OLD));
+      await waitFor(() => expect(screen.getByTestId("session-revision")).toHaveTextContent("rev 2"));
+      await waitFor(() => expect(screen.getByTestId("btn-redo")).toBeEnabled());
+      expect(selected()).toBe("vendor:vendor_alpha");
+    });
+
+    it("an undo of a batch the page does not know is not guessed at: the selection is cleared", async () => {
+      // Another party changed the draft after the rename: the page reads
+      // revision 7, and the undo that follows takes back a batch the page
+      // never saw (here it happens to bring the old id back).
+      const elsewhere: { state: SessionState | null } = { state: null };
+      const { service: svc, user } = await renameService(elsewhere);
+      await confirmTheRename(user, svc.calls);
+      elsewhere.state = {
+        ...renameGraph(captured.openValid().body),
+        revision: 7,
+        dirty: true,
+        undo_depth: 2,
+      };
+      await user.click(screen.getByTestId("btn-refresh-session"));
+      await waitFor(() => expect(screen.getByTestId("session-revision")).toHaveTextContent("rev 7"));
+      expect(selected()).toBe(NEW);
+
+      const asked = svc.calls.length;
+      await user.click(screen.getByTestId("btn-undo"));
+      await waitFor(() => expect(graphNodeIds()).toContain(OLD));
+      await waitFor(() => expect(screen.queryByTestId("graph-selection-actions")).toBeNull());
+      expect(inspectCalls(svc.calls.slice(asked))).toEqual([]);
+    });
+  });
+
   describe("renamedNodeId", () => {
     const diff = (removed: string[], added: string[]) => ({
       nodes_added: added,
@@ -911,6 +1063,46 @@ describe("stale-selection-after-delete-or-rename", () => {
       expect(renamedNodeId("pop:a", deleted, new Set(["pop:b"]))).toBeNull();
       const other = { graph_diff: diff(["pop:x"], ["pop:y"]), removed: [], rebound: [] };
       expect(renamedNodeId("pop:a", other, new Set(["pop:y"]))).toBeNull();
+    });
+
+    describe("nodeIdBeforeRename: the same batch, taken back", () => {
+      it("is the inverse of renamedNodeId for every node a rename moved", () => {
+        const applied = {
+          graph_diff: diff(
+            ["vendor:v_old", "product:v_old/p1", "product:v_old/p2"],
+            ["vendor:v_new", "product:v_new/p1", "product:v_new/p2"],
+          ),
+          removed: [],
+          rebound: [rebound("v_old", "v_new")],
+        };
+        const after = new Set(applied.graph_diff.nodes_added);
+        const before = new Set(applied.graph_diff.nodes_removed);
+        for (const old of before) {
+          const renamed = renamedNodeId(old, applied, after)!;
+          expect(nodeIdBeforeRename(renamed, applied, before)).toBe(old);
+        }
+        const unreferenced = { graph_diff: diff(["pop:a"], ["pop:b"]), removed: [], rebound: [] };
+        expect(nodeIdBeforeRename("pop:b", unreferenced, new Set(["pop:a"]))).toBe("pop:a");
+      });
+
+      it("does not follow a node the batch did not add, a delete, or an old id that is not back", () => {
+        const applied = {
+          graph_diff: diff([OLD], [NEW]),
+          removed: [],
+          rebound: [rebound("vendor_alpha/prod_prepaid_alpha", "vendor_alpha/prod_alpha_renamed")],
+        };
+        expect(nodeIdBeforeRename("pop:pop_main", applied, new Set([OLD]))).toBeNull();
+        expect(nodeIdBeforeRename(NEW, applied, new Set(["pop:pop_main"]))).toBeNull();
+        const replaced = {
+          graph_diff: diff(["pop:a"], ["pop:b"]),
+          removed: [{ kind: "pop", id: "a", path: "world.pops[a]", why: "deleted" }],
+          rebound: [],
+        };
+        expect(nodeIdBeforeRename("pop:b", replaced, new Set(["pop:a"]))).toBeNull();
+        // Two nodes of the kind added and nothing rebound: which one is not said.
+        const two = { graph_diff: diff(["pop:a"], ["pop:b", "pop:c"]), removed: [], rebound: [] };
+        expect(nodeIdBeforeRename("pop:b", two, new Set(["pop:a"]))).toBeNull();
+      });
     });
   });
 });
@@ -1279,5 +1471,242 @@ describe("batch tray", () => {
     await screen.findByTestId("session-status");
     await editMode(user);
     expect(screen.queryByTestId("batch-tray")).toBeNull();
+  });
+});
+
+// --------------------------------------------------------------------------
+describe("page-hangs-after-a-closed-session (layout loop with no document)", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  /** As in a browser: the page runs the asynchronous layout pass. */
+  function liveLayoutPass() {
+    vi.stubEnv("VITEST", "");
+    vi.stubEnv("NODE_ENV", "development");
+    layoutPass.calls = 0;
+  }
+
+  const pause = (ms: number) => new Promise((done) => setTimeout(done, ms));
+
+  /** The layout passes the page asks for while nothing happens for `ms`. A
+   *  loop that ran into the cap in the meantime is a failure of its own. */
+  async function passesWhileIdle(ms = 150) {
+    await pause(ms);
+    const before = layoutPass.calls;
+    await pause(ms);
+    expect(layoutPass.calls).toBeLessThan(layoutPass.cap);
+    return layoutPass.calls - before;
+  }
+
+  /** The valid world with one pipeline profile, open as the session. */
+  function worldWithAPipeline(): SessionState {
+    const opened = captured.openValid().body;
+    return {
+      ...opened,
+      analysis: {
+        ...opened.analysis,
+        pipeline_views: [
+          {
+            profile_id: "profile_x",
+            label: "profile_x",
+            nodes: [{ id: "pv:profile_x:intent:Spend", kind: "pv_intent", label: "Spend", attrs: {} }],
+            edges: [],
+            summary: {},
+          },
+        ],
+        pipeline_aggregate: opened.analysis.pipeline_aggregate
+          ? { ...opened.analysis.pipeline_aggregate, profiles: ["profile_x"] }
+          : null,
+      },
+    };
+  }
+
+  it("with no document the page lays nothing out again while it is idle", async () => {
+    liveLayoutPass();
+    await start();
+    expect(await passesWhileIdle()).toBe(0);
+    expect(layoutPass.calls).toBeLessThan(layoutPass.cap);
+  });
+
+  it("Pipeline view, close the session, type in the YAML pane: no layout loop", async () => {
+    liveLayoutPass();
+    const state = worldWithAPipeline();
+    const { user } = await start({
+      current: state,
+      extra: (call) => {
+        const path = call.path.split("?")[0];
+        if (call.method === "GET" && /^\/session\/[^/]+$/.test(path)) return ok(state);
+        if (call.method === "GET" && /^\/session\/[^/]+\/operations$/.test(path)) {
+          return captured.catalog();
+        }
+        if (call.method === "POST" && /^\/session\/[^/]+\/close$/.test(path)) {
+          return ok({ ok: true, session_id: state.session_id, closed: true, saved: null });
+        }
+        return undefined;
+      },
+    });
+    await screen.findByTestId("session-status");
+    await waitFor(() => expect(graphNodeIds()).toContain("pop:pop_main"));
+    await user.click(screen.getByTestId("btn-view-pipeline"));
+    await waitFor(() => expect(graphNodeIds()).toEqual(["pv_super:profile_x"]));
+    // An open document is laid out once per change, not in a loop.
+    expect(await passesWhileIdle()).toBe(0);
+
+    await user.click(screen.getByTestId("btn-close-session"));
+    await screen.findByTestId("session-none");
+    // The closed session left the Pipeline view open on no document.
+    expect(screen.getByTestId("wb-app")).toHaveAttribute("data-view-mode", "pipeline");
+    expect(graphNodeIds()).toEqual([]);
+    expect(await passesWhileIdle()).toBe(0);
+
+    // One character in the YAML pane changes no graph: nothing is laid out.
+    const before = layoutPass.calls;
+    await user.type(screen.getByTestId("yaml-input"), "x");
+    await pause(150);
+    expect(layoutPass.calls - before).toBe(0);
+    expect(layoutPass.calls).toBeLessThan(layoutPass.cap);
+    expect((screen.getByTestId("yaml-input") as HTMLTextAreaElement).value).toMatch(/x$/);
+  });
+
+  it("the viewer path: Analyze, Pipeline view, then an edit of the text lays nothing out", async () => {
+    liveLayoutPass();
+    const state = worldWithAPipeline();
+    const { user } = await start({
+      extra: (call) =>
+        call.method === "POST" && call.path === "/analyze" ? ok(state.analysis) : undefined,
+    });
+    fireEvent.change(screen.getByTestId("yaml-input"), {
+      target: { value: "config_version: v0\n" },
+    });
+    await user.click(screen.getByTestId("btn-analyze"));
+    await waitFor(() => expect(graphNodeIds()).toContain("pop:pop_main"));
+    await user.click(screen.getByTestId("btn-view-pipeline"));
+    await waitFor(() => expect(graphNodeIds()).toEqual(["pv_super:profile_x"]));
+    expect(await passesWhileIdle()).toBe(0);
+
+    const before = layoutPass.calls;
+    await user.type(screen.getByTestId("yaml-input"), "x");
+    await pause(150);
+    expect(layoutPass.calls - before).toBe(0);
+    expect(graphNodeIds()).toEqual(["pv_super:profile_x"]);
+  });
+});
+
+// --------------------------------------------------------------------------
+describe("the view is fitted when the whole graph is replaced", () => {
+  /** Longer than the later of the two timers a fit waits for. */
+  const settle = () => new Promise((done) => setTimeout(done, 800));
+
+  const stage = (profile: string, name: string): AnalyzeNode => ({
+    id: `pv:${profile}:intent:${name}`,
+    kind: "pv_intent",
+    label: name,
+    attrs: {},
+  });
+
+  /** The valid world with two pipeline profiles of two stage nodes each. */
+  function worldWithTwoProfiles(): SessionState {
+    const opened = captured.openValid().body;
+    const profiles = ["profile_x", "profile_y"];
+    return {
+      ...opened,
+      analysis: {
+        ...opened.analysis,
+        pipeline_views: profiles.map((profile_id) => ({
+          profile_id,
+          label: profile_id,
+          nodes: [stage(profile_id, "Spend"), stage(profile_id, "Return")],
+          edges: [],
+          summary: {},
+        })),
+        pipeline_aggregate: { nodes: [], edges: [], summary: {}, profiles },
+      },
+    };
+  }
+
+  function sessionService(state: SessionState) {
+    return start({
+      current: state,
+      extra: (call) => {
+        const path = call.path.split("?")[0];
+        if (call.method === "GET" && /^\/session\/[^/]+$/.test(path)) return ok(state);
+        if (call.method === "GET" && /^\/session\/[^/]+\/operations$/.test(path)) {
+          return captured.catalog();
+        }
+        if (call.method === "POST" && /^\/session\/[^/]+\/close$/.test(path)) {
+          return ok({ ok: true, session_id: state.session_id, closed: true, saved: null });
+        }
+        // Every answer of the service is a report of its own.
+        if (call.method === "POST" && path === "/analyze") {
+          return ok(JSON.parse(JSON.stringify(state.analysis)));
+        }
+        return undefined;
+      },
+    });
+  }
+
+  it("Analyze with no session open fits the view, also right after a session was closed", async () => {
+    const state = worldWithTwoProfiles();
+    const { user } = await sessionService(state);
+    await screen.findByTestId("session-status");
+    await waitFor(() => expect(graphNodeIds()).toContain("pop:pop_main"));
+    await settle();
+
+    await user.click(screen.getByTestId("btn-close-session"));
+    await screen.findByTestId("session-none");
+    await waitFor(() => expect(graphNodeIds()).toEqual([]));
+    await settle();
+    const closed = canvas.fits;
+
+    // The closed draft's text is still in the pane: the viewer analyzes it.
+    await user.click(screen.getByTestId("btn-analyze"));
+    await waitFor(() => expect(graphNodeIds()).toContain("pop:pop_main"));
+    await settle();
+    // Once the nodes are drawn, and once more after it.
+    expect(canvas.fits - closed).toBe(2);
+
+    // Every later analysis of the viewer is a new graph too.
+    const first = canvas.fits;
+    await user.click(screen.getByTestId("btn-analyze"));
+    await settle();
+    expect(canvas.fits - first).toBe(2);
+  });
+
+  it("Analyze while a session is open changes nothing of the session's view", async () => {
+    const state = worldWithTwoProfiles();
+    const { service, user } = await sessionService(state);
+    await screen.findByTestId("session-status");
+    await waitFor(() => expect(graphNodeIds()).toContain("pop:pop_main"));
+    await settle();
+    const before = canvas.fits;
+    await user.click(screen.getByTestId("btn-analyze"));
+    await waitFor(() => expect(service.callsTo("POST", "/analyze")).toHaveLength(1));
+    await settle();
+    expect(canvas.fits).toBe(before);
+  });
+
+  it("Expand all and Collapse all fit the aggregate Pipeline view", async () => {
+    const state = worldWithTwoProfiles();
+    const { user } = await sessionService(state);
+    await screen.findByTestId("session-status");
+    await waitFor(() => expect(graphNodeIds()).toContain("pop:pop_main"));
+    await user.click(screen.getByTestId("btn-view-pipeline"));
+    await waitFor(() =>
+      expect(graphNodeIds()).toEqual(["pv_super:profile_x", "pv_super:profile_y"]),
+    );
+    await settle();
+
+    const collapsed = canvas.fits;
+    await user.click(screen.getByTestId("btn-expand-all"));
+    await waitFor(() => expect(graphNodeIds()).toHaveLength(4));
+    await settle();
+    expect(canvas.fits - collapsed).toBe(2);
+
+    const expanded = canvas.fits;
+    await user.click(screen.getByTestId("btn-collapse-all"));
+    await waitFor(() => expect(graphNodeIds()).toHaveLength(2));
+    await settle();
+    expect(canvas.fits - expanded).toBe(2);
   });
 });

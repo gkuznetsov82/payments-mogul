@@ -17,7 +17,12 @@
 //   mode             "inspect" | "edit". Inspect is read-only: no input, no
 //                    action. In Edit a field with `edit: {op, arg, args}` is
 //                    an input; a field with `edit: null` stays read-only.
-//   nodeId           the selected analysis node id, or null
+//   nodeId           the selected analysis node id, or null. A pipeline
+//                    supernode (a collapsed profile of the aggregate Pipeline
+//                    view) is a node the page makes, and the service does not
+//                    know its id: the pane asks for the pipeline profile it
+//                    stands for, and asks for nothing when the topology graph
+//                    does not hold exactly one such profile (`inspectedNodeId`).
 //   onPreview        (operations) => void. "Preview changes" builds the batch:
 //                    the changed fields grouped by (edit.op, edit.args), one
 //                    operation per group carrying every changed argument. The
@@ -58,6 +63,7 @@ import type {
 import { isApiRefusal } from "../lib/editorApi";
 import { useFieldFocus } from "../lib/fieldFocus";
 import { fetchInspect, selectionKey, type InspectSelection } from "../lib/inspectApi";
+import { isSuperNodeId, profileIdFromAnyId } from "../lib/supernodes";
 import type { AnalysisReport, AnalyzeNode } from "../lib/types";
 import type { DetailsTarget } from "./DetailsPane";
 import {
@@ -253,6 +259,27 @@ function findAnalysisNode(analysis: AnalysisReport | undefined, nodeId: string):
   return null;
 }
 
+/**
+ * The node the service is asked about for a selected node, or null when it
+ * has none. Every node of the analysis is asked for by its own id. A pipeline
+ * supernode is not a node of the analysis (lib/supernodes.ts makes one per
+ * collapsed profile): it stands for the pipeline profile node of the topology
+ * graph that carries its profile id, when there is exactly one.
+ */
+export function inspectedNodeId(
+  nodeId: string,
+  analysis: AnalysisReport | undefined,
+): string | null {
+  if (!isSuperNodeId(nodeId)) return nodeId;
+  const profileId = profileIdFromAnyId(nodeId);
+  if (profileId === null) return null;
+  const profiles = (analysis?.graph?.nodes ?? []).filter(
+    (node) =>
+      node.kind === "pipeline_profile" && node.id.slice(node.id.indexOf(":") + 1) === profileId,
+  );
+  return profiles.length === 1 ? profiles[0].id : null;
+}
+
 function attrField(key: string, value: unknown): InspectField {
   return {
     key,
@@ -354,13 +381,16 @@ export function EntityPanel({
   const edgeSource = edge?.source ?? null;
   const edgeTarget = edge?.target ?? null;
   const edgeKind = edge?.kind ?? null;
+  // The node the service knows the selected node by; null for a selected node
+  // the service cannot inspect, which is then not asked for.
+  const inspectId = nodeId ? inspectedNodeId(nodeId, session?.analysis) : null;
   const selection = useMemo<InspectSelection | null>(() => {
-    if (nodeId) return { type: "node", nodeId };
+    if (nodeId) return inspectId ? { type: "node", nodeId: inspectId } : null;
     if (edgeSource !== null && edgeTarget !== null && edgeKind !== null) {
       return { type: "edge", source: edgeSource, target: edgeTarget, kind: edgeKind };
     }
     return null;
-  }, [nodeId, edgeSource, edgeTarget, edgeKind]);
+  }, [nodeId, inspectId, edgeSource, edgeTarget, edgeKind]);
   const key = selectionKey(selection);
 
   const [load, setLoad] = useState<LoadState>(NOTHING);

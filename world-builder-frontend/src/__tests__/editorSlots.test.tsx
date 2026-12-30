@@ -22,8 +22,9 @@ import { captured } from "./editorHarness";
  *  fixtures/editorPayloads.json lists no kit (`kits` is empty there), and
  *  these tests read only the shape of an entry. The name, `shape` and
  *  `authors` are those of the service's `kit_bank_pop`; the summary, the
- *  arguments and the validation codes are cut down. The kits the service
- *  registers are captured in fixtures/kitCatalog.json (KitMenu.test.tsx). */
+ *  arguments, `required_companions` (empty here) and the validation codes
+ *  are cut down. The kits the service registers are captured in
+ *  fixtures/kitCatalog.json (KitMenu.test.tsx). */
 const KIT_ENTRY: CatalogEntry = {
   name: "kit_bank_pop",
   group: "kits",

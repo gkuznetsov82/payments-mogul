@@ -69,9 +69,24 @@ def _non_finite(value: float) -> str:
     return "Infinity" if value > 0 else "-Infinity"
 
 
+def _safe_int(value: int) -> Any:
+    """An integer as JSON carries it. One too long to be written as digits
+    (Python refuses the conversion) becomes the text the editor shows for it."""
+    if value.bit_length() <= 2000:
+        return value
+    try:
+        str(value)
+    except ValueError:
+        from ..editor.inspect import int_text
+        return int_text(value)
+    return value
+
+
 def _safe_key(key: Any) -> Any:
-    if key is None or isinstance(key, (str, bool, int)):
+    if key is None or isinstance(key, (str, bool)):
         return key
+    if isinstance(key, int):
+        return _safe_int(key)
     if isinstance(key, float):
         return key if math.isfinite(key) else _non_finite(key)
     return json_safe(key) if isinstance(key, (bytes, bytearray, memoryview)) else str(key)
@@ -82,8 +97,10 @@ def json_safe(value: Any) -> Any:
     `.nan` / `.inf`, a JSON number that overflowed) becomes the string `NaN`,
     `Infinity` or `-Infinity`; bytes become text; anything else JSON has no
     form for (a date of a parsed YAML) becomes its `str`."""
-    if value is None or isinstance(value, (str, bool, int)):
+    if value is None or isinstance(value, (str, bool)):
         return value
+    if isinstance(value, int):
+        return _safe_int(value)
     if isinstance(value, float):
         return value if math.isfinite(value) else _non_finite(value)
     if isinstance(value, dict):
@@ -91,7 +108,7 @@ def json_safe(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return [json_safe(v) for v in value]
     if isinstance(value, (set, frozenset)):
-        return sorted((json_safe(v) for v in value), key=repr)
+        return sorted((json_safe(v) for v in value), key=repr)  # members are safe by now
     if isinstance(value, (bytes, bytearray, memoryview)):
         return bytes(value).decode("utf-8", "backslashreplace")
     return str(value)

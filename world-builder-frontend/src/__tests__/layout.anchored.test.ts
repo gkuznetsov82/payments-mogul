@@ -439,17 +439,15 @@ describe("placeAmongAnchored: kept positions that collide", () => {
     expect(placeAmongAnchored(nodes, [], computed, { hintPositions: hints })).toEqual(hints);
   });
 
-  it("a node the author dragged keeps its place; the kept position it covers is given up", () => {
+  it("a node the author dragged keeps its place, and the kept node it covers does not move", () => {
     const pin = { x: 10, y: 10 };
+    const hints: Cache = { a: { x: 0, y: 0 }, b: { x: 400, y: 0 }, c: { x: 800, y: 0 } };
     const placed = placeAmongAnchored(nodes, [], computed, {
-      // `a` is first in node order, and still gives way to the pinned `c`.
-      hintPositions: { a: { x: 0, y: 0 }, b: { x: 400, y: 0 }, c: { x: 800, y: 0 } },
+      // `c` is dropped on `a`: an overlap the author made by hand.
+      hintPositions: hints,
       overrides: { c: pin },
     });
-    expect(placed.c).toEqual(pin);
-    expect(placed.b).toEqual({ x: 400, y: 0 });
-    expect(placed.a).not.toEqual({ x: 0, y: 0 });
-    expect(overlaps(placed)).toEqual([]);
+    expect(placed).toEqual({ a: hints.a, b: hints.b, c: pin });
   });
 
   it("a node placed anew for a collision moves with the kept node it is linked to", () => {
@@ -476,3 +474,197 @@ describe("placeAmongAnchored: kept positions that collide", () => {
     expect(overlaps(shown)).toEqual([]);
   });
 });
+
+/* Re-check finding: a drop displaces the node it lands on.
+ *
+ * Since the collision rule above, a node dropped on (or a few pixels over) a
+ * node that was not dragged made that node jump one stride sideways,
+ * sometimes out of the pane. Where the author drops a node is the author's
+ * choice: it moves no other node. The collision rule stays for the nodes the
+ * author did not drag.
+ */
+describe("placeAmongAnchored: a dragged node moves no other node", () => {
+  const computed: Cache = {
+    a: { x: 0, y: 0 },
+    b: { x: 276, y: 0 },
+    c: { x: 552, y: 0 },
+    d: { x: 828, y: 0 },
+  };
+  const nodes = ["a", "b", "c", "d"].map((id) => ({ id }));
+  const hints: Cache = {
+    a: { x: 0, y: 0 },
+    b: { x: 276, y: 0 },
+    c: { x: 552, y: 0 },
+    d: { x: 828, y: 0 },
+  };
+
+  it("a node dropped exactly on a kept node: both stay, the overlap is the author's", () => {
+    const placed = placeAmongAnchored(nodes, [], computed, {
+      hintPositions: hints,
+      overrides: { d: { ...hints.a } },
+    });
+    expect(placed).toEqual({ ...hints, d: hints.a });
+  });
+
+  it("a node dropped a few pixels over the corner of a kept node: the kept node stays", () => {
+    const corner = { x: hints.b.x + NODE_WIDTH - 15, y: hints.b.y + NODE_HEIGHT - 8 };
+    const placed = placeAmongAnchored(nodes, [], computed, {
+      hintPositions: hints,
+      overrides: { d: corner },
+    });
+    expect(placed).toEqual({ ...hints, d: corner });
+  });
+
+  it("two dragged nodes on each other stay where they were dropped", () => {
+    const spot = { x: 2000, y: 2000 };
+    const placed = placeAmongAnchored(nodes, [], computed, {
+      hintPositions: hints,
+      overrides: { a: spot, b: { x: spot.x + 5, y: spot.y + 5 } },
+    });
+    expect(placed.a).toEqual(spot);
+    expect(placed.b).toEqual({ x: spot.x + 5, y: spot.y + 5 });
+    expect(placed.c).toEqual(hints.c);
+    expect(placed.d).toEqual(hints.d);
+  });
+
+  it("a node that comes back into view does not land under a node dropped on its place", () => {
+    // `b` was hidden (a collapsed profile) when the author dropped `d` on its
+    // cached place. The previous layout drew a, c and d only.
+    const drop = { x: hints.b.x - 1, y: hints.b.y + 5 };
+    const placed = placeAmongAnchored(nodes, [], computed, {
+      hintPositions: hints,
+      overrides: { d: drop },
+      shownBefore: new Set(["a", "c", "d"]),
+    });
+    expect(placed.d).toEqual(drop);
+    expect(placed.a).toEqual(hints.a);
+    expect(placed.c).toEqual(hints.c);
+    const apart = (p: Position, q: Position) =>
+      Math.abs(p.x - q.x) >= NODE_WIDTH || Math.abs(p.y - q.y) >= NODE_HEIGHT;
+    for (const other of ["a", "c", "d"]) expect(apart(placed.b, placed[other])).toBe(true);
+  });
+
+  it("a node that stayed in view keeps its place under a dropped node", () => {
+    const drop = { x: hints.b.x - 1, y: hints.b.y + 5 };
+    const placed = placeAmongAnchored(nodes, [], computed, {
+      hintPositions: hints,
+      overrides: { d: drop },
+      shownBefore: new Set(["a", "b", "c", "d"]),
+    });
+    expect(placed).toEqual({ ...hints, d: drop });
+  });
+
+  it("the page's sequence: a drop on a kept node, layouts after it, and the node taken away again", () => {
+    const cache: Cache = {};
+    const before = layOutAndCache(REVISIONS[1], cache);
+    const pins: Cache = { [RAIL_V]: { ...before[BANK_P] } };
+    const dropped = layOutAndCache(REVISIONS[1], cache, "topology", pins);
+    expect(dropped).toEqual({ ...before, [RAIL_V]: before[BANK_P] });
+    // The same layout again, and a revision that adds nodes: nothing that was
+    // shown moves, and the new nodes land on no node, the dragged one included.
+    expect(layOutAndCache(REVISIONS[1], cache, "topology", pins)).toEqual(dropped);
+    const next = layOutAndCache(REVISIONS[2], cache, "topology", pins);
+    for (const id of Object.keys(dropped)) expect(next[id]).toEqual(dropped[id]);
+    expect(overlaps(next)).toEqual([[BANK_P, RAIL_V]]);
+    // The dragged node is taken away: the node it covered is where it was.
+    pins[RAIL_V] = { x: before[BANK_P].x, y: before[BANK_P].y - 900 };
+    const away = layOutAndCache(REVISIONS[2], cache, "topology", pins);
+    expect(away[BANK_P]).toEqual(before[BANK_P]);
+    expect(overlaps(away)).toEqual([]);
+  });
+
+  it("a new node, and a node whose id came back, land on no node: kept or dragged", () => {
+    // `c` and `d` are new; `a` is kept and `b` was dragged onto the spot the
+    // layout computes for `c`.
+    const placed = placeAmongAnchored(nodes, [], computed, {
+      hintPositions: { a: hints.a, b: hints.b },
+      overrides: { b: { ...computed.c } },
+    });
+    expect(placed.a).toEqual(hints.a);
+    expect(placed.b).toEqual(computed.c);
+    expect(overlaps(placed)).toEqual([]);
+  });
+
+  it("two kept nodes on one spot are still told apart, whatever was dragged", () => {
+    const spot = { x: 40, y: 40 };
+    const placed = placeAmongAnchored(nodes, [], computed, {
+      hintPositions: { a: spot, b: spot, c: hints.c, d: hints.d },
+      overrides: { d: { x: spot.x + 10, y: spot.y + 10 } },
+    });
+    expect(placed.a).toEqual(spot);
+    expect(placed.d).toEqual({ x: spot.x + 10, y: spot.y + 10 });
+    expect(placed.b).not.toEqual(spot);
+    // Among the nodes the author did not drag nothing is drawn on another.
+    const { d: _dragged, ...rest } = placed;
+    expect(overlaps(rest)).toEqual([]);
+    // And the node placed anew for the collision is not put on the dragged one.
+    expect(overlaps(placed).filter((pair) => pair.includes("b"))).toEqual([]);
+  });
+
+  it("random graphs, kept positions and drops: the rules hold in every one", () => {
+    // A small seeded generator, so a failure can be replayed.
+    let seed = 20261230;
+    const random = () => {
+      seed = (seed * 1664525 + 1013904223) % 4294967296;
+      return seed / 4294967296;
+    };
+    const pick = (n: number) => Math.floor(random() * n);
+    for (let round = 0; round < 400; round++) {
+      const count = 2 + pick(10);
+      const ids = Array.from({ length: count }, (_, i) => `n${i}`);
+      const graph = ids.map((id) => ({ id }));
+      const links = Array.from({ length: pick(count * 2) }, () => ({
+        source: ids[pick(count)],
+        target: ids[pick(count)],
+      }));
+      // A computed layout with no collision: a grid, in a random order.
+      const cells = ids.map((_, i) => i).sort(() => random() - 0.5);
+      const laid: Cache = Object.fromEntries(
+        ids.map((id, i) => [id, { x: (cells[i] % 4) * 276, y: Math.floor(cells[i] / 4) * 166 }]),
+      );
+      // Kept positions crowd a small area, so many of them collide.
+      const anywhere = (): Position => ({ x: pick(900) - 100, y: pick(300) - 50 });
+      const kept: Cache = {};
+      const pins: Cache = {};
+      for (const id of ids) {
+        if (random() < 0.7) kept[id] = anywhere();
+        if (random() < 0.3) pins[id] = anywhere();
+      }
+      const placed = placeAmongAnchored(graph, links, laid, {
+        hintPositions: kept,
+        overrides: pins,
+      });
+      const context = JSON.stringify({ round, laid, kept, pins, links });
+      expect(Object.keys(placed).sort(), context).toEqual([...ids].sort());
+      // 1. No override moved.
+      for (const id of Object.keys(pins)) expect(placed[id], context).toEqual(pins[id]);
+      // 2. Among the nodes the author did not drag, no node is on another.
+      const free = Object.fromEntries(Object.entries(placed).filter(([id]) => !(id in pins)));
+      expect(overlaps(free), context).toEqual([]);
+      // 3. A drop moves no other node: the same nodes keep their kept
+      //    positions as in the graph without the dragged nodes.
+      const others = graph.filter((n) => !(n.id in pins));
+      const without = placeAmongAnchored(
+        others,
+        links.filter((l) => !(l.source in pins) && !(l.target in pins)),
+        laid,
+        { hintPositions: kept },
+      );
+      for (const n of others) {
+        if (!(n.id in kept)) continue;
+        const stays = without[n.id].x === kept[n.id].x && without[n.id].y === kept[n.id].y;
+        if (stays) expect(placed[n.id], context).toEqual(kept[n.id]);
+        else expect(placed[n.id], context).not.toEqual(kept[n.id]);
+      }
+      // 4. A node placed anew lands on no node, a dragged one included.
+      for (const [a, b] of overlaps(placed)) {
+        const isNew = (id: string) => !(id in pins) && !(stayed(placed, kept, id));
+        expect(isNew(a) || isNew(b), context).toBe(false);
+      }
+    }
+  });
+});
+
+function stayed(placed: Cache, kept: Cache, id: string): boolean {
+  return id in kept && placed[id].x === kept[id].x && placed[id].y === kept[id].y;
+}

@@ -117,6 +117,12 @@ const PREVIEW_TOOL = "preview_operations";
 
 const REDACTED = "[redacted]";
 
+/** The shortest key that is masked in displayed text. The same rule as the
+ *  service's `MIN_SCRUB_KEY_LENGTH` (engine/world_builder/assistant_adapter.py):
+ *  a shorter key is a placeholder for an endpoint that needs none, and masking
+ *  it would cut ordinary words and numbers out of a message. */
+const MIN_MASKED_KEY_LENGTH = 8;
+
 function toPanelError(exc: unknown): PanelError {
   if (exc instanceof ApiRefusal) {
     const body = exc.body ?? {};
@@ -140,10 +146,11 @@ function toPanelError(exc: unknown): PanelError {
   };
 }
 
-/** `error` with every occurrence of `secret` replaced. The service never
- *  repeats a submitted value; this covers an answer that is not the service's. */
+/** `error` with every occurrence of `secret` replaced, when the key is long
+ *  enough to be one (`MIN_MASKED_KEY_LENGTH`). The service never repeats a
+ *  submitted value; this covers an answer that is not the service's. */
 function withoutSecret(error: PanelError, secret: string): PanelError {
-  if (!secret) return error;
+  if (secret.length < MIN_MASKED_KEY_LENGTH) return error;
   const clean = (text: string) => text.split(secret).join(REDACTED);
   return {
     ...error,

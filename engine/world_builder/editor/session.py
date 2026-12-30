@@ -9,6 +9,12 @@ local draft, valid or not; `export` is refused while a hard error remains.
 Validation is the loader's, through `validate_yaml_string`: the same path as
 `POST /validate`. Nothing here decides that a world is valid.
 
+`exportable` is the editor's own flag: what `export` would answer, decided
+once each time the document is set (`_export_check`). A draft the loader
+accepts and the normalizer cannot write (it holds an integer too long to be
+written as digits, say) is valid and not exportable; `export_blockers` and the
+`errors` of the refusal name the value.
+
 `SessionStore` is the one façade the REST routes, the MCP server and the
 in-app assistant call, so all three see the same sessions and the same rules.
 """
@@ -144,6 +150,127 @@ def _require_text(name: str, value: Optional[str]) -> None:
             f"{exc.start} ({around!a})")
 
 
+#: Codes of the editor's own export diagnostics. They are no validation
+#: codes: the loader accepts the draft, and it is the export that cannot be
+#: written.
+EXPORT_VALUE_UNWRITABLE = "EXPORT_VALUE_UNWRITABLE"
+EXPORT_NOT_NORMALIZED = "EXPORT_NOT_NORMALIZED"
+#: Unwritable values named in one refusal.
+MAX_EXPORT_BLOCKERS = 20
+
+
+@dataclass
+class ExportCheck:
+    """What `export` answers for one draft text: the normalized YAML, or why
+    there is none. `errors` is the list the refusal carries."""
+    normalized_yaml: Optional[str] = None
+    warnings: list[dict[str, Any]] = field(default_factory=list)
+    message: str = ""
+    errors: list[dict[str, Any]] = field(default_factory=list)
+
+    @property
+    def exportable(self) -> bool:
+        return self.normalized_yaml is not None
+
+
+def _unwritable(value: Any) -> bool:
+    """Whether the value is an integer YAML cannot write back: Python refuses
+    to turn it into digits."""
+    if isinstance(value, bool) or not isinstance(value, int) or value.bit_length() <= 2000:
+        return False
+    try:
+        str(value)
+    except ValueError:
+        return True
+    return False
+
+
+def _unwritable_values(doc: Any) -> list[dict[str, Any]]:
+    """One diagnostic per value of the draft that cannot be written as YAML,
+    with its location as an index path (`world.pops.0.pop_count`)."""
+    found: list[dict[str, Any]] = []
+
+    def note(path: str, value: int, what: str) -> None:
+        found.append(Diagnostic(
+            code=EXPORT_VALUE_UNWRITABLE,
+            message=(f"{path or 'the document'} {what} an integer of {value.bit_length()} bits, too long "
+                     "to be written as YAML digits; replace it with a number that can be written, and "
+                     "the draft can be exported"),
+            path=path or None).to_dict())
+
+    def token(key: Any) -> str:
+        try:
+            return str(key)
+        except ValueError:      # a key that holds such an integer itself
+            return "?"
+
+    pending: list[tuple[str, Any]] = [("", doc)]
+    while pending and len(found) < MAX_EXPORT_BLOCKERS:
+        path, node = pending.pop()
+        children: list[tuple[str, Any]] = []
+        if isinstance(node, dict):
+            for key, child in node.items():
+                if _unwritable(key):
+                    note(path, key, "has as a mapping key")
+                    continue
+                children.append((f"{path}.{token(key)}" if path else token(key), child))
+        elif isinstance(node, (list, tuple)):
+            children = [(f"{path}.{index}" if path else str(index), child) for index, child in enumerate(node)]
+        elif isinstance(node, (set, frozenset)):
+            for member in node:
+                if _unwritable(member):
+                    note(path, member, "has as a set member")
+        elif _unwritable(node):
+            note(path, node, "holds")
+        pending.extend(reversed(children))       # document order
+    return found
+
+
+def _export_check(yaml_text: str, validation: dict[str, Any], doc: Any = _UNPARSED,
+                  analysis: Optional[dict[str, Any]] = None) -> ExportCheck:
+    """Whether the draft text can be exported, and the normalized YAML when it
+    can. `export` and the `exportable` flag of the session both read this, so
+    one never says what the other denies.
+
+    A text with a hard error is refused with the loader's errors. A text the
+    loader accepts and the normalizer cannot write is refused with the
+    editor's own entries, which name each value that cannot be written. They
+    are no validation errors: the draft stays valid.
+    """
+    if not validation.get("valid"):
+        return ExportCheck(
+            message="the draft has hard errors; it can be edited and saved, and it cannot be "
+                    "exported until the loader accepts it",
+            errors=list(validation.get("errors") or []))
+    try:
+        report = normalize_yaml_string(yaml_text)
+    except Exception as exc:  # noqa: BLE001 - a value the loader accepts and YAML cannot write
+        _log_failure("normalization", exc)
+        if doc is _UNPARSED:
+            doc = _parse(yaml_text)
+        try:
+            blockers = _unwritable_values(doc)
+        except Exception as scan_exc:  # noqa: BLE001 - the refusal is answered whatever the draft holds
+            _log_failure("the search for what cannot be written", scan_exc)
+            blockers = []
+        if not blockers:
+            blockers = [Diagnostic(
+                code=EXPORT_NOT_NORMALIZED,
+                message=f"The loader accepts the draft and its normalized YAML could not be written "
+                        f"({type(exc).__name__}: {exc}).").to_dict()]
+        diagnostic_targets.enrich({"errors": blockers}, analysis, doc)
+        return ExportCheck(
+            message=f"the document could not be normalized ({type(exc).__name__}: {exc})",
+            errors=blockers)
+    if not report.valid or report.normalized_yaml is None or report.revalidates is False:
+        errors = [d.to_dict() for d in report.errors] or [Diagnostic(
+            code=EXPORT_NOT_NORMALIZED,
+            message="The loader accepts the draft and does not accept its normalized YAML.").to_dict()]
+        return ExportCheck(message="the normalized document does not load", errors=errors)
+    return ExportCheck(normalized_yaml=report.normalized_yaml,
+                       warnings=[d.to_dict() for d in report.warnings])
+
+
 @dataclass
 class Preview:
     preview_id: str
@@ -189,7 +316,14 @@ class EditorSession:
     #: Owned by `engine.world_builder.assistant`; it holds the user's key in
     #: process memory only and is dropped with the session.
     assistant: Any = None
+    #: What an export of the current text answers. Decided when the document
+    #: is set, not when the state is read.
+    export_check: Optional[ExportCheck] = None
     _applied_previews: list[str] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if self.export_check is None:
+            self.export_check = _export_check(self.yaml_text, self.validation, self.doc, self.analysis)
 
     # ------------------------------------------------------------------ state
 
@@ -204,6 +338,24 @@ class EditorSession:
     def valid(self) -> bool:
         return bool(self.validation.get("valid"))
 
+    @property
+    def exportable(self) -> bool:
+        """Whether `export` would answer with a document. Never true for a
+        draft with a hard error; false as well for a valid draft whose
+        normalized YAML cannot be written."""
+        return self.export_check is not None and self.export_check.exportable
+
+    @property
+    def export_blockers(self) -> list[dict[str, Any]]:
+        """What stops the export of a draft the loader accepts: the editor's
+        own entries, each naming a value that cannot be written. Empty for a
+        draft that exports, and for one with hard errors (those are in
+        `validation`)."""
+        check = self.export_check
+        if check is None or check.exportable or not self.valid:
+            return []
+        return check.errors
+
     def _set_document(self, yaml_text: str, doc: Optional[dict[str, Any]],
                       validation: Optional[dict[str, Any]] = None,
                       analysis: Optional[dict[str, Any]] = None) -> None:
@@ -213,6 +365,7 @@ class EditorSession:
             validation, analysis = _evaluate(yaml_text, doc)
         self.validation = validation
         self.analysis = analysis
+        self.export_check = _export_check(yaml_text, validation, doc, analysis)
 
     def state(self) -> dict[str, Any]:
         """`GET /session/{id}`: document, validation, analysis, undo depth, dirty flag."""
@@ -227,7 +380,8 @@ class EditorSession:
             "revision": self.revision,
             "dirty": self.dirty,
             "valid": self.valid,
-            "exportable": self.valid,
+            "exportable": self.exportable,
+            "export_blockers": self.export_blockers,
             "undo_depth": len(self.undo),
             "redo_depth": len(self.redo),
             "undo_label": self.undo[-1].get("label") if self.undo else None,
@@ -429,30 +583,16 @@ class EditorSession:
         # moment of the export. A text it cannot be asked about is refused
         # like any other text with a hard error.
         validation = _validation(self.yaml_text)
-        if not validation.get("valid"):
-            raise EditorError(
-                409, "export_refused",
-                "the draft has hard errors; it can be edited and saved, and it cannot be "
-                "exported until the loader accepts it",
-                session_id=self.session_id, errors=validation.get("errors", []))
-        try:
-            report = normalize_yaml_string(self.yaml_text)
-        except Exception as exc:  # noqa: BLE001 - a value the loader accepts and YAML cannot write
-            _log_failure("normalization", exc)
-            raise EditorError(
-                409, "export_refused",
-                f"the document could not be normalized ({type(exc).__name__}: {exc})",
-                session_id=self.session_id, errors=[])
-        if not report.valid or report.normalized_yaml is None or report.revalidates is False:
-            raise EditorError(
-                409, "export_refused", "the normalized document does not load",
-                session_id=self.session_id, errors=[d.to_dict() for d in report.errors])
+        check = _export_check(self.yaml_text, validation, self.doc, self.analysis)
+        if not check.exportable:
+            raise EditorError(409, "export_refused", check.message,
+                              session_id=self.session_id, errors=check.errors)
         return {
             "ok": True,
             "session_id": self.session_id,
             "exported": True,
-            "normalized_yaml": report.normalized_yaml,
-            "warnings": [d.to_dict() for d in report.warnings],
+            "normalized_yaml": check.normalized_yaml,
+            "warnings": check.warnings,
             "dirty": self.dirty,
         }
 
