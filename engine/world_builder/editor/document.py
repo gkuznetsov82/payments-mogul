@@ -33,6 +33,20 @@ def dump_yaml(doc: Any) -> str:
 # -------------------------------------------------------------------- generic
 
 
+def amount_text(value: Any) -> str:
+    """A money amount as a text reads it: plain digits, no exponent and no
+    float noise (`21636000`, `1000.5`). `:g` turns to an exponent from a
+    million up and keeps six digits only."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return str(value)
+    if isinstance(value, float) and value != value:  # NaN
+        return str(value)
+    if value in (float("inf"), float("-inf")):
+        return str(value)
+    text = f"{round(float(value), 6):.6f}".rstrip("0").rstrip(".")
+    return "0" if text in ("", "-0") else text
+
+
 def not_found(kind: str, entity_id: Any, **details: Any) -> OperationError:
     return OperationError("not_found", f"{kind} '{entity_id}' is not in the document",
                           details={"kind": kind, "id": entity_id, **details})

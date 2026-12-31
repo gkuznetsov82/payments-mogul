@@ -716,7 +716,7 @@ def _container_fact(ctx: OpContext, doc: dict[str, Any], product: dict[str, Any]
             payment_source=f"that cash container ('{container_ref}' of product '{product_id}')",
             runtime_resolution=(
                 "backs customer-funds claims: it must be at least the sum of "
-                f"product_links[].opening_balance on links to this instrument ({links_total:g} "
+                f"product_links[].opening_balance on links to this instrument ({d.amount_text(links_total)} "
                 "after this batch), else E_OPENING_CASH_SHORT; settled loads add to it"),
             operation=op, from_kit=kit, product_id=product_id, vendor_id=vendor_id,
             container_ref=container_ref)
@@ -732,7 +732,7 @@ def _container_fact(ctx: OpContext, doc: dict[str, Any], product: dict[str, Any]
             payment_source=f"that cash container ('{container_ref}' of product '{product_id}')",
             runtime_resolution=(
                 "backs every claim row the custodian holds: it must be at least the sum of its "
-                f"deposit_opening_balances[] ({rows_total:g} after this batch), else "
+                f"deposit_opening_balances[] ({d.amount_text(rows_total)} after this batch), else "
                 "E_CUSTODIAN_CASH_SHORT; a payment from a claim draws the claim first, then cash"),
             operation=op, from_kit=kit, product_id=product_id, vendor_id=vendor_id,
             container_ref=container_ref)

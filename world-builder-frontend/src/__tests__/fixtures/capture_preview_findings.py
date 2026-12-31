@@ -189,7 +189,7 @@ threading.Thread(target=MODEL.serve_forever, daemon=True).start()
 out = {
     "_note": (
         "Captured from the World Builder process (python -m engine.world_builder.mcp "
-        "--with-ui) on 2026-12-30 by capture_preview_findings.py, for the route-mismatch and "
+        "--with-ui) on 2026-12-31 by capture_preview_findings.py, for the route-mismatch and "
         "companion-fix tests of the preview dialog. Each entry is {status, body} as the "
         "service answered (an assistant message also keeps the `request` it answered), with "
         "these cuts: every preview body (also the one inside an assistant answer) is without "

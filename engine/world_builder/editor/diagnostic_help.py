@@ -162,11 +162,11 @@ CONDITIONS: dict[str, str] = {
         "An asset-transfer rule, a ledger map, a payment policy or an opening row "
         "references an undefined `container_ref`."),
     "E_FEE_TRIGGER_UNKNOWN": (
-        "A fee `trigger_ids` entry, or a posting or asset-transfer `trigger_id`, matches no "
-        "transaction intent, outgoing intent, fee, or settlement demand."),
-    "E_SETTLEMENT_DEMAND_TRIGGER_UNKNOWN": (
-        "(loader) A settlement demand `trigger_ids` entry matches no transaction intent, "
-        "outgoing intent, or settlement demand id of any profile."),
+        "A fee or settlement demand `trigger_ids` entry, or a posting or asset-transfer "
+        "`trigger_id`, matches no transaction intent or outgoing intent of any profile, no "
+        "fee it may follow, and no settlement demand. The ids a Pop or a channel emits "
+        "(`Onboard`, `Load`, `Withdraw`, `Spend`, `Return` and the channel message ids) are "
+        "always known."),
     "E_FEE_DRIVER_MISSING": (
         "A fee declares none of `count_cost`, `amount_percentage`, `formula_ref`."),
     "E_SETTLEMENT_DEMAND_DRIVER_MISSING": (

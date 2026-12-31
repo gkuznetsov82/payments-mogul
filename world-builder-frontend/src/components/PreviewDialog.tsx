@@ -655,8 +655,10 @@ function RouteMismatches({ mismatches }: { mismatches: RouteMismatch[] }) {
       </h3>
       <p>
         A purchase or a refund reaches the instrument under an id its issuer profile does not
-        post on. The loader does not check this, so the batch can be confirmed as it is. To
-        make the money move, give the route and the profile the same id.
+        post on. This is a finding of the editor, so the batch can be confirmed as it is.
+        Whether the proposal is valid is the loader's answer: the status above and the
+        Validation section below. To make the money move, give the route and the profile the
+        same id.
       </p>
       <table className="wb-table">
         <thead>

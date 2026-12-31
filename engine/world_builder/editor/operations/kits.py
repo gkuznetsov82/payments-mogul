@@ -327,7 +327,7 @@ def _need_default_currency(doc: dict[str, Any], missing: _Missing, what: str) ->
 def _non_negative(kit: str, key: str, value: float, why: str) -> None:
     if value < 0:
         raise OperationError(
-            "invalid_argument", f"{kit}: {key} must not be below zero ({why}); got {value:g}",
+            "invalid_argument", f"{kit}: {key} must not be below zero ({why}); got {d.amount_text(value)}",
             details={"argument": key})
 
 
@@ -442,8 +442,8 @@ def _backing_plan(
         missing.need(
             "top_up_backing_cash",
             f"the payment source of {what}: container '{container_ref}' of product "
-            f"'{holder.get('product_id')}' opens at {existing:g} and must cover {needed:g} "
-            f"({code}); pass top_up_backing_cash: true to raise it by {added:g}, or raise it "
+            f"'{holder.get('product_id')}' opens at {d.amount_text(existing)} and must cover {d.amount_text(needed)} "
+            f"({code}); pass top_up_backing_cash: true to raise it by {d.amount_text(added)}, or raise it "
             "first with set_container_opening",
             codes=[code], shortfall=_clean(needed - existing),
             backing={"product_id": holder.get("product_id"), "container_ref": container_ref,
@@ -483,7 +483,7 @@ def _apply_backing(ctx: OpContext, kit: str, plan: Optional[dict[str, Any]], wha
             opening_amount={"from": plan["from"], "raised_by": plan["by"], "to": plan["to"]},
             payment_source=(f"new opening cash of container '{container_ref}': the kit raises "
                             f"it by the amount it opens ({what_text})"),
-            runtime_resolution=(f"the cash behind {what_text}; it must cover {plan['needed']:g} after "
+            runtime_resolution=(f"the cash behind {what_text}; it must cover {d.amount_text(plan['needed'])} after "
                                 f"this kit, else {plan['code']}"),
             kit=kit, product_id=product_id, container_ref=container_ref)
 
@@ -492,8 +492,8 @@ def _apply_backing(ctx: OpContext, kit: str, plan: Optional[dict[str, Any]], wha
         ctx.note(
             "backing_cash_still_short",
             f"{kit}: container '{plan['container_ref']}' of product '{plan['product_id']}' was "
-            f"already short before this kit; it opens at {plan['to']:g} and must cover "
-            f"{plan['needed']:g} ({plan['code']})",
+            f"already short before this kit; it opens at {d.amount_text(plan['to'])} and must cover "
+            f"{d.amount_text(plan['needed'])} ({plan['code']})",
             kit=kit, product_id=plan["product_id"], container_ref=plan["container_ref"],
             codes=[plan["code"]])
 
@@ -1151,7 +1151,7 @@ def kit_custodian_bank(ctx: OpContext, args: dict[str, Any]) -> None:
     ),
     codes=(
         "E_POP_SETTLEMENT_INVALID", "E_LOAD_FUNDING_UNTRIGGERED", "E_CREDITOR_RECEIPT_MISSING",
-        "E_SETTLEMENT_DEMAND_TRIGGER_UNKNOWN", "E_FUNDING_RAIL_UNBOUND", "E_NETTING_INVALID",
+        "E_FEE_TRIGGER_UNKNOWN", "E_FUNDING_RAIL_UNBOUND", "E_NETTING_INVALID",
     ),
 )
 def kit_funding_rail(ctx: OpContext, args: dict[str, Any]) -> None:
@@ -1523,7 +1523,7 @@ _INSTRUMENT_ROLES = from_document(mapping_of(
         "instrument_roles: one selector per role a route reads through ctx.instrument.<role>, "
         "when the instruments already in the document do not give exactly one",
         "kit_attach_instrument: the links whose opening balances the customer-funds cash covers",
-        "add_fee triggered by Onboard: the profile declares the Onboard intent",
+        "add_fee may be triggered by Onboard; the profile declares the Onboard intent",
     ),
     codes=(
         "E_FUNDING_RAIL_UNBOUND", "E_CORRESPONDENT_UNBOUND", "E_CUSTODIAN_INVALID",

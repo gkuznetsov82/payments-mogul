@@ -239,7 +239,7 @@ def issuer_profile(profile_id: str, *, self_product_role: str, balance_container
     customer-funds cash, the load and withdraw demands with the postings and
     transfers they trigger when paid, the spend and refund postings and
     transfers, `Withdraw` forwarded to the funding rail, and a terminal
-    `Onboard` intent, so that a fee may be triggered by it (spec 97 §Kits).
+    `Onboard` intent (spec 97 §Kits); a fee may be triggered by `Onboard`.
     Settlement and fee payments are sourced from the two claims at the
     correspondent."""
     own = _role(self_product_role)

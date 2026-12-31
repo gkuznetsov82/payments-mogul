@@ -67,8 +67,50 @@ merge commit.
   `E_FEE_TRIGGER_UNKNOWN` for the undeclared case; they now assert that it loads.
   `kit_prepaid_issuer` still declares the intent, as spec 97 says.
 
+### Follow-up after the merge review
+
+Three read-only agents checked the merge: that nothing of either side was lost, where the
+editor and the `main` loader disagree, and a live run of both servers. The byte check found
+every path changed on one side only equal to that side, apart from the files named above.
+The live run found the play UI, the simulation server, the World Builder page and the MCP
+server working on the default world; an issuer kit applied on the default world through the
+page exported, loaded and ran. A second commit on `main` fixes what the review found in the
+editor's own texts:
+
+- **A retired code.** `main` reports a settlement-demand trigger that matches nothing as
+  `E_FEE_TRIGGER_UNKNOWN`; `E_SETTLEMENT_DEMAND_TRIGGER_UNKNOWN` no longer exists. The
+  catalog entries of `kit_funding_rail`, `add_settlement_demand` and
+  `update_settlement_demand` and the help text of `explain_diagnostic` named the old code.
+  They name the current one, and its help text now covers demand triggers and the ids that
+  are always known.
+- **The `Onboard` sentences.** The README, the MCP rules, the assistant rules and two kit
+  texts said the issuer kit declares `Onboard` "so" a fee can use the trigger. They now say
+  the kit declares it and a fee may use the trigger, without the causal link.
+- **Amounts in scientific notation.** Money-fact and refusal texts printed amounts with
+  `:g`, which turns to an exponent from a million up and keeps six digits ("it must cover
+  2.1636e+07"). They print plain decimals now (`document.amount_text`).
+- **The mismatch warning in the preview.** It said "The loader does not check this". With
+  decision 102 the loader can report an error for the same posting. The sentence now says
+  the mismatch is the editor's finding and that validity is the loader's answer, shown in
+  the status and the Validation section.
+
+The page fixtures were captured again and the bundle rebuilt for these.
+
 ### Open points seen in the merge
 
+- **An issuer kit before any route.** `kit_prepaid_issuer` with its purchase and refund
+  ids omitted, on a world where no route exists yet, posts on its own suggestions, which no
+  profile declares. On `main` that draft is invalid with `E_FEE_TRIGGER_UNKNOWN` until a
+  channel or path kit forwards those ids; on `world-builder` it was valid. An issuer-only
+  world can no longer be exported. Built in one batch, or with the route added afterwards,
+  the world is valid. Spec 97 criterion 3 says the issuer kit on a skeleton with its
+  parties loads. Either the kit declares terminal intents for the ids it posts on, or the
+  texts say the issuer needs a route that declares them. Not changed here: it is a ruling
+  between spec 97 and decision 102.
+- **Guided delete and the ids that are always known.** `delete_intent` of an `Onboard`
+  entry with a fee on it is still refused with `references_remain`, and `cascade` deletes
+  that fee, although the `main` loader accepts the fee without the intent. The rebind check
+  has the same rule (`editor/references.py`, `intent_id_known`).
 - **Spec 97 criterion 24 and decision 102.** The criterion's own example, an issuer kit
   given ids the routes do not deliver, is a valid world with a warning only when some
   profile declares those ids. Otherwise the loader's error decides. A sentence in spec 97
@@ -84,6 +126,27 @@ merge commit.
 - Branch `world-builder` is left at `cddaa92`. The changes of this merge are on `main`
   only.
 
+### Limits seen in the merge
+
+- **Two diagnostics lost their target.** `main` moved `E_CLAIM_SOURCE_INVALID` and the
+  check of a negative `deposit_opening_balances[].opening_amount` from the config models to
+  the loader, and their paths carry no index now. The editor attaches no graph node and no
+  field to them, so selecting one in the page focuses nothing. `set_deposit_opening` with a
+  negative amount reaches it.
+- **The errors of an invalid proposal sit far below its status.** In the preview of an
+  issuer kit, the expanded batch and the diff stand between the status line and the
+  Validation section (about 1,350 px at 1600 by 1000). Older than the merge; more visible
+  now that a mismatch and a loader error can come together.
+- **Tests that build documents the `main` loader rejects.** Some World Builder tests still
+  pass on documents with an undeclared posting id: five `test_c23_*` cases, two
+  `test_c24_*` tests (a mismatch repaired in the batch, a changed issuer profile) and
+  `test_criterion_21_the_issuer_reads_nothing_it_was_given`. They assert ids, refusals and
+  mismatch lists, not validity.
+- The table of the entry below counts 15 `test_c24_*` tests; there are 16 now.
+- The World Builder page logs a red console line for each 409 or 422 answer that is part of
+  a normal flow (a refused delete, an export of an invalid draft, opening over a dirty
+  draft).
+
 ### Test commands and results
 
 Run on 2026-12-31 on the merged tree, Python 3.13.18, Node 22.24, in the cloud container.
@@ -95,14 +158,17 @@ Run on 2026-12-31 on the merged tree, Python 3.13.18, Node 22.24, in the cloud c
 | `npx vitest run` | `world-builder-frontend/` | 38 files, 844 tests passed |
 | `node scripts/capture-fixtures.mjs --check <service URL>` and the three Python capture scripts | `world-builder-frontend/` | the eight page fixtures equal what the merged service answers (`previewFindingsPayloads.json` after its new capture) |
 
+- After the follow-up commit the same commands give the same counts: 3545 passed, and 38
+  files with 844 tests passed.
 - The count is 3545 against 3043 on `world-builder` and 1532 on `main` at its last merge
   entry: the merged tree runs both sets, and `frontend/dist` was built in this container
   for the live check, so the one test that skips without it ran.
 - `tests/test_tui.py` was not run. `client/` and that file are the `main` files; the six
   known failures of this container are recorded in the entries below.
-- The page source under `world-builder-frontend/src` is the `world-builder` source apart
-  from one capture script and one fixture, so the committed bundle in
-  `engine/world_builder/ui/` was not rebuilt.
+- In the merge commit the page source under `world-builder-frontend/src` is the
+  `world-builder` source apart from one capture script and one fixture, and the bundle is
+  the `world-builder` bundle. The follow-up commit changes one sentence of the preview
+  dialog and carries the rebuilt bundle.
 - The play UI tests under `frontend/` were not run: `frontend/` is the `main` directory,
   unchanged by the merge.
 

@@ -49,7 +49,7 @@ A fix changes who is named on a contract. It opens no money.
 A kit is a named batch of primitive operations. The preview shows the expanded batch.
 
 - A kit reads an omitted purchase, refund or authorization intent id from the routes and issuer profiles the document already has, and the preview says where it was read. When the document gives several candidates for a purchase or refund id that moves money, the preview is refused with `missing_argument` and lists them; the form offers them. An omitted authorization id with no single answer is not refused: the kit's suggestion is used and shown as a `default_applied` note. An id the author gives is always used.
-- `kit_prepaid_issuer` also binds the roles existing routes read through `ctx.instrument.<role>`. `instrument_roles` names a selector where the document gives several. The kit declares the `Onboard` intent, so an onboarding fee can be attached.
+- `kit_prepaid_issuer` also binds the roles existing routes read through `ctx.instrument.<role>`. `instrument_roles` names a selector where the document gives several. The kit declares the `Onboard` intent, and an onboarding fee can be attached.
 - `kit_four_party_card_path` settles purchases and refunds at the scheme: a purchase demand from the instrument to the scheme, the reverse refund demand, and one settlement container on the scheme. `scheme.settlement_opening_amount` is a required money fact; `0` is allowed. `kit_channel` and `kit_path_sink` used alone author no settlement.
 - A kit that opens or pays money names the profile and field, the holder, the opening amount, the payment source, and the runtime resolution. An omitted fact is refused by name.
 

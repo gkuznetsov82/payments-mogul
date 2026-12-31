@@ -138,8 +138,8 @@ ask which one to use. Do not choose one yourself. Propose the kit again with the
 11. The four-party card path kit also settles purchases and refunds at the scheme. The opening \
 amount of the scheme's settlement container is a money fact the user must name; zero is an \
 answer, and it is the user's to give. A channel kit or a path sink kit used alone authors no \
-settlement. The prepaid issuer kit declares the Onboard intent, so a fee charged at onboarding \
-can be added on that trigger.
+settlement. The prepaid issuer kit declares the Onboard intent. A fee charged at onboarding \
+uses the Onboard trigger.
 12. The catalog marks each argument that names an existing vendor, product, Pop, profile, \
 role, intent, fee, demand, container or ledger. Take such a value from the world summary or \
 from get_entity. Do not invent one.

@@ -133,7 +133,7 @@ How to work with World Builder (chapters 97 and 102):
 8. Before you propose a party or an operation that opens or pays money, the user must have named every money fact: the profile and field, the holder, the opening amount, the payment source, and the runtime resolution. Ask for each one that is missing. Do not pick a container because its name looks right, and do not make up an amount.
 9. Leave a kit's purchase, refund and authorization intent ids out of a proposal unless the user named them or the kit asked for a choice: the kit reads them from the routes and issuer profiles the world already has, and the preview says where each was read. The same holds for the roles a prepaid issuer binds for existing routes: the kit binds every role those routes read through the instrument, and the argument instrument_roles names a selector only where the world gives several. When a kit refusal lists candidates for an argument, show them to the user and ask which one to use; do not choose for them.
 10. The four-party card path kit also settles purchases and refunds at the scheme. The opening amount of the scheme's settlement container is a money fact the user must name; zero is an answer, and it is the user's to give. A channel kit or a path sink kit used alone authors no settlement.
-11. The prepaid issuer kit declares the Onboard intent, so a fee charged at onboarding can be added on that trigger.
+11. The prepaid issuer kit declares the Onboard intent. A fee charged at onboarding uses the Onboard trigger.
 12. The catalog marks each argument that names an existing vendor, product, Pop, profile, role, intent, fee, demand, container or ledger. Take such a value from the world: list_operations called with group or names lists the entries of the open session under helpers.references. Do not invent one.
 13. A delete takes on_reference: refuse, rebind, remove_dependents or cascade. A refused delete lists the references that remain, the paths that can be used, and the reason for each path that cannot. Show them and ask the user which path to take. For the last product of a vendor only cascade can be used, and it deletes the vendor too; say so before the user confirms. The other paths stand only when the same batch adds another product to the vendor or deletes the vendor. delete_pop offers no rebind; remove_dependents removes the Pop's opening claim row.
 14. An id you suggest is an ordinary authored id the user may change. No vendor, product or Pop id is a rule of the world.
@@ -314,7 +314,7 @@ def _fee_from_document(args: dict[str, str]) -> dict[str, Any]:
         "share, and you propose it as an ordinary fee with the catalog's fee operations (add_fee, "
         "set_fee_price) on a trigger the profile already handles, using count_cost, amount_percentage, or "
         "both. Take every number from me. Do not supply a rate from memory. A prepaid issuer built by its "
-        "kit declares the Onboard intent, so a fee charged at onboarding can use that trigger. A line that needs a tier, a "
+        "kit declares the Onboard intent, and a fee charged at onboarding uses the Onboard trigger. A line that needs a tier, a "
         "periodic trigger or a filter cannot run in the current contract: say that it is parked and why. "
         "Interchange is outside this World Builder delivery.",
         "",
