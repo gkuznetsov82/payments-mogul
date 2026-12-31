@@ -12,7 +12,11 @@ a stage is not delivered while any audit check fails.
 `cddaa92` was merged into `main` at `207c7ab`. `main` now carries the World Builder editor,
 its MCP server and its in-app assistant (the two entries below), together with the
 money-storage fixes for decisions 95–104 and the web client of handoffs 94, 95 and 96. The
-delivery review of the handoff 98 review fixes has not happened yet.
+delivery review of the handoff 98 review fixes has not happened yet. While the merge was
+being checked, `main` moved to `e8d88d6`, a commit that changes only `docs/spec/` and
+`CLAUDE.md`; it was merged in before the push, with one more conflict of the same kind in
+`docs/spec/00-overview.md`. The test results below were recorded before that commit, which
+changes no code.
 
 ### Conflicts
 

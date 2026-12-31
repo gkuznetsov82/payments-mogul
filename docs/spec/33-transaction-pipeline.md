@@ -493,7 +493,7 @@ Own ratio at the instrument product:
 |---|---|
 | `Onboard` | `0` when `accepting_onboard` is false; otherwise `1 − onboarding friction` for classes that have it, `1` for others |
 | `Load` | `0` when `accepting_transact` is false or the product has no balance container; otherwise `1` |
-| `Withdraw` | `0` when `accepting_transact` is false, or when available balance is less than the requested amount plus every fee that `Withdraw` will take from that holder's `customer_funds`; otherwise `min(1, available balance / requested amount)` |
+| `Withdraw` | `0` when `accepting_transact` is false, the product has no balance container, or available balance is less than the requested amount plus every fee that acceptance will take from that holder's `customer_funds`; otherwise `1` |
 
 - Vendor `operational` applies to all three.
 - Products downstream of the instrument apply gates only (`operational`, `accepting_transact`), as for any routed intent.
@@ -539,6 +539,8 @@ A complete issuer profile authors these asset-transfer rules:
 - An unpaid `sd_withdraw_issuer_to_rail` stays unpaid and is retried on the next tick. The acceptance posting stays, and `settlement_funds` keeps the amount. A closed correspondent, a short settlement claim, a missing receipt, and an operator hold are retried the same way. This delivery does not reverse an accepted `Withdraw`.
 - A fee the `Withdraw` takes from that holder's customer funds leaves that ledger when the fee is taken.
 - A `Withdraw` is accepted only when available balance covers the amount that would be accepted plus every fee that acceptance will take from the same row. Otherwise it is rejected with `INSUFFICIENT_BALANCE`, and nothing posts. The instrument does not reduce the amount to leave room for the fee.
+  - The fees counted are those accrued at the instrument in the acceptance tick, over the whole synchronous route of the `Withdraw`: triggered by the intent that arrives at the instrument, by a synchronous leg it forwards, or by an earlier fee of that stage, and for which a posting rule of the instrument's profile has the holder's `customer_funds` row as its source. Each such posting counts at the amount it will post, rounded to `amount_scale_dp`. A fee posted from another ledger, a fee with no posting, a fee of another product, and a fee on an asynchronous leg are not counted. The comparison is made once for the whole `Withdraw`, against available balance floored to `amount_scale_dp`.
+  - Before it sends a `Withdraw`, the Pop may ask for a quote of those fees (**`31-agents.md`** §Withdraw pass, `QuoteWithdrawFees`). The pipeline prices the quote with the same fees and the same rounding, reading the synchronous route as if every gate were open. The quote accrues, posts and emits nothing. The pipeline does not choose the requested amount.
 - For `authorization` and `financial` messages of a `Spend`, the instrument's own ratio is `(1 − friction) × min(1, available balance / requested amount)`. When the requested amount is zero the second factor is `1`.
 - When the balance alone makes the ratio zero, the reason code is `INSUFFICIENT_BALANCE`.
 - Known limit (**ADR-0005**, open question 7): the balance is one stock per Pop segment. A decline for insufficient balance therefore appears only when the segment's whole available balance falls short of one tick's demand. In reality some customers run dry while others do not, so the real signal is earlier and smoother. A spread of balances within a segment is not modeled.

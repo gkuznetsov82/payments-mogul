@@ -447,8 +447,10 @@ The Pop does not store instrument balances. It reads balance and available balan
 3. **Spend pass.** `Spend` and `Return` exactly as in Stage 2. The Pop does not cap its demand by the balance; the issuer does.
 4. **Withdraw pass.** For each instrument link with active stock and `withdraws_per_month > 0`:
    - withdrawing share = `min(1, withdraws_per_month / 30)`,
-   - requested amount = `available balance × withdrawing share`; requested count = `active_count × withdrawing share`.
-   - A `Withdraw` with zero amount is not emitted.
+   - requested count = `active_count × withdrawing share`,
+   - requested amount = `available balance × withdrawing share`, floored to `amount_scale_dp`.
+   - **Room for fees** (ADR-0008 decision 105). The Pop asks the issuer's vendor for the fees that a `Withdraw` of that count and amount would take from the same `customer_funds` row (`VendorAgent.QuoteWithdrawFees`). When amount plus quoted fees exceed available balance, the Pop requests the largest smaller amount, in whole units of `amount_scale_dp`, for which amount plus the fees quoted for that amount fit. Available balance in this comparison is floored to `amount_scale_dp`, as in the acceptance check. A request that already fits is unchanged. The count is unchanged. The Pop may find the amount by any deterministic search that treats amount plus fees as not falling when the amount rises, such as a binary search over whole units.
+   - A `Withdraw` with zero amount is not emitted. That includes the case where no positive amount leaves room for the fees.
 
 `Load` and `Withdraw` go through `VendorAgent.HandleTransactFromPop(...)` on the instrument's vendor, with the instrument as both `product_id` and `instrument`.
 
@@ -458,6 +460,10 @@ The Pop does not store instrument balances. It reads balance and available balan
   - `intent_id` is `Onboard`.
   - Returns the accepted quantity for the whole synchronous path, like `HandleTransactFromPop`.
 - `HandleTransactFromPop(...)` additionally accepts `Load` and `Withdraw` for an instrument product.
+- `QuoteWithdrawFees(pop_id, product_id, requested_txn_count, requested_total_amount)` (ADR-0008 decision 105)
+  - Returns the total of the fees that accepting that `Withdraw` would take from the Pop's `customer_funds` row at the instrument `product_id`. The fees counted, and their pricing and rounding, are those of the acceptance check (**`33-transaction-pipeline.md`** §Available balance and the approval rule).
+  - The quote reads the synchronous route as if every gate on it were open. A closed gate still rejects the `Withdraw` when it is sent.
+  - The quote changes no state, emits no event and makes no draw. It returns a fee total only; the Pop chooses the amount it requests.
 
 #### `RetailPayment-Card-Prepaid`
 
@@ -548,7 +554,7 @@ Owner, 2026-12-26: spending needs decide what people pay for. They do not depend
 - Own funds are the balance of the Pop's own-funds container. Income credits that container.
 - `Load` is addressed to the funding-rail product bound as `funding_rail_product` on the instrument. The instrument is named in the intent context. The Pop is debtor to the rail for the accepted amount. An accepted `Load` does not raise the instrument balance. The `Load` is rejected when the issuer is not operational, the instrument is not accepting transact, or the instrument has no balance container.
 - Load pass: requests are scaled to own funds not reserved by unpaid demands of which the Pop is debtor, and not reserved by unpaid banked `Load` demands of that Pop. The gap still uses the available balance as it stands.
-- `Withdraw` stays addressed to the issuer. A `Withdraw` is accepted only when available balance covers the amount that would be accepted plus every fee that acceptance will take from the same `customer_funds` row. Otherwise it is rejected with `INSUFFICIENT_BALANCE`. The instrument does not reduce the amount to leave room for the fee. An accepted `Withdraw` posts that Pop's `customer_funds` ledger to `settlement_funds` in the acceptance tick. It does not itself move the balance-container row or own funds. The row moves when the issuer has paid the rail. Own funds rise when the rail has paid the Pop. An unpaid payment to the rail is retried. This delivery does not reverse an accepted `Withdraw`.
+- `Withdraw` stays addressed to the issuer. A `Withdraw` is accepted only when available balance covers the amount that would be accepted plus every fee that acceptance will take from the same `customer_funds` row. Otherwise it is rejected with `INSUFFICIENT_BALANCE`. The instrument does not reduce the amount to leave room for the fee. The Pop leaves that room when it sizes the request (Withdraw pass, ADR-0008 decision 105). An accepted `Withdraw` posts that Pop's `customer_funds` ledger to `settlement_funds` in the acceptance tick. It does not itself move the balance-container row or own funds. The row moves when the issuer has paid the rail. Own funds rise when the rail has paid the Pop. An unpaid payment to the rail is retried. This delivery does not reverse an accepted `Withdraw`.
 - The Pop's own-funds container and its payment policy are built in. The world does not author a Pop pipeline profile.
 - `Spend` reads the instrument balance as it stands. A `Load` whose settlement has not been paid does not raise that balance.
 - `daily_transact_amount` remains the Pop's spend amount per active person per tick. `daily_transact_count` is retired; the count of a need is its amount divided by `avg_ticket`.
