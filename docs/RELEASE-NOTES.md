@@ -6,6 +6,1201 @@ a stage is not delivered while any audit check fails.
 
 ---
 
+## World Builder editor, review fixes, ADR-0012 decisions 24–31 (handoff 98)
+
+**Handoff:** `docs/spec/98-world-builder-editor-handoff.md` §Review fixes (2026-12-30); spec
+`97-world-builder-editor.md` (criteria 21–30); spec `101-world-builder-mcp.md` (criteria
+9–10); ADR-0012 decisions 24–31. They answer the delivery review of `a5c41a1`.
+**Delivered:** 2026-12-31 on branch `world-builder`. Not merged to `main`. No pull request.
+Files: `engine/world_builder/` (editor, MCP server, assistant, README, rebuilt UI bundle),
+`world-builder-frontend/`, `tests/test_wb_*.py`, `tests/test_world_builder*.py`,
+`tools/wb_mcp_node_host_check.mjs`, `CLAUDE.md`, this file.
+
+This pass adds no kind of money movement and changes no simulation rule, shipped config,
+validation code, simulation API, play UI, TUI or YAML contract. The old behavior is
+replaced in place: there is no flag for the old kit arguments or the old delete rule, and
+the tests that relied on them are migrated.
+
+### What changed
+
+- **Fix 1, kits read ids from the document (decision 24).**
+  - **Route follower** (`engine/world_builder/editor/routes.py`). `World(doc)` indexes the
+    products and profiles of the raw draft and resolves a destination as the loader's static
+    route walk does: bound roles, `ctx.instrument`, `ctx.instrument.<role>`, `ctx.upstream`,
+    `ctx.origin`, a local sink, exact `intent_id`, `outgoing_intent_id` renames, an
+    executable pipeline only. It imports no loader internals and never raises on a malformed
+    draft; a visit budget of 20000 stops a draft that branches without end. On 600 random
+    forwarding graphs (121 loader-valid, 433 with `E_PIPELINE_CONTEXT_REF_UNRESOLVED`, 46
+    with `E_PIPELINE_ROUTE_CYCLE`) it agreed with the loader on every route.
+  - **Omitted ids** (`editor/operations/kits.py`). `kit_prepaid_issuer` reads
+    `spend_intent_id` and `refund_intent_id`; `kit_channel` reads its
+    `outgoing_intent_ids.*` when it forwards to `ctx.instrument`, to an existing product, or
+    through `ctx.instrument.<role>`; `kit_four_party_card_path` reads
+    `instrument_intents.spend` / `.refund`, with or without `instrument_profile_id`. An id
+    the author gives is always used. One distinct candidate is used, and the preview carries
+    a note of kind `read_from_document` whose `message` and `source` say where it was read.
+    No candidate leaves the kit's own suggestion, noted. An authorization id is read from
+    existing routes when they give one answer, otherwise the suggestion is used; it is never
+    refused.
+  - **The candidate refusal.** Several distinct candidates refuse the preview with
+    `missing_argument`. `details.missing` lists the argument paths (`spend_intent_id`,
+    `outgoing_intent_ids.<message>`, `instrument_intents.spend`, `instrument_roles.<role>`),
+    and `details.candidates` maps each path to its candidates. A candidate is the value the
+    argument takes: an id, or a role selector object. The list may be empty: a named
+    `instrument_profile_id` that posts nothing fails for both ids with empty lists, and so
+    does a role no instrument binds. An `instrument_profile_id` that is not in the document
+    is `missing_companion`.
+  - **`instrument_roles`.** `kit_prepaid_issuer` takes an optional map from role name to
+    selector. The kit follows the routes to the instrument it is about to create and binds
+    each role those routes read through `ctx.instrument.<role>`: the author's selector, else
+    the one distinct selector the instruments that channel accepts already bind (noted),
+    else `missing_argument` naming `instrument_roles.<role>` with the candidates. It repeats
+    until no new role is found, so roles further down the route are bound too. It holds no
+    role name of its own. A role the kit binds itself is `invalid_argument`; a selector that
+    names a missing product is `missing_companion`.
+  - **`route_mismatches[]`.** Every successful preview body carries the list
+    (`editor/session.py` calls `routes.route_mismatches(before, after)`); it may be empty.
+    One entry per channel, instrument and money-moving message: `channel {vendor_id,
+    product_id}`, `instrument {vendor_id, product_id}`, `message` (`Spend`, `Return`,
+    `Spend-Clearing`, `Return-Clearing`), `direction` (`purchase` or `refund`),
+    `arriving_ids[]`, `pipeline_profile_id` (the issuer profile), `posted_ids[]` (may be
+    empty), `consequence` ("the purchase does not lower the balance" or "the refund does not
+    raise the balance") and `text`, one sentence that names all of it. Entries are sorted by
+    channel, instrument, message. The list is computed on the document the whole batch
+    leaves. A mismatch that was already in the draft is said again only when the batch
+    created or changed a product of its route or a profile one of them binds. It is an
+    editor finding: no validation code, no change to `valid`, no block on confirm or export.
+    The note `instrument_intent_unhandled` and its helpers are gone.
+  - **The page.** `PreviewDialog.tsx` shows the mismatches as a warning table under the
+    status line, above the operations and the diff: channel, instrument, message and
+    direction, the ids that arrive, the ids the profile posts on with the profile id, and
+    the consequence. The block has no action and Confirm stays enabled. The Notes section of
+    the preview shows each `read_from_document` note.
+  - **On the default world**, `kit_prepaid_issuer` with no intent ids and no
+    `instrument_roles` posts on `Purchase-Clearing-Issuer` and `Refund-Clearing-Issuer` and
+    binds `scheme_access_product` and `processor_services_product` as the shipped cards do.
+    Linked to `pop_main` with an opening balance of 600000.00 and no loads, the Pop's
+    `customer_funds` row at the new issuer stays 600000.00 after tick 1 (15877.74
+    authorized, no posting) and is 584281.04 after tick 2 (15877.74 cleared, 158.78
+    refunded).
+- **Fix 2, settlement and `Onboard` (decision 25).**
+  - **Scheme settlement** (`kit_profiles.scheme_settlement`, `kits._scheme_settlement`).
+    `kit_four_party_card_path` always authors on the scheme's profile: one container that is
+    not context-scoped (suggested `settlement_container`), a `settlement_demand` payment
+    policy and a `fee` payment policy both sourced from it, and a demand sequence (suggested
+    `card_settlement_demands`) with two demands. The purchase demand (suggested `sd_<scheme
+    product_id>_purchase`) is triggered by the id under which the scheme receives the
+    money-moving purchase; its creditor is the scheme's own product role and its debtor
+    `ctx.instrument`. The refund demand (suggested `sd_<scheme product_id>_refund`) is the
+    reverse. Both have `amount_percentage` `1.0`, `netting` `true`, one set of dates
+    (suggested `same_day`; the optional top-level `settlement` object gives other policies
+    and offsets) and no `non_payment_sequence`. `kit_channel` and `kit_path_sink` used alone
+    author no settlement.
+  - **The required money fact.** `scheme.settlement_opening_amount` must be given. `0` is
+    allowed and so is an amount below zero (the container is a sink's). An omitted or null
+    value is refused with `missing_money_fact` naming that path. Retired on the scheme, with
+    no flag: `scheme.receipt_opening_amount` and `scheme.names.receipt_container_ref` are
+    `unknown_argument`. The acquirer and the processor keep the path-sink arguments.
+    `scheme.names` overrides `settlement_container_ref`, `demand_sequence_id`,
+    `purchase_demand_id`, `refund_demand_id`, `fee_sequence_id`, `fee_id` and the two self
+    roles.
+  - **Money rows.** The preview names "Scheme settlement container", "Purchase settlement"
+    and "Refund settlement" once each, with profile and field, holder, opening amount,
+    payment source and runtime resolution, and with the ids the batch leaves after any
+    rename later in it. The kit hands its row for the container opening to the primitive
+    (`ctx.apply("set_container_opening", ..., money_fact=...)`), so the opening is not also
+    named as a vault.
+  - **`Onboard`.** `kit_profiles.issuer_profile` declares a terminal `Onboard` intent, so
+    `add_fee` triggered by `Onboard` on a kit-built issuer profile gives a document the
+    loader accepts. In a kit world with `daily_onboard` 0.1 and nobody onboarded, tick 1
+    onboards 100 persons and the fee accrues once: count basis 100, fee amount 100.00,
+    creditor the card, debtor the Pop.
+  - **Runs on the unchanged engine.** Kit-only four-party world with 5000.00 of purchases
+    and 500.00 of refunds a day: one invoice of 4500.00, creditor the scheme, debtor the
+    card, paid in the tick from the issuer's settlement claim at the custodian into the
+    scheme container (1000.00 to 5500.00); the claim ends where it began (50000.00). Net
+    refund day (`dual_message`, `capture_rate` 0.25, `refund_to_purchase_ratio` 1.0):
+    1250.00 of purchases and 5000.00 of refunds clear, one invoice of 3750.00 runs the other
+    way and is paid from the scheme container (10000.00 to 6250.00) into the issuer's
+    settlement claim; the Pop's `customer_funds` goes 100000.00 to 103750.00. A scheme fee
+    of 0.1% accrues 5.00 on 5000.00 and is paid from the issuer's fee claim into the same
+    container. Over 20 ticks, with a scheme fee and withdrawals, the change of total cash
+    equals income on every tick.
+  - **Amounts the kits write in this pass.** The table gives the rows this pass adds or
+    changes, as spec 97 §Money facts names them.
+
+| Amount | Profile and field | Holder | Opening amount | Payment source | Runtime resolution |
+|---|---|---|---|---|---|
+| Scheme settlement container (new) | scheme profile container (suggested `settlement_container`); `pipeline_role_bindings.value_container_balances[container_ref=...].opening_amount` on the scheme product | the scheme product | `scheme.settlement_opening_amount`, as the author gives it; required; `0` allowed; may be below zero | that container, through the `settlement_demand` payment policy of the scheme profile | receives purchase settlement and pays net refunds; the `fee` payment policy sourced from the same container receives a scheme fee and any penalty fee; `E_CREDITOR_RECEIPT_MISSING` is met by the policies |
+| Purchase settlement (new) | scheme profile settlement demand (suggested `sd_<scheme product_id>_purchase`), `amount_percentage` `1.0`, `netting` `true` | creditor the scheme product, debtor `ctx.instrument` (the instrument of the purchase) | none at authoring; the amount is each cleared or single-message purchase | the issuer's settlement claim at its correspondent, filled by the issuer's transfer on the same purchase | accrued when the scheme receives the money-moving purchase id; netted with refunds of the same grouping; paid into the scheme container (ADR-0005 decision 45, ADR-0008) |
+| Refund settlement (new) | scheme profile settlement demand (suggested `sd_<scheme product_id>_refund`), `amount_percentage` `1.0`, `netting` `true` | creditor `ctx.instrument` (the instrument of the refund), debtor the scheme product | none at authoring; the amount is each refund | the scheme settlement container | accrued when the scheme receives the money-moving refund id; netted against purchases; the issuer's refund transfer credits the balance from the issuer's settlement claim in the tick of the refund, and the scheme's net refund payment reaches that claim later, in the settlement pass of the tick |
+| Issuer settlement claim (row text unchanged; its part in net refunds is new) | custodian `deposit_opening_balances[holder_id=<issuer product>, claim_ref=<settlement claim>].opening_amount`; product `settlement_claim_ref` | the issuer product | `settlement_claim_opening_amount` of `kit_prepaid_issuer`; required; `0` allowed | correspondent cash: the custodian cash behind that row | receives and pays settlement payments and backs spend transfers (ADR-0008). Behind a scheme that settles net it pays net purchase settlement, receives a net refund, and is the stock the refund transfer draws first, so it needs a float of the amount by which the refunds of a day exceed its purchases. The float is said in the description of the argument, in the companions of both kits and in the Refund settlement row |
+| Fee, the optional scheme fee (receipt changed) | scheme profile `fee_sequences[<suggested sink_fees>].fees[<suggested fee_<product_id>>]`: its price, and `trigger_ids` (suggested the id the scheme receives the money-moving purchase under) | creditor the scheme product | none | the payer named by `scheme.fee.payer_role` pays from its own fee payment source (its fee claim or its fee payment policy); the creditor's receipt is the `fee` payment policy on the scheme settlement container | accrues on each trigger, is folded into a fee invoice, then paid by autopay or by the operator (ADR-0005, ADR-0008 decision 81) |
+
+The rows "Custodian cash", "Issuer customer-funds cash", "Issuer fee claim", "Path-sink or
+rail vault", "Load" and "Withdraw" keep their content. What changes for an opening row is
+that a batch names it once (see **Beyond the seven fixes**).
+
+- **Fix 3, structured forms (decision 26).**
+  - **Catalog vocabulary** (`editor/registry.py`; published unchanged by `GET
+    /session/{id}/operations`). JSON Schema plus these marks: `x-ref {kind, classes?,
+    where?, context?, also?, keys_of?, of?, <scope>: <argument>}` (names an existing
+    entity), `x-new-id` (creates an id; stays a text field), `x-choice` (alternatives among
+    keys of one object), `x-shape` (`money`, `role_selector`, `text`), `x-when` (the field
+    applies only then), `x-required` (required though `required` does not list it),
+    `x-any-of` (at least one of a group of keys), `x-money-fact {amount, required: always |
+    conditional, condition?}`, `x-from-document` (a kit reads the value from the draft when
+    omitted) and `x-open-shape`. A map with authored keys is `additionalProperties:
+    <schema>` with `propertyNames`; fixed keys sit in `properties`. A condition value is a
+    list of values, the bare `true` (holds any non-empty value) or the bare `false`. The
+    service never checks an `x-` key: an operation still refuses what it cannot apply, with
+    its own reason.
+  - **The entries pickers read** (`editor/catalog_refs.py`, `helpers.references`). One list
+    per kind: `vendor`, `product`, `pop`, `profile`, `calendar`, `region`, `role`, `intent`,
+    `outgoing_intent`, `trigger`, `fee`, `demand`, `fee_sequence`, `demand_sequence`,
+    `container`, `ledger`, `posting_rule`, `asset_transfer`, `claim`, `holder`,
+    `product_link`, `channel_link`, and `context_role`. Every kind is present for every
+    draft, and the index never fails on a malformed one.
+  - **Shapes.** All 116 catalog entries (107 primitives, 9 kits) have one control for every
+    argument at every depth. The only raw JSON input is `x-open-shape`, which
+    `add_fee.filter` and `update_fee.filter` alone carry. `tests/test_wb_catalog_shapes.py`
+    walks the whole catalog with no module left out.
+  - **Required marks.** On `create_product` and `create_vendor.product`: the class table of
+    spec 97; `pipeline_profile_id` for `CustodianProduct`, `GenericProduct` and
+    `SinkProduct`; with a `balance_container_ref` on an instrument class, `claims`,
+    `settlement_claim_ref`, `fee_claim_ref` and the fixed `entity_roles` keys
+    `funding_rail_product` and `correspondent_product`. `create_pop.own_funds.cash_share`
+    while a custodian is given. Every `*_offset_days` beside a `plus_x` policy on an
+    operation that creates the row. `x-any-of` on the amount drivers of `add_fee` and
+    `add_settlement_demand`, on the penalty amount of a step and on
+    `set_fx.frankfurter_sources[]`. `rebind_map` while `on_reference` is `rebind`, on the 12
+    deletes that take it. On `kit_channel` and `kit_path_sink` the destination is a required
+    choice between "bound role" (`destination_selector` with `destination_role`) and
+    "context reference" (`destination_role` alone).
+  - **Money-fact marks.** 51 marks on kit arguments; each `amount` is a first-column row of
+    the spec table. Marked `always`: `cash_opening_amount` (Custodian cash); the rail's
+    `settlement_opening_amount` (Path-sink or rail vault); `correspondent_product`,
+    `settlement_claim_opening_amount` (Issuer settlement claim),
+    `customer_funds_cash_opening_amount`, `fee_claim_opening_amount`;
+    `scheme.settlement_opening_amount`; `kit_bank_pop` `custodian_product` and `cash_share`;
+    `load_target_amount` and `opening_balance` of `kit_attach_instrument`; every
+    `fee.payer_role` once its fee is given. Conditional marks carry their condition text,
+    for example `receipt_opening_amount` "with a fee". Each `always` mark left out is
+    refused with `missing_money_fact` naming it.
+  - **Generated forms** (`world-builder-frontend/src/lib/catalogSchema.ts`,
+    `lib/formState.ts`, `components/forms/SchemaFields.tsx`,
+    `components/forms/RefCombobox.tsx`; `OperationForm.tsx` rewritten on them). An object is
+    a labeled group, and an optional group is added and removed as a whole. A list is
+    repeatable rows; a list of enum values is a multi-select. A map is key and value rows,
+    with fixed keys always shown. An argument with `x-ref` is a picker: a text input with a
+    listbox of the matching entries, filtered by class, `where` and scopes; a typed id that
+    is not listed is kept. A role selector is a choice of selector kind followed by its
+    picker. An argument with `x-new-id` is a text field with an unused-id button that is
+    never applied unasked. `KitMenu.tsx` lists the money facts a kit always requires. A
+    field marked `always` shows a "required money fact" tag before the author submits; a
+    conditional one shows its condition.
+  - **Hints do not block.** Missing hints are listed under the fields from the start and as
+    a warning once the author submits. Only JSON Schema `required` and text that cannot be
+    read stop a submit.
+  - **Refusals that keep the form open.** A preview from the form that is refused with
+    `missing_argument` or `missing_money_fact` naming arguments does not open the preview
+    dialog. The form stays open with what was typed, shows the refusal, reveals the named
+    fields (adding the group or the map row when it is absent), scrolls the first into view
+    and focuses it. `details.candidates` are offered as buttons, and the choice is sent on
+    the next preview. An empty candidate list marks the field required with the refusal's
+    message. A missing money fact shows "Not given: <fact>" on its field.
+  - **The details pane in Edit** (`EntityFields.tsx`, `EntityPanel.tsx`). A field whose
+    value is an object or a list is rendered with the same generated controls, from the
+    catalog schema of the operation and argument its edit hint names. A JSON textarea
+    remains only where that schema is `x-open-shape`. With no shape from the catalog the
+    field has no input: the value and a button "Edit in the operation form". On the 141
+    nodes of the default world, 180 such fields are structured, 7 `filter` fields are JSON,
+    and none falls back.
+  - **Smaller form pieces.** A rule addressed by trigger offers `occurrence` as a select
+    when two rules of the profile share the trigger. `clone_vendor.product_id_map` gets one
+    row per product of the picked vendor. `mcc` is a text field: the form sends what
+    is typed as a string, and the service takes a string or an integer. A number is typed
+    into a text input with a numeric keypad hint, and text that is not a decimal number
+    (`5e`, `3-`, `0,5`) is reported as "not a number" and stops the preview.
+  - **In the browser**, on the default world (the run on the committed bundle is under
+    **Results at delivery**),
+    `create_vendor`, `create_pop`, `kit_prepaid_issuer`, `kit_channel` and
+    `kit_four_party_card_path` were each filled through the controls with no textarea at any
+    step and previewed valid; existing parties were chosen from pickers (the correspondent
+    picker offers only the custodian). All 116 forms were opened in full: the only textareas
+    are the two `filter` arguments, and no field lacks a control or a name.
+- **Fix 4, last product (decision 27).**
+  - **Cascade** (`editor/operations/delete_ops.py`). `delete_product` with `cascade` on a
+    vendor's last product also deletes the vendor, with or without references to the
+    product. The preview's `removed` list holds the product, then `{"kind": "vendor", "why":
+    "the delete leaves it with no product"}`, then the rows removed. References to the
+    vendor are settled by the same cascade pass. The result equals `delete_vendor` with
+    `cascade` for every vendor of the three configs and the test fixture.
+  - **The other paths.** `refuse`, `rebind` and `remove_dependents` on a last product are
+    refused unless the batch leaves the vendor with a product or without the vendor. With
+    references and the default path the reason is `references_remain`; otherwise it is
+    `would_leave_vendor_without_product`. `rebind` asked on a last product gives the second
+    reason whatever the map says.
+  - **Refusal details.** Every such refusal carries `target`, `references`, `choices`
+    (`cancel` and the paths that can be used), `unavailable` (path to reason sentence) and
+    `also_deletes` (what `cascade` deletes beyond the target; for a last product `[{"kind":
+    "vendor", "vendor_id": ...}]`). `would_leave_vendor_without_product` also keeps
+    `vendor_id`, `product_id`, `companion` and `codes`. `details.blocked` is retired.
+  - **Paths true for the batch** (`registry._judge_paths_in_batch`, `errors.PathTrial`,
+    `OperationError.in_batch`). In a batch of more than one operation, each path except
+    `rebind` is tried on a copy in place of the refused operation. A path whose trial stands
+    is in `choices`. One refused elsewhere is in `unavailable` with "with this path the
+    batch is refused at operation N (op): <message>". When no path is left, `choices` is
+    `["cancel"]`.
+  - **The delete that answers for the vendor** (`OpContext.kept`). When several deletes of
+    one batch meet the same vendor at its last product, the last of them is the one refused,
+    with `cascade` judged for it; an earlier one that a later operation followed with a
+    product stands.
+  - **A vendor renamed later in the batch.** The refusal raised at the end of the batch
+    names the vendor by the id it has then (`details.target.vendor_id`, `details.vendor_id`,
+    `details.also_deletes`), keeps the key the delete ran with in `details.target_when_run`,
+    and gives both ids in its sentences.
+  - **`rebind_map`** is one closed shape per operation: a map whose keys are `*` or the
+    reference paths a refusal lists and whose value is a group of id fields with `x-ref`. A
+    bare id as the target is `invalid_argument`; a key the group lacks is
+    `unknown_argument`.
+  - **The dialog** (`DeleteDialog.tsx`, `lib/deleteFlow.ts`). A path in
+    `details.unavailable` is shown disabled with its reason. A path that is neither usable
+    nor given a reason is not shown. The Cascade button reads "Cascade: also delete vendor
+    'x'" when `also_deletes` is not empty. The dialog also opens on
+    `would_leave_vendor_without_product`. Rebind is filled through one labeled picker per
+    remaining reference ("rebind <reference path> to"), with the entries of
+    `helpers.references`; when two or more references take the same field, one more picker
+    sets them all. The key `*` is sent only when the kinds of reference write different
+    fields; otherwise each reference gets its own entry by path, so a product chosen for the
+    product references is never sent with the vendor chosen for the vendor references. The dialog has no raw input. When the chosen path
+    stands and another delete of the batch then asks its own question, the dialog goes on to
+    that question.
+  - **On the unchanged default world**, each of the three Pop-linked last products (two
+    instruments, one channel) offers `cascade` alone, with a reason for `rebind` and
+    `remove_dependents` and the vendor in `also_deletes`. The cascade preview lists the
+    product, the vendor, the link and the opening rows. Confirm removes both and the export
+    loads; undo restores the YAML text exactly.
+- **Fix 5, companion fixes and `delete_pop` (decisions 28–29).**
+  - **`companion_fixes[]`** (`editor/companion_fixes.py`). Every successful preview body
+    carries the list; it may be empty. An entry is `{fix_id, code, text, operations[{op,
+    args}]}`. It is computed on the document the whole batch leaves, only for a code the
+    preview's validation reports, and it is never applied unasked. The finder is called one
+    way, `companion_fixes(before, after, validation, renames)`, with the batch's rename
+    record (`OpContext.renames`, `registry.NO_RENAMES` when nothing was renamed), so a
+    vendor or product renamed in the same batch is matched by its final id.
+  - **Rule 1, `E_INVOICE_PARTY_PRODUCT_MISSING`** (`fix_id` `<code>:<vendor ids>`). It
+    applies when a vendor owned exactly one product before the batch, owns more after it,
+    and that product is still there. The sides covered are a fee payer (also the implied
+    `payer_role`), a fee beneficiary, and a demand creditor or debtor, where the role is
+    bound with `agent_id` alone, and a side written as `ctx.instrument.<role>` where the
+    instruments bind that role with `agent_id` alone. The operations are `set_fee_parties`
+    and `set_demand_parties`, pointing each side at a role that names the product the vendor
+    owned before the batch: a role every product concerned already binds to that product,
+    else a new role `<role>_product` bound with `set_role_binding`. A fee beneficiary keeps
+    `beneficiary_role` and gets `beneficiary_product_role`. The original role binding is
+    never changed. Several vendors grown in one batch give one entry.
+  - **When no fix, or only part of one, is offered.** No fix when the vendor already owned
+    several products. A side whose product cannot be told on every product that reads it
+    gets no operation and is named in the text after "no fix is offered where". A new role
+    is not bound on an instrument when it would name a product, other than that instrument,
+    which the instrument does not already name by `product_id`; that side is named in the
+    text too, with the reason. When no side can be repaired, the list has no entry for the
+    code.
+  - **Rule 2, `E_POP_SETTLEMENT_INVALID`.** A Pop binds a custodian and a rail's
+    `sd_load_pop_to_rail.debtor_role` is `ctx.pop` (`fix_id` ending `:load_payer`):
+    `set_demand_parties` to `load_payer`, plus `update_settlement_demand` and `update_fee`
+    adding the `Load-Funding` trigger on `sd_load_pop_to_rail` and `fee_funding_rail_load`
+    where it is missing. These are the primitives `kit_bank_pop` applies. No Pop binds a
+    custodian and the debtor is `load_payer` (`fix_id` ending `:ctx.pop`):
+    `set_demand_parties` to `ctx.pop`; the triggers stay.
+  - **The accept button** (`PreviewDialog.tsx`, `useEditorSession.acceptCompanionFix`). Each
+    fix shows the code, its sentence, its operations and one button, "Add N operations to
+    this batch and preview again". The button sends one `POST /preview` with the open batch
+    followed by the fix's operations, and the answer replaces the open preview. Confirm then
+    applies batch and fix as one batch and one undo step. When the open preview is the
+    tray's, the tray takes the fix's operations too. A preview made by the assistant or by
+    an MCP host goes through the same dialog; the preview with the fix is the page's own.
+  - **Runs on the unchanged engine.** A second product on a shipped issuer of the default
+    world offers one fix of three operations that reuses `product_role`; batch and fix are
+    valid. Over 40 ticks the invoice, settlement-resolution and paying transfer events that
+    name the original product equal the world without the second product event for event
+    (for `prod_prepaid_alpha`: 84 invoices, 82 paid, 248689.51 paid by it, 1822716.46 paid
+    to it). Banking the first Pop of the test fixture with `bind_pop_custodian` offers the
+    `load_payer` fix; in the fixed world the tick 1 load of 150000.00 is paid as a claim leg
+    of 20000.00 and then a cash leg of 130000.00. Unbanking the last Pop of the default
+    world offers the `ctx.pop` fix; 8 load invoices (85146.64) are paid from `pop_cash`
+    alone in 4 ticks.
+  - **`delete_pop`.** Its catalog entry has `on_reference` `refuse | remove_dependents |
+    cascade` and no `rebind_map`. Its refusal has `choices` `["cancel", "remove_dependents",
+    "cascade"]`, with `rebind` in neither `choices` nor `unavailable`. A call with
+    `on_reference: "rebind"` is refused with the stable reason `rebind_not_offered` (a guard
+    in the registry, `registry.argument_guard`, before the argument check); the message says
+    `remove_dependents` removes the Pop's opening row. The dialog shows no Rebind for it.
+- **Fix 6, MCP undo and export (decision 30).**
+  - **Twelve tools** (`engine/world_builder/mcp/tools.py`), in the order of the spec table:
+    `open_session`, `get_world_summary`, `get_entity`, `list_diagnostics`,
+    `list_operations`, `explain_diagnostic`, `preview_operations`, `apply_preview`,
+    `undo_last`, `save_draft`, `list_drafts`, `export_world`.
+  - **`undo_last {session_id, revision, confirm}`** calls `EditorSession.undo_last()`, the
+    code path of `POST /session/{id}/undo`. Refusals, in this order: an unknown session;
+    `confirmation_required` unless `confirm` is exactly `true`; `stale_revision` unless
+    `revision` is an integer equal to the session's current revision; `nothing_to_undo` on
+    an empty stack. `confirmation_required` and `stale_revision` carry `undone: null`, the
+    current `revision` and `last_applied {label, operations}`. Success returns the session
+    brief, the new `revision`, `undone {label, operations}` and `validation`. A repeated
+    call, and a call after the page applied, undid or redid something, is `stale_revision`.
+    The session brief gains `undo_label`.
+  - **`export_world {session_id}`** calls `EditorSession.export()`, the gate of `POST
+    /session/{id}/export`. Success returns `yaml_text`, `warnings`, `revision`, `dirty` and
+    `exported: true`. A refusal is an `isError` result with reason `export_refused`,
+    `errors[]`, `error_count`, `valid`, `status: 409` and `exported: false`; it covers hard
+    errors, a text that does not parse, and a valid draft that cannot be written. The tool
+    takes no path and writes no file.
+  - **`preview_operations`** returns `route_mismatches` and `companion_fixes` in full, and
+    its `next` text names each list that is not empty. A kit refusal reaches the host whole,
+    with `details.missing` and `details.candidates`.
+  - **The in-app assistant is offered neither tool.** Its tools stay `get_entity`,
+    `describe_operations` and `preview_operations` (`assistant.py`). A model that calls
+    `undo_last` or `export_world` anyway gets a refusal as the tool result, and the
+    document, the revision and the undo depth are unchanged.
+  - **Hosts.** `tools/wb_mcp_node_host_check.mjs` expects the twelve tools and adds five
+    checks (`undo_without_confirm_refused`, `undo_stale_revision_refused`,
+    `undo_with_confirm`, `export_world`, `export_refused_on_hard_error`). The Python SDK
+    host test also undoes and exports.
+- **Fix 7, cleanup (decision 31).**
+  - **Removed test.** `test_c14_nothing_the_simulation_runs_on_is_changed` is gone from
+    `tests/test_world_builder_editor.py`, with its helpers `SIMULATION_PATHS` and
+    `_base_of_this_branch`. `test_c14_the_export_of_an_edited_valid_world_loads` stays.
+  - **No simulation path changed in this pass.** `git diff --stat a5c41a1 -- engine/config
+    engine/simulation engine/agents engine/pipeline engine/api configs client frontend
+    tests/fixtures` is empty. `docs/spec` is as the spec commit `6b31f59` left it.
+  - **Kit descriptions.** The summaries, `authors`, argument descriptions, companions and
+    codes of the issuer, channel, path-sink and four-party kits say what the kits now do:
+    ids read from the document, `route_mismatches`, `instrument_roles`, scheme settlement
+    with its required opening, the `Onboard` intent, and the float on the issuer's
+    settlement claim.
+  - **MCP prompts** (`mcp/content.py`). `WORKING_RULES`, which all three prompts include,
+    has 16 rules. New or changed: tell the user every route mismatch and companion fix, and
+    that a fix may leave a side unrepaired; `undo_last` after confirmation with the revision
+    last reported; leave a kit's intent ids and roles out and take candidates to the user;
+    the four-party path settles at the scheme and its container opening is a money fact the
+    user names; a kit-built issuer declares `Onboard`; arguments that name an entity come
+    from the world; the delete paths, the last-product cascade and `delete_pop` without
+    rebind; `export_world` only without a hard error. The server instructions and the tool
+    descriptions say the same.
+  - **Assistant rules** (`assistant.py`, `ASSISTANT_RULES`, 14 rules). The same points, and
+    that the assistant has no undo and no export tool: those belong to the MCP server.
+  - **README** (`engine/world_builder/README.md`). The twelve tools with Undo and Export
+    sections; what a preview reports; the two companion-fix rules and the case with no new
+    role on an instrument; kits reading ids, `instrument_roles`, `Onboard` and the
+    four-party settlement; the last-product cascade, the unavailable-path reasons and
+    `delete_pop`; structured forms; the assistant's limits.
+  - **No flag for the old behavior.** `instrument_intent_unhandled` and `details.blocked`
+    appear nowhere in the editor or page source. The string form of a rebind target and the
+    scheme's `receipt_opening_amount` are refused, and the old last-product rule is gone,
+    with no alias. The tests that relied on them are migrated.
+- **Beyond the seven fixes.** The review rounds of this pass added these.
+  - **Batch tray.** Each queued operation has an "edit" action that opens its form with its
+    arguments (`BatchTray.tsx`, `App.tsx`). A batch preview refused with `missing_argument`
+    or `missing_money_fact` that names arguments opens the form of the operation at
+    `refusal.index`, titled "Operation N of the batch (M)", with the refusal and its
+    candidates; "Preview batch (M)" writes the form back to its slot and previews the whole
+    tray. Before, a kit queued in the tray that asked for a choice could only be removed and
+    filled again. The unused-id buttons also leave out ids the other queued operations
+    create.
+  - **Keyboard and layout in dialogs** (`Modal.tsx`, `OperationForm.tsx`, `styles.css`). A
+    dialog takes focus when it opens, keeps Tab and Shift+Tab inside it, and gives focus
+    back to its opener when it closes. The operation form is a refusal banner, one scrolling
+    region, and the actions outside that region, so a focused field is no longer under the
+    footer; after a refusal the asked field with its message and candidates is scrolled to
+    the middle. Measured before the change: 8 of the first 60 focus stops of
+    `kit_four_party_card_path` were covered by the footer, among them
+    `scheme.settlement_opening_amount`, and 93 Tab presses were needed to reach a form from
+    the button that opened it.
+  - **Form details.** A map row whose key is being typed stays an authored row until the key
+    input is left, so a key that begins with a fixed key's name can be typed. A product
+    picker no longer narrows itself to the vendor its own pick filled in. Two choices of one
+    object with the same alternatives are named by what their keys share ("source: container
+    / claim"), and a multi-select option is named "<path>: <value>", so no two controls of a
+    form share a name.
+  - **One money fact per opening row per batch** (`OpContext.opening_fact`, `world_ops.py`).
+    An opening row that several operations of one batch write is named once; each other
+    writer is listed in the fact's `also_written_by` as `{operation, from_kit}`. The fact
+    shows the amount and the currency the row holds at the end of the batch: when a later
+    operation rewrites an opening a kit named, the fact shows what the batch leaves and no
+    longer carries `given_as`. A whole kit
+    world built in one batch named "Custodian cash" three times and "Issuer customer-funds
+    cash" twice before; each is named once now.
+  - **`clear_product_claim`** refuses with the details of a guided delete: `target`,
+    `references`, `choices` (`cancel`, `remove_dependents`), `unavailable` with a reason for
+    `rebind` and `cascade`, and `also_deletes: []`. The dialog shows the two paths disabled
+    with their reasons.
+  - **Malformed and tightened shapes.** A vendor whose `products` list holds entries that
+    are not mappings is judged the same way by the refusal and by the cascade.
+    `coding_table` entries, `entity_roles` values, `clone_vendor.product_id_map` and
+    `set_fx.frankfurter_sources[].country_provider_map` are closed shapes checked by the
+    argument check; a malformed `coding_table` or an `accepted_instrument_classes` value
+    that is no product class is refused by the kit's own check.
+  - **Reference index fields.** `posting_rule` and `asset_transfer` entries carry `index`,
+    `occurrence` and `count`; `posting_rule` entries also `posts` (`purchase`, `refund` or
+    null). `outgoing_intent` entries carry `delivers_purchase` and `delivers_refund`.
+    `container` entries carry `has_opening` and `opening_products`, `claim` entries
+    `has_opening`, `ledger` entries `mapped`. Pickers that address an existing rule, opening
+    row or ledger map use them, and so do the id pickers of `kit_prepaid_issuer` and
+    `kit_four_party_card_path`.
+  - **Capture scripts for the page tests.** Each of the eight JSON fixtures under
+    `world-builder-frontend/src/__tests__/fixtures/` is written by a script from the answers
+    of a running service. `scripts/capture-fixtures.mjs` writes and checks (`--check`) five
+    of them (`kitCatalog.json`, `inspectCaptured.json`, `kitRefusals.json`,
+    `editorPayloads.json`, `assistantPayloads.json`), with `capture_editor_payloads.mjs`,
+    `capture_assistant_payloads.mjs` and `captureSupport.mjs` beside the fixtures;
+    `capture_delete_flow.py`, `capture_delete_last_product.py` and
+    `capture_preview_findings.py` write the other three. `capturedPayloads.test.ts` holds,
+    for the editor and assistant fixtures, that every preview body carries both finding
+    lists, that no machine path is in them and that no key is in the assistant file.
+  - **Acceptance tests written from the spec text.**
+    `tests/test_world_builder_review_kits.py` (criteria 21–26),
+    `tests/test_world_builder_review_editor.py` (criteria 27–30) and
+    `tests/test_world_builder_review_mcp.py` (spec 101 criteria 9–10) go through the session
+    API, the real loader and the real engine, and use a route walker of their own.
+  - **Found by the last review round and fixed.**
+    - `clone_vendor` refuses a vendor that has no product when the operation runs
+      (`not_allowed`). Before, a batch could empty a vendor with a delete, copy it, and
+      leave the copy with no product.
+    - `kit_channel`, `kit_path_sink` and `kit_four_party_card_path` refuse a destination or
+      path role whose name equals a role the kit binds to the new party itself
+      (`invalid_argument`). Before, the destination silently replaced the kit's own binding.
+    - A proposal from the assistant that arrives while the author has a preview, a form, the
+      drafts list or the unsaved-changes question open is not shown over it. It stays
+      pending, with a banner and the panel's Review. Before, it replaced the content of an
+      open tray preview, and Confirm applied the assistant's batch and emptied the tray.
+    - With two dialogs open, Escape closes the top one only, and focus returns into the
+      dialog under it.
+    - The tray's edit, remove and Clear are disabled while its preview is in flight.
+    - In a world with no custodian product, the Pop's custodian field in the pane is the
+      structured group and no longer a text box that sent a string.
+    - A fee `count_cost` typed with no currency is sent as `{amount}`, as the catalog
+      accepts it.
+  - **`list_operations` index.** The index answer of the MCP tool leaves out
+    `helpers.references` (46 KB on the default world); the answers with `group`, `names` or
+    `detail: "full"` carry it, and the tool description and the prompts say where it is.
+
+### Simulation paths unchanged in this pass
+
+Fix 7 removes the test that held this and asks for it to be shown here.
+
+- `git diff --stat a5c41a1 -- engine/config engine/simulation engine/agents engine/pipeline
+  engine/api configs client frontend tests/fixtures` is empty: no file of the config schema
+  and loader, the model, the agents, the pipeline, the simulation API, the shipped configs,
+  the TUI, the play UI or the test fixtures differs from the delivery under review.
+- `git diff --stat 6b31f59 -- docs/spec` is empty: the specs are as the spec agent left
+  them.
+- The simulation-side tests (everything outside `tests/test_wb_*` and
+  `tests/test_world_builder*`) give the same counts as at `a5c41a1`: 920 passed, 1 skipped.
+  `tests/test_money_storage.py`, which forbids the shipped container names in engine
+  source, is among them.
+- Every file this pass changes, counted from the spec commit `6b31f59`, is under
+  `engine/world_builder/`, `world-builder-frontend/`, `tools/wb_mcp_node_host_check.mjs`,
+  `tests/test_wb_*.py`, `tests/test_world_builder*.py`, `CLAUDE.md` or this file.
+- Validity is still the loader's answer. The editor has no second validator.
+
+### Agency Boundary Audit (ADR-0003)
+
+| # | Check | Result | Evidence |
+|---|---|---|---|
+| 1 | **Static boundary**: no pipeline module contains intent-generation behavior rules. | Pass | The `git diff --stat a5c41a1 -- …` of the section above is empty. |
+| 2 | **Contract**: Pop contract sections remain the sole authority for intent generation. | Pass | The editor writes YAML. It emits no intent and runs no tick. The route reader in `editor/routes.py` reads the draft to report mismatches and decides nothing at run time. |
+| 3 | **Config**: behavior-generation knobs sit under Pop config; pipeline config carries no behavior coefficients. | Pass | No shipped config changed. The scheme settlement a kit authors is two settlement demands and two payment policies, in the fields chapter `40` gives them. |
+| 4 | **Test**: tests demonstrate Pop-originated intent generation and pipeline non-generation. | Pass | Simulation-side suites as at `a5c41a1`. The acceptance tests run kit-built and edited worlds in the unchanged engine (criteria 21, 22, 24, 25, 26, 29). |
+| 5 | **Regression**: no new event implies pipeline-authored economic intent creation. | Pass | No event, snapshot field or simulation API response added or changed. |
+
+### Results at delivery
+
+Recorded on 2026-12-31, Python 3.13.18, Node 22.24, in the cloud container, on the tree
+of the work commit.
+
+| Check | Command | Result |
+|---|---|---|
+| Python suite, `tests/test_tui.py` left out | `python -m pytest tests -q -p no:cacheprovider --ignore=tests/test_tui.py` with `WB_MCP_NODE_SDK_DIR=<dir>` | **3043 passed, 1 skipped (478 s)** |
+| of which the simulation side | the same with `--ignore-glob='tests/test_wb_*' --ignore-glob='tests/test_world_builder*'` | 920 passed, 1 skipped |
+| of which the World Builder | `tests/test_wb_*.py tests/test_world_builder*.py` | 2123 passed, 0 skipped |
+| MCP and assistant tests with both SDK hosts | `tests/test_world_builder_mcp.py tests/test_world_builder_review_mcp.py tests/test_world_builder_assistant.py` with `WB_MCP_NODE_SDK_DIR=<dir>` | 169 passed, 0 skipped |
+| Page type check | `npx tsc --noEmit -p .` in `world-builder-frontend/` | clean |
+| Page tests | `npm test` in `world-builder-frontend/` | **38 files, 844 tests passed** |
+| Page fixtures | `node scripts/capture-fixtures.mjs --check <service URL>` | the five fixtures equal what the service answers; the three written by the Python capture scripts were compared by the read-only check of stage 4 and are equal |
+| Page build | `npm run build` in `world-builder-frontend/` | built; the bundle in `engine/world_builder/ui/` is the one committed (`index-Bni0Ju8X.js`, `index-CeyKE74_.css`, `elk.bundled-csHVWS3L.js`) |
+| Simulation paths unchanged | `git diff --stat a5c41a1 -- engine/config engine/simulation engine/agents engine/pipeline engine/api configs client frontend tests/fixtures` | empty |
+| Forbidden container names | the five names of `test_default_world_runs_with_the_bank_renamed_and_no_engine_code_names_it`, searched in every `.py` under `engine/` and `client/` | none |
+| Shipped ids in the editor source | every vendor, product, Pop, profile and fee id and every non-reserved intent id of the three shipped configs, searched by word in `engine/world_builder/**/*.py` | none |
+
+- **The one skip.** `tests/test_web_client_serving.py` skips one test because
+  `frontend/dist` is not built here (the play UI is not part of this pass). The TypeScript
+  SDK host test ran (`WB_MCP_NODE_SDK_DIR` named a scratch directory with SDK 1.32.3); it
+  skips where that variable is not set. The Python SDK (`mcp` 2.3.0) is installed here.
+  Neither SDK is a project dependency.
+- **`tests/test_tui.py`** is left out of the regression run. Run alone on this tree:
+  6 failed, 107 passed (the four `test_selectable_log_*` tests and the two parameters of `test_h84_older_and_live_are_keyboard_reachable_and_the_run_strip_is_unchanged`; the seventh failure recorded for the first delivery, `test_h90_world_summary_and_controls_sub_tabs`, passed this time). The same tests fail in this container on a clean `main` (no server is
+  listening and the client's reconnect notice lands in the log). This pass changes nothing
+  under `client/`.
+- **No test is marked as expected to fail**, and none was skipped or weakened to pass.
+- **Browser pass on the committed bundle** (Chromium, the page served by the service at
+  `GET /`, default world). No page error. The only console lines are the two 422 answers
+  that open the delete dialog.
+  - **Criterion 27.** `create_vendor`, `create_pop`, `kit_prepaid_issuer`, `kit_channel` and
+    `kit_four_party_card_path` were each filled through the controls and previewed valid,
+    with no textarea at any step. Existing parties came from pickers; the correspondent
+    picker offered only the custodian product. Before anything was typed, the issuer kit
+    marked `correspondent_product` and its three opening amounts as required money facts,
+    and the four-party kit marked `scheme.settlement_opening_amount`. The issuer kit's
+    purchase and refund ids were left empty, with the hint that they are read from the
+    document.
+  - **All 116 forms** were opened in full. The only textareas are `add_fee.filter` and
+    `update_fee.filter`. No field lacks a control or a name.
+  - **Route mismatch.** A batch that leaves two mismatches previews valid, shows the two
+    rows above the diff (the refund "does not raise the balance", the purchase "does not
+    lower the balance") and leaves Confirm enabled.
+  - **Companion fix.** A second product on an issuer previews invalid with
+    `E_INVOICE_PARTY_PRODUCT_MISSING` and offers one fix. Accepting it previews batch and
+    fix as valid; confirm applies them as one step, and undo restores the document.
+  - **Last product.** Deleting a linked last product opens the dialog with three
+    references. Cascade reads "Cascade: also delete vendor 'vendor_alpha'"; Rebind and
+    Remove dependents are disabled with the reason. The cascade preview lists product,
+    vendor, link and opening rows; confirm and undo work.
+  - **The last round's page fixes** were each run on the committed bundle with the scripts
+    that reproduced them: a number box holding `5e` says "Not a number." and Preview is
+    disabled; a `count_cost` with no currency is sent as `{amount}`; the custodian field
+    in a world with no custodian is the structured group; the delete dialog sends each kind
+    of reference its own target; the tray cannot be changed while its preview runs; a
+    proposal that arrives over an open tray preview or an open form waits as pending.
+
+### Criteria and the tests that show them
+
+`RK` = `tests/test_world_builder_review_kits.py`, `RE` = `tests/test_world_builder_review_editor.py`,
+`RM` = `tests/test_world_builder_review_mcp.py`, `FE/` = `world-builder-frontend/src/__tests__/`.
+The three `R*` files were written from the spec text by agents that had not implemented the
+fixes. They go through the session API, the real loader and, where a criterion says "running",
+the real engine. The implementers' own tests are in `tests/test_wb_kits.py`,
+`test_wb_routes.py`, `test_wb_companion_fixes.py`, `test_wb_rename_delete.py`,
+`test_wb_catalog_shapes.py` and `test_world_builder_mcp.py`.
+
+Spec 97:
+
+| # | Criterion | Tests | Run in the simulation |
+|---|---|---|---|
+| 21 | Issuer kit with no ids fits the shipped routes | `RK::test_c21_*` (5) | `test_c21_linked_to_the_existing_pop_a_cleared_purchase_lowers_customer_funds_at_the_new_issuer`: export loaded, engine run, the Pop's `customer_funds` row at the new issuer falls when the purchase clears |
+| 22 | Channel kit to `ctx.instrument`, to the acquirer, and the four-party kit deliver under the posted ids | `RK::test_c22_*` (5) | `test_c22_with_a_share_of_the_pops_spend_at_the_new_channel_a_purchase_moves_customer_funds`: each of the three exports run; every purchase from the new channel has a posting out of the row for its amount |
+| 23 | Two candidates fail the preview and list both; a given id is used | `RK::test_c23_*` (9) | not asked |
+| 24 | `route_mismatches[]`: reported and not refused; a pair repaired in the batch reports none; unrelated edits and kit-only worlds report none | `RK::test_c24_*` (15); `FE/PreviewDialog.findings.test.tsx`, `FE/App.previewFindings.test.tsx` | `test_c24_the_consequence_the_report_names_is_what_the_simulation_does` |
+| 25 | Kit-only four-party world loads; net purchase settlement and a net refund are paid; the opening is a required money fact; three money rows | `RK::test_c25_*` (11) | `test_c25_net_purchase_settlement_is_paid_from_the_issuers_settlement_claim_into_the_scheme_container`, `test_c25_a_net_refund_is_paid_back_from_the_scheme_container_into_the_issuers_settlement_claim`, `test_c25_an_optional_scheme_fee_is_received_in_the_same_container` |
+| 26 | `add_fee` on `Onboard` on a kit-built issuer profile loads | `RK::test_c26_*` (4) | `test_c26_the_fee_accrues_when_the_pop_onboards_to_the_kit_built_card` |
+| 27 | Five forms filled and previewed with no JSON typed; parties from pickers; money facts marked before submit | `RE::test_c27_*` (15); `FE/OperationForm.criterion27.test.tsx`, `FE/OperationForm.catalogWalk.test.tsx`, `FE/App.forms.test.tsx`; the browser run under **Results at delivery** | not asked |
+| 28 | Deleting a linked last product on the unchanged default world | `RE::test_c28_*` (5); `tests/test_world_builder_editor.py::test_c28_*`; `FE/DeleteDialog.test.tsx`, `FE/App.delete.test.tsx`; the browser run | not asked (the export after confirm is loaded) |
+| 29 | Companion fix for a second product; debtor fix when banking the first Pop and unbanking the last | `RE::test_c29_*` (7); `FE/PreviewDialog.findings.test.tsx` (accept button) | `test_c29_after_the_party_fix_the_original_product_pays_and_receives_as_before`, `test_c29_banking_the_first_pop_offers_the_debtor_fix_and_the_load_is_paid_from_claim_then_cash`, `test_c29_the_debtor_fix_adds_the_load_funding_triggers_a_rail_lacks`, `test_c29_unbanking_the_last_pop_offers_the_debtor_fix_and_the_load_is_paid_from_cash` |
+| 30 | `delete_pop` on a banked Pop does not offer `rebind` | `RE::test_c30_*` (3); `tests/test_world_builder_editor.py::test_c30_*` | not asked |
+
+Spec 101:
+
+| # | Criterion | Tests |
+|---|---|---|
+| 9 | `undo_last` refused without confirm or with a stale revision; with both it restores the document before the last batch | `RM::test_mcp_c09_*` (6, one over a real stdio process with the Python SDK client, one with a change made through the page's store); `tests/test_world_builder_mcp.py::test_c09_*`; the TypeScript SDK host check |
+| 10 | `export_world` refused on a hard error, loadable YAML for a valid draft | `RM::test_mcp_c10_*` (6); `tests/test_world_builder_mcp.py::test_c10_*`; the assistant is offered neither tool: `RM::test_mcp_c10_the_in_app_assistant_is_offered_neither_undo_last_nor_export_world`, `..._an_assistant_that_calls_either_tool_anyway_changes_and_exports_nothing` |
+
+Criteria 1–20 of spec 97 and 1–8 of spec 101 keep their tests of the first delivery
+(`test_c01_…`–`test_c20_…` in `tests/test_world_builder_editor.py`, the stdio test and its
+companions in `tests/test_world_builder_mcp.py`); they pass in the runs above. Tests that
+asserted the behavior this pass replaces were migrated, not kept: the kit tests that passed
+explicit ids only to make routes fit, the delete tests of the old last-product rule and of
+`delete_pop` with `rebind`, and the page tests of the JSON inputs.
+
+### Manual checks
+
+- **The MCP server attached to Claude Code: done.** Claude Code 2.1.358, started headless
+  with an MCP config that names only `python -m engine.world_builder.mcp` and with only the
+  server's tools allowed. The server connected and listed its 12 tools. The model read the
+  brief resource, then:
+  1. `open_session {template: "prototype_v3_runtime_example"}`: revision 0, valid, one
+     warning (`W_NEED_UNSERVED`).
+  2. `get_world_summary`: 8 vendors, 8 products, 1 Pop with `daily_active` 0.4.
+  3. `list_operations` (index, then `names: ["update_pop"]`).
+  4. `preview_operations` with `update_pop {pop_id: "pop_main", daily_active: 0.41}`: valid,
+     diff `world.pops[pop_main].daily_active` 0.4 to 0.41, no route mismatch, no companion
+     fix.
+  5. `apply_preview` with `confirm: true`: revision 1.
+  6. `undo_last {revision: 1, confirm: true}`: `update_pop` undone, revision 2, not dirty.
+  7. `export_world`: `exported: true`, and the YAML holds `daily_active: 0.4`.
+
+  The run took 14 turns with no error. It was done twice, the second time on the final
+  tree. The first run led to one change: the index answer of `list_operations` was 104 KB,
+  too large for the host to show inline, so the index no longer carries
+  `helpers.references` (limit 21 has what remains).
+- **The in-app assistant against a real OpenAI-compatible provider: not done, left to the
+  owner.** No provider key is available in this container, and the handoff says not to read
+  credentials from another tool. What was run instead: the assistant's tests against a
+  local stand-in endpoint (criterion 11 and 12 of the first delivery, and the tests that it
+  is offered neither `undo_last` nor `export_world`), and the page with a scripted endpoint
+  in the browser. To do the check: start `python -m uvicorn engine.world_builder.service:app`,
+  open the page, open the default world, connect the assistant with a base URL, model and
+  key, and ask it to change the price of a fee. The proposal should arrive as a preview that
+  names `set_fee_price`.
+
+### Review of this pass
+
+The work was done in four stages, each a set of parallel agents with separate areas,
+followed by checks by agents that had not written the code.
+
+- **Stage 1** built the seven fixes in five areas (kits, deletes, companion fixes, MCP,
+  catalog). Each area was then re-checked by a second agent that tried to break it.
+- **Stage 2** built the forms, the preview findings and the catalog shapes, with an
+  integrator that ran the whole World Builder suite.
+- **Stage 3.** Acceptance tests for criteria 21–30 and 9–10 were written from the spec text
+  by agents that had not implemented the fixes. Five reviewers then read the delivery
+  adversarially, and each finding was checked by a second agent that tried to refute it:
+  19 findings, 18 confirmed, 1 refuted. The confirmed ones were fixed, except two left for
+  a ruling (open points 15 and 16; the first is fixed in part) and one case of a third (the
+  boolean case of open point 21). The writers of the acceptance tests also found one gap in
+  the spec (open point 3).
+- **Stage 4** reviewed the stage 3 repairs the same way with four reviewers: 19 findings,
+  13 confirmed, 6 refuted. All 13 were fixed, and each fix has a test that fails without
+  it. The two that mattered most: an assistant proposal could replace the content of an
+  open tray preview so that Confirm applied the assistant's batch, and a money fact could
+  state an opening the previewed document did not hold. The refuted findings reproduce as
+  facts and were judged not to breach the spec. They are recorded as limits 22 to 24 and
+  open point 27, and one led to a change of wording in the MCP and assistant rules.
+
+After stage 4 a read-only agent ran the whole World Builder suite, the fixture checks, the
+type check, the page tests and the browser script, and made no edit. The runs under
+**Results at delivery** are mine, on the final tree.
+
+### Readings where the specs leave room
+
+Kits and routes:
+
+1. **Which routes give the issuer kit its candidates.** Spec 97 says "the ids under which
+   routes ... reach an instrument". This is read as routes followed to the instrument the
+   kit is about to create, with the roles it will bind. Where instruments exist it gives the
+   same ids, and it also fits an issuer added after a channel when no instrument exists yet.
+2. **Role selectors as candidates.** Two selectors that name the same product are one
+   candidate. Zero candidates also fail, with an empty list. An entry the author gives in
+   `instrument_roles` is bound even when no route reads it.
+3. **"Existing channels forward ... to that product"** is read as the ids under which that
+   product is visited on walks from existing channels, at any depth. For
+   `ctx.instrument.<role>` the products are what the role resolves to on the instruments the
+   channel accepts.
+4. **Authorization suggestions.** `kit_channel` keeps `Purchase-Authorization` and
+   `Refund-Authorization`; the four-party kit keeps `<spend>-Authorization`. With two
+   existing channels that deliver different authorization ids the suggestion is used and
+   nothing is refused, as the spec words it.
+5. **"The preview says where it was read"** names no field. It is a `notes[]` entry of kind
+   `read_from_document` with `message` and `source`; the page shows it in the Notes section
+   of the preview.
+6. **When a mismatch of the draft is said again.** "A route whose channel, instrument, or
+   path the batch created or changed" is read as: the product is new, its mapping differs,
+   or the mapping of the profile it binds differs, for the channel, the instrument and every
+   product the message's walk visits, branches included. A vendor-level field such as
+   `vendor_label` is not a change of the product. A profile several products bind marks the
+   routes of all of them.
+7. **Broken routes.** A route with a leg that cannot be resolved, or a cycle, is left out of
+   the mismatch report, as the spec says. The ids it does deliver still count as kit
+   candidates. An instrument whose profile is missing is left to the loader.
+8. **Posted ids** leave out reserved ids and every fee id, `penalty_fee_id` and settlement
+   demand id of any profile. A profile with no refund posting is reported as posting a
+   refund on no intent id.
+9. **The consequence sentence.** The spec writes "the refund does not raise it"; the entry
+   says "the refund does not raise the balance".
+10. **A taken product id.** The issuer kit skips fitting when its `product_id` is already
+    used, so the refusal stays `id_in_use`.
+11. **"The same resolution the loader uses"** is built as a separate reader of the raw draft
+    that shares no code with the loader and was compared with it on generated worlds. It
+    works on drafts the loader rejects.
+12. **What else a kit reads from the draft.** `x-from-document` is also on every kit
+    `currency` and on `kit_bank_pop` `claim_ref`, `opening_amount` and `daily_income`, which
+    a kit reads from the draft when they are omitted.
+
+Scheme settlement:
+
+13. **The `settlement` object** is a top-level argument of `kit_four_party_card_path`, as
+    the spec sentence words it, not `scheme.settlement`.
+14. **"Replaces `receipt_opening_amount`"** is read as: the scheme takes neither
+    `receipt_opening_amount` nor `names.receipt_container_ref`, and both are refused there.
+15. **A negative scheme opening** is accepted, like the rail's: the container belongs to a
+    sink class.
+16. **The float** is worded as the amount by which the refunds of a day exceed its
+    purchases. That matches the runs, where the purchases of a tick reached the claim before
+    the refund drew it. The engine code was not read for that order.
+17. **One row for the correspondent.** `correspondent_product` is marked with the row
+    "Issuer settlement claim", though its cash also backs the fee claim. A backing-cash
+    top-up is marked with the row of the cash it raises, because "Backing cash top-up" is
+    not a row of the spec table.
+
+Forms and catalog:
+
+18. **A hint never blocks.** "Required fields and required money facts are marked before the
+    author submits" is read as mark and warn. Only JSON Schema `required` and unreadable
+    text stop a submit; the operation makes the refusal.
+19. **No required mark on `update_*` and `set_*` top-level arguments.** The handler refuses
+    only what the result lacks, so a mark would be false. The description says it. A
+    requirement that depends on the document (the first `set_money`, `set_fx`,
+    `set_currency_catalog`) is also said in the description.
+20. **`pipeline_profile_id` of a Generic or Sink product** is marked required in every
+    world, though the operation refuses only while the document has a pipeline section.
+21. **The destination of `kit_channel` and `kit_path_sink`** is published as a choice,
+    because the condition vocabulary cannot say "does not begin with `ctx.`". In the form,
+    `destination_role` appears after the alternative is chosen.
+22. **`rebind_map` is marked required with `on_reference: rebind`**, as the spec table words
+    it. That over-marks in the one state where no reference is left and the delete takes
+    `rebind` without a map.
+23. **Typed ids stay possible in every picker.** A batch may name an entity an earlier
+    operation creates, so `x-ref` is a hint and is never enforced.
+24. **More reference kinds than the spec lists.** `trigger`, `claim`, `holder`,
+    `outgoing_intent`, the two sequence kinds, the two link kinds, `posting_rule` and
+    `asset_transfer` were added so those arguments get pickers instead of text.
+25. **"Matching entries"** is read as: by kind, by class for products, and by the `where`
+    and scope fields the mark carries. The id pickers of the two card kits are narrowed to
+    the ids of their direction; `instrument_profile_id` offers every profile and
+    `funding_rail_product` every product, because the kit accepts any and the loader judges
+    it. `claim_ref` inside `settlement_claim_ref` and `fee_claim_ref` of a product being
+    created stays free text: a claim is not among the kinds the spec lists for a picker.
+26. **What the kit id pickers offer.** `delivers_purchase` and `delivers_refund` are read
+    from every route of the draft, any channel and any instrument class, where the issuer
+    kit's own search reads prepaid channels only. With no channel in the draft the pickers
+    offer nothing and the field is typed.
+27. **Money-fact marks are on kits only**, as spec 97 §Kits words it. The editor's own fact
+    labels with no row in the spec table (`Product container opening`, `Claim opening`,
+    `Product claim`) stay.
+28. **`mcc`** is published as string or integer and shown as text. Chapter `40` says "four
+    digits"; the loader stays the judge of the value.
+29. **Which refusals return to the form.** Only `missing_argument` and `missing_money_fact`
+    that name arguments. Every other refusal stays in the preview dialog.
+30. **An empty list.** No row means "not given". A checkbox "send as an empty list" appears
+    while a list has no row, because `[]` and a missing key differ for the loader.
+31. **Emptiness is deep.** A group that is added and has nothing typed does not satisfy a
+    "holds any value" condition, so `receipt_opening_amount` appears once something is typed
+    in `fee`.
+32. **A schema with no control** would get a notice and no input; there is no JSON fallback.
+    No catalog entry has one today.
+33. **Field order** is the declared order at every depth, which keeps pairs and choices
+    together.
+34. **Where the findings sit in the preview.** The spec places mismatches above the diff.
+    Companion fixes are placed directly under them, above the operations too. The accept
+    action is offered in Inspect as well as Edit, because a proposal can be confirmed in
+    either.
+35. **An accepted fix joins the tray**, so Cancel keeps what the author accepted. A preview
+    with the fix that is refused keeps the open preview and says the fix was not added.
+
+Details pane:
+
+36. **Decision 26 is applied to the pane.** The sentence that allows raw JSON only for
+    `fees[].filter` sits under the bullet on operation and kit forms; the pane follows it as
+    well.
+37. **Groups in the pane.** An authored group has no Remove, because clearing is the
+    operation's `clear`. An unset group has Add and Remove. An authored list with every row
+    removed cannot be read unless "send as an empty list" is ticked.
+38. **The pane sends the whole value** of the argument. A structured field counts as
+    unchanged when it reads back the authored value. An integer `mcc` is sent as text once
+    its table is edited.
+
+Delete:
+
+39. **`also_deletes`** lists every entity a cascade deletes beyond the target, not only the
+    vendor of a last product: it may hold a region, a product and its vendor, or a fee. It
+    stays what a cascade at the operation's place would delete even when the batch makes the
+    cascade unusable; the message then leaves the line out.
+40. **An unreferenced last product** on a path other than `cascade` keeps the reason
+    `would_leave_vendor_without_product`, with the same details shape as
+    `references_remain`.
+41. **`rebind` on a last product** is `would_leave_vendor_without_product` rather than
+    `rebind_target_invalid`, so a caller that branches on the reason is not sent to look for
+    a better map.
+42. **When `rebind` is unavailable.** It is reported unavailable when any remaining
+    reference has no valid target in the document. On the default world with a second
+    product on an issuer, deleting the first product offers `remove_dependents` and
+    `cascade` and not `rebind`, because no other product declares the claims its opening
+    rows open.
+43. **"True for the batch" with open questions.** A path is usable when the batch can stand
+    once the other operations' own path questions are answered; those operations are left
+    out of the trial. `rebind` cannot be tried without a map and keeps its own judgment,
+    except on a last product whose `remove_dependents` trial stands.
+44. **"The same batch adds another product"** is met for a delete when any later operation
+    adds a product, even if a later delete removes it again; that later delete then answers
+    for the vendor.
+45. **`delete_pop` argument errors.** A `rebind_map` with no `on_reference: rebind` is
+    `unknown_argument`. `rebind_not_offered` is raised before the argument check, so it is
+    the answer with or without a map.
+46. **Malformed rebind targets.** A target that lacks its id field is `invalid_argument`
+    where the group marks it required. `delete_vendor` and `delete_profile` take targets of
+    several kinds, so there it stays `rebind_target_invalid`.
+47. **The dialog's pickers.** A reference is rebound through the field of the target group
+    whose `x-ref.kind` equals the reference's `target_kind`. A chosen entry also fills the
+    fields the mark's scopes name (the vendor of a product). Left out of the offer: what the
+    reference names now, and entries of the entity being deleted. A typed id is sent under
+    its id field alone.
+48. **Rebind is enabled once any target is given.** References without a target are marked,
+    not blocked; the service refuses a map that leaves one out.
+49. **`clear_product_claim`** is not a guided delete in spec 97. Its refusal takes the same
+    details shape so the dialog can show it; its `on_reference` stays `refuse |
+    remove_dependents`.
+
+Companion fixes:
+
+50. **A fix only for a reported code.** The loader stops at the first hard error, so a
+    condition masked by an earlier error gets its fix once that error is gone.
+51. **One entry per code, not one per side.** "The list of catalog operations that repair
+    it" and criterion 29 are read this way. An entry with no operations is not a shape, so
+    when no side can be repaired there is no entry.
+52. **"The right product" on each product that reads the side:** the product the side
+    already names there; a single-product vendor's product; for the grown vendor, the
+    product it owned before the batch. Anything else (an unbound role, a vendor that already
+    had several products, a Pop, a product id two vendors own) is unknown and the side gets
+    no fix.
+53. **A product the batch adds to the grown vendor names itself** when it binds the same
+    profile (the `clone_product` case), not the product the vendor owned before. Pointing
+    the copy at the original would be valid and would strand the copy's load settlement in
+    the original's claim. See the open points.
+54. **Outcome over mechanism.** The spec says to add a role with `set_role_binding` and also
+    that the same product pays and receives as before. Where the two collide on an
+    instrument, the outcome sentence wins and the side gets no fix. A narrower rule
+    (withhold only when the named product's profile has an item triggered by a settlement
+    demand) was not taken, because a later such item would then run for both instruments.
+55. **Sides read through the instrument.** Only `ctx.instrument.<role>` is such a side;
+    `ctx.instrument`, `ctx.origin`, `ctx.upstream` and `ctx.pop` never are. "Instrument"
+    means a product of an instrument class or one a Pop's `product_links` names. A role
+    bound `local` on the instrument is "not known".
+56. **Debtor fixes follow `kit_bank_pop`'s scope.** The condition is judged on the rails the
+    loader judges; the operations cover every profile that declares `sd_load_pop_to_rail`
+    with the stale token. A debtor that is neither `ctx.pop` nor `load_payer` is left alone.
+57. **How long a fix is offered.** The debtor fix is offered on every preview while its
+    condition stands. The party fix is offered only in the batch that grows the vendor,
+    which follows "no fix is offered when the vendor already owned several products".
+
+MCP:
+
+58. **Missing or mistyped `confirm` and `revision`.** Both are judged by the handler: a call
+    without `confirm` gets `confirmation_required`, and a call without `revision`, or with
+    `"1"`, `1.0` or `true`, gets `stale_revision`, never an argument error, although the
+    schema marks both required.
+59. **Refusals name the batch.** "The result names the operations undone" is met by
+    `undone.operations`. The refusals also carry `last_applied` and the current `revision`,
+    so the model can ask the user about the right batch. `undone` carries `label` beside
+    `operations`.
+60. **Reason tokens.** Spec 101 says "refused" and names none. The tokens are
+    `confirmation_required`, `stale_revision`, `nothing_to_undo` and `export_refused`.
+61. **The export refusal** is a tool result with `isError`, compact `errors` as
+    `list_diagnostics` gives them, `error_count` and `valid`.
+62. **The brief and the assistant.** The brief tells its reader to use `undo_last` and
+    `export_world`, and the in-app assistant reads the brief. One assistant rule says those
+    two tools are not its own.
+
+Tests:
+
+63. **Criterion 22, "moves `customer_funds` on a purchase".** On the unchanged funding of
+    the default world the Pop's row rises over the ticks, because the shipped links load.
+    The tests assert that each purchase from the new channel has a posting out of the row
+    for its own amount and that each tick's change equals postings in minus postings out.
+    Criterion 21 asserts a strict fall on a link that never loads.
+64. **Criterion 23, "each of those kits"** is read as the four kit uses of criteria 21 and
+    22. Criterion 24, "either shipped world", is tested on the three configs and the test
+    fixture.
+65. **"A world built only from kits".** The parties come from kits with default ids; the Pop
+    comes from `create_pop`, because no kit creates a Pop.
+66. **Criterion 25, the net refund day** is made with a `dual_message` channel at
+    `capture_rate` 0.25 and `refund_to_purchase_ratio` 1.0, with the issuer's settlement
+    claim opened at 50000 so the refund transfer is covered.
+67. **Criterion 28, "a linked product"** is read as a product link or a channel link. In the
+    page tests the confirm and undo run on a small captured world, because session states of
+    the default world are about 300 KB each; the default world is covered through REST and
+    in the browser.
+68. **Criterion 29, "still pays and receives".** The comparison covers
+    `invoice_transaction_event`, `settlement_resolution_event` and the transfers those name.
+    `fee_accrual_event` and `settlement_demand_event` differ between the runs because they
+    carry the role name the fix changes. The default Pop never withdraws, so the withdraw
+    side is run in a second case with a withdraw cadence. One fee test starts the world on
+    2026-01-20, because the shipped fee is first invoiced on tick 31.
+69. **Criterion 27 outside the browser.** The Python tests read it as: every argument of the
+    five forms has a closed control, existing parties carry a reference kind, and a form
+    filled from the catalog previews. The page tests fill the forms against the captured
+    catalog.
+70. **Spec 101 criterion 9, "the document before the last batch"** is read through
+    `export_world` on valid drafts and through `get_world_summary` on an invalid one,
+    because no tool returns the open YAML.
+
+Last review round:
+
+71. **Number notation.** A number box reads decimal notation only (`12`, `-0.5`, `.5`,
+    `5e-2`). Text such as `0x10` or `1e999` is "not a number".
+72. **An amount with no currency.** Where the catalog takes the money argument as an object
+    alone, the page sends `{amount}`. Where the schema lists `currency` as required
+    (`update_non_payment_step.fixed_amount`), the pane asks for the currency.
+73. **A proposal that arrives while a dialog is open** is not shown and stays pending. No
+    sentence of spec 97 covers it.
+74. **A tray that changed during its preview.** The answer is shown as the preview of the
+    batch that was sent. It is not the tray's: an accepted companion fix does not rewrite
+    the tray, and Confirm does not empty it.
+75. **`clone_vendor` is refused where it runs**, even if a later operation of the batch
+    would give the copy a product. A draft vendor that already has no product is not copied
+    either.
+76. **A role-name clash in a kit** is an argument check, like `instrument_roles` on the
+    issuer kit. No spec sentence forbids the name.
+77. **A rewritten opening.** When a later operation of the batch changes only the currency
+    of an opening a kit named, `given_as` is dropped too.
+78. **An omitted authorization id with several candidates** takes the kit's suggestion,
+    shown as a `default_applied` note. Only a purchase or refund id that moves money is
+    refused with candidates. The README now says so.
+
+### Open points for the spec agent
+
+1. **The mismatch definition against the engine, outgoing ids.** Spec 97 says a purchase
+   lowers the balance only when the issuer profile posts on the exact id that reaches the
+   instrument. The engine also fires a product's rules on the outgoing id of each of its own
+   synchronous legs. Case: a kit issuer declares `Card-In`, forwards it as `Book-Purchase`
+   and posts on `Book-Purchase`; the channel delivers `Card-In`. The preview reports "the
+   purchase does not lower the balance". The run posts 2349.12 from `customer_funds` to
+   `settlement_funds` over 6 ticks, and 46.99 of refunds. Rule: count the outgoing ids of
+   the instrument's own legs with the arriving ids, or keep the wording and accept the false
+   report.
+2. **The mismatch definition against the engine, destination ledger.** Purchase ids are
+   defined as triggers of postings from `customer_funds` to `settlement_funds`; the loader
+   does not require that destination. Case: the purchase posting of a kit-built world is
+   moved to a new ledger `merchant_payable`. The document stays valid with no warning, the
+   preview reports "posts a purchase on no intent id", and the run posts 2349.12 to
+   `merchant_payable` over 6 ticks. The same definition feeds the kit candidates, so such a
+   profile gives a kit no purchase id. Rule whether the destination ledger is part of the
+   definition.
+3. **Authorization ids when no channel uses the product yet.** Money-moving ids have a
+   second source (the incoming ids the destination's profile declares); authorization ids
+   have none and take the kit's suggestion. Case: a `dual_message` `kit_channel` forwards to
+   an existing acquirer that no channel uses. The clearing ids are read from the acquirer's
+   profile and the two authorization ids are suggested as `Purchase-Authorization` and
+   `Refund-Authorization`, which that profile does not declare. The preview is valid with no
+   mismatch. Once a Pop is linked the loader warns `W_SPEND_ROUTE_MISSES_INSTRUMENT`, and
+   every `Spend` there is rejected `INSTRUMENT_NOT_ON_ROUTE`. Rule: give authorization ids
+   the same second source, have the kit say so or refuse, or keep this.
+4. **Which roles `kit_prepaid_issuer` binds.** The kit table says "the roles existing routes
+   read through `ctx.instrument.<role>`"; the paragraph "Roles read from the instrument"
+   speaks of routes that forward through it. The kit binds destination roles only. A fee
+   payer or a demand side written as `ctx.instrument.<role>` on a product of the route is
+   left to the author's `instrument_roles` and to the loader. Say which reading is meant.
+5. **Companion fix, mechanism against outcome.** The `E_INVOICE_PARTY_PRODUCT_MISSING` row
+   prescribes "or adds one with `set_role_binding`" and promises that the same product pays
+   and receives as before. The engine settles an instrument's paid demands at every product
+   the instrument names by `product_id`. Measured with the first form of the fix, on the
+   default world plus a fee whose payer is `ctx.instrument.sponsor` bound to `vendor_alpha`
+   on both issuers: after the fix bound `sponsor_product` on both instruments, 20 ticks gave
+   `sd_load_rail_to_issuer` at `prod_prepaid_alpha` 40 invoices and 921246.54 against 20 and
+   804877.01 before, and the rail was invoiced 1310033.31 against 921246.54 received from
+   the Pop. The role alone, with no second product, gave the same rows. Built now: no fix
+   for such a side. Rule one of: this rule; the narrower rule (withhold only when the named
+   product's profile has a demand-triggered item); or a change to which products belong to a
+   demand's chain, which is an engine change.
+6. **Consequences of that rule.** A vendor that issuers name only by `agent_id` on a
+   card-profile contract gets no fix when it grows, and the preview shows only the loader
+   error. Should the preview say why no fix is offered when no side can be repaired? An
+   entry with no operations is not a shape the contract allows. Such a world also has no
+   manual repair without the side effect: any role on the instrument that names the other
+   issuer's product joins its chain. Is that intended for worlds where one issuer pays for
+   another's card?
+7. **A load fee under another id.** Spec 97 names `fee_funding_rail_load` for the
+   `Load-Funding` trigger, and `E_LOAD_FUNDING_UNTRIGGERED` checks only that id. In a world
+   whose rail load fee has another id and triggers on `Load`, banking the Pop plus the
+   debtor fix (and `kit_bank_pop` alike) gives a valid world in which that fee stops
+   accruing: 40 accruals and 1095.18 in 20 ticks before, none after. The fix text does not
+   say so. Rule: add the trigger to every fee of the rail that triggers on `Load`, or have
+   the preview say the fee is left behind.
+8. **The party fix is offered only in the batch that grows the vendor.** If the author
+   confirms that batch without the fix, every later preview reports
+   `E_INVOICE_PARTY_PRODUCT_MISSING` with no fix; only undo brings the offer back. Confirm
+   that this is intended.
+9. **The clone case.** On a product the batch adds to the grown vendor and that binds the
+   same profile, a side names that new product, not "the product the vendor owned before the
+   batch". Read through the instrument the same holds: on a cloned instrument
+   `ctx.instrument.<role>` stands for the clone. The spec sentence needs a ruling.
+10. **A last-product refusal does not list references to the vendor.** For a last product
+    whose vendor is also named by an `agent_id` role on another product, the refusal lists
+    the references to the product and says cascade also deletes the vendor. The reference to
+    the vendor appears only in the cascade preview's `removed`. Should the refusal list it,
+    so the dialog shows it before the author chooses?
+11. **Money facts and the float.** The "Refund settlement" row of spec 97 §Money facts reads
+    "from which the issuer's refund transfer credits the balance" and does not say that the
+    transfer draws the claim before the scheme's net refund arrives. The "Issuer settlement
+    claim" row could say it too. The measured run is under **Limits that remain**.
+12. **Does decision 26 bind the details pane?** The sentence on raw JSON sits under the
+    bullet on operation and kit forms, while the pane is called a form two bullets above.
+    The pane now follows the rule. The spec could say so, and say whether an authored object
+    may be removed from the pane.
+13. **`notes[]` as the place where a kit says where it read an id.** Spec 97 says twice that
+    "the preview says where it was read" and names no field. If `notes[]` entries of kind
+    `read_from_document` (`message`, `source`) are the contract, name them in §Session API
+    or §Fitting kits, so tests and hosts can rely on them.
+14. **Required marks that depend on the form of a value or on the draft.**
+    `destination_selector` is required when `destination_role` is not a context reference,
+    and `rebind_map` only while references remain. The first is published as a choice, the
+    second as a mark that over-marks. Say whether such a requirement must be a mark, or
+    whether the description is enough, as it is for the first `set_money`, `set_fx` and
+    `set_currency_catalog`.
+15. **What "matching entries" means for a picker.** By kind (today `instrument_profile_id`
+    offers every profile, `funding_rail_product` every product, a `custodian_role` picker
+    every bound role), or the entries the operation can take? On the default world 6 of the
+    7 profiles offered for `instrument_profile_id` are refused, and 7 of the 8 products
+    offered as the funding rail leave `E_POP_SETTLEMENT_INVALID`.
+16. **Integer-valued floats.** The catalog publishes `"type": "integer"` (and string or
+    integer for `mcc`). The argument check refuses `5.0`, which JSON Schema counts as an
+    integer: `set_scenario` with `seed: 5.0` is answered 422 "expected integer, got float",
+    and so is `mcc: 5411.0`. Rule: the service accepts it and hands the handler the integer,
+    or the contract says an integer argument is a JSON integer literal.
+17. **The same demand id in two profiles.** A demand id is checked as unused inside its
+    profile only. `kit_four_party_card_path` with `scheme.names.purchase_demand_id` equal to
+    a demand id of another profile of the default world previews valid, while a trigger
+    names a demand by id alone in any profile. The loader accepts it. Whether two profiles
+    may declare the same demand id is a question for chapters `40` and `50`.
+18. **The static route walk is exponential in fan-out.** A valid document with 12 layers of
+    two products (4096 paths per message) takes 2.7 s per validation and 5.7 s per preview
+    (4.75 s before this pass); the walk runs twice per preview. The editor's route reading
+    adds about a tenth. No bound is specified.
+19. **Candidates of a kit queued in the batch tray.** Spec 97 says the form offers a kit's
+    candidates. It does not say what the page does when the kit is one operation of a batch
+    previewed from the tray, nor that a queued operation can be edited. Built: the refusal
+    reopens that operation's form with the candidates, and each tray item has an edit
+    action. A sentence would settle it.
+20. **Keyboard operation.** Spec 97 has no criterion for keyboard use of the forms and
+    dialogs. Built: focus on open, Tab kept inside the dialog, focus returned on close, a
+    focused field never under the footer. Say so if it should be a criterion.
+21. **The catalog vocabulary is in no chapter.** The `x-` marks, the reference kinds and the
+    entry fields are published by the service and read by the page and by hosts, and they
+    are specified only in source and tests. Points the page had to settle alone: whether a
+    vendor that a product pick filled in narrows the next opening of the list (built: no);
+    when a typed map row becomes a fixed row (built: when the key input is left); whether a
+    bare `true` may stand as a whole `x-when` (built: yes); whether a boolean matches a
+    number in a condition list (the Python reference reading says yes, the page says no; no
+    catalog entry depends on it).
+22. **Two new optional keys.** `also_written_by` on a money fact and
+    `details.target_when_run` on a delete refusal are not described in spec 97. Name them if
+    they are contract.
+23. **Reason tokens of the two new tools.** Spec 101 names no reason for a refused
+    `undo_last` or `export_world`. If `confirmation_required`, `stale_revision`,
+    `nothing_to_undo` and `export_refused` are contract, name them.
+24. **A proposal that arrives while the author is busy.** Spec 97 has no sentence on a
+    proposal from the assistant or an MCP host that arrives while a preview or a form is
+    open, on which dialog a key belongs to, or on changing the tray while its preview runs.
+    Built: the proposal waits, the top dialog takes the keys, the tray is locked during its
+    preview.
+25. **Role names inside a kit.** Fixed: a destination or path role equal to the kit's own
+    role. Not fixed, same family: `names.self_agent_role` equal to `names.self_product_role`
+    is accepted and writes one role, so the vendor binding is lost; `kit_prepaid_issuer`
+    given `names.self_product_role: funding_rail_product` or `names.self_agent_role:
+    correspondent_product` is accepted, and the kit's fixed role replaces the own role. A
+    sentence on which names a kit may share would settle all three.
+26. **A kept-off side when the fix repairs nothing.** Spec 97 §Companion fixes could say
+    that a side the chain rule keeps off is named only when the fix repairs another side.
+    Today the README and the module say it.
+27. **A fee beneficiary product owned by another vendor.** A fee whose beneficiary names the
+    grown vendor by `agent_id` alone while `beneficiary_product_role` names another vendor's
+    product gets no fix, and `E_CREDITOR_RECEIPT_MISSING` remains after the offered fix.
+    That world is `E_INVOICE_PARTY_PRODUCT_INVALID` under ADR-0008 decision 101, which the
+    loader on this branch does not raise yet.
+
+### Limits that remain
+
+1. **The refund float on the issuer's settlement claim.** The issuer's refund transfer draws
+   the settlement claim in the tick; the scheme's net refund payment arrives in the
+   settlement pass. Kit-only four-party world, `dual_message`, `capture_rate` 0.25,
+   `refund_to_purchase_ratio` 1.0, scheme opening 100000, 10 ticks, claim opening 0: the
+   refund transfers of tick 2 (1554.40) and tick 5 (2105.23) fail with `INSUFFICIENT_FUNDS`,
+   are not retried and raise no operator message; the balance container ends at 45651.24
+   against 49310.87 on the `customer_funds` ledger. With an opening of 2177.74, the largest
+   daily net refund of the run, none fails. The kit says this in its texts and does not
+   check it.
+2. **A dead authorization route previews clean.** In the case of open point 3 the preview is
+   valid with no mismatch and no warning until a Pop is linked; every `Spend` at that
+   channel is then rejected.
+3. **Two false mismatch reports.** In the cases of open points 1 and 2 the preview reports a
+   mismatch although the run moves the balance. The report follows the spec's definition.
+4. **`undo_last` retried by a host.** A refusal hands back the current revision and the last
+   applied batch, so a model that reads them and calls again with `confirm: true`, without
+   asking the user, is not stopped by the server. The tool description and the prompts say
+   to ask again.
+5. **Pickers not narrowed beyond kind.** `instrument_profile_id`, `funding_rail_product` and
+   every `custodian_role` picker offer entries the kit refuses or the loader rejects. The
+   `intent_id` picker of a `delete_profile` or `delete_intent` rebind offers declared
+   intents only, though the description says "declares or forwards". A demand picker in the
+   delete dialog can offer the demand that holds the reference; the service refuses it.
+6. **Enter in a picker with no highlighted entry** submits the form with the text as typed.
+   With an entry highlighted, Enter takes the entry and submits nothing. The picker takes
+   free text on purpose, so this was left; the refusal dialog's "Edit arguments" reopens the
+   form as typed.
+7. **An integer-valued float is refused** (`5.0` for an integer argument, `5411.0` for
+   `mcc`). A browser never sends one; a client that writes whole numbers as floats meets it.
+8. **Arguments outside their condition are not refused.** A `rebind_map` sent with another
+   `on_reference` is accepted and ignored. So is the `currency` of a path sink with no fee.
+   Capture fields on a `single_message` `create_product` are left to the loader.
+9. **A delete refusal raised at the end of a batch, after a rename.** `details.references`
+   stay as the delete listed them when it ran, so their paths and descriptions name the ids
+   of that moment. The reason of a path that fails at another operation keeps that
+   operation's own words.
+10. **Two deletes with one question each.** For `[delete the last product with no path,
+    create a product, delete the new product with remove_dependents]` the first refusal
+    offers `remove_dependents` on the first delete; the next preview is then refused at the
+    third operation with `cascade` offered.
+11. **`also_written_by` is not shown.** The preview dialog lists a money fact without the
+    other writers of its row. The amount it shows is the one the batch leaves.
+12. **Facts that are not opening rows still repeat.** "Pop cash" is named once per operation
+    that wrote own funds (twice on a kit world: `create_pop` and `bind_pop_custodian`), and
+    "Backing cash top-up" once per kit that raised cash.
+13. **Companion fixes.** No entry and no explanation when no side can be repaired. The party
+    fix is gone once the growing batch is confirmed without it. A rail load fee under an id
+    other than `fee_funding_rail_load` stops accruing after the debtor fix, and the text
+    does not say so (open point 7).
+14. **Very deep and very wide routes.** On a 1200-hop chain the loader reports
+    `E_CONFIG_INVALID` from its own recursion limit, the kits answer `409
+    document_too_deep`, and the mismatch reader fails inside and the session reports an
+    empty list (logged). A wide fan costs what open point 18 gives.
+15. **`helpers.on_reference`** of the catalog still lists the four generic paths. The page
+    no longer reads it for the dialog; a host that reads it must not conclude that
+    `delete_pop` rebinds. Each operation's own enum is right.
+16. **Small form points.** Enter pressed while a typed key reads exactly a fixed key's name
+    sends the row as the fixed key's value. "Preview again" on a stale preview keeps the
+    batch with the fix and loses the "added by a fix" marks. A cascade on a last product
+    that routes read (the scheme) previews with loader errors such as
+    `E_PIPELINE_CONTEXT_REF_UNRESOLVED`; a draft may be invalid.
+17. **The page tests run on captured answers.** The five node fixtures must come from one
+    capture, and the capture needs a running service with an empty, disposable drafts
+    directory on the same machine. The three Python capture scripts are outside `--check`.
+    The assistant path with a route warning or a companion fix was run against a scripted
+    stand-in endpoint only.
+18. **A test-order dependence that predates this pass.** `tests/test_wb_inspect.py` followed
+    by `tests/test_wb_core_robustness.py` in one process fails
+    `test_export_does_not_clear_the_dirty_flag` (4 autosaves instead of 1), because the
+    first file leaves dirty sessions in the store. It fails the same way on `6b31f59` and
+    does not occur in the alphabetical order of a whole run. It still fails that way on the
+    final tree (1 failed, 153 passed for the two files run together).
+19. **Lint notes left.** `ruff --select F,E9`: `delete_ops.py` has three F402 (a loop
+    variable `ref` shadows the import; older than this pass). Two constants are unused:
+    `routes.DIRECTIONS` and `mcp/content.URI_SCHEME`.
+20. **Codes named and not yet raised.** Three validation codes that catalog entries name
+    (`E_FEE_PAYER_MISSING`, `E_INVOICE_PARTY_PRODUCT_INVALID`,
+    `E_CUSTOMER_FUNDS_LEDGER_INVALID`) are specified and not yet raised by `engine/config`.
+    They were already named at `a5c41a1`.
+21. **`list_operations` answers are large.** On the default world the index is about 55 KB
+    and the answer for one named operation about 46 KB, most of it `helpers.references`. In
+    the manual check Claude Code saved the index to a file and read it from there instead of
+    showing it inline.
+22. **An integer `mcc` becomes text.** Editing any part of a coding table in the pane sends
+    every `mcc` of the table as text, so an unquoted `mcc: 5411` shows in the diff as
+    `5411` to `"5411"`. The loader reads both the same, and no shipped config authors an
+    unquoted `mcc`.
+23. **Small page points left by the last round.** "Add to batch" and "Update in batch" in
+    an operation form stay enabled while a preview runs. After the tray's preview dialog
+    closes, focus lands on the page body, because the button that opened it was disabled.
+    The Rebind button stays enabled while some references have no target; the service then
+    refuses with a reason that is true for the draft. Under "bound role" the destination
+    picker of `kit_channel` still lists context references; choosing one with a selector is
+    refused by the kit in plain words.
+24. **A refusal in a batch that fails anyway.** A `rebind` with an invalid map on a last
+    product, in a batch whose later operation also fails, is answered with the last-product
+    reason, not the map's. A refusal can list `rebind` as usable while the batch fails with
+    it at a later operation, because `rebind` cannot be tried without a map.
+
+---
+
 ## World Builder editor and assistant, ADR-0012 (handoff 98)
 
 **Handoff:** `docs/spec/98-world-builder-editor-handoff.md`; spec `97-world-builder-editor.md`
