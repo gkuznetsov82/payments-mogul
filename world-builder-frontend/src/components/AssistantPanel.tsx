@@ -32,7 +32,10 @@
 // THE ASSISTANT NEVER APPLIES. An answer may carry previews the service
 // already made (origin `assistant`). The panel hands a preview body to
 // `onProposal`; App.tsx shows it in the ordinary preview dialog and the user
-// confirms there. This file has no call to `apply`.
+// confirms there. When the author has a dialog open as the answer arrives,
+// the page leaves it alone: the proposal stays pending in the session, and
+// Review (here, or in the page's list of waiting batches) opens it later.
+// This file has no call to `apply`.
 //
 // PROPS
 //   sessionId   the open session id. A change resets the whole panel.
@@ -40,7 +43,8 @@
 //               it disagrees with what the panel last read (the process
 //               dropped the key, or another page connected), the panel reads
 //               the status again.
-//   onProposal  (previewBody) => void. Opens the preview dialog.
+//   onProposal  (previewBody) => void. Opens the preview dialog, unless the
+//               author has a dialog open.
 //   onChanged   () => void. Called after connect, disconnect and every
 //               message exchange, so App.tsx reads the session again
 //               (assistant status, pending previews).

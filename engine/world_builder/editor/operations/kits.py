@@ -795,9 +795,34 @@ def _vendor_product(vendor_id: str, product_id: str, product_label: str, product
     }
 
 
+def _own_role_names(party: dict[str, Any]) -> dict[str, Any]:
+    """The names a kit binds to the vendor and to the product it creates,
+    keyed as `names` takes them: the author's, else the kit's suggestions.
+    Read from the arguments of the party, so no suggestion is noted."""
+    given = party.get("names")
+    given = given if isinstance(given, dict) else {}
+    return {key: given.get(key) or suggestion for key, suggestion in _SELF_SUGGESTIONS.items()}
+
+
+def _own_role_named(party: dict[str, Any], role: Any) -> Optional[str]:
+    """The key of `names` under which the party binds `role` to itself, when
+    it does. A role the new product binds to another party under that name
+    would replace the kit's own binding: the product's own role, its
+    default_product_role and every path and fee side that reads it would
+    then name the other party."""
+    for key, name in _own_role_names(party).items():
+        if role == name:
+            return key
+    return None
+
+
+_OWN_ROLE_OF = {"self_agent_role": "vendor", "self_product_role": "product"}
+
+
 def _destination(kit: str, doc: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
     """Where a channel or a path sink forwards: a context reference, or a
-    bound role with the selector the new product binds it to."""
+    bound role with the selector the new product binds it to. The bound
+    role is not one the kit binds to the new party itself."""
     role, selector = args["destination_role"], args.get("destination_selector")
     if role.startswith(CONTEXT_REF_PREFIX):
         if selector is not None:
@@ -807,6 +832,13 @@ def _destination(kit: str, doc: dict[str, Any], args: dict[str, Any]) -> dict[st
                 "intent and takes no destination_selector",
                 details={"argument": "destination_selector"})
         return {}
+    own = _own_role_named(args, role)
+    if own is not None:
+        raise OperationError(
+            "invalid_argument",
+            f"{kit}: destination_role '{role}' is the role the kit binds to the new "
+            f"{_OWN_ROLE_OF[own]} itself (names.{own}); name the destination by another role",
+            details={"argument": "destination_role", "role": role, "own_role": f"names.{own}"})
     if selector is None:
         raise OperationError(
             "missing_argument",
@@ -2168,6 +2200,10 @@ _INSTRUMENT_INTENTS = {
     },
     "additionalProperties": False,
 }
+# The roles of the path, as `names` takes them: the suggestion of each, and
+# the party of the kit that binds it (the one upstream of the party it names).
+_PATH_ROLE_SUGGESTIONS = {"acquirer_role": "acquirer", "scheme_role": "scheme", "processor_role": "processor"}
+_PATH_ROLE_BOUND_BY = {"acquirer_role": "channel", "scheme_role": "acquirer", "processor_role": "scheme"}
 _HOP_INTENTS = {
     "type": "object",
     "description": (
@@ -2565,8 +2601,24 @@ def kit_four_party_card_path(ctx: OpContext, args: dict[str, Any]) -> None:
                 "its own id at every hop",
                 details={"argument": where})
 
-    names = _Names(ctx, kit, args, {
-        "acquirer_role": "acquirer", "scheme_role": "scheme", "processor_role": "processor"})
+    names = _Names(ctx, kit, args, _PATH_ROLE_SUGGESTIONS)
+    # Each role is bound by the party upstream of the one it names, beside
+    # that party's own two roles. Checked here, where the argument is known:
+    # the nested kit would name its own destination_role.
+    for key, upstream in _PATH_ROLE_BOUND_BY.items():
+        role = names.given(key) or _PATH_ROLE_SUGGESTIONS[key]
+        own = _own_role_named(args[upstream], role)
+        if own is None:
+            continue
+        # The two cannot both be suggestions: one of them was given.
+        argument = f"names.{key}" if names.given(key) is not None else f"{upstream}.names.{own}"
+        raise OperationError(
+            "invalid_argument",
+            f"{kit}: names.{key} and {upstream}.names.{own} are both '{role}': the {upstream} "
+            f"binds one role to its own {_OWN_ROLE_OF[own]} and the other to the next party, "
+            "so each needs its own name",
+            details={"argument": argument, "role": role,
+                     "roles": [f"names.{key}", f"{upstream}.names.{own}"]})
 
     def sink(hop: str, outgoing: dict[str, str], destination_role: str,
              downstream: Optional[str]) -> None:

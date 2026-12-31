@@ -89,7 +89,8 @@ describe("which of the rules that share a trigger", () => {
     await pick(user, "pipeline_profile_id", shared.profile as string);
     await user.selectOptions(screen.getByLabelText("by trigger / by position"), "by trigger");
     // Before a trigger is picked the number is typed, as for any whole number.
-    expect(control("occurrence")).toHaveAttribute("type", "number");
+    expect(control("occurrence").tagName).toBe("INPUT");
+    expect(control("occurrence")).toHaveAttribute("inputmode", "numeric");
     await pick(user, "trigger_id", shared.id);
 
     const which = control("occurrence") as HTMLSelectElement;
@@ -115,13 +116,15 @@ describe("which of the rules that share a trigger", () => {
     await pick(user, "pipeline_profile_id", shared.profile as string);
     await user.selectOptions(screen.getByLabelText("by trigger / by position"), "by trigger");
     await pick(user, "trigger_id", alone.id);
-    expect(control("occurrence")).toHaveAttribute("type", "number");
+    expect(control("occurrence").tagName).toBe("INPUT");
+    expect(control("occurrence")).toHaveAttribute("inputmode", "numeric");
     await user.type(control("occurrence"), "0");
     expect((await submit())?.args).toEqual({ pipeline_profile_id: shared.profile, trigger_id: alone.id, occurrence: 0 });
 
     await user.clear(control("trigger_id"));
     await user.type(control("trigger_id"), "typed_by_hand");
-    expect(control("occurrence")).toHaveAttribute("type", "number");
+    expect(control("occurrence").tagName).toBe("INPUT");
+    expect(control("occurrence")).toHaveAttribute("inputmode", "numeric");
   });
 
   it("shows a number typed before the trigger was picked, also when no rule has it", async () => {
@@ -164,7 +167,8 @@ describe("which of the rules that share a trigger", () => {
     const { user } = renderForm(entryWith({ source: side }, { required: ["source"] }));
     await user.selectOptions(screen.getByLabelText("source: container"), "container");
     await user.type(control("source.container_ref"), "vault");
-    expect(control("source.occurrence")).toHaveAttribute("type", "number");
+    expect(control("source.occurrence").tagName).toBe("INPUT");
+    expect(control("source.occurrence")).toHaveAttribute("inputmode", "numeric");
   });
 });
 

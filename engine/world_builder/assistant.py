@@ -125,7 +125,8 @@ still be confirmed, so say it plainly. A companion fix names the validation code
 the operations that repair it. No fix is applied unasked: when the user accepts one, call \
 preview_operations again with the same batch plus the fix's operations. A fix changes who is \
 named on a contract and opens no money. Its text may name a contract side it does not repair, \
-with the reason; tell the user that too, because the error for that side stays.
+with the reason; tell the user that too, because the next preview may still report the error \
+for that side.
 9. Leave a kit's purchase, refund and authorization intent ids out of a proposal unless the \
 user named them or the kit asked for a choice. The kit reads them from the routes and issuer \
 profiles the world already has, and the preview says where each was read. The same holds for \

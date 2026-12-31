@@ -43,16 +43,19 @@ previewed document reports:
     beneficiary of a fee keeps its role and is given
     `beneficiary_product_role`. Any other context reference names its party
     for an intent and is never such a side. A side that is such a side and
-    gets no fix is named in the text.
+    gets no fix is named in the text of the fix when the fix repairs another
+    side. When it repairs none, no fix is offered and the loader's error
+    stands, with nothing naming the side.
 
     A new role is never bound on an instrument when it would name a product
     the instrument does not name yet. When a settlement demand is paid, the
     items it triggers run at every product the instrument of its chain names
     by `product_id`. A role that adds a product there makes that product's
     profile run for the instrument's demands too, so the product would no
-    longer pay and receive as before the batch. Such a side gets no fix. A
-    role that names the instrument itself, or a product the instrument
-    already names by `product_id`, adds nothing and is bound.
+    longer pay and receive as before the batch. Such a side gets no fix, and
+    is named as the paragraph above says. A role that names the instrument
+    itself, or a product the instrument already names by `product_id`, adds
+    nothing and is bound.
 
 `E_POP_SETTLEMENT_INVALID`
     The debtor of a rail's `sd_load_pop_to_rail` is out of step with whether

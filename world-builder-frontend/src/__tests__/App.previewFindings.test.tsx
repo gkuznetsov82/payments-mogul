@@ -64,6 +64,58 @@ const batchOps = () =>
     .getAllByTestId("preview-operation")
     .map((li) => li.getAttribute("data-op"));
 
+const trayOps = () =>
+  screen.queryAllByTestId("batch-item").map((item) => item.getAttribute("data-op"));
+
+/** Give one argument of the open operation form, whatever control it is. */
+async function giveArgument(user: User, name: string, value: string) {
+  const control = await screen.findByTestId(`arg-${name}`);
+  if (control instanceof HTMLSelectElement) {
+    await user.selectOptions(control, value);
+  } else {
+    await user.clear(control);
+    await user.type(control, value);
+  }
+}
+
+/** Open the form of `unbind_pop_custodian` and give its arguments. */
+async function openUnbankForm(user: User) {
+  await user.click(screen.getByTestId("mode-edit"));
+  const filter = await screen.findByTestId("operations-filter");
+  await user.clear(filter);
+  await user.type(filter, UNBANK[0].op);
+  await user.click(
+    screen.getAllByTestId("operation-item").find((b) => b.getAttribute("data-op") === UNBANK[0].op)!,
+  );
+  await screen.findByTestId("operation-form");
+  for (const [name, value] of Object.entries(UNBANK[0].args)) {
+    await giveArgument(user, name, String(value));
+  }
+}
+
+/** Queue `unbind_pop_custodian` of the Pop through its form. */
+async function queueUnbank(user: User) {
+  await openUnbankForm(user);
+  await user.click(screen.getByTestId("operation-form-add-to-batch"));
+  await waitFor(() => expect(screen.queryByTestId("operation-form-dialog")).toBeNull());
+}
+
+/** Hold the answers to the requests whose path ends with `pathEnd` until the
+ *  returned function is called: the service is slow for those, and the
+ *  author goes on meanwhile. */
+function holdAnswers(pathEnd: string): () => void {
+  const inner = globalThis.fetch;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) =>
+    String(input).split("?")[0].endsWith(pathEnd)
+      ? gate.then(() => inner(input, init))
+      : inner(input, init)) as typeof fetch;
+  return release;
+}
+
 describe("App: a companion fix of an MCP host's proposal", () => {
   it("is shown with its action; accepting previews the host's batch followed by the fix, and the new preview replaces the old one", async () => {
     const { service, user } = await start();
@@ -251,36 +303,6 @@ describe("App: a proposal of the assistant", () => {
 });
 
 describe("App: a companion fix of the batch tray's preview", () => {
-  const trayOps = () =>
-    screen.queryAllByTestId("batch-item").map((item) => item.getAttribute("data-op"));
-
-  /** Give one argument of the open operation form, whatever control it is. */
-  async function giveArgument(user: User, name: string, value: string) {
-    const control = await screen.findByTestId(`arg-${name}`);
-    if (control instanceof HTMLSelectElement) {
-      await user.selectOptions(control, value);
-    } else {
-      await user.clear(control);
-      await user.type(control, value);
-    }
-  }
-
-  /** Queue `unbind_pop_custodian` of the Pop through its form. */
-  async function queueUnbank(user: User) {
-    await user.click(screen.getByTestId("mode-edit"));
-    const filter = await screen.findByTestId("operations-filter");
-    await user.type(filter, UNBANK[0].op);
-    await user.click(
-      screen.getAllByTestId("operation-item").find((b) => b.getAttribute("data-op") === UNBANK[0].op)!,
-    );
-    await screen.findByTestId("operation-form");
-    for (const [name, value] of Object.entries(UNBANK[0].args)) {
-      await giveArgument(user, name, String(value));
-    }
-    await user.click(screen.getByTestId("operation-form-add-to-batch"));
-    await waitFor(() => expect(screen.queryByTestId("operation-form-dialog")).toBeNull());
-  }
-
   it("joins the tray: Cancel keeps the batch with the fix, Confirm applies both and empties the tray", async () => {
     const { service, user } = await start();
     await queueUnbank(user);
@@ -328,5 +350,165 @@ describe("App: a companion fix of the batch tray's preview", () => {
     await waitFor(() => expect(service.callsTo("POST", "/undo")).toHaveLength(1));
     expect(service.state.undo_depth).toBe(0);
     expect(service.unanswered).toEqual([]);
+  });
+});
+
+describe("App: a proposal of the assistant that arrives while the author has a dialog open", () => {
+  /** Ask the assistant for the batch of two; its answer is held back. */
+  async function askHeld(user: User) {
+    const asked = findings.assistantKiosk();
+    await waitFor(() => expect(screen.getByTestId("assistant-input")).toBeEnabled());
+    await user.type(screen.getByTestId("assistant-input"), asked.request!.text);
+    const release = holdAnswers("/assistant/message");
+    await user.click(screen.getByTestId("assistant-send"));
+    return { proposal: asked.body.preview!, release };
+  }
+
+  /** The answer has arrived: the panel lists its proposal. */
+  async function answered(previewId: string) {
+    await waitFor(() =>
+      expect(
+        screen.queryAllByTestId("assistant-proposal").map((li) => li.getAttribute("data-preview-id")),
+      ).toContain(previewId),
+    );
+  }
+
+  it("does not replace the open preview of the tray: Confirm applies the tray's batch, and the proposal waits", async () => {
+    const { service, user } = await start();
+    await queueUnbank(user);
+    const { proposal, release } = await askHeld(user);
+    expect(proposal.operations.map((o) => o.op)).not.toEqual(UNBANK.map((o) => o.op));
+
+    // The author previews the tray while the model is still working.
+    await user.click(screen.getByTestId("batch-preview"));
+    await screen.findByTestId("preview-dialog");
+    expect(shownPreviewId()).toBe(findings.unbank().body.preview_id);
+    expect(batchOps()).toEqual(UNBANK.map((o) => o.op));
+
+    // The answer arrives. The dialog the author opened is as it was.
+    release();
+    await answered(proposal.preview_id);
+    expect(screen.getAllByRole("dialog")).toHaveLength(1);
+    expect(shownPreviewId()).toBe(findings.unbank().body.preview_id);
+    expect(dialog().getByTestId("preview-status").textContent).not.toContain("proposed by assistant");
+    expect(batchOps()).toEqual(UNBANK.map((o) => o.op));
+    expect(trayOps()).toEqual(UNBANK.map((o) => o.op));
+    // The proposal is not lost: it waits, in the list of the page and in the panel.
+    expect(
+      screen.getAllByTestId("pending-preview").map((b) => b.getAttribute("data-preview-id")),
+    ).toContain(proposal.preview_id);
+    const listed = screen
+      .getAllByTestId("assistant-proposal")
+      .find((li) => li.getAttribute("data-preview-id") === proposal.preview_id)!;
+    expect(within(listed).getByTestId("assistant-proposal-review")).toBeEnabled();
+
+    // Confirm applies what the dialog shows: the tray's batch (with its fix),
+    // and the tray empties. Nothing of the assistant's batch was applied.
+    await acceptFix(user);
+    await waitFor(() => expect(shownPreviewId()).toBe(findings.unbankFixed().body.preview_id));
+    await user.click(dialog().getByTestId("preview-confirm"));
+    await waitFor(() => expect(screen.queryByTestId("preview-dialog")).toBeNull());
+    expect(service.callsTo("POST", "/apply").map((c) => c.body)).toEqual([
+      { preview_id: findings.unbankFixed().body.preview_id },
+    ]);
+    expect(service.state.applied_operations).toEqual([...UNBANK, ...FIX.operations]);
+    expect(screen.queryByTestId("batch-tray")).toBeNull();
+    expect(service.unanswered).toEqual([]);
+  });
+
+  it("does not open over an operation form: the form keeps what was typed, and Review opens the proposal afterwards", async () => {
+    const byAssistant = findings.assistantKiosk().body.preview!;
+    const service = smallService({
+      // The service answers a pending preview by its id, the assistant's too.
+      extra: (call) =>
+        call.method === "GET" && call.path.endsWith(`/preview/${byAssistant.preview_id}`)
+          ? { status: 200, body: byAssistant }
+          : undefined,
+    });
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByTestId("session-status");
+    await waitFor(() => expect(service.callsTo("GET", "/operations")).toHaveLength(1));
+
+    const { proposal, release } = await askHeld(user);
+    await openUnbankForm(user);
+    const typed = screen.getByTestId(`arg-${Object.keys(UNBANK[0].args)[0]}`) as HTMLInputElement;
+    const value = typed.value;
+    expect(value).not.toBe("");
+
+    release();
+    await answered(proposal.preview_id);
+    // The form is the only dialog, with what the author typed.
+    expect(screen.queryByTestId("preview-dialog")).toBeNull();
+    expect(screen.getAllByRole("dialog").map((d) => d.getAttribute("data-testid"))).toEqual([
+      "operation-form-dialog",
+    ]);
+    expect((screen.getByTestId(`arg-${Object.keys(UNBANK[0].args)[0]}`) as HTMLInputElement).value).toBe(value);
+
+    // With the form closed, the proposal is opened from the list of batches that wait.
+    await user.click(screen.getByTestId("operation-form-cancel"));
+    await waitFor(() => expect(screen.queryByTestId("operation-form-dialog")).toBeNull());
+    await reviewPending(user, proposal.preview_id);
+    expect(shownPreviewId()).toBe(proposal.preview_id);
+    expect(dialog().getByTestId("preview-status").textContent).toContain("proposed by assistant");
+    expect(service.callsTo("POST", "/apply")).toHaveLength(0);
+    expect(service.unanswered).toEqual([]);
+  });
+
+  it("a proposal opened from the list is never the tray's: confirming it keeps the tray", async () => {
+    // The tray's preview was open and cancelled; the next preview shown is a
+    // proposal of another origin.
+    const { service, user } = await start();
+    await queueUnbank(user);
+    await user.click(screen.getByTestId("batch-preview"));
+    await screen.findByTestId("preview-dialog");
+    await user.click(dialog().getByTestId("preview-cancel"));
+    await waitFor(() => expect(screen.queryByTestId("preview-dialog")).toBeNull());
+    await reviewPending(user, findings.mcpUnbank().body.preview_id);
+    await acceptFix(user);
+    await waitFor(() => expect(shownPreviewId()).toBe(findings.unbankFixed().body.preview_id));
+    // The host's batch with the fix is the author's own batch now, not the tray's.
+    expect(trayOps()).toEqual(UNBANK.map((o) => o.op));
+    await user.click(dialog().getByTestId("preview-confirm"));
+    await waitFor(() => expect(screen.queryByTestId("preview-dialog")).toBeNull());
+    expect(service.callsTo("POST", "/apply")).toHaveLength(1);
+    expect(trayOps()).toEqual(UNBANK.map((o) => o.op));
+  });
+});
+
+describe("App: the tray changes while its preview is on the way", () => {
+  it("the answer is the preview of the batch that was sent, not the tray's: confirming it keeps the changed tray", async () => {
+    const { service, user } = await start();
+    await queueUnbank(user);
+    // The queued operation is opened again and previewed from its form.
+    await user.click(screen.getByTestId("batch-item-edit"));
+    await screen.findByTestId("operation-form");
+    const release = holdAnswers("/preview");
+    await user.click(screen.getByTestId("operation-form-submit"));
+    await waitFor(() => expect(screen.getByTestId("operation-form-submit")).toHaveTextContent("Previewing"));
+    // While the answer is on the way the author changes the operation in the tray.
+    const [name] = Object.keys(UNBANK[0].args);
+    await giveArgument(user, name, "pop_changed_meanwhile");
+    await user.click(screen.getByTestId("operation-form-add-to-batch"));
+    await waitFor(() => expect(screen.queryByTestId("operation-form-dialog")).toBeNull());
+    const changed = screen.getByTestId("batch-item").getAttribute("title");
+    expect(changed).toContain("pop_changed_meanwhile");
+
+    release();
+    await screen.findByTestId("preview-dialog");
+    // The dialog shows the batch that was sent.
+    expect(service.previewed()).toEqual([UNBANK]);
+    expect(shownPreviewId()).toBe(findings.unbank().body.preview_id);
+    // A fix accepted there joins that batch, not the tray.
+    await acceptFix(user);
+    await waitFor(() => expect(shownPreviewId()).toBe(findings.unbankFixed().body.preview_id));
+    expect(screen.getAllByTestId("batch-item")).toHaveLength(1);
+    expect(screen.getByTestId("batch-item").getAttribute("title")).toBe(changed);
+    await user.click(dialog().getByTestId("preview-confirm"));
+    await waitFor(() => expect(screen.queryByTestId("preview-dialog")).toBeNull());
+    expect(service.callsTo("POST", "/apply")).toHaveLength(1);
+    // What the author changed meanwhile is still queued.
+    expect(screen.getAllByTestId("batch-item")).toHaveLength(1);
+    expect(screen.getByTestId("batch-item").getAttribute("title")).toBe(changed);
   });
 });

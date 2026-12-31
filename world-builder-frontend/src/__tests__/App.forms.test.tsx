@@ -158,7 +158,7 @@ describe("a kit that asks the author to choose among candidates", () => {
     // What the author typed is kept.
     expect(control("vendor_id")).toHaveValue("vendor_1");
     expect(control("funding_rail_product.product_id")).toHaveValue(RAIL.id);
-    expect(control("fee_claim_opening_amount")).toHaveValue(0);
+    expect(control("fee_claim_opening_amount")).toHaveValue("0");
 
     // The map got the row of the role the kit asks about, with its candidates.
     expect(screen.getByRole("group", { name: "instrument_roles" })).toHaveAttribute("data-count", "1");
@@ -295,7 +295,7 @@ describe("a queued kit that asks the author to choose among candidates", () => {
     // The form holds what was queued.
     expect(control("vendor_id")).toHaveValue("vendor_1");
     expect(control("correspondent_product.product_id")).toHaveValue(BANK.id);
-    expect(control("fee_claim_opening_amount")).toHaveValue(0);
+    expect(control("fee_claim_opening_amount")).toHaveValue("0");
     // The candidates of the batch are buttons.
     const offered = within(screen.getByRole("group", { name: `Candidates for ${ROLE_PATH}` })).getAllByRole(
       "button",

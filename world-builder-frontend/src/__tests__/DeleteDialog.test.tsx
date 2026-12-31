@@ -332,6 +332,105 @@ describe("DeleteDialog", () => {
     });
   });
 
+  it("product and vendor references of a deleted vendor: each picker for all gives its own kind its target, and what is sent is what is shown", async () => {
+    // The default world with two roles that name the scheme by agent_id: the
+    // refusal of `delete_vendor` as the service answers it (two references to
+    // its product, two to the vendor).
+    const defaultCatalog = lastProductCaptured.catalog().body;
+    const roleRef = (owner: string, role: string, kind: "product" | "vendor") => {
+      const [vendorId, productId] = owner.split("/");
+      const base = `world.vendor_agents[${vendorId}].products[${productId}].pipeline_role_bindings.entity_roles.${role}`;
+      return {
+        path: kind === "vendor" ? `${base}.agent_id` : base,
+        kind: "role_selector",
+        description: `product ${owner} binds role '${role}'`,
+        owner: { kind: "product", id: owner },
+        target_kind: kind,
+        target:
+          kind === "vendor"
+            ? { vendor_id: "vendor_scheme" }
+            : { vendor_id: "vendor_scheme", product_id: "prod_scheme_access" },
+        current: kind === "vendor" ? "vendor_scheme" : "prod_scheme_access",
+      };
+    };
+    const listed = [
+      roleRef("vendor_alpha/prod_prepaid_alpha", "scheme_access_product", "product"),
+      roleRef("vendor_beta/prod_prepaid_beta", "scheme_access_product", "product"),
+      roleRef("vendor_acquirer_row/prod_acquiring", "scheme_agent", "vendor"),
+      roleRef("vendor_processor/prod_processor_services", "scheme_agent", "vendor"),
+    ];
+    const [product1, product2, vendor1, vendor2] = listed.map((ref) => ref.path);
+    const vendorRefusal: Refusal = {
+      reason: "references_remain",
+      message: "delete_vendor: vendor 'vendor_scheme' is still referenced in 4 place(s)",
+      operation: "delete_vendor",
+      index: 0,
+      from_kit: null,
+      details: {
+        target: { kind: "vendor", vendor_id: "vendor_scheme" },
+        references: listed,
+        choices: ["cancel", "rebind", "remove_dependents", "cascade"],
+        unavailable: {},
+        also_deletes: [],
+      },
+    };
+    const { onChoose, user } = setup({
+      refusal: vendorRefusal,
+      operation: { op: "delete_vendor", args: { vendor_id: "vendor_scheme" } },
+      catalog: defaultCatalog,
+      choices: offeredPaths(defaultCatalog, "delete_vendor")!,
+    });
+    expect(screen.getAllByTestId("delete-rebind-all").map((el) => el.getAttribute("data-field"))).toEqual([
+      "product_id",
+      "vendor_id",
+    ]);
+
+    // A product for all: the product references take it, with its vendor.
+    // The references to the vendor do not: the vendor of a product chosen
+    // for other references is not a vendor chosen for them.
+    await choose(user, pickerForAll("product_id"), "prod_acquiring");
+    const allProduct = screen
+      .getAllByTestId("delete-rebind-all-field")
+      .find((el) => el.getAttribute("data-field") === "product_id")!;
+    expect(within(allProduct).getByTestId("delete-rebind-all-filled")).toHaveTextContent(
+      "with vendor_id vendor_acquirer_row",
+    );
+    expect(targetSources()).toEqual({ [product1]: "all", [product2]: "all", [vendor1]: "none", [vendor2]: "none" });
+    expect(picker(product1)).toHaveAttribute("placeholder", "the target for all: prod_acquiring");
+    expect(screen.getByTestId("delete-rebind-missing")).toHaveTextContent("2 references have no target yet");
+    const acquiring = { product_id: "prod_acquiring", vendor_id: "vendor_acquirer_row" };
+    await user.click(screen.getByTestId("delete-rebind"));
+    expect(onChoose).toHaveBeenLastCalledWith("rebind", { [product1]: acquiring, [product2]: acquiring });
+
+    // A vendor for all, beside it: the vendor references take that vendor,
+    // and the product references keep the product with ITS vendor.
+    await choose(user, pickerForAll("vendor_id"), "vendor_processor");
+    expect(within(allProduct).getByTestId("delete-rebind-all-filled")).toHaveTextContent(
+      "with vendor_id vendor_acquirer_row",
+    );
+    expect(targetSources()).toEqual({ [product1]: "all", [product2]: "all", [vendor1]: "all", [vendor2]: "all" });
+    expect(picker(vendor1)).toHaveAttribute("placeholder", "the target for all: vendor_processor");
+    expect(screen.queryByTestId("delete-rebind-missing")).toBeNull();
+    await user.click(screen.getByTestId("delete-rebind"));
+    expect(onChoose).toHaveBeenLastCalledWith("rebind", {
+      [product1]: acquiring,
+      [product2]: acquiring,
+      [vendor1]: { vendor_id: "vendor_processor" },
+      [vendor2]: { vendor_id: "vendor_processor" },
+    });
+
+    // A reference with its own target keeps it.
+    await choose(user, picker(vendor2), "vendor_alpha");
+    expect(targetSources()[vendor2]).toBe("own");
+    await user.click(screen.getByTestId("delete-rebind"));
+    expect(onChoose).toHaveBeenLastCalledWith("rebind", {
+      [product1]: acquiring,
+      [product2]: acquiring,
+      [vendor1]: { vendor_id: "vendor_processor" },
+      [vendor2]: { vendor_id: "vendor_alpha" },
+    });
+  });
+
   it("narrows a picker by the arguments of the delete: the other ledgers of the same profile", async () => {
     const defaultCatalog = lastProductCaptured.catalog().body;
     const ledger = lastProductCaptured.ledgerRefused().body.refusal!;

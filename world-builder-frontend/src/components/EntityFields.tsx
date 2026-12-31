@@ -22,6 +22,7 @@ import type { ArgumentSchema, Catalog, InspectField, ReferenceIndex } from "../l
 import {
   groupFrame,
   groupFromValue,
+  parseNumber,
   readField,
   stateFromValue,
   type FieldState,
@@ -303,8 +304,13 @@ export function inputKind(field: InspectField, context?: FieldContext | null): I
     case "money":
       return "money";
     case "enum":
-    case "ref":
       return optionsOf(field).length > 0 ? "select" : "text";
+    case "ref":
+      if (optionsOf(field).length > 0) return "select";
+      // With nothing to choose from, a reference that is an object in the
+      // catalog (a product with its vendor) takes the controls of that
+      // object; a reference that is one id is typed.
+      return context && controlOf(context.schema) === "group" ? "structured" : "text";
     case "list": {
       // A list of declared values is a set of checkboxes; any other list
       // takes the controls of its schema.
@@ -467,9 +473,16 @@ export function readDraft(
           error: currency !== "" && isUnset(original) ? "Give an amount with the currency." : EMPTY_HINT,
         };
       }
-      const amount = Number(raw);
-      if (!Number.isFinite(amount)) return { state: "invalid", error: "Not a number." };
-      value = currency === "" ? amount : { amount, currency };
+      const amount = parseNumber(raw);
+      if (amount === null) return { state: "invalid", error: "Not a number." };
+      // The catalog says which forms the argument takes: a number or a
+      // money object, or the object alone. For the object alone an amount
+      // with no currency is `{amount}`, never the bare number.
+      const objectOnly = context ? controlOf(context.schema) === "group" : false;
+      if (objectOnly && currency === "" && (context?.schema.required ?? []).includes("currency")) {
+        return { state: "invalid", error: "Give a currency." };
+      }
+      value = currency !== "" ? { amount, currency } : objectOnly ? { amount } : amount;
       // `120` and `120.00` are the same authored amount.
       if (isMoneyObject(original) && isMoneyObject(value)) {
         if (Number(original.amount) === amount && (original.currency ?? "") === currency) {
@@ -481,8 +494,8 @@ export function readDraft(
     case "number":
     case "integer": {
       if (raw === "") return isUnset(original) ? { state: "unchanged" } : { state: "invalid", error: EMPTY_HINT };
-      const n = Number(raw);
-      if (!Number.isFinite(n)) return { state: "invalid", error: "Not a number." };
+      const n = parseNumber(raw);
+      if (n === null) return { state: "invalid", error: "Not a number." };
       if (kind === "integer" && !Number.isInteger(n)) return { state: "invalid", error: "Not a whole number." };
       value = n;
       break;
@@ -616,11 +629,15 @@ export function FieldInput({ field, draft, inputId, onChange, context, errors, o
       );
     case "number":
     case "integer":
+      // A text input: what is typed is what is held, so text that is not a
+      // number is reported and not read as an empty box.
       return (
         <input
           id={inputId}
-          type="number"
-          step={kind === "integer" ? 1 : "any"}
+          type="text"
+          inputMode={kind === "integer" ? "numeric" : "decimal"}
+          autoComplete="off"
+          spellCheck={false}
           data-testid={testId}
           value={draft.text}
           onChange={(e) => set(e.target.value)}
@@ -631,8 +648,10 @@ export function FieldInput({ field, draft, inputId, onChange, context, errors, o
         <span className="wb-entity-money">
           <input
             id={inputId}
-            type="number"
-            step="any"
+            type="text"
+            inputMode="decimal"
+            autoComplete="off"
+            spellCheck={false}
             data-testid={testId}
             aria-label={`${field.label} amount`}
             value={draft.text}

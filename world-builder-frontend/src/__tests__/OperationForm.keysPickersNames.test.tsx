@@ -55,9 +55,9 @@ describe("a map with a fixed key: typing an authored key", () => {
     expect(key).toHaveFocus();
     expect(key).toHaveValue("default_dining");
     expect(control("coding_table.default_dining.mcc")).toHaveValue("5812");
-    expect(control("coding_table.default_dining.threeds_rate")).toHaveValue(0.3);
+    expect(control("coding_table.default_dining.threeds_rate")).toHaveValue("0.3");
     expect(control("coding_table.default.mcc")).toHaveValue("");
-    expect(control("coding_table.default.threeds_rate")).toHaveValue(null);
+    expect(control("coding_table.default.threeds_rate")).toHaveValue("");
 
     // What is sent holds the authored key with its own values.
     await user.type(control("coding_table.default.mcc"), "5999");

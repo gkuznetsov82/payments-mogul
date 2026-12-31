@@ -271,10 +271,39 @@ describe("useEditorSession", () => {
   it("showPreview adopts a preview another origin proposed", async () => {
     const { hook } = await openBlank();
     const body = { ...captured.previewVendor().body, origin: "assistant" };
-    act(() => hook.result.current.showPreview(body));
+    let shown = false;
+    act(() => {
+      shown = hook.result.current.showPreview(body);
+    });
+    expect(shown).toBe(true);
     const preview = hook.result.current.currentPreview!;
     expect(preview.kind).toBe("proposed");
     expect(preview.operations).toEqual(body.operations);
+  });
+
+  it("showPreview does not replace a preview that is open, also one that arrived in the same turn", async () => {
+    const { hook } = await openBlank();
+    const proposal = { ...captured.previewVendor().body, origin: "assistant", preview_id: "prev_of_the_assistant" };
+    let shown = true;
+    // The page's own preview and the proposal arrive before any render.
+    await act(async () => {
+      await hook.result.current.preview(VENDOR_BATCH);
+      shown = hook.result.current.showPreview(proposal);
+    });
+    expect(shown).toBe(false);
+    const open = hook.result.current.currentPreview!;
+    if (open.kind !== "proposed") throw new Error("no proposed preview");
+    expect(open.body.preview_id).toBe(captured.previewVendor().body.preview_id);
+    expect(open.operations).toBe(VENDOR_BATCH);
+    // Once the author closed it, the proposal can be shown.
+    act(() => hook.result.current.cancelPreview());
+    act(() => {
+      shown = hook.result.current.showPreview(proposal);
+    });
+    expect(shown).toBe(true);
+    const next = hook.result.current.currentPreview!;
+    if (next.kind !== "proposed") throw new Error("no proposed preview");
+    expect(next.body.preview_id).toBe("prev_of_the_assistant");
   });
 
   it("a failed open reports the error and holds no session", async () => {

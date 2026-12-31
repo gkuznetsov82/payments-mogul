@@ -126,7 +126,6 @@
 /* `.wb-pane textarea` of styles.css is the YAML box (tall, growing); the
    inputs of a field are small, so these rules are one class more specific. */
 .wb-entity-panel .wb-entity-field input[type="text"],
-.wb-entity-panel .wb-entity-field input[type="number"],
 .wb-entity-panel .wb-entity-field select,
 .wb-entity-panel .wb-entity-field textarea {
   background: var(--wb-bg);

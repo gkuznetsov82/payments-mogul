@@ -17,6 +17,7 @@ import {
   jsonText,
   readDraft,
   refText,
+  structuredInitial,
 } from "../components/EntityFields";
 import type {
   Catalog,
@@ -27,6 +28,7 @@ import type {
   SessionState,
 } from "../lib/editorTypes";
 import { FieldFocusProvider, type FieldFocus } from "../lib/fieldFocus";
+import { readField, type FormReport } from "../lib/formState";
 import { inspectPath } from "../lib/inspectApi";
 import { captured, installFetch, respond, type Captured, type RecordedCall } from "./editorHarness";
 import { capturedCatalog } from "./formHarness";
@@ -359,12 +361,14 @@ describe("EntityPanel in Edit", () => {
     expect(fieldEl("onboarding_friction")).toHaveAttribute("data-input", "structured");
     const min = part("onboarding_friction", "onboarding_friction.min") as HTMLInputElement;
     const max = part("onboarding_friction", "onboarding_friction.max") as HTMLInputElement;
-    expect([min.type, min.value]).toEqual(["number", "0.1"]);
-    expect([max.type, max.value]).toEqual(["number", "0.25"]);
+    // A number is typed in a text box with a decimal keypad: what is typed
+    // is what the pane holds, so text that is no number can be reported.
+    expect([min.type, min.getAttribute("inputmode"), min.value]).toEqual(["text", "decimal", "0.1"]);
+    expect([max.type, max.getAttribute("inputmode"), max.value]).toEqual(["text", "decimal", "0.25"]);
     // An authored group is not taken away in the pane.
     expect(within(friction).queryByRole("button", { name: "Remove onboarding_friction" })).toBeNull();
     const opening = screen.getByTestId("entity-input-opening_amount") as HTMLInputElement;
-    expect(opening.type).toBe("number");
+    expect([opening.type, opening.getAttribute("inputmode")]).toEqual(["text", "decimal"]);
     expect(opening.value).toBe("0");
     expect((screen.getByTestId("entity-input-opening_amount-currency") as HTMLInputElement).value).toBe("USD");
     // Nothing is changed yet.
@@ -378,9 +382,11 @@ describe("EntityPanel in Edit", () => {
     renderPanel({ mode: "edit", nodeId: "pop:pop_main" });
     await screen.findByTestId("entity-header");
     const count = screen.getByTestId("entity-input-pop_count") as HTMLInputElement;
-    expect(count.type).toBe("number");
-    expect(count.step).toBe("1");
-    expect((screen.getByTestId("entity-input-daily_onboard") as HTMLInputElement).step).toBe("any");
+    expect([count.type, count.getAttribute("inputmode")]).toEqual(["text", "numeric"]);
+    const onboard = screen.getByTestId("entity-input-daily_onboard") as HTMLInputElement;
+    expect([onboard.type, onboard.getAttribute("inputmode")]).toEqual(["text", "decimal"]);
+    // A field that is text has no keypad hint.
+    expect(screen.getByTestId("entity-input-pop_label")).not.toHaveAttribute("inputmode");
     const known = screen.getAllByTestId("entity-input-known") as HTMLInputElement[];
     expect(known).toHaveLength(2);
     expect(known[0].type).toBe("checkbox");
@@ -597,6 +603,176 @@ describe("EntityPanel in Edit", () => {
         },
       },
     ]);
+  });
+
+  it("text in a number box that is no number is reported, also for a value that is not authored", async () => {
+    // What is typed in a number box is what the pane holds: `5e` is not read
+    // as an empty box, so the field is not silently left out of the batch.
+    const user = userEvent.setup();
+    const answer = service("fee");
+    const fields = allFields(answer.body);
+    const percentage = fields.find((f) => f.key === "amount_percentage" && f.edit?.op === "set_fee_price")!;
+    const due = fields.find((f) => f.key === "payment_due_date_offset_days")!;
+    expect(percentage.value).toBeNull();
+    inspectAnswers(answer);
+    const { onPreview } = renderPanel({ mode: "edit", nodeId: answer.body.node_id });
+    await screen.findByTestId("entity-header");
+    const price = sectionEl("Price");
+    const box = within(price).getByTestId("entity-input-amount_percentage") as HTMLInputElement;
+    await user.type(box, "5e");
+    expect(box.value).toBe("5e");
+    const el = fieldEl("amount_percentage", price);
+    expect(within(el).getByTestId("entity-field-error")).toHaveTextContent("Not a number.");
+    expect(screen.getByTestId("entity-batch-summary")).toHaveTextContent("1 field cannot be read");
+    expect(screen.getByTestId("entity-preview")).toBeDisabled();
+    // Another field changed beside it: the preview still waits for the slip.
+    const days = screen.getByTestId("entity-input-payment_due_date_offset_days");
+    await user.clear(days);
+    await user.type(days, "9");
+    expect(screen.getByTestId("entity-batch-summary")).toHaveTextContent("1 field cannot be read");
+    expect(screen.getByTestId("entity-preview")).toBeDisabled();
+    expect(onPreview).not.toHaveBeenCalled();
+    // The same slip on an authored whole number names the cause, not "empty".
+    await user.type(days, "-");
+    expect(within(fieldEl("payment_due_date_offset_days")).getByTestId("entity-field-error")).toHaveTextContent(
+      "Not a number.",
+    );
+    await user.type(days, "{Backspace}");
+    // Completed, the number is read and both fields are previewed.
+    await user.type(box, "-2");
+    expect(within(el).queryByTestId("entity-field-error")).toBeNull();
+    await user.click(screen.getByTestId("entity-preview"));
+    expect(onPreview).toHaveBeenCalledWith([
+      { op: "set_fee_price", args: { ...percentage.edit!.args, amount_percentage: 0.05 } },
+      { op: "set_payment_terms", args: { ...due.edit!.args, payment_due_date_offset_days: 9 } },
+    ]);
+  });
+
+  it("text that is no number in an optional part of a structured row is reported, and the row is not sent without it", async () => {
+    const user = userEvent.setup();
+    const answer = service("profile");
+    const field = allFields(answer.body).find((f) => f.key === "destinations")!;
+    const authored = field.value as Record<string, unknown>[];
+    expect(authored[0].value_date_offset_days).toBe(0);
+    inspectAnswers(answer);
+    const { onPreview } = renderPanel({ mode: "edit", nodeId: answer.body.node_id });
+    await screen.findByTestId("entity-header");
+    const block = screen.getAllByTestId("entity-input-destinations")[0];
+    const holder = block.closest<HTMLElement>("[data-testid='entity-field']")!;
+    const offset = within(block).getByLabelText("destinations.0.value_date_offset_days") as HTMLInputElement;
+    expect([offset.type, offset.getAttribute("inputmode")]).toEqual(["text", "numeric"]);
+    await user.clear(offset);
+    await user.type(offset, "3-");
+    expect(offset.value).toBe("3-");
+    expect(within(holder).getByTestId("entity-field-error")).toHaveTextContent(
+      "destinations.0.value_date_offset_days: not a number",
+    );
+    expect(within(holder).getByTestId("arg-error-destinations.0.value_date_offset_days")).toHaveTextContent(
+      "not a number",
+    );
+    expect(holder).toHaveAttribute("data-changed", "false");
+    expect(screen.getByTestId("entity-batch-summary")).toHaveTextContent("1 field cannot be read");
+    expect(screen.getByTestId("entity-preview")).toBeDisabled();
+    await user.type(offset, "{Backspace}");
+    await user.click(screen.getByTestId("entity-preview"));
+    expect(onPreview).toHaveBeenCalledWith([
+      {
+        op: field.edit!.op,
+        args: { ...field.edit!.args, destinations: [{ ...authored[0], value_date_offset_days: 3 }, ...authored.slice(1)] },
+      },
+    ]);
+  });
+
+  it("a price the catalog takes as an object alone is sent as {amount} when no currency is given, never as a bare number", async () => {
+    const user = userEvent.setup();
+    const answer = service("fee");
+    const cost = allFields(answer.body).find((f) => f.key === "count_cost")!;
+    expect(cost.value).toEqual({ amount: 0.5, currency: "USD" });
+    // The argument is the object alone: the catalog's shape is a group.
+    expect(CATALOG.operations.find((e) => e.name === cost.edit!.op)!.arguments.properties.count_cost.type).toBe(
+      "object",
+    );
+    inspectAnswers(answer);
+    const { onPreview } = renderPanel({ mode: "edit", nodeId: answer.body.node_id });
+    await screen.findByTestId("entity-header");
+    const amount = screen.getByTestId("entity-input-count_cost");
+    const currency = screen.getByTestId("entity-input-count_cost-currency");
+    await user.clear(amount);
+    await user.type(amount, "0.7");
+    await user.clear(currency);
+    expect(within(fieldEl("count_cost")).queryByTestId("entity-field-error")).toBeNull();
+    await user.click(screen.getByTestId("entity-preview"));
+    expect(onPreview).toHaveBeenCalledWith([
+      { op: "set_fee_price", args: { ...cost.edit!.args, count_cost: { amount: 0.7 } } },
+    ]);
+  });
+
+  describe("a reference with nothing to choose from", () => {
+    /** The captured Pop with its custodian as a world without a custodian
+     *  product answers it: no option, and `value` authored or not. */
+    function popWithCustodian(value: unknown) {
+      const answer = service("pop");
+      const field = allFields(answer.body).find((f) => f.key === "custodian_product")!;
+      expect(field.type).toBe("ref");
+      field.value = value;
+      field.options = [];
+      return { answer, field };
+    }
+
+    it("that is an object in the catalog takes the controls of that object, and sends an object", async () => {
+      const user = userEvent.setup();
+      const { answer, field } = popWithCustodian(null);
+      inspectAnswers(answer);
+      const { onPreview } = renderPanel({ mode: "edit", nodeId: answer.body.node_id });
+      await screen.findByTestId("entity-header");
+      const block = screen.getByTestId("entity-input-custodian_product");
+      expect(block).toHaveAttribute("data-control", "structured");
+      expect(fieldEl("custodian_product")).toHaveAttribute("data-input", "structured");
+      await user.click(within(block).getByRole("button", { name: "Add custodian_product" }));
+      const product = within(block).getByLabelText("custodian_product.product_id");
+      await user.type(product, "prod_typed");
+      await user.keyboard("{Escape}");
+      await user.click(screen.getByTestId("entity-preview"));
+      expect(onPreview).toHaveBeenCalledWith([
+        { op: "set_own_funds", args: { ...field.edit!.args, custodian_product: { product_id: "prod_typed" } } },
+      ]);
+    });
+
+    it("shows the ids of an authored object that names a missing product, and reads it as unchanged", async () => {
+      const { answer } = popWithCustodian({ vendor_id: "vendor_x", product_id: "prod_x" });
+      inspectAnswers(answer);
+      renderPanel({ mode: "edit", nodeId: answer.body.node_id });
+      await screen.findByTestId("entity-header");
+      const block = screen.getByTestId("entity-input-custodian_product");
+      expect(within(block).getByLabelText("custodian_product.product_id")).toHaveValue("prod_x");
+      expect(within(block).getByLabelText("custodian_product.vendor_id")).toHaveValue("vendor_x");
+      const values = [...document.querySelectorAll<HTMLInputElement>("[data-testid='entity-panel'] input")].map(
+        (input) => input.value,
+      );
+      expect(values.filter((value) => value.includes("[object"))).toEqual([]);
+      expect(fieldEl("custodian_product")).toHaveAttribute("data-changed", "false");
+      expect(screen.getByTestId("entity-batch-summary")).toHaveTextContent("No changes");
+      expect(screen.getByTestId("entity-preview")).toBeDisabled();
+    });
+
+    it("that is one id in the catalog stays a text box; with options it stays a select", async () => {
+      const answer = service("pop");
+      const fields = allFields(answer.body);
+      const region = fields.find((f) => f.key === "region_id")!;
+      expect([region.type, region.options, region.edit!.op]).toEqual(["ref", [], "update_pop"]);
+      expect(inputKind(region, fieldContext(region, CATALOG))).toBe("text");
+      const custodian = fields.find((f) => f.key === "custodian_product")!;
+      expect((custodian.options ?? []).length).toBeGreaterThan(0);
+      expect(inputKind(custodian, fieldContext(custodian, CATALOG))).toBe("select");
+      // Without the catalog nothing says the reference is an object: a text box.
+      expect(inputKind({ ...custodian, options: [] }, null)).toBe("text");
+      inspectAnswers(answer);
+      renderPanel({ mode: "edit", nodeId: answer.body.node_id });
+      await screen.findByTestId("entity-header");
+      const box = screen.getByTestId("entity-input-region_id") as HTMLInputElement;
+      expect([box.tagName, box.type]).toEqual(["INPUT", "text"]);
+      expect(screen.getByTestId("entity-input-custodian_product").tagName).toBe("SELECT");
+    });
   });
 
   it("actions open the operation form with the id arguments prefilled", async () => {
@@ -1035,6 +1211,25 @@ describe("reading the form", () => {
     });
     expect(readDraft(f({ type: "money", value: null }), { text: "", currency: "USD" }).state).toBe("invalid");
 
+    // Text that is no number is said, authored or not; so is a number in a
+    // notation the box does not take.
+    for (const typed of ["5e", "3-", "0,5", "0x10", "1e999", "--1"]) {
+      for (const field of [f({ type: "number", value: null }), int, f({ type: "money", value: null }), money]) {
+        expect(readDraft(field, { text: typed, currency: "" }), `${field.type} ${typed}`).toEqual({
+          state: "invalid",
+          error: "Not a number.",
+        });
+      }
+    }
+    expect(readDraft(f({ type: "number", value: null }), { text: " 5e-2 ", currency: "" })).toEqual({
+      state: "changed",
+      value: 0.05,
+    });
+    expect(readDraft(f({ type: "number", value: null }), { text: "-.5", currency: "" })).toEqual({
+      state: "changed",
+      value: -0.5,
+    });
+
     // An authored value that is not among the options stays selectable.
     const ref = f({ type: "ref", value: "gone", options: ["a", "b"] });
     expect(initialDraft(ref)).toEqual({ text: "0", currency: "" });
@@ -1058,6 +1253,59 @@ describe("reading the form", () => {
     // An object the catalog publishes no shape for has no input: nothing typed, nothing read.
     expect(inputKind(obj, null)).toBe("form");
     expect(readDraft(obj, { text: '{"a": 2}', currency: "" }, null)).toEqual({ state: "unchanged" });
+  });
+
+  it("money is sent in a form the catalog takes: {amount} where the argument is the object alone", () => {
+    const moneyField = (op: string, arg: string, value: unknown) => {
+      const field = f({ key: arg, type: "money", value, edit: { op, arg, args: {} } });
+      return { field, context: fieldContext(field, CATALOG) };
+    };
+    // The object alone, currency optional: an amount with no currency is {amount}.
+    for (const op of ["set_fee_price", "set_demand_price"]) {
+      const unset = moneyField(op, "count_cost", null);
+      expect(unset.context?.schema.type).toBe("object");
+      expect(readDraft(unset.field, { text: "0.05", currency: "" }, unset.context)).toEqual({
+        state: "changed",
+        value: { amount: 0.05 },
+      });
+      expect(readDraft(unset.field, { text: "0.05", currency: "EUR" }, unset.context)).toEqual({
+        state: "changed",
+        value: { amount: 0.05, currency: "EUR" },
+      });
+      // An authored price with its currency cleared is {amount} too.
+      const priced = moneyField(op, "count_cost", { amount: 0.01, currency: "USD" });
+      expect(readDraft(priced.field, { text: "0.01", currency: "" }, priced.context)).toEqual({
+        state: "changed",
+        value: { amount: 0.01 },
+      });
+      expect(readDraft(priced.field, { text: "0.010", currency: "USD" }, priced.context)).toEqual({
+        state: "unchanged",
+      });
+    }
+    // The object alone with its currency required: the pane asks for it.
+    const fixed = moneyField("update_non_payment_step", "fixed_amount", null);
+    expect(fixed.context?.schema.required).toContain("currency");
+    expect(readDraft(fixed.field, { text: "5", currency: "" }, fixed.context)).toEqual({
+      state: "invalid",
+      error: "Give a currency.",
+    });
+    expect(readDraft(fixed.field, { text: "5", currency: "USD" }, fixed.context)).toEqual({
+      state: "changed",
+      value: { amount: 5, currency: "USD" },
+    });
+    // A number or a money object: the amount alone stays the number.
+    for (const [op, arg] of [
+      ["set_own_funds", "opening_amount"],
+      ["update_non_payment_step", "overdue_amount"],
+      ["update_product_link", "load_target_amount"],
+    ]) {
+      const either = moneyField(op, arg, null);
+      expect(either.context?.schema["x-shape"], `${op}.${arg}`).toBe("money");
+      expect(readDraft(either.field, { text: "35", currency: "" }, either.context)).toEqual({
+        state: "changed",
+        value: 35,
+      });
+    }
   });
 
   it("groups changed fields by operation and id arguments, whatever the key order", () => {
@@ -1522,6 +1770,7 @@ describe("EntityPanel in Edit: objects and lists are structured controls", () =>
 
   it("every object or list field of the captured answers has the catalog's shape, and only an open shape is JSON", () => {
     const seen: Record<string, number> = {};
+    let readBack = 0;
     for (const name of CAPTURED_PAYLOADS) {
       for (const field of allFields(service(name).body)) {
         if (!field.edit) continue;
@@ -1531,14 +1780,93 @@ describe("EntityPanel in Edit: objects and lists are structured controls", () =>
         seen[kind] = (seen[kind] ?? 0) + 1;
         if (kind === "json") expect(context?.schema["x-open-shape"], `${name}.${field.key}`).toBe(true);
         else expect(["structured", "multi"], `${name}.${field.key}`).toContain(kind);
-        // Untouched, it is no change; and what its controls read back for
-        // the authored value is the authored value.
+        // Untouched, it is no change.
         expect(readDraft(field, initialDraft(field, context), context)).toEqual({ state: "unchanged" });
+        // And what its controls read back for the authored value is the
+        // authored value: every control is read, none is dropped.
+        if (kind !== "structured" || field.value === null || field.value === undefined) continue;
+        const report: FormReport = { errors: {}, warnings: [] };
+        const back = readField(
+          context!.schema,
+          structuredInitial(field, context!),
+          context!.frames,
+          field.edit.arg,
+          report,
+        );
+        expect(report.errors, `${name}.${field.key}`).toEqual({});
+        expect(back, `${name}.${field.key}`).toEqual({ given: true, value: field.value });
+        readBack += 1;
       }
     }
+    expect(readBack).toBeGreaterThan(15);
     expect(seen.structured).toBeGreaterThan(15);
     expect(seen.json).toBeGreaterThan(0);
     expect(seen.form).toBeUndefined();
+  });
+
+  // Shapes the captured answers do not hold in a structured field: a flag
+  // of a selector, the claim of a claim end, the presence of a served need.
+  it.each<{ op: string; arg: string; value: unknown }>([
+    { op: "set_role_binding", arg: "selector", value: { local: true } },
+    { op: "set_role_binding", arg: "selector", value: { product_id: "prod_x", agent_id: "vendor_x" } },
+    { op: "update_asset_transfer", arg: "source_claim", value: { custodian_role: "bank_role", claim_ref: "settlement" } },
+    { op: "update_asset_transfer", arg: "destination_claim", value: { custodian_role: "bank_role", claim_ref: "fees" } },
+    { op: "update_payment_policy", arg: "source_claim", value: { custodian_role: "bank_role", claim_ref: "fees" } },
+    {
+      op: "update_product",
+      arg: "served_needs",
+      value: [
+        { geography: "domestic", category: "grocery", presence: "in_person" },
+        { geography: "overseas", category: "travel", presence: "e_com" },
+      ],
+    },
+  ])("$op, argument $arg: the controls read the authored value back whole ($value)", ({ op, arg, value }) => {
+    const field: InspectField = {
+      key: arg,
+      label: arg,
+      value,
+      type: Array.isArray(value) ? "list" : "object",
+      options: null,
+      path: "",
+      edit: { op, arg, args: {} },
+      help: null,
+    };
+    const context = fieldContext(field, CATALOG);
+    expect(inputKind(field, context)).toBe("structured");
+    const report: FormReport = { errors: {}, warnings: [] };
+    const back = readField(context!.schema, structuredInitial(field, context!), context!.frames, arg, report);
+    expect(report.errors).toEqual({});
+    expect(back).toEqual({ given: true, value });
+    // And the pane reads the untouched field as unchanged.
+    expect(readDraft(field, initialDraft(field, context), context)).toEqual({ state: "unchanged" });
+  });
+
+  it("a table whose codes the document holds as numbers is unchanged when a control is touched and restored", async () => {
+    // The controls read a code back as text (`5411` -> "5411"). That is the
+    // authored value read back, not a change of it.
+    const user = userEvent.setup();
+    const answer = service("product_channel");
+    const table = allFields(answer.body).find((f) => f.key === "coding_table")!;
+    const authored = table.value as Record<string, { mcc: unknown; threeds_rate: number }>;
+    const category = Object.keys(authored).find((key) => key !== "default")!;
+    for (const coding of Object.values(authored)) coding.mcc = Number(coding.mcc);
+    expect(typeof authored[category].mcc).toBe("number");
+    inspectAnswers(answer);
+    const { onPreview } = renderPanel({ mode: "edit", nodeId: answer.body.node_id });
+    await screen.findByTestId("entity-header");
+    const block = inputs("coding_table")[0];
+    const holder = block.closest<HTMLElement>("[data-testid='entity-field']")!;
+    const rate = within(block).getByLabelText(`coding_table.${category}.threeds_rate`);
+    await user.clear(rate);
+    await user.type(rate, "0.9");
+    expect(holder).toHaveAttribute("data-changed", "true");
+    await user.clear(rate);
+    await user.type(rate, String(authored[category].threeds_rate));
+    expect(holder).toHaveAttribute("data-changed", "false");
+    expect(within(holder).queryByTestId("entity-field-error")).toBeNull();
+    expect(screen.getByTestId("entity-batch-summary")).toHaveTextContent("No changes");
+    expect(screen.getByTestId("entity-preview")).toBeDisabled();
+    expect(onPreview).not.toHaveBeenCalled();
   });
 
   it("the destinations of an intent are rows with a role picker; one changed part sends the whole list", async () => {

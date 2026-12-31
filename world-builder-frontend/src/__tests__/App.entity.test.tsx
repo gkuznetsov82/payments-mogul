@@ -165,7 +165,7 @@ describe("the details pane on the page (criterion 17)", () => {
     expect(friction).toHaveAttribute("data-control", "structured");
     expect(document.querySelectorAll("[data-testid='entity-panel'] textarea")).toHaveLength(0);
     const max = within(friction).getByLabelText("onboarding_friction.max") as HTMLInputElement;
-    expect(max.type).toBe("number");
+    expect([max.type, max.getAttribute("inputmode")]).toEqual(["text", "decimal"]);
     await user.clear(max);
     await user.type(max, "0.4");
     await user.click(screen.getByTestId("entity-preview"));

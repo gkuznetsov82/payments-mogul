@@ -257,6 +257,10 @@ export default function App() {
   // refusal keeps it.
   const [batch, setBatch] = useState<OperationCall[]>([]);
   const [trayPreviewOpen, setTrayPreviewOpen] = useState(false);
+  // The tray as last rendered: the answer to a preview of the batch is the
+  // tray's only while the tray still is the batch that was sent.
+  const batchRef = useRef(batch);
+  batchRef.current = batch;
   // The preview that was last confirmed: its graph diff and rebound list say
   // where a renamed node went (read when the revision it made is rendered).
   const confirmedPreviewRef = useRef<PreviewBody | null>(null);
@@ -1280,11 +1284,21 @@ export default function App() {
    *  the tray (spec 97 §Editor UI, §Fitting kits to existing routes). */
   async function previewBatch(operations: OperationCall[] = batch) {
     if (operations.length === 0) return;
+    // A place of the batch that was sent is a place of the tray only while
+    // the tray is still that batch. When it changed meanwhile, the answer is
+    // shown as the preview of the batch that was sent, and is not the tray's:
+    // no form is opened on a place of it, and confirming does not empty it.
+    const answered: { slot: number | null; tray: boolean } = { slot: null, tray: true };
     const result = await editor.preview(operations, {
-      holdRefusal: (refused) => formSlotOf(refused.refusal, operations) !== null,
+      holdRefusal: (refused) => {
+        answered.tray = batchRef.current === operations;
+        answered.slot = answered.tray ? formSlotOf(refused.refusal, operations) : null;
+        return answered.slot !== null;
+      },
     });
     if (!result) return;
-    const slot = result.kind === "refused" ? formSlotOf(result.refusal, operations) : null;
+    if (result.kind !== "refused") answered.tray = batchRef.current === operations;
+    const slot = answered.slot;
     if (result.kind === "refused" && slot !== null) {
       const call = operations[slot];
       const refusal = result.refusal;
@@ -1298,15 +1312,35 @@ export default function App() {
       return;
     }
     setFormState(null);
-    setTrayPreviewOpen(true);
+    setTrayPreviewOpen(answered.tray);
   }
 
   /** The form of a queued operation was submitted: its result replaces the
    *  operation in the tray. */
   function writeTraySlot(slot: number, call: OperationCall): OperationCall[] {
     const next = batch.map((queued, i) => (i === slot ? call : queued));
+    batchRef.current = next;
     setBatch(next);
     return next;
+  }
+
+  /** A preview the page did not ask for (a proposal of the assistant) is
+   *  shown in the preview dialog. It never replaces or covers what the
+   *  author has open: while a preview, an operation form, the drafts list or
+   *  the unsaved-changes question is open, the proposal stays pending in the
+   *  session, and the page lists it among the batches that wait (the session
+   *  is read again after every exchange with the assistant). A proposal is
+   *  never the tray's preview. */
+  function showProposal(body: PreviewBody) {
+    if (formState !== null || draftsState !== null || dirtyPrompt !== null) return;
+    if (editor.showPreview(body)) setTrayPreviewOpen(false);
+  }
+
+  /** Open a batch that waits for the author (the list of pending previews).
+   *  It is not the tray's preview. */
+  async function openPending(previewId: string) {
+    setTrayPreviewOpen(false);
+    await editor.openPendingPreview(previewId);
   }
 
   /** Confirm the open preview. The tray empties when the preview was its own. */
@@ -1766,7 +1800,7 @@ export default function App() {
               type="button"
               data-testid="pending-preview"
               data-preview-id={p.preview_id}
-              onClick={() => void editor.openPendingPreview(p.preview_id)}
+              onClick={() => void openPending(p.preview_id)}
             >
               Review {p.operations.join(", ")} ({p.origin})
             </button>
@@ -2218,7 +2252,7 @@ export default function App() {
               <AssistantPanel
                 sessionId={session.session_id}
                 assistant={session.assistant}
-                onProposal={editor.showPreview}
+                onProposal={showProposal}
                 onChanged={() => void editor.refresh()}
               />
             </aside>

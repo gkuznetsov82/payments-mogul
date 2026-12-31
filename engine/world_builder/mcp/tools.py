@@ -425,14 +425,18 @@ def _list_operations(host: ToolHost, args: dict[str, Any]) -> dict[str, Any]:
         "groups": groups,
         "operations": [shape(e) for e in catalog.get("operations") or [] if keep(e)],
         "kits": [shape(e) for e in catalog.get("kits") or [] if keep(e)],
-        "helpers": catalog.get("helpers") or {},
+        "helpers": dict(catalog.get("helpers") or {}),
         "batch_shape": {"operations": [{"op": "<operation name>", "args": {"<argument>": "<value>"}}]},
     }
     if detail == "index":
+        # The entries of the draft an argument may name are as large as the
+        # index itself; they come with the schemas that say where they go.
+        body["helpers"].pop("references", None)
         body["note"] = (
             "This is the index: names, summaries and argument names. Call list_operations with "
             "group or names (or detail 'full') for the argument schemas, required companions and "
-            "validation codes; the resource payments-mogul://operations is the whole catalog.")
+            "validation codes, and for helpers.references, the entries of the open session an "
+            "argument may name; the resource payments-mogul://operations is the whole catalog.")
     return body
 
 
@@ -702,8 +706,10 @@ def _build_specs() -> tuple[ToolSpec, ...]:
                 "The catalog of named operations and kits a batch may use, with suggested unused "
                 "ids. With only session_id it returns the index (name, group, summary, argument "
                 "names). Give group or names to get the argument schemas, the required companions "
-                "and the validation codes each operation is written to satisfy. An operation the "
-                "catalog does not name is refused. It changes nothing."),
+                "and the validation codes each operation is written to satisfy, with "
+                "helpers.references: the vendors, products, Pops, profiles, roles, intents, fees, "
+                "demands, containers and ledgers of the open session that an argument may name. "
+                "An operation the catalog does not name is refused. It changes nothing."),
             handler=_list_operations,
             properties={
                 "session_id": _SESSION_ID,

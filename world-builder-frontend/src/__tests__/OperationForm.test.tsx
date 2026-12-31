@@ -150,6 +150,45 @@ describe("OperationForm: single controls", () => {
     expect(onSubmit).toHaveBeenCalledTimes(1);
   });
 
+  it("text that is no number is reported where it was typed, and the argument is not left out", async () => {
+    // What the author typed in a number box is what the form holds: a slip
+    // (`5e`, `3-`, a decimal comma) is not read as an empty box.
+    const { user, submit, onSubmit } = renderForm(
+      entryWith({
+        label: { type: "string", description: "A label." },
+        rate: { type: "number", description: "An optional rate." },
+        count: { type: "integer", description: "An optional count." },
+        price: MONEY,
+      }),
+    );
+    for (const name of ["rate", "count", "price"]) {
+      expect(control(name)).toHaveAttribute("type", "text");
+    }
+    expect(control("rate")).toHaveAttribute("inputmode", "decimal");
+    expect(control("count")).toHaveAttribute("inputmode", "numeric");
+    expect(control("price")).toHaveAttribute("inputmode", "decimal");
+    await user.type(control("label"), "First");
+    await user.type(control("rate"), "5e");
+    expect(control("rate")).toHaveValue("5e");
+    expect(await submit()).toBeNull();
+    expect(screen.getByTestId("arg-error-rate")).toHaveTextContent("not a number");
+    expect(control("rate")).toHaveAttribute("aria-invalid", "true");
+    await user.clear(control("rate"));
+    await user.type(control("rate"), "5e-2");
+    await user.type(control("count"), "3-");
+    expect(await submit()).toBeNull();
+    expect(screen.getByTestId("arg-error-count")).toHaveTextContent("not a number");
+    await user.clear(control("count"));
+    await user.type(control("count"), "3");
+    await user.type(control("price"), "0,5");
+    expect(await submit()).toBeNull();
+    expect(screen.getByTestId("arg-error-price")).toHaveTextContent("not a number");
+    expect(onSubmit).not.toHaveBeenCalled();
+    await user.clear(control("price"));
+    await user.type(control("price"), ".5");
+    expect(await submit()).toEqual({ op: "probe", args: { label: "First", rate: 0.05, count: 3, price: 0.5 } });
+  });
+
   it("select: an enum is a real select with the listed values", async () => {
     const { user, submit } = renderForm("delete_product", { initialValues: { product_id: "prod_x" } });
     const select = control("on_reference") as HTMLSelectElement;
@@ -189,6 +228,8 @@ describe("OperationForm: single controls", () => {
     };
     const { user, submit } = renderForm(entryWith({ mcc, other: mcc }), { initialValues: { other: 5411 } });
     expect(control("mcc")).toHaveAttribute("type", "text");
+    // It is text, not a number box: no keypad hint.
+    expect(control("mcc")).not.toHaveAttribute("inputmode");
     // A number read from the document is shown as text.
     expect(control("other")).toHaveValue("5411");
     await user.type(control("mcc"), "0742");
@@ -345,10 +386,10 @@ describe("OperationForm: groups", () => {
       },
     });
     expect(control("own_funds.custodian_product.product_id")).toHaveValue("prod_bank");
-    expect(control("own_funds.cash_share")).toHaveValue(0.25);
+    expect(control("own_funds.cash_share")).toHaveValue("0.25");
     expect(control("spending_needs.0.category")).toHaveValue("grocery");
     expect(control("product_links.0.known")).toHaveValue("true");
-    expect(control("daily_transact_amount")).toHaveValue(20);
+    expect(control("daily_transact_amount")).toHaveValue("20");
     expect(screen.getByLabelText("daily_transact_amount currency")).toHaveValue("USD");
     expect((await submit())?.args).toEqual({
       pop_id: "pop_x",

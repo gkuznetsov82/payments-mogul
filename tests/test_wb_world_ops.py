@@ -1765,6 +1765,64 @@ def test_clone_vendor_refuses_a_source_product_whose_id_is_not_text(example, pro
     assert error.reason == "not_allowed" and "product_id is not text" in str(error)
 
 
+# ------------------------------------------- clone_vendor of a vendor left empty
+
+
+def _delete_last_product_then_copy_the_vendor(example) -> tuple[list[tuple[str, dict[str, Any]]], str]:
+    (only,) = d.require_vendor(example, ACQUIRER)["products"]
+    assert only["product_id"] == ACQUIRING
+    return [
+        ("delete_product", {"vendor_id": ACQUIRER, "product_id": ACQUIRING, "on_reference": "remove_dependents"}),
+        ("clone_vendor", {"vendor_id": ACQUIRER, "new_vendor_id": "vendor_copy_x", "product_id_map": {}}),
+    ], only["pipeline_profile_id"]
+
+
+def test_clone_vendor_refuses_a_vendor_an_earlier_delete_of_the_batch_left_with_no_product(example):
+    """A vendor keeps at least one product. The delete of a last product
+    answers for its own vendor at the end of the batch; a copy made while
+    that vendor is empty would be a second vendor with no product that
+    nothing answers for. The copy is refused where it runs, whatever the
+    batch does to the source afterwards."""
+    emptied, profile_id = _delete_last_product_then_copy_the_vendor(example)
+    endings = (
+        ("delete_vendor", {"vendor_id": ACQUIRER, "on_reference": "cascade"}),
+        ("create_product", {"vendor_id": ACQUIRER, "product_id": "prod_again", "product_label": "Again",
+                            "product_class": "SinkProduct", "pipeline_profile_id": profile_id}),
+    )
+    for ending in endings:
+        error = refused(example, *emptied, ending)
+        assert (error.reason, error.index) == ("not_allowed", 1), ending[0]
+        assert error.details["vendor_id"] == ACQUIRER
+        assert error.details["codes"] == ["E_WORLD_MISSING_VENDOR"]
+        assert "has no product" in str(error)
+    # Each ending stands without the copy, so the copy is what is refused.
+    for ending in endings:
+        ctx = run(copy.deepcopy(example), emptied[0], ending)
+        assert all(d.products_of(vendor) for vendor in d.vendors(ctx.doc)), ending[0]
+
+
+def test_clone_vendor_copies_a_vendor_once_it_has_a_product_again(example):
+    """The refusal is about the moment the copy runs: after the batch gives
+    the vendor a product again, the same copy stands and no vendor is left
+    without one."""
+    (delete, clone), profile_id = _delete_last_product_then_copy_the_vendor(example)
+    again = ("create_product", {"vendor_id": ACQUIRER, "product_id": "prod_again", "product_label": "Again",
+                                "product_class": "SinkProduct", "pipeline_profile_id": profile_id})
+    clone[1]["product_id_map"] = {"prod_again": "prod_again_copy"}
+    ctx = run(example, delete, again, clone)
+    assert [p["product_id"] for p in d.require_vendor(ctx.doc, "vendor_copy_x")["products"]] == ["prod_again_copy"]
+    assert all(d.products_of(vendor) for vendor in d.vendors(ctx.doc))
+
+
+def test_clone_vendor_refuses_a_draft_vendor_that_has_no_product(example):
+    """A draft may hold a vendor with no product. It is not copied: the
+    refusal names the vendor, and the document is left as it was."""
+    d.require_vendor(example, ACQUIRER)["products"] = []
+    error = refused(example, ("clone_vendor", {
+        "vendor_id": ACQUIRER, "new_vendor_id": "vendor_copy_x", "product_id_map": {}}))
+    assert error.reason == "not_allowed" and error.details["vendor_id"] == ACQUIRER
+
+
 # ------------------------------------------------- mcc as the document holds it
 
 
@@ -2110,3 +2168,72 @@ def test_a_whole_kit_world_built_in_one_batch_names_each_opening_row_once():
     assert named(path) == rows_of(path) and len(rows_of(path)) == 7
     assert all("also_written_by" not in fact for fact in path.money_facts)
     assert len(facts(path, "Scheme settlement container")) == 1
+
+
+def test_an_opening_a_kit_named_shows_the_amount_a_later_operation_of_the_batch_leaves():
+    """A kit names its scheme container opening as it was given. When a later
+    operation of the same batch writes that row again, the one fact names the
+    amount the batch leaves, lists the later writer, and no longer says which
+    kit argument gave the amount."""
+    from tests.test_wb_kits import PATH_WORLD
+
+    alone = registry.run_batch(d.parse_yaml(BLANK_V3), list(PATH_WORLD))
+    (kit_fact,) = facts(alone, "Scheme settlement container")
+    given = kit_fact["opening_amount"]
+    assert given["given_as"] == "scheme.settlement_opening_amount"
+    later = {"op": "set_container_opening", "args": {
+        "product_id": kit_fact["product_id"], "vendor_id": kit_fact["vendor_id"],
+        "container_ref": kit_fact["container_ref"], "opening_amount": given["amount"] + 77,
+        "currency": given["currency"]}}
+
+    ctx = registry.run_batch(d.parse_yaml(BLANK_V3), [*PATH_WORLD, later])
+    (fact,) = facts(ctx, "Scheme settlement container")
+    assert fact["opening_amount"] == {"amount": given["amount"] + 77, "currency": given["currency"]}
+    assert _written_by(fact) == [("set_container_opening", None)]
+    assert fact["from_kit"] == "kit_four_party_card_path"
+    # The row of the document holds the amount the fact names.
+    (row,) = [row for vendor in d.vendors(ctx.doc) for item in d.products_of(vendor)
+              if item["product_id"] == fact["product_id"] for row in d.container_openings(item)
+              if row["container_ref"] == fact["container_ref"]]
+    assert row["opening_amount"] == fact["opening_amount"]["amount"]
+    # The same amount written again changes nothing in what the kit said.
+    same = {"op": "set_container_opening", "args": {**later["args"], "opening_amount": given["amount"]}}
+    (unchanged,) = facts(registry.run_batch(d.parse_yaml(BLANK_V3), [*PATH_WORLD, same]),
+                         "Scheme settlement container")
+    assert unchanged["opening_amount"] == given
+
+
+def test_an_opening_a_kit_named_shows_the_currency_a_later_operation_of_the_batch_leaves():
+    """The same amount written again in another currency is another opening:
+    the fact names the currency the row holds, with or without a new amount."""
+    from tests.test_wb_kits import PATH_WORLD
+
+    alone = registry.run_batch(d.parse_yaml(BLANK_V3), list(PATH_WORLD))
+    (kit_fact,) = facts(alone, "Scheme settlement container")
+    given = kit_fact["opening_amount"]
+    other = "EUR" if given["currency"] != "EUR" else "USD"
+    for amount in (given["amount"], given["amount"] + 77):
+        later = {"op": "set_container_opening", "args": {
+            "product_id": kit_fact["product_id"], "vendor_id": kit_fact["vendor_id"],
+            "container_ref": kit_fact["container_ref"], "opening_amount": amount, "currency": other}}
+        ctx = registry.run_batch(d.parse_yaml(BLANK_V3), [*PATH_WORLD, later])
+        (fact,) = facts(ctx, "Scheme settlement container")
+        (row,) = [row for vendor in d.vendors(ctx.doc) for item in d.products_of(vendor)
+                  if item["product_id"] == fact["product_id"] for row in d.container_openings(item)
+                  if row["container_ref"] == fact["container_ref"]]
+        assert (row["opening_amount"], row["currency"]) == (amount, other)
+        assert fact["opening_amount"] == {"amount": amount, "currency": other}
+        assert _written_by(fact) == [("set_container_opening", None)]
+
+
+def test_left_by_the_batch_is_the_named_opening_with_the_amount_the_row_holds():
+    said = {"amount": 10, "currency": "USD", "given_as": "x.opening"}
+    assert registry._left_by_the_batch({"amount": 10, "currency": "USD"}, said) is said
+    assert registry._left_by_the_batch({"amount": 10.0, "currency": None}, said) is said
+    assert registry._left_by_the_batch({"amount": 10, "currency": "EUR"}, said) == {"amount": 10, "currency": "EUR"}
+    assert registry._left_by_the_batch({"amount": 25, "currency": "EUR"}, said) == {"amount": 25, "currency": "EUR"}
+    assert registry._left_by_the_batch({"amount": 25, "currency": None}, said) == {"amount": 25, "currency": "USD"}
+    # An amount that cannot be read as a number, or an opening that is no mapping, leaves the caller's word.
+    for read in ({"amount": None}, {"amount": "12"}, {"amount": True}, None, 5):
+        assert registry._left_by_the_batch(read, said) is said
+    assert registry._left_by_the_batch({"amount": 3}, "as told") == "as told"

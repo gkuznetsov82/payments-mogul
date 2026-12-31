@@ -23,7 +23,9 @@
 //
 // PROPS
 //   operations  the queued operations, in batch order
-//   busy        disables Preview while a request runs
+//   busy        disables every action of the tray while a request runs: the
+//               answer to a preview of the batch belongs to the batch as it
+//               was sent, so the tray stays that batch until it arrives
 //   onEdit      optional; (index) => void   open the form of one operation
 //   onRemove    (index) => void   take one operation out
 //   onClear     () => void        empty the tray
@@ -71,6 +73,7 @@ export function BatchTray({ operations, busy = false, onEdit, onRemove, onClear,
                 data-testid="batch-item-edit"
                 aria-label={`Edit ${call.op}, operation ${index + 1} of the batch`}
                 title="Open the form with the arguments queued here; the result goes back to this place"
+                disabled={busy}
                 onClick={() => onEdit(index)}
               >
                 edit
@@ -81,6 +84,7 @@ export function BatchTray({ operations, busy = false, onEdit, onRemove, onClear,
               className="wb-link-btn"
               data-testid="batch-item-remove"
               aria-label={`Remove ${call.op} from the batch`}
+              disabled={busy}
               onClick={() => onRemove(index)}
             >
               remove
@@ -97,7 +101,7 @@ export function BatchTray({ operations, busy = false, onEdit, onRemove, onClear,
       >
         Preview batch ({operations.length})
       </button>
-      <button type="button" data-testid="batch-clear" onClick={onClear}>
+      <button type="button" data-testid="batch-clear" disabled={busy} onClick={onClear}>
         Clear
       </button>
       <span className="wb-muted">Previewed as one batch, in this order. Nothing changes until you confirm.</span>

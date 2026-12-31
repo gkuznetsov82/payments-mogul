@@ -1026,10 +1026,14 @@ class OpContext:
         first to do so gives the fact. Each later one is listed in the fact's
         `also_written_by` as `{operation, from_kit}`, in the order the
         operations ran. A fact named by a caller of `apply` stands in place
-        of one no caller named, which is then listed the same way."""
+        of one no caller named, which is then listed the same way. The amount
+        and the currency a caller named give way to those the row holds when
+        a later operation of the batch wrote others (`_left_by_the_batch`)."""
         if callable(named):
             named = named(self.ids)
         told = self._fact(**{**fact, **(named or {})})
+        if named:
+            told["opening_amount"] = _left_by_the_batch(fact.get("opening_amount"), told["opening_amount"])
         key = (id(row), part)
         known = self._opening_rows.get(key)
         if known is None:
@@ -1059,6 +1063,33 @@ class OpContext:
 
     def will_rebind(self, path: str, old: Any, new: Any) -> None:
         self.rebound.append({"path": path, "from": old, "to": new, "operation": self._current_op})
+
+
+def _left_by_the_batch(read: Any, said: Any) -> Any:
+    """The opening a caller of `apply` named, holding the amount and the
+    currency the row has at the end of the batch.
+
+    `read` is the opening the operation read from the row (at the end of
+    the batch), `said` the one its caller named when the operation ran. They
+    differ when a later operation of the batch wrote the row again, with
+    another amount, another currency or both. The fact then names the
+    opening the batch leaves, and no longer says which argument gave it
+    (`given_as`). A row that holds no currency leaves the one the caller
+    named."""
+    if not isinstance(read, dict) or not isinstance(said, dict):
+        return said
+    left = read.get("amount")
+    if isinstance(left, bool) or not isinstance(left, (int, float)):
+        return said
+    currency = read.get("currency")
+    same_currency = currency is None or currency == said.get("currency")
+    if left == said.get("amount") and same_currency:
+        return said
+    kept = {key: value for key, value in said.items() if key != "given_as"}
+    kept["amount"] = left
+    if not same_currency:
+        kept["currency"] = currency
+    return kept
 
 
 def _writer(fact: dict[str, Any]) -> dict[str, Any]:

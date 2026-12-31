@@ -16,17 +16,19 @@ import {
   choicesOf,
   continueDeleteFlow,
   describeDeleted,
-  mergeRebindParts,
   offeredPaths,
   rebindField,
+  rebindMapOf,
   rebindOptions,
   rebindShape,
   rebindTarget,
   referencesOf,
   refusedDeleteIndex,
   resolveDeleteFlow,
+  shareOneTarget,
   startDeleteFlow,
   unavailableOf,
+  type RebindEntry,
   type RebindPart,
 } from "../lib/deleteFlow";
 import type { OperationCall, PreviewBody, RefusalBody } from "../lib/editorTypes";
@@ -648,19 +650,108 @@ describe("rebind targets, from the catalog", () => {
     }
   });
 
-  it("merges the targets chosen for all into the one target of `*`; an id chosen in its field wins", () => {
-    expect(mergeRebindParts([])).toEqual({});
-    expect(
-      mergeRebindParts([
-        { field: "pipeline_profile_id", target: { pipeline_profile_id: "p" } },
-        { field: "intent_id", target: { intent_id: "Load" } },
-      ]),
-    ).toEqual({ pipeline_profile_id: "p", intent_id: "Load" });
-    const parts: RebindPart[] = [
-      { field: "vendor_id", target: { vendor_id: "vendor_chosen" } },
-      { field: "product_id", target: { product_id: "prod", vendor_id: "vendor_of_prod" } },
+  it("the targets chosen for all go under `*` where the kinds of reference share no field of the target", () => {
+    // A profile, an intent and a demand are three fields that fill nothing of
+    // one another: one `*` carries a target for each kind.
+    const profileShape = rebindShape(lastProductCaptured.catalog().body, "delete_profile")!;
+    const fields = ["profile", "intent", "demand"].map((kind) => rebindField(profileShape.all, kind)!);
+    expect(shareOneTarget(fields)).toBe(true);
+    const entries: RebindEntry[] = [
+      { path: "a.profile", field: "pipeline_profile_id", target: null },
+      { path: "b.intent", field: "intent_id", target: null },
+      { path: "c.demand", field: "settlement_demand_id", target: { settlement_demand_id: "sd" } },
     ];
-    expect(mergeRebindParts(parts)).toEqual({ product_id: "prod", vendor_id: "vendor_chosen" });
-    expect(mergeRebindParts([...parts].reverse())).toEqual({ product_id: "prod", vendor_id: "vendor_chosen" });
+    expect(rebindMapOf(entries, [], fields)).toEqual({ "c.demand": { settlement_demand_id: "sd" } });
+    expect(
+      rebindMapOf(
+        entries,
+        [
+          { field: "pipeline_profile_id", target: { pipeline_profile_id: "p" } },
+          { field: "intent_id", target: { intent_id: "Load" } },
+        ],
+        fields,
+      ),
+    ).toEqual({
+      "*": { pipeline_profile_id: "p", intent_id: "Load" },
+      "c.demand": { settlement_demand_id: "sd" },
+    });
+    // References of one kind alone share `*` too, with what the entry fills.
+    const product = rebindField(shape.all, "product")!;
+    expect(shareOneTarget([product])).toBe(true);
+    const travel = { product_id: "prod_travel_alpha", vendor_id: "vendor_alpha" };
+    expect(
+      rebindMapOf(
+        [
+          { path: GIFT_LINK_PATH, field: "product_id", target: null },
+          { path: PREPAID_LINK_PATH, field: "product_id", target: null },
+        ],
+        [{ field: "product_id", target: travel }],
+        [product],
+      ),
+    ).toEqual({ "*": travel });
+  });
+
+  it("where a chosen product fills the field the vendor references take, each reference gets the target of its own kind by its path", () => {
+    // delete_vendor: a reference to a product of the vendor takes `product_id`
+    // (the chosen entry fills `vendor_id` with its vendor), a role that names
+    // the vendor takes `vendor_id`. One `*` would give one kind the other's
+    // vendor, so there is none.
+    const vendorShape = rebindShape(lastProductCaptured.catalog().body, "delete_vendor")!;
+    const product = rebindField(vendorShape.all, "product")!;
+    const vendor = rebindField(vendorShape.all, "vendor")!;
+    expect([product.name, vendor.name]).toEqual(["product_id", "vendor_id"]);
+    expect(Object.values(product.fills)).toEqual(["vendor_id"]);
+    const fields = [product, vendor];
+    expect(shareOneTarget(fields)).toBe(false);
+    expect(shareOneTarget([vendor, product])).toBe(false);
+
+    const entries: RebindEntry[] = [
+      { path: "p1.product", field: "product_id", target: null },
+      { path: "p2.product", field: "product_id", target: null },
+      { path: "v1.agent_id", field: "vendor_id", target: null },
+      { path: "v2.agent_id", field: "vendor_id", target: null },
+    ];
+    const chosenProduct: RebindPart = {
+      field: "product_id",
+      target: { product_id: "prod", vendor_id: "vendor_of_prod" },
+    };
+    const chosenVendor: RebindPart = { field: "vendor_id", target: { vendor_id: "vendor_chosen" } };
+    // Both chosen, in either order: the product keeps its own vendor.
+    for (const parts of [
+      [chosenProduct, chosenVendor],
+      [chosenVendor, chosenProduct],
+    ]) {
+      expect(rebindMapOf(entries, parts, fields)).toEqual({
+        "p1.product": { product_id: "prod", vendor_id: "vendor_of_prod" },
+        "p2.product": { product_id: "prod", vendor_id: "vendor_of_prod" },
+        "v1.agent_id": { vendor_id: "vendor_chosen" },
+        "v2.agent_id": { vendor_id: "vendor_chosen" },
+      });
+    }
+    // Only the product chosen: the vendor references have no target, and the
+    // vendor of the product is not one for them.
+    expect(rebindMapOf(entries, [chosenProduct], fields)).toEqual({
+      "p1.product": { product_id: "prod", vendor_id: "vendor_of_prod" },
+      "p2.product": { product_id: "prod", vendor_id: "vendor_of_prod" },
+    });
+    // A product id typed by hand carries no vendor, and takes none from the
+    // vendor chosen for the vendor references.
+    expect(
+      rebindMapOf(entries, [{ field: "product_id", target: { product_id: "typed" } }, chosenVendor], fields),
+    ).toEqual({
+      "p1.product": { product_id: "typed" },
+      "p2.product": { product_id: "typed" },
+      "v1.agent_id": { vendor_id: "vendor_chosen" },
+      "v2.agent_id": { vendor_id: "vendor_chosen" },
+    });
+    // A reference with a target of its own keeps it.
+    const own = entries.map((entry) =>
+      entry.path === "v2.agent_id" ? { ...entry, target: { vendor_id: "vendor_own" } } : entry,
+    );
+    expect(rebindMapOf(own, [chosenVendor], fields)).toEqual({
+      "v1.agent_id": { vendor_id: "vendor_chosen" },
+      "v2.agent_id": { vendor_id: "vendor_own" },
+    });
+    expect(Object.keys(rebindMapOf(own, [chosenProduct, chosenVendor], fields))).not.toContain(ALL_REFERENCES);
   });
 });

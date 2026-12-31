@@ -89,8 +89,11 @@ export interface EditorSessionApi {
   refresh: () => Promise<SessionState | null>;
   /** Apply a batch to a copy. The session document is unchanged. */
   preview: (operations: OperationCall[], options?: PreviewOptions) => Promise<PreviewState | null>;
-  /** Show a preview the service already made (an assistant or MCP proposal). */
-  showPreview: (body: PreviewBody) => void;
+  /** Show a preview the service already made (an assistant or MCP proposal).
+   *  A preview that is open is the author's to confirm or cancel: the
+   *  proposal does not replace it and stays pending in the session. True
+   *  when the proposal is now the one shown. */
+  showPreview: (body: PreviewBody) => boolean;
   /** Fetch a pending preview by id and show it. */
   openPendingPreview: (previewId: string) => Promise<PreviewState | null>;
   /** Add a companion fix of the open preview to its batch and preview again
@@ -292,6 +295,9 @@ export function useEditorSession(options: UseEditorSessionOptions = {}): EditorS
 
   const showPreview = useCallback(
     (body: PreviewBody) => {
+      // Read from the ref: the answer to a preview of the page may have
+      // arrived in the same turn, before the page rendered it.
+      if (previewRef.current) return false;
       setPreview({
         kind: "proposed",
         operations: body.operations ?? [],
@@ -299,6 +305,7 @@ export function useEditorSession(options: UseEditorSessionOptions = {}): EditorS
         stale: null,
         error: null,
       });
+      return true;
     },
     [setPreview],
   );

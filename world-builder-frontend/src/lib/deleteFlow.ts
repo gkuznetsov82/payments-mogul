@@ -26,7 +26,10 @@
 // or `*` for every reference it does not name, to such a group. The dialog
 // builds the map from one picker per reference; which field of the group a
 // reference takes and what its picker offers are read from the catalog
-// (`rebindShape`, `rebindField`, `rebindOptions`).
+// (`rebindShape`, `rebindField`, `rebindOptions`). A target chosen for every
+// reference of a kind goes to the references of that kind only: under `*`
+// where the kinds share no field of the group, by the path of each reference
+// where they do (`rebindMapOf`).
 //
 // Nothing here validates. The reference list, the paths, their reasons and
 // every refusal are the service's. A picker offers entries of the draft and
@@ -520,19 +523,53 @@ export interface RebindPart {
   target: RebindTarget;
 }
 
-/** The one target of `*`, from the targets chosen for every reference of
- *  each kind. An id chosen in its own field wins over the same field filled
- *  by the entry of another (a vendor chosen for the vendor references over
- *  the vendor of a chosen product). */
-export function mergeRebindParts(parts: RebindPart[]): RebindTarget {
-  const merged: RebindTarget = {};
-  for (const { field, target } of parts) {
-    for (const [key, value] of Object.entries(target)) if (key !== field) merged[key] = value;
+/** One reference the dialog has a picker for: its path, the field of the
+ *  target group it takes its target in, and the target chosen for it alone. */
+export interface RebindEntry {
+  path: string;
+  field: string;
+  target: RebindTarget | null;
+}
+
+/** Whether the references of a question can share the one target of `*`:
+ *  `fields` are the fields they take their targets in. They can when the
+ *  kinds write different fields of the target (a profile, an intent, a
+ *  demand). They cannot when what one kind writes is also written by another:
+ *  a chosen product fills `vendor_id` with its vendor, and a reference to the
+ *  vendor takes `vendor_id`. Under one key, one of the two would be given
+ *  the other's value. */
+export function shareOneTarget(fields: RebindField[]): boolean {
+  const written = (field: RebindField) => [field.name, ...Object.values(field.fills)];
+  return !fields.some((a) =>
+    fields.some((b) => b.name !== a.name && written(a).some((key) => written(b).includes(key))),
+  );
+}
+
+/**
+ * The `rebind_map` the dialog sends: what is chosen for each reference alone
+ * (`entries`), and for every reference of a kind (`parts`, by the field the
+ * target was chosen in).
+ *
+ * Where the kinds can share one target (`shareOneTarget` of `fields`), the
+ * targets chosen for all go under `*`, each under its own field. Where they
+ * cannot, there is no `*`: every reference without a target of its own gets
+ * an entry by its path, with the target chosen for all in ITS field and
+ * nothing of another kind's. A reference whose field has no target chosen for
+ * all gets no entry: it has no target yet.
+ */
+export function rebindMapOf(entries: RebindEntry[], parts: RebindPart[], fields: RebindField[]): RebindMap {
+  const each: Record<string, RebindTarget | null> = {};
+  for (const entry of entries) each[entry.path] = entry.target;
+  if (shareOneTarget(fields)) {
+    const forAll: RebindTarget = {};
+    for (const part of parts) Object.assign(forAll, part.target);
+    return buildRebindMap(forAll, each);
   }
-  for (const { field, target } of parts) {
-    if (target[field] !== undefined) merged[field] = target[field];
+  for (const entry of entries) {
+    if (entry.target && Object.keys(entry.target).length > 0) continue;
+    each[entry.path] = parts.find((part) => part.field === entry.field)?.target ?? null;
   }
-  return merged;
+  return buildRebindMap({}, each);
 }
 
 /** The `rebind_map` of the closed shape: the target of `*` when one is

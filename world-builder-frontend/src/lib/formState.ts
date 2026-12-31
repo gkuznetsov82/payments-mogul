@@ -623,14 +623,26 @@ export type ReadResult = { given: false } | { given: true; value: unknown };
 
 const NOT_GIVEN: ReadResult = { given: false };
 
+const DECIMAL = /^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i;
+
+/** The number a number box holds, or null when what is typed is not one.
+ *  The box is a text input, so the text is whatever the author typed (`5e`,
+ *  `3-`, `0,5`): it is read as a decimal number or reported, never dropped. */
+export function parseNumber(typed: string): number | null {
+  const text = typed.trim();
+  if (!DECIMAL.test(text)) return null;
+  const n = Number(text);
+  return Number.isFinite(n) ? n : null;
+}
+
 function readText(schema: ArgumentSchema, control: Control, raw: string, path: string, report: FormReport): ReadResult {
   const text = raw.trim();
   if (text === "") return NOT_GIVEN;
   switch (control) {
     case "number":
     case "integer": {
-      const n = Number(text);
-      if (!Number.isFinite(n)) {
+      const n = parseNumber(text);
+      if (n === null) {
         report.errors[path] = "not a number";
         return NOT_GIVEN;
       }
@@ -669,8 +681,8 @@ function readMoney(state: MoneyState, path: string, report: FormReport): ReadRes
     if (currency !== "") report.errors[path] = "give an amount with the currency";
     return NOT_GIVEN;
   }
-  const amount = Number(raw);
-  if (!Number.isFinite(amount)) {
+  const amount = parseNumber(raw);
+  if (amount === null) {
     report.errors[path] = "not a number";
     return NOT_GIVEN;
   }

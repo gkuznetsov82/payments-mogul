@@ -3,7 +3,7 @@
  * inside, and gives the focus back to what opened it.
  */
 
-import { render, screen } from "@testing-library/react";
+import { act, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { describe, expect, it } from "vitest";
@@ -160,5 +160,85 @@ describe("Modal: keyboard focus", () => {
     // returns to the control on the page that opened the first.
     await user.click(screen.getByTestId("second-close"));
     expect(screen.getByTestId("opener")).toHaveFocus();
+  });
+
+  it("Escape dismisses the dialog opened last and no dialog under it", async () => {
+    const user = userEvent.setup();
+    render(<Page nested />);
+    await user.click(screen.getByTestId("opener"));
+    await user.type(screen.getByTestId("first-input"), "typed by the author");
+    await user.click(screen.getByTestId("first-next"));
+    expect(screen.getByTestId("second")).toHaveFocus();
+    // One Escape: the top dialog goes, the one under it stays with its input.
+    await user.keyboard("{Escape}");
+    expect(screen.queryByTestId("second")).toBeNull();
+    expect(screen.getByTestId("first")).toBeInTheDocument();
+    expect(screen.getByTestId("first-input")).toHaveValue("typed by the author");
+    // The next Escape is the first dialog's.
+    await user.keyboard("{Escape}");
+    expect(screen.queryByTestId("first")).toBeNull();
+    expect(screen.getByTestId("opener")).toHaveFocus();
+  });
+
+  it("a dialog that closes over one still open gives the focus back into that dialog", async () => {
+    const user = userEvent.setup();
+    render(<Page nested />);
+    await user.click(screen.getByTestId("opener"));
+    await user.click(screen.getByTestId("first-next"));
+    await user.click(screen.getByTestId("second-close"));
+    // Back on the control of the first dialog that had the focus, not on the
+    // page behind it: Enter there acts in the dialog.
+    const first = screen.getByTestId("first");
+    expect(screen.getByTestId("first-next")).toHaveFocus();
+    expect(first.contains(document.activeElement)).toBe(true);
+    // Tab stays in the first dialog again.
+    for (let i = 0; i < 6; i += 1) {
+      await user.tab();
+      expect(first.contains(document.activeElement)).toBe(true);
+    }
+    // The same when the top dialog is dismissed with Escape.
+    await user.click(screen.getByTestId("first-next"));
+    expect(screen.getByTestId("second")).toHaveFocus();
+    await user.keyboard("{Escape}");
+    expect(screen.getByTestId("first-next")).toHaveFocus();
+    // Closed at last, the focus returns to the page control that opened it.
+    await user.click(screen.getByTestId("first-close"));
+    expect(screen.getByTestId("opener")).toHaveFocus();
+  });
+
+  it("a dialog that opens over another without a click in it (an answer that arrives) is the top one too", async () => {
+    const user = userEvent.setup();
+    function Arriving() {
+      const [first, setFirst] = useState(true);
+      const [second, setSecond] = useState(false);
+      return (
+        <div>
+          <button type="button" data-testid="arrive" onClick={() => setSecond(true)}>
+            arrive
+          </button>
+          {first && (
+            <Modal title="First" testId="first" onDismiss={() => setFirst(false)}>
+              <input data-testid="first-input" aria-label="name" />
+            </Modal>
+          )}
+          {second && (
+            <Modal title="Second" testId="second" onDismiss={() => setSecond(false)}>
+              <button type="button">ok</button>
+            </Modal>
+          )}
+        </div>
+      );
+    }
+    render(<Arriving />);
+    const input = screen.getByTestId("first-input");
+    await user.type(input, "kept");
+    // The second dialog opens with the focus still in the first one's input.
+    act(() => screen.getByTestId("arrive").click());
+    expect(screen.getByTestId("second")).toHaveFocus();
+    await user.keyboard("{Escape}");
+    expect(screen.queryByTestId("second")).toBeNull();
+    expect(screen.getByTestId("first")).toBeInTheDocument();
+    expect(input).toHaveValue("kept");
+    expect(input).toHaveFocus();
   });
 });

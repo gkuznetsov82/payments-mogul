@@ -420,8 +420,10 @@ function LeafField({
         <input
           {...common}
           id={inputId}
-          type="number"
-          step="any"
+          type="text"
+          inputMode="decimal"
+          autoComplete="off"
+          spellCheck={false}
           placeholder="amount"
           value={state.amount}
           onChange={(e) => {
@@ -555,12 +557,16 @@ function LeafField({
       </select>
     );
   } else if (control === "number" || control === "integer") {
+    // A text input: what is typed is what is held, so text that is not a
+    // number is reported ("not a number") and not read as an empty box.
     body = (
       <input
         {...common}
         id={inputId}
-        type="number"
-        step={control === "integer" ? 1 : "any"}
+        type="text"
+        inputMode={control === "integer" ? "numeric" : "decimal"}
+        autoComplete="off"
+        spellCheck={false}
         value={text}
         onChange={(e) => setText(e.target.value)}
       />

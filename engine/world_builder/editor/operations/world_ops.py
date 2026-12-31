@@ -1458,6 +1458,15 @@ def clone_vendor(ctx: OpContext, args: dict[str, Any]) -> None:
     d.require_unused_vendor_id(doc, new_id)
     id_map = args["product_id_map"]
     source_ids = [p.get("product_id") for p in d.products_of(source) if isinstance(p, dict)]
+    if not source_ids:
+        # A copy of it would be a vendor with no product, and no later check
+        # of the batch follows the copy (an earlier delete of the batch that
+        # emptied the source answers for the source alone).
+        raise OperationError(
+            "not_allowed",
+            f"clone_vendor: vendor '{source_id}' has no product when the operation runs, and a "
+            "vendor keeps at least one product; add a product to it before copying it",
+            details={"vendor_id": source_id, "codes": ["E_WORLD_MISSING_VENDOR"]})
     unreadable = [pid for pid in source_ids if not isinstance(pid, str)]
     if unreadable:
         raise OperationError(

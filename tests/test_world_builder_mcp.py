@@ -1432,9 +1432,13 @@ def test_list_operations_index_and_detail(tool_host: ToolHost) -> None:
     for entry in index["operations"] + index["kits"]:
         assert set(entry) == {"name", "group", "kit", "summary", "required", "optional", "required_companions"}
     assert index["helpers"]["suggested_ids"]
+    # The entries of the draft are as large as the index: they come with the schemas.
+    assert "references" not in index["helpers"] and "helpers.references" in index["note"]
+    assert "references" in full_catalog["helpers"], "the service's own catalog must keep them"
 
     grouped, _ = tool_host.call("list_operations", {"session_id": session_id, "group": "document"})
     assert grouped["detail"] == "full"
+    assert grouped["helpers"] == full_catalog["helpers"] and grouped["helpers"]["references"]["vendor"]
     assert grouped["operations"] and {e["group"] for e in grouped["operations"]} == {"document"}
     assert all("arguments" in e and "validation_codes" in e for e in grouped["operations"])
 
@@ -1746,8 +1750,13 @@ def test_world_builder_readme_describes_undo_export_and_the_preview_findings() -
                   "`E_POP_SETTLEMENT_INVALID`", "never applies a fix unasked",
                   "neither blocks Confirm or Export"):
         assert words in readme, words
-    # Kits, delete and forms.
-    for words in ("`missing_argument`", "`instrument_roles`", "`ctx.instrument.<role>`", "`Onboard`",
+    # Kits, delete and forms. Several candidates refuse a money-moving id only
+    # (spec 97 §Fitting kits to existing routes); an authorization id takes the suggestion.
+    for words in ("several candidates for a purchase or refund id that moves money, the preview is "
+                  "refused with `missing_argument`",
+                  "An omitted authorization id with no single answer is not refused: the kit's "
+                  "suggestion is used and shown as a `default_applied` note",
+                  "`instrument_roles`", "`ctx.instrument.<role>`", "`Onboard`",
                   "settles purchases and refunds at the scheme", "`scheme.settlement_opening_amount`",
                   "`cascade` also deletes the vendor", "does not offer `rebind`",
                   "generated from the operation catalog", "`fees[].filter`"):
@@ -1755,7 +1764,9 @@ def test_world_builder_readme_describes_undo_export_and_the_preview_findings() -
     # What a companion fix does and where it offers none; the delete that answers in a batch.
     for words in ("A fix changes who is named on a contract. It opens no money.",
                   "No new role on an instrument for another product",
-                  "Such a side gets no fix, and the text of the fix names it",
+                  # A side kept off is named only in the text of a fix that repairs another side.
+                  "Such a side gets no fix. When the fix repairs another side, its text names this one. "
+                  "When it repairs none, no fix is offered and the loader's error stands.",
                   "the debtor of `sd_load_pop_to_rail` becomes `load_payer`",
                   "the refusal is raised for the delete that leaves the vendor empty"):
         assert words in readme, words

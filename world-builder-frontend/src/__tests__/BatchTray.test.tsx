@@ -71,4 +71,31 @@ describe("BatchTray", () => {
     setup(QUEUE, true);
     expect(screen.getByTestId("batch-preview")).toBeDisabled();
   });
+
+  it("stays the batch that was sent while a request runs: no edit, no remove, no clear", async () => {
+    // The answer to a preview of the batch names places of the batch as it
+    // was sent; the tray cannot change under it.
+    const onEdit = vi.fn();
+    const handlers = { onRemove: vi.fn(), onClear: vi.fn(), onPreview: vi.fn() };
+    const view = render(<BatchTray operations={QUEUE} busy onEdit={onEdit} {...handlers} />);
+    const user = userEvent.setup();
+    const controls = () => [
+      ...screen.getAllByTestId("batch-item-edit"),
+      ...screen.getAllByTestId("batch-item-remove"),
+      screen.getByTestId("batch-clear"),
+    ];
+    expect(controls()).toHaveLength(2 * QUEUE.length + 1);
+    for (const control of controls()) {
+      expect(control).toBeDisabled();
+      await user.click(control);
+    }
+    expect(onEdit).not.toHaveBeenCalled();
+    expect(handlers.onRemove).not.toHaveBeenCalled();
+    expect(handlers.onClear).not.toHaveBeenCalled();
+    // Once the answer is there they act again.
+    view.rerender(<BatchTray operations={QUEUE} onEdit={onEdit} {...handlers} />);
+    for (const control of controls()) expect(control).toBeEnabled();
+    await user.click(screen.getAllByTestId("batch-item-remove")[0]);
+    expect(handlers.onRemove).toHaveBeenCalledWith(0);
+  });
 });

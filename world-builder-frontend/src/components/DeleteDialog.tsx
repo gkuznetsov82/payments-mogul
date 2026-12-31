@@ -36,10 +36,14 @@
 // of the generated forms over the same lookup (components/forms/RefCombobox,
 // lib/catalogSchema.ts), so an id that is not listed can be typed. When
 // several references take the same field, one more picker gives a target to
-// every reference that has none of its own (the key `*`). The dialog sends
-// that closed shape and no other; there is no raw input. A reference with no
-// target yet is marked. The dialog judges no target: the service decides
-// whether one is valid.
+// every one of them that has none of its own. That target goes under the key
+// `*`, or, when a target of one kind would also fill the field another kind
+// of reference takes (a product carries its vendor, and a reference to the
+// vendor takes a vendor), under the path of each reference of its kind
+// (lib/deleteFlow.ts `rebindMapOf`): what is sent is what each picker shows.
+// The dialog sends that closed shape and no other; there is no raw input. A
+// reference with no target yet is marked. The dialog judges no target: the
+// service decides whether one is valid.
 //
 // The dialog belongs to one question. When another delete of the batch asks
 // its own, the dialog starts again for it, with no target carried over.
@@ -66,11 +70,10 @@ import {
   ALL_REFERENCES,
   DELETE_PATHS,
   alsoDeletesOf,
-  buildRebindMap,
   choicesOf,
   describeDeleted,
-  mergeRebindParts,
   rebindField,
+  rebindMapOf,
   rebindOptions,
   rebindShape,
   rebindTarget,
@@ -78,6 +81,7 @@ import {
   unavailableOf,
   type DeleteAttempt,
   type DeleteReference,
+  type RebindEntry,
   type RebindField,
   type RebindPart,
 } from "../lib/deleteFlow";
@@ -216,18 +220,23 @@ function DeleteQuestion({
       }),
     [refs, fields, shape, index, args, deleted],
   );
-  // One picker for all, per field that several references take.
-  const forAll = useMemo(() => {
-    const out: { field: RebindField; references: DeleteReference[]; options: PickerOption[] }[] = [];
+  // The fields the references take their targets in, each with its
+  // references; and one picker for all, per field that several take.
+  const taken = useMemo(() => {
+    const out: { field: RebindField; references: DeleteReference[] }[] = [];
     if (!shape) return out;
     for (const ref of refs) {
       const field = rebindField(shape.all, ref.targetKind);
       if (!field) continue;
       const known = out.find((entry) => entry.field.name === field.name);
       if (known) known.references.push(ref);
-      else out.push({ field, references: [ref], options: [] });
+      else out.push({ field, references: [ref] });
     }
-    return out
+    return out;
+  }, [refs, shape]);
+  const forAll = useMemo(() => {
+    if (!shape) return [];
+    return taken
       .filter((entry) => entry.references.length > 1)
       .map((entry) => ({
         ...entry,
@@ -241,28 +250,42 @@ function DeleteQuestion({
           deleted,
         ),
       }));
-  }, [refs, shape, index, args, deleted]);
+  }, [taken, shape, index, args, deleted]);
 
-  const allTarget = useMemo(() => {
-    const parts: RebindPart[] = [];
+  // The targets chosen for all, each by the field it was chosen in. A target
+  // goes to the references that take that field, and to no other kind: what
+  // a chosen product fills beside its id (its vendor) is not a target for
+  // the references to the vendor.
+  const parts = useMemo(() => {
+    const out: RebindPart[] = [];
     for (const { field } of forAll) {
       const target = allPicks[field.name]?.target;
-      if (target) parts.push({ field: field.name, target });
+      if (target) out.push({ field: field.name, target });
     }
-    return mergeRebindParts(parts);
+    return out;
   }, [forAll, allPicks]);
   const rebindMap: RebindMap = useMemo(() => {
-    const each: Record<string, RebindTarget | null> = {};
+    const entries: RebindEntry[] = [];
     refs.forEach((ref, i) => {
-      if (fields[i]) each[ref.path] = picks[ref.path]?.target ?? null;
+      const field = fields[i];
+      if (field) entries.push({ path: ref.path, field: field.name, target: picks[ref.path]?.target ?? null });
     });
-    return buildRebindMap(allTarget, each);
-  }, [refs, fields, picks, allTarget]);
+    return rebindMapOf(
+      entries,
+      parts,
+      taken.map((entry) => entry.field),
+    );
+  }, [refs, fields, picks, parts, taken]);
 
+  /** The id the picker for all of a field gives the references that take it. */
+  const forAllId = (field: RebindField | null): string | undefined => {
+    const target = field ? parts.find((part) => part.field === field.name)?.target : undefined;
+    return target ? String(target[field!.name]) : undefined;
+  };
   /** Where the target of a reference comes from: its own picker, the one for
-   *  all, or nowhere yet. */
+   *  all of its own field, or nowhere yet. */
   const sourceOf = (ref: DeleteReference, field: RebindField | null): "own" | "all" | "none" =>
-    rebindMap[ref.path] ? "own" : field && allTarget[field.name] ? "all" : "none";
+    picks[ref.path]?.target ? "own" : forAllId(field) !== undefined ? "all" : "none";
   const withoutTarget = pick && shape ? refs.filter((ref, i) => sourceOf(ref, fields[i]) === "none") : [];
 
   const targetNoun = deleted ? formatValue(deleted.kind) : "target";
@@ -329,7 +352,7 @@ function DeleteQuestion({
                   options={options[idx]}
                   pick={picks[ref.path]}
                   source={sourceOf(ref, fields[idx])}
-                  inherited={fields[idx] ? allTarget[fields[idx]!.name] : undefined}
+                  inherited={forAllId(fields[idx])}
                   busy={busy}
                   onPick={(next) => setPicks((held) => ({ ...held, [ref.path]: next }))}
                 />
@@ -348,7 +371,7 @@ function DeleteQuestion({
                 Point every remaining reference at another {targetNoun} of the same kind: each
                 reference above has its picker of the targets the draft holds
                 {forAll.length > 0
-                  ? ", and a target chosen here goes to every reference that has none of its own"
+                  ? ", and a target chosen here for every reference of a kind goes to each of them that has none of its own"
                   : ""}
                 . An id that is not listed can be typed. The service checks every target.
               </p>

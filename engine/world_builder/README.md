@@ -41,14 +41,14 @@ Besides the diff and the diagnostics, a preview carries two editor findings. Nei
 A fix changes who is named on a contract. It opens no money.
 
 - **Second product.** Each contract side that names the vendor alone is pointed at a role that names the product the vendor owned before the batch. The fix uses a role that already names that product, or binds a new one. The original role stays.
-- **No new role on an instrument for another product.** When a settlement demand is paid, the simulation runs the items it triggers at every product the instrument names by `product_id`. A new role that names a product the instrument does not name yet would make that product settle the instrument's demands too. Such a side gets no fix, and the text of the fix names it.
+- **No new role on an instrument for another product.** When a settlement demand is paid, the simulation runs the items it triggers at every product the instrument names by `product_id`. A new role that names a product the instrument does not name yet would make that product settle the instrument's demands too. Such a side gets no fix. When the fix repairs another side, its text names this one. When it repairs none, no fix is offered and the loader's error stands.
 - **Load debtor.** With a banked Pop the debtor of `sd_load_pop_to_rail` becomes `load_payer`, and the demand and `fee_funding_rail_load` also trigger on `Load-Funding`. With no banked Pop the debtor becomes `ctx.pop`.
 
 ### Kits
 
 A kit is a named batch of primitive operations. The preview shows the expanded batch.
 
-- A kit reads an omitted purchase, refund or authorization intent id from the routes and issuer profiles the document already has, and the preview says where it was read. When the document gives several candidates, the preview is refused with `missing_argument` and lists them; the form offers them. An id the author gives is always used.
+- A kit reads an omitted purchase, refund or authorization intent id from the routes and issuer profiles the document already has, and the preview says where it was read. When the document gives several candidates for a purchase or refund id that moves money, the preview is refused with `missing_argument` and lists them; the form offers them. An omitted authorization id with no single answer is not refused: the kit's suggestion is used and shown as a `default_applied` note. An id the author gives is always used.
 - `kit_prepaid_issuer` also binds the roles existing routes read through `ctx.instrument.<role>`. `instrument_roles` names a selector where the document gives several. The kit declares the `Onboard` intent, so an onboarding fee can be attached.
 - `kit_four_party_card_path` settles purchases and refunds at the scheme: a purchase demand from the instrument to the scheme, the reverse refund demand, and one settlement container on the scheme. `scheme.settlement_opening_amount` is a required money fact; `0` is allowed. `kit_channel` and `kit_path_sink` used alone author no settlement.
 - A kit that opens or pays money names the profile and field, the holder, the opening amount, the payment source, and the runtime resolution. An omitted fact is refused by name.

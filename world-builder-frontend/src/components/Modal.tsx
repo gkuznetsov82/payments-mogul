@@ -8,9 +8,11 @@
 //   - Tab and Shift+Tab stay inside it and wrap around at its ends;
 //   - when it closes, the focus goes back to the control that opened it.
 // Dialogs may follow one another (the operation form closes into the
-// preview) or sit on top of one another: only the one opened last holds the
-// focus, and a dialog opened from inside another returns the focus to the
-// control that opened the first.
+// preview) or sit on top of one another. Only the one opened last holds the
+// focus and takes the keys: Escape dismisses that one and no dialog under
+// it. When it closes while the dialog it was opened over is still open, the
+// focus goes back into that dialog, to the control that had it; when that
+// dialog is gone too, to the control on the page that opened the first.
 
 import { useEffect, useRef, type ReactNode } from "react";
 
@@ -30,8 +32,11 @@ export interface ModalProps {
 
 interface OpenDialog {
   element: HTMLElement;
-  /** What had the focus when the dialog opened, to give it back. */
+  /** The control on the page to give the focus back to. */
   opener: HTMLElement | null;
+  /** The dialog this one was opened over, and what had the focus in it. */
+  over: OpenDialog | null;
+  overFocus: HTMLElement | null;
 }
 
 /** The dialogs that are open, the one opened last at the end. */
@@ -65,31 +70,40 @@ export function tabStops(dialog: HTMLElement): HTMLElement[] {
 
 export function Modal({ title, testId, children, onDismiss, wide = false, fill = false }: ModalProps) {
   const dialogRef = useRef<HTMLDivElement>(null);
+  const dismissRef = useRef(onDismiss);
+  dismissRef.current = onDismiss;
 
-  useEffect(() => {
-    if (!onDismiss) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onDismiss();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onDismiss]);
-
-  // Take the focus on opening, keep Tab inside, give the focus back on closing.
+  // Take the focus on opening, keep Tab inside, give the focus back on
+  // closing. The keys are the top dialog's alone.
   useEffect(() => {
     const dialog = dialogRef.current;
     if (!dialog) return;
     const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    // Opened from inside another dialog: that dialog's opener is the control
-    // on the page to go back to, since the dialog may be gone by then.
-    const parent = active ? openDialogs.find((open) => open.element.contains(active)) : undefined;
-    const entry: OpenDialog = { element: dialog, opener: parent ? parent.opener : active };
+    // Opened over another dialog (from inside it, or while it is open): that
+    // dialog's opener is the control on the page to go back to once both are
+    // gone.
+    const over =
+      (active ? openDialogs.find((open) => open.element.contains(active)) : undefined) ??
+      openDialogs[openDialogs.length - 1] ??
+      null;
+    const entry: OpenDialog = {
+      element: dialog,
+      opener: over ? over.opener : active,
+      over,
+      overFocus: over && active && over.element.contains(active) ? active : null,
+    };
     openDialogs.push(entry);
     if (!active || !dialog.contains(active)) dialog.focus({ preventScroll: true });
 
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Tab" || e.altKey || e.ctrlKey || e.metaKey) return;
       if (openDialogs[openDialogs.length - 1] !== entry) return;
+      if (e.key === "Escape") {
+        // One Escape closes one dialog. The listeners of the dialogs under
+        // this one ran before it (they were added first) and left the key.
+        dismissRef.current?.();
+        return;
+      }
+      if (e.key !== "Tab" || e.altKey || e.ctrlKey || e.metaKey) return;
       const stops = tabStops(dialog);
       const current = document.activeElement;
       if (stops.length === 0) {
@@ -120,7 +134,19 @@ export function Modal({ title, testId, children, onDismiss, wide = false, fill =
       // that opened meanwhile.
       const now = document.activeElement;
       const lost = !now || now === document.body || dialog.contains(now);
-      if (lost && entry.opener && entry.opener.isConnected) entry.opener.focus({ preventScroll: true });
+      if (!lost) return;
+      if (entry.over && openDialogs.includes(entry.over)) {
+        // The dialog under this one is still open: the focus stays in the
+        // modal surface, on the control that had it there.
+        const under = entry.over.element;
+        const back =
+          entry.overFocus && entry.overFocus.isConnected && under.contains(entry.overFocus)
+            ? entry.overFocus
+            : under;
+        back.focus({ preventScroll: true });
+      } else if (entry.opener && entry.opener.isConnected) {
+        entry.opener.focus({ preventScroll: true });
+      }
     };
   }, []);
 

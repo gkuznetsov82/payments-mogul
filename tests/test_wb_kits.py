@@ -458,6 +458,90 @@ def test_the_destination_selector_is_marked_by_the_alternative_that_needs_it(kit
     assert error.reason == "invalid_argument" and error.details["argument"] == "destination_selector"
 
 
+def _own_role_suggestions() -> dict[str, str]:
+    """The names a kit binds to its own vendor and product when none is given,
+    as the kit that is refused nothing writes them."""
+    doc, kit_op = staged("kit_path_sink")
+    own = kit_op["args"]
+    roles = product(run(doc, kit_op).doc, own["product_id"])["pipeline_role_bindings"]["entity_roles"]
+    by_selector = {tuple(selector.items()): role for role, selector in roles.items()}
+    return {"self_agent_role": by_selector[(("agent_id", own["vendor_id"]),)],
+            "self_product_role": by_selector[(("product_id", own["product_id"]),)]}
+
+
+@pytest.mark.parametrize("kit", ["kit_channel", "kit_path_sink"])
+@pytest.mark.parametrize("own", ["self_agent_role", "self_product_role"])
+@pytest.mark.parametrize("named", [False, True], ids=["suggested", "given"])
+def test_a_destination_role_is_not_a_role_the_kit_binds_to_the_new_party_itself(kit, own, named):
+    """A new channel or path sink binds two roles to its own vendor and
+    product. A destination bound under one of those names would replace the
+    kit's own binding: the product's own role, its default_product_role and
+    every path and fee side that reads it would name the other party, and no
+    note of the preview would say so. The kit refuses the name, whether its
+    own role is the suggestion or a name the author gave."""
+    doc, kit_op = staged(kit)
+    role = "mine" if named else _own_role_suggestions()[own]
+    clash = {"destination_role": role, "destination_selector": {"product_id": CARD}}
+    if named:
+        clash["names"] = {own: role}
+    error = refused(doc, without(kit_op, **clash))
+    assert error.reason == "invalid_argument"
+    assert error.details["argument"] == "destination_role"
+    assert error.details["role"] == role and error.details["own_role"] == f"names.{own}"
+    # The clash is refused before the selector is asked for.
+    assert refused(doc, without(kit_op, "destination_selector", **clash)).details == error.details
+
+    # The same destination under another name is bound beside the kit's own two roles.
+    taken = run(doc, without(kit_op, **{**clash, "destination_role": "next_hop"}))
+    roles = product(taken.doc, kit_op["args"]["product_id"])["pipeline_role_bindings"]["entity_roles"]
+    assert roles["next_hop"] == {"product_id": CARD}
+    assert roles[role] in ({"agent_id": kit_op["args"]["vendor_id"]},
+                           {"product_id": kit_op["args"]["product_id"]})
+    # A suggestion the author replaced is a free name again.
+    if not named:
+        renamed = run(doc, without(kit_op, **clash, names={own: "mine"}))
+        roles = product(renamed.doc, kit_op["args"]["product_id"])["pipeline_role_bindings"]["entity_roles"]
+        assert roles[role] == {"product_id": CARD} and len(roles) == 3
+
+
+_PATH_ROLE_BINDERS = {"acquirer_role": "channel", "scheme_role": "acquirer", "processor_role": "scheme"}
+
+
+@pytest.mark.parametrize("path_role", sorted(_PATH_ROLE_BINDERS))
+@pytest.mark.parametrize("own", ["self_agent_role", "self_product_role"])
+def test_a_role_of_the_card_path_is_not_a_role_its_binder_binds_to_itself(path_role, own):
+    """The four-party kit binds each path role on the party upstream of the
+    one it names. The same clash is refused there, and the refusal names the
+    argument of this kit that was given: `names.<role>`, or the party's own
+    name when the path role is the kit's suggestion."""
+    doc, kit_op = staged("kit_four_party_card_path")
+    binder = _PATH_ROLE_BINDERS[path_role]
+    both = [f"names.{path_role}", f"{binder}.names.{own}"]
+
+    # The path role is given the name the binder's own role is suggested.
+    suggested = _own_role_suggestions()[own]
+    error = refused(doc, without(kit_op, names={path_role: suggested}))
+    assert error.reason == "invalid_argument" and error.from_kit is None
+    assert error.details == {"argument": f"names.{path_role}", "role": suggested, "roles": both}
+
+    # The binder's own role is given the name the path role is suggested.
+    plain = run(doc, kit_op)
+    path_suggestion = {note["field"]: note["value"] for note in notes_of(plain, "default_applied")
+                       if note.get("kit") == "kit_four_party_card_path"}[f"names.{path_role}"]
+    party = {**kit_op["args"][binder], "names": {own: path_suggestion}}
+    error = refused(doc, without(kit_op, **{binder: party}))
+    assert error.reason == "invalid_argument"
+    assert error.details == {"argument": f"{binder}.names.{own}", "role": path_suggestion, "roles": both}
+
+    # Both given, and the same: the path role is the argument named.
+    error = refused(doc, without(kit_op, names={path_role: "mine"},
+                                 **{binder: {**kit_op["args"][binder], "names": {own: "mine"}}}))
+    assert error.details == {"argument": f"names.{path_role}", "role": "mine", "roles": both}
+    # Given apart, both stand.
+    run(doc, without(kit_op, names={path_role: "next_hop"},
+                     **{binder: {**kit_op["args"][binder], "names": {own: "mine"}}}))
+
+
 # The ids a kit reads from the draft when they are omitted.
 FROM_DOCUMENT_IDS: dict[str, set[str]] = {
     "kit_prepaid_issuer": {"spend_intent_id", "refund_intent_id", "instrument_roles",
@@ -2200,6 +2284,42 @@ def test_criterion_23_the_four_party_path_with_two_candidate_ids_fails_and_lists
         last_hop = {i["intent_id"]: i["destinations"][0]["outgoing_intent_id"]
                     for i in profile(ctx.doc, "proc_profile")["transaction_intents"]}
         assert last_hop[f"Processor-{expected}"] == expected
+
+
+def test_two_candidate_authorization_ids_are_not_refused_and_the_suggestion_is_used():
+    """Spec 97 §Fitting kits to existing routes: several candidates refuse a
+    money-moving id only. An omitted authorization id that existing routes
+    deliver under two ids has no single answer: the kit's suggestion is used
+    and noted, and the ids that move money are still read from the document
+    (the README says the same to an author)."""
+    # A second channel delivers the authorizations to the cards under other ids.
+    other = without(_KIOSK, message_pattern="dual_message", capture_delay_days=1,
+                    destination_role="ctx.instrument",
+                    outgoing_intent_ids={"Spend-Authorization": "Kiosk-Auth",
+                                         "Return-Authorization": "Kiosk-Refund-Auth"})
+    doc = run(d.parse_yaml(D_TEXT), other).doc
+
+    ctx = run(doc, D22_KITS["channel_to_instrument"])
+    assert read_notes(ctx) == {"outgoing_intent_ids.Spend-Clearing": D_PURCHASE,
+                               "outgoing_intent_ids.Return-Clearing": D_REFUND}
+    suggested = suggested_fields(ctx)
+    assert suggested["outgoing_intent_ids.Spend-Authorization"] not in ("Kiosk-Auth", D_PURCHASE_AUTH)
+    assert suggested["outgoing_intent_ids.Return-Authorization"] not in ("Kiosk-Refund-Auth", D_REFUND_AUTH)
+    written = {i["intent_id"]: i["destinations"][0]["outgoing_intent_id"]
+               for i in profile(ctx.doc, "shops_profile")["transaction_intents"]}
+    assert written == {
+        "Spend-Authorization": suggested["outgoing_intent_ids.Spend-Authorization"],
+        "Spend-Clearing": D_PURCHASE,
+        "Return-Authorization": suggested["outgoing_intent_ids.Return-Authorization"],
+        "Return-Clearing": D_REFUND}
+
+    path = run(doc, D22_KITS["four_party_card_path"])
+    assert read_notes(path) == {"instrument_intents.spend": D_PURCHASE, "instrument_intents.refund": D_REFUND}
+    suggested = suggested_fields(path)
+    assert {"instrument_intents.spend_authorization", "instrument_intents.refund_authorization"} <= set(suggested)
+    # With one route only, the same two ids are read, not suggested.
+    alone = run(d.parse_yaml(D_TEXT), D22_KITS["channel_to_instrument"])
+    assert read_notes(alone) == D22_READ["channel_to_instrument"]
 
 
 # ------------------------- what the pickers of a purchase or refund id offer
