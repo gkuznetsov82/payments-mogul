@@ -55,7 +55,7 @@ Flow equations (per tick, per Pop; accepted quantities are what the path returns
 
 - Income = `pop_count × daily_income`.
 - Load requested, per instrument = `max(0, onboarded_count × load_target_amount − available balance) × min(1, loads_per_month / 30)`. The count is `active_count × min(1, loads_per_month / 30)`.
-- Withdraw requested, per instrument = `available balance × min(1, withdraws_per_month / 30)`. The count is `active_count × min(1, withdraws_per_month / 30)`.
+- Withdraw requested, per instrument = `available balance × min(1, withdraws_per_month / 30)`, capped at the largest amount for which that amount plus the fees taken from the same `customer_funds` row fits in available balance, in whole units of `amount_scale_dp` (ADR-0008 decision 105). The count is `active_count × min(1, withdraws_per_month / 30)`.
 - Spend approved at the issuer = `requested × (1 − friction) × min(1, available balance / requested)`.
 - Absorbed by `MAL` (Stage 4) = `min(MAL mass × daily_active × daily_transact_amount, own_funds × MAL mass / pop_count)`.
 

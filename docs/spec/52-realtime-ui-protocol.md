@@ -284,7 +284,9 @@ Stages 2 and 3 were delivered on 2026-12-25 and their fields are required. Stage
   - `on_hold` (`boolean`),
   - `last_resolution`: the payload of its latest `settlement_resolution_event`, or null when there has been none.
 - `ledgers` (`array`): one entry per ledger row. A product-wide ledger is one row, keyed `(product_id, ledger_ref)`, with `holder_id` null. A ledger whose path contains `{ctx.holder}` is one row per holder, keyed `(product_id, ledger_ref, holder_id)`. Each entry carries `product_id`, `ledger_ref`, `holder_id`, `path`, `currency`, `net_amount` and `posting_count`.
-  - `net_amount` is the opening amount of that row, plus the sum of postings into it, minus the sum of postings out of it, over the world generation. A `customer_funds` row opens at the link `opening_balance`. A product-wide ledger opens at `0` unless the world authors another opening amount. `net_amount` may be negative.
+  - `net_amount` is the opening amount of that row, plus the sum of postings into it, minus the sum of postings out of it, over the world generation. A `customer_funds` row opens at the link `opening_balance`. Every other ledger row, product-wide rows included, opens at `0`. No config field authors another opening amount. `net_amount` may be negative.
+  - A row is listed once a link `opening_balance` opened it, including at `0`, or a posting moved it. A declared ledger that neither has touched is not listed.
+  - A product-wide ledger whose path pattern has a context placeholder is still one row. Its `path` is the first path posted, and `net_amount` and `posting_count` cover every expanded path.
 - `containers[]` entries additionally carry `movement_net` and `movement_count`, over every `value_transfer_event` of the world generation whose status is not `failed`.
 - The numeric typing contract applies to every new count and amount.
 

@@ -393,7 +393,7 @@ This section formalizes transaction-pipeline config contracts. Binding depends o
     - `fee_id` (`string`)
     - `trigger_ids` (`array[string]`) - transaction intent IDs and/or prior fee IDs
     - `beneficiary_role` (`string`) - role of fee beneficiary agent (creditor side)
-    - `payer_role` (`string`) - role of the fee payer. A payable fee names its payer here, or the profile binds the role `payer_role`. A payable fee with neither is `E_FEE_PAYER_MISSING`. A non-payable statement may omit it.
+    - `payer_role` (`string`) - role of the fee payer. A payable fee names its payer here, or the product that binds the profile binds the role `payer_role`. A payable fee with neither is `E_FEE_PAYER_MISSING`. A non-payable statement may omit it.
     - optional `beneficiary_product_role` (`string`) - role of beneficiary product. A vendor side that owns more than one product must name the product through this field or through another role that resolves to the product.
     - `invoice_issue_date_policy` (`string`) - invoice/advisement issue-date policy token
     - `invoice_issue_date_offset_days` (`integer`, `>= 0`) - required when issue-date policy contains `plus_x`
@@ -420,7 +420,7 @@ This section formalizes transaction-pipeline config contracts. Binding depends o
   - `sequence_id` (`string`)
   - `settlement_demands` (`array[object]`)
     - `settlement_demand_id` (`string`)
-    - `trigger_ids` (`array[string]`) - transaction intent IDs and/or prior settlement-demand IDs
+    - `trigger_ids` (`array[string]`) - transaction intent IDs and/or prior settlement-demand IDs. Any other id, a fee ID included, is `E_FEE_TRIGGER_UNKNOWN`.
     - `creditor_role` (`string`)
     - `debtor_role` (`string`) - a bound role, a context reference, `ctx.pop`, or `load_payer`
     - `invoice_category` (`string`) - must be `settlement_demand`
@@ -458,10 +458,11 @@ This section formalizes transaction-pipeline config contracts. Binding depends o
   - beneficiary agent has multiple products, or
   - product-specific fee contracts differ within the same beneficiary agent.
 - It may be omitted when the beneficiary vendor owns one product, or when `beneficiary_role` itself resolves to the product. When that vendor owns more than one product, a fee or a settlement demand whose vendor side names only the agent is `E_INVOICE_PARTY_PRODUCT_MISSING`. The same rule applies to the payer, the creditor, and the debtor. A side that names a product its vendor does not own is `E_INVOICE_PARTY_PRODUCT_INVALID`. A payable fee with no payer is `E_FEE_PAYER_MISSING`.
+- Neither product rule judges a side whose agent is an unknown id, a Pop or `MAL`, even when that side also names a product. An unknown agent as creditor is `E_CREDITOR_RECEIPT_MISSING`; as payer or debtor it loads. A Pop or `MAL` side loads.
 
 #### Intent of `payer_role` for fee directionality
 
-- A payable fee names its payer. The name is `payer_role`, or the binding of the role `payer_role` when the field is omitted. A payable fee with neither is `E_FEE_PAYER_MISSING`.
+- A payable fee names its payer. The name is `payer_role`, or the binding of the role `payer_role` when the field is omitted. A payable fee with neither is `E_FEE_PAYER_MISSING`. This is judged for each product that binds the profile. A profile that no product binds is not judged.
 - A non-payable statement may omit `payer_role`.
 - `payer_role` is explicit for bilateral fee contracts where direction can flip by scenario context (for example interchange reimbursement).
 - Runtime outputs emit the resolved creditor and debtor identities.
@@ -1273,7 +1274,7 @@ This section replaces the Stage 3 path placeholder `{ctx.pop}`, the Stage 3 and 
 - An issuer instrument product binds `correspondent_product` in `entity_roles`.
 - The issuer profile declares `customer_funds_container` with `{ctx.holder}` and local cash container `customer_funds_cash_container`. It does not declare the correspondent's deposit containers.
 - The issuer `customer_funds` ledger path contains `{ctx.holder}`. An accepted purchase posts that holder's `customer_funds` to `settlement_funds` in the tick the money-moving message is accepted. An accepted refund posts the reverse. The load credit posts to that ledger when `sd_load_rail_to_issuer` is paid. A link `opening_balance` opens the ledger row. Available balance reads that ledger row, and is not below zero. A clearing posts even when that drives the ledger row below zero. An instrument with a balance container whose profile misses that ledger, that path, or that load-credit posting is `E_CUSTOMER_FUNDS_LEDGER_INVALID`.
-- A `Withdraw` is accepted only when available balance covers the amount that would be accepted plus every fee that acceptance will take from the same `customer_funds` row. Otherwise it is rejected with `INSUFFICIENT_BALANCE`, and nothing posts. The instrument does not reduce the amount to leave room for the fee.
+- A `Withdraw` is accepted only when available balance covers the amount that would be accepted plus every fee that acceptance will take from the same `customer_funds` row. Otherwise it is rejected with `INSUFFICIENT_BALANCE`, and nothing posts. The instrument does not reduce the amount to leave room for the fee. The Pop sizes its request to leave that room (**`31-agents.md`** §Withdraw pass). No config key controls this.
 - An accepted `Withdraw` posts that holder's `customer_funds` to `settlement_funds` in the acceptance tick and places no hold. The issuer profile declares `withdrawn_funds`, product-wide, opening at `0`. When `sd_withdraw_issuer_to_rail` is `paid`, the profile posts that amount from `settlement_funds` to `withdrawn_funds`. An unpaid payment to the rail is retried. This delivery does not reverse an accepted `Withdraw`. The shipped issuer profile authors these two posting rules.
 - `world.vendor_agents[].products[]` additions for an issuer instrument:
   - `claims[]` - each entry `claim_ref` and `custodian_role`. `claim_ref` is unique for that product at that custodian.
