@@ -75,6 +75,17 @@ Not on this track: interchange and merchant discount (**`21-fee-economics.md`**)
 
 ---
 
+## Fee economics (chapter `21`)
+
+This track is separate from World Builder. Interchange is not part of ADR-0012.
+
+| Step | Delivers | Handoff | Starts when |
+|---|---|---|---|
+| Interchange and scheme pass-through | Interchange as a fee between acquirer and issuer; scheme pass-through of that fee; merchant discount when specified | later handoff | Not started. Chapter `21` is still a stub. |
+| Scheme and processor fee schedules | Runtime for tiers, periodic triggers, and fee filters, if chapter `21` makes those drivers binding | later handoff | After the interchange contract, or earlier if the owner splits the work. |
+
+---
+
 ## Client history track (ADR-0006)
 
 This track bounds what the TUI holds and moves recent history to the server. It is separate from the consumer payment flow track. Stages are delivered in order.
@@ -151,3 +162,15 @@ This track is separate from the main pipeline. Specs land on `main`. Implementat
 | Slim TUI | TUI reduced to world-level controls, status, a short live log and a world summary | later handoff | Unblocked. Handoff not written. |
 
 Done when every acceptance criterion of the handoff is met and covered by tests. Time-series charts stay after this track. The neighborhood diagram is handoff `95`. Filters, the merged World pane and the in-app links are handoff `94`.
+
+---
+
+## World Builder editor (ADR-0012)
+
+This track is separate from the main pipeline. Specs and later implementation land on branch `world-builder`.
+
+| Step | Delivers | Handoff | Starts when |
+|---|---|---|---|
+| Editor, kits, MCP, and in-app assistant | Create and modify a world through named operations; preview, undo, and saved drafts; structured widgets; guided delete; assistant limited to those operations | `98-world-builder-editor-handoff.md` | Delivered 2026-12-30, not accepted. Review fixes (decisions 24–31) ready. |
+| Local fee documents | Parse confidential processor and MCBS documents on a local instance and import runnable fee lines | `100-world-builder-fee-documents-handoff.md` | Ready. Starts after the review fixes of handoff `98`. |
+| MCP interoperability | Stdio MCP server addable to Claude Code, Cursor, and other hosts, with learning-path resources and prompts | part of handoff `98`, contracts `101` and `102` | Delivered with handoff `98`. Undo and export are in its review fixes. |

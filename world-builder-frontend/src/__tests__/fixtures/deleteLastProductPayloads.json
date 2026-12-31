@@ -1,0 +1,3969 @@
+{
+ "_note": "Captured from engine.world_builder.service (python -m uvicorn engine.world_builder.service:app) on 2026-12-30 by the guided-delete tests of a vendor's last product, of delete_pop, of clear_product_claim, and of a profile and a ledger that are still referenced. Each entry is {status, body} exactly as the service answered, but for `catalog`, which keeps the operations the tests read. The world is configs/prototype_v3_runtime_example.yaml, unchanged. Regenerate with capture_delete_last_product.py rather than edit by hand.",
+ "catalog": {
+  "status": 200,
+  "body": {
+   "ok": true,
+   "session_id": "sess_af0d049bc41f",
+   "operations": [
+    {
+     "name": "clear_product_claim",
+     "group": "vendors_products",
+     "summary": "Remove one claim from a product's claims[]. Refused while the product's settlement or fee claim ref, or an opening row at the custodian, still names it, unless on_reference is remove_dependents.",
+     "kit": false,
+     "arguments": {
+      "type": "object",
+      "properties": {
+       "product_id": {
+        "type": "string",
+        "x-ref": {
+         "kind": "product",
+         "vendor": "vendor_id"
+        },
+        "description": "The product"
+       },
+       "vendor_id": {
+        "type": "string",
+        "x-ref": {
+         "kind": "vendor",
+         "of": "product_id"
+        },
+        "description": "Optional: the vendor that owns it, to narrow the lookup"
+       },
+       "claim_ref": {
+        "type": "string",
+        "x-ref": {
+         "kind": "claim",
+         "product": "product_id"
+        },
+        "description": "claim_ref of the entry to remove"
+       },
+       "custodian_role": {
+        "type": "string",
+        "x-ref": {
+         "kind": "role",
+         "product": "product_id"
+        },
+        "description": "custodian_role of the entry to remove"
+       },
+       "on_reference": {
+        "type": "string",
+        "enum": [
+         "refuse",
+         "remove_dependents"
+        ],
+        "description": "While references remain: refuse (default, lists them), or remove_dependents (also removes the claim refs and the custodian's opening row that name the claim)"
+       }
+      },
+      "required": [
+       "product_id",
+       "claim_ref",
+       "custodian_role"
+      ],
+      "additionalProperties": false
+     },
+     "required_companions": [],
+     "validation_codes": [
+      "E_CLAIM_REF_INVALID",
+      "E_CLAIM_SOURCE_INVALID"
+     ]
+    },
+    {
+     "name": "delete_product",
+     "group": "vendors_products",
+     "summary": "Delete a product. Follows the guided delete while a link, a role binding, a claim opening row or a custodian reference names it. When it is the vendor's last product, cascade also deletes the vendor and every other path is refused.",
+     "kit": false,
+     "arguments": {
+      "type": "object",
+      "properties": {
+       "product_id": {
+        "type": "string",
+        "x-ref": {
+         "kind": "product",
+         "vendor": "vendor_id"
+        },
+        "description": "product_id of the product to delete"
+       },
+       "vendor_id": {
+        "type": "string",
+        "x-ref": {
+         "kind": "vendor",
+         "of": "product_id"
+        },
+        "description": "vendor_id that owns it; narrows the lookup"
+       },
+       "on_reference": {
+        "type": "string",
+        "enum": [
+         "refuse",
+         "rebind",
+         "remove_dependents",
+         "cascade"
+        ],
+        "default": "refuse",
+        "description": "What to do while references remain: refuse (default, lists them), rebind (needs rebind_map), remove_dependents, or cascade."
+       },
+       "rebind_map": {
+        "type": "object",
+        "propertyNames": {
+         "type": "string",
+         "description": "The path of a remaining reference, as the refusal lists it"
+        },
+        "additionalProperties": {
+         "type": "object",
+         "description": "The new target of that reference: another product",
+         "properties": {
+          "product_id": {
+           "type": "string",
+           "x-ref": {
+            "kind": "product",
+            "vendor": "vendor_id"
+           },
+           "description": "product_id of the product the reference names instead"
+          },
+          "vendor_id": {
+           "type": "string",
+           "x-ref": {
+            "kind": "vendor",
+            "of": "product_id"
+           },
+           "description": "vendor_id that owns that product; narrows the lookup"
+          }
+         },
+         "additionalProperties": false,
+         "required": [
+          "product_id"
+         ]
+        },
+        "properties": {
+         "*": {
+          "type": "object",
+          "description": "The new target of every reference the map does not name by its path: another product",
+          "properties": {
+           "product_id": {
+            "type": "string",
+            "x-ref": {
+             "kind": "product",
+             "vendor": "vendor_id"
+            },
+            "description": "product_id of the product the reference names instead"
+           },
+           "vendor_id": {
+            "type": "string",
+            "x-ref": {
+             "kind": "vendor",
+             "of": "product_id"
+            },
+            "description": "vendor_id that owns that product; narrows the lookup"
+           }
+          },
+          "additionalProperties": false,
+          "required": [
+           "product_id"
+          ]
+         }
+        },
+        "description": "For on_reference=rebind: the new target of each remaining reference, by the path the refusal lists it under (details.references[].path). The key * gives one target to every reference the map does not name. A target is another product.",
+        "x-required": {
+         "on_reference": [
+          "rebind"
+         ]
+        },
+        "x-when": {
+         "on_reference": [
+          "rebind"
+         ]
+        }
+       }
+      },
+      "required": [
+       "product_id"
+      ],
+      "additionalProperties": false
+     },
+     "required_companions": [
+      "rebind_map, when on_reference is rebind and references remain",
+      "when it is the vendor's last product: on_reference cascade, which also deletes the vendor; or create_product on the same vendor, or delete_vendor, in the same batch"
+     ],
+     "validation_codes": [
+      "E_LINK_TARGET_MISSING",
+      "E_CHANNEL_LINK_TARGET_MISSING",
+      "E_CHANNEL_LINK_CLASS_INVALID",
+      "E_PIPELINE_ROLE_UNRESOLVED",
+      "E_PIPELINE_CONTEXT_REF_UNRESOLVED",
+      "E_CUSTODIAN_INVALID",
+      "E_CLAIM_CUSTODIAN_INVALID",
+      "E_CLAIM_REF_INVALID",
+      "E_POP_CLAIM_OPENING_INVALID",
+      "E_WORLD_MISSING_VENDOR"
+     ]
+    },
+    {
+     "name": "delete_vendor",
+     "group": "vendors_products",
+     "summary": "Delete a vendor and its products. Follows the guided delete while a Pop link, a role binding, a custodian reference or a deposit opening row names the vendor or one of its products.",
+     "kit": false,
+     "arguments": {
+      "type": "object",
+      "properties": {
+       "vendor_id": {
+        "type": "string",
+        "x-ref": {
+         "kind": "vendor"
+        },
+        "description": "vendor_id of the vendor to delete"
+       },
+       "on_reference": {
+        "type": "string",
+        "enum": [
+         "refuse",
+         "rebind",
+         "remove_dependents",
+         "cascade"
+        ],
+        "default": "refuse",
+        "description": "What to do while references remain: refuse (default, lists them), rebind (needs rebind_map), remove_dependents, or cascade."
+       },
+       "rebind_map": {
+        "type": "object",
+        "propertyNames": {
+         "type": "string",
+         "description": "The path of a remaining reference, as the refusal lists it"
+        },
+        "additionalProperties": {
+         "type": "object",
+         "description": "The new target of that reference: another product for a reference to one of the vendor's products (product_id; vendor_id narrows the lookup), another vendor for a role that names the vendor by agent_id (vendor_id); one target may carry both",
+         "properties": {
+          "product_id": {
+           "type": "string",
+           "x-ref": {
+            "kind": "product",
+            "vendor": "vendor_id"
+           },
+           "description": "product_id of the product a reference to a product names instead"
+          },
+          "vendor_id": {
+           "type": "string",
+           "x-ref": {
+            "kind": "vendor"
+           },
+           "description": "vendor_id of the vendor a role that named the deleted vendor names instead; with product_id, the vendor that owns that product"
+          }
+         },
+         "additionalProperties": false,
+         "x-any-of": [
+          {
+           "keys": [
+            "product_id",
+            "vendor_id"
+           ],
+           "text": "A target names a product, a vendor, or both"
+          }
+         ]
+        },
+        "properties": {
+         "*": {
+          "type": "object",
+          "description": "The new target of every reference the map does not name by its path: another product for a reference to one of the vendor's products (product_id; vendor_id narrows the lookup), another vendor for a role that names the vendor by agent_id (vendor_id); one target may carry both",
+          "properties": {
+           "product_id": {
+            "type": "string",
+            "x-ref": {
+             "kind": "product",
+             "vendor": "vendor_id"
+            },
+            "description": "product_id of the product a reference to a product names instead"
+           },
+           "vendor_id": {
+            "type": "string",
+            "x-ref": {
+             "kind": "vendor"
+            },
+            "description": "vendor_id of the vendor a role that named the deleted vendor names instead; with product_id, the vendor that owns that product"
+           }
+          },
+          "additionalProperties": false,
+          "x-any-of": [
+           {
+            "keys": [
+             "product_id",
+             "vendor_id"
+            ],
+            "text": "A target names a product, a vendor, or both"
+           }
+          ]
+         }
+        },
+        "description": "For on_reference=rebind: the new target of each remaining reference, by the path the refusal lists it under (details.references[].path). The key * gives one target to every reference the map does not name. A target is another product for a reference to one of the vendor's products (product_id; vendor_id narrows the lookup), another vendor for a role that names the vendor by agent_id (vendor_id); one target may carry both.",
+        "x-required": {
+         "on_reference": [
+          "rebind"
+         ]
+        },
+        "x-when": {
+         "on_reference": [
+          "rebind"
+         ]
+        }
+       }
+      },
+      "required": [
+       "vendor_id"
+      ],
+      "additionalProperties": false
+     },
+     "required_companions": [
+      "rebind_map, when on_reference is rebind and references remain"
+     ],
+     "validation_codes": [
+      "E_LINK_TARGET_MISSING",
+      "E_CHANNEL_LINK_TARGET_MISSING",
+      "E_CHANNEL_LINK_CLASS_INVALID",
+      "E_PIPELINE_ROLE_UNRESOLVED",
+      "E_PIPELINE_CONTEXT_REF_UNRESOLVED",
+      "E_CUSTODIAN_INVALID",
+      "E_CLAIM_CUSTODIAN_INVALID",
+      "E_CLAIM_REF_INVALID",
+      "E_POP_CLAIM_OPENING_INVALID",
+      "E_WORLD_MISSING_VENDOR"
+     ]
+    },
+    {
+     "name": "delete_pop",
+     "group": "pops",
+     "summary": "Delete a Pop. Follows the guided delete while a custodian opening row names the Pop. rebind is not offered: remove_dependents removes the row.",
+     "kit": false,
+     "arguments": {
+      "type": "object",
+      "properties": {
+       "pop_id": {
+        "type": "string",
+        "x-ref": {
+         "kind": "pop"
+        },
+        "description": "pop_id of the Pop to delete"
+       },
+       "on_reference": {
+        "type": "string",
+        "enum": [
+         "refuse",
+         "remove_dependents",
+         "cascade"
+        ],
+        "default": "refuse",
+        "description": "What to do while references remain: refuse (default, lists them), remove_dependents (removes the Pop's opening claim row), or cascade. rebind is not offered."
+       }
+      },
+      "required": [
+       "pop_id"
+      ],
+      "additionalProperties": false
+     },
+     "required_companions": [
+      "remove_dependents, while a custodian opening row names the Pop: the row follows from the Pop's own funds and no other holder can take it"
+     ],
+     "validation_codes": [
+      "E_CLAIM_REF_INVALID",
+      "E_POP_CLAIM_OPENING_INVALID",
+      "E_WORLD_MISSING_POP"
+     ]
+    },
+    {
+     "name": "delete_ledger",
+     "group": "pipeline",
+     "summary": "Delete one ledger of a profile. Follows the guided delete while a posting rule or a ledger map of that profile names it.",
+     "kit": false,
+     "arguments": {
+      "type": "object",
+      "properties": {
+       "pipeline_profile_id": {
+        "type": "string",
+        "x-ref": {
+         "kind": "profile"
+        },
+        "description": "pipeline_profile_id of the profile that holds the entity"
+       },
+       "ledger_ref": {
+        "type": "string",
+        "x-ref": {
+         "kind": "ledger",
+         "profile": "pipeline_profile_id"
+        },
+        "description": "ledger_construction[].ledger_ref to delete"
+       },
+       "on_reference": {
+        "type": "string",
+        "enum": [
+         "refuse",
+         "rebind",
+         "remove_dependents",
+         "cascade"
+        ],
+        "default": "refuse",
+        "description": "What to do while references remain: refuse (default, lists them), rebind (needs rebind_map), remove_dependents, or cascade."
+       },
+       "rebind_map": {
+        "type": "object",
+        "propertyNames": {
+         "type": "string",
+         "description": "The path of a remaining reference, as the refusal lists it"
+        },
+        "additionalProperties": {
+         "type": "object",
+         "description": "The new target of that reference: another ledger of the same profile",
+         "properties": {
+          "ledger_ref": {
+           "type": "string",
+           "x-ref": {
+            "kind": "ledger",
+            "profile": "pipeline_profile_id"
+           },
+           "description": "ledger_ref of the ledger the rule or the map names instead"
+          }
+         },
+         "additionalProperties": false,
+         "required": [
+          "ledger_ref"
+         ]
+        },
+        "properties": {
+         "*": {
+          "type": "object",
+          "description": "The new target of every reference the map does not name by its path: another ledger of the same profile",
+          "properties": {
+           "ledger_ref": {
+            "type": "string",
+            "x-ref": {
+             "kind": "ledger",
+             "profile": "pipeline_profile_id"
+            },
+            "description": "ledger_ref of the ledger the rule or the map names instead"
+           }
+          },
+          "additionalProperties": false,
+          "required": [
+           "ledger_ref"
+          ]
+         }
+        },
+        "description": "For on_reference=rebind: the new target of each remaining reference, by the path the refusal lists it under (details.references[].path). The key * gives one target to every reference the map does not name. A target is another ledger of the same profile.",
+        "x-required": {
+         "on_reference": [
+          "rebind"
+         ]
+        },
+        "x-when": {
+         "on_reference": [
+          "rebind"
+         ]
+        }
+       }
+      },
+      "required": [
+       "pipeline_profile_id",
+       "ledger_ref"
+      ],
+      "additionalProperties": false
+     },
+     "required_companions": [
+      "rebind_map, when on_reference is rebind and references remain",
+      "remove_dependents removes the posting rules and ledger maps that name the ledger"
+     ],
+     "validation_codes": [
+      "E_LEDGER_REF_NOT_FOUND"
+     ]
+    },
+    {
+     "name": "delete_profile",
+     "group": "pipeline",
+     "summary": "Delete a pipeline profile and its rules. Follows the guided delete while a product binds it, or a rule of another profile is triggered by one of its settlement demands or by an intent only this profile declares or forwards.",
+     "kit": false,
+     "arguments": {
+      "type": "object",
+      "properties": {
+       "pipeline_profile_id": {
+        "type": "string",
+        "x-ref": {
+         "kind": "profile"
+        },
+        "description": "pipeline_profile_id of the profile to delete"
+       },
+       "on_reference": {
+        "type": "string",
+        "enum": [
+         "refuse",
+         "rebind",
+         "remove_dependents",
+         "cascade"
+        ],
+        "default": "refuse",
+        "description": "What to do while references remain: refuse (default, lists them), rebind (needs rebind_map), remove_dependents, or cascade."
+       },
+       "rebind_map": {
+        "type": "object",
+        "propertyNames": {
+         "type": "string",
+         "description": "The path of a remaining reference, as the refusal lists it"
+        },
+        "additionalProperties": {
+         "type": "object",
+         "description": "The new target of that reference: another profile for a product that binds the deleted one (pipeline_profile_id), another settlement demand for a trigger on one of its demands (settlement_demand_id), another intent for a trigger on one of its intents (intent_id); one target may carry all three",
+         "properties": {
+          "pipeline_profile_id": {
+           "type": "string",
+           "x-ref": {
+            "kind": "profile"
+           },
+           "description": "pipeline_profile_id of the profile the product binds instead"
+          },
+          "settlement_demand_id": {
+           "type": "string",
+           "x-ref": {
+            "kind": "demand"
+           },
+           "description": "settlement_demand_id some other profile declares, for the trigger"
+          },
+          "intent_id": {
+           "type": "string",
+           "x-ref": {
+            "kind": "intent"
+           },
+           "description": "An intent id some other profile declares or forwards, for the trigger"
+          }
+         },
+         "additionalProperties": false,
+         "x-any-of": [
+          {
+           "keys": [
+            "pipeline_profile_id",
+            "settlement_demand_id",
+            "intent_id"
+           ],
+           "text": "A target names a profile, a settlement demand, an intent, or several"
+          }
+         ]
+        },
+        "properties": {
+         "*": {
+          "type": "object",
+          "description": "The new target of every reference the map does not name by its path: another profile for a product that binds the deleted one (pipeline_profile_id), another settlement demand for a trigger on one of its demands (settlement_demand_id), another intent for a trigger on one of its intents (intent_id); one target may carry all three",
+          "properties": {
+           "pipeline_profile_id": {
+            "type": "string",
+            "x-ref": {
+             "kind": "profile"
+            },
+            "description": "pipeline_profile_id of the profile the product binds instead"
+           },
+           "settlement_demand_id": {
+            "type": "string",
+            "x-ref": {
+             "kind": "demand"
+            },
+            "description": "settlement_demand_id some other profile declares, for the trigger"
+           },
+           "intent_id": {
+            "type": "string",
+            "x-ref": {
+             "kind": "intent"
+            },
+            "description": "An intent id some other profile declares or forwards, for the trigger"
+           }
+          },
+          "additionalProperties": false,
+          "x-any-of": [
+           {
+            "keys": [
+             "pipeline_profile_id",
+             "settlement_demand_id",
+             "intent_id"
+            ],
+            "text": "A target names a profile, a settlement demand, an intent, or several"
+           }
+          ]
+         }
+        },
+        "description": "For on_reference=rebind: the new target of each remaining reference, by the path the refusal lists it under (details.references[].path). The key * gives one target to every reference the map does not name. A target is another profile for a product that binds the deleted one (pipeline_profile_id), another settlement demand for a trigger on one of its demands (settlement_demand_id), another intent for a trigger on one of its intents (intent_id); one target may carry all three.",
+        "x-required": {
+         "on_reference": [
+          "rebind"
+         ]
+        },
+        "x-when": {
+         "on_reference": [
+          "rebind"
+         ]
+        }
+       }
+      },
+      "required": [
+       "pipeline_profile_id"
+      ],
+      "additionalProperties": false
+     },
+     "required_companions": [
+      "rebind_map, when on_reference is rebind and references remain",
+      "remove_dependents unbinds each product (its pipeline_profile_id, container opening rows and balance_container_ref); cascade deletes each product that binds the profile"
+     ],
+     "validation_codes": [
+      "E_PIPELINE_PROFILE_NOT_FOUND",
+      "E_CONTAINER_REF_NOT_FOUND",
+      "E_BALANCE_CONTAINER_INVALID",
+      "E_FEE_TRIGGER_UNKNOWN"
+     ]
+    }
+   ],
+   "kits": [],
+   "groups": [
+    "document",
+    "calendars_regions",
+    "vendors_products",
+    "pops",
+    "pipeline",
+    "pricing",
+    "rename",
+    "kits"
+   ],
+   "helpers": {
+    "suggested_ids": {
+     "vendor_id": "vendor_1",
+     "product_id": "prod_1",
+     "pop_id": "pop_1",
+     "pipeline_profile_id": "profile_1"
+    },
+    "references": {
+     "vendor": [
+      {
+       "id": "vendor_alpha",
+       "label": "Vendor Alpha",
+       "region": null,
+       "products": [
+        "prod_prepaid_alpha"
+       ]
+      },
+      {
+       "id": "vendor_beta",
+       "label": "Vendor Beta",
+       "region": null,
+       "products": [
+        "prod_prepaid_beta"
+       ]
+      },
+      {
+       "id": "vendor_merchants_row",
+       "label": "Card-Accepting Merchants (RoTW)",
+       "region": null,
+       "products": [
+        "prod_card_acceptance"
+       ]
+      },
+      {
+       "id": "vendor_acquirer_row",
+       "label": "Acquirers (RoTW)",
+       "region": null,
+       "products": [
+        "prod_acquiring"
+       ]
+      },
+      {
+       "id": "vendor_scheme",
+       "label": "Global Payment Scheme (Sink)",
+       "region": null,
+       "products": [
+        "prod_scheme_access"
+       ]
+      },
+      {
+       "id": "vendor_processor",
+       "label": "Payment Processor (Sink)",
+       "region": null,
+       "products": [
+        "prod_processor_services"
+       ]
+      },
+      {
+       "id": "vendor_funding_row",
+       "label": "Bank Transfer Rail (RoTW)",
+       "region": null,
+       "products": [
+        "prod_bank_transfer"
+       ]
+      },
+      {
+       "id": "vendor_proto_bank",
+       "label": "Proto-Bank",
+       "region": null,
+       "products": [
+        "prod_proto_bank_deposits"
+       ]
+      }
+     ],
+     "product": [
+      {
+       "id": "prod_prepaid_alpha",
+       "label": "Alpha Prepaid Card",
+       "vendor": "vendor_alpha",
+       "product_class": "RetailPayment-Card-Prepaid",
+       "profile": "prepaid_card_pipeline",
+       "instrument": true,
+       "balance_container_ref": "customer_funds_container",
+       "roles": [
+        "cardholder_counterparty",
+        "correspondent_product",
+        "funding_rail_product",
+        "processor_services_product",
+        "product_role",
+        "scheme_access_product",
+        "self_agent"
+       ],
+       "default_product_role": "product_role"
+      },
+      {
+       "id": "prod_prepaid_beta",
+       "label": "Beta Prepaid Card",
+       "vendor": "vendor_beta",
+       "product_class": "RetailPayment-Card-Prepaid",
+       "profile": "prepaid_card_pipeline",
+       "instrument": true,
+       "balance_container_ref": "customer_funds_container",
+       "roles": [
+        "cardholder_counterparty",
+        "correspondent_product",
+        "funding_rail_product",
+        "processor_services_product",
+        "product_role",
+        "scheme_access_product",
+        "self_agent"
+       ],
+       "default_product_role": "product_role"
+      },
+      {
+       "id": "prod_card_acceptance",
+       "label": "Card Acceptance",
+       "vendor": "vendor_merchants_row",
+       "product_class": "SinkChannelProduct",
+       "profile": "card_acceptance_pipeline",
+       "instrument": false,
+       "balance_container_ref": null,
+       "roles": [
+        "acquirer_product",
+        "self_agent",
+        "self_product"
+       ],
+       "default_product_role": "self_product"
+      },
+      {
+       "id": "prod_acquiring",
+       "label": "Merchant Acquiring",
+       "vendor": "vendor_acquirer_row",
+       "product_class": "SinkProduct",
+       "profile": "acquiring_pipeline",
+       "instrument": false,
+       "balance_container_ref": null,
+       "roles": [
+        "self_agent",
+        "self_product"
+       ],
+       "default_product_role": "self_product"
+      },
+      {
+       "id": "prod_scheme_access",
+       "label": "Scheme-Access Product",
+       "vendor": "vendor_scheme",
+       "product_class": "SinkProduct",
+       "profile": "scheme_access_pipeline",
+       "instrument": false,
+       "balance_container_ref": null,
+       "roles": [
+        "self_agent",
+        "self_product"
+       ],
+       "default_product_role": "self_product"
+      },
+      {
+       "id": "prod_processor_services",
+       "label": "Processor-Services Product",
+       "vendor": "vendor_processor",
+       "product_class": "SinkProduct",
+       "profile": "processor_services_pipeline",
+       "instrument": false,
+       "balance_container_ref": null,
+       "roles": [
+        "self_agent",
+        "self_product"
+       ],
+       "default_product_role": "self_product"
+      },
+      {
+       "id": "prod_bank_transfer",
+       "label": "Bank Transfer",
+       "vendor": "vendor_funding_row",
+       "product_class": "SinkProduct",
+       "profile": "funding_rail_pipeline",
+       "instrument": false,
+       "balance_container_ref": null,
+       "roles": [
+        "self_agent",
+        "self_product"
+       ],
+       "default_product_role": "self_product"
+      },
+      {
+       "id": "prod_proto_bank_deposits",
+       "label": "Proto-Bank Deposits",
+       "vendor": "vendor_proto_bank",
+       "product_class": "CustodianProduct",
+       "profile": "custodian_deposit_pipeline",
+       "instrument": false,
+       "balance_container_ref": null,
+       "roles": [
+        "product_role",
+        "self_agent"
+       ],
+       "default_product_role": "product_role"
+      }
+     ],
+     "pop": [
+      {
+       "id": "pop_main",
+       "label": "Main Pop Segment",
+       "region": null,
+       "custodian": {
+        "vendor": "vendor_proto_bank",
+        "product": "prod_proto_bank_deposits"
+       }
+      }
+     ],
+     "profile": [
+      {
+       "id": "card_acceptance_pipeline",
+       "label": "card_acceptance_pipeline",
+       "vendor": [
+        "vendor_merchants_row"
+       ],
+       "product": [
+        "prod_card_acceptance"
+       ]
+      },
+      {
+       "id": "acquiring_pipeline",
+       "label": "acquiring_pipeline",
+       "vendor": [
+        "vendor_acquirer_row"
+       ],
+       "product": [
+        "prod_acquiring"
+       ]
+      },
+      {
+       "id": "scheme_access_pipeline",
+       "label": "scheme_access_pipeline",
+       "vendor": [
+        "vendor_scheme"
+       ],
+       "product": [
+        "prod_scheme_access"
+       ]
+      },
+      {
+       "id": "processor_services_pipeline",
+       "label": "processor_services_pipeline",
+       "vendor": [
+        "vendor_processor"
+       ],
+       "product": [
+        "prod_processor_services"
+       ]
+      },
+      {
+       "id": "custodian_deposit_pipeline",
+       "label": "custodian_deposit_pipeline",
+       "vendor": [
+        "vendor_proto_bank"
+       ],
+       "product": [
+        "prod_proto_bank_deposits"
+       ]
+      },
+      {
+       "id": "funding_rail_pipeline",
+       "label": "funding_rail_pipeline",
+       "vendor": [
+        "vendor_funding_row"
+       ],
+       "product": [
+        "prod_bank_transfer"
+       ]
+      },
+      {
+       "id": "prepaid_card_pipeline",
+       "label": "prepaid_card_pipeline",
+       "vendor": [
+        "vendor_alpha",
+        "vendor_beta"
+       ],
+       "product": [
+        "prod_prepaid_alpha",
+        "prod_prepaid_beta"
+       ]
+      }
+     ],
+     "calendar": [],
+     "region": [],
+     "role": [
+      {
+       "id": "product_role",
+       "label": "product_role (prod_prepaid_alpha)",
+       "vendor": "vendor_alpha",
+       "product": "prod_prepaid_alpha",
+       "profile": "prepaid_card_pipeline",
+       "selector": {
+        "product_id": "prod_prepaid_alpha"
+       }
+      },
+      {
+       "id": "self_agent",
+       "label": "self_agent (vendor_alpha)",
+       "vendor": "vendor_alpha",
+       "product": "prod_prepaid_alpha",
+       "profile": "prepaid_card_pipeline",
+       "selector": {
+        "agent_id": "vendor_alpha"
+       }
+      },
+      {
+       "id": "scheme_access_product",
+       "label": "scheme_access_product (prod_scheme_access)",
+       "vendor": "vendor_alpha",
+       "product": "prod_prepaid_alpha",
+       "profile": "prepaid_card_pipeline",
+       "selector": {
+        "product_id": "prod_scheme_access"
+       }
+      },
+      {
+       "id": "processor_services_product",
+       "label": "processor_services_product (prod_processor_services)",
+       "vendor": "vendor_alpha",
+       "product": "prod_prepaid_alpha",
+       "profile": "prepaid_card_pipeline",
+       "selector": {
+        "product_id": "prod_processor_services"
+       }
+      },
+      {
+       "id": "funding_rail_product",
+       "label": "funding_rail_product (prod_bank_transfer)",
+       "vendor": "vendor_alpha",
+       "product": "prod_prepaid_alpha",
+       "profile": "prepaid_card_pipeline",
+       "selector": {
+        "product_id": "prod_bank_transfer"
+       }
+      },
+      {
+       "id": "correspondent_product",
+       "label": "correspondent_product (prod_proto_bank_deposits)",
+       "vendor": "vendor_alpha",
+       "product": "prod_prepaid_alpha",
+       "profile": "prepaid_card_pipeline",
+       "selector": {
+        "product_id": "prod_proto_bank_deposits"
+       }
+      },
+      {
+       "id": "cardholder_counterparty",
+       "label": "cardholder_counterparty (vendor_alpha)",
+       "vendor": "vendor_alpha",
+       "product": "prod_prepaid_alpha",
+       "profile": "prepaid_card_pipeline",
+       "selector": {
+        "agent_id": "vendor_alpha"
+       }
+      },
+      {
+       "id": "product_role",
+       "label": "product_role (prod_prepaid_beta)",
+       "vendor": "vendor_beta",
+       "product": "prod_prepaid_beta",
+       "profile": "prepaid_card_pipeline",
+       "selector": {
+        "product_id": "prod_prepaid_beta"
+       }
+      },
+      {
+       "id": "self_agent",
+       "label": "self_agent (vendor_beta)",
+       "vendor": "vendor_beta",
+       "product": "prod_prepaid_beta",
+       "profile": "prepaid_card_pipeline",
+       "selector": {
+        "agent_id": "vendor_beta"
+       }
+      },
+      {
+       "id": "scheme_access_product",
+       "label": "scheme_access_product (prod_scheme_access)",
+       "vendor": "vendor_beta",
+       "product": "prod_prepaid_beta",
+       "profile": "prepaid_card_pipeline",
+       "selector": {
+        "product_id": "prod_scheme_access"
+       }
+      },
+      {
+       "id": "processor_services_product",
+       "label": "processor_services_product (prod_processor_services)",
+       "vendor": "vendor_beta",
+       "product": "prod_prepaid_beta",
+       "profile": "prepaid_card_pipeline",
+       "selector": {
+        "product_id": "prod_processor_services"
+       }
+      },
+      {
+       "id": "funding_rail_product",
+       "label": "funding_rail_product (prod_bank_transfer)",
+       "vendor": "vendor_beta",
+       "product": "prod_prepaid_beta",
+       "profile": "prepaid_card_pipeline",
+       "selector": {
+        "product_id": "prod_bank_transfer"
+       }
+      },
+      {
+       "id": "correspondent_product",
+       "label": "correspondent_product (prod_proto_bank_deposits)",
+       "vendor": "vendor_beta",
+       "product": "prod_prepaid_beta",
+       "profile": "prepaid_card_pipeline",
+       "selector": {
+        "product_id": "prod_proto_bank_deposits"
+       }
+      },
+      {
+       "id": "cardholder_counterparty",
+       "label": "cardholder_counterparty (vendor_beta)",
+       "vendor": "vendor_beta",
+       "product": "prod_prepaid_beta",
+       "profile": "prepaid_card_pipeline",
+       "selector": {
+        "agent_id": "vendor_beta"
+       }
+      },
+      {
+       "id": "self_agent",
+       "label": "self_agent (vendor_merchants_row)",
+       "vendor": "vendor_merchants_row",
+       "product": "prod_card_acceptance",
+       "profile": "card_acceptance_pipeline",
+       "selector": {
+        "agent_id": "vendor_merchants_row"
+       }
+      },
+      {
+       "id": "self_product",
+       "label": "self_product (prod_card_acceptance)",
+       "vendor": "vendor_merchants_row",
+       "product": "prod_card_acceptance",
+       "profile": "card_acceptance_pipeline",
+       "selector": {
+        "product_id": "prod_card_acceptance"
+       }
+      },
+      {
+       "id": "acquirer_product",
+       "label": "acquirer_product (prod_acquiring)",
+       "vendor": "vendor_merchants_row",
+       "product": "prod_card_acceptance",
+       "profile": "card_acceptance_pipeline",
+       "selector": {
+        "product_id": "prod_acquiring"
+       }
+      },
+      {
+       "id": "self_agent",
+       "label": "self_agent (vendor_acquirer_row)",
+       "vendor": "vendor_acquirer_row",
+       "product": "prod_acquiring",
+       "profile": "acquiring_pipeline",
+       "selector": {
+        "agent_id": "vendor_acquirer_row"
+       }
+      },
+      {
+       "id": "self_product",
+       "label": "self_product (prod_acquiring)",
+       "vendor": "vendor_acquirer_row",
+       "product": "prod_acquiring",
+       "profile": "acquiring_pipeline",
+       "selector": {
+        "product_id": "prod_acquiring"
+       }
+      },
+      {
+       "id": "self_agent",
+       "label": "self_agent (vendor_scheme)",
+       "vendor": "vendor_scheme",
+       "product": "prod_scheme_access",
+       "profile": "scheme_access_pipeline",
+       "selector": {
+        "agent_id": "vendor_scheme"
+       }
+      },
+      {
+       "id": "self_product",
+       "label": "self_product (prod_scheme_access)",
+       "vendor": "vendor_scheme",
+       "product": "prod_scheme_access",
+       "profile": "scheme_access_pipeline",
+       "selector": {
+        "product_id": "prod_scheme_access"
+       }
+      },
+      {
+       "id": "self_agent",
+       "label": "self_agent (vendor_processor)",
+       "vendor": "vendor_processor",
+       "product": "prod_processor_services",
+       "profile": "processor_services_pipeline",
+       "selector": {
+        "agent_id": "vendor_processor"
+       }
+      },
+      {
+       "id": "self_product",
+       "label": "self_product (prod_processor_services)",
+       "vendor": "vendor_processor",
+       "product": "prod_processor_services",
+       "profile": "processor_services_pipeline",
+       "selector": {
+        "product_id": "prod_processor_services"
+       }
+      },
+      {
+       "id": "self_agent",
+       "label": "self_agent (vendor_funding_row)",
+       "vendor": "vendor_funding_row",
+       "product": "prod_bank_transfer",
+       "profile": "funding_rail_pipeline",
+       "selector": {
+        "agent_id": "vendor_funding_row"
+       }
+      },
+      {
+       "id": "self_product",
+       "label": "self_product (prod_bank_transfer)",
+       "vendor": "vendor_funding_row",
+       "product": "prod_bank_transfer",
+       "profile": "funding_rail_pipeline",
+       "selector": {
+        "product_id": "prod_bank_transfer"
+       }
+      },
+      {
+       "id": "product_role",
+       "label": "product_role (prod_proto_bank_deposits)",
+       "vendor": "vendor_proto_bank",
+       "product": "prod_proto_bank_deposits",
+       "profile": "custodian_deposit_pipeline",
+       "selector": {
+        "product_id": "prod_proto_bank_deposits"
+       }
+      },
+      {
+       "id": "self_agent",
+       "label": "self_agent (vendor_proto_bank)",
+       "vendor": "vendor_proto_bank",
+       "product": "prod_proto_bank_deposits",
+       "profile": "custodian_deposit_pipeline",
+       "selector": {
+        "agent_id": "vendor_proto_bank"
+       }
+      }
+     ],
+     "intent": [
+      {
+       "id": "Spend-Authorization",
+       "label": "Spend-Authorization",
+       "profile": "card_acceptance_pipeline",
+       "vendor": [
+        "vendor_merchants_row"
+       ],
+       "product": [
+        "prod_card_acceptance"
+       ],
+       "terminal": false,
+       "outgoing": [
+        "Purchase-Authorization-Acquirer"
+       ]
+      },
+      {
+       "id": "Spend-Clearing",
+       "label": "Spend-Clearing",
+       "profile": "card_acceptance_pipeline",
+       "vendor": [
+        "vendor_merchants_row"
+       ],
+       "product": [
+        "prod_card_acceptance"
+       ],
+       "terminal": false,
+       "outgoing": [
+        "Purchase-Presentment"
+       ]
+      },
+      {
+       "id": "Return-Authorization",
+       "label": "Return-Authorization",
+       "profile": "card_acceptance_pipeline",
+       "vendor": [
+        "vendor_merchants_row"
+       ],
+       "product": [
+        "prod_card_acceptance"
+       ],
+       "terminal": false,
+       "outgoing": [
+        "Refund-Authorization-Acquirer"
+       ]
+      },
+      {
+       "id": "Return-Clearing",
+       "label": "Return-Clearing",
+       "profile": "card_acceptance_pipeline",
+       "vendor": [
+        "vendor_merchants_row"
+       ],
+       "product": [
+        "prod_card_acceptance"
+       ],
+       "terminal": false,
+       "outgoing": [
+        "Refund-Presentment"
+       ]
+      },
+      {
+       "id": "Purchase-Authorization-Acquirer",
+       "label": "Purchase-Authorization-Acquirer",
+       "profile": "acquiring_pipeline",
+       "vendor": [
+        "vendor_acquirer_row"
+       ],
+       "product": [
+        "prod_acquiring"
+       ],
+       "terminal": false,
+       "outgoing": [
+        "Purchase-Authorization-Scheme"
+       ]
+      },
+      {
+       "id": "Refund-Authorization-Acquirer",
+       "label": "Refund-Authorization-Acquirer",
+       "profile": "acquiring_pipeline",
+       "vendor": [
+        "vendor_acquirer_row"
+       ],
+       "product": [
+        "prod_acquiring"
+       ],
+       "terminal": false,
+       "outgoing": [
+        "Refund-Authorization-Scheme"
+       ]
+      },
+      {
+       "id": "Purchase-Presentment",
+       "label": "Purchase-Presentment",
+       "profile": "acquiring_pipeline",
+       "vendor": [
+        "vendor_acquirer_row"
+       ],
+       "product": [
+        "prod_acquiring"
+       ],
+       "terminal": false,
+       "outgoing": [
+        "Purchase-Clearing-Scheme"
+       ]
+      },
+      {
+       "id": "Refund-Presentment",
+       "label": "Refund-Presentment",
+       "profile": "acquiring_pipeline",
+       "vendor": [
+        "vendor_acquirer_row"
+       ],
+       "product": [
+        "prod_acquiring"
+       ],
+       "terminal": false,
+       "outgoing": [
+        "Refund-Clearing-Scheme"
+       ]
+      },
+      {
+       "id": "Purchase-Authorization-Scheme",
+       "label": "Purchase-Authorization-Scheme",
+       "profile": "scheme_access_pipeline",
+       "vendor": [
+        "vendor_scheme"
+       ],
+       "product": [
+        "prod_scheme_access"
+       ],
+       "terminal": false,
+       "outgoing": [
+        "Purchase-Authorization-Processor"
+       ]
+      },
+      {
+       "id": "Refund-Authorization-Scheme",
+       "label": "Refund-Authorization-Scheme",
+       "profile": "scheme_access_pipeline",
+       "vendor": [
+        "vendor_scheme"
+       ],
+       "product": [
+        "prod_scheme_access"
+       ],
+       "terminal": false,
+       "outgoing": [
+        "Refund-Authorization-Processor"
+       ]
+      },
+      {
+       "id": "Purchase-Clearing-Scheme",
+       "label": "Purchase-Clearing-Scheme",
+       "profile": "scheme_access_pipeline",
+       "vendor": [
+        "vendor_scheme"
+       ],
+       "product": [
+        "prod_scheme_access"
+       ],
+       "terminal": false,
+       "outgoing": [
+        "Purchase-Clearing-Processor"
+       ]
+      },
+      {
+       "id": "Refund-Clearing-Scheme",
+       "label": "Refund-Clearing-Scheme",
+       "profile": "scheme_access_pipeline",
+       "vendor": [
+        "vendor_scheme"
+       ],
+       "product": [
+        "prod_scheme_access"
+       ],
+       "terminal": false,
+       "outgoing": [
+        "Refund-Clearing-Processor"
+       ]
+      },
+      {
+       "id": "Purchase-Authorization-Processor",
+       "label": "Purchase-Authorization-Processor",
+       "profile": "processor_services_pipeline",
+       "vendor": [
+        "vendor_processor"
+       ],
+       "product": [
+        "prod_processor_services"
+       ],
+       "terminal": false,
+       "outgoing": [
+        "Purchase-Authorization-Issuer"
+       ]
+      },
+      {
+       "id": "Refund-Authorization-Processor",
+       "label": "Refund-Authorization-Processor",
+       "profile": "processor_services_pipeline",
+       "vendor": [
+        "vendor_processor"
+       ],
+       "product": [
+        "prod_processor_services"
+       ],
+       "terminal": false,
+       "outgoing": [
+        "Refund-Authorization-Issuer"
+       ]
+      },
+      {
+       "id": "Purchase-Clearing-Processor",
+       "label": "Purchase-Clearing-Processor",
+       "profile": "processor_services_pipeline",
+       "vendor": [
+        "vendor_processor"
+       ],
+       "product": [
+        "prod_processor_services"
+       ],
+       "terminal": false,
+       "outgoing": [
+        "Purchase-Clearing-Issuer"
+       ]
+      },
+      {
+       "id": "Refund-Clearing-Processor",
+       "label": "Refund-Clearing-Processor",
+       "profile": "processor_services_pipeline",
+       "vendor": [
+        "vendor_processor"
+       ],
+       "product": [
+        "prod_processor_services"
+       ],
+       "terminal": false,
+       "outgoing": [
+        "Refund-Clearing-Issuer"
+       ]
+      },
+      {
+       "id": "Load",
+       "label": "Load",
+       "profile": "custodian_deposit_pipeline",
+       "vendor": [
+        "vendor_proto_bank"
+       ],
+       "product": [
+        "prod_proto_bank_deposits"
+       ],
+       "terminal": false,
+       "outgoing": [
+        "Load-Funding"
+       ]
+      },
+      {
+       "id": "Load",
+       "label": "Load",
+       "profile": "funding_rail_pipeline",
+       "vendor": [
+        "vendor_funding_row"
+       ],
+       "product": [
+        "prod_bank_transfer"
+       ],
+       "terminal": true,
+       "outgoing": []
+      },
+      {
+       "id": "Load-Funding",
+       "label": "Load-Funding",
+       "profile": "funding_rail_pipeline",
+       "vendor": [
+        "vendor_funding_row"
+       ],
+       "product": [
+        "prod_bank_transfer"
+       ],
+       "terminal": true,
+       "outgoing": []
+      },
+      {
+       "id": "Withdraw",
+       "label": "Withdraw",
+       "profile": "prepaid_card_pipeline",
+       "vendor": [
+        "vendor_alpha",
+        "vendor_beta"
+       ],
+       "product": [
+        "prod_prepaid_alpha",
+        "prod_prepaid_beta"
+       ],
+       "terminal": false,
+       "outgoing": [
+        "Withdraw-Payout"
+       ]
+      },
+      {
+       "id": "Onboard",
+       "label": "Onboard",
+       "profile": "prepaid_card_pipeline",
+       "vendor": [
+        "vendor_alpha",
+        "vendor_beta"
+       ],
+       "product": [
+        "prod_prepaid_alpha",
+        "prod_prepaid_beta"
+       ],
+       "terminal": false,
+       "outgoing": [
+        "Card-Issue"
+       ]
+      }
+     ],
+     "outgoing_intent": [
+      {
+       "id": "Purchase-Authorization-Acquirer",
+       "label": "Purchase-Authorization-Acquirer (to acquirer_product)",
+       "profile": "card_acceptance_pipeline",
+       "vendor": [
+        "vendor_merchants_row"
+       ],
+       "product": [
+        "prod_card_acceptance"
+       ],
+       "intent": "Spend-Authorization",
+       "destination_role": "acquirer_product",
+       "delivers_purchase": false,
+       "delivers_refund": false
+      },
+      {
+       "id": "Purchase-Presentment",
+       "label": "Purchase-Presentment (to acquirer_product)",
+       "profile": "card_acceptance_pipeline",
+       "vendor": [
+        "vendor_merchants_row"
+       ],
+       "product": [
+        "prod_card_acceptance"
+       ],
+       "intent": "Spend-Clearing",
+       "destination_role": "acquirer_product",
+       "delivers_purchase": false,
+       "delivers_refund": false
+      },
+      {
+       "id": "Refund-Authorization-Acquirer",
+       "label": "Refund-Authorization-Acquirer (to acquirer_product)",
+       "profile": "card_acceptance_pipeline",
+       "vendor": [
+        "vendor_merchants_row"
+       ],
+       "product": [
+        "prod_card_acceptance"
+       ],
+       "intent": "Return-Authorization",
+       "destination_role": "acquirer_product",
+       "delivers_purchase": false,
+       "delivers_refund": false
+      },
+      {
+       "id": "Refund-Presentment",
+       "label": "Refund-Presentment (to acquirer_product)",
+       "profile": "card_acceptance_pipeline",
+       "vendor": [
+        "vendor_merchants_row"
+       ],
+       "product": [
+        "prod_card_acceptance"
+       ],
+       "intent": "Return-Clearing",
+       "destination_role": "acquirer_product",
+       "delivers_purchase": false,
+       "delivers_refund": false
+      },
+      {
+       "id": "Purchase-Authorization-Scheme",
+       "label": "Purchase-Authorization-Scheme (to ctx.instrument.scheme_access_product)",
+       "profile": "acquiring_pipeline",
+       "vendor": [
+        "vendor_acquirer_row"
+       ],
+       "product": [
+        "prod_acquiring"
+       ],
+       "intent": "Purchase-Authorization-Acquirer",
+       "destination_role": "ctx.instrument.scheme_access_product",
+       "delivers_purchase": false,
+       "delivers_refund": false
+      },
+      {
+       "id": "Refund-Authorization-Scheme",
+       "label": "Refund-Authorization-Scheme (to ctx.instrument.scheme_access_product)",
+       "profile": "acquiring_pipeline",
+       "vendor": [
+        "vendor_acquirer_row"
+       ],
+       "product": [
+        "prod_acquiring"
+       ],
+       "intent": "Refund-Authorization-Acquirer",
+       "destination_role": "ctx.instrument.scheme_access_product",
+       "delivers_purchase": false,
+       "delivers_refund": false
+      },
+      {
+       "id": "Purchase-Clearing-Scheme",
+       "label": "Purchase-Clearing-Scheme (to ctx.instrument.scheme_access_product)",
+       "profile": "acquiring_pipeline",
+       "vendor": [
+        "vendor_acquirer_row"
+       ],
+       "product": [
+        "prod_acquiring"
+       ],
+       "intent": "Purchase-Presentment",
+       "destination_role": "ctx.instrument.scheme_access_product",
+       "delivers_purchase": false,
+       "delivers_refund": false
+      },
+      {
+       "id": "Refund-Clearing-Scheme",
+       "label": "Refund-Clearing-Scheme (to ctx.instrument.scheme_access_product)",
+       "profile": "acquiring_pipeline",
+       "vendor": [
+        "vendor_acquirer_row"
+       ],
+       "product": [
+        "prod_acquiring"
+       ],
+       "intent": "Refund-Presentment",
+       "destination_role": "ctx.instrument.scheme_access_product",
+       "delivers_purchase": false,
+       "delivers_refund": false
+      },
+      {
+       "id": "Purchase-Authorization-Processor",
+       "label": "Purchase-Authorization-Processor (to ctx.instrument.processor_services_product)",
+       "profile": "scheme_access_pipeline",
+       "vendor": [
+        "vendor_scheme"
+       ],
+       "product": [
+        "prod_scheme_access"
+       ],
+       "intent": "Purchase-Authorization-Scheme",
+       "destination_role": "ctx.instrument.processor_services_product",
+       "delivers_purchase": false,
+       "delivers_refund": false
+      },
+      {
+       "id": "Refund-Authorization-Processor",
+       "label": "Refund-Authorization-Processor (to ctx.instrument.processor_services_product)",
+       "profile": "scheme_access_pipeline",
+       "vendor": [
+        "vendor_scheme"
+       ],
+       "product": [
+        "prod_scheme_access"
+       ],
+       "intent": "Refund-Authorization-Scheme",
+       "destination_role": "ctx.instrument.processor_services_product",
+       "delivers_purchase": false,
+       "delivers_refund": false
+      },
+      {
+       "id": "Purchase-Clearing-Processor",
+       "label": "Purchase-Clearing-Processor (to ctx.instrument.processor_services_product)",
+       "profile": "scheme_access_pipeline",
+       "vendor": [
+        "vendor_scheme"
+       ],
+       "product": [
+        "prod_scheme_access"
+       ],
+       "intent": "Purchase-Clearing-Scheme",
+       "destination_role": "ctx.instrument.processor_services_product",
+       "delivers_purchase": false,
+       "delivers_refund": false
+      },
+      {
+       "id": "Refund-Clearing-Processor",
+       "label": "Refund-Clearing-Processor (to ctx.instrument.processor_services_product)",
+       "profile": "scheme_access_pipeline",
+       "vendor": [
+        "vendor_scheme"
+       ],
+       "product": [
+        "prod_scheme_access"
+       ],
+       "intent": "Refund-Clearing-Scheme",
+       "destination_role": "ctx.instrument.processor_services_product",
+       "delivers_purchase": false,
+       "delivers_refund": false
+      },
+      {
+       "id": "Purchase-Authorization-Issuer",
+       "label": "Purchase-Authorization-Issuer (to ctx.instrument)",
+       "profile": "processor_services_pipeline",
+       "vendor": [
+        "vendor_processor"
+       ],
+       "product": [
+        "prod_processor_services"
+       ],
+       "intent": "Purchase-Authorization-Processor",
+       "destination_role": "ctx.instrument",
+       "delivers_purchase": false,
+       "delivers_refund": false
+      },
+      {
+       "id": "Refund-Authorization-Issuer",
+       "label": "Refund-Authorization-Issuer (to ctx.instrument)",
+       "profile": "processor_services_pipeline",
+       "vendor": [
+        "vendor_processor"
+       ],
+       "product": [
+        "prod_processor_services"
+       ],
+       "intent": "Refund-Authorization-Processor",
+       "destination_role": "ctx.instrument",
+       "delivers_purchase": false,
+       "delivers_refund": false
+      },
+      {
+       "id": "Purchase-Clearing-Issuer",
+       "label": "Purchase-Clearing-Issuer (to ctx.instrument)",
+       "profile": "processor_services_pipeline",
+       "vendor": [
+        "vendor_processor"
+       ],
+       "product": [
+        "prod_processor_services"
+       ],
+       "intent": "Purchase-Clearing-Processor",
+       "destination_role": "ctx.instrument",
+       "delivers_purchase": true,
+       "delivers_refund": false
+      },
+      {
+       "id": "Refund-Clearing-Issuer",
+       "label": "Refund-Clearing-Issuer (to ctx.instrument)",
+       "profile": "processor_services_pipeline",
+       "vendor": [
+        "vendor_processor"
+       ],
+       "product": [
+        "prod_processor_services"
+       ],
+       "intent": "Refund-Clearing-Processor",
+       "destination_role": "ctx.instrument",
+       "delivers_purchase": false,
+       "delivers_refund": true
+      },
+      {
+       "id": "Load-Funding",
+       "label": "Load-Funding (to ctx.instrument.funding_rail_product)",
+       "profile": "custodian_deposit_pipeline",
+       "vendor": [
+        "vendor_proto_bank"
+       ],
+       "product": [
+        "prod_proto_bank_deposits"
+       ],
+       "intent": "Load",
+       "destination_role": "ctx.instrument.funding_rail_product",
+       "delivers_purchase": false,
+       "delivers_refund": false
+      },
+      {
+       "id": "Withdraw-Payout",
+       "label": "Withdraw-Payout (to funding_rail_product)",
+       "profile": "prepaid_card_pipeline",
+       "vendor": [
+        "vendor_alpha",
+        "vendor_beta"
+       ],
+       "product": [
+        "prod_prepaid_alpha",
+        "prod_prepaid_beta"
+       ],
+       "intent": "Withdraw",
+       "destination_role": "funding_rail_product",
+       "delivers_purchase": false,
+       "delivers_refund": false
+      },
+      {
+       "id": "Card-Issue",
+       "label": "Card-Issue (to processor_services_product)",
+       "profile": "prepaid_card_pipeline",
+       "vendor": [
+        "vendor_alpha",
+        "vendor_beta"
+       ],
+       "product": [
+        "prod_prepaid_alpha",
+        "prod_prepaid_beta"
+       ],
+       "intent": "Onboard",
+       "destination_role": "processor_services_product",
+       "delivers_purchase": false,
+       "delivers_refund": false
+      }
+     ],
+     "trigger": [
+      {
+       "id": "Spend-Authorization",
+       "kinds": [
+        "intent"
+       ],
+       "profiles": [
+        "card_acceptance_pipeline"
+       ],
+       "label": "Spend-Authorization (intent)"
+      },
+      {
+       "id": "Spend-Clearing",
+       "kinds": [
+        "intent"
+       ],
+       "profiles": [
+        "card_acceptance_pipeline"
+       ],
+       "label": "Spend-Clearing (intent)"
+      },
+      {
+       "id": "Return-Authorization",
+       "kinds": [
+        "intent"
+       ],
+       "profiles": [
+        "card_acceptance_pipeline"
+       ],
+       "label": "Return-Authorization (intent)"
+      },
+      {
+       "id": "Return-Clearing",
+       "kinds": [
+        "intent"
+       ],
+       "profiles": [
+        "card_acceptance_pipeline"
+       ],
+       "label": "Return-Clearing (intent)"
+      },
+      {
+       "id": "Purchase-Authorization-Acquirer",
+       "kinds": [
+        "intent",
+        "outgoing_intent"
+       ],
+       "profiles": [
+        "acquiring_pipeline",
+        "card_acceptance_pipeline"
+       ],
+       "label": "Purchase-Authorization-Acquirer (intent, outgoing intent)"
+      },
+      {
+       "id": "Refund-Authorization-Acquirer",
+       "kinds": [
+        "intent",
+        "outgoing_intent"
+       ],
+       "profiles": [
+        "acquiring_pipeline",
+        "card_acceptance_pipeline"
+       ],
+       "label": "Refund-Authorization-Acquirer (intent, outgoing intent)"
+      },
+      {
+       "id": "Purchase-Presentment",
+       "kinds": [
+        "intent",
+        "outgoing_intent"
+       ],
+       "profiles": [
+        "acquiring_pipeline",
+        "card_acceptance_pipeline"
+       ],
+       "label": "Purchase-Presentment (intent, outgoing intent)"
+      },
+      {
+       "id": "Refund-Presentment",
+       "kinds": [
+        "intent",
+        "outgoing_intent"
+       ],
+       "profiles": [
+        "acquiring_pipeline",
+        "card_acceptance_pipeline"
+       ],
+       "label": "Refund-Presentment (intent, outgoing intent)"
+      },
+      {
+       "id": "Purchase-Authorization-Scheme",
+       "kinds": [
+        "intent",
+        "outgoing_intent"
+       ],
+       "profiles": [
+        "scheme_access_pipeline",
+        "acquiring_pipeline"
+       ],
+       "label": "Purchase-Authorization-Scheme (intent, outgoing intent)"
+      },
+      {
+       "id": "Refund-Authorization-Scheme",
+       "kinds": [
+        "intent",
+        "outgoing_intent"
+       ],
+       "profiles": [
+        "scheme_access_pipeline",
+        "acquiring_pipeline"
+       ],
+       "label": "Refund-Authorization-Scheme (intent, outgoing intent)"
+      },
+      {
+       "id": "Purchase-Clearing-Scheme",
+       "kinds": [
+        "intent",
+        "outgoing_intent"
+       ],
+       "profiles": [
+        "scheme_access_pipeline",
+        "acquiring_pipeline"
+       ],
+       "label": "Purchase-Clearing-Scheme (intent, outgoing intent)"
+      },
+      {
+       "id": "Refund-Clearing-Scheme",
+       "kinds": [
+        "intent",
+        "outgoing_intent"
+       ],
+       "profiles": [
+        "scheme_access_pipeline",
+        "acquiring_pipeline"
+       ],
+       "label": "Refund-Clearing-Scheme (intent, outgoing intent)"
+      },
+      {
+       "id": "Purchase-Authorization-Processor",
+       "kinds": [
+        "intent",
+        "outgoing_intent"
+       ],
+       "profiles": [
+        "processor_services_pipeline",
+        "scheme_access_pipeline"
+       ],
+       "label": "Purchase-Authorization-Processor (intent, outgoing intent)"
+      },
+      {
+       "id": "Refund-Authorization-Processor",
+       "kinds": [
+        "intent",
+        "outgoing_intent"
+       ],
+       "profiles": [
+        "processor_services_pipeline",
+        "scheme_access_pipeline"
+       ],
+       "label": "Refund-Authorization-Processor (intent, outgoing intent)"
+      },
+      {
+       "id": "Purchase-Clearing-Processor",
+       "kinds": [
+        "intent",
+        "outgoing_intent"
+       ],
+       "profiles": [
+        "processor_services_pipeline",
+        "scheme_access_pipeline"
+       ],
+       "label": "Purchase-Clearing-Processor (intent, outgoing intent)"
+      },
+      {
+       "id": "Refund-Clearing-Processor",
+       "kinds": [
+        "intent",
+        "outgoing_intent"
+       ],
+       "profiles": [
+        "processor_services_pipeline",
+        "scheme_access_pipeline"
+       ],
+       "label": "Refund-Clearing-Processor (intent, outgoing intent)"
+      },
+      {
+       "id": "Load",
+       "kinds": [
+        "intent"
+       ],
+       "profiles": [
+        "custodian_deposit_pipeline",
+        "funding_rail_pipeline"
+       ],
+       "label": "Load (intent)"
+      },
+      {
+       "id": "Load-Funding",
+       "kinds": [
+        "intent",
+        "outgoing_intent"
+       ],
+       "profiles": [
+        "funding_rail_pipeline",
+        "custodian_deposit_pipeline"
+       ],
+       "label": "Load-Funding (intent, outgoing intent)"
+      },
+      {
+       "id": "Withdraw",
+       "kinds": [
+        "intent"
+       ],
+       "profiles": [
+        "prepaid_card_pipeline"
+       ],
+       "label": "Withdraw (intent)"
+      },
+      {
+       "id": "Onboard",
+       "kinds": [
+        "intent"
+       ],
+       "profiles": [
+        "prepaid_card_pipeline"
+       ],
+       "label": "Onboard (intent)"
+      },
+      {
+       "id": "Purchase-Authorization-Issuer",
+       "kinds": [
+        "outgoing_intent"
+       ],
+       "profiles": [
+        "processor_services_pipeline"
+       ],
+       "label": "Purchase-Authorization-Issuer (outgoing intent)"
+      },
+      {
+       "id": "Refund-Authorization-Issuer",
+       "kinds": [
+        "outgoing_intent"
+       ],
+       "profiles": [
+        "processor_services_pipeline"
+       ],
+       "label": "Refund-Authorization-Issuer (outgoing intent)"
+      },
+      {
+       "id": "Purchase-Clearing-Issuer",
+       "kinds": [
+        "outgoing_intent"
+       ],
+       "profiles": [
+        "processor_services_pipeline"
+       ],
+       "label": "Purchase-Clearing-Issuer (outgoing intent)"
+      },
+      {
+       "id": "Refund-Clearing-Issuer",
+       "kinds": [
+        "outgoing_intent"
+       ],
+       "profiles": [
+        "processor_services_pipeline"
+       ],
+       "label": "Refund-Clearing-Issuer (outgoing intent)"
+      },
+      {
+       "id": "Withdraw-Payout",
+       "kinds": [
+        "outgoing_intent"
+       ],
+       "profiles": [
+        "prepaid_card_pipeline"
+       ],
+       "label": "Withdraw-Payout (outgoing intent)"
+      },
+      {
+       "id": "Card-Issue",
+       "kinds": [
+        "outgoing_intent"
+       ],
+       "profiles": [
+        "prepaid_card_pipeline"
+       ],
+       "label": "Card-Issue (outgoing intent)"
+      },
+      {
+       "id": "fee_scheme_access",
+       "kinds": [
+        "fee"
+       ],
+       "profiles": [
+        "scheme_access_pipeline"
+       ],
+       "label": "fee_scheme_access (fee)"
+      },
+      {
+       "id": "fee_scheme_access_refund",
+       "kinds": [
+        "fee"
+       ],
+       "profiles": [
+        "scheme_access_pipeline"
+       ],
+       "label": "fee_scheme_access_refund (fee)"
+      },
+      {
+       "id": "fee_processor_services",
+       "kinds": [
+        "fee"
+       ],
+       "profiles": [
+        "processor_services_pipeline"
+       ],
+       "label": "fee_processor_services (fee)"
+      },
+      {
+       "id": "fee_processor_card_issue",
+       "kinds": [
+        "fee"
+       ],
+       "profiles": [
+        "processor_services_pipeline"
+       ],
+       "label": "fee_processor_card_issue (fee)"
+      },
+      {
+       "id": "fee_funding_rail_load",
+       "kinds": [
+        "fee"
+       ],
+       "profiles": [
+        "funding_rail_pipeline"
+       ],
+       "label": "fee_funding_rail_load (fee)"
+      },
+      {
+       "id": "fee_funding_rail_withdraw",
+       "kinds": [
+        "fee"
+       ],
+       "profiles": [
+        "funding_rail_pipeline"
+       ],
+       "label": "fee_funding_rail_withdraw (fee)"
+      },
+      {
+       "id": "fee_issuer_cardholder_2pct",
+       "kinds": [
+        "fee"
+       ],
+       "profiles": [
+        "prepaid_card_pipeline"
+       ],
+       "label": "fee_issuer_cardholder_2pct (fee)"
+      },
+      {
+       "id": "sd_scheme_purchase_clearing",
+       "kinds": [
+        "demand"
+       ],
+       "profiles": [
+        "scheme_access_pipeline"
+       ],
+       "label": "sd_scheme_purchase_clearing (demand)"
+      },
+      {
+       "id": "sd_scheme_refund_clearing",
+       "kinds": [
+        "demand"
+       ],
+       "profiles": [
+        "scheme_access_pipeline"
+       ],
+       "label": "sd_scheme_refund_clearing (demand)"
+      },
+      {
+       "id": "sd_load_pop_to_rail",
+       "kinds": [
+        "demand"
+       ],
+       "profiles": [
+        "funding_rail_pipeline"
+       ],
+       "label": "sd_load_pop_to_rail (demand)"
+      },
+      {
+       "id": "sd_withdraw_rail_to_pop",
+       "kinds": [
+        "demand"
+       ],
+       "profiles": [
+        "funding_rail_pipeline"
+       ],
+       "label": "sd_withdraw_rail_to_pop (demand)"
+      },
+      {
+       "id": "sd_load_rail_to_issuer",
+       "kinds": [
+        "demand"
+       ],
+       "profiles": [
+        "prepaid_card_pipeline"
+       ],
+       "label": "sd_load_rail_to_issuer (demand)"
+      },
+      {
+       "id": "sd_withdraw_issuer_to_rail",
+       "kinds": [
+        "demand"
+       ],
+       "profiles": [
+        "prepaid_card_pipeline"
+       ],
+       "label": "sd_withdraw_issuer_to_rail (demand)"
+      }
+     ],
+     "fee": [
+      {
+       "id": "fee_scheme_access",
+       "label": "fee_scheme_access",
+       "profile": "scheme_access_pipeline",
+       "vendor": [
+        "vendor_scheme"
+       ],
+       "product": [
+        "prod_scheme_access"
+       ],
+       "sequence": "scheme_fee_sequence"
+      },
+      {
+       "id": "fee_scheme_access_refund",
+       "label": "fee_scheme_access_refund",
+       "profile": "scheme_access_pipeline",
+       "vendor": [
+        "vendor_scheme"
+       ],
+       "product": [
+        "prod_scheme_access"
+       ],
+       "sequence": "scheme_fee_sequence"
+      },
+      {
+       "id": "fee_processor_services",
+       "label": "fee_processor_services",
+       "profile": "processor_services_pipeline",
+       "vendor": [
+        "vendor_processor"
+       ],
+       "product": [
+        "prod_processor_services"
+       ],
+       "sequence": "processor_fee_sequence"
+      },
+      {
+       "id": "fee_processor_card_issue",
+       "label": "fee_processor_card_issue",
+       "profile": "processor_services_pipeline",
+       "vendor": [
+        "vendor_processor"
+       ],
+       "product": [
+        "prod_processor_services"
+       ],
+       "sequence": "processor_fee_sequence"
+      },
+      {
+       "id": "fee_funding_rail_load",
+       "label": "fee_funding_rail_load",
+       "profile": "funding_rail_pipeline",
+       "vendor": [
+        "vendor_funding_row"
+       ],
+       "product": [
+        "prod_bank_transfer"
+       ],
+       "sequence": "funding_rail_fee_sequence"
+      },
+      {
+       "id": "fee_funding_rail_withdraw",
+       "label": "fee_funding_rail_withdraw",
+       "profile": "funding_rail_pipeline",
+       "vendor": [
+        "vendor_funding_row"
+       ],
+       "product": [
+        "prod_bank_transfer"
+       ],
+       "sequence": "funding_rail_fee_sequence"
+      },
+      {
+       "id": "fee_issuer_cardholder_2pct",
+       "label": "fee_issuer_cardholder_2pct",
+       "profile": "prepaid_card_pipeline",
+       "vendor": [
+        "vendor_alpha",
+        "vendor_beta"
+       ],
+       "product": [
+        "prod_prepaid_alpha",
+        "prod_prepaid_beta"
+       ],
+       "sequence": "issuer_cardholder_fee_sequence"
+      }
+     ],
+     "demand": [
+      {
+       "id": "sd_scheme_purchase_clearing",
+       "label": "sd_scheme_purchase_clearing",
+       "profile": "scheme_access_pipeline",
+       "vendor": [
+        "vendor_scheme"
+       ],
+       "product": [
+        "prod_scheme_access"
+       ],
+       "sequence": "scheme_settlement_demand_sequence"
+      },
+      {
+       "id": "sd_scheme_refund_clearing",
+       "label": "sd_scheme_refund_clearing",
+       "profile": "scheme_access_pipeline",
+       "vendor": [
+        "vendor_scheme"
+       ],
+       "product": [
+        "prod_scheme_access"
+       ],
+       "sequence": "scheme_settlement_demand_sequence"
+      },
+      {
+       "id": "sd_load_pop_to_rail",
+       "label": "sd_load_pop_to_rail",
+       "profile": "funding_rail_pipeline",
+       "vendor": [
+        "vendor_funding_row"
+       ],
+       "product": [
+        "prod_bank_transfer"
+       ],
+       "sequence": "funding_rail_settlement_sequence"
+      },
+      {
+       "id": "sd_withdraw_rail_to_pop",
+       "label": "sd_withdraw_rail_to_pop",
+       "profile": "funding_rail_pipeline",
+       "vendor": [
+        "vendor_funding_row"
+       ],
+       "product": [
+        "prod_bank_transfer"
+       ],
+       "sequence": "funding_rail_settlement_sequence"
+      },
+      {
+       "id": "sd_load_rail_to_issuer",
+       "label": "sd_load_rail_to_issuer",
+       "profile": "prepaid_card_pipeline",
+       "vendor": [
+        "vendor_alpha",
+        "vendor_beta"
+       ],
+       "product": [
+        "prod_prepaid_alpha",
+        "prod_prepaid_beta"
+       ],
+       "sequence": "issuer_funding_settlement_sequence"
+      },
+      {
+       "id": "sd_withdraw_issuer_to_rail",
+       "label": "sd_withdraw_issuer_to_rail",
+       "profile": "prepaid_card_pipeline",
+       "vendor": [
+        "vendor_alpha",
+        "vendor_beta"
+       ],
+       "product": [
+        "prod_prepaid_alpha",
+        "prod_prepaid_beta"
+       ],
+       "sequence": "issuer_funding_settlement_sequence"
+      }
+     ],
+     "fee_sequence": [
+      {
+       "id": "scheme_fee_sequence",
+       "label": "scheme_fee_sequence",
+       "profile": "scheme_access_pipeline",
+       "vendor": [
+        "vendor_scheme"
+       ],
+       "product": [
+        "prod_scheme_access"
+       ],
+       "count": 2
+      },
+      {
+       "id": "processor_fee_sequence",
+       "label": "processor_fee_sequence",
+       "profile": "processor_services_pipeline",
+       "vendor": [
+        "vendor_processor"
+       ],
+       "product": [
+        "prod_processor_services"
+       ],
+       "count": 2
+      },
+      {
+       "id": "funding_rail_fee_sequence",
+       "label": "funding_rail_fee_sequence",
+       "profile": "funding_rail_pipeline",
+       "vendor": [
+        "vendor_funding_row"
+       ],
+       "product": [
+        "prod_bank_transfer"
+       ],
+       "count": 2
+      },
+      {
+       "id": "issuer_cardholder_fee_sequence",
+       "label": "issuer_cardholder_fee_sequence",
+       "profile": "prepaid_card_pipeline",
+       "vendor": [
+        "vendor_alpha",
+        "vendor_beta"
+       ],
+       "product": [
+        "prod_prepaid_alpha",
+        "prod_prepaid_beta"
+       ],
+       "count": 1
+      }
+     ],
+     "demand_sequence": [
+      {
+       "id": "scheme_settlement_demand_sequence",
+       "label": "scheme_settlement_demand_sequence",
+       "profile": "scheme_access_pipeline",
+       "vendor": [
+        "vendor_scheme"
+       ],
+       "product": [
+        "prod_scheme_access"
+       ],
+       "count": 2
+      },
+      {
+       "id": "funding_rail_settlement_sequence",
+       "label": "funding_rail_settlement_sequence",
+       "profile": "funding_rail_pipeline",
+       "vendor": [
+        "vendor_funding_row"
+       ],
+       "product": [
+        "prod_bank_transfer"
+       ],
+       "count": 2
+      },
+      {
+       "id": "issuer_funding_settlement_sequence",
+       "label": "issuer_funding_settlement_sequence",
+       "profile": "prepaid_card_pipeline",
+       "vendor": [
+        "vendor_alpha",
+        "vendor_beta"
+       ],
+       "product": [
+        "prod_prepaid_alpha",
+        "prod_prepaid_beta"
+       ],
+       "count": 2
+      }
+     ],
+     "container": [
+      {
+       "id": "scheme_settlement_container",
+       "label": "scheme_settlement_container",
+       "profile": "scheme_access_pipeline",
+       "vendor": [
+        "vendor_scheme"
+       ],
+       "product": [
+        "prod_scheme_access"
+       ],
+       "path_pattern": "[Container][{self_product}][Settlement]",
+       "context_scoped": false,
+       "has_opening": false,
+       "opening_products": []
+      },
+      {
+       "id": "processor_settlement_container",
+       "label": "processor_settlement_container",
+       "profile": "processor_services_pipeline",
+       "vendor": [
+        "vendor_processor"
+       ],
+       "product": [
+        "prod_processor_services"
+       ],
+       "path_pattern": "[Container][{self_product}][Settlement]",
+       "context_scoped": false,
+       "has_opening": false,
+       "opening_products": []
+      },
+      {
+       "id": "custodian_cash_container",
+       "label": "custodian_cash_container",
+       "profile": "custodian_deposit_pipeline",
+       "vendor": [
+        "vendor_proto_bank"
+       ],
+       "product": [
+        "prod_proto_bank_deposits"
+       ],
+       "path_pattern": "[Container][{product_role}][Cash]",
+       "context_scoped": false,
+       "has_opening": true,
+       "opening_products": [
+        "prod_proto_bank_deposits"
+       ]
+      },
+      {
+       "id": "deposit_container",
+       "label": "deposit_container",
+       "profile": "custodian_deposit_pipeline",
+       "vendor": [
+        "vendor_proto_bank"
+       ],
+       "product": [
+        "prod_proto_bank_deposits"
+       ],
+       "path_pattern": "[Container][{product_role}][Deposit][{ctx.holder}]",
+       "context_scoped": true,
+       "has_opening": false,
+       "opening_products": []
+      },
+      {
+       "id": "rail_settlement_container",
+       "label": "rail_settlement_container",
+       "profile": "funding_rail_pipeline",
+       "vendor": [
+        "vendor_funding_row"
+       ],
+       "product": [
+        "prod_bank_transfer"
+       ],
+       "path_pattern": "[Container][{self_product}][Settlement]",
+       "context_scoped": false,
+       "has_opening": false,
+       "opening_products": []
+      },
+      {
+       "id": "customer_funds_container",
+       "label": "customer_funds_container",
+       "profile": "prepaid_card_pipeline",
+       "vendor": [
+        "vendor_alpha",
+        "vendor_beta"
+       ],
+       "product": [
+        "prod_prepaid_alpha",
+        "prod_prepaid_beta"
+       ],
+       "path_pattern": "[Container][{product_role}][Customer][{ctx.holder}]",
+       "context_scoped": true,
+       "has_opening": false,
+       "opening_products": []
+      },
+      {
+       "id": "customer_funds_cash_container",
+       "label": "customer_funds_cash_container",
+       "profile": "prepaid_card_pipeline",
+       "vendor": [
+        "vendor_alpha",
+        "vendor_beta"
+       ],
+       "product": [
+        "prod_prepaid_alpha",
+        "prod_prepaid_beta"
+       ],
+       "path_pattern": "[Container][{product_role}][Customer-Cash]",
+       "context_scoped": false,
+       "has_opening": true,
+       "opening_products": [
+        "prod_prepaid_alpha",
+        "prod_prepaid_beta"
+       ]
+      }
+     ],
+     "ledger": [
+      {
+       "id": "scheme_fee_receivable",
+       "label": "scheme_fee_receivable",
+       "profile": "scheme_access_pipeline",
+       "vendor": [
+        "vendor_scheme"
+       ],
+       "product": [
+        "prod_scheme_access"
+       ],
+       "path_pattern": "[Receivables][{self_product}][From-{ctx.instrument}]",
+       "context_scoped": false,
+       "mapped": false
+      },
+      {
+       "id": "processor_fee_receivable",
+       "label": "processor_fee_receivable",
+       "profile": "processor_services_pipeline",
+       "vendor": [
+        "vendor_processor"
+       ],
+       "product": [
+        "prod_processor_services"
+       ],
+       "path_pattern": "[Receivables][{self_product}][From-{ctx.instrument}]",
+       "context_scoped": false,
+       "mapped": false
+      },
+      {
+       "id": "rail_fee_receivable",
+       "label": "rail_fee_receivable",
+       "profile": "funding_rail_pipeline",
+       "vendor": [
+        "vendor_funding_row"
+       ],
+       "product": [
+        "prod_bank_transfer"
+       ],
+       "path_pattern": "[Receivables][{self_product}][From-{ctx.instrument}]",
+       "context_scoped": false,
+       "mapped": false
+      },
+      {
+       "id": "customer_funds",
+       "label": "customer_funds",
+       "profile": "prepaid_card_pipeline",
+       "vendor": [
+        "vendor_alpha",
+        "vendor_beta"
+       ],
+       "product": [
+        "prod_prepaid_alpha",
+        "prod_prepaid_beta"
+       ],
+       "path_pattern": "[Funds][{product_role}][Customer][{ctx.holder}]",
+       "context_scoped": true,
+       "mapped": false
+      },
+      {
+       "id": "settlement_funds",
+       "label": "settlement_funds",
+       "profile": "prepaid_card_pipeline",
+       "vendor": [
+        "vendor_alpha",
+        "vendor_beta"
+       ],
+       "product": [
+        "prod_prepaid_alpha",
+        "prod_prepaid_beta"
+       ],
+       "path_pattern": "[Funds][{product_role}][Settlement]",
+       "context_scoped": false,
+       "mapped": true
+      },
+      {
+       "id": "withdrawn_funds",
+       "label": "withdrawn_funds",
+       "profile": "prepaid_card_pipeline",
+       "vendor": [
+        "vendor_alpha",
+        "vendor_beta"
+       ],
+       "product": [
+        "prod_prepaid_alpha",
+        "prod_prepaid_beta"
+       ],
+       "path_pattern": "[Funds][{product_role}][Withdrawn]",
+       "context_scoped": false,
+       "mapped": false
+      },
+      {
+       "id": "own_funds",
+       "label": "own_funds",
+       "profile": "prepaid_card_pipeline",
+       "vendor": [
+        "vendor_alpha",
+        "vendor_beta"
+       ],
+       "product": [
+        "prod_prepaid_alpha",
+        "prod_prepaid_beta"
+       ],
+       "path_pattern": "[Funds][OwnFunds][{self_agent}]",
+       "context_scoped": false,
+       "mapped": false
+      }
+     ],
+     "claim": [
+      {
+       "id": "settlement",
+       "label": "settlement (at correspondent_product)",
+       "holder": "prod_prepaid_alpha",
+       "holder_kind": "product",
+       "vendor": "vendor_alpha",
+       "product": "prod_prepaid_alpha",
+       "profile": "prepaid_card_pipeline",
+       "custodian_role": "correspondent_product",
+       "custodian": {
+        "vendor": "vendor_proto_bank",
+        "product": "prod_proto_bank_deposits"
+       },
+       "has_opening": true
+      },
+      {
+       "id": "fees",
+       "label": "fees (at correspondent_product)",
+       "holder": "prod_prepaid_alpha",
+       "holder_kind": "product",
+       "vendor": "vendor_alpha",
+       "product": "prod_prepaid_alpha",
+       "profile": "prepaid_card_pipeline",
+       "custodian_role": "correspondent_product",
+       "custodian": {
+        "vendor": "vendor_proto_bank",
+        "product": "prod_proto_bank_deposits"
+       },
+       "has_opening": true
+      },
+      {
+       "id": "settlement",
+       "label": "settlement (at correspondent_product)",
+       "holder": "prod_prepaid_beta",
+       "holder_kind": "product",
+       "vendor": "vendor_beta",
+       "product": "prod_prepaid_beta",
+       "profile": "prepaid_card_pipeline",
+       "custodian_role": "correspondent_product",
+       "custodian": {
+        "vendor": "vendor_proto_bank",
+        "product": "prod_proto_bank_deposits"
+       },
+       "has_opening": true
+      },
+      {
+       "id": "fees",
+       "label": "fees (at correspondent_product)",
+       "holder": "prod_prepaid_beta",
+       "holder_kind": "product",
+       "vendor": "vendor_beta",
+       "product": "prod_prepaid_beta",
+       "profile": "prepaid_card_pipeline",
+       "custodian_role": "correspondent_product",
+       "custodian": {
+        "vendor": "vendor_proto_bank",
+        "product": "prod_proto_bank_deposits"
+       },
+       "has_opening": true
+      },
+      {
+       "id": "own_funds",
+       "label": "own_funds (of Pop pop_main)",
+       "holder": "pop_main",
+       "holder_kind": "pop",
+       "pop": "pop_main",
+       "custodian": {
+        "vendor": "vendor_proto_bank",
+        "product": "prod_proto_bank_deposits"
+       },
+       "has_opening": true
+      }
+     ],
+     "holder": [
+      {
+       "id": "pop_main",
+       "label": "Main Pop Segment",
+       "holder_kind": "pop",
+       "claims": [
+        "own_funds"
+       ]
+      },
+      {
+       "id": "prod_prepaid_alpha",
+       "label": "Alpha Prepaid Card",
+       "holder_kind": "product",
+       "vendor": "vendor_alpha",
+       "claims": [
+        "settlement",
+        "fees"
+       ]
+      },
+      {
+       "id": "prod_prepaid_beta",
+       "label": "Beta Prepaid Card",
+       "holder_kind": "product",
+       "vendor": "vendor_beta",
+       "claims": [
+        "settlement",
+        "fees"
+       ]
+      }
+     ],
+     "product_link": [
+      {
+       "id": "prod_prepaid_alpha",
+       "label": "prod_prepaid_alpha",
+       "pop": "pop_main",
+       "vendor": "vendor_alpha"
+      },
+      {
+       "id": "prod_prepaid_beta",
+       "label": "prod_prepaid_beta",
+       "pop": "pop_main",
+       "vendor": "vendor_beta"
+      }
+     ],
+     "channel_link": [
+      {
+       "id": "prod_card_acceptance",
+       "label": "prod_card_acceptance",
+       "pop": "pop_main",
+       "vendor": "vendor_merchants_row"
+      }
+     ],
+     "posting_rule": [
+      {
+       "id": "fee_scheme_access",
+       "label": "fee_scheme_access: scheme_fee_receivable -> scheme_fee_receivable",
+       "profile": "scheme_access_pipeline",
+       "vendor": [
+        "vendor_scheme"
+       ],
+       "product": [
+        "prod_scheme_access"
+       ],
+       "index": 0,
+       "occurrence": 0,
+       "posts": null,
+       "count": 1
+      },
+      {
+       "id": "fee_scheme_access_refund",
+       "label": "fee_scheme_access_refund: scheme_fee_receivable -> scheme_fee_receivable",
+       "profile": "scheme_access_pipeline",
+       "vendor": [
+        "vendor_scheme"
+       ],
+       "product": [
+        "prod_scheme_access"
+       ],
+       "index": 1,
+       "occurrence": 0,
+       "posts": null,
+       "count": 1
+      },
+      {
+       "id": "fee_processor_services",
+       "label": "fee_processor_services: processor_fee_receivable -> processor_fee_receivable",
+       "profile": "processor_services_pipeline",
+       "vendor": [
+        "vendor_processor"
+       ],
+       "product": [
+        "prod_processor_services"
+       ],
+       "index": 0,
+       "occurrence": 0,
+       "posts": null,
+       "count": 1
+      },
+      {
+       "id": "fee_funding_rail_load",
+       "label": "fee_funding_rail_load: rail_fee_receivable -> rail_fee_receivable",
+       "profile": "funding_rail_pipeline",
+       "vendor": [
+        "vendor_funding_row"
+       ],
+       "product": [
+        "prod_bank_transfer"
+       ],
+       "index": 0,
+       "occurrence": 0,
+       "posts": null,
+       "count": 1
+      },
+      {
+       "id": "fee_funding_rail_withdraw",
+       "label": "fee_funding_rail_withdraw: rail_fee_receivable -> rail_fee_receivable",
+       "profile": "funding_rail_pipeline",
+       "vendor": [
+        "vendor_funding_row"
+       ],
+       "product": [
+        "prod_bank_transfer"
+       ],
+       "index": 1,
+       "occurrence": 0,
+       "posts": null,
+       "count": 1
+      },
+      {
+       "id": "Purchase-Clearing-Issuer",
+       "label": "Purchase-Clearing-Issuer: customer_funds -> settlement_funds",
+       "profile": "prepaid_card_pipeline",
+       "vendor": [
+        "vendor_alpha",
+        "vendor_beta"
+       ],
+       "product": [
+        "prod_prepaid_alpha",
+        "prod_prepaid_beta"
+       ],
+       "index": 0,
+       "occurrence": 0,
+       "posts": "purchase",
+       "count": 1
+      },
+      {
+       "id": "Refund-Clearing-Issuer",
+       "label": "Refund-Clearing-Issuer: settlement_funds -> customer_funds",
+       "profile": "prepaid_card_pipeline",
+       "vendor": [
+        "vendor_alpha",
+        "vendor_beta"
+       ],
+       "product": [
+        "prod_prepaid_alpha",
+        "prod_prepaid_beta"
+       ],
+       "index": 1,
+       "occurrence": 0,
+       "posts": "refund",
+       "count": 1
+      },
+      {
+       "id": "sd_load_rail_to_issuer",
+       "label": "sd_load_rail_to_issuer: settlement_funds -> customer_funds",
+       "profile": "prepaid_card_pipeline",
+       "vendor": [
+        "vendor_alpha",
+        "vendor_beta"
+       ],
+       "product": [
+        "prod_prepaid_alpha",
+        "prod_prepaid_beta"
+       ],
+       "index": 2,
+       "occurrence": 0,
+       "posts": null,
+       "count": 1
+      },
+      {
+       "id": "Withdraw",
+       "label": "Withdraw: customer_funds -> settlement_funds",
+       "profile": "prepaid_card_pipeline",
+       "vendor": [
+        "vendor_alpha",
+        "vendor_beta"
+       ],
+       "product": [
+        "prod_prepaid_alpha",
+        "prod_prepaid_beta"
+       ],
+       "index": 3,
+       "occurrence": 0,
+       "posts": null,
+       "count": 1
+      },
+      {
+       "id": "sd_withdraw_issuer_to_rail",
+       "label": "sd_withdraw_issuer_to_rail: settlement_funds -> withdrawn_funds",
+       "profile": "prepaid_card_pipeline",
+       "vendor": [
+        "vendor_alpha",
+        "vendor_beta"
+       ],
+       "product": [
+        "prod_prepaid_alpha",
+        "prod_prepaid_beta"
+       ],
+       "index": 4,
+       "occurrence": 0,
+       "posts": null,
+       "count": 1
+      },
+      {
+       "id": "fee_issuer_cardholder_2pct",
+       "label": "fee_issuer_cardholder_2pct: settlement_funds -> own_funds",
+       "profile": "prepaid_card_pipeline",
+       "vendor": [
+        "vendor_alpha",
+        "vendor_beta"
+       ],
+       "product": [
+        "prod_prepaid_alpha",
+        "prod_prepaid_beta"
+       ],
+       "index": 5,
+       "occurrence": 0,
+       "posts": null,
+       "count": 1
+      }
+     ],
+     "asset_transfer": [
+      {
+       "id": "sd_load_rail_to_issuer",
+       "label": "sd_load_rail_to_issuer: claim settlement at correspondent_product -> customer_funds_container",
+       "profile": "prepaid_card_pipeline",
+       "vendor": [
+        "vendor_alpha",
+        "vendor_beta"
+       ],
+       "product": [
+        "prod_prepaid_alpha",
+        "prod_prepaid_beta"
+       ],
+       "index": 0,
+       "occurrence": 0,
+       "count": 1
+      },
+      {
+       "id": "sd_withdraw_issuer_to_rail",
+       "label": "sd_withdraw_issuer_to_rail: customer_funds_container -> claim settlement at correspondent_product",
+       "profile": "prepaid_card_pipeline",
+       "vendor": [
+        "vendor_alpha",
+        "vendor_beta"
+       ],
+       "product": [
+        "prod_prepaid_alpha",
+        "prod_prepaid_beta"
+       ],
+       "index": 1,
+       "occurrence": 0,
+       "count": 1
+      },
+      {
+       "id": "Purchase-Clearing-Issuer",
+       "label": "Purchase-Clearing-Issuer: customer_funds_container -> claim settlement at correspondent_product",
+       "profile": "prepaid_card_pipeline",
+       "vendor": [
+        "vendor_alpha",
+        "vendor_beta"
+       ],
+       "product": [
+        "prod_prepaid_alpha",
+        "prod_prepaid_beta"
+       ],
+       "index": 2,
+       "occurrence": 0,
+       "count": 1
+      },
+      {
+       "id": "Refund-Clearing-Issuer",
+       "label": "Refund-Clearing-Issuer: claim settlement at correspondent_product -> customer_funds_container",
+       "profile": "prepaid_card_pipeline",
+       "vendor": [
+        "vendor_alpha",
+        "vendor_beta"
+       ],
+       "product": [
+        "prod_prepaid_alpha",
+        "prod_prepaid_beta"
+       ],
+       "index": 3,
+       "occurrence": 0,
+       "count": 1
+      },
+      {
+       "id": "fee_issuer_cardholder_2pct",
+       "label": "fee_issuer_cardholder_2pct: claim settlement at correspondent_product -> claim fees at correspondent_product",
+       "profile": "prepaid_card_pipeline",
+       "vendor": [
+        "vendor_alpha",
+        "vendor_beta"
+       ],
+       "product": [
+        "prod_prepaid_alpha",
+        "prod_prepaid_beta"
+       ],
+       "index": 4,
+       "occurrence": 0,
+       "count": 1
+      }
+     ],
+     "context_role": [
+      {
+       "id": "ctx.instrument",
+       "label": "ctx.instrument (the instrument of the intent)"
+      },
+      {
+       "id": "ctx.upstream",
+       "label": "ctx.upstream (the product the intent came from)"
+      },
+      {
+       "id": "ctx.origin",
+       "label": "ctx.origin (the product the root was addressed to)"
+      },
+      {
+       "id": "ctx.pop",
+       "label": "ctx.pop (the Pop of the intent)"
+      },
+      {
+       "id": "ctx.instrument.cardholder_counterparty",
+       "label": "ctx.instrument.cardholder_counterparty (role cardholder_counterparty of the instrument)"
+      },
+      {
+       "id": "ctx.instrument.correspondent_product",
+       "label": "ctx.instrument.correspondent_product (role correspondent_product of the instrument)"
+      },
+      {
+       "id": "ctx.instrument.funding_rail_product",
+       "label": "ctx.instrument.funding_rail_product (role funding_rail_product of the instrument)"
+      },
+      {
+       "id": "ctx.instrument.processor_services_product",
+       "label": "ctx.instrument.processor_services_product (role processor_services_product of the instrument)"
+      },
+      {
+       "id": "ctx.instrument.product_role",
+       "label": "ctx.instrument.product_role (role product_role of the instrument)"
+      },
+      {
+       "id": "ctx.instrument.scheme_access_product",
+       "label": "ctx.instrument.scheme_access_product (role scheme_access_product of the instrument)"
+      },
+      {
+       "id": "ctx.instrument.self_agent",
+       "label": "ctx.instrument.self_agent (role self_agent of the instrument)"
+      }
+     ]
+    },
+    "templates": [
+     "blank_v3",
+     "prototype_v3_runtime_example",
+     "v3_pipeline_full"
+    ],
+    "on_reference": [
+     "refuse",
+     "rebind",
+     "remove_dependents",
+     "cascade"
+    ]
+   }
+  }
+ },
+ "product_refused": {
+  "status": 422,
+  "body": {
+   "ok": false,
+   "reason": "operation_refused",
+   "message": "delete_product: product 'vendor_beta/prod_prepaid_beta' is still referenced in 3 place(s): world.pops[pop_main].product_links[vendor_beta/prod_prepaid_beta]; world.vendor_agents[vendor_proto_bank].products[prod_proto_bank_deposits].deposit_opening_balances[prod_prepaid_beta/settlement]; world.vendor_agents[vendor_proto_bank].products[prod_proto_bank_deposits].deposit_opening_balances[prod_prepaid_beta/fees]. Choose on_reference: cascade. rebind and remove_dependents cannot be used: 'prod_prepaid_beta' is the last product of vendor 'vendor_beta' and a vendor keeps at least one product, so this path is refused unless the same batch adds another product to the vendor or deletes the vendor. cascade also deletes vendor 'vendor_beta'.",
+   "session_id": "sess_af0d049bc41f",
+   "refusal": {
+    "reason": "references_remain",
+    "message": "delete_product: product 'vendor_beta/prod_prepaid_beta' is still referenced in 3 place(s): world.pops[pop_main].product_links[vendor_beta/prod_prepaid_beta]; world.vendor_agents[vendor_proto_bank].products[prod_proto_bank_deposits].deposit_opening_balances[prod_prepaid_beta/settlement]; world.vendor_agents[vendor_proto_bank].products[prod_proto_bank_deposits].deposit_opening_balances[prod_prepaid_beta/fees]. Choose on_reference: cascade. rebind and remove_dependents cannot be used: 'prod_prepaid_beta' is the last product of vendor 'vendor_beta' and a vendor keeps at least one product, so this path is refused unless the same batch adds another product to the vendor or deletes the vendor. cascade also deletes vendor 'vendor_beta'.",
+    "operation": "delete_product",
+    "index": 0,
+    "from_kit": null,
+    "details": {
+     "target": {
+      "kind": "product",
+      "vendor_id": "vendor_beta",
+      "product_id": "prod_prepaid_beta"
+     },
+     "references": [
+      {
+       "path": "world.pops[pop_main].product_links[vendor_beta/prod_prepaid_beta]",
+       "kind": "product_link",
+       "description": "Pop 'pop_main' links to instrument vendor_beta/prod_prepaid_beta",
+       "owner": {
+        "kind": "pop",
+        "id": "pop_main"
+       },
+       "target_kind": "product",
+       "target": {
+        "vendor_id": "vendor_beta",
+        "product_id": "prod_prepaid_beta"
+       },
+       "current": "vendor_beta/prod_prepaid_beta"
+      },
+      {
+       "path": "world.vendor_agents[vendor_proto_bank].products[prod_proto_bank_deposits].deposit_opening_balances[prod_prepaid_beta/settlement]",
+       "kind": "deposit_opening_holder",
+       "description": "custodian vendor_proto_bank/prod_proto_bank_deposits opens claim 'settlement' of holder 'prod_prepaid_beta' at 10000000.0",
+       "owner": {
+        "kind": "product",
+        "id": "vendor_proto_bank/prod_proto_bank_deposits"
+       },
+       "target_kind": "product",
+       "target": {
+        "vendor_id": "vendor_beta",
+        "product_id": "prod_prepaid_beta"
+       },
+       "current": "prod_prepaid_beta"
+      },
+      {
+       "path": "world.vendor_agents[vendor_proto_bank].products[prod_proto_bank_deposits].deposit_opening_balances[prod_prepaid_beta/fees]",
+       "kind": "deposit_opening_holder",
+       "description": "custodian vendor_proto_bank/prod_proto_bank_deposits opens claim 'fees' of holder 'prod_prepaid_beta' at 15000.0",
+       "owner": {
+        "kind": "product",
+        "id": "vendor_proto_bank/prod_proto_bank_deposits"
+       },
+       "target_kind": "product",
+       "target": {
+        "vendor_id": "vendor_beta",
+        "product_id": "prod_prepaid_beta"
+       },
+       "current": "prod_prepaid_beta"
+      }
+     ],
+     "choices": [
+      "cancel",
+      "cascade"
+     ],
+     "unavailable": {
+      "rebind": "'prod_prepaid_beta' is the last product of vendor 'vendor_beta' and a vendor keeps at least one product, so this path is refused unless the same batch adds another product to the vendor or deletes the vendor",
+      "remove_dependents": "'prod_prepaid_beta' is the last product of vendor 'vendor_beta' and a vendor keeps at least one product, so this path is refused unless the same batch adds another product to the vendor or deletes the vendor"
+     },
+     "also_deletes": [
+      {
+       "kind": "vendor",
+       "vendor_id": "vendor_beta"
+      }
+     ]
+    }
+   }
+  }
+ },
+ "product_remove_dependents_refused": {
+  "status": 422,
+  "body": {
+   "ok": false,
+   "reason": "operation_refused",
+   "message": "delete_product: on_reference=remove_dependents would leave vendor 'vendor_beta' with no product. Choose on_reference: cascade. rebind and remove_dependents cannot be used: 'prod_prepaid_beta' is the last product of vendor 'vendor_beta' and a vendor keeps at least one product, so this path is refused unless the same batch adds another product to the vendor or deletes the vendor. cascade also deletes vendor 'vendor_beta'.",
+   "session_id": "sess_af0d049bc41f",
+   "refusal": {
+    "reason": "would_leave_vendor_without_product",
+    "message": "delete_product: on_reference=remove_dependents would leave vendor 'vendor_beta' with no product. Choose on_reference: cascade. rebind and remove_dependents cannot be used: 'prod_prepaid_beta' is the last product of vendor 'vendor_beta' and a vendor keeps at least one product, so this path is refused unless the same batch adds another product to the vendor or deletes the vendor. cascade also deletes vendor 'vendor_beta'.",
+    "operation": "delete_product",
+    "index": 0,
+    "from_kit": null,
+    "details": {
+     "target": {
+      "kind": "product",
+      "vendor_id": "vendor_beta",
+      "product_id": "prod_prepaid_beta"
+     },
+     "references": [
+      {
+       "path": "world.pops[pop_main].product_links[vendor_beta/prod_prepaid_beta]",
+       "kind": "product_link",
+       "description": "Pop 'pop_main' links to instrument vendor_beta/prod_prepaid_beta",
+       "owner": {
+        "kind": "pop",
+        "id": "pop_main"
+       },
+       "target_kind": "product",
+       "target": {
+        "vendor_id": "vendor_beta",
+        "product_id": "prod_prepaid_beta"
+       },
+       "current": "vendor_beta/prod_prepaid_beta"
+      },
+      {
+       "path": "world.vendor_agents[vendor_proto_bank].products[prod_proto_bank_deposits].deposit_opening_balances[prod_prepaid_beta/settlement]",
+       "kind": "deposit_opening_holder",
+       "description": "custodian vendor_proto_bank/prod_proto_bank_deposits opens claim 'settlement' of holder 'prod_prepaid_beta' at 10000000.0",
+       "owner": {
+        "kind": "product",
+        "id": "vendor_proto_bank/prod_proto_bank_deposits"
+       },
+       "target_kind": "product",
+       "target": {
+        "vendor_id": "vendor_beta",
+        "product_id": "prod_prepaid_beta"
+       },
+       "current": "prod_prepaid_beta"
+      },
+      {
+       "path": "world.vendor_agents[vendor_proto_bank].products[prod_proto_bank_deposits].deposit_opening_balances[prod_prepaid_beta/fees]",
+       "kind": "deposit_opening_holder",
+       "description": "custodian vendor_proto_bank/prod_proto_bank_deposits opens claim 'fees' of holder 'prod_prepaid_beta' at 15000.0",
+       "owner": {
+        "kind": "product",
+        "id": "vendor_proto_bank/prod_proto_bank_deposits"
+       },
+       "target_kind": "product",
+       "target": {
+        "vendor_id": "vendor_beta",
+        "product_id": "prod_prepaid_beta"
+       },
+       "current": "prod_prepaid_beta"
+      }
+     ],
+     "choices": [
+      "cancel",
+      "cascade"
+     ],
+     "unavailable": {
+      "rebind": "'prod_prepaid_beta' is the last product of vendor 'vendor_beta' and a vendor keeps at least one product, so this path is refused unless the same batch adds another product to the vendor or deletes the vendor",
+      "remove_dependents": "'prod_prepaid_beta' is the last product of vendor 'vendor_beta' and a vendor keeps at least one product, so this path is refused unless the same batch adds another product to the vendor or deletes the vendor"
+     },
+     "also_deletes": [
+      {
+       "kind": "vendor",
+       "vendor_id": "vendor_beta"
+      }
+     ],
+     "vendor_id": "vendor_beta",
+     "product_id": "prod_prepaid_beta",
+     "companion": "create_product | delete_vendor",
+     "codes": [
+      "E_WORLD_MISSING_VENDOR"
+     ]
+    }
+   }
+  }
+ },
+ "product_rebind_refused": {
+  "status": 422,
+  "body": {
+   "ok": false,
+   "reason": "operation_refused",
+   "message": "delete_product: on_reference=rebind would leave vendor 'vendor_beta' with no product. Choose on_reference: cascade. rebind and remove_dependents cannot be used: 'prod_prepaid_beta' is the last product of vendor 'vendor_beta' and a vendor keeps at least one product, so this path is refused unless the same batch adds another product to the vendor or deletes the vendor. cascade also deletes vendor 'vendor_beta'.",
+   "session_id": "sess_af0d049bc41f",
+   "refusal": {
+    "reason": "would_leave_vendor_without_product",
+    "message": "delete_product: on_reference=rebind would leave vendor 'vendor_beta' with no product. Choose on_reference: cascade. rebind and remove_dependents cannot be used: 'prod_prepaid_beta' is the last product of vendor 'vendor_beta' and a vendor keeps at least one product, so this path is refused unless the same batch adds another product to the vendor or deletes the vendor. cascade also deletes vendor 'vendor_beta'.",
+    "operation": "delete_product",
+    "index": 0,
+    "from_kit": null,
+    "details": {
+     "target": {
+      "kind": "product",
+      "vendor_id": "vendor_beta",
+      "product_id": "prod_prepaid_beta"
+     },
+     "references": [
+      {
+       "path": "world.pops[pop_main].product_links[vendor_beta/prod_prepaid_beta]",
+       "kind": "product_link",
+       "description": "Pop 'pop_main' links to instrument vendor_beta/prod_prepaid_beta",
+       "owner": {
+        "kind": "pop",
+        "id": "pop_main"
+       },
+       "target_kind": "product",
+       "target": {
+        "vendor_id": "vendor_beta",
+        "product_id": "prod_prepaid_beta"
+       },
+       "current": "vendor_beta/prod_prepaid_beta"
+      },
+      {
+       "path": "world.vendor_agents[vendor_proto_bank].products[prod_proto_bank_deposits].deposit_opening_balances[prod_prepaid_beta/settlement]",
+       "kind": "deposit_opening_holder",
+       "description": "custodian vendor_proto_bank/prod_proto_bank_deposits opens claim 'settlement' of holder 'prod_prepaid_beta' at 10000000.0",
+       "owner": {
+        "kind": "product",
+        "id": "vendor_proto_bank/prod_proto_bank_deposits"
+       },
+       "target_kind": "product",
+       "target": {
+        "vendor_id": "vendor_beta",
+        "product_id": "prod_prepaid_beta"
+       },
+       "current": "prod_prepaid_beta"
+      },
+      {
+       "path": "world.vendor_agents[vendor_proto_bank].products[prod_proto_bank_deposits].deposit_opening_balances[prod_prepaid_beta/fees]",
+       "kind": "deposit_opening_holder",
+       "description": "custodian vendor_proto_bank/prod_proto_bank_deposits opens claim 'fees' of holder 'prod_prepaid_beta' at 15000.0",
+       "owner": {
+        "kind": "product",
+        "id": "vendor_proto_bank/prod_proto_bank_deposits"
+       },
+       "target_kind": "product",
+       "target": {
+        "vendor_id": "vendor_beta",
+        "product_id": "prod_prepaid_beta"
+       },
+       "current": "prod_prepaid_beta"
+      }
+     ],
+     "choices": [
+      "cancel",
+      "cascade"
+     ],
+     "unavailable": {
+      "rebind": "'prod_prepaid_beta' is the last product of vendor 'vendor_beta' and a vendor keeps at least one product, so this path is refused unless the same batch adds another product to the vendor or deletes the vendor",
+      "remove_dependents": "'prod_prepaid_beta' is the last product of vendor 'vendor_beta' and a vendor keeps at least one product, so this path is refused unless the same batch adds another product to the vendor or deletes the vendor"
+     },
+     "also_deletes": [
+      {
+       "kind": "vendor",
+       "vendor_id": "vendor_beta"
+      }
+     ],
+     "vendor_id": "vendor_beta",
+     "product_id": "prod_prepaid_beta",
+     "companion": "create_product | delete_vendor",
+     "codes": [
+      "E_WORLD_MISSING_VENDOR"
+     ]
+    }
+   }
+  }
+ },
+ "product_batch_refused": {
+  "status": 422,
+  "body": {
+   "ok": false,
+   "reason": "operation_refused",
+   "message": "delete_product: product 'vendor_beta/prod_prepaid_beta' is still referenced in 3 place(s): world.pops[pop_main].product_links[vendor_beta/prod_prepaid_beta]; world.vendor_agents[vendor_proto_bank].products[prod_proto_bank_deposits].deposit_opening_balances[prod_prepaid_beta/settlement]; world.vendor_agents[vendor_proto_bank].products[prod_proto_bank_deposits].deposit_opening_balances[prod_prepaid_beta/fees]. Choose on_reference: remove_dependents. rebind cannot be used: a rebind points every reference at another valid target, and the document holds none for world.vendor_agents[vendor_proto_bank].products[prod_proto_bank_deposits].deposit_opening_balances[prod_prepaid_beta/settlement]; world.vendor_agents[vendor_proto_bank].products[prod_proto_bank_deposits].deposit_opening_balances[prod_prepaid_beta/fees]. cascade cannot be used: with this path the batch is refused at operation 2 (create_product): vendor 'vendor_beta' is not in the document.",
+   "session_id": "sess_af0d049bc41f",
+   "refusal": {
+    "reason": "references_remain",
+    "message": "delete_product: product 'vendor_beta/prod_prepaid_beta' is still referenced in 3 place(s): world.pops[pop_main].product_links[vendor_beta/prod_prepaid_beta]; world.vendor_agents[vendor_proto_bank].products[prod_proto_bank_deposits].deposit_opening_balances[prod_prepaid_beta/settlement]; world.vendor_agents[vendor_proto_bank].products[prod_proto_bank_deposits].deposit_opening_balances[prod_prepaid_beta/fees]. Choose on_reference: remove_dependents. rebind cannot be used: a rebind points every reference at another valid target, and the document holds none for world.vendor_agents[vendor_proto_bank].products[prod_proto_bank_deposits].deposit_opening_balances[prod_prepaid_beta/settlement]; world.vendor_agents[vendor_proto_bank].products[prod_proto_bank_deposits].deposit_opening_balances[prod_prepaid_beta/fees]. cascade cannot be used: with this path the batch is refused at operation 2 (create_product): vendor 'vendor_beta' is not in the document.",
+    "operation": "delete_product",
+    "index": 0,
+    "from_kit": null,
+    "details": {
+     "target": {
+      "kind": "product",
+      "vendor_id": "vendor_beta",
+      "product_id": "prod_prepaid_beta"
+     },
+     "references": [
+      {
+       "path": "world.pops[pop_main].product_links[vendor_beta/prod_prepaid_beta]",
+       "kind": "product_link",
+       "description": "Pop 'pop_main' links to instrument vendor_beta/prod_prepaid_beta",
+       "owner": {
+        "kind": "pop",
+        "id": "pop_main"
+       },
+       "target_kind": "product",
+       "target": {
+        "vendor_id": "vendor_beta",
+        "product_id": "prod_prepaid_beta"
+       },
+       "current": "vendor_beta/prod_prepaid_beta"
+      },
+      {
+       "path": "world.vendor_agents[vendor_proto_bank].products[prod_proto_bank_deposits].deposit_opening_balances[prod_prepaid_beta/settlement]",
+       "kind": "deposit_opening_holder",
+       "description": "custodian vendor_proto_bank/prod_proto_bank_deposits opens claim 'settlement' of holder 'prod_prepaid_beta' at 10000000.0",
+       "owner": {
+        "kind": "product",
+        "id": "vendor_proto_bank/prod_proto_bank_deposits"
+       },
+       "target_kind": "product",
+       "target": {
+        "vendor_id": "vendor_beta",
+        "product_id": "prod_prepaid_beta"
+       },
+       "current": "prod_prepaid_beta"
+      },
+      {
+       "path": "world.vendor_agents[vendor_proto_bank].products[prod_proto_bank_deposits].deposit_opening_balances[prod_prepaid_beta/fees]",
+       "kind": "deposit_opening_holder",
+       "description": "custodian vendor_proto_bank/prod_proto_bank_deposits opens claim 'fees' of holder 'prod_prepaid_beta' at 15000.0",
+       "owner": {
+        "kind": "product",
+        "id": "vendor_proto_bank/prod_proto_bank_deposits"
+       },
+       "target_kind": "product",
+       "target": {
+        "vendor_id": "vendor_beta",
+        "product_id": "prod_prepaid_beta"
+       },
+       "current": "prod_prepaid_beta"
+      }
+     ],
+     "choices": [
+      "cancel",
+      "remove_dependents"
+     ],
+     "unavailable": {
+      "rebind": "a rebind points every reference at another valid target, and the document holds none for world.vendor_agents[vendor_proto_bank].products[prod_proto_bank_deposits].deposit_opening_balances[prod_prepaid_beta/settlement]; world.vendor_agents[vendor_proto_bank].products[prod_proto_bank_deposits].deposit_opening_balances[prod_prepaid_beta/fees]",
+      "cascade": "with this path the batch is refused at operation 2 (create_product): vendor 'vendor_beta' is not in the document"
+     },
+     "also_deletes": [
+      {
+       "kind": "vendor",
+       "vendor_id": "vendor_beta"
+      }
+     ]
+    }
+   }
+  }
+ },
+ "product_cascade_removed": {
+  "status": 200,
+  "body": {
+   "removed": [
+    {
+     "kind": "product",
+     "id": "vendor_beta/prod_prepaid_beta",
+     "path": "world.vendor_agents[vendor_beta].products[prod_prepaid_beta]",
+     "why": "deleted by delete_product",
+     "operation": "delete_product"
+    },
+    {
+     "kind": "vendor",
+     "id": "vendor_beta",
+     "path": "world.vendor_agents[vendor_beta]",
+     "why": "the delete leaves it with no product",
+     "operation": "delete_product"
+    },
+    {
+     "kind": "product_link",
+     "id": "pop_main -> vendor_beta/prod_prepaid_beta",
+     "path": "world.pops[pop_main].product_links[vendor_beta/prod_prepaid_beta]",
+     "why": "names the deleted product 'vendor_beta/prod_prepaid_beta'",
+     "operation": "delete_product"
+    },
+    {
+     "kind": "deposit_opening",
+     "id": "prod_prepaid_beta/settlement",
+     "path": "world.vendor_agents[vendor_proto_bank].products[prod_proto_bank_deposits].deposit_opening_balances[prod_prepaid_beta/settlement]",
+     "why": "names the deleted product 'vendor_beta/prod_prepaid_beta'",
+     "operation": "delete_product"
+    },
+    {
+     "kind": "deposit_opening",
+     "id": "prod_prepaid_beta/fees",
+     "path": "world.vendor_agents[vendor_proto_bank].products[prod_proto_bank_deposits].deposit_opening_balances[prod_prepaid_beta/fees]",
+     "why": "names the deleted product 'vendor_beta/prod_prepaid_beta'",
+     "operation": "delete_product"
+    }
+   ]
+  }
+ },
+ "pop_refused": {
+  "status": 422,
+  "body": {
+   "ok": false,
+   "reason": "operation_refused",
+   "message": "delete_pop: Pop 'pop_main' is still referenced in 1 place(s): world.vendor_agents[vendor_proto_bank].products[prod_proto_bank_deposits].deposit_opening_balances[pop_main/own_funds]. Choose on_reference: remove_dependents or cascade.",
+   "session_id": "sess_af0d049bc41f",
+   "refusal": {
+    "reason": "references_remain",
+    "message": "delete_pop: Pop 'pop_main' is still referenced in 1 place(s): world.vendor_agents[vendor_proto_bank].products[prod_proto_bank_deposits].deposit_opening_balances[pop_main/own_funds]. Choose on_reference: remove_dependents or cascade.",
+    "operation": "delete_pop",
+    "index": 0,
+    "from_kit": null,
+    "details": {
+     "target": {
+      "kind": "pop",
+      "pop_id": "pop_main"
+     },
+     "references": [
+      {
+       "path": "world.vendor_agents[vendor_proto_bank].products[prod_proto_bank_deposits].deposit_opening_balances[pop_main/own_funds]",
+       "kind": "deposit_opening_holder",
+       "description": "custodian vendor_proto_bank/prod_proto_bank_deposits opens claim 'own_funds' of holder 'pop_main' at 1600000.0",
+       "owner": {
+        "kind": "product",
+        "id": "vendor_proto_bank/prod_proto_bank_deposits"
+       },
+       "target_kind": "pop",
+       "target": {
+        "pop_id": "pop_main"
+       },
+       "current": "pop_main"
+      }
+     ],
+     "choices": [
+      "cancel",
+      "remove_dependents",
+      "cascade"
+     ],
+     "unavailable": {},
+     "also_deletes": []
+    }
+   }
+  }
+ },
+ "pop_rebind_refused": {
+  "status": 422,
+  "body": {
+   "ok": false,
+   "reason": "operation_refused",
+   "message": "delete_pop: on_reference=rebind is not offered. The opening row of a Pop's claim follows from that Pop's own funds, so no other holder can take it. on_reference=remove_dependents removes the Pop's opening row.",
+   "session_id": "sess_af0d049bc41f",
+   "refusal": {
+    "reason": "rebind_not_offered",
+    "message": "delete_pop: on_reference=rebind is not offered. The opening row of a Pop's claim follows from that Pop's own funds, so no other holder can take it. on_reference=remove_dependents removes the Pop's opening row.",
+    "operation": "delete_pop",
+    "index": 0,
+    "from_kit": null,
+    "details": {
+     "argument": "on_reference",
+     "choices": [
+      "cancel",
+      "remove_dependents",
+      "cascade"
+     ]
+    }
+   }
+  }
+ },
+ "claim_refused": {
+  "status": 422,
+  "body": {
+   "ok": false,
+   "reason": "operation_refused",
+   "message": "clear_product_claim: claim 'settlement' of product 'prod_prepaid_beta' is still named by world.vendor_agents[vendor_beta].products[prod_prepaid_beta].settlement_claim_ref, world.vendor_agents[vendor_proto_bank].products[prod_proto_bank_deposits].deposit_opening_balances[prod_prepaid_beta,settlement]; preview again with on_reference: remove_dependents to remove them with the claim",
+   "session_id": "sess_af0d049bc41f",
+   "refusal": {
+    "reason": "references_remain",
+    "message": "clear_product_claim: claim 'settlement' of product 'prod_prepaid_beta' is still named by world.vendor_agents[vendor_beta].products[prod_prepaid_beta].settlement_claim_ref, world.vendor_agents[vendor_proto_bank].products[prod_proto_bank_deposits].deposit_opening_balances[prod_prepaid_beta,settlement]; preview again with on_reference: remove_dependents to remove them with the claim",
+    "operation": "clear_product_claim",
+    "index": 0,
+    "from_kit": null,
+    "details": {
+     "target": {
+      "kind": "claim",
+      "vendor_id": "vendor_beta",
+      "product_id": "prod_prepaid_beta",
+      "custodian_role": "correspondent_product",
+      "claim_ref": "settlement"
+     },
+     "references": [
+      {
+       "kind": "settlement_claim_ref",
+       "id": "settlement",
+       "path": "world.vendor_agents[vendor_beta].products[prod_prepaid_beta].settlement_claim_ref",
+       "product_id": "prod_prepaid_beta",
+       "description": "settlement_claim_ref of product 'prod_prepaid_beta' names the claim",
+       "owner": {
+        "kind": "product",
+        "vendor_id": "vendor_beta",
+        "product_id": "prod_prepaid_beta"
+       },
+       "current": {
+        "custodian_role": "correspondent_product",
+        "claim_ref": "settlement"
+       },
+       "target_kind": "claim",
+       "target": {
+        "vendor_id": "vendor_beta",
+        "product_id": "prod_prepaid_beta",
+        "custodian_role": "correspondent_product",
+        "claim_ref": "settlement"
+       }
+      },
+      {
+       "kind": "deposit_opening",
+       "id": "settlement",
+       "path": "world.vendor_agents[vendor_proto_bank].products[prod_proto_bank_deposits].deposit_opening_balances[prod_prepaid_beta,settlement]",
+       "product_id": "prod_proto_bank_deposits",
+       "holder_id": "prod_prepaid_beta",
+       "opening_amount": 10000000.0,
+       "description": "custodian 'prod_proto_bank_deposits' opens the claim at 10000000.0",
+       "owner": {
+        "kind": "product",
+        "vendor_id": "vendor_proto_bank",
+        "product_id": "prod_proto_bank_deposits"
+       },
+       "current": {
+        "holder_id": "prod_prepaid_beta",
+        "claim_ref": "settlement",
+        "opening_amount": 10000000.0,
+        "currency": "USD"
+       },
+       "target_kind": "claim",
+       "target": {
+        "vendor_id": "vendor_beta",
+        "product_id": "prod_prepaid_beta",
+        "custodian_role": "correspondent_product",
+        "claim_ref": "settlement"
+       }
+      }
+     ],
+     "choices": [
+      "cancel",
+      "remove_dependents"
+     ],
+     "unavailable": {
+      "rebind": "the references name this one claim of the product; point them at another claim with set_settlement_claim_ref, set_fee_claim_ref or set_deposit_opening before the claim is removed",
+      "cascade": "nothing falls with a claim beyond the rows remove_dependents removes, so there is nothing more for a cascade to delete"
+     },
+     "also_deletes": [],
+     "kind": "claim",
+     "id": "settlement",
+     "product_id": "prod_prepaid_beta",
+     "codes": [
+      "E_CLAIM_REF_INVALID"
+     ]
+    }
+   }
+  }
+ },
+ "profile_refused": {
+  "status": 422,
+  "body": {
+   "ok": false,
+   "reason": "operation_refused",
+   "message": "delete_profile: pipeline profile 'prepaid_card_pipeline' is still referenced in 5 place(s): world.vendor_agents[vendor_alpha].products[prod_prepaid_alpha].pipeline_profile_id; world.vendor_agents[vendor_beta].products[prod_prepaid_beta].pipeline_profile_id; pipeline.pipeline_profiles[funding_rail_pipeline].fee_sequences[funding_rail_fee_sequence].fees[fee_funding_rail_withdraw].trigger_ids[Withdraw-Payout]; pipeline.pipeline_profiles[processor_services_pipeline].fee_sequences[processor_fee_sequence].fees[fee_processor_card_issue].trigger_ids[Card-Issue]; pipeline.pipeline_profiles[funding_rail_pipeline].settlement_demand_sequences[funding_rail_settlement_sequence].settlement_demands[sd_withdraw_rail_to_pop].trigger_ids[sd_withdraw_issuer_to_rail]. Choose on_reference: rebind (with rebind_map), remove_dependents or cascade. cascade also deletes product 'vendor_alpha/prod_prepaid_alpha', product 'vendor_beta/prod_prepaid_beta', fee 'funding_rail_pipeline/fee_funding_rail_withdraw', fee 'processor_services_pipeline/fee_processor_card_issue', settlement demand 'funding_rail_pipeline/sd_withdraw_rail_to_pop', vendor 'vendor_alpha', vendor 'vendor_beta'.",
+   "session_id": "sess_af0d049bc41f",
+   "refusal": {
+    "reason": "references_remain",
+    "message": "delete_profile: pipeline profile 'prepaid_card_pipeline' is still referenced in 5 place(s): world.vendor_agents[vendor_alpha].products[prod_prepaid_alpha].pipeline_profile_id; world.vendor_agents[vendor_beta].products[prod_prepaid_beta].pipeline_profile_id; pipeline.pipeline_profiles[funding_rail_pipeline].fee_sequences[funding_rail_fee_sequence].fees[fee_funding_rail_withdraw].trigger_ids[Withdraw-Payout]; pipeline.pipeline_profiles[processor_services_pipeline].fee_sequences[processor_fee_sequence].fees[fee_processor_card_issue].trigger_ids[Card-Issue]; pipeline.pipeline_profiles[funding_rail_pipeline].settlement_demand_sequences[funding_rail_settlement_sequence].settlement_demands[sd_withdraw_rail_to_pop].trigger_ids[sd_withdraw_issuer_to_rail]. Choose on_reference: rebind (with rebind_map), remove_dependents or cascade. cascade also deletes product 'vendor_alpha/prod_prepaid_alpha', product 'vendor_beta/prod_prepaid_beta', fee 'funding_rail_pipeline/fee_funding_rail_withdraw', fee 'processor_services_pipeline/fee_processor_card_issue', settlement demand 'funding_rail_pipeline/sd_withdraw_rail_to_pop', vendor 'vendor_alpha', vendor 'vendor_beta'.",
+    "operation": "delete_profile",
+    "index": 0,
+    "from_kit": null,
+    "details": {
+     "target": {
+      "kind": "profile",
+      "pipeline_profile_id": "prepaid_card_pipeline"
+     },
+     "references": [
+      {
+       "path": "world.vendor_agents[vendor_alpha].products[prod_prepaid_alpha].pipeline_profile_id",
+       "kind": "profile_binding",
+       "description": "product vendor_alpha/prod_prepaid_alpha binds pipeline profile 'prepaid_card_pipeline'",
+       "owner": {
+        "kind": "product",
+        "id": "vendor_alpha/prod_prepaid_alpha"
+       },
+       "target_kind": "profile",
+       "target": {
+        "pipeline_profile_id": "prepaid_card_pipeline"
+       },
+       "current": "prepaid_card_pipeline"
+      },
+      {
+       "path": "world.vendor_agents[vendor_beta].products[prod_prepaid_beta].pipeline_profile_id",
+       "kind": "profile_binding",
+       "description": "product vendor_beta/prod_prepaid_beta binds pipeline profile 'prepaid_card_pipeline'",
+       "owner": {
+        "kind": "product",
+        "id": "vendor_beta/prod_prepaid_beta"
+       },
+       "target_kind": "profile",
+       "target": {
+        "pipeline_profile_id": "prepaid_card_pipeline"
+       },
+       "current": "prepaid_card_pipeline"
+      },
+      {
+       "path": "pipeline.pipeline_profiles[funding_rail_pipeline].fee_sequences[funding_rail_fee_sequence].fees[fee_funding_rail_withdraw].trigger_ids[Withdraw-Payout]",
+       "kind": "fee_trigger",
+       "description": "fee 'fee_funding_rail_withdraw' of profile 'funding_rail_pipeline' is triggered by 'Withdraw-Payout'",
+       "owner": {
+        "kind": "fee",
+        "id": "funding_rail_pipeline/fee_funding_rail_withdraw"
+       },
+       "target_kind": "intent",
+       "target": {
+        "pipeline_profile_id": "prepaid_card_pipeline",
+        "intent_id": "Withdraw"
+       },
+       "current": "Withdraw-Payout"
+      },
+      {
+       "path": "pipeline.pipeline_profiles[processor_services_pipeline].fee_sequences[processor_fee_sequence].fees[fee_processor_card_issue].trigger_ids[Card-Issue]",
+       "kind": "fee_trigger",
+       "description": "fee 'fee_processor_card_issue' of profile 'processor_services_pipeline' is triggered by 'Card-Issue'",
+       "owner": {
+        "kind": "fee",
+        "id": "processor_services_pipeline/fee_processor_card_issue"
+       },
+       "target_kind": "intent",
+       "target": {
+        "pipeline_profile_id": "prepaid_card_pipeline",
+        "intent_id": "Onboard"
+       },
+       "current": "Card-Issue"
+      },
+      {
+       "path": "pipeline.pipeline_profiles[funding_rail_pipeline].settlement_demand_sequences[funding_rail_settlement_sequence].settlement_demands[sd_withdraw_rail_to_pop].trigger_ids[sd_withdraw_issuer_to_rail]",
+       "kind": "demand_trigger",
+       "description": "settlement demand 'sd_withdraw_rail_to_pop' of profile 'funding_rail_pipeline' is triggered by 'sd_withdraw_issuer_to_rail'",
+       "owner": {
+        "kind": "demand",
+        "id": "funding_rail_pipeline/sd_withdraw_rail_to_pop"
+       },
+       "target_kind": "demand",
+       "target": {
+        "pipeline_profile_id": "prepaid_card_pipeline",
+        "settlement_demand_id": "sd_withdraw_issuer_to_rail"
+       },
+       "current": "sd_withdraw_issuer_to_rail"
+      }
+     ],
+     "choices": [
+      "cancel",
+      "rebind",
+      "remove_dependents",
+      "cascade"
+     ],
+     "unavailable": {},
+     "also_deletes": [
+      {
+       "kind": "product",
+       "vendor_id": "vendor_alpha",
+       "product_id": "prod_prepaid_alpha"
+      },
+      {
+       "kind": "product",
+       "vendor_id": "vendor_beta",
+       "product_id": "prod_prepaid_beta"
+      },
+      {
+       "kind": "fee",
+       "pipeline_profile_id": "funding_rail_pipeline",
+       "fee_id": "fee_funding_rail_withdraw"
+      },
+      {
+       "kind": "fee",
+       "pipeline_profile_id": "processor_services_pipeline",
+       "fee_id": "fee_processor_card_issue"
+      },
+      {
+       "kind": "demand",
+       "pipeline_profile_id": "funding_rail_pipeline",
+       "settlement_demand_id": "sd_withdraw_rail_to_pop"
+      },
+      {
+       "kind": "vendor",
+       "vendor_id": "vendor_alpha"
+      },
+      {
+       "kind": "vendor",
+       "vendor_id": "vendor_beta"
+      }
+     ]
+    }
+   }
+  }
+ },
+ "ledger_refused": {
+  "status": 422,
+  "body": {
+   "ok": false,
+   "reason": "operation_refused",
+   "message": "delete_ledger: ledger 'prepaid_card_pipeline/customer_funds' is still referenced in 4 place(s): pipeline.pipeline_profiles[prepaid_card_pipeline].posting_rules[0].source_ledger_ref; pipeline.pipeline_profiles[prepaid_card_pipeline].posting_rules[1].destination_ledger_ref; pipeline.pipeline_profiles[prepaid_card_pipeline].posting_rules[2].destination_ledger_ref; pipeline.pipeline_profiles[prepaid_card_pipeline].posting_rules[3].source_ledger_ref. Choose on_reference: rebind (with rebind_map), remove_dependents or cascade.",
+   "session_id": "sess_af0d049bc41f",
+   "refusal": {
+    "reason": "references_remain",
+    "message": "delete_ledger: ledger 'prepaid_card_pipeline/customer_funds' is still referenced in 4 place(s): pipeline.pipeline_profiles[prepaid_card_pipeline].posting_rules[0].source_ledger_ref; pipeline.pipeline_profiles[prepaid_card_pipeline].posting_rules[1].destination_ledger_ref; pipeline.pipeline_profiles[prepaid_card_pipeline].posting_rules[2].destination_ledger_ref; pipeline.pipeline_profiles[prepaid_card_pipeline].posting_rules[3].source_ledger_ref. Choose on_reference: rebind (with rebind_map), remove_dependents or cascade.",
+    "operation": "delete_ledger",
+    "index": 0,
+    "from_kit": null,
+    "details": {
+     "target": {
+      "kind": "ledger",
+      "pipeline_profile_id": "prepaid_card_pipeline",
+      "ledger_ref": "customer_funds"
+     },
+     "references": [
+      {
+       "path": "pipeline.pipeline_profiles[prepaid_card_pipeline].posting_rules[0].source_ledger_ref",
+       "kind": "posting_rule_ledger",
+       "description": "posting rule 0 of profile 'prepaid_card_pipeline' names ledger 'customer_funds' as source_ledger_ref",
+       "owner": {
+        "kind": "profile",
+        "id": "prepaid_card_pipeline"
+       },
+       "target_kind": "ledger",
+       "target": {
+        "pipeline_profile_id": "prepaid_card_pipeline",
+        "ledger_ref": "customer_funds"
+       },
+       "current": "customer_funds"
+      },
+      {
+       "path": "pipeline.pipeline_profiles[prepaid_card_pipeline].posting_rules[1].destination_ledger_ref",
+       "kind": "posting_rule_ledger",
+       "description": "posting rule 1 of profile 'prepaid_card_pipeline' names ledger 'customer_funds' as destination_ledger_ref",
+       "owner": {
+        "kind": "profile",
+        "id": "prepaid_card_pipeline"
+       },
+       "target_kind": "ledger",
+       "target": {
+        "pipeline_profile_id": "prepaid_card_pipeline",
+        "ledger_ref": "customer_funds"
+       },
+       "current": "customer_funds"
+      },
+      {
+       "path": "pipeline.pipeline_profiles[prepaid_card_pipeline].posting_rules[2].destination_ledger_ref",
+       "kind": "posting_rule_ledger",
+       "description": "posting rule 2 of profile 'prepaid_card_pipeline' names ledger 'customer_funds' as destination_ledger_ref",
+       "owner": {
+        "kind": "profile",
+        "id": "prepaid_card_pipeline"
+       },
+       "target_kind": "ledger",
+       "target": {
+        "pipeline_profile_id": "prepaid_card_pipeline",
+        "ledger_ref": "customer_funds"
+       },
+       "current": "customer_funds"
+      },
+      {
+       "path": "pipeline.pipeline_profiles[prepaid_card_pipeline].posting_rules[3].source_ledger_ref",
+       "kind": "posting_rule_ledger",
+       "description": "posting rule 3 of profile 'prepaid_card_pipeline' names ledger 'customer_funds' as source_ledger_ref",
+       "owner": {
+        "kind": "profile",
+        "id": "prepaid_card_pipeline"
+       },
+       "target_kind": "ledger",
+       "target": {
+        "pipeline_profile_id": "prepaid_card_pipeline",
+        "ledger_ref": "customer_funds"
+       },
+       "current": "customer_funds"
+      }
+     ],
+     "choices": [
+      "cancel",
+      "rebind",
+      "remove_dependents",
+      "cascade"
+     ],
+     "unavailable": {},
+     "also_deletes": []
+    }
+   }
+  }
+ },
+ "solo_refused": {
+  "status": 422,
+  "body": {
+   "ok": false,
+   "reason": "operation_refused",
+   "message": "delete_product: on_reference=refuse would leave vendor 'vendor_solo' with no product. Choose on_reference: cascade. rebind and remove_dependents cannot be used: 'prod_solo' is the last product of vendor 'vendor_solo' and a vendor keeps at least one product, so this path is refused unless the same batch adds another product to the vendor or deletes the vendor. cascade also deletes vendor 'vendor_solo'.",
+   "session_id": "sess_af0d049bc41f",
+   "refusal": {
+    "reason": "would_leave_vendor_without_product",
+    "message": "delete_product: on_reference=refuse would leave vendor 'vendor_solo' with no product. Choose on_reference: cascade. rebind and remove_dependents cannot be used: 'prod_solo' is the last product of vendor 'vendor_solo' and a vendor keeps at least one product, so this path is refused unless the same batch adds another product to the vendor or deletes the vendor. cascade also deletes vendor 'vendor_solo'.",
+    "operation": "delete_product",
+    "index": 1,
+    "from_kit": null,
+    "details": {
+     "target": {
+      "kind": "product",
+      "vendor_id": "vendor_solo",
+      "product_id": "prod_solo"
+     },
+     "references": [],
+     "choices": [
+      "cancel",
+      "cascade"
+     ],
+     "unavailable": {
+      "rebind": "'prod_solo' is the last product of vendor 'vendor_solo' and a vendor keeps at least one product, so this path is refused unless the same batch adds another product to the vendor or deletes the vendor",
+      "remove_dependents": "'prod_solo' is the last product of vendor 'vendor_solo' and a vendor keeps at least one product, so this path is refused unless the same batch adds another product to the vendor or deletes the vendor"
+     },
+     "also_deletes": [
+      {
+       "kind": "vendor",
+       "vendor_id": "vendor_solo"
+      }
+     ],
+     "vendor_id": "vendor_solo",
+     "product_id": "prod_solo",
+     "companion": "create_product | delete_vendor",
+     "codes": [
+      "E_WORLD_MISSING_VENDOR"
+     ]
+    }
+   }
+  }
+ }
+}

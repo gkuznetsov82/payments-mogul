@@ -1,0 +1,27 @@
+/* Graph actions (spec 97 §Editor UI). The button row and its buttons are
+   styled in styles.css (.wb-graph-actions); this adds the actions of the
+   selected entity. */
+
+.wb-graph-selection {
+  flex-basis: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin-top: 2px;
+  padding: 4px 6px;
+  border: 1px solid var(--wb-border);
+  border-left: 3px solid var(--wb-focus);
+  background: var(--wb-bg);
+  font-size: 11px;
+}
+.wb-graph-selection-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--wb-fg);
+}
+.wb-graph-actions .wb-btn-danger { border-color: var(--wb-error); color: var(--wb-error); }
+.wb-graph-actions .wb-btn-danger:hover { border-color: var(--wb-error); color: var(--wb-fg); background: var(--wb-error); }

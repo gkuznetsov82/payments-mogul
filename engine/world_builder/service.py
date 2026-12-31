@@ -5,6 +5,7 @@ Standalone app surface (separate from the simulation engine API). Exposes:
 - POST /validate    -> ValidationReport envelope
 - POST /normalize   -> NormalizationReport envelope (canonical YAML)
 - POST /analyze     -> AnalysisReport envelope (graph + unresolved refs)
+- /session/*, /drafts, /operations -> editor sessions (spec 97 §Session API)
 - GET  /health      -> liveness probe
 - GET  /            -> minimal browser scaffold (load/validate/visualize/export)
 - GET  /ui/*        -> static UI assets
@@ -18,15 +19,19 @@ Run locally:
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, AsyncIterator, Optional
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from engine.world_builder import assistant as assistant_mod
 from engine.world_builder.analyze import analyze_yaml_string
+from engine.world_builder.editor import api as editor_api
+from engine.world_builder.editor.session import store as editor_store
 from engine.world_builder.normalize import normalize_yaml_string
 from engine.world_builder.validation import validate_yaml_string
 
@@ -45,14 +50,30 @@ class YamlPayload(BaseModel):
     yaml_text: str
 
 
+@asynccontextmanager
+async def _lifespan(_: FastAPI) -> AsyncIterator[None]:
+    """On shutdown nothing can ask the author to save, so every dirty draft is
+    written as an autosave draft instead of being discarded (spec 97 §Document
+    model, ADR-0012 decision 20)."""
+    yield
+    editor_store.autosave_dirty()
+
+
 app = FastAPI(
     title="Payments Mogul World Builder",
     description=(
-        "Standalone World Builder service (v0_viewer). "
+        "Standalone World Builder service (v0_viewer + v0.5_editor). "
         "Provides authoritative YAML validation, deterministic normalization, "
-        "and topology analysis for world configs. See spec 74."
+        "topology analysis, and an operation-based editor for world configs. "
+        "See specs 74 and 97."
     ),
+    lifespan=_lifespan,
 )
+
+# Editor sessions (spec 97 §Session API) and the in-app assistant. Declared
+# before the static mount so `/session/...` is never shadowed.
+editor_api.install(app)
+app.include_router(assistant_mod.router)
 
 
 _UI_DIR = Path(__file__).parent / "ui"
@@ -79,6 +100,7 @@ async def health() -> dict[str, Any]:
         "status": "ok",
         "service": "world_builder",
         "binding_level": "v0_viewer",
+        "editor": "v0.5_editor",
         "supported_config_versions": SUPPORTED_CONFIG_VERSIONS,
         "supported_pipeline_schema_versions": SUPPORTED_PIPELINE_SCHEMA_VERSIONS,
     }

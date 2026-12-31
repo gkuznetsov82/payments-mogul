@@ -1,0 +1,127 @@
+/* Generated operation and kit forms (components/forms/SchemaFields.tsx). */
+
+.wb-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.wb-field-path { display: inline-flex; align-items: baseline; }
+
+/* Groups, lists and maps: a labeled block whose fields sit one level in. */
+.wb-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  border-left: 2px solid var(--wb-border);
+  padding-left: 8px;
+}
+.wb-group[data-present="false"] { border-left-style: dashed; }
+.wb-group-head { align-items: center; }
+.wb-group-body { display: flex; flex-direction: column; gap: 8px; margin-top: 2px; }
+.wb-group-toggle,
+.wb-row-remove,
+.wb-rows-add,
+.wb-candidate {
+  font-size: 10px;
+  padding: 2px 6px;
+  width: auto;
+}
+.wb-rows-add { align-self: flex-start; }
+.wb-rows-foot { display: flex; align-items: center; gap: 10px; }
+.wb-rows-empty { color: var(--wb-muted); font-size: 10px; }
+.wb-row { display: flex; flex-direction: column; gap: 4px; }
+.wb-map-key { display: flex; flex-direction: column; gap: 4px; }
+.wb-map-row {
+  border: 1px solid var(--wb-border);
+  padding: 6px;
+  gap: 6px;
+}
+
+/* A product picker with the vendor it belongs to. */
+.wb-field-pair { margin-left: 12px; opacity: 0.9; }
+.wb-field-pair .wb-field-name { font-weight: 400; }
+
+/* Multi-select: one checkbox per value. */
+.wb-multi { display: flex; flex-wrap: wrap; gap: 4px 12px; }
+.wb-multi-option { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; }
+.wb-field .wb-multi-option input { width: auto; padding: 0; }
+
+/* Combobox picker. */
+.wb-combobox { display: flex; flex-direction: column; gap: 2px; position: relative; }
+.wb-combobox-row { display: flex; gap: 2px; }
+.wb-combobox-row input { flex: 1 1 auto; }
+.wb-combobox-toggle { flex: 0 0 auto; padding: 0 6px; font-size: 10px; }
+.wb-combobox-list {
+  list-style: none;
+  margin: 0;
+  padding: 2px;
+  max-height: 180px;
+  overflow-y: auto;
+  border: 1px solid var(--wb-accent);
+  background: var(--wb-panel-2);
+  position: absolute;
+  top: 30px;
+  left: 0;
+  right: 0;
+  z-index: 5;
+}
+.wb-combobox-option { padding: 3px 6px; cursor: pointer; display: flex; gap: 8px; align-items: baseline; }
+.wb-combobox-option[aria-selected="true"] { color: var(--wb-accent); }
+.wb-combobox-active,
+.wb-combobox-option:hover { background: var(--wb-border); }
+.wb-combobox-id { font-weight: 600; }
+.wb-combobox-label,
+.wb-combobox-detail,
+.wb-combobox-none,
+.wb-combobox-picked { color: var(--wb-muted); font-size: 10px; }
+.wb-combobox-unlisted { color: var(--wb-warn); font-size: 10px; }
+
+/* Marks. */
+.wb-fact-tag {
+  font-size: 9px;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  padding: 0 4px;
+  border: 1px solid var(--wb-border);
+  color: var(--wb-muted);
+}
+.wb-fact-required { border-color: var(--wb-warn); color: var(--wb-warn); }
+.wb-field-helps { display: flex; flex-direction: column; gap: 1px; }
+.wb-fact-help,
+.wb-any-of-missing { color: var(--wb-warn); }
+.wb-from-document { font-style: italic; }
+.wb-field-asked { outline: 1px solid var(--wb-warn); outline-offset: 3px; }
+.wb-asked { display: flex; flex-direction: column; gap: 3px; }
+.wb-candidates { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; font-size: 11px; }
+.wb-candidate[aria-pressed="true"] { border-color: var(--wb-accent); color: var(--wb-accent); }
+
+/* What a refused preview said, and what is marked required and not given. */
+.wb-opform-refusal {
+  flex: 0 0 auto;
+  margin: 12px 12px 0 12px;
+  padding: 6px 8px;
+  border: 1px solid var(--wb-error);
+  font-size: 11px;
+  /* A long message (the candidates of several arguments) scrolls in place
+     and leaves the fields their room. */
+  max-height: 22vh;
+  overflow: auto;
+}
+.wb-opform-refusal p { margin: 0 0 2px 0; }
+.wb-opform-warnings {
+  margin-top: 10px;
+  padding: 6px 8px;
+  border: 1px solid var(--wb-border);
+  font-size: 11px;
+  color: var(--wb-muted);
+}
+.wb-opform-warnings[data-submitted="true"] { border-color: var(--wb-warn); color: var(--wb-warn); }
+.wb-opform-warnings p { margin: 0 0 2px 0; }
+.wb-opform-warnings ul { margin: 0; padding-left: 16px; }

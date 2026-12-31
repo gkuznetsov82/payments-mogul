@@ -1,7 +1,7 @@
 # World Builder / Config Designer
 
 **Status:** Draft  
-**Binding level:** `v0_viewer` runtime-binding for World Builder service/UI contracts; editing workflows are partial and phased.
+**Binding level:** `v0_viewer` runtime-binding for World Builder service/UI contracts. Editing is specified in `97-world-builder-editor.md` and accepted ADR-0012, on branch `world-builder`.
 
 ## Purpose
 
@@ -152,7 +152,7 @@ For `v0_viewer`, these views are read-first; direct graph editing is not require
   - stable ID,
   - kind,
   - label (for nodes),
-  - attribute payload (`attrs`) emitted by analysis model.
+  - labeled fields for the selected party. From `v0.5_editor`, the raw analysis payload (`attrs`) is a collapsed secondary view, as `97` requires.
 - Diagnostics panel **must** support click-to-focus:
   - selecting a diagnostic centers/highlights related graph elements when resolvable,
   - unresolved diagnostics remain visible with explicit "no graph target" indication.
@@ -210,10 +210,14 @@ Failure behavior:
 - Validation and normalization are server-authoritative.
 - Topology and pipeline relationships are inspectable.
 
-### `v0.5_editor` (next scope, non-binding here)
+### `v0.5_editor` (specified in `97`, handoff `98` review fixes ready)
 
-- Partial editing for high-impact sections (`world`, `product_links`, pipeline profile bindings).
-- Round-trip safe save with deterministic normalization.
+- Named create, modify, rename, clone, and guided delete operations for the authorable config.
+- Kits for a custodian, an issuer, a funding rail, a channel, a four-party card path, and Pop links.
+- Preview, confirm, undo, save and reopen of a draft, and an export gate.
+- Structured inspect and edit widgets. Kits are visible in Inspect.
+- MCP tools, resources, and prompts, and an optional in-app assistant, both limited to those operations.
+- Round-trip safe export with deterministic normalization.
 
 ### `v1.0_integrated` (future target)
 

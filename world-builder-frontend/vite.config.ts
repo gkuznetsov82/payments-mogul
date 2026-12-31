@@ -24,6 +24,12 @@ export default defineConfig({
       "/normalize": "http://127.0.0.1:8090",
       "/analyze": "http://127.0.0.1:8090",
       "/health": "http://127.0.0.1:8090",
+      // Editor session API (spec 97 §Session API) and the assistant routes
+      // under /session/{id}/assistant.
+      "/session": "http://127.0.0.1:8090",
+      "/drafts": "http://127.0.0.1:8090",
+      "/operations": "http://127.0.0.1:8090",
+      "/templates": "http://127.0.0.1:8090",
     },
   },
   test: {

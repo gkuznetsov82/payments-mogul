@@ -10,7 +10,7 @@ Specs in this folder define *what* to build; implementation should match these d
 4. Config & fixtures: `40-` … `42-`
 5. API & validation: `50-` … `52-`
 6. UI: `12-ui-ux-spec.md`, `60-` … `62-`
-7. Delivery: `70-`, `71-`, `73-`, `74-`, `75-`
+7. Delivery: `70-`, `71-`, `73-`, `74-`, `75-`, and for the editor `97-`, `98-`
 
 ## Stack reference (vision)
 
@@ -79,3 +79,9 @@ Specs in this folder define *what* to build; implementation should match these d
 | `94-web-client-filters-handoff.md` | Web client filters, World layout and in-app links handoff (ADR-0009; delivered on `web-client`, not merged) |
 | `95-neighborhood-flows-handoff.md` | Neighborhood flow diagram handoff (ADR-0011; delivered on `web-client`, not merged) |
 | `96-web-gates-and-container-kinds-handoff.md` | Web gate labels and container kinds handoff (ADR-0009; delivered on `web-client`, not merged) |
+| `97-world-builder-editor.md` | World Builder editor, kits, and design assistant (ADR-0012; ready on `world-builder`) |
+| `98-world-builder-editor-handoff.md` | World Builder editor handoff (review fixes ready) |
+| `99-world-builder-fee-documents.md` | Local fee-document parsers and templates (ADR-0012; ready on `world-builder`) |
+| `100-world-builder-fee-documents-handoff.md` | World Builder fee-document handoff (ready; after the review fixes of `98`) |
+| `101-world-builder-mcp.md` | World Builder MCP interoperability contract (ADR-0012; ready on `world-builder`) |
+| `102-world-builder-learning-path.md` | Brief other AI tools read before calling World Builder (ADR-0012) |

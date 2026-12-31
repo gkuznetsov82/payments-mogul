@@ -3,7 +3,7 @@
   "private": true,
   "version": "0.0.0",
   "type": "module",
-  "description": "Payments Mogul World Builder UI (spec 74 v0_viewer). Standalone React + React Flow app served by engine.world_builder.service.",
+  "description": "Payments Mogul World Builder UI (spec 74 v0_viewer, spec 97 v0.5_editor). Standalone React + React Flow app served by engine.world_builder.service.",
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",

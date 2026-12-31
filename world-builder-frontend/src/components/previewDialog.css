@@ -1,0 +1,44 @@
+/* Preview dialog: the editor findings of a preview (spec 97 §Fitting kits to
+   existing routes, §Companion fixes). The dialog's base styles (.wb-notice,
+   .wb-preview-section, .wb-table, .wb-op-list, .wb-code) are in styles.css. */
+
+/* Route mismatches: a warning, above the operations and the diff. */
+.wb-route-mismatches {
+  border-color: var(--wb-warn);
+  border-left-width: 4px;
+  margin-bottom: 12px;
+}
+.wb-route-mismatches h3 {
+  margin: 0 0 4px 0;
+  font-size: 13px;
+  color: var(--wb-warn);
+}
+.wb-tag-warning {
+  background: var(--wb-warn);
+  color: #000;
+  font-size: 9px;
+  font-weight: 700;
+  padding: 1px 5px;
+  margin-right: 8px;
+  text-transform: uppercase;
+  vertical-align: middle;
+}
+.wb-mismatch-id { color: var(--wb-fg); }
+.wb-mismatch-consequence { color: var(--wb-warn); font-weight: 600; }
+
+/* Companion fixes: offered, never applied unasked. */
+.wb-companion-fixes h3 { margin-bottom: 2px; }
+.wb-companion-fixes > .wb-muted { margin: 0 0 6px 0; font-size: 11px; }
+.wb-fix-list { list-style: none; margin: 0; padding: 0; }
+.wb-fix {
+  border: 1px solid var(--wb-border);
+  border-left: 3px solid var(--wb-accent);
+  background: var(--wb-panel-2);
+  padding: 6px 10px 8px 10px;
+  margin-bottom: 6px;
+  font-size: 12px;
+}
+.wb-fix p { margin: 4px 0 6px 0; }
+.wb-fix .wb-op-list { margin-bottom: 8px; font-size: 11px; }
+.wb-fix-accepted { border-left-color: var(--wb-ok); }
+.wb-fix-accepted p:last-child { margin-bottom: 0; }

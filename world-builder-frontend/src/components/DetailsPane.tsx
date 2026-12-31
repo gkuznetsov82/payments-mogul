@@ -1,4 +1,20 @@
+// The viewer's details pane (spec 74 §Details pane; spec 97 §Editor UI,
+// ADR-0012 decision 21). The main content is labeled: id / kind / label, a
+// summary of the fields that matter for the node's kind (or, for a kind
+// without one, every authored attribute as a labeled field), and the
+// connections of the node. The raw analysis payload (`attrs`) stays
+// available as a collapsed secondary view; it is not the main content.
+//
+// When an editor session is open, EntityPanel (rendered beside this pane)
+// carries the labeled fields of the selected entity, from the session's
+// inspect route. `connectionsOnly` then reduces this pane to what connects
+// the selection (the connections of a node; the two ends of an edge and its
+// cross-pipeline jump), so the two read as one pane: fields first,
+// connections after.
+
 import type { AnalyzeEdge, AnalyzeNode } from "../lib/types";
+import { compactText } from "./EntityFields";
+import "./detailsPane.css";
 
 export type DetailsTarget =
   | { kind: "node"; node: AnalyzeNode }
@@ -15,6 +31,11 @@ export interface DetailsPaneProps {
   onRelatedEdgeClick?: (edge: AnalyzeEdge) => void;
   /** Optional callback to focus a related node from the related-node list. */
   onRelatedNodeClick?: (nodeId: string) => void;
+  /** Show only what connects the target: the connections of a node, the two
+   *  ends of an edge (and the cross-pipeline jump). The header, the labeled
+   *  summary and the raw payload are left to EntityPanel, which shows the
+   *  same selection from the open session. */
+  connectionsOnly?: boolean;
 }
 
 export function DetailsPane({
@@ -22,6 +43,7 @@ export function DetailsPane({
   edges = [],
   onRelatedEdgeClick,
   onRelatedNodeClick,
+  connectionsOnly = false,
 }: DetailsPaneProps) {
   if (target === null) {
     return (
@@ -37,10 +59,17 @@ export function DetailsPane({
         edges={edges}
         onRelatedEdgeClick={onRelatedEdgeClick}
         onRelatedNodeClick={onRelatedNodeClick}
+        connectionsOnly={connectionsOnly}
       />
     );
   }
-  return <EdgeDetails edge={target.edge} onRelatedNodeClick={onRelatedNodeClick} />;
+  return (
+    <EdgeDetails
+      edge={target.edge}
+      onRelatedNodeClick={onRelatedNodeClick}
+      connectionsOnly={connectionsOnly}
+    />
+  );
 }
 
 // --------------------------------------------------------------------- node
@@ -50,35 +79,42 @@ function NodeDetails({
   edges,
   onRelatedEdgeClick,
   onRelatedNodeClick,
+  connectionsOnly,
 }: {
   node: AnalyzeNode;
   edges: AnalyzeEdge[];
   onRelatedEdgeClick?: (edge: AnalyzeEdge) => void;
   onRelatedNodeClick?: (nodeId: string) => void;
+  connectionsOnly: boolean;
 }) {
   const incoming = edges.filter((e) => e.target === node.id);
   const outgoing = edges.filter((e) => e.source === node.id);
-  const kindBlock = renderKindSpecific(node);
 
   return (
-    <div className="wb-details" data-testid="details-pane" data-target="node">
-      <header className="wb-details-header">
-        <span className="wb-kind-tag">{node.kind}</span>
-        <h3 data-testid="details-label">{node.label}</h3>
-      </header>
-      <dl className="wb-details-fields">
-        <dt>id</dt>
-        <dd data-testid="details-id">{node.id}</dd>
-        <dt>kind</dt>
-        <dd data-testid="details-kind">{node.kind}</dd>
-        <dt>label</dt>
-        <dd>{node.label}</dd>
-      </dl>
-      {kindBlock}
-      <h4>attrs</h4>
-      <pre data-testid="details-attrs" className="wb-details-attrs">
-        {JSON.stringify(node.attrs, null, 2)}
-      </pre>
+    <div
+      className="wb-details"
+      data-testid="details-pane"
+      data-target="node"
+      data-connections-only={connectionsOnly ? "true" : "false"}
+    >
+      {!connectionsOnly && (
+        <>
+          <header className="wb-details-header">
+            <span className="wb-kind-tag">{node.kind}</span>
+            <h3 data-testid="details-label">{node.label}</h3>
+          </header>
+          <dl className="wb-details-fields">
+            <dt>id</dt>
+            <dd data-testid="details-id">{node.id}</dd>
+            <dt>kind</dt>
+            <dd data-testid="details-kind">{node.kind}</dd>
+            <dt>label</dt>
+            <dd>{node.label}</dd>
+          </dl>
+          {renderKindSpecific(node) ?? <AttrFields attrs={node.attrs} title="Fields" />}
+          <RawPayload attrs={node.attrs} />
+        </>
+      )}
       <h4>
         Connections{" "}
         <span className="wb-muted">
@@ -155,22 +191,37 @@ function NodeDetails({
 function EdgeDetails({
   edge,
   onRelatedNodeClick,
+  connectionsOnly,
 }: {
   edge: AnalyzeEdge;
   onRelatedNodeClick?: (nodeId: string) => void;
+  connectionsOnly: boolean;
 }) {
   const isCross = edge.kind === "pv_cross_pipeline";
   return (
-    <div className="wb-details" data-testid="details-pane" data-target="edge">
-      <header className="wb-details-header">
-        <span className="wb-kind-tag">{edge.kind}</span>
-        <h3>{edge.kind} edge</h3>
-      </header>
+    <div
+      className="wb-details"
+      data-testid="details-pane"
+      data-target="edge"
+      data-connections-only={connectionsOnly ? "true" : "false"}
+    >
+      {connectionsOnly ? (
+        <h4>Ends</h4>
+      ) : (
+        <header className="wb-details-header">
+          <span className="wb-kind-tag">{edge.kind}</span>
+          <h3>{edge.kind} edge</h3>
+        </header>
+      )}
       <dl className="wb-details-fields">
-        <dt>id</dt>
-        <dd data-testid="details-id">{`${edge.source}->${edge.target}:${edge.kind}`}</dd>
-        <dt>kind</dt>
-        <dd data-testid="details-kind">{edge.kind}</dd>
+        {!connectionsOnly && (
+          <>
+            <dt>id</dt>
+            <dd data-testid="details-id">{`${edge.source}->${edge.target}:${edge.kind}`}</dd>
+            <dt>kind</dt>
+            <dd data-testid="details-kind">{edge.kind}</dd>
+          </>
+        )}
         <dt>source</dt>
         <dd>
           <button
@@ -222,19 +273,51 @@ function EdgeDetails({
           </dl>
         </section>
       )}
-      <h4>attrs</h4>
-      <pre data-testid="details-attrs" className="wb-details-attrs">
-        {JSON.stringify(edge.attrs, null, 2)}
-      </pre>
+      {!connectionsOnly && !isCross && <AttrFields attrs={edge.attrs} title="Fields" />}
+      {!connectionsOnly && <RawPayload attrs={edge.attrs} />}
     </div>
+  );
+}
+
+// ------------------------------------------------------- labeled fallbacks
+
+/** Every authored attribute as a labeled field, for a node kind or an edge
+ *  that has no summary of its own. Nothing is shown when there is none. */
+function AttrFields({ attrs, title }: { attrs: Record<string, unknown>; title: string }) {
+  const entries = Object.entries(attrs ?? {});
+  if (entries.length === 0) return null;
+  return (
+    <section className="wb-kind-summary" data-testid="details-fields">
+      <h4>{title}</h4>
+      <dl className="wb-details-fields wb-details-fields-wide">
+        {entries.map(([key, value]) => (
+          <div key={key} className="wb-details-field" data-testid="details-field" data-key={key}>
+            <dt>{key}</dt>
+            <dd>{compactText(value)}</dd>
+          </div>
+        ))}
+      </dl>
+    </section>
+  );
+}
+
+/** The raw analysis payload, collapsed: a secondary view (ADR-0012 decision 21). */
+function RawPayload({ attrs }: { attrs: Record<string, unknown> }) {
+  return (
+    <details className="wb-details-raw" data-testid="details-raw">
+      <summary>Raw analysis payload</summary>
+      <pre data-testid="details-attrs" className="wb-details-attrs">
+        {JSON.stringify(attrs, null, 2)}
+      </pre>
+    </details>
   );
 }
 
 // --------------------------------------------------------- kind-specific
 
-/** Render kind-specific summary cards above the generic attrs blob so the
- *  user can read the most relevant fields at a glance (spec 74 §Details
- *  pane depth). */
+/** The labeled summary of a node kind: the fields that matter for it, read
+ *  at a glance (spec 74 §Details pane depth). Null for a kind without one;
+ *  the pane then labels every attribute (`AttrFields`). */
 function renderKindSpecific(node: AnalyzeNode): JSX.Element | null {
   switch (node.kind) {
     case "product":

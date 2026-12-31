@@ -1,0 +1,28 @@
+/* Additions to the viewer's details pane (ADR-0012 decision 21): the raw
+   analysis payload as a collapsed secondary view, and labeled attributes for
+   a kind without a summary of its own. The pane's base styles are in
+   styles.css. */
+
+.wb-details-raw { margin-bottom: 6px; }
+.wb-details-raw summary {
+  color: var(--wb-muted);
+  cursor: pointer;
+  font-size: 11px;
+  user-select: none;
+}
+.wb-details-raw summary:hover { color: var(--wb-accent); }
+.wb-details-raw .wb-details-attrs { margin-top: 4px; }
+
+/* One row per attribute; the label column is as wide as the longest key
+   allows, so long config keys are not cut. */
+.wb-details-fields.wb-details-fields-wide { display: flex; flex-direction: column; gap: 2px; margin: 0; }
+.wb-details-field {
+  display: grid;
+  grid-template-columns: minmax(84px, 40%) 1fr;
+  gap: 2px 8px;
+}
+.wb-details-field dt { word-break: break-word; }
+
+/* With an editor session open the pane shows the connections only; the
+   labeled fields are EntityPanel's. */
+.wb-details[data-connections-only="true"] > h4:first-child { margin-top: 0; }

@@ -41,7 +41,8 @@ Legend: `A` = Accountable, `R` = Responsible, `C` = Consulted.
   - Mandatory first release.
   - Read-first builder: validate, normalize, visualize, export.
 - `v0.5_editor`
-  - Partial edit capabilities for selected sections.
+  - Specified in `97-world-builder-editor.md`. The review fixes of handoff `98` are ready.
+  - Named operations, kits, preview, saved drafts, structured widgets, guided delete, and an assistant limited to those operations.
   - Still anchored to server-authoritative validation/normalization.
 - `v1.0_integrated`
   - API-based upload/activation flow to simulation server.
