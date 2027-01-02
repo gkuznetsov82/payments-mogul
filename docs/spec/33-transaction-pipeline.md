@@ -497,6 +497,7 @@ Own ratio at the instrument product:
 
 - Vendor `operational` applies to all three.
 - Products downstream of the instrument apply gates only (`operational`, `accepting_transact`), as for any routed intent.
+- The `Withdraw` row of the table applies whenever a `Withdraw`-rooted intent arrives at the instrument, including a later arrival of the same root. The shipped route needs no confirmation back to the instrument (ADR-0008 decision 108).
 
 #### Instrument balance: a context-scoped container
 
@@ -544,7 +545,7 @@ A complete issuer profile authors these asset-transfer rules:
 - For `authorization` and `financial` messages of a `Spend`, the instrument's own ratio is `(1 − friction) × min(1, available balance / requested amount)`. When the requested amount is zero the second factor is `1`.
 - When the balance alone makes the ratio zero, the reason code is `INSUFFICIENT_BALANCE`.
 - Known limit (**ADR-0005**, open question 7): the balance is one stock per Pop segment. A decline for insufficient balance therefore appears only when the segment's whole available balance falls short of one tick's demand. In reality some customers run dry while others do not, so the real signal is earlier and smoother. A spread of balances within a segment is not modeled.
-- `clearing` is not checked against the balance; its authorization already reserved the money. The clearing posts the cleared amount even when that posting drives the holder's `customer_funds` ledger below zero. No message of a `Return` is checked.
+- `clearing` is not checked against the balance; its authorization already reserved the money. The clearing posts the cleared amount even when that posting drives the holder's `customer_funds` ledger below zero. The matching asset transfer still draws the balance-container row. That row stays non-negative. When it cannot cover the cleared amount, the transfer fails whole and is not retried, and the ledger posting stays (ADR-0008 decision 107). No message of a `Return` is checked.
 - **Approval needs the instrument.** An `authorization` or `financial` message of a `Spend` whose synchronous route does not include the instrument product has path ratio `0`, reason `INSTRUMENT_NOT_ON_ROUTE`.
   - This replaces the bullet under "Chained routing" about configs with no executable pipeline. Such a config still loads; its Pops onboard but cannot load or spend.
 - An instrument with no balance container has a balance of zero for every Pop: every `Load` is rejected with `NO_BALANCE_CONTAINER` and every spend with `INSUFFICIENT_BALANCE`.

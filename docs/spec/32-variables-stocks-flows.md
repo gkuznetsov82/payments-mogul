@@ -37,7 +37,7 @@ Identities:
 
 - Available balance = the Pop's `customer_funds` ledger balance − open authorization holds. An accepted `Spend` and an accepted `Withdraw` reduce the ledger in the tick they are accepted. A clearing may drive the ledger row below zero. Available balance used for a later `Spend` or `Withdraw` is not below zero.
 - `MAL` mass = `pop_count − Σ onboarded_count` (Stage 4).
-- The balance-container row `>= 0`, holds `>= 0`, `own_funds >= 0`, at every tick boundary. The `customer_funds` ledger row may be negative after a clearing.
+- The balance-container row `>= 0`, holds `>= 0`, `own_funds >= 0`, at every tick boundary. The `customer_funds` ledger row may be negative after a clearing. When that clearing's balance-container row cannot cover the cleared amount, the asset transfer fails whole and is not retried (ADR-0008 decision 107).
 
 ### Flows
 

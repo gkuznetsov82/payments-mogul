@@ -142,7 +142,8 @@ This step starts after ADR-0007 handoff `91` is delivered.
 
 | Step | Delivers | Handoff | Starts when |
 |---|---|---|---|
-| Money storage | Cash-in-hand and claims on a custodian; default bank; issuer cash at the correspondent | `92-money-storage-handoff.md` | Implemented 2026-12-28 (`7091103`). Third fix pass `2d9ea58` (decisions 95–104) is on `main` and not accepted. Decision 105 is ready for the next pass. ADR-0008 open questions 8 and 9 await the owner. Decision 95 retires payment failure for good from this delivery. |
+| Money storage | Cash-in-hand and claims on a custodian; default bank; issuer cash at the correspondent | `92-money-storage-handoff.md` | Implemented 2026-12-28 (`7091103`). Third fix pass `2d9ea58` (decisions 95–104) is on `main` and not accepted. Decision 105 is ready for the next pass. Decisions 107 and 108 leave current behavior. Decision 95 retires payment failure for good from this delivery. |
+| Customer-funds rebalance | An agent may rebalance its `customer_funds_container` from its own funds so settlement obligations can still be met after a clearing the container could not cover. | later handoff | Deferred. Not part of handoff `92`. |
 | Payment failure actions | A payment that cannot complete takes another action instead of retrying forever. A settlement demand or invoice stays due, because another party requested it. A payment need that starts with the paying agent may pay what it can. | later handoff | Deferred. Not part of handoff `92`. |
 
 Done when every acceptance criterion of the handoff is met and covered by tests, and the full test suite passes.

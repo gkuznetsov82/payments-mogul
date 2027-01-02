@@ -170,6 +170,11 @@ ADR-0007 already parked this topic: money storage, container types, corresponden
 105. **The Pop sizes its `Withdraw` request so that the amount and its fees fit in available balance.** The request is `available balance × withdrawing share`, floored to `amount_scale_dp`, as before. When that amount plus the fees its acceptance would take from the same `customer_funds` row exceeds available balance, the Pop requests the largest smaller amount, in whole units of `amount_scale_dp`, for which amount plus fees fit. The count stays `active_count × withdrawing share`. When no positive amount fits, the Pop emits no `Withdraw`. The Pop learns the fees from a read-only quote of the issuer's vendor, which counts and prices the same fees as the acceptance check of decision 97. The Pop chooses the amount (ADR-0003). The instrument still accepts or rejects a request whole. No config key is added.
 106. **The readings of the third delivery review stand.** The `Withdraw` own ratio at the instrument is `1` or `0`; the partial ratio is retired. `claim_ref` uniqueness is per custodian and holder, so `E_CLAIM_REF_INVALID` applies when one holder declares the same `claim_ref` twice at one custodian. A product-wide ledger opens at `0`; no config field authors another opening amount for it. A product-wide ledger whose path has a context placeholder is one snapshot row, with the first path posted and the totals of every expanded path. A ledger row is listed once a link `opening_balance` opened it or a posting moved it. A settlement demand triggered by a fee is `E_FEE_TRIGGER_UNKNOWN`. A side whose agent is an unknown id, a Pop or `MAL`, and that also names a product, is judged by neither `E_INVOICE_PARTY_PRODUCT_MISSING` nor `E_INVOICE_PARTY_PRODUCT_INVALID`. `E_FEE_PAYER_MISSING` is judged for each product that binds the profile, so a profile no product binds loads.
 
+### Rulings after the owner answers of 2027-01-01
+
+107. **A clearing whose balance-container row cannot cover the cleared amount leaves the current transfer rule in place.** The posting still drives the `customer_funds` ledger, including below zero. The balance-container row and `customer_funds_cash_container` stay non-negative. The transfer fails whole and is not retried. The ledger and the container may then disagree. A later delivery may let an agent rebalance its `customer_funds_container` from its own funds so that settlement obligations can still be met. That rebalance is not part of handoff `92`, and this decision does not name the profile, the field, the holder, the opening amount, the payment source, or the runtime resolution of that movement.
+108. **A `Withdraw`-rooted intent that arrives at the instrument again is judged by the `Withdraw` balance rule again.** The shipped `Withdraw` route is the instrument forwarding `Withdraw-Payout` to the funding rail. It needs no confirmation back to the instrument. A world that authors that return keeps the ordinary rule. A later arrival after the amount has left the ledger may be rejected with `INSUFFICIENT_BALANCE`. This delivery adds no exception and no load-time refusal for that route.
+
 ### Out of scope
 
 - Non-payment consequences (ADR-0007).
@@ -181,10 +186,7 @@ ADR-0007 already parked this topic: money storage, container types, corresponden
 
 ## Open questions
 
-Raised by the third delivery review (2026-12-30). Until the owner rules, the current behavior stands and the implementer does not change it.
-
-8. **The asset transfer of a clearing that the balance-container row cannot cover.** Decision 98 lets the posting drive the `customer_funds` ledger below zero. The balance-container row and the cash behind it in `customer_funds_cash_container` stay non-negative, so the transfer fails whole and is not retried.
-9. **An asynchronous leg of an accepted `Withdraw` that arrives back at the instrument.** The instrument applies the `Withdraw` balance rule to that leg again, after the amount has left the ledger.
+None. Questions 8 and 9 of the third delivery review are closed by decisions 107 and 108.
 
 ## Consequences
 
@@ -205,4 +207,4 @@ Raised by the third delivery review (2026-12-30). Until the owner rules, the cur
 | 3 | Implementation against handoff `92` | Claude | Stopped 2026-12-27: clarification requested. Decisions 37–52 answer it. Handoff `92` remains the implementation contract. |
 | 4 | Claim naming | Project owner | Closed 2026-12-27: custodian names its containers; claim key is holder plus the holder's `claim_ref` (decisions 53–57). |
 | 5 | First implementation review | Architect | Closed 2026-12-28: defects stay defects; silent points ruled as decisions 58–70. Remaining holes closed the same day: opening-claim amount, Pop penalty payment, wire `transfer_ids`, World Builder claim ends. |
-| 6 | Delivery review | Architect | Open 2026-12-28: handoff `92` is not accepted. Owner ruled decisions 71–81, then 83–106. Decisions 95–104 are implemented in `2d9ea58`. Open questions 8 and 9 await the owner. Decision 95 retires payment failure for good from this delivery. The TUI-suite failures of criterion 12 stay deferred. |
+| 6 | Delivery review | Architect | Open 2026-12-28: handoff `92` is not accepted. Owner ruled decisions 71–81, then 83–108. Decisions 95–104 are implemented in `2d9ea58`. Decisions 107 and 108 close open questions 8 and 9. Decision 105 is not yet implemented. Decision 95 retires payment failure for good from this delivery. The TUI-suite failures of criterion 12 stay deferred. |

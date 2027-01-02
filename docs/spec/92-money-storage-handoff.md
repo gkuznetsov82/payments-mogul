@@ -1,6 +1,6 @@
 # Money Storage Handoff
 
-**Status:** Third fix pass implemented and not accepted. The first implementation is on `main` at `7091103`. The delivery review of 2026-12-28 did not accept it. The fix pass is on `main` at `1c46a11`, with the cycle-test note at `e452669`. The delivery review of 2026-12-29 did not accept that pass. The second fix pass is on `main` at `e13af62`, merged as `caecb86`. The delivery review of that pass did not accept it. The third fix pass, decisions 95–104, is on `main` at `2d9ea58`. The delivery review of 2026-12-30 did not accept it. ADR-0008 decisions 1–11 and 13–106 are accepted or derived. Decision 12 was withdrawn. Decision 105 is the open fix: the Pop sizes its `Withdraw` request to leave room for fees. Decision 106 records readings that already match the code. ADR-0008 open questions 8 and 9 await the owner. The owner deferred the TUI-suite failures of criterion 12.
+**Status:** Third fix pass implemented and not accepted. The first implementation is on `main` at `7091103`. The delivery review of 2026-12-28 did not accept it. The fix pass is on `main` at `1c46a11`, with the cycle-test note at `e452669`. The delivery review of 2026-12-29 did not accept that pass. The second fix pass is on `main` at `e13af62`, merged as `caecb86`. The delivery review of that pass did not accept it. The third fix pass, decisions 95–104, is on `main` at `2d9ea58`. The delivery review of 2026-12-30 did not accept it. ADR-0008 decisions 1–11 and 13–108 are accepted or derived. Decision 12 was withdrawn. Decision 105 is the open fix: the Pop sizes its `Withdraw` request to leave room for fees. Decision 106 records readings that already match the code. Decisions 107 and 108 leave the short clearing transfer and a later `Withdraw` arrival at the instrument as they are. The owner deferred the TUI-suite failures of criterion 12.
 **Binding level:** Process-binding handoff; behavior is governed by ADR-0008 and chapters `11`, `20`, `31`, `32`, `33`, `40`, `41`, `50`, `52`, `60` and `74`.
 
 ## Problem
@@ -65,7 +65,8 @@ Do not keep the Pop vault or issuer vault payments behind a switch.
 - Tick lifecycle, agent method order, determinism. No new pseudo-random draw.
 - Calendar runtime remains deferred.
 - Path sinks and the stand-in rail keep cash vaults.
-- The behavior behind ADR-0008 open questions 8 and 9, until the owner rules: the asset transfer of a clearing that the balance-container row cannot cover, and the balance rule applied to an asynchronous leg of a `Withdraw` that arrives back at the instrument.
+- The asset transfer of a clearing that the balance-container row cannot cover. It fails whole and is not retried (ADR-0008 decision 107). Rebalancing that container from own funds is a later handoff.
+- The balance rule applied to a `Withdraw`-rooted intent that arrives at the instrument again (ADR-0008 decision 108).
 
 ## Acceptance criteria
 
@@ -127,7 +128,7 @@ Implement the delivery-review fix in `docs/spec/92-money-storage-handoff.md`. Re
 
 Decisions 83–104 are implemented in `2d9ea58`. Apply ADR-0008 decision 105, criterion 37. Before a Pop sends a `Withdraw`, it asks the issuer's vendor for a read-only quote of the fees that acceptance would take from the same `customer_funds` row. Count and price those fees exactly as the acceptance check of decision 97 does, reading the synchronous route as if every gate were open. When the usual request plus those fees exceeds available balance, the Pop requests the largest smaller amount, in whole units of `amount_scale_dp`, that fits. Keep the count unchanged. Emit no `Withdraw` when no positive amount fits. The Pop chooses the amount; the pipeline only prices the quote. The instrument still accepts or rejects a request whole. Add no config key.
 
-Decision 106 records readings that already match the code. Change no behavior for it. Leave the behavior behind ADR-0008 open questions 8 and 9 as it is: the asset transfer of a clearing that the balance-container row cannot cover, and an asynchronous leg of a `Withdraw` that arrives back at the instrument.
+Decision 106 records readings that already match the code. Change no behavior for it. Leave decisions 107 and 108 as they are: a clearing whose balance-container row cannot cover the cleared amount still fails that transfer whole and does not retry it, and a `Withdraw`-rooted intent that arrives at the instrument again is still judged by the `Withdraw` balance rule. Do not add a rebalance from own funds.
 
 Do not treat the TUI-suite failures as part of this pass. Leave income, fee prices, and load targets unchanged.
 
