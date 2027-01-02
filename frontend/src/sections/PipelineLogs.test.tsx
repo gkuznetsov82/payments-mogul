@@ -1,8 +1,11 @@
 // Handoff 93 criteria 8, 13 and 14 for the Pipeline and Logs sections
 // (spec 60 View B, §Web client "Windowed event names", §Selected-row detail),
 // and handoff 94 criteria 3, 6 and 10 (spec 60 §Web client filters and World
-// layout: Pipeline, Logs; §In-app links, Detail panes).
-// Ids are fixture data of an invented world.
+// layout: Pipeline, Logs; §In-app links, Detail panes), and handoff 103
+// criterion 8 (spec 60 §Open in Flows: Pipeline, the product of the selected
+// intent; detail panes, beside a party id or a product id).
+// Ids are fixture data of an invented world; the default world is the one
+// captured from the engine (src/test/default-world.json).
 
 import { render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
@@ -12,9 +15,10 @@ import { SessionContext } from '../session/context'
 import type { Session } from '../session/session'
 import { filterKey } from '../filters'
 import { SCOPE_ALL } from '../scope'
+import { defaultWorld } from '../test/defaultWorld'
 import { MockEventSource, connect, createServer, makeSnapshot, rec, settle } from '../test/harness'
 import type { MockServer } from '../test/harness'
-import type { Envelope, HistoryRecord, Payload } from '../types'
+import type { Envelope, FlowNodeRef, HistoryRecord, Payload } from '../types'
 import { Logs } from './Logs'
 import { Pipeline } from './Pipeline'
 
@@ -39,6 +43,14 @@ const rowWith = (list: HTMLElement, fragment: string) => {
 }
 const pane = () => screen.getByTestId('detail-pane')
 const paneLines = () => (pane().textContent ?? '').split('\n')
+/** The id links of the pane, in order. `Open in Flows`, the second action
+ *  beside a party, product or holder id (handoff 103), is not one of them. */
+const paneIdLinks = () =>
+  within(pane())
+    .queryAllByRole('button')
+    .filter((el) => !el.hasAttribute('data-flow-link'))
+/** What follows a linked party or product id on its line of the pane. */
+const FLOWS = ' · Open in Flows'
 
 const ORIGINAL_INTENT: Payload = {
   tick_id: 5,
@@ -284,14 +296,14 @@ describe('Pipeline (criteria 8, 14)', () => {
     await user.click(rowWith(pipelineList(), 'id=fee_scheme'))
     expect(paneLines()).toEqual([
       'fee_accrual_event',
-      '  beneficiary_product_id: p_scheme',
+      `  beneficiary_product_id: p_scheme${FLOWS}`,
       '  beneficiary_role: scheme',
       '  fee_amount: {"amount": "12.66", "currency": "USD"}',
       '  fee_id: fee_scheme',
       '  fixed_component: {"amount": "0.31", "currency": "USD"}',
       '  percent_component: {"amount": "12.35", "currency": "USD"}',
       '  pipeline_profile_id: channel_profile',
-      '  product_id: p_scheme',
+      `  product_id: p_scheme${FLOWS}`,
       '  settlement_due_date: 2030-03-09',
       '  status: accrued',
       '  tick_id: 5',
@@ -304,8 +316,8 @@ describe('Pipeline (criteria 8, 14)', () => {
     expect(paneLines()).toEqual([
       'settlement_demand_event',
       '  amount: {"amount": "1234.50", "currency": "USD"}',
-      '  creditor_agent_id: v_scheme',
-      '  debtor_agent_id: v_issuer',
+      `  creditor_agent_id: v_scheme${FLOWS}`,
+      `  debtor_agent_id: v_issuer${FLOWS}`,
       '  settlement_demand_id: sd_clearing',
       '  tick_id: 5',
     ])
@@ -1317,23 +1329,24 @@ describe('detail-pane links of the windowed lists (handoff 94 criterion 10)', ()
 
   it('Pipeline: the pane links its party, product and invoice ids, and only those', async () => {
     const { session } = await pipelineLine('id=inv_fee_1')
-    expect(within(pane()).getAllByRole('button').map((link) => link.textContent)).toEqual([
+    expect(paneIdLinks().map((link) => link.textContent)).toEqual([
       'v_scheme', // creditor_agent_id
       'v_issuer', // debtor_agent_id
       'inv_fee_1', // invoice_id
       'p_scheme', // product_id
     ])
-    // The pane reads as it did: one field per line, the id as its text.
+    // One field per line, the id as its text; a party or product id is
+    // followed by `Open in Flows`, an invoice id is not (handoff 103).
     expect(paneLines()).toEqual([
       'invoice_transaction_event',
       '  amount: {"amount": "42.10", "currency": "USD"}',
-      '  creditor_agent_id: v_scheme',
-      '  debtor_agent_id: v_issuer',
+      `  creditor_agent_id: v_scheme${FLOWS}`,
+      `  debtor_agent_id: v_issuer${FLOWS}`,
       '  fee_id: fee_scheme',
       '  invoice_category: fee',
       '  invoice_id: inv_fee_1',
       '  payable: true',
-      '  product_id: p_scheme',
+      `  product_id: p_scheme${FLOWS}`,
       '  status: invoiced',
       '  tick_id: 6',
     ])
@@ -1415,14 +1428,14 @@ describe('detail-pane links of the windowed lists (handoff 94 criterion 10)', ()
     await waitFor(() => expect(within(list).getAllByRole('option')).toHaveLength(2))
 
     await user.click(rowWith(list, 'id=post-1'))
-    expect(within(pane()).getAllByRole('button').map((link) => link.textContent)).toEqual(['p_card'])
+    expect(paneIdLinks().map((link) => link.textContent)).toEqual(['p_card'])
     await user.click(paneLink('p_card'))
     await waitFor(() => expect(selectedSection()).toEqual(['1 World']))
     expect(ui(session).scope).toMatchObject({ worldAgent: 'v_issuer', worldProduct: 'p_card' })
 
     await user.keyboard('3')
     await user.click(rowWith(await screen.findByRole('listbox', { name: 'Books movements' }), 'inv=inv_fee_1'))
-    expect(within(pane()).getAllByRole('button').map((link) => link.textContent)).toEqual(['v_scheme', 'v_issuer', 'inv_fee_1'])
+    expect(paneIdLinks().map((link) => link.textContent)).toEqual(['v_scheme', 'v_issuer', 'inv_fee_1'])
     await user.click(paneLink('v_scheme'))
     await waitFor(() => expect(selectedSection()).toEqual(['1 World']))
     expect(ui(session)).toMatchObject({ subtab: { world: 'agents' }, scope: { worldAgent: 'v_scheme' } })
@@ -1443,9 +1456,7 @@ describe('detail-pane links of the windowed lists (handoff 94 criterion 10)', ()
     await user.keyboard('{Shift>}{ArrowRight}{/Shift}')
     const list = await screen.findByRole('listbox', { name: 'Accounts movements' })
     await user.click(await waitFor(() => rowWith(list, 'id=xfer-1')))
-    const kinds = within(pane())
-      .getAllByRole('button')
-      .map((link) => `${link.getAttribute('data-link-kind')}:${link.textContent}`)
+    const kinds = paneIdLinks().map((link) => `${link.getAttribute('data-link-kind')}:${link.textContent}`)
     expect(kinds).toEqual([
       'party:MAL_X', // destination_agent_id
       'any:p_card', // destination_holder_id
@@ -1539,6 +1550,362 @@ describe('detail-pane links of the windowed lists (handoff 94 criterion 10)', ()
     await user.click(rowWith(list, 'msg/warning insufficient_funds'))
     expect(paneLines()).toContain('  invoice_id: inv_fee_1')
     expect(within(pane()).queryAllByRole('button')).toHaveLength(0)
+    session.stop()
+  })
+})
+
+// ---- Open in Flows (handoff 103 criterion 8; spec 60 §Open in Flows):
+// Pipeline offers the action for the product of the selected line, above the
+// detail pane; the pane offers it beside each party and product id.
+
+describe('Pipeline: Open in Flows (handoff 103 criterion 8)', () => {
+  beforeEach(() => MockEventSource.reset())
+
+  /**
+   * What the session held each time it arrived on Flows. The canvas answers
+   * a pending fit once it has measured itself, so `fitPending` is read when
+   * the session announces the move, before the section renders.
+   */
+  function watchFlows(session: Session) {
+    const arrivals: { focus: FlowNodeRef | null; fitPending: boolean }[] = []
+    let was = session.getState().ui.section
+    session.subscribe(() => {
+      const state = session.getState()
+      if (state.ui.section === 'flows' && was !== 'flows') arrivals.push({ focus: state.flows.focus, fitPending: state.flows.fitPending })
+      was = state.ui.section
+    })
+    return arrivals
+  }
+
+  function expectOnFlows(session: Session, arrivals: ReturnType<typeof watchFlows>, node: FlowNodeRef) {
+    expect(arrivals).toEqual([{ focus: node, fitPending: true }])
+    expect(session.getState().ui.section).toBe('flows')
+    expect(session.getState().flows.focus).toEqual(node)
+    expect(screen.getByRole('tab', { name: /Flows$/ })).toHaveAttribute('aria-selected', 'true')
+    expect(session.getState().linkNotice).toBeNull()
+    expect(screen.queryByTestId('link-notice')).not.toBeInTheDocument()
+  }
+
+  /** The group above the detail pane that names the product of the selected line. */
+  const selectedLine = () => screen.getByRole('group', { name: 'Pipeline selected line' })
+  const selectedNote = () => screen.getByTestId('flow-product-pipeline')
+  /** Its one button: `Open in Flows` for that product. */
+  const lineAction = () => within(selectedLine()).getByRole('button')
+
+  async function shell(server: MockServer = createServer(), events: [string, Payload][] = PIPELINE_WORLD) {
+    const { session, es } = await connect(server)
+    render(<App session={session} />)
+    const user = userEvent.setup()
+    emitAll(es, events, 100)
+    await user.keyboard('2')
+    await waitFor(() => expect(texts(pipelineList())).toHaveLength(events.length))
+    return { server, session, es, user }
+  }
+
+  it('offers the product of the selected line above the detail pane, and is blocked while there is none', async () => {
+    const { session, user } = await shell()
+    // No line selected: the action is there, blocked, and says why.
+    expect(selectedNote()).toHaveTextContent(/^No line selected\.$/)
+    expect(lineAction()).toHaveTextContent(/^Open in Flows$/)
+    expect(lineAction()).toHaveAccessibleName('Open in Flows')
+    expect(lineAction()).toHaveAttribute('aria-disabled', 'true')
+    expect(lineAction()).not.toBeDisabled()
+    expect(lineAction()).toHaveAccessibleDescription('No line selected.')
+    // Between the list and the pane, in the page and for Tab.
+    const order = (a: Element, b: Element) => Boolean(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING)
+    expect(order(pipelineList(), selectedLine())).toBe(true)
+    expect(order(selectedLine(), pane())).toBe(true)
+    expect(pane().contains(selectedLine())).toBe(false)
+
+    // An intent: the product the line names.
+    await user.click(rowWith(pipelineList(), 'intent[original]'))
+    expect(selectedNote()).toHaveTextContent(/^Product of the selected line: p_scheme$/)
+    expect(lineAction()).toHaveAccessibleName('Open in Flows: p_scheme')
+    expect(lineAction()).not.toHaveAttribute('aria-disabled')
+    expect(lineAction()).not.toHaveAttribute('aria-describedby')
+
+    // Another line: the action follows the selection. It is the same button.
+    const action = lineAction()
+    await user.click(rowWith(pipelineList(), 'intent[routed/rejected]'))
+    expect(selectedNote()).toHaveTextContent(/^Product of the selected line: p_card$/)
+    expect(lineAction()).toBe(action)
+    expect(action).toHaveAccessibleName('Open in Flows: p_card')
+
+    // A line that names no product: blocked again, with the reason.
+    await user.click(rowWith(pipelineList(), 'demand T'))
+    expect(selectedNote()).toHaveTextContent(/^The selected line names no product\.$/)
+    expect(lineAction()).toBe(action)
+    expect(action).toHaveAttribute('aria-disabled', 'true')
+    expect(action).toHaveAccessibleDescription('The selected line names no product.')
+    session.stop()
+  })
+
+  it.each(['click', 'keyboard'] as const)('opens Flows on the product of the selected intent (%s)', async (how) => {
+    const { server, session, user } = await shell()
+    session.setFilter('pipeline', 'kind', 'transaction_intent_event')
+    await settle()
+    await user.click(rowWith(pipelineList(), 'intent[routed/rejected]'))
+    const ui = session.getState().ui
+    const arrivals = watchFlows(session)
+    if (how === 'click') await user.click(lineAction())
+    else {
+      // The click left focus on the list: the next stop is the action.
+      expect(pipelineList()).toHaveFocus()
+      await user.tab()
+      expect(lineAction()).toHaveFocus()
+      await user.keyboard('{Enter}')
+    }
+    await settle()
+    expectOnFlows(session, arrivals, { kind: 'product', id: 'p_card' })
+    // The Pipeline filters and the selected line are kept for the way back.
+    expect(session.getState().ui.scope).toEqual(ui.scope)
+    expect(session.getState().ui.selected).toEqual(ui.selected)
+    expect(server.calls.filter((c) => c.method !== 'GET')).toHaveLength(0)
+    await user.keyboard('2')
+    expect(selectedNote()).toHaveTextContent(/^Product of the selected line: p_card$/)
+    expect(paneLines()).toContain('  intent_id: to_processor')
+    session.stop()
+  })
+
+  it('does nothing while blocked, by click and by Enter, and keeps focus', async () => {
+    const { session, user } = await shell()
+    const before = session.getState().ui
+    const arrivals = watchFlows(session)
+    await user.click(lineAction())
+    expect(lineAction()).toHaveFocus()
+    await user.keyboard('{Enter}')
+    await user.keyboard(' ')
+    await user.click(rowWith(pipelineList(), 'demand T'))
+    lineAction().focus()
+    await user.keyboard('{Enter}')
+    expect(arrivals).toEqual([])
+    expect(session.getState().ui.section).toBe('pipeline')
+    expect(session.getState().ui.scope).toEqual(before.scope)
+    expect(session.getState().linkNotice).toBeNull()
+    expect(session.getState().flows.focus).toBeNull()
+    session.stop()
+  })
+
+  it('keeps the action, and the focus on it, when the selected line leaves the list', async () => {
+    const { session, user } = await shell()
+    await user.click(rowWith(pipelineList(), 'intent[original]'))
+    const action = lineAction()
+    action.focus()
+    // A filter hides the selected line: it shows as no selection.
+    session.setFilter('pipeline', 'kind', 'fee_accrual_event')
+    await waitFor(() => expect(selectedNote()).toHaveTextContent(/^No line selected\.$/))
+    expect(lineAction()).toBe(action)
+    expect(action).toHaveFocus()
+    expect(action).toHaveAttribute('aria-disabled', 'true')
+    // The stored selection returns with the line.
+    session.setFilter('pipeline', 'kind', SCOPE_ALL)
+    await waitFor(() => expect(selectedNote()).toHaveTextContent(/^Product of the selected line: p_scheme$/))
+    expect(action).toHaveFocus()
+    expect(action).not.toHaveAttribute('aria-disabled')
+    session.stop()
+  })
+
+  it('a product the snapshot does not carry leaves the operator on Pipeline and says so', async () => {
+    const { session, user } = await shell(createServer(), [
+      ['transaction_intent_event', { ...P_ORIGINAL, product_id: 'p_gone' }],
+    ])
+    await user.click(rowWith(pipelineList(), 'intent[original]'))
+    const before = session.getState().ui
+    const arrivals = watchFlows(session)
+    await user.click(lineAction())
+    expect(arrivals).toEqual([])
+    expect(session.getState().ui).toEqual(before)
+    expect(session.getState().flows.focus).toBeNull()
+    const notice = await screen.findByRole('status', { name: 'Link notice' })
+    expect(within(notice).getByTestId('link-notice')).toHaveTextContent(/^p_gone is not in the snapshot: no product has that id\.$/)
+    expect(selectedNote()).toHaveTextContent(/^Product of the selected line: p_gone$/)
+    expect(paneLines()[0]).toBe('transaction_intent_event')
+    // By keyboard the same.
+    lineAction().focus()
+    await user.keyboard('{Enter}')
+    expect(session.getState().ui).toEqual(before)
+    session.stop()
+  })
+
+  it('a line kept on a Pop id opens the Pop, and one kept on the MAL id opens MAL', async () => {
+    const { session, user } = await shell(createServer(), [
+      ['invoice_transaction_event', { ...P_INVOICE_SD, product_id: 'MAL_X', invoice_id: 'inv_mal_1' }],
+      ['transaction_intent_event', { ...P_ORIGINAL, product_id: 'pop_a' }],
+    ])
+    await user.click(rowWith(pipelineList(), 'id=inv_mal_1'))
+    const arrivals = watchFlows(session)
+    await user.click(lineAction())
+    expectOnFlows(session, arrivals, { kind: 'mal', id: 'MAL_X' })
+    await user.keyboard('2')
+    await user.click(rowWith(pipelineList(), 'intent[original]'))
+    arrivals.length = 0
+    await user.click(lineAction())
+    expectOnFlows(session, arrivals, { kind: 'pop', id: 'pop_a' })
+    session.stop()
+  })
+
+  it('on the default world the product of a held intent opens as the focus', async () => {
+    const world = defaultWorld()
+    const server = createServer({ snapshot: world.snapshot, records: world.events })
+    const { session } = await connect(server)
+    render(<App session={session} />)
+    const user = userEvent.setup()
+    await user.keyboard('2')
+    // The window was filled from history: the intents of the captured tick.
+    const held = session.getState().logs.pipeline
+    const intents = held.filter((line) => line.event === 'transaction_intent_event')
+    expect(intents.length).toBeGreaterThan(5)
+    const products = Object.values(world.snapshot.vendors ?? {}).flatMap((vendor) => Object.keys(vendor.products ?? {}))
+    // One intent of each product the tick's intents name.
+    const byProduct = new Map<string, number>()
+    for (const line of intents) {
+      const product = String(line.data?.product_id)
+      if (!byProduct.has(product)) byProduct.set(product, line.id)
+    }
+    expect(byProduct.size).toBeGreaterThan(2)
+    for (const [product, id] of byProduct) {
+      expect(products).toContain(product)
+      session.select('pipeline', id)
+      await waitFor(() => expect(selectedNote()).toHaveTextContent(`Product of the selected line: ${product}`))
+      const arrivals = watchFlows(session)
+      await user.click(lineAction())
+      expectOnFlows(session, arrivals, { kind: 'product', id: product })
+      await user.keyboard('2')
+    }
+    session.stop()
+  })
+
+  it('is offered on Pipeline only: the other windowed lists have no selected-line action', async () => {
+    const { session, es, user } = await shell()
+    emitAll(
+      es,
+      [
+        ['posting_entry_event', { tick_id: 5, posting_id: 'post-1', product_id: 'p_card' }],
+        ['value_transfer_event', { tick_id: 5, transfer_id: 'xfer-1', product_id: 'p_card' }],
+        ['action_outcome', { tick_id: 5, action_type: 'Transact', pop_id: 'pop_a', vendor_id: 'v_scheme', product_id: 'p_scheme' }],
+      ],
+      200,
+    )
+    await user.keyboard('3')
+    await user.keyboard('{Shift>}{ArrowRight}{/Shift}')
+    await user.click(await waitFor(() => rowWith(screen.getByRole('listbox', { name: 'Books movements' }), 'id=post-1')))
+    expect(screen.queryByRole('group', { name: /selected line$/ })).toBeNull()
+    await user.keyboard('4')
+    await user.keyboard('{Shift>}{ArrowRight}{/Shift}')
+    await user.click(await waitFor(() => rowWith(screen.getByRole('listbox', { name: 'Accounts movements' }), 'id=xfer-1')))
+    expect(screen.queryByRole('group', { name: /selected line$/ })).toBeNull()
+    await user.keyboard('7')
+    const list = await screen.findByRole('listbox', { name: 'Log lines' })
+    await user.click(within(list).getAllByRole('option')[0])
+    expect(screen.queryByRole('group', { name: /selected line$/ })).toBeNull()
+    // Logs links nothing, so its pane offers no action either.
+    expect(document.querySelector('[data-flow-link]')).toBeNull()
+    session.stop()
+  })
+
+  // ---- the detail pane
+
+  const paneAction = (field: string) => {
+    const action = [...pane().querySelectorAll<HTMLElement>('button[data-flow-link]')].find((el) =>
+      (el.closest('[data-flow-action]')!.parentElement!.textContent ?? '').startsWith(`\n  ${field}: `),
+    )
+    if (!action) throw new Error(`no Open in Flows beside ${field}`)
+    return action
+  }
+
+  it('the pane offers the action beside each party and product id, after the World link, and none beside an invoice id', async () => {
+    const { session, user } = await shell()
+    await user.click(rowWith(pipelineList(), 'intent[original]'))
+    const fields = [...pane().querySelectorAll<HTMLElement>('[data-flow-action]')].map(
+      (el) => /^\n {2}([a-z_]+): /.exec(el.parentElement!.textContent ?? '')?.[1],
+    )
+    expect(fields).toEqual(['instrument_product_id', 'instrument_vendor_id', 'pop_id', 'product_id'])
+    for (const action of pane().querySelectorAll<HTMLElement>('[data-flow-action]')) {
+      // The World link, then the action, on the line of the field.
+      const idLink = action.previousElementSibling
+      expect(idLink).toHaveAttribute('data-link-kind')
+      expect(idLink?.tagName).toBe('BUTTON')
+      expect(within(action).getByRole('button')).toHaveTextContent(/^Open in Flows$/)
+    }
+    await user.click(rowWith(pipelineList(), 'id=inv_fee_1'))
+    expect(paneLines()).toContain('  invoice_id: inv_fee_1')
+    expect(paneAction('creditor_agent_id')).toHaveAccessibleName('Open in Flows: v_scheme')
+    session.stop()
+  })
+
+  const paneOpens: [field: string, fragment: string, node: FlowNodeRef][] = [
+    ['product_id', 'intent[original]', { kind: 'product', id: 'p_scheme' }],
+    ['instrument_product_id', 'intent[original]', { kind: 'product', id: 'p_card' }],
+    ['instrument_vendor_id', 'intent[original]', { kind: 'vendor', id: 'v_issuer' }],
+    ['pop_id', 'intent[original]', { kind: 'pop', id: 'pop_a' }],
+    ['debtor_agent_id', 'id=inv_sd_1', { kind: 'pop', id: 'pop_a' }],
+    ['creditor_agent_id', 'id=inv_fee_1', { kind: 'vendor', id: 'v_scheme' }],
+  ]
+  const paneCases = paneOpens.flatMap((open) => (['click', 'keyboard'] as const).map((how) => [...open, how] as const))
+
+  it.each(paneCases)('the action beside %s of the pane (%s) opens Flows on that node (%s)', async (field, fragment, node, how) => {
+    const { session, user } = await shell()
+    await user.click(rowWith(pipelineList(), fragment))
+    const ui = session.getState().ui
+    const arrivals = watchFlows(session)
+    const action = paneAction(field)
+    if (how === 'click') await user.click(action)
+    else {
+      // The action is the tab stop after its id link; Enter activates it.
+      ;(action.closest('[data-flow-action]')!.previousElementSibling as HTMLElement).focus()
+      await user.tab()
+      expect(action).toHaveFocus()
+      await user.keyboard('{Enter}')
+    }
+    await settle()
+    expectOnFlows(session, arrivals, node)
+    expect(session.getState().ui.scope).toEqual(ui.scope)
+    expect(session.getState().ui.selected).toEqual(ui.selected)
+    session.stop()
+  })
+
+  it('an id of the pane the snapshot does not carry stays on Pipeline and says which kind of id it was', async () => {
+    const { session, user } = await shell(createServer(), [
+      ['fee_accrual_event', { tick_id: 5, fee_id: 'fee_x', product_id: 'p_gone', beneficiary_agent_id: 'v_gone', payer_agent_id: 'v_issuer' }],
+    ])
+    await user.click(rowWith(pipelineList(), 'id=fee_x'))
+    const before = session.getState().ui
+    const arrivals = watchFlows(session)
+    const said: [string, RegExp][] = [
+      ['beneficiary_agent_id', /^v_gone is not in the snapshot: no party has that id\.$/],
+      ['product_id', /^p_gone is not in the snapshot: no product has that id\.$/],
+    ]
+    for (const [field, text] of said) {
+      await user.click(paneAction(field))
+      const notice = await screen.findByRole('status', { name: 'Link notice' })
+      await waitFor(() => expect(within(notice).getByTestId('link-notice')).toHaveTextContent(text))
+      expect(session.getState().ui).toEqual(before)
+      expect(paneLines()[0]).toBe('fee_accrual_event')
+    }
+    expect(arrivals).toEqual([])
+    // The reason is in the Logs list too, as for every link that leads nowhere.
+    expect(session.getState().logs.logs.some((line) => line.event === null && line.text.includes('p_gone'))).toBe(true)
+
+    // An action that resolves clears the notice and opens Flows.
+    await user.click(paneAction('payer_agent_id'))
+    expectOnFlows(session, arrivals, { kind: 'vendor', id: 'v_issuer' })
+    session.stop()
+  })
+
+  it('the World link beside the action is as before', async () => {
+    const { session, user } = await shell()
+    await user.click(rowWith(pipelineList(), 'intent[original]'))
+    const arrivals = watchFlows(session)
+    const idLink = paneAction('instrument_product_id').closest('[data-flow-action]')!.previousElementSibling as HTMLElement
+    expect(idLink).toHaveTextContent(/^p_card$/)
+    await user.click(idLink)
+    expect(session.getState().ui).toMatchObject({
+      section: 'world',
+      subtab: { world: 'agents' },
+      scope: { worldAgent: 'v_issuer', worldProduct: 'p_card' },
+    })
+    expect(arrivals).toEqual([])
+    expect(session.getState().flows.focus).toBeNull()
     session.stop()
   })
 })

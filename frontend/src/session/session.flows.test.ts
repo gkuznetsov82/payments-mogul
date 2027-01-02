@@ -4,6 +4,12 @@
 // opens the list that holds its events; and `flowsHeldFrom` says from which
 // tick on the events of a tick are held in full. The ids below are fixture
 // data of an invented world.
+//
+// Handoff 103 keeps every rule here (criterion 9). The Flows state gained the
+// gaps, the Motion choice, the dropped positions and the view; they are
+// tested in `session.flows.navigation.test.ts`. Here a whole-state
+// comparison names them through `flowsState`. The layer ids `money` and
+// `settlement` are the ones the operator reads as Transfers and Payments.
 
 import { beforeEach, describe, expect, it } from 'vitest'
 import { FILTER_VIEWS, filterKeys } from '../filters'
@@ -33,6 +39,23 @@ const notices = (session: Session): string[] =>
     .map((e) => e.text)
 
 const DEFAULT_LAYERS = { money: true, settlement: true, population: false, messages: false }
+
+/** The Flows state of a session nobody has touched, with the given parts
+ *  replaced: no stored focus, one hop, the default layers, the default gaps,
+ *  Motion on, nothing dropped, the view not yet fitted. */
+function flowsState(parts: Partial<FlowsUi> = {}): FlowsUi {
+  return {
+    focus: null,
+    hops: 1,
+    layers: DEFAULT_LAYERS,
+    gaps: { node: 48, layer: 160 },
+    motion: true,
+    dragged: {},
+    view: { x: 0, y: 0, zoom: 1 },
+    fitPending: true,
+    ...parts,
+  }
+}
 
 /** One node of each kind of the invented world. */
 const VENDOR: FlowNodeRef = { kind: 'vendor', id: 'v_scheme' }
@@ -107,15 +130,15 @@ beforeEach(() => MockEventSource.reset())
 // ---------------------------------------------------------------- defaults
 
 describe('Flows state: defaults (ADR-0011 decisions 4 and 8)', () => {
-  it('starts on the first vendor (no stored focus), one hop, Money and Settlement on', async () => {
+  it('starts on the first vendor (no stored focus), one hop, Transfers and Payments on', async () => {
     const server = world()
     const idle = newSession(server)
-    expect(idle.getState().flows).toEqual({ focus: null, hops: 1, layers: DEFAULT_LAYERS })
+    expect(idle.getState().flows).toEqual(flowsState())
     expect(idle.getState().flowsHeldFrom).toBeNull()
 
     const { session } = await connect(server)
     const flows = session.getState().flows
-    expect(flows).toEqual({ focus: null, hops: 1, layers: DEFAULT_LAYERS })
+    expect(flows).toEqual(flowsState())
     expect(flows.layers.money).toBe(true)
     expect(flows.layers.settlement).toBe(true)
     expect(flows.layers.population).toBe(false)
@@ -456,7 +479,7 @@ describe('setFlowLayer (spec 60 §Layers)', () => {
     session.setFlowLayer('messages', true)
     session.setFlowHops(4)
     session.setFlowFocus(POP)
-    expect(before).toEqual({ focus: null, hops: 1, layers: DEFAULT_LAYERS })
+    expect(before).toEqual(flowsState())
     session.stop()
   })
 })
@@ -473,11 +496,9 @@ describe('a world reload keeps the focus and the hop count (spec 60 §Focus and 
     session.setFlowFocus(node)
     session.setFlowHops(4)
     for (const layer of ['money', 'settlement', 'population', 'messages'] as const) session.setFlowLayer(layer, !DEFAULT_LAYERS[layer])
-    expect(session.getState().flows).toEqual({
-      focus: node,
-      hops: 4,
-      layers: { money: false, settlement: false, population: true, messages: true },
-    })
+    expect(session.getState().flows).toEqual(
+      flowsState({ focus: node, hops: 4, layers: { money: false, settlement: false, population: true, messages: true } }),
+    )
     return { server, session, es }
   }
 
@@ -487,7 +508,7 @@ describe('a world reload keeps the focus and the hop count (spec 60 §Focus and 
   function expectFlows(session: Session, focus: FlowNodeRef | null, resets = 1): FlowsUi {
     const st = session.getState()
     expect(st.resetCount).toBe(resets)
-    expect(st.flows).toEqual({ focus, hops: 4, layers: DEFAULT_LAYERS })
+    expect(st.flows).toEqual(flowsState({ focus, hops: 4 }))
     // The primary section stays where the operator left it.
     expect(st.ui.section).toBe('flows')
     return st.flows
@@ -675,7 +696,7 @@ describe('the section (handoff 95 criterion 1; spec 60 §Focus and hops)', () =>
     session.setSection('flows')
     expect(session.getState().ui.section).toBe('flows')
     expect(session.getState().flows).toBe(flows)
-    expect(flows).toEqual({ focus: POP, hops: 6, layers: { money: true, settlement: false, population: true, messages: false } })
+    expect(flows).toEqual(flowsState({ focus: POP, hops: 6, layers: { money: true, settlement: false, population: true, messages: false } }))
     expect(server.calls).toHaveLength(calls)
     session.stop()
   })

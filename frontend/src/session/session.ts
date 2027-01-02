@@ -15,6 +15,10 @@
 //     lowest tick whose events are held in full (handoff 95; spec 60
 //     §Neighborhood flows). Flow figures are not held here: the section sums
 //     the held lines of the snapshot's tick when it draws;
+//   - how the Flows diagram is drawn (handoff 103; spec 60 §Flows navigation,
+//     layout and layer names): the gaps, the Motion choice, where the
+//     operator dropped a node, pan and zoom, and whether the view is still
+//     to be fitted; and `Open in Flows`, the link that sets the focus;
 //   - the commands, which only call the existing HTTP endpoints.
 //
 // It holds no vendor, product or Pop id: every id comes from the snapshot or
@@ -22,7 +26,19 @@
 
 import { filterKey, filterKeys } from '../filters'
 import type { FilterView } from '../filters'
-import { HOPS_DEFAULT, clampHops, defaultLayers, focusInSnapshot } from '../flows'
+import {
+  HOPS_DEFAULT,
+  buildGraph,
+  clampGap,
+  clampHops,
+  clampZoom,
+  defaultGaps,
+  defaultLayers,
+  defaultView,
+  focusInSnapshot,
+  neighborhood,
+  resolveFocus,
+} from '../flows'
 import { LOG_TITLES, SECTION_EVENTS, fmtMs, formatEventLine } from '../format'
 import { partyKind, productVendor } from '../scope'
 import type {
@@ -31,6 +47,8 @@ import type {
   Envelope,
   FlowLayer,
   FlowNodeRef,
+  FlowPoint,
+  FlowView,
   FocusTarget,
   HistoryRecord,
   InvoiceHistory,
@@ -154,6 +172,9 @@ export function initialUi(section: SectionId = 'world'): UiState {
   }
 }
 
+/** The shown set of a diagram with no node. */
+const NO_NODES: ReadonlySet<string> = new Set()
+
 function initialState(): SessionState {
   return {
     conn: 'idle',
@@ -182,7 +203,16 @@ function initialState(): SessionState {
     messages: [],
     closed: freshClosed(),
     linkNotice: null,
-    flows: { focus: null, hops: HOPS_DEFAULT, layers: defaultLayers() },
+    flows: {
+      focus: null,
+      hops: HOPS_DEFAULT,
+      layers: defaultLayers(),
+      gaps: defaultGaps(),
+      motion: !prefersReducedMotion(),
+      dragged: {},
+      view: defaultView(),
+      fitPending: true,
+    },
     flowsHeldFrom: null,
     ui: initialUi(),
     resetCount: 0,
@@ -334,6 +364,19 @@ export function olderState(st: SessionState, log: LogId): { enabled: boolean; no
   return { enabled: true, note: `Older fetches ticks ${Math.max(0, oldest - st.historyTicks)}–${oldest - 1}${held}` }
 }
 
+/** Whether the browser asks for reduced motion: the Motion toggle of Flows
+ *  then starts off (spec 60 §Motion). False where it cannot be asked. It is
+ *  read once, when a session is made: the toggle is the operator's after. */
+export function prefersReducedMotion(): boolean {
+  try {
+    return typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(prefers-reduced-motion: reduce)').matches === true
+      : false
+  } catch {
+    return false
+  }
+}
+
 /**
  * Commands are sent only while the stream is live (spec 60 §Web client,
  * Shell; spec 12 §Web client): run-strip commands, gate commands, obligation
@@ -447,6 +490,8 @@ export class Session {
    * true of the events applied so far.
    */
   private frameAhead = false
+  /** The last answer of `flowShown`, and what it was the answer for. */
+  private flowShownHeld: { snapshot: Snapshot; kind: FlowNodeRef['kind']; id: string; hops: number; shown: ReadonlySet<string> } | null = null
   /** Rises with each Live, so an Older answer that arrives after it is not placed. */
   private liveCount: Record<LogId, number> = { pipeline: 0, books: 0, accounts: 0, logs: 0 }
 
@@ -634,7 +679,9 @@ export class Session {
     // Spec 60 §Neighborhood flows: a world reload keeps the focus and the hop
     // count (the focus is checked against the new snapshot when it arrives).
     // The layer toggles return to their defaults like every other selector.
-    this.s.flows = { ...this.s.flows, layers: defaultLayers() }
+    // Handoff 103: the gaps and the Motion choice are kept, the dragged
+    // positions are cleared, and pan and zoom return to `Fit`.
+    this.s.flows = { ...this.s.flows, layers: defaultLayers(), dragged: {}, fitPending: true }
     this.s.flowsHeldFrom = null
     this.frameAhead = false
     this.s.snapshot = null
@@ -694,7 +741,10 @@ export class Session {
     s.snapshot = snap
     // A focus the snapshot no longer carries returns to the first vendor
     // (spec 60 §Neighborhood flows); the hop count stays.
-    if (s.flows.focus !== null && !focusInSnapshot(snap, s.flows.focus)) s.flows = { ...s.flows, focus: null }
+    // The diagram is then another neighborhood, so the view is fitted to it.
+    if (s.flows.focus !== null && !focusInSnapshot(snap, s.flows.focus)) s.flows = { ...s.flows, focus: null, fitPending: true }
+    // A dropped node keeps its place only while it is still shown.
+    this.pruneFlowDragged()
     s.worldGeneration = gen
     this.lastTickId = tick
     this.currentTick = Math.max(this.currentTick, tick)
@@ -2202,29 +2252,183 @@ export class Session {
     })
   }
 
-  // ---- Flows section (handoff 95): client state, never a command
+  // ---- Flows section (handoffs 95 and 103): client state, never a command
 
-  /** Focus one node of the diagram. The hop count stays. */
+  /** The keys of the nodes the diagram shows now: the neighborhood of the
+   *  focus in force at the hop count. Empty with no snapshot or no vendor.
+   *  The answer for one snapshot, focus and hop count is kept: a drag asks
+   *  for it with every move of the pointer. */
+  private flowShown(hops = this.s.flows.hops): ReadonlySet<string> {
+    const snapshot = this.s.snapshot
+    const focus = resolveFocus(snapshot, this.s.flows.focus)
+    if (!snapshot || !focus) return NO_NODES
+    const held = this.flowShownHeld
+    if (held && held.snapshot === snapshot && held.kind === focus.kind && held.id === focus.id && held.hops === hops) return held.shown
+    const shown = neighborhood(buildGraph(snapshot), focus, hops)?.shown ?? NO_NODES
+    this.flowShownHeld = { snapshot, kind: focus.kind, id: focus.id, hops, shown }
+    return shown
+  }
+
+  /** Drops the dropped positions of nodes that are no longer shown (spec 60
+   *  §Canvas: the drop stays while that node remains in the shown set). */
+  private pruneFlowDragged(): void {
+    const dragged = this.s.flows.dragged
+    const keys = Object.keys(dragged)
+    if (keys.length === 0) return
+    const shown = this.flowShown()
+    if (keys.every((key) => shown.has(key))) return
+    const kept: Record<string, FlowPoint> = {}
+    for (const key of keys) if (shown.has(key)) kept[key] = dragged[key]
+    this.s.flows = { ...this.s.flows, dragged: kept }
+  }
+
+  /** Focus one node of the diagram and fit the view (spec 60 §Flows
+   *  navigation, Focus and Canvas: from the `Focus` control and from a click
+   *  on a shown node). The hop count stays. Choosing the node that is
+   *  already the focus fits the view again. */
   setFlowFocus(focus: FlowNodeRef): void {
-    const held = this.s.flows.focus
-    if (held !== null && held.kind === focus.kind && held.id === focus.id) return
     // Only a node of the snapshot can be the focus: a stored focus is always
     // in the snapshot it was last checked against (`applySnapshot`).
     if (!focusInSnapshot(this.s.snapshot, focus)) return
-    this.s.flows = { ...this.s.flows, focus: { kind: focus.kind, id: focus.id } }
+    if (!this.focusFlowNode(focus)) return
     this.changed()
     this.flush()
   }
 
-  /** Set the hop count, kept within `0` through `8`. The focus stays. */
+  /** Stores the focus and asks for a fit. False when both already hold. A
+   *  node the operator chose is stored also when it is the first vendor the
+   *  diagram already shows: it is then kept by a world reload whose first
+   *  vendor is another one. */
+  private focusFlowNode(focus: FlowNodeRef): boolean {
+    const held = this.s.flows.focus
+    const same = held !== null && held.kind === focus.kind && held.id === focus.id
+    if (same && this.s.flows.fitPending) return false
+    this.s.flows = { ...this.s.flows, focus: same ? held : { kind: focus.kind, id: focus.id }, fitPending: true }
+    this.pruneFlowDragged()
+    return true
+  }
+
+  /** Set the hop count, kept within `0` through `8`. The focus stays. A
+   *  change that adds a node fits the view, so the added node is on screen;
+   *  any other change keeps the pan and the zoom. */
   setFlowHops(hops: number): void {
     // A value that is no number changes nothing.
     if (typeof hops !== 'number' || Number.isNaN(hops)) return
     const next = clampHops(hops)
     if (next === this.s.flows.hops) return
-    this.s.flows = { ...this.s.flows, hops: next }
+    const before = this.flowShown().size
+    const after = this.flowShown(next).size
+    this.s.flows = { ...this.s.flows, hops: next, fitPending: this.s.flows.fitPending || after > before }
+    this.pruneFlowDragged()
     this.changed()
     this.flush()
+  }
+
+  /** `Node gap` or `Layer gap`: an integer kept within `16` through `320`.
+   *  A value that is no number changes nothing. */
+  setFlowGap(which: 'node' | 'layer', value: number): void {
+    const next = clampGap(value)
+    if (next === null || next === this.s.flows.gaps[which]) return
+    this.s.flows = { ...this.s.flows, gaps: { ...this.s.flows.gaps, [which]: next } }
+    this.changed()
+    this.flush()
+  }
+
+  /** Turn the traveling mark on or off. */
+  setFlowMotion(on: boolean): void {
+    if (typeof on !== 'boolean' || this.s.flows.motion === on) return
+    this.s.flows = { ...this.s.flows, motion: on }
+    this.changed()
+    this.flush()
+  }
+
+  /** Pan and zoom of the canvas. The zoom is kept within `0.1` through
+   *  `2.5`; a view that is no set of numbers changes nothing. Setting the
+   *  view answers a pending fit. */
+  setFlowView(view: FlowView): void {
+    if (![view.x, view.y, view.zoom].every((part) => typeof part === 'number' && Number.isFinite(part))) return
+    const next = { x: view.x, y: view.y, zoom: clampZoom(view.zoom) }
+    const held = this.s.flows.view
+    if (!this.s.flows.fitPending && held.x === next.x && held.y === next.y && held.zoom === next.zoom) return
+    this.s.flows = { ...this.s.flows, view: next, fitPending: false }
+    this.changed()
+    this.flush()
+  }
+
+  /** Ask the canvas to fit the view to the drawn nodes (`Fit`). The canvas
+   *  answers with `setFlowView` once it has measured itself. */
+  requestFlowFit(): void {
+    if (this.s.flows.fitPending) return
+    this.s.flows = { ...this.s.flows, fitPending: true }
+    this.changed()
+    this.flush()
+  }
+
+  /** Where a dragged node lies now: its top-left corner in diagram units.
+   *  Only a node that is shown can be placed. */
+  setFlowNodePosition(key: string, at: FlowPoint): void {
+    if (![at.x, at.y].every((part) => typeof part === 'number' && Number.isFinite(part))) return
+    if (!this.flowShown().has(key)) return
+    const held = Object.prototype.hasOwnProperty.call(this.s.flows.dragged, key) ? this.s.flows.dragged[key] : undefined
+    if (held && held.x === at.x && held.y === at.y) return
+    this.s.flows = { ...this.s.flows, dragged: { ...this.s.flows.dragged, [key]: { x: at.x, y: at.y } } }
+    this.changed()
+    this.flush()
+  }
+
+  /** `Reset layout`: clears every dragged position, so every shown node is
+   *  placed by the layout again. Pan and zoom stay. */
+  resetFlowLayout(): void {
+    if (Object.keys(this.s.flows.dragged).length === 0) return
+    this.s.flows = { ...this.s.flows, dragged: {} }
+    this.changed()
+    this.flush()
+  }
+
+  /**
+   * `Open in Flows` (spec 60 §Open in Flows): switch to Flows with that node
+   * as the focus and fit the view. The hop count stays as it is: it is the
+   * default until the operator changes it in Flows. A node the snapshot does
+   * not carry leaves the operator where they are and says so.
+   */
+  openInFlows(node: FlowNodeRef): boolean {
+    if (!focusInSnapshot(this.s.snapshot, node)) {
+      return this.linkMiss(`${node.id} is not in the snapshot: no party or product has that id.`)
+    }
+    this.focusFlowNode(node)
+    this.navigate({ section: 'flows', focus: 'flows' })
+    return true
+  }
+
+  /** `Open in Flows` for a party id: a vendor, `MAL` or a Pop. */
+  openPartyInFlows(id: string): boolean {
+    const kind = partyKind(this.s.snapshot, id)
+    if (kind === null) return this.linkMiss(`${id} is not in the snapshot: no party has that id.`)
+    return this.openInFlows({ kind, id })
+  }
+
+  /** `Open in Flows` for a product id. A product id that is a Pop is that
+   *  Pop, and one that is the `MAL` id is `MAL` (spec 60 §Layers). */
+  openProductInFlows(id: string): boolean {
+    const snapshot = this.s.snapshot
+    const own = (map: object | null | undefined) => map != null && Object.prototype.hasOwnProperty.call(map, id)
+    if (own(snapshot?.pops)) return this.openInFlows({ kind: 'pop', id })
+    if (snapshot?.mal?.mal_id === id) return this.openInFlows({ kind: 'mal', id })
+    const listed = Object.values(snapshot?.vendors ?? {}).some((vendor) => own(vendor?.products))
+    if (!listed) return this.linkMiss(`${id} is not in the snapshot: no product has that id.`)
+    return this.openInFlows({ kind: 'product', id })
+  }
+
+  /** `Open in Flows` for an id that names a holder or any party or product:
+   *  a Pop first, then a product, then a vendor or `MAL`. */
+  openIdInFlows(id: string): boolean {
+    const snapshot = this.s.snapshot
+    const own = (map: object | null | undefined) => map != null && Object.prototype.hasOwnProperty.call(map, id)
+    if (own(snapshot?.pops)) return this.openInFlows({ kind: 'pop', id })
+    if (Object.values(snapshot?.vendors ?? {}).some((vendor) => own(vendor?.products))) return this.openInFlows({ kind: 'product', id })
+    const kind = partyKind(snapshot, id)
+    if (kind === null) return this.linkMiss(`${id} is not in the snapshot: no party or product has that id.`)
+    return this.openInFlows({ kind, id })
   }
 
   /** Turn one layer on or off. The focus and the hop count stay. */

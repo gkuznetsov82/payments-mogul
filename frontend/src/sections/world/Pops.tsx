@@ -1,3 +1,4 @@
+import { FlowLink } from '../../components/FlowLink'
 import { IdLink } from '../../components/IdLink'
 import { ScopeSelect } from '../../components/ScopeSelect'
 import { SCOPE_NONE, popIds, popLabel } from '../../scope'
@@ -10,6 +11,7 @@ import {
   AmountField,
   AmountLinkField,
   Block,
+  BlockActions,
   CountField,
   Field,
   Fields,
@@ -100,6 +102,9 @@ function PopView({ popId, pop, snapshot }: { popId: string; pop: PopSnap; snapsh
           <AmountField label="wallet funds" record={pop} field="wallet_funds_total" />
           <ShareField label="MAL wallet share" record={pop} field="mal_wallet_share" />
         </Fields>
+        <BlockActions>
+          <FlowLink target={{ node: { kind: 'pop', id: popId } }} />
+        </BlockActions>
       </Block>
 
       <Block title="Instrument links">
@@ -161,6 +166,7 @@ function PopView({ popId, pop, snapshot }: { popId: string; pop: PopSnap; snapsh
  * link, channel link and custodian are in-app links (spec 60 §In-app links).
  * Cash in hand, bank claim and each instrument balance open their rows in
  * Accounts / Balances (spec 60 §Gate actions and container kinds, handoff 96).
+ * The selected Pop offers `Open in Flows` (spec 60 §Open in Flows).
  */
 export function Pops() {
   const state = useSessionState()

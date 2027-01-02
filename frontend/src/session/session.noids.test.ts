@@ -6,6 +6,9 @@
 // Handoff 96 criterion 10 keeps it for the container kinds: the kind of a row
 // comes from the snapshot, and the container refs spec 60 §Container kinds
 // names as contract tokens stand in `src/containers.ts` only.
+// Handoff 103 keeps it for the Focus control, the canvas and `Open in Flows`:
+// every node they name comes from the snapshot. The scan walks the source
+// tree, so a file a later handoff adds is read without being listed here.
 //
 // The ids listed here are the ones the shipped configs and the test fixtures
 // use. They are allowed in test files and under src/test/ only.
@@ -125,6 +128,13 @@ const FIXTURE_IDS = [
   'p_unlisted',
   'p_shared',
   'v_gone',
+  // handoff 103 Focus-list, layout and Open in Flows tests
+  'v_north',
+  'v_south',
+  'p_shop',
+  'p_late',
+  'p_early',
+  'p_not_there',
 ]
 
 const escape = (id: string) => id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
@@ -217,6 +227,10 @@ describe('criterion 16: no world id in client code', () => {
     expect(paths).toContain('src/sections/Accounts.tsx')
     expect(paths).toContain('src/sections/world/Agents.tsx')
     expect(paths).toContain('src/sections/world/Pops.tsx')
+    // Handoff 103: the Focus control and `Open in Flows` take every node from
+    // the snapshot; the canvas draws what the session and `flows.ts` give it.
+    expect(paths).toContain('src/components/FocusPicker.tsx')
+    expect(paths).toContain('src/components/FlowLink.tsx')
     expect(paths).toContain('src/types.ts')
     expect(paths).toContain('src/index.css')
     expect(paths).toContain('index.html')
@@ -238,6 +252,43 @@ describe('criterion 16: no world id in client code', () => {
     }
     expect(sources['src/session/session.ts']).toContain('export class Session')
     expect(sources['src/containers.ts']).toContain('export function describeContainer')
+  })
+
+  it('reads every source file by walking the tree: a file of the Flows view is scanned wherever it stands', () => {
+    const paths = clientSources().map(([path]) => path)
+    // Every text file under src/ that is no test file, and the page: nothing
+    // is picked by name, so the canvas, the Focus control and the files under
+    // src/sections/ are in the scan as soon as they exist.
+    const onDisk = Object.keys(sources).filter((path) => !isTestFile(path))
+    expect([...paths].sort()).toEqual([...onDisk].sort())
+    const flowFiles = paths.filter((path) => /flow|focus/i.test(path))
+    expect(flowFiles).toEqual(expect.arrayContaining(['src/flows.ts', 'src/sections/Flows.tsx', 'src/components/FlowLink.tsx', 'src/components/FocusPicker.tsx']))
+    for (const path of flowFiles) expect(sources[path].trim().length, path).toBeGreaterThan(0)
+    // A file in a folder of its own is found too: the walk goes into every folder.
+    const nested = paths.filter((path) => path.split('/').length > 3)
+    expect(nested.length).toBeGreaterThan(0)
+    // Whatever its name, a file of the Flows view with an id in it is reported.
+    for (const path of [...flowFiles, 'src/sections/flows/AnyNewFile.tsx', 'src/flowsAnything.ts']) {
+      const line = "if (node.id === 'vendor_alpha' || node.id === 'p_card') return"
+      expect(findings((text) => EXACT_ID.exec(text)?.[1] ?? null, [[path, line]])).toEqual([`${path}:1: vendor_alpha`])
+      expect(findings((text, at) => idShaped(text, at).join(', ') || null, [[path, "focus === 'prod_any_card'"]])).toEqual([`${path}:1: prod_any_card`])
+    }
+  })
+
+  it('the captured default world is test data: it is full of world ids and is not client code', () => {
+    const world = 'src/test/default-world.json'
+    expect(sources[world]).toBeDefined()
+    expect(isTestFile(world)).toBe(true)
+    expect(isTestFile('src/test/defaultWorld.ts')).toBe(true)
+    expect(clientSources().map(([path]) => path)).not.toContain(world)
+    // The scan does find the ids of the default world in it.
+    const hits = findings((line) => EXACT_ID.exec(line)?.[1] ?? null, [[world, sources[world]]])
+    expect(hits.length).toBeGreaterThan(0)
+    expect(hits[0]).toMatch(/^src\/test\/default-world\.json:\d+: /)
+    for (const id of ['vendor_alpha', 'prod_prepaid_alpha', 'pop_main']) expect(sources[world]).toContain(`"${id}"`)
+    // No client file reads it: only tests do.
+    const readers = clientSources().filter(([, text]) => text.includes('default-world') || text.includes('defaultWorld'))
+    expect(readers.map(([path]) => path)).toEqual([])
   })
 
   it('the patterns find an id when there is one, and pass the field names of the API', () => {

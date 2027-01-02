@@ -1,4 +1,6 @@
 import { memo, useEffect, useMemo, useRef } from 'react'
+import type { MouseEvent } from 'react'
+import { FlowLink } from '../components/FlowLink'
 import { LogSection } from '../components/LogSection'
 import { ScopeSelect } from '../components/ScopeSelect'
 import { SubTabs } from '../components/SubTabs'
@@ -127,8 +129,10 @@ function LedgerCells({ row, dp }: { row: LedgerRow; dp: number }) {
   )
 }
 
-/** Every line spans the four columns of the list and lays its cells on them. */
-const LINE = 'col-span-full grid grid-cols-subgrid px-2'
+/** A line lays its four cells on the first four columns of the list. The
+ *  fifth column holds the `Open in Flows` action of a ledger row, beside the
+ *  line and not inside it. */
+const CELLS = 'col-span-4 grid grid-cols-subgrid pl-2'
 
 /**
  * The ledger hierarchy of View C: product, then ledger path. Memoized so it is
@@ -137,14 +141,18 @@ const LINE = 'col-span-full grid grid-cols-subgrid px-2'
  * brackets in them are shown literally.
  *
  * A product heading and a ledger row are in-app links to Books / Movements
- * (spec 60 §In-app links, Books). The whole row is one button, so it holds no
- * other control and Tab and Enter reach it.
+ * (spec 60 §In-app links, Books). The four cells of a row are one button, so
+ * it holds no other control and Tab and Enter reach it. `Open in Flows` for
+ * the product of the row (spec 60 §Open in Flows) is a second button beside
+ * it, in a column of its own: a sibling, never nested, and it does not open
+ * Movements. A click anywhere else on the row does, so the whole row is
+ * still the link.
  */
 const LedgerTable = memo(function LedgerTable({ groups, dp }: TableProps) {
   const session = useSession()
   return (
-    <div className="grid w-max min-w-full grid-cols-[minmax(max-content,1fr)_max-content_max-content_max-content] gap-x-4 text-xs">
-      <div className={`${LINE} tone-muted`} data-testid="ledger-columns">
+    <div className="grid w-max min-w-full grid-cols-[minmax(max-content,1fr)_max-content_max-content_max-content_max-content] gap-x-4 text-xs">
+      <div className={`${CELLS} tone-muted`} data-testid="ledger-columns">
         <span>Path</span>
         <span>Ledger ref</span>
         <span className="text-right">Postings</span>
@@ -176,22 +184,43 @@ const LedgerTable = memo(function LedgerTable({ groups, dp }: TableProps) {
               const product = text(row, 'product_id') || undefined
               // A row with no `ledger_ref` links by product only.
               const ledger = text(row, 'ledger_ref') || undefined
+              const linked = product !== undefined || ledger !== undefined
+              const openMovements = () => session.openBooksMovements({ product, ledger })
               return (
-                <li key={group.keys[index]} className="col-span-full grid grid-cols-subgrid" data-testid="ledger-row">
-                  {product !== undefined || ledger !== undefined ? (
+                // The whole row is the link (spec 60 §In-app links, Books): a
+                // click beside the action, in its column, opens Movements as
+                // a click on the line does. The action stops its own click.
+                <li
+                  key={group.keys[index]}
+                  className={`col-span-full grid grid-cols-subgrid ${linked ? 'cursor-pointer hover:bg-[var(--color-border)]' : ''}`}
+                  data-testid="ledger-row"
+                  onClick={linked ? openMovements : undefined}
+                >
+                  {linked ? (
                     <button
                       type="button"
-                      className={`${LINE} cursor-pointer border-0 bg-transparent py-0 text-left hover:bg-[var(--color-border)]`}
+                      className={`${CELLS} cursor-pointer border-0 bg-transparent py-0 text-left`}
                       title="Open the movements of this ledger"
-                      onClick={() => session.openBooksMovements({ product, ledger })}
+                      data-row-link="movements"
+                      onClick={(event: MouseEvent) => {
+                        // The row would open Movements a second time.
+                        event.stopPropagation()
+                        openMovements()
+                      }}
                     >
                       <LedgerCells row={row} dp={dp} />
                     </button>
                   ) : (
                     // Nothing to filter Movements by: the line is not a link.
-                    <div className={LINE}>
+                    <div className={CELLS}>
                       <LedgerCells row={row} dp={dp} />
                     </div>
+                  )}
+                  {/* The product of the row; a row that names none has no action. */}
+                  {product !== undefined && (
+                    <span className="pr-2 whitespace-nowrap" data-flow-cell="">
+                      <FlowLink target={{ product }} />
+                    </span>
                   )}
                 </li>
               )
@@ -240,7 +269,7 @@ function Ledgers() {
         <ScopeSelect label="Product" value={scope} options={options} onChange={(value) => session.setScope(SCOPE_KEY, value)} />
         <span className="tone-muted text-xs" data-testid="ledgers-note">
           Running totals since tick 0, from the snapshot. Not limited by the history window. A product heading or a
-          ledger row opens its movements.
+          ledger row opens its movements; Open in Flows opens the product of the row in Flows.
         </span>
       </div>
       <section

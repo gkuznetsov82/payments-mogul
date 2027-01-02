@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef } from 'react'
+import { useEffect, useId, useMemo, useRef } from 'react'
 import { matchRow, readFilters } from '../filters'
 import type { FilterView } from '../filters'
 import { LOG_TITLES, NO_EVENT_PAYLOAD } from '../format'
@@ -7,6 +7,7 @@ import { olderState } from '../session/session'
 import type { FocusTarget, LogId } from '../types'
 import { DetailPane } from './DetailPane'
 import { FilterBar } from './FilterBar'
+import { FlowLink } from './FlowLink'
 import { SelectList } from './SelectList'
 
 interface Props {
@@ -19,6 +20,9 @@ interface Props {
   focusTarget?: FocusTarget
   /** Party, product and invoice ids of the detail pane are links. */
   links?: boolean
+  /** Offers `Open in Flows` for the product of the selected line, above the
+   *  detail pane (spec 60 §Open in Flows: Pipeline, the selected intent). */
+  flowProduct?: boolean
 }
 
 /**
@@ -26,7 +30,7 @@ interface Props {
  * (spec 60 §TUI history window, Stage 3; §Selected-row detail). Used by
  * Pipeline, Books / Movements, Accounts / Movements and Logs.
  */
-export function LogSection({ log, label, filterView, focusTarget, links }: Props) {
+export function LogSection({ log, label, filterView, focusTarget, links, flowProduct }: Props) {
   const session = useSession()
   const state = useSessionState()
   const entries = state.logs[log]
@@ -55,6 +59,21 @@ export function LogSection({ log, label, filterView, focusTarget, links }: Props
   useEffect(() => {
     if (focusTarget && session.consumeFocus(focusTarget)) listRef.current?.focus()
   })
+
+  // The product the selected line names, when it names one.
+  const flowNote = useId()
+  const named = selected?.data?.product_id
+  const productId = typeof named === 'string' && named !== '' ? named : null
+
+  const detail = (
+    <DetailPane
+      label={`${title} detail`}
+      title={selected ? (selected.event ?? selected.text) : null}
+      record={selected?.event ? selected.data : undefined}
+      notice={selected && !selected.event ? NO_EVENT_PAYLOAD : undefined}
+      links={links}
+    />
+  )
 
   return (
     <div className="flex h-full min-h-0 flex-col gap-2">
@@ -99,13 +118,30 @@ export function LogSection({ log, label, filterView, focusTarget, links }: Props
           followEnd
           listRef={listRef}
         />
-        <DetailPane
-          label={`${title} detail`}
-          title={selected ? (selected.event ?? selected.text) : null}
-          record={selected?.event ? selected.data : undefined}
-          notice={selected && !selected.event ? NO_EVENT_PAYLOAD : undefined}
-          links={links}
-        />
+        {flowProduct ? (
+          <div className="flex min-h-0 flex-col gap-1">
+            {/* Always there, so the pane under it does not move and a button
+                that holds keyboard focus is not removed when the selected
+                line leaves the window: with nothing to open it is blocked,
+                and the text beside it says why. */}
+            <div role="group" aria-label={`${title} selected line`} className="flex flex-wrap items-center gap-2 text-xs">
+              <span id={flowNote} className="tone-muted [overflow-wrap:anywhere]" data-testid={`flow-product-${log}`}>
+                {productId !== null
+                  ? `Product of the selected line: ${productId}`
+                  : selected
+                    ? 'The selected line names no product.'
+                    : 'No line selected.'}
+              </span>
+              <FlowLink
+                target={productId !== null ? { product: productId } : null}
+                describedBy={productId !== null ? undefined : flowNote}
+              />
+            </div>
+            <div className="min-h-0 flex-1">{detail}</div>
+          </div>
+        ) : (
+          detail
+        )}
       </div>
     </div>
   )

@@ -104,12 +104,146 @@ body {
   .link:hover {
     color: var(--color-text);
   }
-  /* Flows diagram (spec 62 §Web client tokens, handoff 95): nodes use panel
-     and border, the focus node the accent border; a money edge is text, a
-     settlement edge muted. Nothing is drawn in the alert colour. */
+  /* Flows diagram (spec 62 §Web client tokens, handoffs 95 and 103): nodes
+     use panel and border, the focus node the accent border; a Transfers edge
+     (class `money`) is text, a Payments edge (class `settlement`) muted, the
+     traveling mark accent. Nothing is drawn in the alert colour. */
+  /* The canvas: a viewport that clips, and in it one layer drawn at the pan
+     and the zoom of the view. The viewport never scrolls. */
+  .flow-viewport {
+    position: relative;
+    overflow: hidden;
+    touch-action: none;
+    cursor: grab;
+  }
+  /* While the background or a node is held no text is selected, and while
+     it is dragged the pointer says so. */
+  .flow-viewport[data-gesture],
+  .flow-viewport[data-gesture] .link {
+    user-select: none;
+  }
+  .flow-viewport[data-gesture="pan"],
+  .flow-viewport[data-gesture="node"],
+  .flow-viewport[data-gesture="node"] button {
+    cursor: grabbing;
+  }
+  .flow-layer {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 0;
+    height: 0;
+    transform-origin: 0 0;
+  }
+  /* The lines are drawn wherever their boxes are, and take no press. */
+  .flow-edges {
+    position: absolute;
+    left: 0;
+    top: 0;
+    overflow: visible;
+    pointer-events: none;
+  }
+  /* Zoom in, Zoom out, Fit and the minimap: a corner of the viewport, over
+     the layer and outside its pan and zoom. */
+  .flow-overlay {
+    position: absolute;
+    right: 8px;
+    bottom: 8px;
+    z-index: 2;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 4px;
+    cursor: default;
+  }
+  .flow-tools {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+  }
+  .flow-tool {
+    padding: 2px 6px;
+  }
+  .flow-zoom {
+    border: 1px solid var(--color-border);
+    background: var(--color-bg);
+    padding: 2px 6px;
+    min-width: 6ch;
+    text-align: right;
+    color: var(--color-muted);
+  }
+  .flow-minimap {
+    display: block;
+    border: 1px solid var(--color-border);
+    background: var(--color-bg);
+    cursor: pointer;
+    touch-action: none;
+  }
+  .flow-minimap-node {
+    fill: var(--color-border);
+  }
+  .flow-minimap-node[data-minimap-focus] {
+    fill: var(--color-accent);
+  }
+  /* The part of the diagram now visible. */
+  .flow-minimap-view {
+    fill: none;
+    stroke: var(--color-text);
+    stroke-width: 1;
+  }
+  /* The legend under the toggles: one sentence per layer, then the note. */
+  .flow-legend {
+    display: flex;
+    flex-wrap: wrap;
+    column-gap: 16px;
+    row-gap: 2px;
+    padding: 0;
+    list-style: none;
+  }
+  .flow-legend-line {
+    display: inline-block;
+    vertical-align: middle;
+    margin-right: 4px;
+  }
+  /* A traveling mark (spec 60 §Motion): it moves once along the line of its
+     pair, from the sending node to the receiving node. Transfers is a filled
+     square, Payments an open diamond, so the two can be told apart on one
+     line. The path and the duration are set on the element. */
+  .flow-mark {
+    position: absolute;
+    left: 0;
+    top: 0;
+    z-index: 1;
+    width: 12px;
+    height: 12px;
+    pointer-events: none;
+    offset-path: var(--flow-mark-path);
+    offset-rotate: 0deg;
+    offset-distance: 0%;
+    transform: scale(var(--flow-mark-scale, 1));
+    animation-name: flow-mark-travel;
+    animation-timing-function: linear;
+    animation-fill-mode: both;
+  }
+  .flow-mark-money {
+    background: var(--color-accent);
+  }
+  .flow-mark-settlement {
+    width: 18px;
+    height: 18px;
+    border: 3px solid var(--color-accent);
+    background: none;
+    offset-rotate: 45deg;
+  }
+  @keyframes flow-mark-travel {
+    from {
+      offset-distance: 0%;
+    }
+    to {
+      offset-distance: 100%;
+    }
+  }
   .flow-node {
-    /* Brought into view after a refocus, the node keeps the canvas pad. */
-    scroll-margin: 12px;
     position: absolute;
     display: flex;
     flex-direction: column;
@@ -202,6 +336,8 @@ body {
     border: 1px solid var(--color-border);
     background: var(--color-bg);
     padding: 1px 4px;
+    /* A label is not the background: it does not pan. */
+    cursor: default;
   }
   .flow-label:hover,
   .flow-label:focus-within {
@@ -252,6 +388,97 @@ body {
   }
   .row[aria-selected="true"] {
     background: var(--color-border);
+  }
+  /* The Focus control of Flows (spec 60 §Flows navigation, Focus; handoff
+     103): a text box, and under it a list that lies over the page and never
+     pushes the diagram down. Colours are the web client tokens. */
+  .focus-picker {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    max-width: 100%;
+  }
+  .focus-picker-anchor {
+    position: relative;
+    flex: 0 1 auto;
+    min-width: 0;
+  }
+  /* The control sets the width: the longest label and id of the snapshot.
+     It gives way on a narrow page. */
+  .focus-picker-input {
+    display: block;
+    box-sizing: border-box;
+    border: 1px solid var(--color-border);
+    background: var(--color-bg);
+    padding: 4px 8px;
+    max-width: 100%;
+    min-width: 0;
+    text-overflow: ellipsis;
+  }
+  .focus-picker-input:disabled {
+    color: var(--color-muted);
+    cursor: not-allowed;
+    opacity: 0.6;
+  }
+  /* As wide as its longest entry, at least as wide as the text box; the
+     control sets how far it may go (left, max-width, max-height). */
+  .focus-picker-popup {
+    position: absolute;
+    top: 100%;
+    z-index: 40;
+    margin-top: 2px;
+    min-width: 100%;
+    width: max-content;
+    overflow-x: hidden;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    /* A bar that can be seen on the panel colour: it says the list goes on. */
+    scrollbar-width: thin;
+    scrollbar-color: var(--color-muted) var(--color-bg);
+    border: 1px solid var(--color-accent);
+    background: var(--color-panel);
+    box-shadow: 4px 4px 0 var(--color-bg);
+  }
+  .focus-picker-heading {
+    border-bottom: 1px solid var(--color-border);
+    background: var(--color-bg);
+    padding: 2px 8px;
+    color: var(--color-muted);
+    font-weight: 700;
+  }
+  /* Label on the left, id on the right; a long pair wraps, it is not cut. */
+  .focus-picker-option {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    column-gap: 24px;
+    padding: 2px 8px 2px 12px;
+    cursor: pointer;
+    overflow-wrap: anywhere;
+  }
+  .focus-picker-option:hover {
+    background: var(--color-bg);
+  }
+  /* The current focus: the accent colour and a bar at the left edge. */
+  .focus-picker-option[aria-selected="true"] {
+    box-shadow: inset 3px 0 0 var(--color-accent);
+    color: var(--color-accent);
+  }
+  /* The entry the arrow keys are on: the row colour of a selected list row
+     and a ring in the text colour, drawn inside so the next entry does not
+     cover it. The keyboard itself stays in the text box, which has the ring. */
+  .focus-picker-option[data-active] {
+    background: var(--color-border);
+    outline: 2px solid var(--color-text);
+    outline-offset: -2px;
+  }
+  .focus-picker-id {
+    color: var(--color-muted);
+  }
+  .focus-picker-empty {
+    padding: 4px 8px;
+    color: var(--color-muted);
   }
 }
 

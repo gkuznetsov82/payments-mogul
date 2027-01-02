@@ -241,8 +241,20 @@ describe('criterion 15: current state is the snapshot', () => {
     )
     // Neither holds an amount or a count of the world: the Flows state is
     // ids, an integer from 0 through 8 and four switches, the mark a tick id.
+    // Handoff 103 added how the diagram is drawn, which is no figure of the
+    // world either: two gaps, the Motion switch, the places of dropped
+    // nodes, pan and zoom, and whether the view is still to be fitted.
     const st = session.getState()
-    expect(st.flows).toEqual({ focus: null, hops: 1, layers: { money: true, settlement: true, population: false, messages: false } })
+    expect(st.flows).toEqual({
+      focus: null,
+      hops: 1,
+      layers: { money: true, settlement: true, population: false, messages: false },
+      gaps: { node: 48, layer: 160 },
+      motion: true,
+      dragged: {},
+      view: { x: 0, y: 0, zoom: 1 },
+      fitPending: true,
+    })
     expect(st.flowsHeldFrom).toBe(3)
     session.stop()
   })

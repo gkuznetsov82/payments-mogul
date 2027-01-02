@@ -5,11 +5,19 @@
 // vendor, product or Pop id is written here: every id comes from the
 // snapshot or from an event payload. Field and event names are contract
 // tokens of spec 52.
+//
+// Handoff 103 (spec 60 §Flows navigation, layout and layer names) added what
+// the `Focus` control lists, the arithmetic of the canvas (zoom bounds, zoom
+// at a point, Fit), the gap bounds and the layered layout. The graph, the
+// hop sets, the stocks and the flow sums are those of handoff 95.
 
 import { KIND_WORDS, describeContainer, popCashTarget, popClaimTarget, stockLabel } from './containers'
 import type { BalancesTarget } from './containers'
 import { amountNumber } from './format'
 import type {
+  FlowGaps,
+  FlowPoint,
+  FlowView,
   ContainerRow,
   FlowLayer,
   FlowNodeKind,
@@ -26,14 +34,31 @@ export const HOPS_MIN = 0
 export const HOPS_MAX = 8
 export const HOPS_DEFAULT = 1
 
-export const FLOW_LAYERS: readonly { id: FlowLayer; label: string }[] = [
-  { id: 'money', label: 'Money' },
-  { id: 'settlement', label: 'Settlement' },
-  { id: 'population', label: 'Population' },
-  { id: 'messages', label: 'Messages' },
+/**
+ * The layers, in toggle order. The ids are those of handoff 95; the operator
+ * reads `money` as Transfers and `settlement` as Payments (handoff 103,
+ * ADR-0011 decision 14). `draws` is the layer's sentence of the legend.
+ */
+export const FLOW_LAYERS: readonly { id: FlowLayer; label: string; draws: string }[] = [
+  { id: 'money', label: 'Transfers', draws: 'container balances that moved this tick.' },
+  { id: 'settlement', label: 'Payments', draws: 'invoices paid this tick.' },
+  {
+    id: 'population',
+    label: 'Population',
+    draws: 'onboarded and active counts on a Pop–instrument edge, and the absorbed amount on a Pop–MAL edge.',
+  },
+  { id: 'messages', label: 'Messages', draws: 'intents that were not rejected, from one product to another.' },
 ]
 
-/** Money and Settlement are on; Population and Messages are off (ADR-0011 decision 8). */
+/** The last sentence of the legend (spec 60 §Layer names). */
+export const FLOW_LEGEND_NOTE = 'A paid invoice and the balance transfers that paid it are shown separately.'
+
+/** The label of a layer as the operator reads it. */
+export function layerLabel(id: FlowLayer): string {
+  return FLOW_LAYERS.find((layer) => layer.id === id)?.label ?? id
+}
+
+/** Transfers and Payments are on; Population and Messages are off (ADR-0011 decision 8). */
 export function defaultLayers(): Record<FlowLayer, boolean> {
   return { money: true, settlement: true, population: false, messages: false }
 }
@@ -610,13 +635,128 @@ export function popLink(snapshot: Snapshot | null, popId: string, productId: str
   return list<Payload>(pop?.product_links).find((link) => link?.product_id === productId) ?? null
 }
 
+// ---------------------------------------------------------------- focus list
+
+export const FOCUS_HEADINGS: Record<FlowNodeKind, string> = { vendor: 'Vendors', product: 'Products', pop: 'Pops', mal: 'MAL' }
+
+export interface FocusGroup {
+  kind: FlowNodeKind
+  heading: string
+  /** Nodes of that kind, in snapshot order. */
+  options: FlowNode[]
+}
+
+/**
+ * What the `Focus` control lists (spec 60 §Flows navigation, Focus): every
+ * vendor, product, Pop and `MAL` of the snapshot, under those four headings,
+ * in snapshot order within each. They are the nodes of the graph. A product
+ * id that is a Pop or `MAL` is that party (spec 60 §Layers), so it is listed
+ * once, as that party: also when a vendor lists a product under that id.
+ */
+export function focusGroups(graph: FlowGraph): FocusGroup[] {
+  const kinds: FlowNodeKind[] = ['vendor', 'product', 'pop', 'mal']
+  const groups = kinds.map((kind) => ({ kind, heading: FOCUS_HEADINGS[kind], options: [] as FlowNode[] }))
+  for (const node of graph.nodes.values()) {
+    if (node.kind === 'product' && productNodeKey(graph, node.id) !== node.key) continue
+    groups[kinds.indexOf(node.kind)].options.push(node)
+  }
+  return groups.filter((group) => group.options.length > 0)
+}
+
+/** The entries whose label or id contains `typed`, ignoring case. An empty
+ *  filter keeps every entry; a group left with none is dropped. */
+export function filterFocusGroups(groups: readonly FocusGroup[], typed: string): FocusGroup[] {
+  const needle = typed.toLowerCase()
+  if (needle === '') return groups.map((group) => ({ ...group, options: [...group.options] }))
+  return groups
+    .map((group) => ({
+      ...group,
+      options: group.options.filter((node) => node.label.toLowerCase().includes(needle) || node.id.toLowerCase().includes(needle)),
+    }))
+    .filter((group) => group.options.length > 0)
+}
+
+// ---------------------------------------------------------------- canvas
+
+export const ZOOM_MIN = 0.1
+export const ZOOM_MAX = 2.5
+/** One press of `Zoom in` or `Zoom out`. */
+export const ZOOM_STEP = 1.25
+/** How long a mark travels along an edge (spec 60 §Motion). */
+export const MOTION_MS = 600
+
+export const GAP_MIN = 16
+export const GAP_MAX = 320
+export const NODE_GAP_DEFAULT = 48
+export const LAYER_GAP_DEFAULT = 160
+
+export function defaultGaps(): FlowGaps {
+  return { node: NODE_GAP_DEFAULT, layer: LAYER_GAP_DEFAULT }
+}
+
+/** An integer from `GAP_MIN` through `GAP_MAX`: a fraction is cut off and a
+ *  value outside the range takes the nearer bound. Null when it is no number. */
+export function clampGap(value: unknown): number | null {
+  if (typeof value !== 'number' || Number.isNaN(value)) return null
+  return Math.min(GAP_MAX, Math.max(GAP_MIN, Math.trunc(value)))
+}
+
+/** A zoom from `ZOOM_MIN` through `ZOOM_MAX`: a value outside the range takes
+ *  the nearer bound, and a value that is no number is `1`. */
+export function clampZoom(zoom: number): number {
+  if (typeof zoom !== 'number' || Number.isNaN(zoom)) return 1
+  return Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, zoom))
+}
+
+export function defaultView(): FlowView {
+  return { x: 0, y: 0, zoom: 1 }
+}
+
+/**
+ * The view at another zoom, with the diagram point under `at` (a point of
+ * the viewport, in screen pixels) left where it is. The zoom is kept within
+ * its bounds, so a wheel at a bound moves nothing.
+ */
+export function zoomAt(view: FlowView, zoom: number, at: FlowPoint): FlowView {
+  // A view is always within the bounds (`Session.setFlowView`); one that is
+  // not is read as the nearest view that is, so the ratio is a number.
+  const from = clampZoom(view.zoom)
+  const next = clampZoom(zoom)
+  const ratio = next / from
+  return { zoom: next, x: at.x - (at.x - view.x) * ratio, y: at.y - (at.y - view.y) * ratio }
+}
+
+/** The viewport `fitView` reads when it is given one with no size. */
+export const FIT_FALLBACK = { width: 1200, height: 700 }
+/** Screen pixels `fitView` leaves free around the diagram. */
+export const FIT_PAD = 24
+
+/**
+ * `Fit`: the view that shows all of `bounds` inside a viewport of `size`,
+ * centred, with `pad` screen pixels around it, never zoomed in past 1 and
+ * never outside the zoom bounds. A viewport with no size (nothing is laid
+ * out yet) is read as `FIT_FALLBACK`. An empty diagram is centred at zoom 1.
+ */
+export function fitView(bounds: Box, size: { width: number; height: number }, pad = FIT_PAD): FlowView {
+  const width = size.width > 0 ? size.width : FIT_FALLBACK.width
+  const height = size.height > 0 ? size.height : FIT_FALLBACK.height
+  const roomX = Math.max(1, width - pad * 2)
+  const roomY = Math.max(1, height - pad * 2)
+  const zoom = clampZoom(Math.min(1, roomX / Math.max(1, bounds.width), roomY / Math.max(1, bounds.height)))
+  return {
+    zoom,
+    x: (width - bounds.width * zoom) / 2 - bounds.x * zoom,
+    y: (height - bounds.height * zoom) / 2 - bounds.y * zoom,
+  }
+}
+
 // ---------------------------------------------------------------- layout
 
 export const NODE_WIDTH = 360
 export const NODE_HEADER = 44
 export const STOCK_ROW = 20
-export const COLUMN_GAP = 260
-export const ROW_GAP = 24
+/** Width of the lane between two layers that holds the edge labels. */
+export const LABEL_LANE = 230
 
 export interface Box {
   x: number
@@ -625,32 +765,255 @@ export interface Box {
   height: number
 }
 
-/**
- * A fixed layout: one column per hop distance, nodes stacked in order. It is
- * computed, not measured, so the picture is the same wherever it is drawn.
- */
-export function layoutNodes(nodes: readonly ShownNode[], rows: (node: ShownNode) => number): {
-  boxes: Map<string, Box>
-  width: number
-  height: number
-} {
-  const boxes = new Map<string, Box>()
-  const bottoms = new Map<number, number>()
-  let width = 0
-  let height = 0
-  for (const node of nodes) {
-    const y = bottoms.get(node.distance) ?? 0
-    const box: Box = {
-      x: node.distance * (NODE_WIDTH + COLUMN_GAP),
-      y,
-      width: NODE_WIDTH,
-      height: NODE_HEADER + rows(node) * STOCK_ROW + 8,
-    }
-    boxes.set(node.key, box)
-    bottoms.set(node.distance, y + box.height + ROW_GAP)
-    width = Math.max(width, box.x + box.width)
-    height = Math.max(height, y + box.height)
+/** The height of a node box that lists `rows` stocks. */
+export function nodeHeight(rows: number): number {
+  return NODE_HEADER + (rows > 0 ? rows : 0) * STOCK_ROW + 8
+}
+
+/** The left edge of the layer at `distance`: a layer is one node wide, and
+ *  between two layers lie half the layer gap, the label lane, and the other
+ *  half of the layer gap. */
+export function layerX(distance: number, layerGap: number): number {
+  return distance * (NODE_WIDTH + LABEL_LANE + layerGap)
+}
+
+export function boxesOverlap(a: Box, b: Box, margin = 0): boolean {
+  return a.x < b.x + b.width + margin && b.x < a.x + a.width + margin && a.y < b.y + b.height + margin && b.y < a.y + a.height + margin
+}
+
+/** The smallest box that holds every given box; an empty box at the origin when there is none. */
+export function boundsOf(boxes: Iterable<Box>): Box {
+  let left = Infinity
+  let top = Infinity
+  let right = -Infinity
+  let bottom = -Infinity
+  for (const box of boxes) {
+    left = Math.min(left, box.x)
+    top = Math.min(top, box.y)
+    right = Math.max(right, box.x + box.width)
+    bottom = Math.max(bottom, box.y + box.height)
   }
-  // Room on the right for the curves and labels of edges inside the last column.
-  return { boxes, width: width + COLUMN_GAP, height }
+  if (left === Infinity) return { x: 0, y: 0, width: 0, height: 0 }
+  return { x: left, y: top, width: right - left, height: bottom - top }
+}
+
+/** How many pairs of edges between two neighbouring layers cross, for the
+ *  given order of each layer. */
+function crossings(order: readonly string[][], edges: readonly { a: string; b: string }[], layerOf: Map<string, number>): number {
+  const index = new Map<string, number>()
+  for (const layer of order) layer.forEach((key, at) => index.set(key, at))
+  const between = new Map<number, [number, number][]>()
+  for (const edge of edges) {
+    const la = layerOf.get(edge.a) as number
+    const lb = layerOf.get(edge.b) as number
+    if (Math.abs(la - lb) !== 1) continue
+    const [near, far] = la < lb ? [edge.a, edge.b] : [edge.b, edge.a]
+    const list = between.get(Math.min(la, lb)) ?? []
+    list.push([index.get(near) as number, index.get(far) as number])
+    between.set(Math.min(la, lb), list)
+  }
+  let count = 0
+  for (const list of between.values()) {
+    for (let i = 0; i < list.length; i++) {
+      for (let j = i + 1; j < list.length; j++) {
+        if ((list[i][0] - list[j][0]) * (list[i][1] - list[j][1]) < 0) count += 1
+      }
+    }
+  }
+  return count
+}
+
+/**
+ * The order of the nodes within each layer, chosen to reduce the crossings of
+ * the structural edges (spec 60 §Spacing and layout). Layer 0 keeps snapshot
+ * order. Each further layer is ordered by the mean position of its
+ * neighbours in the layer before it, then the layers are swept back and
+ * forth, and the order with the fewest crossings is kept; snapshot order is
+ * kept where it crosses less than every order tried, so the result never
+ * crosses more than snapshot order does. Ties keep snapshot order, so the
+ * same neighborhood always gets the same order: a new tick moves nothing.
+ */
+function orderLayers(nodes: readonly ShownNode[], edges: readonly { a: string; b: string }[]): string[][] {
+  const layerOf = new Map<string, number>()
+  const order: string[][] = []
+  const rank = new Map<string, number>()
+  for (const node of nodes) {
+    layerOf.set(node.key, node.distance)
+    rank.set(node.key, rank.size)
+    ;(order[node.distance] ??= []).push(node.key)
+  }
+  for (let at = 0; at < order.length; at++) order[at] ??= []
+  const neighbours = new Map<string, string[]>()
+  for (const edge of edges) {
+    if (!layerOf.has(edge.a) || !layerOf.has(edge.b)) continue
+    ;(neighbours.get(edge.a) ?? neighbours.set(edge.a, []).get(edge.a)!).push(edge.b)
+    ;(neighbours.get(edge.b) ?? neighbours.set(edge.b, []).get(edge.b)!).push(edge.a)
+  }
+  // Order layer `at` by the mean index of each node's neighbours in layer `by`.
+  const sweep = (current: string[][], at: number, by: number): string[] => {
+    const index = new Map(current[by].map((key, position) => [key, position] as const))
+    const own = new Map(current[at].map((key, position) => [key, position] as const))
+    const mean = (key: string): number => {
+      const places = (neighbours.get(key) ?? []).map((other) => index.get(other)).filter((place): place is number => place !== undefined)
+      // A node with no neighbour in that layer stays where it is.
+      return places.length ? places.reduce((sum, place) => sum + place, 0) / places.length : (own.get(key) as number)
+    }
+    const means = new Map(current[at].map((key) => [key, mean(key)] as const))
+    return [...current[at]].sort(
+      (a, b) => (means.get(a) as number) - (means.get(b) as number) || (rank.get(a) as number) - (rank.get(b) as number),
+    )
+  }
+  const current = order.map((layer) => [...layer])
+  for (let at = 1; at < current.length; at++) current[at] = sweep(current, at, at - 1)
+  let best = current.map((layer) => [...layer])
+  let fewest = crossings(best, edges, layerOf)
+  for (let round = 0; round < 4 && fewest > 0; round++) {
+    // Back towards the focus (layer 0 stays), then forth again.
+    for (let at = current.length - 2; at >= 1; at--) current[at] = sweep(current, at, at + 1)
+    for (let at = 1; at < current.length; at++) current[at] = sweep(current, at, at - 1)
+    const count = crossings(current, edges, layerOf)
+    if (count < fewest) {
+      fewest = count
+      best = current.map((layer) => [...layer])
+    }
+  }
+  return crossings(order, edges, layerOf) < fewest ? order : best
+}
+
+/**
+ * Tops of stacked boxes, each as near its wished top as the order allows:
+ * the tops that minimise the squared distance to `wished` while box `i + 1`
+ * starts at least `gap` below the bottom of box `i` (pool adjacent violators).
+ */
+function stackNear(wished: readonly number[], heights: readonly number[], gap: number): number[] {
+  // With the stacking offsets taken out, the tops must only not decrease.
+  const offsets: number[] = []
+  let offset = 0
+  for (let at = 0; at < wished.length; at++) {
+    offsets.push(offset)
+    offset += heights[at] + gap
+  }
+  const blocks: { sum: number; count: number }[] = []
+  for (let at = 0; at < wished.length; at++) {
+    blocks.push({ sum: wished[at] - offsets[at], count: 1 })
+    while (blocks.length > 1) {
+      const last = blocks[blocks.length - 1]
+      const before = blocks[blocks.length - 2]
+      if (before.sum / before.count <= last.sum / last.count) break
+      before.sum += last.sum
+      before.count += last.count
+      blocks.pop()
+    }
+  }
+  const tops: number[] = []
+  for (const block of blocks) for (let n = 0; n < block.count; n++) tops.push(block.sum / block.count + offsets[tops.length])
+  return tops
+}
+
+export interface LayoutInput {
+  /** Shown nodes, as `neighborhood` gives them. */
+  nodes: readonly ShownNode[]
+  /** Structural edges between shown nodes. */
+  edges: readonly { a: string; b: string }[]
+  /** How many stock rows a node lists. */
+  rows: (node: ShownNode) => number
+  gaps: FlowGaps
+  /** Where the operator dropped a node: its top-left corner, by node key. */
+  dragged?: Readonly<Record<string, FlowPoint>>
+}
+
+/**
+ * The layered layout, left to right (spec 60 §Spacing and layout). The hop-0
+ * set is the left layer and each further hop the next layer to the right.
+ * Within a layer the nodes are ordered to reduce edge crossings and stacked
+ * `gaps.node` apart, each as near the middle of its neighbours in the layer
+ * before as the stack allows. No two boxes the layout places overlap.
+ *
+ * A node the operator dragged sits exactly where it was dropped, and its
+ * place in its layer stays empty, so dropping a node moves no other node
+ * unless it is dropped on one. A laid-out node that would lie on a dropped
+ * node moves `gaps.node` below it, and the nodes under it in its layer make
+ * room. A dropped position of a node that is not shown is not read. Two
+ * dropped nodes lie where the operator put them, also on each other.
+ *
+ * It is computed from the structure, the row counts and the gaps only: the
+ * flows of a tick do not enter it, so a new tick moves no node.
+ */
+export function layoutLayered(input: LayoutInput): { boxes: Map<string, Box>; bounds: Box } {
+  const { nodes, gaps } = input
+  const byKey = new Map(nodes.map((node) => [node.key, node] as const))
+  const height = (key: string): number => nodeHeight(input.rows(byKey.get(key) as ShownNode))
+  const order = orderLayers(nodes, input.edges)
+  const neighbours = new Map<string, string[]>()
+  for (const edge of input.edges) {
+    if (!byKey.has(edge.a) || !byKey.has(edge.b)) continue
+    ;(neighbours.get(edge.a) ?? neighbours.set(edge.a, []).get(edge.a)!).push(edge.b)
+    ;(neighbours.get(edge.b) ?? neighbours.set(edge.b, []).get(edge.b)!).push(edge.a)
+  }
+
+  // Where the layout alone puts every node.
+  const placed = new Map<string, Box>()
+  order.forEach((layer, distance) => {
+    const heights = layer.map(height)
+    let tops: number[]
+    if (distance === 0) {
+      tops = stackNear(layer.map(() => 0), heights, gaps.node)
+    } else {
+      let below = 0
+      const wished = layer.map((key, at) => {
+        const centres = (neighbours.get(key) ?? [])
+          .map((other) => placed.get(other))
+          // Only the layers to the left are placed so far.
+          .filter((box): box is Box => box !== undefined)
+          .map((box) => box.y + box.height / 2)
+        // A node with no neighbour to the left follows the one above it.
+        const wish = centres.length ? centres.reduce((sum, centre) => sum + centre, 0) / centres.length - heights[at] / 2 : below
+        below = wish + heights[at] + gaps.node
+        return wish
+      })
+      tops = stackNear(wished, heights, gaps.node)
+    }
+    layer.forEach((key, at) => {
+      placed.set(key, { x: layerX(distance, gaps.layer), y: Math.round(tops[at]), width: NODE_WIDTH, height: heights[at] })
+    })
+  })
+
+  // Dropped nodes sit where they were dropped. Every other node that would
+  // lie on one moves below it, and the nodes under it in its layer make room.
+  const dragged = input.dragged ?? {}
+  const pinned: Box[] = []
+  for (const node of nodes) {
+    const at = Object.prototype.hasOwnProperty.call(dragged, node.key) ? dragged[node.key] : undefined
+    if (at) pinned.push({ x: at.x, y: at.y, width: NODE_WIDTH, height: height(node.key) })
+  }
+  const boxes = new Map<string, Box>()
+  if (pinned.length) {
+    for (const layer of order) {
+      let floor = -Infinity
+      for (const key of layer) {
+        if (Object.prototype.hasOwnProperty.call(dragged, key)) continue
+        const box = { ...(placed.get(key) as Box) }
+        box.y = Math.max(box.y, floor)
+        // Below every dropped node it would touch, however many lie in the way.
+        for (let moved = true; moved; ) {
+          moved = false
+          for (const pin of pinned) {
+            if (boxesOverlap(box, pin)) {
+              box.y = pin.y + pin.height + gaps.node
+              moved = true
+            }
+          }
+        }
+        floor = box.y + box.height + gaps.node
+        placed.set(key, box)
+      }
+    }
+  }
+  // In the order the nodes are shown.
+  for (const node of nodes) {
+    const at = Object.prototype.hasOwnProperty.call(dragged, node.key) ? dragged[node.key] : undefined
+    const box = placed.get(node.key) as Box
+    boxes.set(node.key, at ? { ...box, x: at.x, y: at.y } : box)
+  }
+  return { boxes, bounds: boundsOf(boxes.values()) }
 }

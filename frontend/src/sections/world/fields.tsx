@@ -62,6 +62,12 @@ export function Block({ title, label, selected, className, children }: BlockProp
   )
 }
 
+/** The actions of a block, under its fields: `Open in Flows` for the agent
+ *  or Pop the block shows (spec 60 §Open in Flows). */
+export function BlockActions({ children }: { children: ReactNode }) {
+  return <div className="flex flex-wrap items-center gap-x-4 gap-y-1">{children}</div>
+}
+
 export function Fields({ children }: { children: ReactNode }) {
   return <dl className="m-0 flex flex-wrap gap-x-4 gap-y-1 [overflow-wrap:anywhere]">{children}</dl>
 }

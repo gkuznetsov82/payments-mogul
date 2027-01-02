@@ -4,7 +4,9 @@
 // Agents on the web client, §In-app links). Handoff 96 criteria 1–4, 7 and 11:
 // the two named gate groups, the blocked current action, and the three Pop
 // figures that open their rows in Accounts / Balances (spec 60 §Gate actions
-// and container kinds).
+// and container kinds). Handoff 103 criterion 8: `Open in Flows` for the
+// selected vendor, the selected product, `MAL` when it is selected, and the
+// selected Pop (spec 60 §Open in Flows).
 // The ids below are fixture data of an invented world (src/test/harness.ts).
 
 import { render, screen, waitFor, within } from '@testing-library/react'
@@ -17,7 +19,7 @@ import { SCOPE_ALL, SCOPE_NONE } from '../scope'
 import { SessionContext } from '../session/context'
 import type { Session } from '../session/session'
 import { MockEventSource, connect, createServer, makeSnapshot, newSession, settle } from '../test/harness'
-import type { ContainerRow, Snapshot } from '../types'
+import type { ContainerRow, FlowNodeRef, Snapshot } from '../types'
 import { World } from './World'
 
 function show(session: Session) {
@@ -178,6 +180,14 @@ function partyLinks(scope: HTMLElement, id: string): HTMLElement[] {
     .filter((el) => el.classList.contains('link') && el.dataset.linkKind === 'party')
 }
 const JUMP_BUTTONS = ['Pipeline', 'Books / Ledgers', 'Accounts / Balances']
+/** `Open in Flows` (handoff 103): the visible words, and the accessible name
+ *  of the action for one node, which adds what it opens. */
+const OPEN_IN_FLOWS = 'Open in Flows'
+const flowName = (what: string) => `${OPEN_IN_FLOWS}: ${what}`
+/** Every `Open in Flows` action inside a scope, in document order. */
+function flowLinks(scope: HTMLElement): HTMLElement[] {
+  return [...scope.querySelectorAll<HTMLElement>('button[data-flow-link]')]
+}
 const NO_STREAM_NOTE = /No live stream: gate commands are disabled/
 const NO_PRODUCT_NOTE = 'Select a product to open its gates.'
 const ACK = 'Last command acknowledgement'
@@ -249,6 +259,9 @@ describe('World sub-tabs', () => {
     expect(select('Agent')).toHaveFocus()
     await user.tab()
     expect(link(block('Vendor v_issuer'), 'v_issuer')).toHaveFocus()
+    // The vendor's `Open in Flows` follows its id.
+    await user.tab()
+    expect(within(block('Vendor v_issuer')).getByRole('button', { name: flowName('v_issuer (vendor)') })).toHaveFocus()
 
     // A product heading is a button: Enter selects the product, and the next
     // stops are that product's own link and then its gate panel.
@@ -292,6 +305,9 @@ describe('World sub-tabs', () => {
       await user.tab()
       expect(within(gates).getByRole('button', { name })).toHaveFocus()
     }
+    // `Open in Flows` closes the row of jumps.
+    await user.tab()
+    expect(within(gates).getByRole('button', { name: flowName('p_card') })).toHaveFocus()
     // The panel is followed by the next product of the list.
     await user.tab()
     expect(screen.getByRole('button', { name: CARD_B })).toHaveFocus()
@@ -337,8 +353,10 @@ describe('World / Summary', () => {
     expect(field(mal, 'absorbed this tick')).toBe('70 / 1,400.00 USD')
     expect(field(mal, 'sink balance')).toBe('14,000.00 USD')
     // No gates and no product jump: its only control is the party link of
-    // its own id (spec 60 §In-app links, World).
+    // its own id (spec 60 §In-app links, World). `Open in Flows` is offered
+    // where `MAL` is the selected agent, on Agents, not on Summary.
     expect(within(mal).getAllByRole('button').map((el) => el.textContent)).toEqual(['MAL_X'])
+    expect(flowLinks(mal)).toHaveLength(0)
     expect(within(mal).queryByRole('combobox')).toBeNull()
 
     // No tick has committed in this session yet.
@@ -1045,6 +1063,8 @@ describe('World / Agents gate panel', () => {
     for (const name of [...gateButtons(), ...OLD_LABELS]) expect(screen.queryByRole('button', { name }), name).toBeNull()
     for (const name of [EVERYONE, ONE_PARTY]) expect(screen.queryByRole('group', { name })).toBeNull()
     for (const name of JUMP_BUTTONS) expect(screen.queryByRole('button', { name })).toBeNull()
+    // With no product selected the one `Open in Flows` is the vendor's.
+    expect(flowLinks(panel('Agents')).map((el) => el.getAttribute('aria-label'))).toEqual([flowName('v_issuer (vendor)')])
     expect(screen.queryByRole('combobox', { name: 'Counterparty' })).toBeNull()
     session.stop()
   })
@@ -1083,6 +1103,10 @@ describe('World / Agents gate panel', () => {
     expect(within(gates).getByText(SELECT_PARTY_NOTE)).toBeInTheDocument()
     expectBlocked(disableFor(), enableFor())
     for (const name of JUMP_BUTTONS) expect(within(gates).getByRole('button', { name })).toBeEnabled()
+    // The four destinations are one row: the three jumps, then `Open in Flows`.
+    const jumps = within(gates).getByRole('group', { name: 'Open this product in' })
+    expect(within(jumps).getAllByRole('button').map((b) => b.textContent)).toEqual([...JUMP_BUTTONS, OPEN_IN_FLOWS])
+    expect(within(jumps).getByRole('button', { name: flowName('p_card') })).toHaveClass('btn')
 
     // Document order: the product, its panel, the next product. On a narrow
     // page that puts the panel under the selected product.
@@ -1920,8 +1944,9 @@ describe('World / Agents gate panel', () => {
     expect(screen.queryByRole('combobox', { name: 'Counterparty' })).toBeNull()
     for (const name of [...gateButtons(), ...OLD_LABELS, ...JUMP_BUTTONS]) expect(screen.queryByRole('button', { name })).toBeNull()
     for (const name of [EVERYONE, ONE_PARTY]) expect(screen.queryByRole('group', { name })).toBeNull()
-    // Its only control is the party link of its own id.
-    expect(within(panel('Agents')).getAllByRole('button').map((b) => b.textContent)).toEqual(['MAL_X'])
+    // Its controls are the party link of its own id and `Open in Flows`.
+    expect(within(panel('Agents')).getAllByRole('button').map((b) => b.textContent)).toEqual(['MAL_X', OPEN_IN_FLOWS])
+    expect(flowLinks(block(MAL_ROW)).map((el) => el.getAttribute('aria-label'))).toEqual([flowName('MAL_X (MAL)')])
     session.stop()
   })
 
@@ -2167,6 +2192,7 @@ describe('World in-app links', () => {
     // MAL keeps its party link on its Agents row, and no product jump.
     expect(link(block(MAL_ROW), 'MAL_X')).toBeInTheDocument()
     for (const name of JUMP_BUTTONS) expect(screen.queryByRole('button', { name })).toBeNull()
+    expect(screen.queryByRole('group', { name: 'Open this product in' })).toBeNull()
     session.stop()
   })
 
@@ -2406,19 +2432,24 @@ describe('World in-app links', () => {
   it('writes every link as a keyboard-reachable button whose text is the literal id', async () => {
     const { session, user, view } = await mount(linkedWorld())
     const links = () => [...view.container.querySelectorAll<HTMLButtonElement>('button.link')]
+    // An id link reads as its literal id. `Open in Flows` is an action, not
+    // an id: it reads as its label and carries no link kind (handoff 103).
+    const isFlow = (b: HTMLElement) => b.hasAttribute('data-flow-link')
+    const idLinks = () => links().filter((b) => !isFlow(b) && b.dataset.linkKind !== 'balances')
     expect(links().map((b) => b.textContent)).toEqual(['MAL_X'])
 
     await openTab(user, 'Agents')
     await user.selectOptions(select('Agent'), 'v_issuer')
     await settle()
-    expect(links().map((b) => b.textContent)).toEqual(['v_issuer', 'pop_a'])
+    expect(idLinks().map((b) => b.textContent)).toEqual(['v_issuer', 'pop_a'])
+    expect(links().filter(isFlow).map((b) => [b.textContent, b.dataset.linkKind])).toEqual([[OPEN_IN_FLOWS, undefined]])
 
     await openTab(user, 'Pops')
-    // An id link reads as its literal id. The one link that is not an id is
-    // the instrument balance, which reads as its figure (handoff 96).
-    const idLinks = links().filter((b) => b.dataset.linkKind !== 'balances')
-    expect(idLinks.map((b) => b.textContent)).toEqual(['pop_a', 'v_bank', 'p_deposits', 'v_issuer', 'p_card', 'v_scheme', 'p_scheme'])
+    // The one link that is neither an id nor that action is the instrument
+    // balance, which reads as its figure (handoff 96).
+    expect(idLinks().map((b) => b.textContent)).toEqual(['pop_a', 'v_bank', 'p_deposits', 'v_issuer', 'p_card', 'v_scheme', 'p_scheme'])
     expect(links().filter((b) => b.dataset.linkKind === 'balances').map((b) => b.textContent)).toEqual(['9,000.00 USD'])
+    expect(links().filter(isFlow).map((b) => b.textContent)).toEqual([OPEN_IN_FLOWS])
     for (const b of links()) {
       expect(b.type).toBe('button')
       expect(b.tabIndex).toBe(0)
@@ -3019,6 +3050,263 @@ describe('World / Agents product jumps', () => {
     await settle()
     expect(session.getState().ui.section).toBe('books')
     expect(session.getState().ui.scope.booksProduct).toBe('p_scheme')
+    session.stop()
+  })
+})
+
+describe('World: Open in Flows (handoff 103 criterion 8)', () => {
+  beforeEach(() => MockEventSource.reset())
+
+  // Spec 60 §Open in Flows: the action switches to Flows, sets the focus to
+  // the named node and fits the view. It is offered for the selected vendor,
+  // the selected product, `MAL` when `MAL` is selected, and the selected Pop.
+
+  /**
+   * What the session held each time it arrived on Flows. The canvas answers
+   * a pending fit once it has measured itself, so `fitPending` is read when
+   * the session announces the move, before the section renders.
+   */
+  function watchFlows(session: Session) {
+    const arrivals: { focus: FlowNodeRef | null; fitPending: boolean }[] = []
+    let was = session.getState().ui.section
+    session.subscribe(() => {
+      const state = session.getState()
+      if (state.ui.section === 'flows' && was !== 'flows') arrivals.push({ focus: state.flows.focus, fitPending: state.flows.fitPending })
+      was = state.ui.section
+    })
+    return arrivals
+  }
+
+  const flowsTab = () => screen.getByRole('tab', { name: /Flows$/ })
+
+  function expectOnFlows(session: Session, arrivals: ReturnType<typeof watchFlows>, node: FlowNodeRef) {
+    expect(arrivals).toEqual([{ focus: node, fitPending: true }])
+    expect(session.getState().ui.section).toBe('flows')
+    expect(session.getState().flows.focus).toEqual(node)
+    expect(flowsTab()).toHaveAttribute('aria-selected', 'true')
+    expect(session.getState().linkNotice).toBeNull()
+    expect(screen.queryByRole('status', { name: 'Link notice' })).toBeNull()
+  }
+
+  /** Tab forward until `target` has focus; fails when the page has no such stop. */
+  async function tabTo(user: User, target: HTMLElement) {
+    for (let i = 0; i < 80 && document.activeElement !== target; i++) await user.tab()
+    expect(target).toHaveFocus()
+  }
+
+  interface Place {
+    name: string
+    node: FlowNodeRef
+    /** Brings the page to the place and returns its `Open in Flows` action. */
+    reach: (user: User) => Promise<HTMLElement>
+  }
+
+  const places: Place[] = [
+    {
+      name: 'the selected vendor',
+      node: { kind: 'vendor', id: 'v_scheme' },
+      reach: async (user) => {
+        await openTab(user, 'Agents')
+        await user.selectOptions(select('Agent'), 'v_scheme')
+        await settle()
+        return within(block('Vendor v_scheme')).getByRole('button', { name: flowName('v_scheme (vendor)') })
+      },
+    },
+    {
+      name: 'the selected product',
+      node: { kind: 'product', id: 'p_card_b' },
+      reach: async (user) => {
+        await openTab(user, 'Agents')
+        await pick(user, CARD_B)
+        return within(block('Gate panel p_card_b')).getByRole('button', { name: flowName('p_card_b') })
+      },
+    },
+    {
+      name: 'MAL when MAL is selected',
+      node: { kind: 'mal', id: 'MAL_X' },
+      reach: async (user) => {
+        await openTab(user, 'Agents')
+        await user.selectOptions(select('Agent'), 'MAL_X')
+        await settle()
+        return within(block(MAL_ROW)).getByRole('button', { name: flowName('MAL_X (MAL)') })
+      },
+    },
+    {
+      name: 'the selected Pop',
+      node: { kind: 'pop', id: 'pop_b' },
+      reach: async (user) => {
+        await openTab(user, 'Pops')
+        await user.selectOptions(select('Pop'), 'pop_b')
+        await settle()
+        return within(block('Pop pop_b')).getByRole('button', { name: flowName('pop_b (Pop)') })
+      },
+    },
+  ]
+
+  for (const place of places) {
+    it(`opens Flows on ${place.name}, by click`, async () => {
+      const { server, session, user } = await mountApp(twoProducts())
+      const action = await place.reach(user)
+      expect(action.tagName).toBe('BUTTON')
+      expect(action).toHaveAttribute('type', 'button')
+      expect(action).toHaveTextContent(new RegExp(`^${OPEN_IN_FLOWS}$`))
+      const world = session.getState().ui
+      const arrivals = watchFlows(session)
+
+      await user.click(action)
+      await settle()
+      expectOnFlows(session, arrivals, place.node)
+      // Client state only: the World selection stays, and nothing is sent.
+      expect(session.getState().ui.scope).toEqual(world.scope)
+      expect(session.getState().ui.subtab).toEqual(world.subtab)
+      expect(server.calls.filter((c) => c.method !== 'GET')).toHaveLength(0)
+      session.stop()
+    })
+
+    it(`opens Flows on ${place.name}, by Tab and Enter`, async () => {
+      const { session, user } = await mountApp(twoProducts())
+      const action = await place.reach(user)
+      const arrivals = watchFlows(session)
+      // From the top of the page, forward: the action is a tab stop.
+      ;(document.activeElement as HTMLElement | null)?.blur()
+      await tabTo(user, action)
+      await user.keyboard('{Enter}')
+      await settle()
+      expectOnFlows(session, arrivals, place.node)
+      session.stop()
+    })
+  }
+
+  it('offers the vendor, then the product once one is selected, each on its own block', async () => {
+    const { session, user } = await mountApp(twoProducts())
+    await openTab(user, 'Agents')
+    const names = () => flowLinks(panel('Agents')).map((el) => el.getAttribute('aria-label'))
+    expect(names()).toEqual([flowName('v_issuer (vendor)')])
+
+    await pick(user, CARD)
+    expect(names()).toEqual([flowName('v_issuer (vendor)'), flowName('p_card')])
+    // The product's action is the last of the row of jumps, a button like them.
+    const jumps = within(block('Gate panel p_card')).getByRole('group', { name: 'Open this product in' })
+    expect(within(jumps).getAllByRole('button').map((b) => b.textContent)).toEqual([...JUMP_BUTTONS, OPEN_IN_FLOWS])
+    // The vendor's is in the vendor block, and no product block holds one.
+    expect(flowLinks(block('Vendor v_issuer'))).toHaveLength(1)
+    expect(flowLinks(block('Product p_card'))).toHaveLength(0)
+    expect(flowLinks(block('Product p_card_b'))).toHaveLength(0)
+
+    await pick(user, CARD_B)
+    expect(names()).toEqual([flowName('v_issuer (vendor)'), flowName('p_card_b')])
+    session.stop()
+  })
+
+  it('leaves the three jumps and the id links as they were', async () => {
+    const { session, user } = await mountApp(twoProducts())
+    await openTab(user, 'Agents')
+    await pick(user, CARD)
+    const arrivals = watchFlows(session)
+
+    // The vendor id beside the vendor's action still opens its World view.
+    await user.click(link(block('Vendor v_issuer'), 'v_issuer'))
+    await settle()
+    expect(session.getState().ui).toMatchObject({ section: 'world', subtab: { world: 'agents' }, scope: { worldAgent: 'v_issuer' } })
+
+    // A jump beside the product's action still opens its own view.
+    await pick(user, CARD)
+    await user.click(within(block('Gate panel p_card')).getByRole('button', { name: 'Books / Ledgers' }))
+    await settle()
+    expect(session.getState().ui.section).toBe('books')
+    expect(session.getState().ui.scope.booksProduct).toBe('p_card')
+    expect(arrivals).toEqual([])
+    expect(session.getState().flows.focus).toBeNull()
+    session.stop()
+  })
+
+  it('opens the Pop from its id on Pops as before, with the action beside the fields', async () => {
+    const { session, user } = await mountApp(twoProducts())
+    await openTab(user, 'Pops')
+    const head = block('Pop pop_a')
+    expect(flowLinks(head).map((el) => el.getAttribute('aria-label'))).toEqual([flowName('pop_a (Pop)')])
+    // One action for the Pop: the instrument links offer none.
+    expect(flowLinks(panel('Pops'))).toHaveLength(1)
+    const arrivals = watchFlows(session)
+    await user.click(link(head, 'pop_a'))
+    await settle()
+    expect(session.getState().ui).toMatchObject({ section: 'world', subtab: { world: 'pops' }, scope: { worldPop: 'pop_a' } })
+    expect(arrivals).toEqual([])
+    session.stop()
+  })
+
+  it('keeps the hop count the operator set in Flows', async () => {
+    const { session, user } = await mountApp(twoProducts())
+    session.setFlowHops(3)
+    await openTab(user, 'Pops')
+    const arrivals = watchFlows(session)
+    await user.click(within(block('Pop pop_a')).getByRole('button', { name: flowName('pop_a (Pop)') }))
+    await settle()
+    expectOnFlows(session, arrivals, { kind: 'pop', id: 'pop_a' })
+    expect(session.getState().flows.hops).toBe(3)
+    session.stop()
+  })
+
+  it('stays available while no stream is live: the action is navigation, not a command', async () => {
+    const { server, session, user } = await mountApp(twoProducts())
+    await openTab(user, 'Agents')
+    await pick(user, CARD)
+    session.exit()
+    await settle()
+    expectBlocked(...gateButtons())
+    const action = within(block('Gate panel p_card')).getByRole('button', { name: flowName('p_card') })
+    expect(action).not.toHaveAttribute('aria-disabled')
+    expect(action).toBeEnabled()
+    const arrivals = watchFlows(session)
+    await user.click(action)
+    await settle()
+    expectOnFlows(session, arrivals, { kind: 'product', id: 'p_card' })
+    expect(server.calls.filter((c) => c.method !== 'GET')).toHaveLength(0)
+    session.stop()
+  })
+
+  it('opens the Pop when the selected product carries a Pop id', async () => {
+    // A product id that is a Pop is that Pop on the diagram (spec 60 §Layers).
+    const snapshot = twoProducts()
+    snapshot.vendors!.v_issuer.products!.pop_b = { product_id: 'pop_b', product_label: 'Same Id', product_class: 'GenericProduct' }
+    const { session, user } = await mountApp(snapshot)
+    await openTab(user, 'Agents')
+    await pick(user, 'Same Id (pop_b)')
+    const arrivals = watchFlows(session)
+    await user.click(within(block('Gate panel pop_b')).getByRole('button', { name: flowName('pop_b') }))
+    await settle()
+    expectOnFlows(session, arrivals, { kind: 'pop', id: 'pop_b' })
+    session.stop()
+  })
+
+  it('names no id of its own: the actions follow the snapshot', async () => {
+    const snapshot = makeSnapshot()
+    snapshot.vendors = {
+      other_vendor: {
+        vendor_id: 'other_vendor',
+        vendor_label: 'Other',
+        operational: true,
+        products: { other_product: { product_id: 'other_product', product_label: 'Other Product' } },
+      },
+    }
+    snapshot.pops = { other_pop: { pop_id: 'other_pop', pop_label: 'Other Pop', pop_count: 1 } }
+    snapshot.mal = { mal_id: 'OTHER_MAL', mal_label: 'Elsewhere' }
+    snapshot.containers = []
+    snapshot.ledgers = []
+    const { session, user } = await mountApp(snapshot)
+    await openTab(user, 'Agents')
+    await pick(user, 'Other Product (other_product)')
+    expect(flowLinks(panel('Agents')).map((el) => el.getAttribute('aria-label'))).toEqual([
+      flowName('other_vendor (vendor)'),
+      flowName('other_product'),
+    ])
+    await user.selectOptions(select('Agent'), 'OTHER_MAL')
+    await settle()
+    expect(flowLinks(panel('Agents')).map((el) => el.getAttribute('aria-label'))).toEqual([flowName('OTHER_MAL (MAL)')])
+    const arrivals = watchFlows(session)
+    await user.click(flowLinks(panel('Agents'))[0])
+    await settle()
+    expectOnFlows(session, arrivals, { kind: 'mal', id: 'OTHER_MAL' })
     session.stop()
   })
 })

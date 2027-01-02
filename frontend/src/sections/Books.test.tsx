@@ -2,22 +2,29 @@
 // its handoff 94 additions: the Movements filters (criteria 1 and 7; spec 60
 // §Web client filters and World layout) and the links from Ledgers to
 // Movements (criterion 9; spec 60 §In-app links, Books), and the holder of a
-// ledger kept per holder (spec 52 `ledgers`; spec 60 §Web client).
-// Ids below are fixture data of the harness world.
+// ledger kept per holder (spec 52 `ledgers`; spec 60 §Web client), and the
+// handoff 103 addition: `Open in Flows` beside every ledger row and beside
+// the ids of the Movements detail pane (criterion 8; spec 60 §Open in Flows).
+// Ids below are fixture data of the harness world; the default world is the
+// one captured from the engine (src/test/default-world.json).
 
 import { act, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { beforeEach, describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import App from '../App'
 import { filterKey } from '../filters'
 import { SCOPE_ALL } from '../scope'
 import { SessionContext } from '../session/context'
 import type { Session } from '../session/session'
+import { defaultWorld } from '../test/defaultWorld'
 import { MockEventSource, connect, createServer, makeSnapshot, rec, settle } from '../test/harness'
-import type { Envelope, Snapshot } from '../types'
+import type { Envelope, FlowNodeRef, Snapshot } from '../types'
 import { Books } from './Books'
 
 const CARD_PATH = '[Payables][p_card][To-p_scheme]'
+/** The title of the button that is a ledger line: it opens Movements. The
+ *  line's other button is `Open in Flows`, beside it (handoff 103). */
+const ROW_LINK_TITLE = 'Open the movements of this ledger'
 const SCHEME_PATH = '[Receivables][p_scheme][From-p_card]'
 
 function renderBooks(session: Session) {
@@ -273,7 +280,7 @@ describe('Books', () => {
         .getAllByTestId('ledger-row')
         .find((el) => el.querySelector('[data-field="holder_id"]')?.textContent === ` holder=${holder}`)
       if (!row) throw new Error(`no ledger row for holder ${holder}`)
-      return within(row).getByRole('button')
+      return within(row).getByTitle(ROW_LINK_TITLE)
     }
     expect(buttonOf('pop_a')).not.toBe(buttonOf('pop_b'))
 
@@ -1253,7 +1260,7 @@ function rowLink(path: string): HTMLElement {
     .getAllByTestId('ledger-row')
     .find((el) => el.querySelector('[data-cell="path"]')?.textContent === path)
   if (!row) throw new Error(`no ledger row for ${path}`)
-  return within(row).getByRole('button')
+  return within(row).getByTitle(ROW_LINK_TITLE)
 }
 const onMovements = () => {
   expect(screen.getByRole('tab', { name: /Books$/ })).toHaveAttribute('aria-selected', 'true')
@@ -1269,13 +1276,18 @@ describe('Books / Ledgers links to Movements (handoff 94 criterion 9)', () => {
     expect(headings.map((h) => within(h).getByRole('button').textContent)).toEqual(['p_card', 'p_scheme'])
     for (const row of within(ledgerRegion()).getAllByTestId('ledger-row')) {
       const buttons = within(row).getAllByRole('button')
-      // The whole row is the link: one button holding every cell, and no
-      // control inside it.
-      expect(buttons).toHaveLength(1)
+      // The line is the link: one button holding every cell, and no control
+      // inside it. `Open in Flows` is a second button beside it, a sibling
+      // (handoff 103).
+      expect(buttons).toHaveLength(2)
       expect(buttons[0].tagName).toBe('BUTTON')
       expect(buttons[0]).toHaveAttribute('type', 'button')
+      expect(buttons[0]).toHaveAttribute('title', ROW_LINK_TITLE)
       expect(buttons[0].querySelectorAll('[data-cell]')).toHaveLength(4)
+      expect(row.querySelectorAll('[data-cell]')).toHaveLength(4)
       expect(buttons[0].querySelector('button, a, select, input, [tabindex]')).toBeNull()
+      expect(buttons[1]).toHaveAttribute('data-flow-link')
+      expect(buttons[1].closest(`[title="${ROW_LINK_TITLE}"]`)).toBeNull()
     }
     // The link text is the line itself.
     expect(rowLink(CARD_PATH)).toHaveAccessibleName(`${CARD_PATH} fee_payable 6 42.10 USD`)
@@ -1558,9 +1570,12 @@ describe('Books / Movements detail-pane links (handoff 94 criterion 10)', () => 
     if (!line) throw new Error(`no movement line for ${id}`)
     return line
   }
+  /** The id links of the pane. `Open in Flows`, the second action beside a
+   *  party or product id (handoff 103), is not one of them. */
   const paneLinks = () =>
     within(detailPane())
       .queryAllByRole('button')
+      .filter((el) => !el.hasAttribute('data-flow-link'))
       .map((el) => `${el.getAttribute('data-link-kind')}:${el.textContent}`)
 
   it('links the party, product and invoice ids of the selected line, and no other field', async () => {
@@ -1572,8 +1587,10 @@ describe('Books / Movements detail-pane links (handoff 94 criterion 10)', () => 
     // the mode and the status are plain text.
     await user.click(lineOf('inv_three'))
     expect(paneLinks()).toEqual(['party:v_proc', 'party:v_scheme', 'invoice:inv_three', 'product:p_card'])
-    // The pane reads the same as without links: one `key: value` per line.
-    expect(detailPane().textContent).toContain('\n  creditor_agent_id: v_proc\n')
+    // One `key: value` per line, as without links; a party or product id is
+    // followed by `Open in Flows`, an invoice id is not (handoff 103).
+    expect(detailPane().textContent).toContain('\n  creditor_agent_id: v_proc · Open in Flows\n')
+    expect(detailPane().textContent).toContain('\n  invoice_id: inv_three\n')
     expect(detailPane().textContent).toContain('\n  fee_id: fee_kappa\n')
 
     // A posting names a product and no party.
@@ -1594,9 +1611,13 @@ describe('Books / Movements detail-pane links (handoff 94 criterion 10)', () => 
     expect(screen.getByTestId('link-notice')).toHaveTextContent('v_proc is not in the snapshot')
     expect(detailPane().textContent).toContain('invoice_id: inv_three')
 
-    // By keyboard: Tab from the pane reaches its first link, Enter follows it.
+    // By keyboard: Tab from the pane reaches its first link, then that id's
+    // `Open in Flows`, then the next link; Enter follows it.
     detailPane().focus()
     await user.tab()
+    expect(within(detailPane()).getByRole('button', { name: 'v_proc' })).toHaveFocus()
+    await user.tab()
+    expect(within(detailPane()).getByRole('button', { name: 'Open in Flows: v_proc' })).toHaveFocus()
     await user.tab()
     expect(within(detailPane()).getByRole('button', { name: 'v_scheme' })).toHaveFocus()
     await user.keyboard('{Enter}')
@@ -1614,6 +1635,383 @@ describe('Books / Movements detail-pane links (handoff 94 criterion 10)', () => 
     expect(session.getState().ui.scope.worldProduct).toBe('p_card')
     // The Books filters and the stored selection are not touched by leaving.
     expect(session.getState().ui.selected.books).not.toBeNull()
+    session.stop()
+  })
+})
+
+// ---- Open in Flows (handoff 103 criterion 8; spec 60 §Open in Flows): Books
+// / Ledgers offers the action for the product of a row, beside the row; the
+// Movements detail pane offers it beside each party and product id.
+
+describe('Books: Open in Flows (handoff 103 criterion 8)', () => {
+  beforeEach(() => MockEventSource.reset())
+
+  /**
+   * What the session held each time it arrived on Flows. The canvas answers
+   * a pending fit once it has measured itself, so `fitPending` is read when
+   * the session announces the move, before the section renders.
+   */
+  function watchFlows(session: Session) {
+    const arrivals: { focus: FlowNodeRef | null; fitPending: boolean }[] = []
+    let was = session.getState().ui.section
+    session.subscribe(() => {
+      const state = session.getState()
+      if (state.ui.section === 'flows' && was !== 'flows') arrivals.push({ focus: state.flows.focus, fitPending: state.flows.fitPending })
+      was = state.ui.section
+    })
+    return arrivals
+  }
+
+  function expectOnFlows(session: Session, arrivals: ReturnType<typeof watchFlows>, node: FlowNodeRef) {
+    expect(arrivals).toEqual([{ focus: node, fitPending: true }])
+    expect(session.getState().ui.section).toBe('flows')
+    expect(session.getState().flows.focus).toEqual(node)
+    expect(screen.getByRole('tab', { name: /Flows$/ })).toHaveAttribute('aria-selected', 'true')
+    expect(session.getState().linkNotice).toBeNull()
+    expect(screen.queryByTestId('link-notice')).not.toBeInTheDocument()
+  }
+
+  const rowOf = (path: string) => {
+    const row = within(ledgerRegion())
+      .getAllByTestId('ledger-row')
+      .find((el) => el.querySelector('[data-cell="path"]')?.textContent === path)
+    if (!row) throw new Error(`no ledger row for ${path}`)
+    return row
+  }
+  /** The `Open in Flows` actions of a row: `visible text | accessible name`. */
+  const flowActions = (row: HTMLElement) =>
+    [...row.querySelectorAll<HTMLElement>('button[data-flow-link]')].map((el) => `${el.textContent} | ${el.getAttribute('aria-label')}`)
+  const flowAction = (path: string) => {
+    const actions = rowOf(path).querySelectorAll<HTMLElement>('button[data-flow-link]')
+    expect(actions).toHaveLength(1)
+    return actions[0]
+  }
+
+  it('offers the product of every row beside the row, and nothing on a row that names no product or on a heading', async () => {
+    const snapshot = makeSnapshot()
+    snapshot.ledgers = [
+      ...(snapshot.ledgers ?? []),
+      { product_id: 'p_card', ledger_ref: 'customer_funds', holder_id: 'pop_a', path: '[Funds][p_card][pop_a]', currency: 'USD', net_amount: usd('10.00'), posting_count: 1 },
+      { ledger_ref: 'fee_payable', path: '[NoProduct]', currency: 'USD', net_amount: usd('2.00'), posting_count: 2 },
+      { path: '[Nothing]', currency: 'USD', net_amount: usd('3.00'), posting_count: 3 },
+    ]
+    const { session } = await startApp(snapshot)
+    expect(flowActions(rowOf(CARD_PATH))).toEqual(['Open in Flows | Open in Flows: p_card'])
+    expect(flowActions(rowOf(SCHEME_PATH))).toEqual(['Open in Flows | Open in Flows: p_scheme'])
+    // A ledger kept per holder: the product of the row, not its holder.
+    expect(flowActions(rowOf('[Funds][p_card][pop_a]'))).toEqual(['Open in Flows | Open in Flows: p_card'])
+    expect(flowActions(rowOf('[NoProduct]'))).toEqual([])
+    expect(flowActions(rowOf('[Nothing]'))).toEqual([])
+    for (const heading of within(ledgerRegion()).getAllByTestId('ledger-group-heading')) {
+      expect(heading.querySelector('[data-flow-link]')).toBeNull()
+    }
+    // The action is a sibling of the line's button inside the list item, in
+    // a cell of its own after the four ledger cells: no button in a button.
+    for (const row of within(ledgerRegion()).getAllByTestId('ledger-row')) {
+      expect(row.tagName).toBe('LI')
+      for (const action of row.querySelectorAll('button[data-flow-link]')) {
+        expect(action).toHaveAttribute('type', 'button')
+        expect(action).toHaveClass('link')
+        expect(action.parentElement).toHaveAttribute('data-flow-cell')
+        expect(action.parentElement?.parentElement).toBe(row)
+        expect(action.parentElement?.previousElementSibling).toBe(within(row).getByTitle(ROW_LINK_TITLE))
+        expect(action.closest('button:not([data-flow-link])')).toBeNull()
+      }
+    }
+    expect(ledgerRegion().querySelector('button button, a button, button a')).toBeNull()
+    // The ledger cells read as before.
+    expect(rowCells()).toContainEqual([CARD_PATH, 'fee_payable', '6', '42.10 USD'])
+    session.stop()
+  })
+
+  it.each(['click', 'keyboard'] as const)('opens Flows on the product of a ledger row, and does not open Movements (%s)', async (how) => {
+    const { server, session, user } = await startApp()
+    const opened = vi.spyOn(session, 'openBooksMovements')
+    const scope = session.getState().ui.scope
+    const arrivals = watchFlows(session)
+    const action = flowAction(SCHEME_PATH)
+    if (how === 'click') await user.click(action)
+    else {
+      // Tab goes from the line to its action; Enter activates it.
+      rowLink(SCHEME_PATH).focus()
+      await user.tab()
+      expect(action).toHaveFocus()
+      await user.keyboard('{Enter}')
+    }
+    expectOnFlows(session, arrivals, { kind: 'product', id: 'p_scheme' })
+    expect(opened).not.toHaveBeenCalled()
+    expect(session.getState().ui.subtab.books).toBe('ledgers')
+    // No Books filter was set or cleared, and the Ledgers scope stays.
+    expect(session.getState().ui.scope).toEqual(scope)
+    expect(server.calls.filter((c) => c.method !== 'GET')).toHaveLength(0)
+    session.stop()
+  })
+
+  it('leaves the line and the heading as they were: each still opens Movements', async () => {
+    const { session, user } = await startApp()
+    const arrivals = watchFlows(session)
+    await user.click(rowLink(CARD_PATH))
+    onMovements()
+    expect(filterValues()).toEqual(['p_card', 'fee_payable', SCOPE_ALL, SCOPE_ALL, SCOPE_ALL])
+    await user.click(screen.getByRole('tab', { name: 'Ledgers' }))
+    await user.click(headingLink('p_scheme'))
+    onMovements()
+    expect(filterValues()).toEqual(['p_scheme', SCOPE_ALL, SCOPE_ALL, SCOPE_ALL, SCOPE_ALL])
+    expect(arrivals).toEqual([])
+    expect(session.getState().flows.focus).toBeNull()
+    session.stop()
+  })
+
+  it('keeps the whole row the link to Movements: a click beside the action opens them once, and so does the line', async () => {
+    // Spec 60 §In-app links, Books: the whole row is the link. The action
+    // has a column of its own, so the rest of that column is the row still.
+    const snapshot = makeSnapshot()
+    snapshot.ledgers = [...(snapshot.ledgers ?? []), { path: '[Nothing]', currency: 'USD', net_amount: usd('3.00'), posting_count: 3 }]
+    const { session, user } = await startApp(snapshot)
+    const opened = vi.spyOn(session, 'openBooksMovements')
+    const arrivals = watchFlows(session)
+
+    // Beside the action, in its cell: the row, not the action.
+    const cell = flowAction(SCHEME_PATH).parentElement as HTMLElement
+    await user.click(cell)
+    expect(opened).toHaveBeenCalledTimes(1)
+    onMovements()
+    expect(filterValues()).toEqual(['p_scheme', 'fee_receivable', SCOPE_ALL, SCOPE_ALL, SCOPE_ALL])
+    expect(arrivals).toEqual([])
+
+    // The line itself opens them once, not a second time through the row.
+    await user.click(screen.getByRole('tab', { name: 'Ledgers' }))
+    opened.mockClear()
+    await user.click(rowLink(CARD_PATH))
+    expect(opened).toHaveBeenCalledTimes(1)
+    onMovements()
+    expect(filterValues()).toEqual(['p_card', 'fee_payable', SCOPE_ALL, SCOPE_ALL, SCOPE_ALL])
+
+    // A row with nothing to filter Movements by is no link, wherever it is clicked.
+    await user.click(screen.getByRole('tab', { name: 'Ledgers' }))
+    opened.mockClear()
+    await user.click(rowOf('[Nothing]'))
+    expect(opened).not.toHaveBeenCalled()
+    expect(screen.getByRole('tab', { name: 'Ledgers' })).toHaveAttribute('aria-selected', 'true')
+    expect(rowOf('[Nothing]')).not.toHaveClass('cursor-pointer')
+    expect(rowOf(CARD_PATH)).toHaveClass('cursor-pointer')
+    expect(session.getState().flows.focus).toBeNull()
+    session.stop()
+  })
+
+  it('orders Tab: the heading, then each line followed by its action', async () => {
+    const { session, user } = await startApp()
+    ledgerRegion().focus()
+    const stops: (Element | null)[] = []
+    for (let i = 0; i < 6; i++) {
+      await user.tab()
+      stops.push(document.activeElement)
+    }
+    expect(stops).toEqual([
+      headingLink('p_card'),
+      rowLink(CARD_PATH),
+      flowAction(CARD_PATH),
+      headingLink('p_scheme'),
+      rowLink(SCHEME_PATH),
+      flowAction(SCHEME_PATH),
+    ])
+    session.stop()
+  })
+
+  it('keeps a focused action under the operator when a new ledger sorts above it', async () => {
+    const { session, es, user } = await startApp()
+    const action = flowAction(SCHEME_PATH)
+    action.focus()
+    const base = makeSnapshot()
+    await emit(es, {
+      event: 'state_snapshot',
+      seq: 40,
+      data: makeSnapshot({
+        tick_id: 6,
+        ledgers: [
+          ...(base.ledgers ?? []),
+          { product_id: 'p_scheme', ledger_ref: 'inc_ref', path: INCOME_PATH, currency: 'USD', net_amount: usd('1.00'), posting_count: 1 },
+          { product_id: 'p_card', ledger_ref: 'cash_ref', path: CASH_PATH, currency: 'USD', net_amount: usd('1.00'), posting_count: 1 },
+        ],
+      }),
+    })
+    expect(rowCells().map((cells) => cells[0])).toEqual([CASH_PATH, CARD_PATH, INCOME_PATH, SCHEME_PATH])
+    expect(flowAction(SCHEME_PATH)).toBe(action)
+    expect(action).toHaveFocus()
+    const arrivals = watchFlows(session)
+    await user.keyboard('{Enter}')
+    expectOnFlows(session, arrivals, { kind: 'product', id: 'p_scheme' })
+    session.stop()
+  })
+
+  it('a product the snapshot does not carry leaves the operator on Ledgers and says so', async () => {
+    const snapshot = makeSnapshot()
+    snapshot.ledgers = [
+      ...(snapshot.ledgers ?? []),
+      { product_id: 'p_gone', ledger_ref: 'old_ref', path: '[Old][p_gone]', currency: 'USD', net_amount: usd('1.00'), posting_count: 1 },
+    ]
+    const { session, user } = await startApp(snapshot)
+    const opened = vi.spyOn(session, 'openBooksMovements')
+    const before = session.getState().ui
+    const arrivals = watchFlows(session)
+    const action = flowAction('[Old][p_gone]')
+    await user.click(action)
+    expect(arrivals).toEqual([])
+    expect(session.getState().ui).toEqual(before)
+    expect(session.getState().flows.focus).toBeNull()
+    expect(opened).not.toHaveBeenCalled()
+    expect(screen.getByRole('tab', { name: 'Ledgers' })).toHaveAttribute('aria-selected', 'true')
+    const notice = screen.getByRole('status', { name: 'Link notice' })
+    expect(within(notice).getByTestId('link-notice')).toHaveTextContent(/^p_gone is not in the snapshot: no product has that id\.$/)
+    expect(action).toHaveFocus()
+    // By keyboard the same.
+    await user.keyboard('{Enter}')
+    expect(session.getState().ui).toEqual(before)
+    expect(screen.getByTestId('link-notice')).toHaveTextContent('p_gone is not in the snapshot')
+    session.stop()
+  })
+
+  it('a ledger kept on a Pop id opens the Pop, and one kept on the MAL id opens MAL', async () => {
+    const snapshot = makeSnapshot()
+    snapshot.ledgers = [
+      { product_id: 'pop_a', ledger_ref: 'pop_ref', path: '[Pop][pop_a]', currency: 'USD', net_amount: usd('1.00'), posting_count: 1 },
+      { product_id: 'MAL_X', ledger_ref: 'mal_ref', path: '[Mal][MAL_X]', currency: 'USD', net_amount: usd('1.00'), posting_count: 1 },
+    ]
+    const { session, user } = await startApp(snapshot)
+    const arrivals = watchFlows(session)
+    await user.click(flowAction('[Pop][pop_a]'))
+    expectOnFlows(session, arrivals, { kind: 'pop', id: 'pop_a' })
+    await user.click(screen.getByRole('tab', { name: /Books$/ }))
+    arrivals.length = 0
+    await user.click(flowAction('[Mal][MAL_X]'))
+    expectOnFlows(session, arrivals, { kind: 'mal', id: 'MAL_X' })
+    session.stop()
+  })
+
+  it('stays available while no stream is live', async () => {
+    const { session, user } = await startApp()
+    await user.click(screen.getByRole('button', { name: 'Exit' }))
+    expect(session.getState().conn).toBe('exited')
+    const action = flowAction(CARD_PATH)
+    expect(action).toBeEnabled()
+    expect(action).not.toHaveAttribute('aria-disabled')
+    const arrivals = watchFlows(session)
+    await user.click(action)
+    expectOnFlows(session, arrivals, { kind: 'product', id: 'p_card' })
+    session.stop()
+  })
+
+  it('on the default world every ledger row opens the product it is kept on', async () => {
+    const world = defaultWorld()
+    const { session, user } = await startApp(world.snapshot, [])
+    const ledgers = world.snapshot.ledgers ?? []
+    expect(ledgers.length).toBeGreaterThan(5)
+    const products = Object.values(world.snapshot.vendors ?? {}).flatMap((vendor) => Object.keys(vendor.products ?? {}))
+    const rows = () => within(ledgerRegion()).getAllByTestId('ledger-row')
+    expect(rows()).toHaveLength(ledgers.length)
+    for (let i = 0; i < ledgers.length; i++) {
+      const row = rows()[i]
+      const path = row.querySelector('[data-cell="path"]')?.textContent
+      // Rows may share a path (one per holder): the row is found by position,
+      // its product by the ledger of that path and holder.
+      const holder = (row.querySelector('[data-field="holder_id"]')?.textContent ?? '').replace(' holder=', '')
+      const ledger = ledgers.find((l) => l.path === path && String(l.holder_id ?? '') === holder)!
+      const product = String(ledger.product_id)
+      expect(products).toContain(product)
+      const actions = row.querySelectorAll<HTMLElement>('button[data-flow-link]')
+      expect(actions).toHaveLength(1)
+      const arrivals = watchFlows(session)
+      await user.click(actions[0])
+      expectOnFlows(session, arrivals, { kind: 'product', id: product })
+      await user.click(screen.getByRole('tab', { name: /Books$/ }))
+    }
+    session.stop()
+  })
+
+  // ---- the Movements detail pane
+
+  const lineOf = (id: string) => {
+    const line = within(movementList())
+      .getAllByRole('option')
+      .find((el) => el.textContent?.includes(`=${id} `))
+    if (!line) throw new Error(`no movement line for ${id}`)
+    return line
+  }
+  const paneAction = (field: string) => {
+    const action = [...detailPane().querySelectorAll<HTMLElement>('button[data-flow-link]')].find((el) =>
+      (el.closest('[data-flow-action]')!.parentElement!.textContent ?? '').startsWith(`\n  ${field}: `),
+    )
+    if (!action) throw new Error(`no Open in Flows beside ${field}`)
+    return action
+  }
+
+  it('offers the action beside the party and product ids of the selected line, and none beside the invoice id', async () => {
+    const { session, user } = await startApp()
+    await user.click(screen.getByRole('tab', { name: 'Movements' }))
+    expect(detailPane().querySelector('[data-flow-link]')).toBeNull()
+    await user.click(lineOf('inv_three'))
+    const fields = [...detailPane().querySelectorAll<HTMLElement>('[data-flow-action]')].map(
+      (el) => /^\n {2}([a-z_]+): /.exec(el.parentElement!.textContent ?? '')?.[1],
+    )
+    expect(fields).toEqual(['creditor_agent_id', 'debtor_agent_id', 'product_id'])
+    const lines = (detailPane().textContent ?? '').split('\n')
+    expect(lines).toContain('  debtor_agent_id: v_scheme · Open in Flows')
+    expect(lines).toContain('  product_id: p_card · Open in Flows')
+    expect(lines).toContain('  invoice_id: inv_three')
+    session.stop()
+  })
+
+  it.each(['click', 'keyboard'] as const)('the action beside a product id and a party id of the pane opens Flows on that node (%s)', async (how) => {
+    const { session, user } = await startApp()
+    await user.click(screen.getByRole('tab', { name: 'Movements' }))
+    await user.click(lineOf('inv_three'))
+    const scope = session.getState().ui.scope
+    const selected = session.getState().ui.selected.books
+    const open = async (field: string) => {
+      const action = paneAction(field)
+      if (how === 'click') await user.click(action)
+      else {
+        const idLink = action.closest('[data-flow-action]')!.parentElement!.querySelector<HTMLElement>('button[data-link-kind]')!
+        idLink.focus()
+        await user.tab()
+        expect(action).toHaveFocus()
+        await user.keyboard('{Enter}')
+      }
+    }
+
+    const arrivals = watchFlows(session)
+    await open('product_id')
+    expectOnFlows(session, arrivals, { kind: 'product', id: 'p_card' })
+    // The Books filters and the selected line are as they were on return.
+    expect(session.getState().ui.scope).toEqual(scope)
+    expect(session.getState().ui.selected.books).toBe(selected)
+    await user.click(screen.getByRole('tab', { name: /Books$/ }))
+    onMovements()
+    expect(detailPane().textContent).toContain('invoice_id: inv_three')
+
+    arrivals.length = 0
+    await open('debtor_agent_id')
+    expectOnFlows(session, arrivals, { kind: 'vendor', id: 'v_scheme' })
+    session.stop()
+  })
+
+  it('a party of the pane the snapshot does not carry stays on Movements and says so; the World link beside it is as before', async () => {
+    const { session, user } = await startApp()
+    await user.click(screen.getByRole('tab', { name: 'Movements' }))
+    await user.click(lineOf('inv_three'))
+    const before = session.getState().ui
+    const arrivals = watchFlows(session)
+    await user.click(paneAction('creditor_agent_id'))
+    expect(arrivals).toEqual([])
+    expect(session.getState().ui).toEqual(before)
+    onMovements()
+    expect(screen.getByTestId('link-notice')).toHaveTextContent(/^v_proc is not in the snapshot: no party has that id\.$/)
+    expect(detailPane().textContent).toContain('invoice_id: inv_three')
+
+    // The World link of the product still opens World / Agents on it.
+    await user.click(within(detailPane()).getByRole('button', { name: 'p_card' }))
+    expect(session.getState().ui).toMatchObject({ section: 'world', scope: { worldAgent: 'v_issuer', worldProduct: 'p_card' } })
+    expect(arrivals).toEqual([])
     session.stop()
   })
 })

@@ -12,7 +12,10 @@ import { LogSection } from '../components/LogSection'
  * message kind, category, status, root intent, tick range and text; a product
  * jump from World / Agents lands here with product set; party, product and
  * invoice ids of the detail pane are links.
+ *
+ * Handoff 103 (spec 60 §Open in Flows): the product of the selected line is
+ * offered `Open in Flows` above the detail pane.
  */
 export function Pipeline() {
-  return <LogSection log="pipeline" label="Pipeline events" filterView="pipeline" focusTarget="pipeline" links />
+  return <LogSection log="pipeline" label="Pipeline events" filterView="pipeline" focusTarget="pipeline" links flowProduct />
 }

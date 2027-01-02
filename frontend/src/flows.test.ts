@@ -7,16 +7,19 @@
 // Handoff 96 (criterion 9; spec 60 §Container kinds, the last Links bullet):
 // a stock is labelled with the kind words Accounts / Balances uses, and a
 // Pop's cash-in-hand and bank-claim stocks open their Balances rows.
+//
+// Handoff 103 leaves every rule here as it is (criterion 9) and renames two
+// layer labels. Its own pure functions (the Focus list, the canvas arithmetic
+// and the layered layout that replaced the column layout of handoff 95) are
+// tested in `flows.layout.test.ts`.
 
 import { describe, expect, it } from 'vitest'
 import { KIND_WORDS, containerStatement, describeContainer, popCashTarget, popClaimTarget, rowKey, stockLabel } from './containers'
 import {
-  COLUMN_GAP,
   FLOW_LAYERS,
   HOPS_DEFAULT,
   HOPS_MAX,
   HOPS_MIN,
-  NODE_WIDTH,
   agentNodeKey,
   buildGraph,
   clampHops,
@@ -24,7 +27,6 @@ import {
   firstVendor,
   focusInSnapshot,
   holderNodeKey,
-  layoutNodes,
   listHoldsTick,
   neighborhood,
   nodeKey,
@@ -34,7 +36,7 @@ import {
   stocksOf,
   tickFlows,
 } from './flows'
-import type { FlowEdge, FlowGraph, Neighborhood, ShownNode, TickEvents } from './flows'
+import type { FlowEdge, FlowGraph, Neighborhood, TickEvents } from './flows'
 import { fmtAmount } from './format'
 import type { ContainerRow, FlowNodeRef, LogEntry, Money, Payload, PopSnap, ProductSnap, Snapshot } from './types'
 
@@ -193,11 +195,14 @@ describe('Flows constants (ADR-0011 decisions 4 and 8)', () => {
     expect([HOPS_MIN, HOPS_MAX, HOPS_DEFAULT]).toEqual([0, 8, 1])
   })
 
-  it('Money and Settlement are on, Population and Messages are off', () => {
+  it('Transfers and Payments are on, Population and Messages are off', () => {
+    // Handoff 103 (ADR-0011 decision 14): the operator reads the layer
+    // `money` as Transfers and `settlement` as Payments. The ids, and the
+    // events each layer reads, are those of handoff 95.
     expect(defaultLayers()).toEqual({ money: true, settlement: true, population: false, messages: false })
     expect(FLOW_LAYERS.map((layer) => [layer.id, layer.label])).toEqual([
-      ['money', 'Money'],
-      ['settlement', 'Settlement'],
+      ['money', 'Transfers'],
+      ['settlement', 'Payments'],
       ['population', 'Population'],
       ['messages', 'Messages'],
     ])
@@ -2125,80 +2130,5 @@ describe('listHoldsTick: the line cap drops the oldest lines first', () => {
   it('judges by the oldest line, which is the first', () => {
     expect(listHoldsTick(lines(6, 7, 7), 3, 7)).toBe(true)
     expect(listHoldsTick(lines(7, 7, 6), 3, 7)).toBe(false)
-  })
-})
-
-// ---------------------------------------------------------------- layout
-
-describe('layoutNodes: a computed layout', () => {
-  const graph = buildGraph(worldSnapshot())
-  const shownAt = (hops: number): ShownNode[] => (neighborhood(graph, { kind: 'vendor', id: 'v_zeta' }, hops) as Neighborhood).nodes
-  const rowsOf = (node: ShownNode): number => stocksOf(node, worldSnapshot()).length
-
-  it('puts one column per hop distance', () => {
-    const nodes = shownAt(4)
-    const { boxes } = layoutNodes(nodes, rowsOf)
-    expect(boxes.size).toBe(nodes.length)
-    const columns = new Map<number, Set<number>>()
-    for (const node of nodes) {
-      const box = boxes.get(node.key)!
-      if (!columns.has(node.distance)) columns.set(node.distance, new Set())
-      columns.get(node.distance)!.add(box.x)
-      expect(box.x).toBe(node.distance * (NODE_WIDTH + COLUMN_GAP))
-      expect(box.width).toBe(NODE_WIDTH)
-    }
-    for (const xs of columns.values()) expect(xs.size).toBe(1)
-    expect(new Set([...columns.values()].map((xs) => [...xs][0])).size).toBe(columns.size)
-  })
-
-  it('no two boxes overlap, and a column keeps the order of the nodes', () => {
-    const nodes = shownAt(8)
-    const { boxes, width, height } = layoutNodes(nodes, rowsOf)
-    const list = nodes.map((node) => ({ node, box: boxes.get(node.key)! }))
-    for (let i = 0; i < list.length; i++) {
-      for (let j = i + 1; j < list.length; j++) {
-        const a = list[i].box
-        const b = list[j].box
-        const apart = a.x + a.width <= b.x || b.x + b.width <= a.x || a.y + a.height <= b.y || b.y + b.height <= a.y
-        expect(apart).toBe(true)
-        if (list[i].node.distance === list[j].node.distance) expect(a.y + a.height).toBeLessThan(b.y)
-      }
-    }
-    for (const { box } of list) {
-      expect(box.x).toBeGreaterThanOrEqual(0)
-      expect(box.y).toBeGreaterThanOrEqual(0)
-      expect(box.x + box.width).toBeLessThanOrEqual(width)
-      expect(box.y + box.height).toBeLessThanOrEqual(height)
-    }
-  })
-
-  it('a box grows with the number of stock rows', () => {
-    const nodes = shownAt(1)
-    const flat = layoutNodes(nodes, () => 0).boxes
-    const tall = layoutNodes(nodes, (node) => (node.key === P('p_card') ? 5 : 0)).boxes
-    const taller = layoutNodes(nodes, (node) => (node.key === P('p_card') ? 6 : 0)).boxes
-    expect(tall.get(P('p_card'))!.height).toBeGreaterThan(flat.get(P('p_card'))!.height)
-    expect(taller.get(P('p_card'))!.height).toBeGreaterThan(tall.get(P('p_card'))!.height)
-    // Each row adds the same height.
-    expect(taller.get(P('p_card'))!.height - tall.get(P('p_card'))!.height).toBe((tall.get(P('p_card'))!.height - flat.get(P('p_card'))!.height) / 5)
-    expect(tall.get(V('v_zeta'))!.height).toBe(flat.get(V('v_zeta'))!.height)
-    // The node below a taller one moves down by as much.
-    expect(tall.get(P('p_extra'))!.y - flat.get(P('p_extra'))!.y).toBe(tall.get(P('p_card'))!.height - flat.get(P('p_card'))!.height)
-    // The bank has four rows in this world, the rail none.
-    const real = layoutNodes(nodes, rowsOf).boxes
-    expect(real.get(P('p_bank'))!.height).toBeGreaterThan(real.get(P('p_rail'))!.height)
-  })
-
-  it('is the same for the same input', () => {
-    const first = layoutNodes(shownAt(3), rowsOf)
-    const second = layoutNodes(shownAt(3), rowsOf)
-    expect([...second.boxes]).toEqual([...first.boxes])
-    expect([second.width, second.height]).toEqual([first.width, first.height])
-  })
-
-  it('an empty list has no box', () => {
-    const { boxes, height } = layoutNodes([], () => 0)
-    expect(boxes.size).toBe(0)
-    expect(height).toBe(0)
   })
 })

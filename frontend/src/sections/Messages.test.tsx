@@ -68,6 +68,16 @@ const list = () => screen.getByRole('listbox', { name: 'Messages' })
 const rows = () => within(list()).queryAllByRole('option')
 const rowTexts = () => rows().map((row) => row.textContent ?? '')
 const detail = () => screen.getByRole('region', { name: 'Messages detail' })
+/** Handoff 103 (spec 60 §Open in Flows): a party id or a product id of a
+ *  detail pane is followed by a second action, `Open in Flows`. */
+const isFlowLink = (el: Element) => el.hasAttribute('data-flow-link')
+/** The accessible names of the `Open in Flows` actions of the detail pane, in order. */
+const flowLinkNames = () =>
+  within(detail())
+    .getAllByRole('button')
+    .filter(isFlowLink)
+    .map((b) => b.getAttribute('aria-label'))
+const flowLink = (id: string) => within(detail()).getByRole<HTMLButtonElement>('button', { name: `Open in Flows: ${id}` })
 const markRead = () => screen.getByRole('button', { name: 'Mark read' })
 const drill = () => screen.getByRole('button', { name: 'Open in Obligations' })
 // The selected row of whichever section list is shown.
@@ -781,12 +791,17 @@ describe('Messages section', () => {
       'Mark read',
       'Open in Obligations',
     ])
-    const links = buttons.filter((b) => b.classList.contains('link'))
+    const links = buttons.filter((b) => b.classList.contains('link') && !isFlowLink(b))
     expect(links.map((b) => [b.textContent, b.getAttribute('data-link-kind')])).toEqual([
       ['v_issuer', 'party'],
       ['inv_fee_1', 'invoice'],
     ])
     for (const link of links) expect(detail()).toContainElement(link)
+    // Handoff 103: the party id is followed by `Open in Flows`. An invoice
+    // is no node of the diagram, so it has no such action.
+    const flowLinks = buttons.filter(isFlowLink)
+    expect(flowLinks.map((b) => [b.textContent, b.getAttribute('aria-label')])).toEqual([['Open in Flows', 'Open in Flows: v_issuer']])
+    for (const link of flowLinks) expect(detail()).toContainElement(link)
     await userEvent.click(markRead())
     await settle()
     expect(server.calls.filter((c) => c.method !== 'GET')).toHaveLength(0)
@@ -1412,10 +1427,17 @@ describe('Messages section: filters, closed drill-through and links (handoff 94)
     // The pane text is the literal record, links or not.
     expect(detail().textContent).toContain('agent_id: v_scheme')
     expect(detail().textContent).toContain('product_id: p_card')
-    expect(within(detail()).getAllByRole('button').map((b) => [b.textContent, b.getAttribute('data-link-kind')])).toEqual([
+    expect(
+      within(detail())
+        .getAllByRole('button')
+        .filter((b) => !isFlowLink(b))
+        .map((b) => [b.textContent, b.getAttribute('data-link-kind')]),
+    ).toEqual([
       ['v_scheme', 'party'],
       ['p_card', 'product'],
     ])
+    // Handoff 103: each is followed by `Open in Flows`. The World link stays.
+    expect(flowLinkNames()).toEqual(['Open in Flows: v_scheme', 'Open in Flows: p_card'])
 
     // A vendor opens World / Agents on that vendor.
     await userEvent.click(paneLink('v_scheme'))
@@ -1453,6 +1475,80 @@ describe('Messages section: filters, closed drill-through and links (handoff 94)
     expect(ui.scope.worldAgent).toBe('MAL_X')
     // The message is still the selected one, and nothing was sent.
     expect(ui.selected.message).not.toBeNull()
+    expect(server.calls).toHaveLength(calls)
+    end(session)
+  })
+
+  it('offers Open in Flows beside a party id and a product id of the detail pane (handoff 103 criterion 8)', async () => {
+    // Spec 60 §Open in Flows: a party id or a product id in a detail pane
+    // that handoff 94 already makes a link. It opens Flows with that node as
+    // the focus, keeps the hop count and fits the view.
+    const { session, es, server } = await mount()
+    session.setSection('messages')
+    await emit(
+      es,
+      msg(1, 5, { ...PLAIN, product_id: 'p_card' }),
+      msg(2, 5, { ...PLAIN, message_id: 'm_pop', agent_id: 'pop_a' }),
+      msg(3, 5, { ...PLAIN, message_id: 'm_mal', agent_id: 'MAL_X' }),
+    )
+    const calls = server.calls.length
+    const opened = async (row: RegExp, id: string) => {
+      session.setSection('messages')
+      await clickRow(row)
+      session.setFlowView({ x: 0, y: 0, zoom: 1 })
+      expect(session.getState().flows.fitPending).toBe(false)
+      await userEvent.click(flowLink(id))
+      const st = session.getState()
+      expect(st.ui.section).toBe('flows')
+      expect(st.flows.fitPending).toBe(true)
+      expect(st.flows.hops).toBe(1)
+      expect(st.linkNotice).toBeNull()
+      return st.flows.focus
+    }
+    expect(await opened(/id=m_plain/, 'v_scheme')).toEqual({ kind: 'vendor', id: 'v_scheme' })
+    expect(await opened(/id=m_plain/, 'p_card')).toEqual({ kind: 'product', id: 'p_card' })
+    expect(await opened(/id=m_pop/, 'pop_a')).toEqual({ kind: 'pop', id: 'pop_a' })
+    expect(await opened(/id=m_mal/, 'MAL_X')).toEqual({ kind: 'mal', id: 'MAL_X' })
+    // The message is still the selected one, and nothing was sent.
+    expect(session.getState().ui.selected.message).not.toBeNull()
+    expect(server.calls).toHaveLength(calls)
+    end(session)
+  })
+
+  it('Open in Flows on an id the snapshot does not carry stays in Messages and says so (handoff 103)', async () => {
+    const { session, es, user } = await mountShell()
+    await emit(es, msg(1, 5, { ...PLAIN, agent_id: 'v_left', product_id: 'p_left' }))
+    await clickRow(/m_plain/)
+    const flows = session.getState().flows
+    await user.click(flowLink('v_left'))
+    expect(await screen.findByTestId('link-notice')).toHaveTextContent('v_left is not in the snapshot')
+    expect(sectionTab(/Messages/)).toHaveAttribute('aria-selected', 'true')
+    await user.click(flowLink('p_left'))
+    await waitFor(() => expect(screen.getByTestId('link-notice')).toHaveTextContent('p_left is not in the snapshot'))
+    expect(sectionTab(/Messages/)).toHaveAttribute('aria-selected', 'true')
+    expect(selectedListRow()?.textContent).toContain('m_plain')
+    expect(session.getState().flows).toBe(flows)
+    end(session)
+  })
+
+  it('opens Flows from Open in Flows of the detail pane, by keyboard, in the shell (handoff 103)', async () => {
+    const { session, es, server, user } = await mountShell()
+    await emit(es, msg(1, 5, PLAIN))
+    await clickRow(/id=m_plain/)
+    const calls = server.calls.length
+    const action = flowLink('v_scheme')
+    // It is the stop after the id link it stands beside.
+    paneLink('v_scheme').focus()
+    await user.tab()
+    expect(action).toHaveFocus()
+    await user.keyboard('{Enter}')
+    await waitFor(() => expect(sectionTab(/Flows/)).toHaveAttribute('aria-selected', 'true'))
+    expect(screen.queryByRole('listbox', { name: 'Messages' })).toBeNull()
+    expect(screen.queryByTestId('link-notice')).toBeNull()
+    expect(session.getState().flows.focus).toEqual({ kind: 'vendor', id: 'v_scheme' })
+    // The message is still the selected one when the operator returns.
+    await user.click(sectionTab(/Messages/))
+    expect(selectedListRow()?.textContent).toContain('m_plain')
     expect(server.calls).toHaveLength(calls)
     end(session)
   })
@@ -1499,7 +1595,14 @@ describe('Messages section: filters, closed drill-through and links (handoff 94)
     await clickRow(/m_held/)
     // `settlement_demand_id` and `message_id` are plain text; the demand is
     // reached with Open in Obligations.
-    expect(within(detail()).getAllByRole('button').map((b) => b.textContent)).toEqual(['v_issuer'])
+    expect(
+      within(detail())
+        .getAllByRole('button')
+        .filter((b) => !isFlowLink(b))
+        .map((b) => b.textContent),
+    ).toEqual(['v_issuer'])
+    // Handoff 103: `Open in Flows` follows the party id, and no other field.
+    expect(flowLinkNames()).toEqual(['Open in Flows: v_issuer'])
     expect(detail().textContent).toContain('settlement_demand_id: sd_clearing')
     expect(detail().textContent).toContain('invoice_id: null')
     expect(drill()).toBeEnabled()

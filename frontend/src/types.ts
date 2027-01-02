@@ -223,6 +223,7 @@ export type FocusTarget =
   | 'accounts-balances'
   | 'world-agents'
   | 'world-pops'
+  | 'flows'
 
 /** A node of the neighborhood diagram (spec 60 §Neighborhood flows). */
 export type FlowNodeKind = 'vendor' | 'product' | 'pop' | 'mal'
@@ -242,6 +243,39 @@ export interface FlowsUi {
   /** Hop count, `0` through `8`. */
   hops: number
   layers: Record<FlowLayer, boolean>
+  /** `Node gap` and `Layer gap`, each `16` through `320` (handoff 103). */
+  gaps: FlowGaps
+  /** Whether a mark travels along the Transfers and Payments edges of a
+   *  newly committed tick. */
+  motion: boolean
+  /** Where the operator dropped a node: its top-left corner in diagram
+   *  units, by node key. Only nodes that are still shown are kept. */
+  dragged: Record<string, FlowPoint>
+  /** Pan and zoom of the canvas. */
+  view: FlowView
+  /** The view is to be fitted to the drawn nodes as soon as the canvas can
+   *  measure itself: after a focus change, `Open in Flows`, a hop change
+   *  that added a node, and a world reload. */
+  fitPending: boolean
+}
+
+/** A point of the diagram, or of the viewport. */
+export interface FlowPoint {
+  x: number
+  y: number
+}
+
+/** Where the diagram is drawn: a diagram point `p` is on screen at
+ *  `p * zoom + (x, y)`. */
+export interface FlowView {
+  x: number
+  y: number
+  zoom: number
+}
+
+export interface FlowGaps {
+  node: number
+  layer: number
 }
 
 export type ConnState =

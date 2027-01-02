@@ -107,6 +107,9 @@ const row = (id: string) => {
 const selector = (name: string) => screen.getByRole<HTMLSelectElement>('combobox', { name })
 const button = (name: string) => screen.getByRole<HTMLButtonElement>('button', { name })
 const pane = () => screen.getByRole('region', { name: 'Obligations detail' })
+/** Handoff 103 (spec 60 §Open in Flows): a party id or a product id of a
+ *  detail pane is followed by a second action, `Open in Flows`. */
+const isFlowLink = (el: Element) => el.hasAttribute('data-flow-link')
 
 async function choose(name: string, value: string): Promise<void> {
   fireEvent.change(selector(name), { target: { value } })
@@ -1734,8 +1737,49 @@ describe('Obligations section: status switch, filters and links (handoff 94)', (
     expect(pane()).toHaveTextContent('invoice_id: inv_mal')
     // A field that names no party, product or invoice is plain text.
     expect(within(pane()).queryByRole('button', { name: 'sd_absorb' })).toBeNull()
-    expect(within(pane()).getAllByRole('button').map((el) => el.textContent)).toEqual(['MAL_X', 'pop_a', 'inv_mal', 'p_scheme'])
+    expect(
+      within(pane())
+        .getAllByRole('button')
+        .filter((el) => !isFlowLink(el))
+        .map((el) => el.textContent),
+    ).toEqual(['MAL_X', 'pop_a', 'inv_mal', 'p_scheme'])
+    // Handoff 103: each party id and the product id is followed by `Open in
+    // Flows`. An invoice is no node of the diagram, so it has none.
+    expect(
+      within(pane())
+        .getAllByRole('button')
+        .filter(isFlowLink)
+        .map((el) => [el.textContent, el.getAttribute('aria-label')]),
+    ).toEqual([
+      ['Open in Flows', 'Open in Flows: MAL_X'],
+      ['Open in Flows', 'Open in Flows: pop_a'],
+      ['Open in Flows', 'Open in Flows: p_scheme'],
+    ])
     const calls = server.calls.length
+
+    // Open in Flows opens Flows with that node as the focus (handoff 103
+    // criterion 8), keeps the hop count and asks for a fit.
+    for (const [id, focus] of [
+      ['MAL_X', { kind: 'mal', id: 'MAL_X' }],
+      ['pop_a', { kind: 'pop', id: 'pop_a' }],
+      ['p_scheme', { kind: 'product', id: 'p_scheme' }],
+    ] as const) {
+      act(() => {
+        session.setSection('obligations')
+        session.setFlowView({ x: 0, y: 0, zoom: 1 })
+      })
+      fireEvent.click(link(`Open in Flows: ${id}`))
+      await flush()
+      const st = session.getState()
+      expect(st.ui.section).toBe('flows')
+      expect(st.flows.focus).toEqual(focus)
+      expect(st.flows.hops).toBe(1)
+      expect(st.flows.fitPending).toBe(true)
+      expect(st.linkNotice).toBeNull()
+      // The row is still the selected one.
+      expect(st.ui.selected.obligation).toBe('inv_mal')
+    }
+    act(() => session.setSection('obligations'))
 
     // A Pop id opens World / Pops on that Pop.
     fireEvent.click(link('pop_a'))

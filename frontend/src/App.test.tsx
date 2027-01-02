@@ -7,6 +7,11 @@
 // Handoff 95 criterion 1: key `8` opens Flows, the eighth section, and keys
 // `1`–`7` still open the parity sections (spec 60 §Web client "Shell",
 // §Neighborhood flows; spec 12 §Web client; ADR-0011 decision 3).
+// Handoff 103, for the shell: Flows has places to type (the Focus box, the
+// gaps), so a digit typed there is text; `Open in Flows` is a stop of the
+// Tab order; the view the canvas fitted is kept through a new tick and
+// through leaving Flows and returning (spec 60 §Flows navigation, layout and
+// layer names).
 
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
@@ -18,6 +23,7 @@ import { fmtAmount, fmtCount } from './format'
 import { SECTIONS, SUBTABS } from './nav'
 import { MockEventSource, connect, createServer, makeSnapshot, newSession, settle } from './test/harness'
 import type { MockServer } from './test/harness'
+import type { Session } from './session/session'
 import type { SectionId } from './types'
 
 /** The parity sections of keys `1`–`7`, then Flows on key `8`. */
@@ -52,6 +58,10 @@ const content = () => screen.getByRole('main', { name: 'Section content' })
 /** The hop control, which only Flows carries (spec 60 §Focus and hops: "The
  *  hop control is labeled `Hops`"). */
 const hopControl = () => within(content()).queryByRole('group', { name: 'Hops' })
+/** The canvas has answered the fit that was pending (handoff 103): from
+ *  here on the pan and the zoom are what the session holds, until the
+ *  operator or a focus change moves them. */
+const fitAnswered = (session: Session) => waitFor(() => expect(session.getState().flows.fitPending).toBe(false))
 const before = (a: Element, b: Element) => Boolean(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING)
 
 /** Elements the Tab key stops at, in document order. */
@@ -768,6 +778,7 @@ describe('App shell: Flows on key 8 (handoff 95 criterion 1)', () => {
     // Taken (the browser does not also act on it), as keys 1–7 are.
     expect(fireEvent.keyDown(window, { key: '8' })).toBe(false)
     await waitFor(() => expect(selectedSections()).toEqual(['8 Flows']))
+    await fitAnswered(session)
     const held = session.getState()
     expect(fireEvent.keyDown(window, { key: '8' })).toBe(false)
     await settle()
@@ -792,8 +803,7 @@ describe('App shell: Flows on key 8 (handoff 95 criterion 1)', () => {
     await user.keyboard('8')
     await waitFor(() => expect(selectedSections()).toEqual(['8 Flows']))
 
-    // The controls of Flows are buttons, not places to type: a digit pressed
-    // on any of them is still a section key.
+    // A digit pressed on a button of Flows is still a section key.
     // (The section is drawn again on every return, so each is found afresh.)
     const controls = () => within(content()).getAllByRole('button')
     expect(controls().length).toBeGreaterThan(hopButtons().length)
@@ -808,8 +818,22 @@ describe('App shell: Flows on key 8 (handoff 95 criterion 1)', () => {
       await user.keyboard('8')
       await waitFor(() => expect(selectedSections()).toEqual(['8 Flows']))
     }
-    // Nothing in Flows is a text entry that would swallow the section keys.
-    expect(content().querySelectorAll('input, select, textarea, [contenteditable]')).toHaveLength(0)
+    // Handoff 103: Flows has places to type, the Focus box among them. A
+    // digit typed there is text, as in every selector and filter box (spec 60
+    // §Review rulings (handoff 95): the section keys are ignored while a
+    // selector or a filter box has focus).
+    const entries = () => [...content().querySelectorAll<HTMLInputElement>('input, select, textarea')].filter((el) => !el.disabled)
+    expect(entries()).toContain(within(content()).getByRole('combobox', { name: 'Focus' }))
+    for (let at = 0; at < entries().length; at++) {
+      const entry = entries()[at]
+      entry.focus()
+      expect(entry).toHaveFocus()
+      for (const key of ['1', '7', '8']) {
+        await user.keyboard(key)
+        await settle(2)
+        expect(selectedSections(), `${entry.outerHTML.slice(0, 80)} ${key}`).toEqual(['8 Flows'])
+      }
+    }
     session.stop()
   })
 
@@ -846,8 +870,8 @@ describe('App shell: Flows on key 8 (handoff 95 criterion 1)', () => {
     const { session } = await openApp()
     await user.keyboard('8')
     await waitFor(() => expect(hopControl()).toHaveTextContent('1'))
-    // The first visit shows the defaults (spec 60: hop count 1; Money and
-    // Settlement on, Population and Messages off).
+    // The first visit shows the defaults (spec 60: hop count 1; Transfers and
+    // Payments on, Population and Messages off).
     expect(session.getState().flows.hops).toBe(1)
     expect(session.getState().flows.layers).toEqual({ money: true, settlement: true, population: false, messages: false })
 
@@ -856,13 +880,28 @@ describe('App shell: Flows on key 8 (handoff 95 criterion 1)', () => {
     session.setFlowLayer('messages', true)
     session.setFlowLayer('money', false)
     await waitFor(() => expect(hopControl()).toHaveTextContent('3'))
+    // The focus change asked for a fit; the canvas answers it.
+    await fitAnswered(session)
     const held = session.getState().flows
+    // The whole Flows state: what the operator set, the defaults of what they
+    // did not touch, and the view the canvas fitted.
     expect(held).toEqual({
       focus: { kind: 'product', id: 'p_scheme' },
       hops: 3,
       layers: { money: false, settlement: true, population: false, messages: true },
+      gaps: { node: 48, layer: 160 },
+      motion: true,
+      dragged: {},
+      view: { x: expect.any(Number), y: expect.any(Number), zoom: expect.any(Number) },
+      fitPending: false,
     })
-    const shown = content().innerHTML
+    expect(held.view.zoom).toBeGreaterThanOrEqual(0.1)
+    expect(held.view.zoom).toBeLessThanOrEqual(1)
+    // The markup of the section, without the ids React makes for one mount
+    // (a label and its box are joined by one; it is no part of the picture).
+    const picture = () => content().innerHTML.replace(/:r[0-9a-z]+:/g, ':id:')
+    const shown = picture()
+    expect(shown).toContain('Focus')
 
     // Leave by key to each other section and return by key 8.
     for (const key of ['1', '2', '3', '4', '5', '6', '7']) {
@@ -878,7 +917,7 @@ describe('App shell: Flows on key 8 (handoff 95 criterion 1)', () => {
       expect(hopControl()).not.toHaveTextContent('1')
     }
     // The section is drawn from what the session holds: the same picture.
-    expect(content().innerHTML).toBe(shown)
+    expect(picture()).toBe(shown)
 
     // The same by the tabs, and after stepping sub-tabs elsewhere.
     await user.click(screen.getByRole('tab', { name: /Accounts$/ }))
@@ -887,7 +926,7 @@ describe('App shell: Flows on key 8 (handoff 95 criterion 1)', () => {
     await user.click(screen.getByRole('tab', { name: /Flows$/ }))
     await waitFor(() => expect(hopControl()).toHaveTextContent('3'))
     expect(session.getState().flows).toBe(held)
-    expect(content().innerHTML).toBe(shown)
+    expect(picture()).toBe(shown)
     // Flows wrote nothing to the other sections either.
     expect(session.getState().ui.subtab).toEqual({ world: 'summary', books: 'ledgers', accounts: 'movements' })
     session.stop()
@@ -898,6 +937,8 @@ describe('App shell: Flows on key 8 (handoff 95 criterion 1)', () => {
     const { session } = await openApp()
     await user.keyboard('8')
     await waitFor(() => expect(hopControl()).toBeInTheDocument())
+    // The first frame is fitted; after that nothing here writes to the session.
+    await fitAnswered(session)
     const held = session.getState()
     const shown = content().innerHTML
 
@@ -941,6 +982,7 @@ describe('App shell: Flows on key 8 (handoff 95 criterion 1)', () => {
     const { session, server } = await openApp(createServer({ snapshot: makeSnapshot({ run_mode: 'running' }) }))
     await user.keyboard('8')
     await waitFor(() => expect(hopControl()).toBeInTheDocument())
+    await fitAnswered(session)
     const flows = session.getState().flows
     expect(screen.getByTestId('run-mode')).toHaveTextContent('RUNNING')
 
@@ -963,6 +1005,8 @@ describe('App shell: Flows on key 8 (handoff 95 criterion 1)', () => {
     await user.keyboard('8')
     await waitFor(() => expect(hopControl()).toBeInTheDocument())
     session.setFlowHops(2)
+    // Hop 2 added a node, so the view is fitted once more (spec 60 §Canvas).
+    await fitAnswered(session)
     const flows = session.getState().flows
     expect(screen.getByTestId('run-tick')).toHaveTextContent(/^5$/)
 
@@ -982,9 +1026,12 @@ describe('App shell: Flows on key 8 (handoff 95 criterion 1)', () => {
     await waitFor(() => expect(screen.getByTestId('run-tick')).toHaveTextContent(/^6$/))
     expect(screen.getByTestId('run-date')).toHaveTextContent('2030-03-07')
     // The new frame arrived under Flows: the section, the focus and the hop
-    // count are where the operator left them.
+    // count are where the operator left them, and so are the pan and the
+    // zoom (spec 60 §Canvas: a new tick keeps them).
     expect(selectedSections()).toEqual(['8 Flows'])
+    await settle()
     expect(session.getState().flows).toEqual(flows)
+    expect(session.getState().flows.view).toBe(flows.view)
     expect(hopControl()).toHaveTextContent('2')
     expect(server.calls.filter((c) => c.method === 'POST').map((c) => c.path)).toEqual(['/control/next_day'])
     session.stop()
@@ -998,6 +1045,7 @@ describe('App shell: Flows on key 8 (handoff 95 criterion 1)', () => {
     session.setFlowHops(4)
     await waitFor(() => expect(hopControl()).toHaveTextContent('4'))
     expect(screen.queryByLabelText('Lifecycle banner')).not.toBeInTheDocument()
+    await fitAnswered(session)
     const flows = session.getState().flows
 
     await user.click(screen.getByRole('button', { name: 'Exit' }))
@@ -1044,6 +1092,7 @@ describe('App shell: Flows on key 8 (handoff 95 criterion 1)', () => {
     const { session } = await openApp()
     await user.keyboard('8')
     await waitFor(() => expect(hopControl()).toBeInTheDocument())
+    await fitAnswered(session)
     const shown = session.getState().ui
     const flows = session.getState().flows
 
@@ -1222,6 +1271,7 @@ describe('App shell: Flows on key 8 (handoff 95 criterion 1)', () => {
     await user.keyboard('8')
     await waitFor(() => expect(hopControl()).toBeInTheDocument())
     session.setFlowHops(2)
+    await fitAnswered(session)
     const flows = session.getState().flows
 
     session.openFlow('money', 5)
@@ -1263,6 +1313,114 @@ describe('App shell: Flows on key 8 (handoff 95 criterion 1)', () => {
     await waitFor(() => expect(selectedSections()).toEqual(['8 Flows']))
     expect(session.getState().flows).toBe(flows)
     expect(hopControl()).toHaveTextContent('2')
+    session.stop()
+  })
+})
+
+describe('App shell: Open in Flows (handoff 103 criterion 8; spec 60 §Open in Flows)', () => {
+  beforeEach(() => MockEventSource.reset())
+  /** Decrease, then increase. */
+  const hopButtons = () => within(hopControl() as HTMLElement).getAllByRole('button')
+
+  it('switches the shell to Flows with the named node as the focus, from every other section', async () => {
+    const user = userEvent.setup()
+    const { session, server } = await openApp()
+    const posts = () => server.calls.filter((c) => c.method === 'POST')
+    const opens: [string, () => boolean, { kind: string; id: string }][] = [
+      ['1', () => session.openInFlows({ kind: 'vendor', id: 'v_scheme' }), { kind: 'vendor', id: 'v_scheme' }],
+      ['2', () => session.openProductInFlows('p_card'), { kind: 'product', id: 'p_card' }],
+      ['3', () => session.openProductInFlows('p_scheme'), { kind: 'product', id: 'p_scheme' }],
+      ['4', () => session.openIdInFlows('pop_a'), { kind: 'pop', id: 'pop_a' }],
+      ['5', () => session.openPartyInFlows('MAL_X'), { kind: 'mal', id: 'MAL_X' }],
+      ['6', () => session.openPartyInFlows('v_issuer'), { kind: 'vendor', id: 'v_issuer' }],
+      ['7', () => session.openPartyInFlows('pop_a'), { kind: 'pop', id: 'pop_a' }],
+    ]
+    for (const [key, open, focus] of opens) {
+      await user.keyboard(key)
+      await waitFor(() => expect(session.getState().ui.section).toBe(IDS[Number(key) - 1]))
+      expect(hopControl()).not.toBeInTheDocument()
+      expect(open(), key).toBe(true)
+      await waitFor(() => expect(selectedSections()).toEqual(['8 Flows']))
+      expect(session.getState().flows.focus).toEqual(focus)
+      // The hop count is the default until the operator sets one in Flows.
+      await waitFor(() => expect(hopControl()).toHaveTextContent('1'))
+      // The view is fitted on the new focus, and keyboard focus is in Flows
+      // (spec 60 §In-app links: a navigation moves focus to where it leads).
+      await fitAnswered(session)
+      await waitFor(() => expect(content().contains(document.activeElement)).toBe(true))
+      expect(screen.queryByRole('status', { name: 'Link notice' })).not.toBeInTheDocument()
+    }
+    // Client state: nothing was sent.
+    expect(posts()).toEqual([])
+    session.stop()
+  })
+
+  it('keeps the hop count the operator set in Flows', async () => {
+    const user = userEvent.setup()
+    const { session } = await openApp()
+    await user.keyboard('8')
+    await waitFor(() => expect(hopControl()).toHaveTextContent('1'))
+    await user.click(hopButtons()[1])
+    await user.click(hopButtons()[1])
+    await waitFor(() => expect(hopControl()).toHaveTextContent('3'))
+    await user.keyboard('4')
+    await waitFor(() => expect(hopControl()).not.toBeInTheDocument())
+    expect(session.openProductInFlows('p_scheme')).toBe(true)
+    await waitFor(() => expect(hopControl()).toHaveTextContent('3'))
+    expect(session.getState().flows).toMatchObject({ focus: { kind: 'product', id: 'p_scheme' }, hops: 3 })
+    session.stop()
+  })
+
+  it('an id the snapshot does not carry leaves the operator where they are and says so', async () => {
+    const user = userEvent.setup()
+    const { session } = await openApp()
+    await user.keyboard('4')
+    await waitFor(() => expect(selectedSections()).toEqual(['4 Accounts']))
+    const ui = session.getState().ui
+    const flows = session.getState().flows
+    for (const open of [
+      () => session.openInFlows({ kind: 'product', id: 'p_not_there' }),
+      () => session.openProductInFlows('p_not_there'),
+      () => session.openPartyInFlows('p_not_there'),
+      () => session.openIdInFlows('p_not_there'),
+    ]) {
+      expect(open()).toBe(false)
+      const status = await screen.findByRole('status', { name: 'Link notice' })
+      expect(status).toHaveTextContent('p_not_there is not in the snapshot')
+      expect(selectedSections()).toEqual(['4 Accounts'])
+      expect(session.getState().ui).toBe(ui)
+      expect(session.getState().flows).toBe(flows)
+      expect(hopControl()).not.toBeInTheDocument()
+      // The sentence stands between the section tabs and the section.
+      expect(before(screen.getByRole('tablist', { name: 'Sections' }), status)).toBe(true)
+      expect(before(status, content())).toBe(true)
+      session.dismissLinkNotice()
+      await waitFor(() => expect(screen.queryByRole('status', { name: 'Link notice' })).not.toBeInTheDocument())
+    }
+    // A link that does open Flows takes the sentence away.
+    session.openPartyInFlows('p_not_there')
+    await screen.findByRole('status', { name: 'Link notice' })
+    expect(session.openPartyInFlows('pop_a')).toBe(true)
+    await waitFor(() => expect(selectedSections()).toEqual(['8 Flows']))
+    expect(screen.queryByRole('status', { name: 'Link notice' })).not.toBeInTheDocument()
+    session.stop()
+  })
+
+  it('key 8 after Open in Flows changes nothing, and the keys 1–7 leave Flows as before', async () => {
+    const user = userEvent.setup()
+    const { session } = await openApp()
+    expect(session.openPartyInFlows('pop_a')).toBe(true)
+    await waitFor(() => expect(selectedSections()).toEqual(['8 Flows']))
+    await fitAnswered(session)
+    // Keyboard focus is on the diagram, not in a box: the digits are section keys.
+    await waitFor(() => expect(content().contains(document.activeElement)).toBe(true))
+    const held = session.getState()
+    await user.keyboard('8')
+    await settle()
+    expect(session.getState()).toBe(held)
+    await user.keyboard('3')
+    await waitFor(() => expect(selectedSections()).toEqual(['3 Books']))
+    expect(session.getState().flows).toBe(held.flows)
     session.stop()
   })
 })
@@ -1368,8 +1526,18 @@ describe('App shell: keyboard reach and page order (criterion 18)', () => {
       'Text',
     ]
     const liveOrder = [...COMMANDS, 'Exit', ...TABS, 'Older', 'Live', ...FILTERS, 'Pipeline events', 'Pipeline detail']
+    // Handoff 103: Pipeline offers `Open in Flows` for the product of the
+    // selected intent. It is one more stop, after the list whose selected
+    // line it acts on; every other stop is where it was.
+    const isFlowLink = (text: string) => text === 'Open in Flows' || text.startsWith('Open in Flows:')
+    const withoutFlowLink = (texts: string[]) => {
+      const stops = texts.filter(isFlowLink)
+      expect(stops).toHaveLength(1)
+      expect(texts.findIndex(isFlowLink)).toBeGreaterThan(texts.indexOf('Pipeline events'))
+      return texts.filter((text) => !isFlowLink(text))
+    }
     let walked = await walk()
-    expect(walked.map(name)).toEqual(liveOrder)
+    expect(withoutFlowLink(walked.map(name))).toEqual(liveOrder)
     expect(screen.queryByRole('button', { name: 'Reconnect' })).not.toBeInTheDocument()
     expect(walked.slice(COMMANDS.length + 1 + TABS.length).every((el) => content().contains(el))).toBe(true)
 
@@ -1383,15 +1551,16 @@ describe('App shell: keyboard reach and page order (criterion 18)', () => {
     walked = await walk()
     const names = walked.map(name)
     // The filters are client-local: they stay in the tab order with no stream.
-    expect(names).toEqual(['Exit', 'Reconnect', ...TABS, 'Live', ...FILTERS, 'Pipeline events', 'Pipeline detail'])
+    expect(withoutFlowLink(names)).toEqual(['Exit', 'Reconnect', ...TABS, 'Live', ...FILTERS, 'Pipeline events', 'Pipeline detail'])
     expect(screen.getByRole('banner', { name: 'Run strip' }).contains(walked[0])).toBe(true)
     expect(screen.getByLabelText('Lifecycle banner').contains(walked[1])).toBe(true)
     expect(walked.slice(2, 2 + TABS.length).every((el) => screen.getByRole('tablist', { name: 'Sections' }).contains(el))).toBe(true)
     expect(walked.slice(2 + TABS.length).every((el) => content().contains(el))).toBe(true)
 
-    // And back.
+    // And back: Shift+Tab returns to the stop before the detail pane.
     await user.tab({ shift: true })
-    expect(screen.getByRole('listbox', { name: 'Pipeline events' })).toHaveFocus()
+    expect(walked[walked.length - 2]).toHaveFocus()
+    expect(content().contains(document.activeElement)).toBe(true)
 
     // Reconnect, reached and pressed by keyboard: the commands return to the
     // tab order where they were.
@@ -1404,7 +1573,7 @@ describe('App shell: keyboard reach and page order (criterion 18)', () => {
     MockEventSource.last.open()
     await waitFor(() => expect(screen.queryByLabelText('Lifecycle banner')).not.toBeInTheDocument())
     walked = await walk()
-    expect(walked.map(name)).toEqual(liveOrder)
+    expect(withoutFlowLink(walked.map(name))).toEqual(liveOrder)
     session.stop()
   })
 

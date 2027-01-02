@@ -1,5 +1,6 @@
 import { Fragment, useEffect, useId } from 'react'
 import type { CSSProperties, ReactNode } from 'react'
+import { FlowLink } from '../../components/FlowLink'
 import { IdLink } from '../../components/IdLink'
 import { ScopeSelect } from '../../components/ScopeSelect'
 import { SCOPE_NONE, counterpartyOptions, malId, vendorIds, vendorLabel } from '../../scope'
@@ -12,6 +13,7 @@ import { MalRow } from './MalRow'
 import {
   AmountField,
   Block,
+  BlockActions,
   CountAmountField,
   CountField,
   DisabledCounterpartiesField,
@@ -225,7 +227,9 @@ function CounterpartyState({ id, disabled }: { id: string; disabled: boolean | n
  * vendor or a Pop, which starts unselected; `MAL` is never offered. The
  * current state is read from the snapshot, and the action that matches it is
  * the blocked one. A command only changes control state, at a tick boundary.
- * The three jumps open the other views of this product (spec 60 §In-app links).
+ * The three jumps open the other views of this product (spec 60 §In-app
+ * links); `Open in Flows` follows them in the same row and opens Flows with
+ * this product as the focus (spec 60 §Open in Flows).
  */
 function GatePanel({ vendorId, productId, product }: ProductProps) {
   const session = useSession()
@@ -340,6 +344,7 @@ function GatePanel({ vendorId, productId, product }: ProductProps) {
         <button type="button" className="btn" onClick={() => session.openAccountsBalances(productId)}>
           Accounts / Balances
         </button>
+        <FlowLink target={{ product: productId }} look="button" />
       </div>
     </Block>
   )
@@ -372,6 +377,9 @@ function VendorView({ vendorId, vendor, productId }: VendorProps) {
           <FlagField label="operational" record={vendor} field="operational" on="yes" off="no" />
           <TextField label="region" record={vendor} field="region_id" />
         </Fields>
+        <BlockActions>
+          <FlowLink target={{ node: { kind: 'vendor', id: vendorId } }} />
+        </BlockActions>
       </Block>
       {productIds.length === 0 ? (
         <Note>(no products)</Note>
@@ -413,7 +421,9 @@ function VendorView({ vendorId, vendor, productId }: VendorProps) {
  * vendor id in sort order. The other vendors are never shown. A product row
  * of the vendor is selectable and opens its gate panel; no product is
  * selected until the operator, or a product link, selects one. `MAL` has no
- * product rows and no gate panel.
+ * product rows and no gate panel. The selected vendor, the selected product
+ * and `MAL` when it is selected each offer `Open in Flows` (spec 60 §Open in
+ * Flows).
  */
 export function Agents() {
   const session = useSession()
@@ -451,7 +461,7 @@ export function Agents() {
         <ScopeSelect label="Agent" value={selected} options={options} onChange={(id) => session.setWorldAgent(id)} />
       </SelectSlot>
       {mal !== null && selected === mal && snap.mal ? (
-        <MalRow mal={snap.mal} />
+        <MalRow mal={snap.mal} flows />
       ) : vendor ? (
         <VendorView vendorId={selected} vendor={vendor} productId={productId} />
       ) : (

@@ -1,5 +1,7 @@
 import { memo, useEffect, useMemo, useRef } from 'react'
 import type { MouseEvent } from 'react'
+import { FlowLink } from '../components/FlowLink'
+import type { FlowLinkTarget } from '../components/FlowLink'
 import { IdLink } from '../components/IdLink'
 import type { IdLinkKind } from '../components/IdLink'
 import { LogSection } from '../components/LogSection'
@@ -156,11 +158,43 @@ function statementParts(d: ContainerDescription): StatementPart[] {
   return parts
 }
 
+/** One `Open in Flows` action of a row, with the id shown after the label
+ *  when the row offers two. */
+interface FlowAction {
+  target: FlowLinkTarget
+  id: string
+}
+
+/**
+ * The `Open in Flows` actions of a row (spec 60 §Open in Flows, Accounts /
+ * Balances): the product of the row, and the holder when that holder is a
+ * Pop. The product of a cash-in-hand row is the Pop itself and that of the
+ * `MAL` sink is `MAL`, so each offers that one node. A holder that is a
+ * product (an issuer's claim at its custodian) has no holder action. A row
+ * that names no product offers none for a product; its Pop holder, when it
+ * names one, is still offered.
+ */
+function flowActions(d: ContainerDescription, snapshot: Snapshot | null): FlowAction[] {
+  const actions: FlowAction[] = []
+  if (d.productId !== null) {
+    if (d.kind === 'cash_in_hand') return [{ target: { node: { kind: 'pop', id: d.productId } }, id: d.productId }]
+    if (d.kind === 'mal_sink') actions.push({ target: { node: { kind: 'mal', id: d.productId } }, id: d.productId })
+    else actions.push({ target: { product: d.productId }, id: d.productId })
+  }
+  const pops = snapshot?.pops
+  if (d.holderId !== null && pops != null && Object.prototype.hasOwnProperty.call(pops, d.holderId)) {
+    actions.push({ target: { node: { kind: 'pop', id: d.holderId } }, id: d.holderId })
+  }
+  return actions
+}
+
 interface KindLineProps {
   d: ContainerDescription
   marked: boolean
   /** Opens the cash row that backs the claim; absent when the row offers none. */
   onBackingCash?: () => void
+  /** `Open in Flows` for the product of the row and for a holder that is a Pop. */
+  flows: readonly FlowAction[]
 }
 
 /**
@@ -169,10 +203,12 @@ interface KindLineProps {
  * that product selected; the product the row is kept on, and the vendor that
  * owns it when the snapshot names one, open Agents; the `MAL` sink names
  * `MAL` as a party. A claim and an instrument balance offer `Backing cash`.
- * A click on a link stops at the link (`IdLink` does the same), so it does
- * not also reach the row and open Movements.
+ * Last come the `Open in Flows` actions of the row; when the row offers two,
+ * each shows the id it opens. A click on a link stops at the link (`IdLink`
+ * and `FlowLink` do the same), so it does not also reach the row and open
+ * Movements.
  */
-function KindLine({ d, marked, onBackingCash }: KindLineProps) {
+function KindLine({ d, marked, onBackingCash, flows }: KindLineProps) {
   return (
     <div className="tone-muted px-1 pt-1" data-testid="container-kind" data-kind={d.kind}>
       {marked && (
@@ -223,6 +259,12 @@ function KindLine({ d, marked, onBackingCash }: KindLineProps) {
           </button>
         </>
       )}
+      {flows.map((action, index) => (
+        <span key={index} data-testid="container-flow">
+          {' \u00b7 '}
+          <FlowLink target={action.target} suffix={flows.length > 1 ? action.id : undefined} />
+        </span>
+      ))}
     </div>
   )
 }
@@ -256,6 +298,7 @@ interface ItemProps {
 function ContainerItem({ row, snapshot, dp, scopedPop, popScope, marked }: ItemProps) {
   const session = useSession()
   const kind = useMemo(() => describeContainer(row, snapshot), [row, snapshot])
+  const flows = useMemo(() => flowActions(kind, snapshot), [kind, snapshot])
   const currency = text(row.currency)
   const amount = (value: unknown) => fmtAmount(value, dp, currency)
   const movement = [
@@ -329,7 +372,7 @@ function ContainerItem({ row, snapshot, dp, scopedPop, popScope, marked }: ItemP
       aria-current={marked ? 'true' : undefined}
       onClick={linked ? openMovements : undefined}
     >
-      <KindLine d={kind} marked={marked} onBackingCash={openBackingCash} />
+      <KindLine d={kind} marked={marked} onBackingCash={openBackingCash} flows={flows} />
       {linked ? (
         <button
           type="button"
@@ -537,7 +580,8 @@ function Balances() {
       <p className="tone-muted m-0 text-xs">
         Each row states its kind. Current balance is the authoritative balance of the snapshot. Movement net is a
         diagnostic total of transfers and is not the balance. A product heading or a container row opens its movements;
-        an id on the kind line opens its World view.
+        an id on the kind line opens its World view; Open in Flows opens the product of the row, or the Pop that holds
+        it, in Flows.
       </p>
       <section
         ref={regionRef}

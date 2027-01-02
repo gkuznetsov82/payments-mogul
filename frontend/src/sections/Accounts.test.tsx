@@ -3,10 +3,13 @@
 // (criteria 2 and 7; spec 60 §Web client filters and World layout) and the
 // links from Balances to Movements (criterion 9; spec 60 §In-app links,
 // Accounts), and the handoff 96 additions: the kind of each Balances row in
-// words and its links (criteria 5, 6, 8; spec 60 §Container kinds). The ids
-// below are fixture data of an invented world.
+// words and its links (criteria 5, 6, 8; spec 60 §Container kinds), and the
+// handoff 103 addition: `Open in Flows` on every Balances row and beside the
+// ids of the Movements detail pane (criterion 8; spec 60 §Open in Flows). The
+// ids below are fixture data of an invented world; the default world is the
+// one captured from the engine (src/test/default-world.json).
 
-import { act, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import App from '../App'
@@ -17,8 +20,9 @@ import { SessionContext } from '../session/context'
 import { LINE_CAP } from '../session/session'
 import type { Session } from '../session/session'
 import { rowKey } from '../containers'
+import { defaultWorld } from '../test/defaultWorld'
 import { MockEventSource, connect, createServer, makeSnapshot, rec, settle } from '../test/harness'
-import type { ContainerRow, Envelope, Snapshot } from '../types'
+import type { ContainerRow, Envelope, FlowNodeRef, Snapshot } from '../types'
 import { Accounts } from './Accounts'
 
 const money = (amount: string, currency = 'USD') => ({ amount, currency })
@@ -1850,9 +1854,12 @@ describe('Accounts / Movements detail-pane links (handoff 94 criterion 10)', () 
     if (!line) throw new Error(`no movement line for ${id}`)
     return line
   }
+  /** The id links of the pane. `Open in Flows`, the second action beside a
+   *  party, product or holder id (handoff 103), is listed by `paneFlows`. */
   const paneLinks = () =>
     within(detailPane())
       .queryAllByRole('button')
+      .filter((el) => !el.hasAttribute('data-flow-link'))
       .map((el) => `${el.getAttribute('data-link-kind')}:${el.textContent}`)
 
   it('links the owner, product and holder ids of the selected transfer, and no other field', async () => {
@@ -1871,7 +1878,8 @@ describe('Accounts / Movements detail-pane links (handoff 94 criterion 10)', () 
       'party:v_issuer',
       'product:p_card',
     ])
-    expect(detailPane().textContent).toContain('\n  source_agent_id: v_issuer\n')
+    // A linked party or product id is followed by `Open in Flows` (handoff 103).
+    expect(detailPane().textContent).toContain('\n  source_agent_id: v_issuer · Open in Flows\n')
     expect(detailPane().textContent).toContain('\n  source_container_ref: customer_funds\n')
     expect(detailPane().textContent).toContain('\n  reason_code: null\n')
 
@@ -2022,11 +2030,21 @@ const shownKinds = () =>
     expect(lines).toHaveLength(1)
     return `${lines[0].getAttribute('data-kind')} | ${within(lines[0]).getByTestId('container-statement').textContent}`
   })
-/** `link kind:text` of every link on the kind line of a row, in order. */
+/** `link kind:text` of every link on the kind line of a row, in order: the
+ *  id links and `Backing cash`. The `Open in Flows` actions that close the
+ *  line (handoff 103) are listed by `flowActions`. */
 const kindLinks = (path: string) =>
   within(kindLine(path))
     .queryAllByRole('button')
+    .filter((el) => !el.hasAttribute('data-flow-link'))
     .map((el) => `${el.getAttribute('data-link-kind') ?? 'action'}:${el.textContent}`)
+/** The `Open in Flows` actions of a row, in order: `visible text | accessible name`. */
+const flowActions = (path: string) =>
+  [...rowOf(path).querySelectorAll<HTMLElement>('button[data-flow-link]')].map(
+    (el) => `${el.textContent} | ${el.getAttribute('aria-label')}`,
+  )
+/** One `Open in Flows` action of a row, by what it opens: a product id, `<Pop id> (Pop)` or `<MAL id> (MAL)`. */
+const flowAction = (path: string, what: string) => within(kindLine(path)).getByRole('button', { name: `Open in Flows: ${what}` })
 const kindLink = (path: string, name: string) => within(kindLine(path)).getByRole('button', { name })
 const backingCash = (path: string) => within(kindLine(path)).getByRole('button', { name: 'Backing cash' })
 const markedPaths = () =>
@@ -2168,7 +2186,7 @@ describe('Accounts / Balances container kinds (handoff 96 criterion 5)', () => {
     // The Pop's claim: holder, custodian product, custodian vendor, backing cash.
     const claim = '[Container][prod_proto_bank_deposits][Deposit][pop_main][own_funds]'
     expect(kindLine(claim)).toHaveTextContent(
-      /^Claim of pop_main · own_funds, held at prod_proto_bank_deposits \(vendor vendor_proto_bank\) · Backing cash$/,
+      /^Claim of pop_main · own_funds, held at prod_proto_bank_deposits \(vendor vendor_proto_bank\) · Backing cash · Open in Flows: prod_proto_bank_deposits · Open in Flows: pop_main$/,
     )
     expect(kindLinks(claim)).toEqual(['holder:pop_main', 'product:prod_proto_bank_deposits', 'party:vendor_proto_bank', 'action:Backing cash'])
     // An issuer's claim is held by the instrument, a product: a holder link too.
@@ -2217,7 +2235,9 @@ describe('Accounts / Balances container kinds (handoff 96 criterion 5)', () => {
     await choose(productSelect(), 'p_bank', session)
     await choose(popSelect()!, 'All Pops', session)
     expect(statementOf(K_BANK_POP)).toBe('Claim of pop_a · pop_a_deposit, held at p_bank')
-    expect(kindLine(K_BANK_POP)).toHaveTextContent(/^Claim of pop_a · pop_a_deposit, held at p_bank \(vendor v_bank\) · Backing cash$/)
+    expect(kindLine(K_BANK_POP)).toHaveTextContent(
+      /^Claim of pop_a · pop_a_deposit, held at p_bank \(vendor v_bank\) · Backing cash · Open in Flows: p_bank · Open in Flows: pop_a$/,
+    )
     expect(kindLinks(K_BANK_POP)).toEqual(['holder:pop_a', 'product:p_bank', 'party:v_bank', 'action:Backing cash'])
     // Two claims of one holder differ in the claim ref they name.
     expect(statementOf(K_BANK_SETTLEMENT)).toBe('Claim of p_card · settlement, held at p_bank')
@@ -2235,20 +2255,20 @@ describe('Accounts / Balances container kinds (handoff 96 criterion 5)', () => {
     await choose(productSelect(), 'All', session)
     // Cash in hand: the Pop, its holder. There is no custodian and no vendor.
     expect(kindLinks(K_POP_CASH)).toEqual(['holder:pop_a'])
-    expect(kindLine(K_POP_CASH)).toHaveTextContent(/^Cash in hand of pop_a$/)
+    expect(kindLine(K_POP_CASH)).toHaveTextContent(/^Cash in hand of pop_a · Open in Flows$/)
     // The cash kinds and the sink: the product, and the vendor that owns it.
     expect(kindLinks(K_CARD_CASH)).toEqual(['product:p_card', 'party:v_issuer'])
-    expect(kindLine(K_CARD_CASH)).toHaveTextContent(/^Customer-funds cash of p_card \(vendor v_issuer\)$/)
+    expect(kindLine(K_CARD_CASH)).toHaveTextContent(/^Customer-funds cash of p_card \(vendor v_issuer\) · Open in Flows$/)
     expect(kindLinks(K_BANK_CASH)).toEqual(['product:p_bank', 'party:v_bank'])
     expect(kindLinks(K_SINK)).toEqual(['product:p_sink', 'party:v_sink'])
     expect(kindLinks(K_RAIL)).toEqual(['product:p_rail', 'party:v_rail'])
     // The MAL sink names MAL as a party.
     expect(kindLinks(K_MAL)).toEqual(['party:MAL_X'])
-    expect(kindLine(K_MAL)).toHaveTextContent(/^MAL sink \(party MAL_X\)$/)
+    expect(kindLine(K_MAL)).toHaveTextContent(/^MAL sink \(party MAL_X\) · Open in Flows$/)
     // An instrument balance: holder, instrument, vendor, backing cash.
     expect(kindLinks(K_CARD_BALANCE)).toEqual(['holder:pop_a', 'product:p_card', 'party:v_issuer', 'action:Backing cash'])
     expect(kindLine(K_CARD_BALANCE)).toHaveTextContent(
-      /^Instrument balance of pop_a, held at p_card \(vendor v_issuer\) · Backing cash$/,
+      /^Instrument balance of pop_a, held at p_card \(vendor v_issuer\) · Backing cash · Open in Flows: p_card · Open in Flows: pop_a$/,
     )
     const offered = screen
       .getAllByTestId('container-row')
@@ -2341,11 +2361,16 @@ describe('Accounts / Balances container kinds (handoff 96 criterion 5)', () => {
     // The row still says sink, so it is a sink; it is no longer MAL's.
     expect(statementOf(K_MAL)).toBe('Sink of MAL_X')
     // A claim is a claim whatever the product: its vendor follows the snapshot.
-    expect(kindLine(K_BANK_POP)).toHaveTextContent(/^Claim of pop_a · pop_a_deposit, held at p_bank \(vendor v_other\) · Backing cash$/)
+    // The first Pop left the snapshot: its id is a holder still, and no Pop
+    // to open in Flows, so the row offers the product alone.
+    expect(kindLine(K_BANK_POP)).toHaveTextContent(
+      /^Claim of pop_a · pop_a_deposit, held at p_bank \(vendor v_other\) · Backing cash · Open in Flows$/,
+    )
+    expect(flowActions(K_BANK_POP)).toEqual(['Open in Flows | Open in Flows: p_bank'])
 
     // No vendor carries the product: the vendor is left out, not invented.
     await emit(es, { event: 'state_snapshot', seq: 2, data: kindWorld(kindContainers(), { vendors: {} }) })
-    expect(kindLine(K_BANK_CASH)).toHaveTextContent(/^Cash of p_bank$/)
+    expect(kindLine(K_BANK_CASH)).toHaveTextContent(/^Cash of p_bank · Open in Flows$/)
     expect(kindLinks(K_BANK_POP)).toEqual(['holder:pop_a', 'product:p_bank', 'action:Backing cash'])
     // The instrument left the snapshot with its vendor: its id is no longer a
     // product the client knows. It is still the holder the row names, so the
@@ -2543,7 +2568,7 @@ describe('Accounts / Balances kind-line links (handoff 96 criteria 6 and 8)', ()
       const { session, user } = await onTwin()
       expect(statementOf(K_BANK_POP)).toBe('Claim of pop_a · pop_a_deposit, held at p_bank')
       expect(statementOf(K_POP_CASH)).toBe('Cash in hand of pop_a')
-      expect(kindLine(K_POP_CASH)).toHaveTextContent(/^Cash in hand of pop_a$/)
+      expect(kindLine(K_POP_CASH)).toHaveTextContent(/^Cash in hand of pop_a · Open in Flows$/)
       expect(kindLinks(K_BANK_POP)).toEqual(['holder:pop_a', 'product:p_bank', 'party:v_bank', 'action:Backing cash'])
       expect(kindLinks(K_POP_CASH)).toEqual(['holder:pop_a'])
       expect(kindLinks(K_CARD_BALANCE)).toEqual(['holder:pop_a', 'product:p_card', 'party:v_issuer', 'action:Backing cash'])
@@ -2971,6 +2996,420 @@ describe('Accounts / Balances: Backing cash and the row a link asks for (handoff
     expect(markedPaths()).toEqual([K_BANK_CASH])
     await user.click(kindLink(K_BANK_CASH, 'p_bank'))
     onWorld(session, 'agents')
+    session.stop()
+  })
+})
+
+// ---- Open in Flows (handoff 103 criterion 8; spec 60 §Open in Flows):
+// Accounts / Balances offers the action for the product of a row and for the
+// holder when that holder is a Pop; the Movements detail pane offers it
+// beside each party, product and holder id.
+
+describe('Accounts: Open in Flows (handoff 103 criterion 8)', () => {
+  beforeEach(() => MockEventSource.reset())
+
+  /**
+   * What the session held each time it arrived on Flows. The canvas answers
+   * a pending fit once it has measured itself, so `fitPending` is read when
+   * the session announces the move, before the section renders.
+   */
+  function watchFlows(session: Session) {
+    const arrivals: { focus: FlowNodeRef | null; fitPending: boolean }[] = []
+    let was = session.getState().ui.section
+    session.subscribe(() => {
+      const state = session.getState()
+      if (state.ui.section === 'flows' && was !== 'flows') arrivals.push({ focus: state.flows.focus, fitPending: state.flows.fitPending })
+      was = state.ui.section
+    })
+    return arrivals
+  }
+
+  function expectOnFlows(session: Session, arrivals: ReturnType<typeof watchFlows>, node: FlowNodeRef) {
+    expect(arrivals).toEqual([{ focus: node, fitPending: true }])
+    expect(session.getState().ui.section).toBe('flows')
+    expect(session.getState().flows.focus).toEqual(node)
+    expect(screen.getByRole('tab', { name: /Flows$/ })).toHaveAttribute('aria-selected', 'true')
+    expect(session.getState().linkNotice).toBeNull()
+    expect(screen.queryByTestId('link-notice')).not.toBeInTheDocument()
+  }
+
+  const activate = async (user: User, action: HTMLElement, how: 'click' | 'keyboard') => {
+    if (how === 'click') {
+      await user.click(action)
+      return
+    }
+    // Tab reaches the action from the control before it; Enter activates it.
+    const stops = [...balancesRegion().querySelectorAll<HTMLElement>('button')]
+    const at = stops.indexOf(action)
+    expect(at).toBeGreaterThan(0)
+    stops[at - 1].focus()
+    await user.tab()
+    expect(action).toHaveFocus()
+    await user.keyboard('{Enter}')
+  }
+
+  async function onKinds(over: Partial<Snapshot> = {}) {
+    const ctx = await mountApp(kindWorld(kindContainers(), over))
+    await choose(productSelect(), 'All', ctx.session)
+    return ctx
+  }
+
+  it('offers the product of every row, the Pop that holds it too, and one node for cash in hand and the MAL sink', async () => {
+    const { session } = await onKinds()
+    // Two actions on a row show the id each opens; one shows the label alone.
+    expect(flowActions(K_BANK_POP)).toEqual(['Open in Flows: p_bank | Open in Flows: p_bank', 'Open in Flows: pop_a | Open in Flows: pop_a (Pop)'])
+    expect(flowActions(K_CARD_BALANCE)).toEqual([
+      'Open in Flows: p_card | Open in Flows: p_card',
+      'Open in Flows: pop_a | Open in Flows: pop_a (Pop)',
+    ])
+    // A holder that is a product, an issuer's claim at its custodian, has no
+    // holder action: the row offers its product alone.
+    expect(flowActions(K_BANK_FEES)).toEqual(['Open in Flows | Open in Flows: p_bank'])
+    expect(flowActions(K_BANK_SETTLEMENT)).toEqual(['Open in Flows | Open in Flows: p_bank'])
+    // A row with no holder: the product.
+    expect(flowActions(K_BANK_CASH)).toEqual(['Open in Flows | Open in Flows: p_bank'])
+    expect(flowActions(K_CARD_CASH)).toEqual(['Open in Flows | Open in Flows: p_card'])
+    expect(flowActions(K_SINK)).toEqual(['Open in Flows | Open in Flows: p_sink'])
+    expect(flowActions(K_RAIL)).toEqual(['Open in Flows | Open in Flows: p_rail'])
+    // The product of a cash-in-hand row is the Pop itself; the MAL sink is MAL.
+    expect(flowActions(K_POP_CASH)).toEqual(['Open in Flows | Open in Flows: pop_a (Pop)'])
+    expect(flowActions(K_MAL)).toEqual(['Open in Flows | Open in Flows: MAL_X (MAL)'])
+    // Every row offers at least one, on its kind line, after the other links.
+    for (const row of screen.getAllByTestId('container-row')) {
+      const line = within(row).getByTestId('container-kind')
+      const buttons = [...line.querySelectorAll('button')]
+      const flows = buttons.filter((b) => b.hasAttribute('data-flow-link'))
+      expect(flows.length).toBeGreaterThan(0)
+      expect(buttons.slice(-flows.length)).toEqual(flows)
+      expect(row.querySelectorAll('button[data-flow-link]')).toHaveLength(flows.length)
+      for (const b of flows) {
+        expect(b).toHaveAttribute('type', 'button')
+        expect(b).toHaveClass('link')
+        expect(b.closest('button:not([data-flow-link])')).toBeNull()
+      }
+    }
+    session.stop()
+  })
+
+  const opens: [what: string, path: string, name: string, node: FlowNodeRef][] = [
+    ['the product of a row with no holder', K_CARD_CASH, 'p_card', { kind: 'product', id: 'p_card' }],
+    ['the product of a Pop-held claim', K_BANK_POP, 'p_bank', { kind: 'product', id: 'p_bank' }],
+    ['the Pop that holds a claim', K_BANK_POP, 'pop_a (Pop)', { kind: 'pop', id: 'pop_a' }],
+    ['the product of an instrument balance', K_CARD_BALANCE, 'p_card', { kind: 'product', id: 'p_card' }],
+    ['the Pop that holds an instrument balance', K_CARD_BALANCE, 'pop_a (Pop)', { kind: 'pop', id: 'pop_a' }],
+    ['the custodian of an issuer claim', K_BANK_FEES, 'p_bank', { kind: 'product', id: 'p_bank' }],
+    ['the Pop of a cash-in-hand row', K_POP_CASH, 'pop_a (Pop)', { kind: 'pop', id: 'pop_a' }],
+    ['MAL from the MAL sink', K_MAL, 'MAL_X (MAL)', { kind: 'mal', id: 'MAL_X' }],
+  ]
+  const cases = opens.flatMap((open) => (['click', 'keyboard'] as const).map((how) => [...open, how] as const))
+
+  it.each(cases)('opens Flows on %s (%s %s, %s)', async (_what, path, name, node, how) => {
+    const { server, session, user } = await onKinds()
+    const opened = vi.spyOn(session, 'openAccountsMovements')
+    const scope = session.getState().ui.scope
+    const arrivals = watchFlows(session)
+    await activate(user, flowAction(path, name), how)
+    expectOnFlows(session, arrivals, node)
+    // The row did not also fire: Movements was not opened and no filter moved.
+    expect(opened).not.toHaveBeenCalled()
+    expect(session.getState().ui.subtab.accounts).toBe('balances')
+    expect(session.getState().ui.scope).toEqual(scope)
+    expect(accountsFilterKeys(session)).toEqual([])
+    expect(server.calls.filter((c) => c.method !== 'GET')).toHaveLength(0)
+    session.stop()
+  })
+
+  it('leaves the rest of the row as it was: the Movements button, a click on the row, and the links beside the action', async () => {
+    const { session, user } = await onKinds()
+    const arrivals = watchFlows(session)
+
+    // The Movements button of the row.
+    await user.click(rowLink(K_BANK_POP))
+    onMovements()
+    expect(filterValues()).toEqual(['p_bank', 'deposit_container', ALL, 'pop_a', 'pop_a_deposit', ALL])
+    await backToBalances(user)
+
+    // A click on the row outside any control.
+    await user.click(within(rowOf(K_BANK_POP)).getByTestId('container-kind-word'))
+    onMovements()
+    await backToBalances(user)
+
+    // The holder link beside the action opens the Pop's World view.
+    await user.click(kindLink(K_BANK_POP, 'pop_a'))
+    expect(session.getState().ui).toMatchObject({ section: 'world', subtab: { world: 'pops' }, scope: { worldPop: 'pop_a' } })
+    await backToAccounts(user)
+
+    // Backing cash stays on Balances and marks the cash row.
+    await user.click(backingCash(K_BANK_POP))
+    onBalances(session)
+    expect(markedPaths()).toEqual([K_BANK_CASH])
+
+    expect(arrivals).toEqual([])
+    expect(session.getState().flows.focus).toBeNull()
+    session.stop()
+  })
+
+  it('stops at the action: a click on it does not reach the row', async () => {
+    const { session, user } = await onKinds()
+    const opened = vi.spyOn(session, 'openAccountsMovements')
+    // A product the snapshot does not carry, so the operator stays on the
+    // row and anything the row did would show.
+    await act(async () => {
+      MockEventSource.last.emit({
+        event: 'state_snapshot',
+        seq: 50,
+        data: kindWorld([...kindContainers(), kindRow('p_gone', 'vault', '[Kind][p_gone][Vault]')]),
+      })
+      await settle()
+    })
+    const before = session.getState().ui
+    await user.click(flowAction('[Kind][p_gone][Vault]', 'p_gone'))
+    expect(opened).not.toHaveBeenCalled()
+    expect(session.getState().ui).toEqual(before)
+    onBalances(session)
+    session.stop()
+  })
+
+  it('an id the snapshot does not carry leaves the operator on Balances and says so', async () => {
+    // The invented world keeps containers of products no vendor lists.
+    const { session, user } = await mountApp()
+    await choose(productSelect(), 'All', session)
+    const before = session.getState().ui
+    const arrivals = watchFlows(session)
+    const action = within(rowOf(PATH_BANK_ISSUER)).getByRole('button', { name: 'Open in Flows: p_bank' })
+
+    await user.click(action)
+    expect(arrivals).toEqual([])
+    expect(session.getState().ui).toEqual(before)
+    expect(session.getState().flows.focus).toBeNull()
+    onBalances(session)
+    // The notice is the session's own text, between the section tabs and the section.
+    const notice = screen.getByRole('status', { name: 'Link notice' })
+    expect(within(notice).getByTestId('link-notice')).toHaveTextContent(/^p_bank is not in the snapshot: no product has that id\.$/)
+    expect(session.getState().linkNotice).toBe('p_bank is not in the snapshot: no product has that id.')
+    // The row is still there, with its action, and the action keeps focus.
+    expect(action).toBeInTheDocument()
+    expect(action).toHaveFocus()
+
+    // By keyboard the same, and a later action that resolves clears the notice.
+    await user.keyboard('{Enter}')
+    expect(session.getState().ui).toEqual(before)
+    expect(screen.getByTestId('link-notice')).toHaveTextContent('p_bank is not in the snapshot')
+    await user.click(within(rowOf(PATH_CARD_OWN)).getByRole('button', { name: 'Open in Flows: p_card' }))
+    expectOnFlows(session, arrivals, { kind: 'product', id: 'p_card' })
+    session.stop()
+  })
+
+  it('a holder named only by pop_id, or by a holder_id that is a Pop, is offered; one that is no Pop of the snapshot is not', async () => {
+    const { session } = await mountApp()
+    await choose(productSelect(), 'All', session)
+    // `pop_id` names the holder of an instrument balance row.
+    expect(flowActions(PATH_CARD_A)).toEqual(['Open in Flows: p_card | Open in Flows: p_card', 'Open in Flows: pop_a | Open in Flows: pop_a (Pop)'])
+    // `pop_b` is no Pop of this snapshot: the row offers its product alone.
+    expect(flowActions(PATH_CARD_B)).toEqual(['Open in Flows | Open in Flows: p_card'])
+    // A custodian claim held by an instrument: the custodian alone.
+    expect(flowActions(PATH_BANK_ISSUER)).toEqual(['Open in Flows | Open in Flows: p_bank'])
+    // A row with almost no fields still names its product.
+    expect(flowActions(PATH_BARE)).toEqual(['Open in Flows | Open in Flows: p_bare'])
+    session.stop()
+  })
+
+  it('a row that names no product offers its Pop holder alone, and a row that names neither offers nothing', async () => {
+    const rows = [
+      { path: '[O][nothing]', currency: 'USD', current_balance: 1 },
+      { path: '[O][holder only]', holder_id: 'pop_a', claim_ref: 'c', currency: 'USD' },
+      { path: '[O][product holder only]', holder_id: 'p_card', claim_ref: 'c', currency: 'USD' },
+    ]
+    const { session, user } = await mountApp(kindWorld(rows))
+    await choose(productSelect(), 'All', session)
+    expect(flowActions('[O][nothing]')).toEqual([])
+    expect(flowActions('[O][product holder only]')).toEqual([])
+    expect(flowActions('[O][holder only]')).toEqual(['Open in Flows | Open in Flows: pop_a (Pop)'])
+    const arrivals = watchFlows(session)
+    await user.click(flowAction('[O][holder only]', 'pop_a (Pop)'))
+    expectOnFlows(session, arrivals, { kind: 'pop', id: 'pop_a' })
+    session.stop()
+  })
+
+  it('opens the Pop, not the vendor, when a vendor carries the id of the Pop', async () => {
+    const vendors = kindVendors()
+    vendors.pop_a = { ...kindVendor('pop_a', 'p_twin', 'GenericProduct'), vendor_label: 'Twin Vendor' }
+    for (const path of [K_POP_CASH, K_BANK_POP, K_CARD_BALANCE]) {
+      const { session, user } = await onKinds({ vendors })
+      const arrivals = watchFlows(session)
+      await user.click(flowAction(path, 'pop_a (Pop)'))
+      expectOnFlows(session, arrivals, { kind: 'pop', id: 'pop_a' })
+      session.stop()
+      cleanup()
+      MockEventSource.reset()
+    }
+  })
+
+  it('a product id that is the MAL id opens MAL, and one that is a Pop id opens the Pop', async () => {
+    // A claim row kept on the MAL id: not the MAL sink kind, and still MAL.
+    const rows = [
+      kindRow('MAL_X', 'deposit_container', '[P][mal claim]', { holder_id: 'pop_b', claim_ref: 'c2' }),
+      kindRow('pop_b', 'pop_cash', '[P][pop_b cash]'),
+    ]
+    const { session, user } = await mountApp(kindWorld(rows))
+    await choose(productSelect(), 'All', session)
+    expect(flowActions('[P][mal claim]')).toEqual(['Open in Flows: MAL_X | Open in Flows: MAL_X', 'Open in Flows: pop_b | Open in Flows: pop_b (Pop)'])
+    const arrivals = watchFlows(session)
+    await user.click(flowAction('[P][mal claim]', 'MAL_X'))
+    expectOnFlows(session, arrivals, { kind: 'mal', id: 'MAL_X' })
+    await backToAccounts(user)
+    arrivals.length = 0
+    await user.click(flowAction('[P][pop_b cash]', 'pop_b (Pop)'))
+    expectOnFlows(session, arrivals, { kind: 'pop', id: 'pop_b' })
+    session.stop()
+  })
+
+  it('on the default world every Balances row opens a node of the snapshot', async () => {
+    const world = defaultWorld()
+    const { session, user } = await mountApp(world.snapshot)
+    await choose(productSelect(), 'All', session)
+    const rows = world.snapshot.containers ?? []
+    expect(rows.length).toBeGreaterThan(10)
+    const pops = Object.keys(world.snapshot.pops ?? {})
+    const mal = world.snapshot.mal?.mal_id
+    const products = Object.values(world.snapshot.vendors ?? {}).flatMap((vendor) => Object.keys(vendor.products ?? {}))
+    let twoActionRows = 0
+    for (const row of rows) {
+      const path = String(row.path)
+      const product = String(row.product_id)
+      const holder = typeof row.holder_id === 'string' ? row.holder_id : null
+      // What the row is expected to offer, from the snapshot alone.
+      const expected: FlowNodeRef[] = []
+      if (pops.includes(product)) expected.push({ kind: 'pop', id: product })
+      else {
+        expected.push(product === mal ? { kind: 'mal', id: product } : { kind: 'product', id: product })
+        if (holder !== null && pops.includes(holder)) expected.push({ kind: 'pop', id: holder })
+      }
+      if (expected.length === 2) twoActionRows += 1
+      if (expected[0].kind === 'product') expect(products).toContain(product)
+
+      const actions = () => [...rowOf(path).querySelectorAll<HTMLElement>('button[data-flow-link]')]
+      expect(actions(), path).toHaveLength(expected.length)
+      for (let i = 0; i < expected.length; i++) {
+        const arrivals = watchFlows(session)
+        await user.click(actions()[i])
+        expectOnFlows(session, arrivals, expected[i])
+        await backToAccounts(user)
+        onBalances(session)
+      }
+    }
+    // The world has rows a Pop holds at an instrument and at its custodian.
+    expect(twoActionRows).toBeGreaterThanOrEqual(3)
+    session.stop()
+  })
+
+  // ---- the Movements detail pane
+
+  const lineOf = (id: string) => {
+    const line = within(movementList())
+      .getAllByRole('option')
+      .find((el) => el.textContent?.includes(`id=${id} `))
+    if (!line) throw new Error(`no movement line for ${id}`)
+    return line
+  }
+  /** `field | id link | accessible name of the action` of every pane line that carries the action. */
+  const paneFlows = () =>
+    [...detailPane().querySelectorAll<HTMLElement>('button[data-flow-link]')].map((el) => {
+      const line = el.closest('[data-flow-action]')!.parentElement!
+      const field = /^\n {2}([a-z_]+): /.exec(line.textContent ?? '')?.[1]
+      return `${field} | ${line.querySelector('button[data-link-kind]')?.textContent} | ${el.getAttribute('aria-label')}`
+    })
+  const paneAction = (field: string) => {
+    const action = [...detailPane().querySelectorAll<HTMLElement>('button[data-flow-link]')].find((el) =>
+      (el.closest('[data-flow-action]')!.parentElement!.textContent ?? '').startsWith(`\n  ${field}: `),
+    )
+    if (!action) throw new Error(`no Open in Flows beside ${field}`)
+    return action
+  }
+
+  it('offers the action beside each party, product and holder id of the selected transfer, after the World link', async () => {
+    const { session, user } = await mountApp()
+    await user.click(screen.getByRole('tab', { name: 'Movements' }))
+    expect(paneFlows()).toEqual([])
+    await user.click(lineOf('xfer_1'))
+    expect(paneFlows()).toEqual([
+      'destination_agent_id | v_scheme | Open in Flows: v_scheme',
+      'destination_product_id | p_scheme | Open in Flows: p_scheme',
+      'pop_id | pop_a | Open in Flows: pop_a',
+      'product_id | p_card | Open in Flows: p_card',
+      'source_agent_id | v_issuer | Open in Flows: v_issuer',
+      'source_product_id | p_card | Open in Flows: p_card',
+    ])
+    // One line per field still: the id, then the action.
+    const lines = (detailPane().textContent ?? '').split('\n')
+    expect(lines).toContain('  source_agent_id: v_issuer · Open in Flows')
+    expect(lines).toContain('  source_container_ref: customer_funds')
+    expect(lines).toContain('  reason_code: null')
+    // A holder id and a null: the holder has the action, the null has none.
+    await user.click(lineOf('xfer_4'))
+    expect(paneFlows()).toContain('destination_holder_id | p_card | Open in Flows: p_card')
+    await user.click(lineOf('cash_leg_9'))
+    expect(paneFlows().map((line) => line.split(' | ')[0])).toEqual(['product_id', 'source_agent_id', 'source_product_id'])
+    session.stop()
+  })
+
+  const paneOpens: [field: string, line: string, node: FlowNodeRef][] = [
+    ['source_agent_id', 'xfer_1', { kind: 'vendor', id: 'v_issuer' }],
+    ['destination_product_id', 'xfer_1', { kind: 'product', id: 'p_scheme' }],
+    ['pop_id', 'xfer_1', { kind: 'pop', id: 'pop_a' }],
+    // A holder id resolves either way: a Pop, or an instrument.
+    ['source_holder_id', 'xfer_2', { kind: 'pop', id: 'pop_a' }],
+    ['destination_holder_id', 'xfer_4', { kind: 'product', id: 'p_card' }],
+  ]
+  const paneCases = paneOpens.flatMap((open) => (['click', 'keyboard'] as const).map((how) => [...open, how] as const))
+
+  it.each(paneCases)('the action beside %s of %s opens Flows on that node (%s)', async (field, line, node, how) => {
+    const { session, user } = await mountApp()
+    await user.click(screen.getByRole('tab', { name: 'Movements' }))
+    await user.click(lineOf(line))
+    const scope = session.getState().ui.scope
+    const arrivals = watchFlows(session)
+    const action = paneAction(field)
+    if (how === 'click') await user.click(action)
+    else {
+      // The action is the tab stop after its id link.
+      const idLink = action.closest('[data-flow-action]')!.parentElement!.querySelector<HTMLElement>('button[data-link-kind]')!
+      idLink.focus()
+      await user.tab()
+      expect(action).toHaveFocus()
+      await user.keyboard('{Enter}')
+    }
+    expectOnFlows(session, arrivals, node)
+    // The Movements filters and the selected line stay for the way back.
+    expect(session.getState().ui.scope).toEqual(scope)
+    expect(session.getState().ui.subtab.accounts).toBe('movements')
+    await backToAccounts(user)
+    onMovements()
+    expect(detailPane().textContent).toContain(`transfer_id: ${line}`)
+    session.stop()
+  })
+
+  it('an id of the pane the snapshot does not carry stays on Movements and says so; the World link beside it is as before', async () => {
+    const { session, user } = await mountApp()
+    await user.click(screen.getByRole('tab', { name: 'Movements' }))
+    await user.click(lineOf('xfer_2'))
+    const before = session.getState().ui
+    const arrivals = watchFlows(session)
+
+    // No vendor of the snapshot has this id, and no product this one.
+    await user.click(paneAction('source_agent_id'))
+    expect(screen.getByTestId('link-notice')).toHaveTextContent(/^v_bank is not in the snapshot: no party has that id\.$/)
+    await user.click(paneAction('source_product_id'))
+    expect(screen.getByTestId('link-notice')).toHaveTextContent(/^p_bank is not in the snapshot: no product has that id\.$/)
+    expect(arrivals).toEqual([])
+    expect(session.getState().ui).toEqual(before)
+    onMovements()
+    expect(detailPane().textContent).toContain('transfer_id: xfer_2')
+
+    // The World link beside the action still opens the Pop's World view.
+    await user.click(within(detailPane()).getByRole('button', { name: 'pop_a' }))
+    expect(session.getState().ui).toMatchObject({ section: 'world', subtab: { world: 'pops' }, scope: { worldPop: 'pop_a' } })
+    expect(arrivals).toEqual([])
     session.stop()
   })
 })

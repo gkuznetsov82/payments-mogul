@@ -2,6 +2,8 @@
 // detail pane, Older / Live and the window note (spec 60 §Selected-row detail,
 // §TUI history window Stage 3, §Display rules). Ids are fixture data.
 // The filters of handoff 94 are in LogSection.filters.test.tsx.
+// Handoff 103 criterion 8: the list that is asked to offers `Open in Flows`
+// for the product of the selected line (spec 60 §Open in Flows, Pipeline).
 
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
@@ -1081,5 +1083,124 @@ describe('DetailPane (criterion 14)', () => {
   it('shows a notice under the title and no field lines when there is no record', () => {
     render(<DetailPane label="Probe detail" title="a client line" notice="client notice: this line has no event payload" />)
     expect(paneLines()).toEqual(['a client line', 'client notice: this line has no event payload'])
+  })
+})
+
+describe('LogSection: Open in Flows for the product of the selected line (handoff 103 criterion 8)', () => {
+  beforeEach(() => MockEventSource.reset())
+
+  function renderWithAction(session: Session, log: LogId = 'pipeline') {
+    return render(
+      <SessionContext.Provider value={session}>
+        <LogSection log={log} label={LABEL} filterView={log} links flowProduct />
+      </SessionContext.Provider>,
+    )
+  }
+  const group = () => screen.getByRole('group', { name: 'Pipeline selected line' })
+  const action = () => within(group()).getByRole('button')
+  const note = () => screen.getByTestId('flow-product-pipeline')
+
+  it.each<LogId>(['pipeline', 'books', 'accounts', 'logs'])('%s: a list that is not asked to offers no such action', async (log) => {
+    const { session, es } = await connect(createServer())
+    renderLog(session, log)
+    es.emit({ event: 'fee_accrual_event', data: { tick_id: 5, fee_id: 'fee_one', product_id: 'p_scheme' }, seq: 1 })
+    es.emit({ event: 'posting_entry_event', data: { tick_id: 5, posting_id: 'post_one', product_id: 'p_scheme' }, seq: 2 })
+    es.emit({ event: 'value_transfer_event', data: { tick_id: 5, transfer_id: 'xfer_one', product_id: 'p_scheme' }, seq: 3 })
+    es.emit({ event: 'tick_intake_window_closed', data: { tick_id: 5 }, seq: 4 })
+    await waitFor(() => expect(rows().length).toBeGreaterThan(0))
+    await userEvent.setup().click(rows()[0])
+    expect(screen.queryByRole('group', { name: /selected line$/ })).toBeNull()
+    expect(document.querySelector('[data-flow-link]')).toBeNull()
+    session.stop()
+  })
+
+  it('names the product of the selected line beside the action, between the list and the pane', async () => {
+    const user = userEvent.setup()
+    const { session, es } = await connect(createServer())
+    renderWithAction(session)
+    // Nothing selected: the action is there, blocked, and the pane says so.
+    expect(note()).toHaveTextContent(/^No line selected\.$/)
+    expect(action()).toHaveTextContent(/^Open in Flows$/)
+    expect(action()).toHaveAttribute('aria-disabled', 'true')
+    expect(action()).not.toBeDisabled()
+    expect(action()).toHaveAccessibleDescription('No line selected.')
+    expect(pane()).toHaveTextContent(/^\(no row selected\)$/)
+    const follows = (a: Element, b: Element) => Boolean(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING)
+    expect(follows(list(), group())).toBe(true)
+    expect(follows(group(), pane())).toBe(true)
+    expect(pane().contains(group())).toBe(false)
+
+    es.emit({ event: 'fee_accrual_event', data: { tick_id: 5, fee_id: 'fee_one', product_id: 'p_scheme' }, seq: 1 })
+    es.emit({ event: 'settlement_demand_event', data: { tick_id: 5, settlement_demand_id: 'sd_one', creditor_agent_id: 'v_scheme' }, seq: 2 })
+    await waitFor(() => expect(rows()).toHaveLength(2))
+    await user.click(rows()[0])
+    expect(note()).toHaveTextContent(/^Product of the selected line: p_scheme$/)
+    expect(action()).toHaveAccessibleName('Open in Flows: p_scheme')
+    expect(action()).not.toHaveAttribute('aria-disabled')
+    // The pane is the pane it was: the title, then one field per line.
+    expect(paneLines()[0]).toBe('fee_accrual_event')
+    expect(paneLines()).toContain('  fee_id: fee_one')
+
+    // A line that names no product.
+    await user.click(rows()[1])
+    expect(note()).toHaveTextContent(/^The selected line names no product\.$/)
+    expect(action()).toHaveAttribute('aria-disabled', 'true')
+    expect(action()).toHaveAccessibleDescription('The selected line names no product.')
+
+    await user.click(rows()[0])
+    await user.click(action())
+    expect(session.getState().ui.section).toBe('flows')
+    expect(session.getState().flows.focus).toEqual({ kind: 'product', id: 'p_scheme' })
+    expect(session.getState().flows.fitPending).toBe(true)
+    session.stop()
+  })
+
+  it('shows a product id literally, and reads only a text id as a product', async () => {
+    const user = userEvent.setup()
+    const { session, es } = await connect(createServer())
+    const { container } = renderWithAction(session)
+    const hostile = '[A][<b>x</b>]<img src=x onerror=alert(1)>'
+    es.emit({ event: 'fee_accrual_event', data: { tick_id: 5, fee_id: 'fee_one', product_id: hostile }, seq: 1 })
+    es.emit({ event: 'fee_accrual_event', data: { tick_id: 5, fee_id: 'fee_two', product_id: { nested: 'p_scheme' } }, seq: 2 })
+    es.emit({ event: 'fee_accrual_event', data: { tick_id: 5, fee_id: 'fee_three', product_id: '' }, seq: 3 })
+    await waitFor(() => expect(rows()).toHaveLength(3))
+    await user.click(rows()[0])
+    expect(note().textContent).toBe(`Product of the selected line: ${hostile}`)
+    expect(action()).toHaveAccessibleName(`Open in Flows: ${hostile}`)
+    expect(container.querySelector('b, img')).toBeNull()
+    for (const index of [1, 2]) {
+      await user.click(rows()[index])
+      expect(note()).toHaveTextContent(/^The selected line names no product\.$/)
+      expect(action()).toHaveAttribute('aria-disabled', 'true')
+    }
+    session.stop()
+  })
+
+  it('keeps the action, and keyboard focus on it, when the selected line leaves the window', async () => {
+    const user = userEvent.setup()
+    const { session, es } = await connect(createServer())
+    renderWithAction(session)
+    es.emit({ event: 'fee_accrual_event', data: { tick_id: 5, fee_id: 'fee_one', product_id: 'p_scheme' }, seq: 1 })
+    await waitFor(() => expect(rows()).toHaveLength(1))
+    await user.click(rows()[0])
+    const button = action()
+    button.focus()
+    expect(button).not.toHaveAttribute('aria-disabled')
+
+    // The window holds three ticks: tick 5 leaves when tick 8 commits.
+    const depth = session.getState().historyTicks
+    es.emit({ event: 'fee_accrual_event', data: { tick_id: 5 + depth, fee_id: 'fee_late', product_id: 'p_card' }, seq: 2 })
+    es.emit({ event: 'tick_committed', data: { tick_id: 5 + depth }, seq: 3 })
+    await waitFor(() => expect(feeIds()).toEqual(['fee_late']))
+    expect(note()).toHaveTextContent(/^No line selected\.$/)
+    // The same button, still focused, now blocked: Enter does nothing.
+    expect(action()).toBe(button)
+    expect(button).toHaveFocus()
+    expect(button).toHaveAttribute('aria-disabled', 'true')
+    await user.keyboard('{Enter}')
+    expect(session.getState().ui.section).toBe('world')
+    expect(session.getState().flows.focus).toBeNull()
+    expect(session.getState().linkNotice).toBeNull()
+    session.stop()
   })
 })
