@@ -2639,6 +2639,14 @@ describe('Flows: Fit shows every drawn node (handoff 103 criterion 3)', () => {
 })
 
 describe('Flows: the minimap (spec 60 §Canvas)', () => {
+  it('a press on the minimap starts no text selection: the default of the press is prevented', async () => {
+    await mount()
+    // fireEvent returns false when a handler prevented the default.
+    expect(fireEvent.pointerDown(minimap(), { button: 0, pointerId: 1, clientX: 10, clientY: 10 })).toBe(false)
+    fireEvent.pointerUp(window, { pointerId: 1 })
+    expect(fireEvent.mouseDown(minimap(), { button: 0 })).toBe(false)
+  })
+
   const attr = (el: Element, name: string) => Number(el.getAttribute(name))
   const viewRect = () => {
     const el = minimap().querySelector('[data-minimap-view]')!

@@ -166,6 +166,9 @@ export function FocusPicker() {
   const entries = useMemo(() => shown.flatMap((group) => group.options), [shown])
   const active = entries.find((node) => node.key === activeKey) ?? null
 
+  /** The select that follows a click on the box (see `onClick`). */
+  const selectLater = useRef<number | undefined>(undefined)
+
   /** Open the whole list. The text is selected, so typing replaces it. */
   const openList = () => {
     if (snapshot === null) return
@@ -337,7 +340,18 @@ export function FocusPicker() {
     pressedClosed.current = false
     if (isOpen) inputRef.current?.select()
     else openList()
+    // A browser collapses a selection that was pressed on once the click is
+    // over, which would leave the caret at the end of the focus text and the
+    // next key appended to it. The text is selected again after the click,
+    // unless the operator has already typed.
+    const shown = inputRef.current?.value
+    window.clearTimeout(selectLater.current)
+    selectLater.current = window.setTimeout(() => {
+      const input = inputRef.current
+      if (input && document.activeElement === input && input.value === shown) input.select()
+    }, 0)
   }
+  useEffect(() => () => window.clearTimeout(selectLater.current), [])
 
   // A press in the list must not take the keyboard from the text box.
   const keepKeyboard = (event: MouseEvent) => event.preventDefault()

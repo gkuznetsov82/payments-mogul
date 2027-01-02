@@ -146,6 +146,7 @@ body {
   /* Zoom in, Zoom out, Fit and the minimap: a corner of the viewport, over
      the layer and outside its pan and zoom. */
   .flow-overlay {
+    user-select: none;
     position: absolute;
     right: 8px;
     bottom: 8px;

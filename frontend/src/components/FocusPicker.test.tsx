@@ -207,6 +207,46 @@ describe('Focus lists the whole snapshot (criterion 1)', () => {
     expect(box().selectionEnd).toBe(box().value.length)
   })
 
+  it('a click on the box after a choice selects the text again once the click is over, so typing replaces it', async () => {
+    const { user } = await mount()
+    const target = entriesOf(DEFAULT_WORLD).Vendors[1]
+    await user.click(box())
+    await user.click(option(target.key))
+    expect(box()).toHaveValue(shownText(target))
+    expect(box()).toHaveFocus()
+    // The box still has the keyboard. A browser undoes a selection made
+    // during the click on it: the caret ends where the press was. The test
+    // library does not, so the test collapses the selection after the click.
+    // (The press and the click are sent in one go, so that the select that
+    // follows the click has not run yet when the selection is collapsed.)
+    fireEvent.mouseDown(box())
+    fireEvent.mouseUp(box())
+    fireEvent.click(box())
+    expect(box()).toHaveAttribute('aria-expanded', 'true')
+    act(() => box().setSelectionRange(box().value.length, box().value.length))
+    await act(async () => {
+      await new Promise((done) => setTimeout(done, 0))
+    })
+    expect(box().selectionStart).toBe(0)
+    expect(box().selectionEnd).toBe(box().value.length)
+    await user.keyboard('beta')
+    expect(box()).toHaveValue('beta')
+    expect(optionKeys()).toEqual(matching(DEFAULT_WORLD, 'beta').map((item) => item.key))
+  })
+
+  it('text typed straight after the click is kept: the later select does not replace it', async () => {
+    const { user } = await mount()
+    await user.click(box())
+    await user.keyboard('al')
+    await act(async () => {
+      await new Promise((done) => setTimeout(done, 0))
+    })
+    expect(box()).toHaveValue('al')
+    expect(box().selectionStart).toBe(2)
+    await user.keyboard('p')
+    expect(box()).toHaveValue('alp')
+  })
+
   it('choosing by click a node that is not on screen sets the focus and asks for a fit', async () => {
     const { user, session } = await mount()
     const target = entriesOf(DEFAULT_WORLD).Products.find((item) => !onScreen(session, item.key)) as Entry

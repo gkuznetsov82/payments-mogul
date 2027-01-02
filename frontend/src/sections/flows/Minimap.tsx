@@ -63,8 +63,10 @@ export function Minimap({ boxes, focusKey, view, size, onPan }: MinimapProps) {
     window.addEventListener('pointerup', end)
     window.addEventListener('pointercancel', end)
     setHeld(grabbed)
-    // The press is not a press on the canvas under the minimap.
+    // The press is not a press on the canvas under the minimap, and a drag
+    // that leaves the minimap selects no text on the page.
     event.stopPropagation()
+    event.preventDefault()
     follow(event.clientX, event.clientY)
   }
 
@@ -79,6 +81,7 @@ export function Minimap({ boxes, focusKey, view, size, onPan }: MinimapProps) {
       height={MINIMAP.height}
       viewBox={`0 0 ${MINIMAP.width} ${MINIMAP.height}`}
       onPointerDown={press}
+      onMouseDown={(event) => event.preventDefault()}
     >
       {[...boxes].map(([key, box]) => {
         const at = minimapBox(frame, box)
