@@ -169,10 +169,11 @@ Done when every acceptance criterion of the handoff is met and covered by tests.
 
 ## World Builder editor (ADR-0012)
 
-This track is separate from the main pipeline. Specs and later implementation land on branch `world-builder`.
+This track was built on branch `world-builder` and merged to `main` on 2026-12-31. Later specs and implementation land on `main`.
 
 | Step | Delivers | Handoff | Starts when |
 |---|---|---|---|
-| Editor, kits, MCP, and in-app assistant | Create and modify a world through named operations; preview, undo, and saved drafts; structured widgets; guided delete; assistant limited to those operations | `98-world-builder-editor-handoff.md` | Delivered 2026-12-30, not accepted. Review fixes (decisions 24–31) ready. |
-| Local fee documents | Parse confidential processor and MCBS documents on a local instance and import runnable fee lines | `100-world-builder-fee-documents-handoff.md` | Ready. Starts after the review fixes of handoff `98`. |
+| Editor, kits, MCP, and in-app assistant | Create and modify a world through named operations; preview, undo, and saved drafts; structured widgets; guided delete; assistant limited to those operations | `98-world-builder-editor-handoff.md` | Delivered and merged to `main` 2026-12-31. Review ruled 2027-01-02. |
+| Views, minimap, and kit review | Six readable views, a minimap that shows nodes outside the view, and kit rulings 32–38 | `105-world-builder-views-handoff.md` | Ready 2027-01-02. |
+| Local fee documents | Parse confidential processor and MCBS documents on a local instance and import runnable fee lines | `100-world-builder-fee-documents-handoff.md` | Ready. Starts after handoff `105`. |
 | MCP interoperability | Stdio MCP server addable to Claude Code, Cursor, and other hosts, with learning-path resources and prompts | part of handoff `98`, contracts `101` and `102` | Delivered with handoff `98`. Undo and export are in its review fixes. |

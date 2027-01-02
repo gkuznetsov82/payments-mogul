@@ -80,9 +80,11 @@ Specs in this folder define *what* to build; implementation should match these d
 | `95-neighborhood-flows-handoff.md` | Neighborhood flow diagram handoff (ADR-0011; delivered and merged) |
 | `96-web-gates-and-container-kinds-handoff.md` | Web gate labels and container kinds handoff (ADR-0009; delivered and merged) |
 | `103-flows-navigation-handoff.md` | Flows focus, canvas, layout, layer names, motion and Open in Flows (ADR-0011; ready) |
-| `97-world-builder-editor.md` | World Builder editor, kits, and design assistant (ADR-0012; ready on `world-builder`) |
-| `98-world-builder-editor-handoff.md` | World Builder editor handoff (review fixes ready) |
-| `99-world-builder-fee-documents.md` | Local fee-document parsers and templates (ADR-0012; ready on `world-builder`) |
-| `100-world-builder-fee-documents-handoff.md` | World Builder fee-document handoff (ready; after the review fixes of `98`) |
-| `101-world-builder-mcp.md` | World Builder MCP interoperability contract (ADR-0012; ready on `world-builder`) |
+| `97-world-builder-editor.md` | World Builder editor, kits, and design assistant (ADR-0012; amended 2027-01-02) |
+| `98-world-builder-editor-handoff.md` | World Builder editor handoff (delivered and merged; review ruled) |
+| `99-world-builder-fee-documents.md` | Local fee-document parsers and templates (ADR-0012) |
+| `100-world-builder-fee-documents-handoff.md` | World Builder fee-document handoff (ready; after handoff `105`) |
+| `101-world-builder-mcp.md` | World Builder MCP interoperability contract (ADR-0012) |
 | `102-world-builder-learning-path.md` | Brief other AI tools read before calling World Builder (ADR-0012) |
+| `104-world-builder-views.md` | World Builder views, readable graph, and minimap (ADR-0012 decisions 39–40; ready) |
+| `105-world-builder-views-handoff.md` | World Builder views and kit-review handoff (ready) |

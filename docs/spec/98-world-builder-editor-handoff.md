@@ -1,6 +1,6 @@
 # World Builder Editor Handoff
 
-**Status:** Review fixes ready for implementation. The first delivery (`a5c41a1`, 2026-12-30) was not accepted.
+**Status:** Delivered and merged to `main` on 2026-12-31. The owner ruled the review of those fixes on 2027-01-02. The follow-up is handoff `105`.
 **Binding level:** Process-binding handoff; behavior is governed by ADR-0012 and chapters `40`, `50`, `74`, `97`, `101`, and `102`.
 
 ## Problem
@@ -16,7 +16,7 @@ World Builder visualizes a config and exports it. It does not create or change a
 - An in-app assistant with a session-only user key and an OpenAI-compatible adapter.
 - Tests and release notes.
 
-Work is committed on branch `world-builder`. Specs for this workstream stay on that branch until the owner merges it.
+This delivery was committed on branch `world-builder`. The owner merged that branch to `main` on 2026-12-31. Later World Builder work lands on `main`.
 
 Read first:
 

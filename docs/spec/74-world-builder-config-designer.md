@@ -1,7 +1,7 @@
 # World Builder / Config Designer
 
 **Status:** Draft  
-**Binding level:** `v0_viewer` runtime-binding for World Builder service/UI contracts. Editing is specified in `97-world-builder-editor.md` and accepted ADR-0012, on branch `world-builder`.
+**Binding level:** `v0_viewer` runtime-binding for World Builder service/UI contracts. Editing is specified in `97-world-builder-editor.md` and accepted ADR-0012. The page layout is `104-world-builder-views.md`.
 
 ## Purpose
 
@@ -148,15 +148,11 @@ For `v0_viewer`, these views are read-first; direct graph editing is not require
   - fit-to-view/reset camera control,
   - user node repositioning (drag to rearrange),
   - explicit reset back to deterministic auto-layout after manual rearrangement.
-- Selecting a node or edge **must** open a details pane showing at least:
-  - stable ID,
-  - kind,
-  - label (for nodes),
-  - labeled fields for the selected party. From `v0.5_editor`, the raw analysis payload (`attrs`) is a collapsed secondary view, as `97` requires.
-- Diagnostics panel **must** support click-to-focus:
-  - selecting a diagnostic centers/highlights related graph elements when resolvable,
+- Selecting a node or edge **must** show at least its stable ID, kind, and label on Graph. From `v0.5_editor`, the labeled fields of the selected party open in World, as `104` requires. The raw analysis payload (`attrs`) is a collapsed secondary view, as `97` requires.
+- Diagnostics **must** support opening the named party and, when a graph target exists, focusing that target:
+  - Show on graph centers/highlights related graph elements when resolvable,
   - unresolved diagnostics remain visible with explicit "no graph target" indication.
-- Config structure navigator **must** filter/highlight graph and diagnostics by selected section.
+- Config structure navigator, on World, **must** open the selected section's fields. Graph may still highlight by section.
 - UI implementation for `v0_viewer` **must** use React-based composition, consistent with stack constraints.
 - Visualization must provide at least two read-only exploration modes:
   - `Topology` mode for world-entity relationships,
@@ -180,6 +176,7 @@ For `v0_viewer`, these views are read-first; direct graph editing is not require
 - Focus layout must preserve orientation cues to avoid disorientation (for example keeping major upstream/downstream flow direction visible).
 - Layout must preserve mental map across common interactions (scope/filter switch, expand/collapse, re-analyze of same structure), avoiding full random reflow.
 - Graph controls and minimap must follow dark theme styling; default bright/white control chrome is non-conformant.
+- The minimap **must** draw a mark for every node of the graph currently shown, including nodes outside the viewport, and a rectangle for the viewport. A minimap that draws only the rectangle does not meet this contract. Chapter `104` states the same rule for `v0.5_editor`.
 
 ---
 
@@ -210,7 +207,7 @@ Failure behavior:
 - Validation and normalization are server-authoritative.
 - Topology and pipeline relationships are inspectable.
 
-### `v0.5_editor` (specified in `97`, handoff `98` review fixes ready)
+### `v0.5_editor` (specified in `97` and `104`; handoff `105` ready)
 
 - Named create, modify, rename, clone, and guided delete operations for the authorable config.
 - Kits for a custodian, an issuer, a funding rail, a channel, a four-party card path, and Pop links.
@@ -245,10 +242,10 @@ Failure behavior:
 - Exported normalized YAML is suitable for runtime usage without manual cleanup.
 - Graph rendering is interactive (pan/zoom/select), not text-list-only.
 - Graph supports manual node rearrangement and deterministic layout reset.
-- Clicking a diagnostic attempts graph focus/highlight and surfaces a deterministic fallback state when no target exists.
+- A diagnostic can open the named party and, when a target exists, focus the graph. A diagnostic with no target surfaces a deterministic fallback state.
 - Using `tests/fixtures/v3_pipeline_full.yaml`, user can visually trace at least one `pop -> product_link -> product -> pipeline_profile` chain in UI.
 - Pipeline drill-down mode exists and shows stage/interconnection context for selected pipeline profile.
-- Details pane surfaces sufficient metadata to understand selected element without opening YAML for common inspection tasks.
+- World surfaces sufficient metadata to understand the selected element without opening YAML for common inspection tasks.
 - Pipeline aggregate scope is available and includes artifacts from all profiles in the config.
 - Posting and transfer rules are traceable from triggers to rule nodes to ledger/container endpoints.
 - Cross-pipeline links are visible and clickable, and jump-to-target lands on target context/node details.
@@ -256,7 +253,7 @@ Failure behavior:
 - Users can isolate to local context (focus neighborhood and/or edge-class filters) within <= 3 interactions from a selected node.
 - Expand/collapse and scope-switch interactions preserve mental-map continuity (no disorienting full-canvas re-randomization for unchanged subgraphs).
 - Focus mode provides an explorable local layout (mindmap-style/radial acceptable) that is visibly less tangled than full-graph baseline for selected-node exploration.
-- Minimap and graph controls are legible and visually integrated with dark theme (no white-box artifact appearance).
+- Minimap and graph controls are legible and visually integrated with dark theme (no white-box artifact appearance). The minimap shows node marks outside the viewport rectangle.
 
 ---
 

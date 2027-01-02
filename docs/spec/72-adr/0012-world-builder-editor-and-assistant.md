@@ -64,7 +64,21 @@ The owner agreed to these four rulings after the architect review.
 30. **MCP can undo and export.** `undo_last` reverses the last applied batch after confirmation. `export_world` returns the normalized YAML under the same export gate as the page.
 31. **The delivered readings stand.** A process that stops autosaves dirty drafts. The page and an MCP host share a draft when the MCP process serves the page (`--with-ui`). A profile container may carry the name of a built-in container, as the loader allows. The other readings recorded for `a5c41a1` are accepted. The test that compares simulation paths with `main` is removed. Documenting the loader codes missing from chapter `50` is separate work.
 
-Normative wording lives in `74-world-builder-config-designer.md`, `97-world-builder-editor.md`, `99-world-builder-fee-documents.md`, `101-world-builder-mcp.md`, and `102-world-builder-learning-path.md`. The editor handoff is `98-world-builder-editor-handoff.md`. The document-tool handoff is `100-world-builder-fee-documents-handoff.md`. The review fixes of `98` are ready. `100` follows them.
+### Review after the merge to `main` (2027-01-02)
+
+The owner ruled these after the review of the handoff `98` fixes and the layout of the page. `world-builder` was merged to `main` on 2026-12-31.
+
+32. **Mismatch and kit ids follow the engine.** Owner agreed. A purchase or refund moves the holder's balance when the instrument's profile posts on an id the message arrives under, or on an id that profile forwards the message as, and that posting debits or credits the holder's `customer_funds` row. The other ledger of that posting may be any ledger. The mismatch report and the kit candidates use this rule. A warning that the balance will not move follows what the run actually posts.
+33. **An omitted authorization id is chosen from the destination.** Owner agreed. When existing routes give no single authorization id, the kit offers the destination's incoming ids that no channel yet delivers for that authorization. One such id is used. Several, or none while the destination declares incoming ids, fail the preview with `missing_argument` and list those ids. The kit's own suggestion is used only when the destination declares no incoming id, and the kit then declares that id on the destination.
+34. **Banking names the other load fees and offers the trigger.** Owner agreed. `kit_bank_pop` and the offered debtor fix still add `Load-Funding` to `sd_load_pop_to_rail` and to `fee_funding_rail_load`. Any other fee on that rail whose triggers include `Load` and omit `Load-Funding` is named in the preview. The preview offers an operation that adds `Load-Funding` to that fee. The fee is unchanged unless the author accepts. A fee meant only for unbanked loads stays as written.
+35. **The issuer kit binds roles that contracts read from the instrument.** Owner agreed. `kit_prepaid_issuer` binds each role that a fee or a settlement demand on a route reads through `ctx.instrument.<role>`, with the same copy-or-ask rule as the routing roles.
+36. **Two roles of one kit party may not share a name.** Owner agreed. The kit preview is refused and names both arguments. One binding is not dropped in silence.
+37. **The issuer kit declares the ids it posts on.** Owner agreed, with the other merge rulings. `kit_prepaid_issuer` declares its purchase and refund intent ids on its own profile as incoming intents with no onward route. An issuer built before any channel loads. Decision 102 stays. A later route that delivers a different id is still a mismatch warning.
+38. **Pickers offer entries that can work, and a withheld fix says why.** Owner agreed with the rest of that review. The issuer-profile picker offers profiles that post on `customer_funds`. The funding-rail picker offers products whose profile declares `Load`. The custodian-role picker offers `CustodianProduct`. The author may still type another id. When a companion fix is withheld because the new role would add another product to a settlement chain, the preview says that no fix is offered and why.
+39. **The page is six views.** Owner approved the layout on 2027-01-02. World is the home: the party list and the selected party's fields. Graph, Kits, Checks, Assistant, and Draft are separate views. The graph is a visualization. Chapter `104` is the contract.
+40. **The minimap shows the graph outside the view.** Owner agreed. The minimap draws a mark for every node of the graph on screen, including nodes outside the viewport, and a rectangle for the viewport. A map that draws only the rectangle does not meet the contract.
+
+Normative wording lives in `74-world-builder-config-designer.md`, `97-world-builder-editor.md`, `99-world-builder-fee-documents.md`, `101-world-builder-mcp.md`, `102-world-builder-learning-path.md`, and `104-world-builder-views.md`. The editor handoff is `98-world-builder-editor-handoff.md`. The document-tool handoff is `100-world-builder-fee-documents-handoff.md`. The views and kit-review handoff is `105-world-builder-views-handoff.md`. `100` follows `105`.
 
 ## Alternatives considered
 
@@ -93,11 +107,11 @@ Normative wording lives in `74-world-builder-config-designer.md`, `97-world-buil
 - Delete is a guided batch, not a silent cascade and not a dead end.
 - An MCP host can design a world, and can learn the product from MCP resources and the learning-path brief, without a second copy of the schema.
 - The in-app assistant needs a provider adapter. The first adapter is an OpenAI-compatible chat-completions endpoint, which covers several providers with one key and one base URL. Other adapters can follow without changing the operation catalog.
-- `world-builder` must absorb later `main` contract changes, the same way `web-client` does.
+- After the merge of 2026-12-31, later World Builder work lands on `main` and follows the contracts already there, including ADR-0008 decision 102.
 
 ## Structural exception
 
-The no-branching rule in `CLAUDE.md` is lifted for this workstream on branch `world-builder`, by the owner's instruction of 2026-12-29. Specs for this workstream land on `world-builder` with the implementation, because the owner asked for the specification on that branch. The exception ends when the owner merges `world-builder` to `main` or retires the branch.
+The no-branching rule in `CLAUDE.md` was lifted for this workstream on branch `world-builder`, by the owner's instruction of 2026-12-29. The owner merged `world-builder` to `main` on 2026-12-31. Later specs and implementation for this workstream land on `main`.
 
 ## Follow-ups
 
@@ -106,7 +120,8 @@ The no-branching rule in `CLAUDE.md` is lifted for this workstream on branch `wo
 | 1 | Owner review of decisions 4–23 | Owner | Closed 2026-12-29. Owner agreed to decisions 20–22 and accepted decision 23. |
 | 2 | Numbered chapters `97`, `99`, `101`, `102` and handoffs `98`, `100` | Architect | Ready 2026-12-29. |
 | 3 | Implementation of the editor, MCP, and in-app assistant | Claude | Delivered 2026-12-30 (`a5c41a1`), not accepted. Review fixes in `98` are ready. |
-| 4 | Local fee-document tools | Claude | Handoff `100` ready. Starts after the review fixes of `98` are delivered. |
+| 4 | Local fee-document tools | Claude | Handoff `100` ready. Starts after handoff `105`. |
+| 8 | Page views, minimap, and kit rulings 32–38 | Claude | Handoff `105` ready 2027-01-02. |
 | 5 | Fee-runtime gaps: tiers, periodic triggers, fee filters | Architect | Separate from this ADR. Parked lines stay parked until `21` and `40` make those drivers binding. |
 | 6 | Interchange and scheme pass-through | Architect | Roadmap item under fee economics. Outside ADR-0012. |
 | 7 | Document in chapter `50` the loader codes it lacks | Architect | Open. Separate from this ADR. |

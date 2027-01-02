@@ -1,6 +1,6 @@
 # World Builder Fee Documents Handoff
 
-**Status:** Ready for implementation. Starts after the review fixes of handoff `98` are delivered.
+**Status:** Ready for implementation. Starts after handoff `105` is delivered, so the fee-document tools land in the views of chapter `104`.
 **Binding level:** Process-binding handoff; behavior is governed by ADR-0012 and chapter `99`.
 
 ## Problem
@@ -15,7 +15,7 @@ The owner wants to give World Builder a confidential processor contract or an MC
 - Documents and Template panels.
 - Tests and release notes.
 
-Work is committed on branch `world-builder`.
+Work is committed on `main`. `world-builder` was merged to `main` on 2026-12-31.
 
 Read first:
 
@@ -41,4 +41,4 @@ The criteria are those of `99` §Acceptance criteria, items 1–11.
 
 ## Out of scope
 
-Fee-runtime extensions, including fee filters. Interchange and scheme pass-through. Real confidential fixtures. Merging `world-builder` to `main`.
+Fee-runtime extensions, including fee filters. Interchange and scheme pass-through. Real confidential fixtures.

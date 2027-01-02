@@ -15,7 +15,7 @@ The MCP server serves this brief as the resource `payments-mogul://brief`.
 
 Payments Mogul simulates a retail-payments market. A world is a YAML config: vendors, products, Pops, links, pipeline profiles, fees, and settlement. The simulation loader accepts or rejects that file with stable codes (`E_*`, `W_*`).
 
-World Builder is a separate local app. It loads a world, validates it, draws topology and pipeline graphs, edits the world through named operations, and exports a loader-accepted YAML. It does not run the simulation.
+World Builder is a separate local app. It loads a world, validates it, draws topology and pipeline graphs, edits the world through named operations, and exports a loader-accepted YAML. It does not run the simulation. The page has six views: World, Graph, Kits, Checks, Assistant, and Draft. World is the home. Graph is the visualization.
 
 ---
 

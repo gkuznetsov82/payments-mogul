@@ -22,6 +22,7 @@ What to automate where: economics properties, API contracts, UI smoke.
 - Handoff `100`: synthetic MCBS and processor fixtures parse locally; billing link marks unresolved and ambiguous codes; runnable lines import through preview; logs and default assistant payloads contain no source rates or raw manual text. No real confidential document is a fixture.
 - Handoff `98`, MCP: a stdio host can list and call World Builder tools, resources, and prompts; preview does not mutate; apply without confirm is refused.
 - Handoff `98`, review fixes: kits added to the default world are run in the simulation and move `customer_funds`; a kit-built four-party world settles purchases and refunds; tests also cover route mismatches, structured forms, cascade of a last product, companion fixes, and MCP undo and export.
+- Handoff `105`: page tests cover the six views at 1280 by 800 and the stacked World view at 1024 by 768, a readable opening zoom on Graph, minimap marks for nodes outside the viewport, Find a node moving the viewport, and Open fields / Show on graph. Kit tests cover decisions 32–38, including an issuer kit on a skeleton with no channel and a differently named load fee that stays unchanged until the author accepts `Load-Funding`.
 
 ## Contents (to complete)
 

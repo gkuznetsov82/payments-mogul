@@ -1,6 +1,6 @@
 # World Builder MCP
 
-**Status:** Ready. Binding with accepted ADR-0012. Amended 2026-12-30 by decisions 28 and 30–31.
+**Status:** Ready. Binding with accepted ADR-0012. Amended 2026-12-30 by decisions 28 and 30–31. Amended 2027-01-02 for the note shape and the refusal shape.
 **Binding level:** Interoperability contract for the World Builder MCP server. Tool behavior stays in chapters `97` and `99`. The learning-path brief is `102`.
 
 ## Purpose
@@ -90,7 +90,9 @@ Every tool has a description a host can show the model, and a JSON Schema for it
 
 `apply_preview` with `confirm` other than `true` is refused. The editor UI confirm token is accepted in place of `confirm: true` when the UI issued it.
 
-`preview_operations` returns the `route_mismatches[]` and `companion_fixes[]` of `97`.
+`preview_operations` returns the `route_mismatches[]` and `companion_fixes[]` of `97`. Each note in the preview carries `kind`, `message`, and `operation`.
+
+A refused tool returns `ok: false`, a stable `reason`, and a `message`. `confirmation_required` refuses an apply or an undo that was not confirmed. `export_refused` refuses an export the loader would reject and lists the blocking errors. Any other refusal keeps the reason the session or the operation already returns. A refusal carries no document.
 
 `undo_last` reverses the last applied batch, as `POST /session/{id}/undo` does. It is refused unless `confirm` is `true` and `revision` is the session's current revision, so a repeated call or a change made in the page cannot undo the wrong batch. The result names the operations undone.
 

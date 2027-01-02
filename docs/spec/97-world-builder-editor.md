@@ -1,13 +1,13 @@
 # World Builder editor
 
-**Status:** Ready. Binding with accepted ADR-0012. Amended 2026-12-30 by decisions 24–31 after the delivery review of `a5c41a1`.
+**Status:** Ready. Binding with accepted ADR-0012. Amended 2026-12-30 by decisions 24–31 after the delivery review of `a5c41a1`. Amended 2027-01-02 by decisions 32–38. The page layout is chapter `104`.
 **Binding level:** Product and contract spec for World Builder `v0.5_editor`. Simulation behavior stays in chapters `31`, `33`, `40`, and `50`.
 
 ## Purpose
 
 Specify how World Builder creates and modifies a world config. Chapter `74` remains the contract for load, validate, normalize, visualize, and export. This chapter adds the edit document, the operation catalog, kits, rename and guided delete, saved drafts, structured inspect widgets, and the design assistant.
 
-**Cross-references:** World Builder viewer **`74`**; config **`40`**; validation **`50`**; agents **`31`**; pipeline **`33`**; ADR-0008 money storage; ADR-0012; MCP **`101`**; learning path **`102`**.
+**Cross-references:** World Builder viewer **`74`**; config **`40`**; validation **`50`**; agents **`31`**; pipeline **`33`**; ADR-0008 money storage; ADR-0012; MCP **`101`**; learning path **`102`**; views **`104`**.
 
 ---
 
@@ -83,10 +83,16 @@ A successful preview may carry `companion_fixes[]`. Each entry has the loader co
 | Condition after the batch | Operations offered |
 |---|---|
 | `E_INVOICE_PARTY_PRODUCT_MISSING` (ADR-0008 decision 86): the vendor owned one product before the batch and owns more after it, and a fee or settlement-demand side names that vendor through a role bound with `agent_id` alone. | For each such side, `set_fee_parties` or `set_demand_parties` points the side at a role that names the product the vendor owned before the batch. The fix reuses a role already bound to that product, or adds one with `set_role_binding`. The original role stays as it was, because a `path_pattern` may use it. When several products bind the profile, the chosen role name must name the right product on each of them; if it cannot, no fix is offered for that side. No fix is offered when the vendor already owned several products. |
-| `E_POP_SETTLEMENT_INVALID`: at least one Pop binds a custodian and a rail's `sd_load_pop_to_rail.debtor_role` is `ctx.pop`. | `set_demand_parties` to `load_payer`, and the `Load-Funding` triggers `E_LOAD_FUNDING_UNTRIGGERED` requires on `sd_load_pop_to_rail` and `fee_funding_rail_load`. These are the changes `kit_bank_pop` makes itself. |
+| `E_POP_SETTLEMENT_INVALID`: at least one Pop binds a custodian and a rail's `sd_load_pop_to_rail.debtor_role` is `ctx.pop`. | `set_demand_parties` to `load_payer`, and the `Load-Funding` triggers `E_LOAD_FUNDING_UNTRIGGERED` requires on `sd_load_pop_to_rail` and `fee_funding_rail_load`. These are the changes `kit_bank_pop` makes itself. The preview also names every other fee on that rail whose triggers include `Load` and omit `Load-Funding`, and offers `update_fee` to add `Load-Funding`. That fee changes only if the author accepts. |
 | `E_POP_SETTLEMENT_INVALID`: no Pop binds a custodian and a rail's `sd_load_pop_to_rail.debtor_role` is `load_payer`. | `set_demand_parties` to `ctx.pop`. `Load-Funding` triggers stay. |
 
-A fix changes who is named on a contract. It opens no money. After the first fix the same product pays and receives as before the batch. After a debtor fix the payment source of a load is the one in the Load row of §Money facts.
+A fix changes who is named on a contract. It opens no money. After the first fix the same product pays and receives as before the batch. After a debtor fix the payment source of a load is the one in the Load row of §Money facts. A fee trigger offered under decision 34 changes no opening amount and no payment source. Runtime accrues that fee on `Load-Funding` only after the author accepts the offer.
+
+When a fix is withheld because adding the role would add another product to a settlement chain, the preview says that no fix is offered and names that reason.
+
+A preview note carries `kind`, `message`, and `operation`.
+
+The issuer-profile picker offers profiles that post on `customer_funds`. The funding-rail picker offers products whose profile declares `Load`. The custodian-role picker offers `CustodianProduct`. The author may still type an id the picker does not offer.
 
 ---
 
@@ -254,7 +260,7 @@ A kit is a named batch of primitive operations. Preview shows the expanded batch
 | Kit | What it authors |
 |---|---|
 | `kit_custodian_bank` | Vendor, `CustodianProduct`, custodian profile (cash container, one `{ctx.holder}` deposit container, payment policies sourced from cash, `Load` forwarded as `Load-Funding` to `ctx.instrument.funding_rail_product`), cash opening, role bindings `self_agent` and `self_product` |
-| `kit_prepaid_issuer` | Vendor, prepaid product, issuer profile (customer-funds ledger and container with `{ctx.holder}`, `customer_funds_cash_container`, settlement and fee claims, load and withdraw demands and postings, spend and refund postings, a terminal `Onboard` intent), `funding_rail_product`, `correspondent_product`, the roles existing routes read through `ctx.instrument.<role>`, opening customer-funds cash |
+| `kit_prepaid_issuer` | Vendor, prepaid product, issuer profile (customer-funds ledger and container with `{ctx.holder}`, `customer_funds_cash_container`, settlement and fee claims, load and withdraw demands and postings, spend and refund postings, the purchase and refund intent ids those postings use, declared as incoming intents with no onward route, and a terminal `Onboard` intent), `funding_rail_product`, `correspondent_product`, the roles existing routes read through `ctx.instrument.<role>`, including roles a fee or settlement demand reads, opening customer-funds cash |
 | `kit_funding_rail` | Vendor, sink product, rail profile (`Load`, `Load-Funding`, `Withdraw-Payout`, `sd_load_pop_to_rail` with debtor `load_payer` or `ctx.pop` as the world requires, `sd_withdraw_rail_to_pop`, `netting` false, fee receipt policy) |
 | `kit_path_sink` | Vendor, sink product, and a profile that forwards the named incoming intents to a named destination role. Used for acquirer, scheme, and processor. |
 | `kit_channel` | Vendor, `SinkChannelProduct`, acceptance, message pattern, served needs, coding table, channel profile with the message ids that pattern requires |
@@ -279,14 +285,14 @@ The catalog marks each money fact a kit always requires, so a form can show it a
 
 ### Fitting kits to existing routes
 
-A purchase lowers a Pop's balance only when the issuer profile posts `customer_funds` to `settlement_funds` on the exact intent id that reaches the instrument. A refund raises it only when the profile posts the reverse on its id. The loader does not check this, so kits fit these ids to the document.
+A purchase lowers a Pop's balance when the issuer profile has a posting that debits that Pop's `customer_funds` row, triggered by an id the purchase arrives under or by an id the instrument's own profile forwards that purchase as. A refund raises the balance when such a posting credits that row. The other ledger of the posting may be any ledger. The loader does not check this, so kits fit these ids to the document.
 
 Terms used here:
 
 - An **instrument** is a product with a `balance_container_ref`.
 - A **route** is the path one channel message takes from a channel to an instrument whose class the channel accepts, followed as the loader's static route walk follows it. Links are not needed for a route to count.
 - A **money-moving** message is `Spend` or `Return` on a `single_message` channel and `Spend-Clearing` or `Return-Clearing` on a `dual_message` channel. The other two messages are authorizations.
-- The **purchase ids of an issuer profile** are the triggers of its postings from `customer_funds` to `settlement_funds`. Its **refund ids** are the triggers of the reverse postings. Roots, channel message ids, fees, and settlement demands of any profile are left out.
+- The **purchase ids of an issuer profile** are the triggers of its postings that debit `customer_funds`. Its **refund ids** are the triggers of its postings that credit `customer_funds`. The other side of the posting may be any ledger. Roots, channel message ids, fees, and settlement demands of any profile are left out. An id the profile forwards is a purchase id or a refund id when the forwarded id is one.
 
 An id the author gives is always used. For an omitted money-moving id the kit collects candidates from the document as it stands at that point of the batch:
 
@@ -299,11 +305,15 @@ An id the author gives is always used. For an omitted money-moving id the kit co
 
 One distinct candidate is used, and the preview says where it was read. Several distinct candidates fail the preview with `missing_argument`, naming the argument and listing the candidates. No candidate leaves the kit's own suggestion. A named `instrument_profile_id` with no candidate still fails the preview.
 
-An omitted authorization id is read from existing routes: the id they deliver to the instrument, or the id existing channels send to the same product. When that gives no single answer, the kit's suggestion is used.
+An omitted authorization id is read from existing routes: the id they deliver to the instrument, or the id existing channels send to the same product. When that gives no single answer, the candidates are the destination's incoming intent ids that no channel yet delivers for that authorization message. One candidate is used, and the preview says so. Several candidates, or none while the destination declares incoming ids, fail the preview with `missing_argument`, naming the argument and listing the destination's incoming ids. The kit's own suggestion is used only when the destination declares no incoming id. The kit then declares that id on the destination.
 
-**Roles read from the instrument.** Existing routes may forward through `ctx.instrument.<role>`. `kit_prepaid_issuer` takes an optional `instrument_roles` map from role name to selector. For each such role on a route from a channel that accepts `RetailPayment-Card-Prepaid`, other than the roles the kit binds itself, the kit uses the author's selector. Without one, it uses the selector bound for that role by existing instruments that channel accepts, when exactly one distinct selector is found, and the preview says so. Otherwise the preview fails with `missing_argument`, naming the role and listing the candidates. The kit finds these roles in the document and holds no role name of its own. While collecting candidates it follows those same bindings.
+**Roles read from the instrument.** Existing routes may forward through `ctx.instrument.<role>`. A fee or a settlement demand on that route may also read a role through `ctx.instrument.<role>`. `kit_prepaid_issuer` takes an optional `instrument_roles` map from role name to selector. For each such role on a route from a channel that accepts `RetailPayment-Card-Prepaid`, other than the roles the kit binds itself, the kit uses the author's selector. Without one, it uses the selector bound for that role by existing instruments that channel accepts, when exactly one distinct selector is found, and the preview says so. Otherwise the preview fails with `missing_argument`, naming the role and listing the candidates. The kit finds these roles in the document and holds no role name of its own. While collecting candidates it follows those same bindings.
 
-**Mismatch report.** After the whole batch, the preview lists in `route_mismatches[]` each route on which a money-moving message reaches an instrument and none of the ids it arrives under is among that issuer profile's ids for the same direction. An entry names the channel, the instrument, the message, the id that arrives, the ids the profile posts on, and the consequence: the purchase does not lower the balance, or the refund does not raise it. The list holds the mismatches the batch introduced and those on a route whose channel, instrument, or path the batch created or changed. A route that cannot be followed or misses the instrument is left to the loader's diagnostics. The report is an editor finding. It is not a validation code, does not change `valid`, and blocks neither confirm nor export. It replaces the note `instrument_intent_unhandled`.
+**Declared issuer ids.** `kit_prepaid_issuer` declares the purchase and refund intent ids it posts on as incoming intents of its own profile, with no onward route. An issuer built before any channel therefore loads. A later route that delivers a different id is reported as a mismatch. Decision 102 still rejects a posting whose trigger no profile declares or forwards.
+
+**Shared role names.** When two role arguments of one party a kit creates resolve to the same role name, the preview is refused and names both arguments. The kit does not keep one binding and drop the other.
+
+**Mismatch report.** After the whole batch, the preview lists in `route_mismatches[]` each route on which a money-moving message reaches an instrument and none of the ids it arrives under, and none of the ids the instrument's profile forwards that message as, is among that issuer profile's ids for the same direction. An entry names the channel, the instrument, the message, the id that arrives, the ids the profile posts on, and the consequence: the purchase does not lower the balance, or the refund does not raise it. The list holds the mismatches the batch introduced and those on a route whose channel, instrument, or path the batch created or changed. A route that cannot be followed or misses the instrument is left to the loader's diagnostics. The report is an editor finding. It is not a validation code, does not change `valid`, and blocks neither confirm nor export. It replaces the note `instrument_intent_unhandled`.
 
 ### Settlement in the four-party kit
 
@@ -347,13 +357,13 @@ This chapter adds no kind of money movement. The table is the authoring map for 
 
 ## Editor UI
 
-The viewer of `74` stays. The editor adds:
+The viewer of `74` stays. The page layout is chapter `104`: World, Graph, Kits, Checks, Assistant, and Draft. The details, the kit catalogue, the diagnostics, the assistant, and the draft YAML live in those views. The editor adds:
 
 - **New world**, **Open**, **Save draft**, **Reopen draft**, **Export**.
 - A mode switch: Inspect and Edit.
-- In both modes, the details pane shows labeled fields for the selected vendor, product, Pop, link, profile, fee, demand, container, or ledger. The current raw `attrs` JSON dump is not the main content. A collapsed **Raw analysis payload** view may still show `attrs`.
-- In Inspect, those fields are read-only. A kit catalogue names each kit and the party shape it creates, so a prepaid issuer, custodian, channel, or rail is recognisable on the graph.
-- In Edit, the same pane is a form. Saving the form previews one operation or a small batch.
+- In both modes, World shows labeled fields for the selected vendor, product, Pop, link, profile, fee, demand, container, or ledger. The current raw `attrs` JSON dump is not the main content. A collapsed **Raw analysis payload** view may still show `attrs`.
+- In Inspect, those fields are read-only. Kits names each kit and the party shape it creates, so a prepaid issuer, custodian, channel, or rail is recognisable.
+- In Edit, the same fields are a form. Saving the form previews one operation or a small batch.
 - Graph actions: add vendor, add product, add Pop, connect a product link, connect a channel link, bind a role. Each action opens the form for that operation.
 - A kit menu for the kits above.
 - Operation and kit forms generated from the catalog schema, at every depth:
@@ -367,10 +377,10 @@ The viewer of `74` stays. The editor adds:
   - The catalog publishes the shapes and reference kinds these controls need. A raw JSON input is allowed only for a value whose shape chapter `40` leaves open, which today is `fees[].filter`.
 - A delete dialog that lists remaining references and offers cancel, rebind, remove dependents, and cascade. A path that cannot be used is shown disabled with its reason; `rebind` is hidden for `delete_pop`. For a vendor's last product the cascade choice says that it also deletes the vendor. The chosen path is previewed before confirm.
 - In the preview, route mismatches appear as warnings above the diff, and each companion fix has an action that adds it to the batch and previews again.
-- A diagnostics list that updates after every preview and every confirm. Selecting a diagnostic still focuses the graph, and in Edit it also opens the form field the diagnostic names when the location is known.
+- A diagnostics list on Checks that updates after every preview and every confirm. Open party shows the party in World, and in Edit it also opens the form field the diagnostic names when the location is known. Show on graph focuses the graph target when one exists.
 - Undo and redo.
 - A draft banner when the document has hard errors: the world can be edited, saved, and visualized, and it cannot be exported.
-- An Assistant panel, described below.
+- The Assistant view, described below.
 
 The UI calls the session API. It does not apply validation rules of its own beyond required-field hints that match the class table and the catalog.
 
@@ -438,7 +448,7 @@ The first delivery uses one OpenAI-compatible adapter because several providers 
 
 1. A blank `v3_runtime` skeleton can be opened, and `create_vendor` plus `create_pop` can be previewed.
 2. Every operation in the catalog can be previewed on `configs/prototype_v3_runtime_example.yaml` or refused with a named reason.
-3. `kit_prepaid_issuer`, `kit_custodian_bank`, `kit_funding_rail`, `kit_channel`, and `kit_bank_pop`, applied to a skeleton that already has the parties those kits depend on, produce a document the loader accepts after the matching links and openings are set.
+3. `kit_prepaid_issuer`, `kit_custodian_bank`, `kit_funding_rail`, `kit_channel`, and `kit_bank_pop`, applied to a skeleton that already has the parties those kits depend on, produce a document the loader accepts after the matching links and openings are set. `kit_prepaid_issuer` on a skeleton with a Pop and no channel declares the purchase and refund ids it posts on, and that draft loads.
 4. Preview of a batch that omits a Pop claim opening row returns `E_POP_CLAIM_OPENING_INVALID` or the kit's missing-fact refusal, and the session document is unchanged.
 5. Confirming a preview updates the graph. Undo restores the previous graph and YAML.
 6. `rename_product` on an instrument updates Pop links, role bindings, and custodian opening `holder_id` rows that named it.
@@ -452,20 +462,28 @@ The first delivery uses one OpenAI-compatible adapter because several providers 
 14. No simulation outcome changes. The editor writes config the current loader already accepts.
 15. An invalid draft can be saved and reopened. The reopened session shows the same hard errors. Export of that draft is still refused.
 16. Closing a dirty session asks to save, discard, or cancel.
-17. Selecting a product, Pop, fee, or profile in Inspect shows labeled fields. The raw `attrs` JSON is not the main content of the pane.
-18. Inspect shows the kit catalogue. Applying a kit remains an Edit action.
+17. Selecting a product, Pop, fee, or profile in Inspect shows labeled fields in World. The raw `attrs` JSON is not the main content of that view.
+18. Kits shows the kit catalogue. Applying a kit remains an Edit action.
 19. A delete with `rebind` that names a missing target fails preview and leaves the session unchanged.
 20. MCP `resources/list` includes `payments-mogul://brief`, and that resource is the text of `102`.
 21. On `configs/prototype_v3_runtime_example.yaml`, `kit_prepaid_issuer` with no intent ids and no `instrument_roles` posts on the ids the shipped routes deliver and binds the roles those routes read. Linked to the existing Pop, the export loads, and running it lowers that Pop's `customer_funds` at the new issuer when a purchase clears.
 22. On the same world, `kit_channel` forwarding to `ctx.instrument`, `kit_channel` forwarding to the existing acquirer, and `kit_four_party_card_path` without `instrument_profile_id` each deliver purchases and refunds under the ids the shipped issuer profile posts on. With a share of the Pop's spend linked to the new channel, running each export moves `customer_funds` on a purchase.
 23. With two different candidate ids, each of those kits fails the preview and lists both. With an id given by the author, that id is used.
-24. A batch that leaves a mismatch previews successfully and reports it in `route_mismatches[]`. A batch that creates a mismatched pair and repairs it later in the same batch reports none. An unrelated edit on either shipped world reports none, and so does building a world only from kits with default ids.
+24. A batch that leaves a mismatch previews successfully and reports it in `route_mismatches[]`. An issuer kit given purchase and refund ids that a later route does not deliver declares those ids, so the draft can load, and the preview reports the mismatch. A batch that creates a mismatched pair and repairs it later in the same batch reports none. An unrelated edit on either shipped world reports none, and so does building a world only from kits with default ids. A profile that debits `customer_funds` onto a ledger other than `settlement_funds`, or that posts on an id it forwards, is not reported as a mismatch when that posting is what the run uses.
 25. A world built only from kits with `kit_four_party_card_path` loads. Running it pays net purchase settlement from the issuer's settlement claim into the scheme container, and pays a net refund back. Omitting `scheme.settlement_opening_amount` is refused as a missing money fact. The preview names the three new money rows.
 26. `add_fee` triggered by `Onboard` on a kit-built issuer profile gives a document the loader accepts.
 27. `create_vendor`, `create_pop`, `kit_prepaid_issuer`, `kit_channel`, and `kit_four_party_card_path` can each be filled in and previewed in the UI with no JSON typed. Existing parties are chosen from pickers. Required money facts are marked before submit.
 28. On `configs/prototype_v3_runtime_example.yaml` unchanged, deleting a linked product offers `cascade` and shows `rebind` and `remove_dependents` as unavailable with the reason. The cascade preview lists the vendor. Confirm removes both and undo restores both.
 29. Adding a second product to a shipped issuer offers a companion fix for `E_INVOICE_PARTY_PRODUCT_MISSING`. Accepting it gives a valid document in which the original product still pays and receives. Banking the first Pop with `bind_pop_custodian`, and unbanking the last, each offer the debtor fix that makes the document valid.
 30. `delete_pop` on a banked Pop does not offer `rebind`.
+31. On a world whose issuer debits `customer_funds` onto a ledger other than `settlement_funds`, a route that delivers that posting's trigger reports no mismatch, and a new issuer kit with no ids reads that trigger.
+32. A `dual_message` channel kit forwarded to an existing acquirer that no channel uses, whose profile declares two unused incoming ids, fails the preview with `missing_argument` and lists those ids. With one of them given, the preview uses it.
+33. On a world whose rail has a load fee under an id other than `fee_funding_rail_load`, banking the first Pop names that fee and offers to add `Load-Funding`. Leaving the offer unaccepted leaves the fee's triggers unchanged. Accepting it adds the trigger. `sd_load_pop_to_rail` and `fee_funding_rail_load` still receive the trigger as before.
+34. When a route's fee reads a role through `ctx.instrument.<role>`, `kit_prepaid_issuer` binds that role by the same copy-or-ask rule as a routing role. The preview of a kit that omitted a role it cannot copy fails with `missing_argument`.
+35. A kit call that gives two roles of one new party the same name is refused and names both arguments.
+36. `kit_prepaid_issuer` on a skeleton with no channel declares its purchase and refund ids on the new profile. The loader does not answer `E_FEE_TRIGGER_UNKNOWN` for those postings.
+37. On the default world, the issuer-profile picker omits a profile that does not post on `customer_funds`, the funding-rail picker omits a product whose profile does not declare `Load`, and the custodian-role picker offers only `CustodianProduct`.
+38. A batch whose companion fix is withheld says in the preview that no fix is offered and why.
 
 ---
 
@@ -479,7 +497,8 @@ The first delivery uses one OpenAI-compatible adapter because several providers 
 6. MCP server, including resources and prompts from `101` and `102`.
 7. In-app assistant with the OpenAI-compatible adapter.
 8. Review fixes of handoff `98` (criteria 21–30).
-9. Local fee-document tools of chapter `99`, delivered by handoff `100` after step 8.
+9. Views of chapter `104` and kit rulings of decisions 32–38, delivered by handoff `105` (criteria 31–38).
+10. Local fee-document tools of chapter `99`, delivered by handoff `100` after step 9.
 
 Each step keeps `v0_viewer` working. The assistant steps may ship after the editor if the owner wants the forms first.
 
