@@ -87,6 +87,14 @@ def floor_amount(value: float, scale_dp: int) -> float:
     return math.floor(float(value) * scale + 1e-9) / scale
 
 
+def balance_covers(available: float, scale_dp: int, amount: float, fees: float = 0.0) -> bool:
+    """Spec 33 §Available balance (ADR-0008 decisions 97 and 105): whether
+    an available balance, floored to `scale_dp`, covers `amount` plus the
+    `fees` taken from the same row. The instrument judges a `Withdraw` with
+    it and the Pop sizes its request with it, so the two never disagree."""
+    return floor_amount(available, scale_dp) + 1e-9 >= float(amount) + float(fees)
+
+
 @dataclass
 class OnboardDecisionResult:
     accepted_pop_count: float
@@ -428,8 +436,9 @@ class GenericProduct:
                 return 0.0, REASON_NO_BALANCE_CONTAINER
             return 1.0, "OK"
         # Withdraw (spec 33 §Issuer-directed roots, ADR-0008 decision 97):
-        # `0` when the available balance is less than the requested amount;
-        # otherwise min(1, available / requested). The amount is not reduced.
+        # `0` when the available balance is less than the requested amount,
+        # otherwise `1`: the request is accepted or rejected whole (decision
+        # 106), and the amount is not reduced.
         # The fees the `Withdraw` takes from the same row are known once its
         # route is: the executor adds them (`covers_withdraw`).
         if self.has_balance_container and not self.covers_withdraw(ctx.pop_id, requested_amount):
@@ -443,8 +452,7 @@ class GenericProduct:
         """Spec 33 §Issuer-directed roots (ADR-0008 decision 97): whether the
         holder's available balance covers a `Withdraw` of `amount` plus the
         `fees` its acceptance takes from the same `customer_funds` row."""
-        available = floor_amount(self.available_balance(pop_id), self._amount_scale_dp)
-        return available + 1e-9 >= float(amount) + float(fees)
+        return balance_covers(self.available_balance(pop_id), self._amount_scale_dp, amount, fees)
 
     def _balance_factor(self, pop_id: str, requested_amount: float) -> float:
         """`min(1, available / requested)`; `1` when nothing is requested; `0`
