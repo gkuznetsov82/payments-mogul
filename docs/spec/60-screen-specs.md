@@ -186,7 +186,7 @@ This prototype UI remains text-first and does not require graphical chart render
 
 ## Web client (ADR-0009)
 
-**Binding:** required. Handoff **`93`** is delivered and merged. The web client is the primary operator surface. It reaches parity with today’s TUI: the same sections, the same snapshot and history sources, the same commands. Charts stay out of handoff `93`. Filters, the merged World pane and the in-app links are handoff `94`, delivered on `web-client` and not merged. The neighborhood diagram is handoff `95`, delivered on `web-client` and not merged. Gate labels and container kinds are handoff `96`, delivered on `web-client` and not merged.
+**Binding:** required. Handoff **`93`** is delivered and merged. The web client is the primary operator surface. It reaches parity with today’s TUI: the same sections, the same snapshot and history sources, the same commands. Charts stay out of handoff `93`. Filters, the merged World pane and the in-app links are handoff `94`, delivered and merged. The neighborhood diagram is handoff `95`, delivered and merged. Gate labels and container kinds are handoff `96`, delivered and merged. Flows navigation is handoff `103`, ready and not delivered.
 
 ### Shell
 
@@ -579,6 +579,8 @@ The operator focuses one node and sees the neighborhood within the current hop c
 
 ### Layers
 
+Handoff `103` renames the operator labels. Money is **Transfers**. Settlement is **Payments**. The rules below stay.
+
 - **Money** is on by default. Each shown node lists the stocks `52` §Neighborhood flows names for that node. A money edge is drawn when both ends of a committed-tick transfer resolve to shown nodes. The amount is the sum of those transfers. A transfer whose status is `failed` is omitted.
 - A transfer end resolves to `source_holder_id` or `destination_holder_id` when that holder is a shown Pop or product. Otherwise it resolves to the end's product id. A product id that equals a Pop id is that Pop. A product id that equals `mal_id` is `MAL`.
 - **Settlement** is on by default. A settlement edge is drawn for each committed-tick `settlement_resolution_event` with `final_status` `paid` whose two ends are shown. The payer end is `payer_product_id` when that product is shown, otherwise `debtor_agent_id`. The creditor end is `beneficiary_product_id` when that product is shown, otherwise `creditor_agent_id`. The amount is `settled_amount`. Edges with the same two ends are summed.
@@ -615,6 +617,76 @@ The operator focuses one node and sees the neighborhood within the current hop c
 - Key `8` is ignored while a selector or a filter box has focus, as keys `1`–`7` are.
 - The hop buttons may use `aria-disabled` at the bounds so keyboard focus stays on the button.
 - Label boxes may stack when several layers are on. Hover or focus on a label marks its line and its two ends. A wider layout is not required by this handoff.
+
+---
+
+## Flows navigation, layout and layer names (handoff `103`)
+
+**Binding:** required when handoff **`103`** is delivered. Web client only. The TUI does not change. Handoff `95` stays in force except where this section replaces a rule.
+
+The owner found the delivered Flows view hard to use: the focus can be changed only by clicking a node already on screen, the diagram cannot be zoomed or panned, boxes cannot be moved, hop layout is a fixed column, the words Money and Settlement do not say what moved, other screens do not open Flows, and the motion of a committed tick was left out of the first slice. World Builder already pans, zooms, fits and drags.
+
+### Focus
+
+- A control labeled `Focus` lists every vendor, product, Pop and `MAL` in the snapshot, grouped under those four headings, in snapshot order within each group. Each entry shows the label and the id.
+- Typing in the control keeps the entries whose label or id contains the typed text, ignoring case. An empty filter shows every entry.
+- Choosing an entry sets the focus, redraws at the current hop count, and fits the view on that node. The chosen node need not already be on screen.
+- Clicking a shown node still sets the focus, as handoff `95` states, and fits the view on that node.
+- The control shows the current focus. With no snapshot it is disabled.
+
+### Canvas
+
+- The diagram is a canvas. Dragging the background pans it. The wheel zooms it. Zoom stays between `0.1` and `2.5`.
+- Controls labeled `Zoom in`, `Zoom out` and `Fit` are on the canvas. `Fit` shows every drawn node.
+- A minimap shows the drawn nodes. Dragging the minimap pans the canvas.
+- Dragging a node moves that node. The drop stays while that node remains in the shown set. A new tick does not move it.
+- Changing the focus from the `Focus` control, from a node click, or from **Open in Flows** fits the view. A new tick, a hop change and a layer change keep the current pan and zoom, except that a hop change that adds a node runs `Fit` so the added node is on screen.
+- Leaving Flows and returning keeps the pan, the zoom, the gaps and the dragged positions of nodes that are still shown.
+
+### Spacing and layout
+
+- Two controls, `Node gap` and `Layer gap`, each an integer from `16` through `320`. The defaults are `48` and `160`. Changing a gap redraws at once.
+- `Reset layout` clears every dragged position and places every shown node again.
+- The layout is layered, left to right. The hop-`0` set is the left layer. Each further hop is the next layer to the right. Within a layer, nodes are ordered to reduce edge crossings. No two node boxes overlap. An edge label sits on its edge and does not cover a node box.
+- When the shown set changes, a node the operator dragged keeps its position if it is still shown. Every other shown node is placed by the layout and is not drawn on a dragged node.
+- A new tick does not move a node.
+- The column layout of handoff `95` is replaced by this layout.
+
+### Layer names
+
+The toggles and the legend use these words. The event rules of handoff `95` do not change.
+
+- **Transfers**, on by default. It was labeled Money. It draws container balances that moved this tick, from `value_transfer_event`. A transfer edge opens Accounts / Movements, as handoff `95` states for a money edge.
+- **Payments**, on by default. It was labeled Settlement. It draws invoices paid this tick, from `settlement_resolution_event` with `final_status` `paid`. A payment edge opens Books / Movements, as handoff `95` states for a settlement edge.
+- **Population**, off by default. It shows onboarded and active counts on a Pop–instrument edge, and the absorbed amount on a Pop–`MAL` edge.
+- **Messages**, off by default. It shows intents that were not rejected, from one product to another.
+- A legend under the toggles states those four sentences. The words Money and Settlement do not appear on the Flows controls.
+- A payment and the transfers that paid it are two layers. The same economic act may appear on both. The legend says so in one sentence: `A paid invoice and the balance transfers that paid it are shown separately.`
+
+### Motion
+
+- A toggle labeled `Motion` is on by default. When the browser asks for reduced motion, the toggle starts off.
+- When a new committed tick arrives and Motion is on, each Transfers edge and each Payments edge with an amount shows a mark that travels once from the sending end to the receiving end. The travel lasts `600` ms, or until the next committed tick arrives, whichever is first.
+- Stocks and edge amounts update when the tick commits. The mark does not change a stock, and it does not draw a balance between ticks.
+- Pause starts no new mark. Population and Messages do not animate.
+- Motion off draws the same edges with no traveling mark.
+
+### Open in Flows
+
+- The action is labeled `Open in Flows`. It switches to Flows, sets the focus to the named node, keeps the hop count when Flows has already been opened in this session and otherwise uses the default `1`, and fits the view.
+- An id the snapshot does not carry leaves the operator where they are and says that the party or product is not in the snapshot.
+- The action is offered on:
+  - World / Agents, for the selected vendor, the selected product, and `MAL` when `MAL` is selected,
+  - World / Pops, for the selected Pop,
+  - Accounts / Balances, for the product of the selected row, and for the holder when that holder is a Pop,
+  - Books / Ledgers, for the product of the selected row,
+  - Pipeline, for the product of the selected intent,
+  - a party id or a product id in a detail pane that handoff `94` already makes a link. The existing World link stays. `Open in Flows` is a second action beside it.
+
+### Unchanged
+
+- Hop range, structural edges, stock sources, flow sums, missing-history text, and the clicks that open Books, Accounts and Pipeline stay as handoff `95` and handoff `96` state them.
+- A world reload keeps the focus and the hop count as handoff `95` states. It also keeps the gaps and the Motion choice. Dragged positions are cleared. Layers return to their defaults. Pan and zoom return to `Fit`.
 
 ---
 

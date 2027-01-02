@@ -16,6 +16,7 @@ The first visual of stocks and flows is the neighborhood diagram in `60-screen-s
 - Edge figures are sums of the committed tick.
 - The hop count chooses how much of the world is drawn. The default is one hop.
 - Time-series charts, axes and alert thresholds stay in the contents below and are not part of handoff `95`.
+- Handoff `103` adds canvas navigation, a layered layout, the layer names Transfers and Payments, and motion along a committed-tick edge. It does not add a time series.
 
 ## Contents (to complete)
 

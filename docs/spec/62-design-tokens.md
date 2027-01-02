@@ -23,7 +23,7 @@ Industrial/command-center visual system: Tailwind-oriented tokens.
 - `web.radius`: `0`
 - `web.space`: `4`, `8`, `12`, `16` px
 - `web.focus.ring`: high-contrast solid, same intent as `tui.focus.ring_style`. `#ffffff` is allowed.
-- Flows diagram, handoff `95`: nodes use `web.color.panel` and `web.color.border`. The focus node uses `web.color.accent` for its border. A money edge uses `web.color.text`. A settlement edge uses `web.color.muted`. A failed or missing flow is not drawn in `web.color.alert`. The hop control uses the same border and text as the other web controls. Radius stays `0`.
+- Flows diagram, handoff `95`: nodes use `web.color.panel` and `web.color.border`. The focus node uses `web.color.accent` for its border. A Transfers edge uses `web.color.text`. A Payments edge uses `web.color.muted`. Handoff `103` keeps those two colors. The traveling mark uses `web.color.accent`. A failed or missing flow is not drawn in `web.color.alert`. The hop control uses the same border and text as the other web controls. Radius stays `0`.
 
 ## Contents (to complete)
 
