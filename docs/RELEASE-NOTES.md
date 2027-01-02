@@ -6,6 +6,136 @@ a stage is not delivered while any audit check fails.
 
 ---
 
+## Flows navigation, layout, layer names and motion (handoff 103, ADR-0011 decisions 11–16)
+
+**Handoff:** `docs/spec/103-flows-navigation-handoff.md` (spec 60 §Flows navigation, layout
+and layer names, §Neighborhood flows; spec 12 §Web client; spec 52 §Neighborhood flows;
+spec 62 §Web client tokens; spec 70 §Web client).
+**Delivered:** 2027-01-02 on branch `web-client`, not merged to `main`. `web-client` was
+first brought up to `origin/main` at `eec631d`. Files: `frontend/` only. `client/` (the
+TUI), `engine/`, `configs/`, `world-builder-frontend/` and `docs/spec/` carry what `main`
+carries. No request, snapshot field or command changed, and no dependency was added.
+
+### What changed
+
+- **Focus control** (`frontend/src/components/FocusPicker.tsx`). A box labeled `Focus`
+  lists every vendor, product, Pop and `MAL` of the snapshot under those four headings,
+  each with its label and id. Typing keeps the entries whose label or id contains the
+  text, in any letter case. Choosing an entry sets the focus, draws that neighborhood at
+  the current hop count and fits the view. The node need not be on screen.
+- **Canvas** (`frontend/src/sections/flows/`). Dragging the background pans. The wheel
+  zooms about the pointer, and the zoom stays between `0.1` and `2.5`. `Zoom in`,
+  `Zoom out` and `Fit` sit on the canvas with a minimap; dragging the minimap pans.
+  Dragging a node moves it, and it stays where it was dropped across ticks.
+- **Spacing and layout** (`layoutLayered` in `frontend/src/flows.ts`). `Node gap` and
+  `Layer gap` take `16` through `320`, default `48` and `160`, and redraw at once. The
+  hop-0 set is the left layer and each further hop the next layer to the right. Nodes
+  within a layer are ordered to reduce crossings. No two node boxes overlap. `Reset
+  layout` clears every dropped position. The column layout of handoff 95 is gone.
+- **Layer names.** The toggles read Transfers, Payments, Population and Messages. A
+  legend under them says what each layer draws and that a paid invoice and the balance
+  transfers that paid it are shown separately. The words Money and Settlement are gone
+  from the Flows controls, lines and spoken names. The events the layers read are the
+  same.
+- **Motion.** A `Motion` toggle, on by default and off when the browser asks for reduced
+  motion. On a newly committed tick a mark travels once along each Transfers edge and
+  each Payments edge, from the sending node to the receiving node, for 600 ms or until
+  the next tick commits. Stocks and amounts are the committed values from the start.
+- **Open in Flows** (`frontend/src/components/FlowLink.tsx`). The action is on the
+  selected vendor, the selected product and `MAL` in World / Agents, the selected Pop in
+  World / Pops, every Balances row, every Ledgers row, the selected Pipeline line, and
+  beside each party and product id that is a link in a detail pane. It opens Flows with
+  that node as the focus and fits the view.
+
+### Money
+
+This handoff moves no money and adds no figure. Every stock and every flow amount is
+one handoff 95 already reads. The traveling mark shows a transfer or a payment the
+engine already emitted for the committed tick. It changes no balance.
+
+### Decisions where the specs are silent
+
+Recorded so the spec agent can confirm or change each.
+
+- **The canvas is the client's own code.** `@xyflow/react` and `elkjs` were not added.
+  Spec 60 says the client may use them. Pan, zoom, Fit, the minimap and node drag behave
+  as World Builder's do, and the view state lives in the session, so it survives leaving
+  Flows.
+- **A label lane sits between two layers.** The space between two layers is the label
+  lane, 230 wide, plus `Layer gap`. Labels then fit at every gap, and a tick that adds or
+  drops a label moves no node.
+- **"Fits the view on that node" is read as Fit.** A focus change shows the whole new
+  neighborhood, the focus in it. Fit never zooms in past 100% and stops at 10%. Fit
+  shows node boxes, labels and lines, clear of the corner that holds the canvas controls
+  and the minimap.
+- **A tick moves no node unless a box grows.** The layout is computed from structure,
+  stock row counts and gaps. A tick that adds a stock row makes that box taller, and the
+  nodes under it move down by that row.
+- **A dropped node displaces only a node it overlaps.** That node moves below it. Two
+  dropped nodes may lie on each other.
+- **Lines go around boxes.** A line that would run behind a node box it does not join is
+  led over or under it. Its label and its mark follow that path.
+- **Marks.** One mark per layer and directed pair. A Transfers mark is a filled accent
+  square and a Payments mark an open accent diamond, because radius stays `0`. Turning
+  Motion on starts no mark until the next commit. Reduced motion is read once, when the
+  page loads.
+- **Keyboard.** On the focused diagram the arrow keys pan and `+` and `-` zoom. A
+  control reached by Tab outside the view is brought in by panning. The minimap and
+  node drag need a pointer. Two-finger touch pinch is not built.
+- **Open in Flows placement.** Balances and Ledgers have no selected row, so the action
+  is on every row. A Balances row held by a Pop offers two, told apart by the id after
+  the label. In Pipeline it sits above the detail pane and is disabled, with the reason,
+  when no line is selected or the line names no product. Only the `MAL` row of Agents
+  offers it, not the one on Summary.
+- **Shared ids in Open in Flows.** A product id that is a Pop id or the `MAL` id opens
+  that party. A holder id opens a Pop first, then a product, then a vendor or `MAL`.
+- **The hop count on Open in Flows.** No "opened" flag is kept. The hop count leaves `1`
+  only through the Hops control in Flows, so keeping it meets both halves of the rule.
+- **Focus list details.** A product listed under a Pop id or the `MAL` id appears once,
+  as that party. Typed text is not trimmed. The arrow keys wrap at the ends of the list.
+- **Gap boxes.** A valid value redraws as it is typed. A value out of range takes the
+  nearer bound on blur, and text that is no number is put back.
+
+### Agency Boundary Audit (ADR-0003)
+
+| # | Check | Result | Evidence |
+|---|---|---|---|
+| 1 | **Static boundary**: no pipeline module contains intent-generation behavior rules. | Pass | Only `frontend/` changed. |
+| 2 | **Contract**: Pop contract sections remain the sole authority for intent generation. | Pass | No engine file changed. The client emits no root intent. |
+| 3 | **Config**: behavior-generation knobs sit under Pop config; pipeline config carries no behavior coefficients. | Pass | No config changed. Gaps, zoom, Motion and dropped positions are client state. |
+| 4 | **Test**: tests demonstrate Pop-originated intent generation and pipeline non-generation. | Pass | Engine suites as on `main`. Frontend tests assert that focus, gaps, view, Motion, node positions and `Open in Flows` send no request. |
+| 5 | **Regression**: no new event implies pipeline-authored economic intent creation. | Pass | No event, snapshot field, route or command added or changed. |
+
+### Test commands and results
+
+Run on 2027-01-02.
+
+| Command | Where | Result |
+|---|---|---|
+| `npx vitest run` | `frontend/` | 35 files, 2250 tests passed |
+| `npx tsc -b` | `frontend/` | no error |
+| `npx eslint .` | `frontend/` | no finding |
+| `npm run build` | `frontend/` | built |
+| `python -m pytest -q --ignore=tests/test_tui.py -p no:cacheprovider` | repository root | 3544 passed, 1 skipped |
+
+Frontend tests by acceptance criterion:
+
+| Criterion | Tests |
+|---|---|
+| 1, 2: Focus list, filter, a focus not on screen | `src/components/FocusPicker.test.tsx`, `src/flows.layout.test.ts`, `src/sections/Flows.test.tsx` |
+| 3: pan, zoom bounds, Fit, minimap | `src/sections/Flows.test.tsx`, `src/flowsCanvas.test.ts`, `src/session/session.flows.navigation.test.ts` |
+| 4: node drag across a tick, Reset layout | `src/sections/Flows.test.tsx`, `src/flows.layout.test.ts` |
+| 5: gaps, no overlap at hop 2 on the default world | `src/sections/Flows.test.tsx`, `src/flows.layout.test.ts` |
+| 6: layer names and legend | `src/sections/Flows.test.tsx` |
+| 7: Motion on and off | `src/sections/Flows.test.tsx` |
+| 8: Open in Flows | `src/components/FlowLink.test.tsx`, `src/sections/World.test.tsx`, `Accounts.test.tsx`, `Books.test.tsx`, `PipelineLogs.test.tsx`, `src/components/Links.test.tsx` |
+| 9: hop count, layers and missing history as before | `src/sections/Flows.test.tsx`, `src/flows.test.ts`, `src/session/session.flows.test.ts` |
+
+The default-world tests read `frontend/src/test/default-world.json`: a snapshot and one
+tick of events captured from the engine on the default config.
+
+---
+
 ## `world-builder` merged to `main` (handoff 98 and its review fixes)
 
 **Merged:** 2026-12-31, by owner instruction, for live testing. `origin/world-builder` at
