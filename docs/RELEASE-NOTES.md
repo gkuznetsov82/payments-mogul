@@ -93,8 +93,54 @@ Recorded so the spec agent can confirm or change each.
   only through the Hops control in Flows, so keeping it meets both halves of the rule.
 - **Focus list details.** A product listed under a Pop id or the `MAL` id appears once,
   as that party. Typed text is not trimmed. The arrow keys wrap at the ends of the list.
-- **Gap boxes.** A valid value redraws as it is typed. A value out of range takes the
-  nearer bound on blur, and text that is no number is put back.
+- **Gap boxes.** A valid value redraws as it is typed, so typing `320` passes through
+  `32` for one keystroke. A value out of range takes the nearer bound on blur or Enter, a
+  fraction is cut off, and text that is no number is put back. Escape does not abandon a
+  draft.
+- **A label gives way to other labels.** A label is put at the middle of its line, then
+  moved the least that keeps it off every node box and every other label. At hop 1 with
+  Transfers and Payments on, every label of the default world is on its line. At hop 2
+  with all four layers on, about a quarter sit beside their line, up to a lane width
+  away. Hover or focus on a label marks its line and its two ends.
+- **Reconnect.** A tick that committed while the client was disconnected counts as newly
+  arrived: its marks travel once on reconnect. A reconnect with no tick in between
+  starts none.
+- **Pan has no bound.** A drag can leave the canvas empty. `Fit` brings the diagram back.
+- **The Focus box selects its whole text when a click opens it,** also on a double-click.
+- **Narrow windows.** At 1024 px wide the Balances and Ledgers lists scroll sideways, as
+  they did before, and the new actions are at the right end of the row. No chapter names
+  a smallest web window.
+- **Logs.** The Logs detail pane has no id links, so it offers no `Open in Flows`.
+  Handoff 94 does not name Logs among the panes that link ids.
+
+### Review of the delivery
+
+Three read-only reviewers drove the built page in a browser against the real engine:
+canvas and motion, navigation, and boundaries. They found no blocker. One major point
+and two minor ones were fixed and pinned by tests, then checked again in a browser:
+
+- After a choice, a click on the Focus box left the caret at the end of the old text, so
+  the next key was appended to it and the list filtered to nothing. The text is now
+  selected again once the click is over, or at the next key if that comes first.
+- A minimap drag that left the minimap selected text on the page. It no longer does.
+
+What the reviews measured on the default world, with nothing found:
+
+- At hop 2, for all 18 focuses, with all four layers on and at gaps 48 / 160, 16 / 16 and
+  320 / 320: no two node boxes overlap, no label covers a node box or another label, and
+  no line runs behind a box that is not one of its ends. The same held on
+  `tests/fixtures/v3_pipeline_full.yaml` and `configs/prototype_v0.yaml`.
+- Every stock and every Transfers, Payments, Messages and Population figure on the page
+  equals a sum made apart from the client from `GET /snapshot` and
+  `GET /history/events`, for three focuses at hops 1 and 2.
+- One mark per Transfers edge and per Payments edge, from sender to receiver, gone by
+  600 ms. Stocks showed the committed values from the first frame.
+- Every entry of the Focus list, chosen by click or by typing, drew the neighborhood an
+  independent search of the structural edges gives, and the view was fitted.
+- `Open in Flows` from every place spec 60 names ended in Flows with that node as the
+  focus and the hop count unchanged. None opened Movements.
+- The canvas, the focus control and `Open in Flows` sent no request.
+- 66 deliberate breaks of the new behaviour each made a frontend test fail.
 
 ### Agency Boundary Audit (ADR-0003)
 
@@ -112,11 +158,20 @@ Run on 2027-01-02.
 
 | Command | Where | Result |
 |---|---|---|
-| `npx vitest run` | `frontend/` | 35 files, 2250 tests passed |
+| `npx vitest run` | `frontend/` | 35 files, 2254 tests passed |
 | `npx tsc -b` | `frontend/` | no error |
 | `npx eslint .` | `frontend/` | no finding |
 | `npm run build` | `frontend/` | built |
 | `python -m pytest -q --ignore=tests/test_tui.py -p no:cacheprovider` | repository root | 3544 passed, 1 skipped |
+| `python -m pytest tests/test_tui.py -q -p no:cacheprovider` | repository root | 107 passed, 6 failed |
+
+The `tests/test_tui.py` failures are the known ones of this container: four
+`test_selectable_log_*` and two
+`test_h84_older_and_live_are_keyboard_reachable_and_the_run_strip_is_unchanged`. The TUI
+is unchanged by this handoff.
+
+The production bundle grew from 279.5 kB to 312.3 kB of JavaScript (85.9 kB to 97.3 kB
+gzipped). No dependency was added.
 
 Frontend tests by acceptance criterion:
 

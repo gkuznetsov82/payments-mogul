@@ -234,6 +234,24 @@ describe('Focus lists the whole snapshot (criterion 1)', () => {
     expect(optionKeys()).toEqual(matching(DEFAULT_WORLD, 'beta').map((item) => item.key))
   })
 
+  it('a key that arrives before the click is over still replaces the focus text', async () => {
+    const { user } = await mount()
+    const target = entriesOf(DEFAULT_WORLD).Vendors[1]
+    await user.click(box())
+    await user.click(option(target.key))
+    fireEvent.mouseDown(box())
+    fireEvent.mouseUp(box())
+    fireEvent.click(box())
+    // The browser has collapsed the selection and the select that follows the
+    // click has not run yet: the key comes first.
+    act(() => box().setSelectionRange(box().value.length, box().value.length))
+    fireEvent.keyDown(box(), { key: 'b' })
+    expect(box().selectionStart).toBe(0)
+    expect(box().selectionEnd).toBe(box().value.length)
+    await user.keyboard('beta')
+    expect(box()).toHaveValue('beta')
+  })
+
   it('text typed straight after the click is kept: the later select does not replace it', async () => {
     const { user } = await mount()
     await user.click(box())

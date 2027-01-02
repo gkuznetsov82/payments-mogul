@@ -166,8 +166,18 @@ export function FocusPicker() {
   const entries = useMemo(() => shown.flatMap((group) => group.options), [shown])
   const active = entries.find((node) => node.key === activeKey) ?? null
 
-  /** The select that follows a click on the box (see `onClick`). */
+  /** The select that follows a click on the box (see `onClick`), and the
+   *  same select while it has not run yet. */
   const selectLater = useRef<number | undefined>(undefined)
+  const pendingSelect = useRef<(() => void) | null>(null)
+  /** Runs the select a click left pending, so a key that arrives before the
+   *  timer still replaces the focus text. */
+  const flushSelect = () => {
+    const select = pendingSelect.current
+    if (!select) return
+    window.clearTimeout(selectLater.current)
+    select()
+  }
 
   /** Open the whole list. The text is selected, so typing replaces it. */
   const openList = () => {
@@ -274,6 +284,7 @@ export function FocusPicker() {
   }
 
   const onKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+    flushSelect()
     // With a modifier the key is the text box's own: Shift+Home selects.
     if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
     switch (event.key) {
@@ -338,18 +349,24 @@ export function FocusPicker() {
   const onClick = () => {
     if (!pressedClosed.current) return
     pressedClosed.current = false
+    // A key pressed while the button was down has already started a filter:
+    // its text is not selected, or the next key would replace it.
+    if (isOpen && typed !== null) return
     if (isOpen) inputRef.current?.select()
     else openList()
     // A browser collapses a selection that was pressed on once the click is
     // over, which would leave the caret at the end of the focus text and the
     // next key appended to it. The text is selected again after the click,
-    // unless the operator has already typed.
+    // or at the next key if that comes first (`flushSelect`).
     const shown = inputRef.current?.value
     window.clearTimeout(selectLater.current)
-    selectLater.current = window.setTimeout(() => {
+    const select = () => {
+      pendingSelect.current = null
       const input = inputRef.current
       if (input && document.activeElement === input && input.value === shown) input.select()
-    }, 0)
+    }
+    pendingSelect.current = select
+    selectLater.current = window.setTimeout(select, 0)
   }
   useEffect(() => () => window.clearTimeout(selectLater.current), [])
 
