@@ -27,7 +27,40 @@
   font-size: 12px;
   min-width: 0;
 }
-.wb-chrome .wb-session-label { width: 170px; padding: 4px 6px; }
+/* The name field is as wide as the name. The hidden copy of the name in
+   ::after shares the grid cell with the input and gives the cell its width
+   (same font, padding and border as the input), up to NAME_MAX; a longer
+   name scrolls in the field. On the bar the cell counts for its least width
+   (the flex basis), so a long name never sends the actions to a second
+   line: it takes the free room of the line, and no more than its own width. */
+.wb-chrome .wb-session-name {
+  display: grid;
+  flex: 1 1 96px;
+  min-width: 96px;
+  max-width: max-content;
+}
+.wb-chrome .wb-session-name::after {
+  content: attr(data-name);
+  grid-area: 1 / 1;
+  visibility: hidden;
+  white-space: pre;
+  overflow: hidden;
+  height: 0;
+  max-width: 320px;
+  /* The input's padding and border, and room for the caret after the name. */
+  padding: 0 10px 0 6px;
+  border: 0 solid transparent;
+  border-width: 0 1px;
+  font-family: inherit;
+  font-size: 12px;
+}
+.wb-chrome .wb-session-label {
+  grid-area: 1 / 1;
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  padding: 4px 6px;
+}
 .wb-chrome-fine { color: var(--wb-muted); font-size: 11px; white-space: nowrap; }
 .wb-chrome .wb-badge { margin-left: 0; }
 .wb-chrome-status { font-size: 11px; min-width: 0; overflow-wrap: anywhere; }
@@ -109,12 +142,11 @@
 .wb-chrome-menu-items .wb-mode-switch button { flex: 1; }
 .wb-chrome .wb-btn-active { border-color: var(--wb-accent); color: var(--wb-accent); }
 
-/* A narrower window: the bar gives up the level and some of the name field
-   before it takes a second line. */
+/* A narrower window: the bar gives up the level before it takes a second
+   line. */
 @media (max-width: 1099px) {
   .wb-chrome { gap: 6px 8px; }
   .wb-chrome-level { display: none; }
-  .wb-chrome .wb-session-label { width: 132px; }
   .wb-chrome .wb-session-status { gap: 6px; }
   .wb-chrome button:not(.wb-link-btn) { padding: 5px 8px; }
 }

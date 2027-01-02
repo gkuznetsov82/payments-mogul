@@ -1961,6 +1961,18 @@ def _preview_tool(session: Any, operations: list[dict[str, Any]]) -> dict[str, A
     return assistant_mod.run_tool(session, "preview_operations", json.dumps({"operations": operations}), [])
 
 
+def test_the_compact_preview_counts_the_companion_entries_by_the_kind_each_carries() -> None:
+    """The model is told the same count as an MCP host: an entry is a fix or
+    an offer by the `kind` it carries, and by nothing else."""
+    fix = {"fix_id": "a", "kind": "fix", "code": "E_X", "text": "t", "operations": []}
+    offer = {"fix_id": "b", "kind": "offer", "code": None, "text": "t", "operations": []}
+    told = assistant_mod._compact_preview({"companion_fixes": [fix, offer, fix]})["next"]
+    assert "companion_fixes is not empty (3)" in told
+    assert "2 of kind fix" in told and "1 of kind offer" in told
+    for odd in ({"fix_id": "x", "code": "E_X", "text": "t", "operations": []}, {"fix_id": "x", "kind": None}):
+        assert "of kind" not in assistant_mod._compact_preview({"companion_fixes": [odd]})["next"]
+
+
 def test_c33_the_preview_tool_gives_the_model_the_offer_and_says_it_is_optional(client: TestClient) -> None:
     """Spec 97 criterion 33 through the assistant's preview tool: banking the
     first Pop of a world whose rail has another load fee. The model reads the

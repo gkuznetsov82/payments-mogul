@@ -16,6 +16,7 @@ import { useCallback, useMemo, useRef, useState } from "react";
 import type { DetailsTarget } from "../components/DetailsPane";
 import { hasGraphTarget } from "../components/DiagnosticsList";
 import { diagnosticFieldPath, type FieldFocus } from "../lib/fieldFocus";
+import { isSuperNodeId, profileIdFromAnyId } from "../lib/supernodes";
 import type { AnalyzeEdge, AnalyzeNode, Diagnostic, Section } from "../lib/types";
 import type { FocusRequest } from "./GraphView";
 import { sectionNodeId, sectionOfPath } from "./sectionFields";
@@ -87,19 +88,29 @@ export function useViewNavigation(graph: GraphModel, diagnostics: Diagnostic[]):
   // -------------------------------------------------- the selection, in words
   // The selected node, looked up in the graph that is shown first and then in
   // every graph of the analysis: World shows a party whatever Graph shows.
+  // The supernode of a profile is among them also while the profile is
+  // expanded: pressing it selects the profile, and its stage nodes are drawn
+  // in its place.
   const selectedNode: AnalyzeNode | null = useMemo(() => {
     if (!selectedNodeId) return null;
     const lists: AnalyzeNode[][] = [
       graph.activeNodes,
       graph.topologyNodes,
       ...graph.pipelineViews.map((view) => view.nodes),
+      graph.profileSuperNodes,
     ];
     for (const nodes of lists) {
       const found = nodes.find((n) => n.id === selectedNodeId);
       if (found) return found;
     }
     return null;
-  }, [selectedNodeId, graph.activeNodes, graph.topologyNodes, graph.pipelineViews]);
+  }, [
+    selectedNodeId,
+    graph.activeNodes,
+    graph.topologyNodes,
+    graph.pipelineViews,
+    graph.profileSuperNodes,
+  ]);
 
   const detailsTarget: DetailsTarget = useMemo(() => {
     if (selectedNode) return { kind: "node", node: selectedNode };
@@ -135,6 +146,17 @@ export function useViewNavigation(graph: GraphModel, diagnostics: Diagnostic[]):
   const clearFieldFocus = useCallback(() => setFieldFocus(null), []);
   const clearFocusRequest = useCallback(() => setFocusRequest(null), []);
 
+  /** The node the canvas draws for a node id. The supernode of an expanded
+   *  profile is drawn as the stage nodes of the profile: the first of them
+   *  is where the viewport goes. Every other node is drawn as itself. */
+  function drawnFor(nodeId: string): string {
+    if (!isSuperNodeId(nodeId)) return nodeId;
+    const profileId = profileIdFromAnyId(nodeId);
+    if (profileId === null || !graph.expandedProfiles.has(profileId)) return nodeId;
+    const stages = graph.pipelineViews.find((view) => view.profile_id === profileId)?.nodes ?? [];
+    return stages.find((n) => !n.attrs?.stub_for_profile_id)?.id ?? nodeId;
+  }
+
   /** Open Graph on a node: the graph that shows it, the node selected, the
    *  viewport on its neighborhood (chapter 104 §World, Show on graph). */
   function showNodeOnGraph(nodeId: string, profileHint?: string | null) {
@@ -142,7 +164,7 @@ export function useViewNavigation(graph: GraphModel, diagnostics: Diagnostic[]):
     // The graph opens on this node, not on the viewport it was left at.
     graph.forgetViewport(shownIn);
     focusRequestNonceRef.current += 1;
-    setFocusRequest({ nodeId, nonce: focusRequestNonceRef.current });
+    setFocusRequest({ nodeId: drawnFor(nodeId), nonce: focusRequestNonceRef.current });
     setOpenView("graph");
   }
 

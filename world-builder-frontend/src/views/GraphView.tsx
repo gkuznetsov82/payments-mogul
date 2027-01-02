@@ -10,13 +10,20 @@
 // the first vendor. Fit is the author's action and nothing here calls it on
 // its own.
 //
-// Find a node lists the matches under its input; Enter, or a press on a
-// match, selects the node and moves the viewport to it. The other nodes are
-// also faded, which alone would not find a node that is off screen.
+// Find a node lists the matches under its input and fades the other nodes.
+// Fading alone would not find a node that is off screen, so once the typed
+// text has settled the viewport goes to the first match unless a listed match
+// is already wholly in view. Enter, or a press on a match, also selects the
+// node.
 //
 // Selecting a node or an edge names it in the selection strip (id, kind,
 // label). Open fields opens that selection in World: the fields are not
 // shown beside the graph.
+//
+// The viewport follows what the author asked to see when the layout under it
+// changes as a whole or grows out of sight: Focus mode turned on or off (the
+// neighborhood layout has coordinates of its own), a supernode that gave way
+// to stage nodes drawn outside the pane, a node an edit added outside it.
 
 import { useEffect, useRef, type KeyboardEvent, type RefObject } from "react";
 
@@ -26,6 +33,7 @@ import { GraphCanvas, type GraphCanvasHandle } from "../components/GraphCanvas";
 import { PipelineScopeControl } from "../components/PipelineScopeControl";
 import type { Catalog, EditorMode, OperationCall, SessionState } from "../lib/editorTypes";
 import { SECTIONS } from "../lib/sections";
+import { isSuperNodeId, profileIdFromAnyId } from "../lib/supernodes";
 import type { AnalyzeNode, Section } from "../lib/types";
 import { FIND_LIMIT, type GraphModel, type Spacing } from "./useGraphModel";
 import { viewPanelId, viewTabId } from "./ViewTabs";
@@ -59,21 +67,29 @@ export interface GraphViewProps {
   onPreview: (operations: OperationCall[]) => void;
 }
 
-/** True when a drawn node of the graph pane lies, in whole or in part,
- *  outside the pane. Only the nodes of `ids` are looked at. */
-function outOfPane(pane: HTMLElement | null, ids: ReadonlySet<string>): string | null {
+/** Where the drawn nodes of `ids` are: wholly inside the graph pane, or in
+ *  whole or in part outside it; in the order they are drawn. Null when the
+ *  pane has no size to measure against. */
+/** How long the text of Find a node rests before the viewport follows it. */
+export const FIND_SETTLE_MS = 300;
+
+function placesInPane(
+  pane: HTMLElement | null,
+  ids: ReadonlySet<string>,
+): { inside: string[]; outside: string[] } | null {
   if (!pane) return null;
   const frame = pane.getBoundingClientRect();
   if (frame.width === 0 || frame.height === 0) return null;
+  const places = { inside: [] as string[], outside: [] as string[] };
   for (const el of Array.from(pane.querySelectorAll<HTMLElement>(".react-flow__node"))) {
     const id = el.getAttribute("data-id") ?? "";
     if (!ids.has(id)) continue;
     const r = el.getBoundingClientRect();
-    if (r.left < frame.left || r.top < frame.top || r.right > frame.right || r.bottom > frame.bottom) {
-      return id;
-    }
+    const out =
+      r.left < frame.left || r.top < frame.top || r.right > frame.right || r.bottom > frame.bottom;
+    (out ? places.outside : places.inside).push(id);
   }
-  return null;
+  return places;
 }
 
 export function GraphView(props: GraphViewProps) {
@@ -92,27 +108,83 @@ export function GraphView(props: GraphViewProps) {
     onFocusHandled();
   }, [request, canvasRef, onFocusHandled]);
 
-  // A node a new revision of the draft added to the graph that is shown must
-  // be in sight: the viewport goes to it when it is drawn outside the pane,
-  // and stays where it is otherwise.
+  // The nodes that join the graph that is shown must be in sight.
+  //   - A node a new revision of the draft added: the viewport goes to it
+  //     when it is drawn outside the pane, and stays where it is otherwise.
+  //   - The stage nodes a pressed supernode gave way to (spec 74
+  //     §Progressive disclosure, expand on demand): the layout draws them in
+  //     a band of their own, which may be far from the supernode. When none
+  //     of them is inside the pane the viewport goes to the first; when the
+  //     author can see one, it stays.
   const revision = session ? `${session.session_id}|${session.revision}` : "";
   const shownRef = useRef<{ canvas: string; revision: string; ids: Set<string> } | null>(null);
   useEffect(() => {
     const before = shownRef.current;
     const ids = new Set(model.activeNodes.map((n) => n.id));
     shownRef.current = { canvas: model.canvasKey, revision, ids };
-    if (!session || !before || before.canvas !== model.canvasKey || before.revision === revision) {
-      return;
-    }
+    if (!before || before.canvas !== model.canvasKey) return;
     const added = new Set([...ids].filter((id) => !before.ids.has(id)));
     if (added.size === 0) return;
+    const edited = before.revision !== revision;
     const timer = setTimeout(() => {
-      const hidden = outOfPane(paneRef.current, added);
-      if (hidden) canvasRef.current?.focusNode(hidden);
+      const places = placesInPane(paneRef.current, added);
+      if (!places) return;
+      const goTo = edited
+        ? places.outside[0]
+        : places.inside.length === 0
+          ? places.outside[0]
+          : undefined;
+      if (goTo) canvasRef.current?.focusNode(goTo);
     }, 150);
     return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [model.activeNodes]);
+
+  // Focus mode lays the neighborhood of the selected node out around the
+  // origin, in coordinates of its own. When it starts, the viewport goes to
+  // the node it is about; when it ends, to what is selected then (a node,
+  // else an end of the selected edge, else the node the focus was on), so
+  // neither layout is left out of sight.
+  const focusSeenRef = useRef({
+    canvas: model.canvasKey,
+    active: model.focusActive,
+    nodeId: model.focusActive ? model.selectedNodeId : null,
+  });
+  useEffect(() => {
+    const before = focusSeenRef.current;
+    focusSeenRef.current = {
+      canvas: model.canvasKey,
+      active: model.focusActive,
+      nodeId: model.focusActive ? model.selectedNodeId : before.nodeId,
+    };
+    if (before.canvas !== model.canvasKey || before.active === model.focusActive) return;
+    const goTo = model.focusActive
+      ? model.selectedNodeId
+      : [model.selectedNodeId, model.selectedEdge?.source, before.nodeId].find(
+          (id) => id != null && model.activeNodes.some((n) => n.id === id),
+        );
+    if (goTo) canvasRef.current?.focusNode(goTo);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [model.focusActive, model.canvasKey, model.selectedNodeId]);
+
+  // Find a node: the typed text alone brings a match into view. It waits for
+  // the text to settle, so the viewport does not jump at every letter, and it
+  // acts on text the author typed on this visit, not on text found on return.
+  const findSeenRef = useRef(model.findText);
+  const firstMatches = model.findMatches.map((n) => n.id).join("\n");
+  useEffect(() => {
+    if (findSeenRef.current === model.findText) return;
+    if (model.findText.trim() === "" || firstMatches === "") {
+      findSeenRef.current = model.findText;
+      return;
+    }
+    const timer = setTimeout(() => {
+      findSeenRef.current = model.findText;
+      canvasRef.current?.revealAny(firstMatches.split("\n"));
+    }, FIND_SETTLE_MS);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [model.findText, firstMatches, model.canvasKey]);
 
   /** Select a match of Find a node and move the viewport to it. */
   const goToMatch = (nodeId: string) => {
@@ -131,6 +203,15 @@ export function GraphView(props: GraphViewProps) {
   const hasGraph = model.topologyNodes.length > 0 || model.pipelineViews.length > 0;
   const selectedEdge = model.selectedEdge;
   const onGraph = selectedNode ? model.activeNodes.some((n) => n.id === selectedNode.id) : false;
+  // A pressed supernode gives way to the stage nodes of its profile: the
+  // selection is still that profile, drawn in its expanded form.
+  const expandedHere =
+    selectedNode !== null &&
+    isSuperNodeId(selectedNode.id) &&
+    model.viewMode === "pipeline" &&
+    model.isAggregateScope &&
+    model.expandedProfiles.has(profileIdFromAnyId(selectedNode.id) ?? "");
+  const nodeElsewhere = selectedNode !== null && !onGraph && !expandedHere;
 
   return (
     <section
@@ -312,7 +393,7 @@ export function GraphView(props: GraphViewProps) {
             type="search"
             placeholder="Find a node…"
             aria-label="Find a node"
-            title="Type part of a label or an id. Enter goes to the first match."
+            title="Type part of a label or an id. The view moves to the first match; Enter also selects it."
             data-testid="search-input"
             value={model.findText}
             onChange={(e) => model.setFindText(e.target.value)}
@@ -410,7 +491,12 @@ export function GraphView(props: GraphViewProps) {
             </span>
             <strong data-testid="selection-label">{selectedNode.label}</strong>
             <code data-testid="selection-id">{selectedNode.id}</code>
-            {!onGraph && (
+            {expandedHere && (
+              <span className="wb-muted" data-testid="selection-expanded">
+                expanded: its stage nodes are drawn
+              </span>
+            )}
+            {nodeElsewhere && (
               <span className="wb-muted" data-testid="selection-elsewhere">
                 not on this graph
               </span>
@@ -427,12 +513,21 @@ export function GraphView(props: GraphViewProps) {
             <code data-testid="selection-id">
               {`${selectedEdge.source}->${selectedEdge.target}:${selectedEdge.kind}`}
             </code>
+            {!model.selectedEdgeDrawn && (
+              <span className="wb-muted" data-testid="selection-elsewhere">
+                not drawn on this graph
+              </span>
+            )}
           </>
         ) : (
           <span className="wb-muted" data-testid="selection-none">
             {hasGraph
               ? "Nothing selected. Press a node or an edge to see its id, kind and label."
-              : "No graph yet: open a draft, or analyze YAML on Draft."}
+              : session
+                ? mode === "edit"
+                  ? "This draft has no party yet, so there is nothing to draw. Add a vendor or a Pop with the actions above."
+                  : "This draft has no party yet, so there is nothing to draw. Switch to Edit to add a vendor or a Pop."
+                : "No graph yet: open a draft, or analyze YAML on Draft."}
           </span>
         )}
         {(selectedNode || selectedEdge) && (
@@ -445,7 +540,7 @@ export function GraphView(props: GraphViewProps) {
             Open fields
           </button>
         )}
-        {selectedNode && !onGraph && (
+        {selectedNode && nodeElsewhere && (
           <button
             type="button"
             data-testid="selection-reveal"
@@ -482,11 +577,9 @@ export function GraphView(props: GraphViewProps) {
             model.selectNodeOnGraph(id);
           }}
           onSelectEdge={(id) => {
-            model.selectEdgeOnGraph(id);
-            if (id === null) return;
+            // The edge the canvas drew under that id, whatever layout drew it.
+            const edge = model.selectEdgeOnGraph(id);
             // Cross-pipeline edges navigate to their resolved target.
-            const idx = /^e-(\d+)-/.exec(id);
-            const edge = idx ? model.activeEdges[Number(idx[1])] : undefined;
             if (edge && edge.kind === "pv_cross_pipeline") {
               props.onNavigate(
                 String(edge.attrs.target_node_id ?? edge.target),

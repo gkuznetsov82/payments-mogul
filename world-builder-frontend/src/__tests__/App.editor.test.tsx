@@ -617,6 +617,39 @@ describe("closing a dirty session (criterion 16)", () => {
     expect(screen.queryByTestId("dirty-dialog")).toBeNull();
   });
 
+  it("Load YAML while dirty asks; after Cancel the file input is empty and the same file can be chosen again", async () => {
+    const { service, user } = await newWorld();
+    await applyVendor(user);
+    openView("draft");
+    const input = screen.getByTestId("file-input") as HTMLInputElement;
+    const text = "config_version: v0\n# from a file\n";
+    // jsdom's File cannot be read as text; the page reads it through `text()`.
+    const file = Object.assign(new File([text], "my-world.yaml", { type: "application/yaml" }), {
+      text: () => Promise.resolve(text),
+    });
+    // `upload` does what a browser does: choosing the files the input
+    // already holds is no change, and sends no event.
+    await user.upload(input, file);
+    const dialog = await screen.findByTestId("dirty-dialog");
+    expect(dialog).toHaveTextContent("Loading my-world.yaml replaces it.");
+    await user.click(within(dialog).getByTestId("dirty-cancel"));
+    expect(screen.queryByTestId("dirty-dialog")).toBeNull();
+    expect(service.callsTo("POST", "/session/open")).toHaveLength(1);
+    expect(screen.getByTestId("session-dirty")).toHaveAttribute("data-dirty", "true");
+    // Nothing was loaded, and the input does not show a file.
+    expect(input.value).toBe("");
+    expect(input.files).toHaveLength(0);
+
+    // The same file again: the question is asked again, and Discard loads it.
+    await user.upload(input, file);
+    await user.click(await screen.findByTestId("dirty-discard"));
+    await waitFor(() => expect(service.callsTo("POST", "/session/open")).toHaveLength(2));
+    expect(service.callsTo("POST", "/session/open")[1].body).toEqual({
+      yaml_text: text,
+      label: "my-world.yaml",
+    });
+  });
+
   it("Open and Reopen while dirty ask too, and Cancel keeps the draft", async () => {
     const { service, user } = await newWorld();
     await applyVendor(user);

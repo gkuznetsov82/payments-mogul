@@ -1422,6 +1422,38 @@ def test_c37_the_funding_rail_picker_omits_a_product_whose_profile_does_not_decl
     assert {p["product_id"] for p in issuers} <= set(omitted)
 
 
+@pytest.mark.parametrize("operation, prefix", [("create_product", ""), ("create_vendor", "product.")])
+def test_c37_the_funding_rail_picker_of_a_new_instrument_omits_a_product_that_does_not_declare_load(
+        operation, prefix):
+    """Spec 97 §Companion fixes and criterion 37: "the funding-rail picker
+    omits a product whose profile does not declare `Load`". The funding rail
+    of a product `create_product` or `create_vendor` creates is a role
+    selector: the condition sits on its product part, and on no other
+    selector of the catalog."""
+    doc, profiles, products = _default_parts()
+    index = catalog_refs.reference_index(doc)
+    node = next(n for n in catalog_nodes()
+                if (n.operation, n.path) == (operation, prefix + "entity_roles.funding_rail_product"))
+    assert node.schema["x-shape"] == "role_selector"
+    mark = node.schema["properties"]["product_id"]["x-ref"]
+    assert mark == {"kind": "product", "where": {"declares_load": True}}
+    offers = offered(index, mark, {})
+    assert offers == [pid for pid, (_, p) in products.items()
+                      if _declares_load(profiles[p["pipeline_profile_id"]])]
+    # The rails the shipped instruments bind are on offer; the instruments,
+    # the channel and the path sinks are not.
+    issuers = [p for _, p in products.values() if p.get("balance_container_ref")]
+    assert {_role_product(p, "funding_rail_product") for p in issuers} <= set(offers)
+    omitted = [pid for pid in products if pid not in offers]
+    assert omitted and {p["product_id"] for p in issuers} <= set(omitted)
+    # A role the author names, and the selector of set_role_binding, may
+    # name any product: the role is not known to be a funding rail.
+    for other in ((operation, prefix + "entity_roles.*"), ("set_role_binding", "selector")):
+        selector = next(n for n in catalog_nodes()
+                        if (n.operation, n.path) == other and n.schema.get("x-shape") == "role_selector")
+        assert selector.schema["properties"]["product_id"]["x-ref"] == {"kind": "product"}
+
+
 def _custodian_role_nodes() -> list[Node]:
     return [n for n in catalog_nodes()
             if n.part not in ("key", "form") and n.path.split(".")[-1] == "custodian_role"]

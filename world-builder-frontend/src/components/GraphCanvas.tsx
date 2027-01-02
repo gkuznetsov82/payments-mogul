@@ -23,8 +23,11 @@ import {
 
 import {
   focusCamera,
+  nodeRect,
   openingCamera,
+  rectInside,
   sameViewport,
+  viewportRect,
   type Viewport,
 } from "../lib/camera";
 import { Minimap } from "./Minimap";
@@ -38,6 +41,10 @@ export interface GraphCanvasHandle {
    *  of 1 or more. A call made before the canvas can move (just mounted, or
    *  the node not drawn yet) is kept and carried out as soon as it can be. */
   focusNode: (id: string | null) => void;
+  /** Moves the viewport to the first of these nodes when none of them lies
+   *  wholly inside the view; does nothing when one does, or when the canvas
+   *  cannot move yet. Find a node uses it while a name is typed. */
+  revealAny: (ids: readonly string[]) => void;
   /** The author's Fit action: the whole graph inside the view. */
   fitView: () => void;
   getViewport: () => Viewport;
@@ -149,6 +156,19 @@ const Inner = forwardRef<GraphCanvasHandle, GraphCanvasProps>(function Inner(
         opened.current = true;
         pendingFocus.current = focusOn(id) ? null : id;
       },
+      revealAny: (ids) => {
+        if (!canMove) return;
+        const wanted = ids
+          .map((id) => latest.current.nodes.find((n) => n.id === id))
+          .filter((n): n is Node => n !== undefined);
+        if (wanted.length === 0) return;
+        const view = viewportRect(rf.getViewport(), canvas);
+        if (wanted.some((n) => rectInside(nodeRect(n), view))) return;
+        touched.current = true;
+        opened.current = true;
+        pendingFocus.current = null;
+        focusOn(wanted[0].id);
+      },
       fitView: () => {
         authorActed();
         opened.current = true;
@@ -160,7 +180,7 @@ const Inner = forwardRef<GraphCanvasHandle, GraphCanvasProps>(function Inner(
       },
       getViewport: () => rf.getViewport(),
     }),
-    [rf, focusOn, report, authorActed],
+    [rf, focusOn, report, authorActed, canMove, canvas],
   );
 
   // The opening camera, and a focus request that had to wait.

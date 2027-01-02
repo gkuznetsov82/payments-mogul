@@ -19,8 +19,13 @@ select anything for it.
   or profile the path indexes into, or of the pipeline rule inside a profile
   (ledger, container, intent, destination, posting, transfer, fee, demand,
   payment policy) when the analysis draws one. Only a node the analysis holds
-  is named. A `node_id` the diagnostic already carries is never replaced.
+  is named. A `node_id` the diagnostic already carries is not replaced, but
+  for the party hint of a path with no index (below).
 - `graph_view`: the view that node is drawn in (`topology` or `pipeline`).
+
+A loader diagnostic whose path has no index and that `locate` finds no row
+for keeps the node of the party its message names, when the report gave it
+one (`validation.named_party_node`).
 
 `path` itself is left as the loader wrote it. Nothing here validates: the
 diagnostic's code, message and severity are the loader's.
@@ -321,11 +326,15 @@ class _Targets:
 
     def of(self, diagnostic: dict[str, Any]) -> Optional[dict[str, Any]]:
         """The target of one diagnostic, from its path or, when the path has
-        no index, from the one row `locate` finds."""
+        no index, from the one row `locate` finds. `located` says which."""
         path = diagnostic.get("path")
-        if isinstance(path, str) and "[]" in path:
+        located = isinstance(path, str) and "[]" in path
+        if located:
             path = self.locate(diagnostic)
-        return self.target(path)
+        target = self.target(path)
+        if target is not None:
+            target["located"] = located
+        return target
 
 
 def enrich(validation: Any, analysis: Any, doc: Any) -> None:
@@ -333,7 +342,11 @@ def enrich(validation: Any, analysis: Any, doc: Any) -> None:
     of a validation dict and of an analysis dict, in place.
 
     A diagnostic that already carries a `node_id` keeps it and its
-    `graph_view`. A draft that does not parse has no locations to resolve.
+    `graph_view`, with one exception: a loader diagnostic whose path has no
+    index may carry the node of the party its message names
+    (`validation.named_party_node`), and the one row `locate` finds for it
+    is the exact location, so the node of that row replaces the party. A
+    draft that does not parse has no locations to resolve.
     """
     if not isinstance(doc, dict):
         return
@@ -353,6 +366,7 @@ def enrich(validation: Any, analysis: Any, doc: Any) -> None:
                 if target is None:
                     continue
                 diagnostic["field_path"] = target["field_path"]
-                if diagnostic.get("node_id") is None and target["node_id"] is not None:
+                if target["node_id"] is not None and (
+                        diagnostic.get("node_id") is None or target["located"]):
                     diagnostic["node_id"] = target["node_id"]
                     diagnostic["graph_view"] = target["graph_view"]

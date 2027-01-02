@@ -80,7 +80,7 @@ The offer (decision 34)
     `fee_funding_rail_load`, the two contracts the loader requires it on. Any
     other fee of a rail profile (a profile that authors
     `sd_load_pop_to_rail`) whose triggers include `Load` and omit
-    `Load-Funding` accrues on an unbanked load only. Each such fee is one
+    `Load-Funding` does not accrue on a banked load. Each such fee is one
     offer: `update_fee` with its triggers plus `Load-Funding`. It is offered
     while a Pop of the document the batch leaves binds a custodian, and
 
@@ -134,6 +134,13 @@ _NOT_A_ROLE_CHAR_RE = re.compile(r"[^a-zA-Z0-9_]")
 #: `kind` of an entry of `companion_fixes[]`.
 KIND_FIX = "fix"
 KIND_OFFER = "offer"
+
+
+def of_kind(entries: Any, kind: str) -> list[dict[str, Any]]:
+    """The entries of a `companion_fixes[]` list of one kind. Every entry
+    carries its `kind`; nothing else is read as one."""
+    return [entry for entry in entries if isinstance(entry, dict) and entry.get("kind") == kind] \
+        if isinstance(entries, list) else []
 
 #: `reason` of a withheld fix: the role the fix would bind on an instrument
 #: names a product the instrument does not name yet.
@@ -845,8 +852,8 @@ def _load_fee_offers(before: Any, after: dict[str, Any], renames: Any,
                     f"and not on '{LOAD_FUNDING_INTENT_ID}', the intent a custodian forwards a banked "
                     f"Load under, so it does not accrue on a banked load until '{LOAD_FUNDING_INTENT_ID}' "
                     "is added to its triggers. Accept to add it. Left as it is, the fee stays as "
-                    "written and accrues on unbanked loads only. The change opens no money and "
-                    "changes no payment source."),
+                    "written: it keeps its triggers and does not accrue on a banked load. The "
+                    "change opens no money and changes no payment source."),
                 "operations": [_op(
                     "update_fee", pipeline_profile_id=profile_id, fee_id=fee_id,
                     trigger_ids=[*triggers, LOAD_FUNDING_INTENT_ID])],

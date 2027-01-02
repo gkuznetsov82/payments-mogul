@@ -1049,13 +1049,13 @@ _DUAL_MESSAGE_ONLY = {"product_class": _CHANNEL_CLASS, "message_pattern": "dual_
 _WITH_BALANCE_CONTAINER = {"product_class": INSTRUMENT_PRODUCT_CLASSES, "balance_container_ref": GIVEN}
 
 
-def _balance_role(role: str, what: str) -> dict[str, Any]:
+def _balance_role(role: str, what: str, *, product_where: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     """A role an instrument with a balance container binds to a product: a
-    key of entity_roles the form shows by name while that holds."""
-    schema = described(
-        _SELECTOR,
+    key of entity_roles the form shows by name while that holds.
+    `product_where`: what a product its picker offers must hold."""
+    schema = role_selector(
         f"The {what} of the instrument: a selector that names a product. Required on an "
-        "instrument that names a balance_container_ref")
+        "instrument that names a balance_container_ref", product_where=product_where)
     return when(required_when(schema, **_WITH_BALANCE_CONTAINER), **_WITH_BALANCE_CONTAINER)
 
 
@@ -1082,7 +1082,10 @@ _PRODUCT_OPTIONAL_PARAMS: dict[str, dict[str, Any]] = {
         "{agent_id, product_id} | {local: true}. A role name may not begin with 'ctx.'",
         key=new_id("role", "The role name; it may not begin with 'ctx.'"),
         fixed={
-            FUNDING_RAIL_ROLE: _balance_role(FUNDING_RAIL_ROLE, "funding rail"),
+            # On offer: the products whose profile declares `Load`, which a
+            # funding rail receives (ADR-0012 decision 38).
+            FUNDING_RAIL_ROLE: _balance_role(FUNDING_RAIL_ROLE, "funding rail",
+                                             product_where={"declares_load": True}),
             CORRESPONDENT_ROLE: _balance_role(CORRESPONDENT_ROLE, "correspondent custodian"),
         }),
     "default_product_role": ref(

@@ -253,9 +253,14 @@ export default function App() {
   }
 
   async function handleFileChange(e: ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
+    const input = e.target;
+    const file = input.files?.[0];
     if (!file) return;
     const text = await file.text();
+    // The input is emptied once the file is read. It would otherwise keep
+    // showing a file that a cancelled load never opened, and the browser
+    // sends no change event for the same file chosen again.
+    input.value = "";
     // Loading a file opens it as a draft (spec 97 §Document model). The text
     // also stays on Draft, so the viewer flow of spec 74 works on it whether
     // or not the session opens.

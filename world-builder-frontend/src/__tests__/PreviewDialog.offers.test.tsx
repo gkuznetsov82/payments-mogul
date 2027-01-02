@@ -466,6 +466,18 @@ describe("what a preview carries, counted and named for other parts of the page"
     ).toEqual({ routeMismatches: 0, fixes: 1, offers: 2, withheld: 1 });
   });
 
+  it("reads the three lists of a preview as the service sends them: a body without them is not counted as one with none", () => {
+    // Every preview carries `route_mismatches`, `companion_fixes` and
+    // `withheld_fixes` (spec 97 §Companion fixes). A body of another shape is
+    // not a preview, and is not read as a preview that found nothing.
+    const whole = bodyWith();
+    for (const list of ["route_mismatches", "companion_fixes", "withheld_fixes"] as const) {
+      const lacking: Record<string, unknown> = { ...whole };
+      delete lacking[list];
+      expect(() => previewFindingCounts(lacking as never)).toThrow(TypeError);
+    }
+  });
+
   it("names a fix by the code it repairs and an optional change without one", () => {
     expect(companionEntryName(REPAIR)).toBe("the fix for E_POP_SETTLEMENT_INVALID");
     expect(companionEntryName(OFFER)).toBe("the optional change");

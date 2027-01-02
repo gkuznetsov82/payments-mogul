@@ -7,7 +7,6 @@ stable error/warning codes (spec 50, spec 74 §Validation ownership).
 
 from __future__ import annotations
 
-import re
 from dataclasses import asdict, dataclass, field
 from typing import Any, Optional
 
@@ -154,16 +153,50 @@ def _warning_to_diag(w: ConfigWarning) -> Diagnostic:
 
 
 # ------------------------------------------------ the party a message names
-# The loader's warnings, and the errors of its cross-entity checks that give
-# no field, carry no path. They quote the ids they name (`Pop 'pop_x' ...`,
-# `Vendor 'v' product 'p' ...`). Spec 74 §Visualization interaction minimums:
-# "Diagnostics must support opening the named party and, when a graph target
-# exists, focusing that target"; spec 104 §Checks. The hint is given here, on
-# the report every reader gets (`POST /validate`, `POST /analyze`, an editor
-# session), so the page and the viewer never disagree.
+# The loader's warnings, and the errors of its cross-entity checks, give no
+# single location: a warning carries no path, and such an error carries none
+# or one that names a list and no row of it (`world.pops[].product_links`).
+# They quote the ids they name (`Pop 'pop_x' ...`, `Vendor 'v' product 'p'
+# ...`). Spec 74 §Visualization interaction minimums: "Diagnostics must
+# support opening the named party and, when a graph target exists, focusing
+# that target"; spec 104 §Checks: "Open party opens the party the diagnostic
+# names in World". The hint is given here, on the report every reader gets
+# (`POST /validate`, `POST /analyze`, an editor session), so the page and the
+# viewer never disagree.
 
-#: A text the loader quotes in a message: `'...'`.
-_QUOTED = re.compile(r"'([^']+)'")
+#: The mark of a list in a path that names no row of it: `world.pops[]`.
+_ANY_ROW = "[]"
+
+
+def _is_id_char(char: str) -> bool:
+    return char.isalnum() or char == "_"
+
+
+def _quoted_ids(message: str, ids: Any) -> list[str]:
+    """The ids of `ids` the message quotes, each read as the exact text
+    `'<id>'`.
+
+    The quotes of a message are not paired: an id may hold an apostrophe
+    itself, and prose may hold one (`channel's`). The longest id is read
+    first and the text it takes is not read again, so a part of a quoted id
+    is never read as another id (`'o'brien'` quotes `o'brien`, not `o`). A
+    quote that touches a letter, a digit or an underscore on its outer side
+    is inside a longer text and quotes nothing."""
+    taken: list[tuple[int, int]] = []
+    found: list[str] = []
+    for party_id in sorted(ids, key=lambda value: (-len(value), value)):
+        quoted = f"'{party_id}'"
+        start = message.find(quoted)
+        while start >= 0:
+            end = start + len(quoted)
+            inside = ((start > 0 and _is_id_char(message[start - 1]))
+                      or (end < len(message) and _is_id_char(message[end])))
+            if not inside and all(end <= a or start >= b for a, b in taken):
+                taken.append((start, end))
+                if party_id not in found:
+                    found.append(party_id)
+            start = message.find(quoted, start + 1)
+    return found
 
 
 def _party_nodes(parsed: Any) -> dict[str, list[tuple[str, Optional[str]]]]:
@@ -206,8 +239,9 @@ def named_party_node(message: Any, parsed: Any) -> Optional[str]:
     """The topology node of the party a message names, or None.
 
     The quoted texts that are the id of a vendor, a product or a Pop of the
-    document are read; any other quoted text (a container, an intent, a
-    value) is not a party and is left out. The message names a party when
+    document are read (`_quoted_ids`); any other quoted text (a container,
+    an intent, a value) is not a party and is left out. The message names a
+    party when
     those ids are the ids of exactly one party, or of one product and the
     vendor that owns it (the product is the party then). An id two parties
     carry, or the ids of two parties, name none: the target could be the
@@ -218,10 +252,8 @@ def named_party_node(message: Any, parsed: Any) -> Optional[str]:
         return None
     parties = _party_nodes(parsed)
     named: dict[str, Optional[str]] = {}
-    for text in _QUOTED.findall(message):
-        nodes = parties.get(text)
-        if nodes is None:
-            continue
+    for text in _quoted_ids(message, parties):
+        nodes = parties[text]
         if len(nodes) != 1:
             return None
         node, owner = nodes[0]
@@ -236,10 +268,13 @@ def named_party_node(message: Any, parsed: Any) -> Optional[str]:
 
 
 def _with_party_hint(diagnostic: Diagnostic, parsed: Any) -> Diagnostic:
-    """A diagnostic with no path and no target gets the node of the party its
-    message names (`named_party_node`), in the topology view. Its `path` and
-    `section` stay as they are: the message gives no location in the document."""
-    if diagnostic.path or diagnostic.node_id is not None:
+    """A diagnostic with no target whose path names no single location (no
+    path, or one that names a list and no row of it) gets the node of the
+    party its message names (`named_party_node`), in the topology view. Its
+    `path` and `section` stay as they are: the message gives no location in
+    the document. A path that names one location is the location, and the
+    message is not read then."""
+    if diagnostic.node_id is not None or (diagnostic.path and _ANY_ROW not in diagnostic.path):
         return diagnostic
     try:
         node = named_party_node(diagnostic.message, parsed)

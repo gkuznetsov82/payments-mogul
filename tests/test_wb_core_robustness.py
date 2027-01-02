@@ -1324,7 +1324,12 @@ def test_diagnostic_without_an_index_names_nothing_when_two_rows_hold_quoted_val
     _, error = _one_error(doc, "E_CONTAINER_REF_NOT_FOUND")
     assert f"'{foreign}'" in error["message"] and f"'{own}'" in error["message"]
     assert error["path"].endswith("value_container_balances[].container_ref")
-    assert error["node_id"] is None and "field_path" not in error, error
+    # No row and no field. The party the message names is still opened: the
+    # product both rows belong to (spec 104 §Checks, Open party).
+    assert "field_path" not in error, error
+    assert f"Vendor '{vendor['vendor_id']}' product '{product['product_id']}'" in error["message"]
+    assert error["node_id"] == f"product:{vendor['vendor_id']}/{product['product_id']}"
+    assert error["graph_view"] == "topology"
 
     # One row alone that holds the quoted value is named, whatever defines it elsewhere.
     doc = fixture_doc()
@@ -1643,10 +1648,20 @@ def test_a_diagnostic_with_no_path_names_one_party_or_none() -> None:
     ):
         assert named(message) is None, message
 
-    # A path is the location: the message is not read then.
-    for path in ("world.pops[].pop_label", "simulation.agent_method_order", "world.pops.0.pop_count"):
+    # A path that names one location is the location: the message is not read then.
+    for path in ("simulation.agent_method_order", "world.pops.0.pop_count",
+                 f"world.pops[{pop_id}].pop_label"):
         given = wb_validation._with_party_hint(_pathless(f"Pop '{pop_id}' is wrong here", path=path), doc)
-        assert given.node_id is None
+        assert given.node_id is None and given.graph_view is None
+    # A path that names a list and no row of it names no location: the
+    # message is read, and the path and its section stay.
+    for path in ("world.pops[].pop_label", "world.pops[].product_links[].opening_balance",
+                 "pipeline.pipeline_profiles[].posting_rules[].source_ledger_ref"):
+        given = wb_validation._with_party_hint(_pathless(f"Pop '{pop_id}' is wrong here", path=path), doc)
+        assert (given.node_id, given.graph_view, given.path) == (f"pop:{pop_id}", "topology", path)
+        assert given.to_dict()["section"] == path.split(".")[0]
+        none = wb_validation._with_party_hint(_pathless("nothing is named here", path=path), doc)
+        assert none.node_id is None and none.graph_view is None
     # A target the diagnostic already carries stays.
     given = wb_validation._with_party_hint(
         _pathless(f"Pop '{pop_id}' spends nowhere", node_id="somewhere:else", graph_view="pipeline"), doc)
@@ -1662,6 +1677,111 @@ def test_a_diagnostic_with_no_path_names_one_party_or_none() -> None:
     assert named(f"Pop '{vendor_id}' has no channel_links", twin) is None
     # An id the document does not hold names nothing.
     assert named("Pop 'pop_the_document_has_not' spends nowhere") is None
+
+
+def test_an_id_that_holds_an_apostrophe_is_read_whole_and_no_part_of_it_as_another_id() -> None:
+    """The quotes of a message are not paired. A Pop `o'brien` beside a
+    vendor `o`: the warning about the Pop names the Pop, never the vendor."""
+    doc = yaml.safe_load(template_yaml(DEFAULT))
+    pop = doc["world"]["pops"][0]
+    old_pop, pop["pop_id"] = pop["pop_id"], "o'brien"
+    for vendor in doc["world"]["vendor_agents"]:
+        for product in vendor["products"]:
+            for row in product.get("deposit_opening_balances") or []:
+                if row.get("holder_id") == old_pop:
+                    row["holder_id"] = "o'brien"
+    acquirer = next(v for v in doc["world"]["vendor_agents"]
+                    if not any(p.get("balance_container_ref") for p in v["products"]))
+    old_vendor, acquirer["vendor_id"] = acquirer["vendor_id"], "o"
+    text = dump(doc)
+    # The loader's own warning, on a world it accepts.
+    session = SessionStore().open(yaml_text=_renamed_vendor(text, old_vendor, "o"))
+    assert session.valid, session.validation["errors"]
+    (warning,) = session.validation["warnings"]
+    assert "Pop 'o'brien'" in warning["message"] and "channel's" in warning["message"]
+    assert (warning["node_id"], warning["graph_view"]) == ("pop:o'brien", "topology")
+    assert "vendor:o" in {n["id"] for n in session.analysis["graph"]["nodes"]}
+
+    named = lambda message: wb_validation.named_party_node(message, session.doc)  # noqa: E731
+    assert named("Vendor 'o' is not operational") == "vendor:o"
+    assert named("Pop 'o'brien' has no channel_links") == "pop:o'brien"
+    # A quote that touches a letter on its outer side is inside a longer text.
+    assert named("Pop 'o'neill' is not in the document") is None
+    assert named("the channel's 'o's and the Pop's") is None
+    assert named("Pop 'o'brien' and vendor 'o'") is None          # two parties
+    # Prose apostrophes beside a quoted id do not shift the reading.
+    assert named("no channel's needs match Pop 'o'brien'; it's absorbed") == "pop:o'brien"
+    assert named("the vendor's id is 'o', and that's all") == "vendor:o"
+
+
+def _renamed_vendor(text: str, old: str, new: str) -> str:
+    """The document text with one vendor id replaced wherever it is named."""
+    doc = yaml.safe_load(text)
+
+    def walk(node: Any) -> Any:
+        if isinstance(node, dict):
+            return {key: walk(value) for key, value in node.items()}
+        if isinstance(node, list):
+            return [walk(value) for value in node]
+        return new if node == old else node
+
+    return dump(walk(doc))
+
+
+def test_c104_7_a_loader_error_whose_path_names_no_row_opens_the_party_it_names(client: TestClient) -> None:
+    """Chapter 104 §Checks and criterion 7: "Open party shows the named
+    party in World". The loader's `E_LINK_TARGET_MISSING` carries the path
+    `world.pops[].product_links`, which names no Pop; its message does."""
+    doc = yaml.safe_load(template_yaml(DEFAULT))
+    pop = doc["world"]["pops"][0]
+    pop["product_links"][-1]["product_id"] = "prod_the_world_has_not"
+    text = dump(doc)
+    node = f"pop:{pop['pop_id']}"
+    session = SessionStore().open(yaml_text=text)
+    for report in (session.validation, client.post("/validate", json={"yaml_text": text}).json()):
+        (error,) = report["errors"]
+        assert error["code"] == "E_LINK_TARGET_MISSING" and f"Pop '{pop['pop_id']}'" in error["message"]
+        # The loader's path and its section are kept; the party is named beside them.
+        assert error["path"] == "world.pops[].product_links" and error["section"] == "world"
+        assert (error["node_id"], error["graph_view"]) == (node, "topology")
+    # The analysis reports the loader's error the same way, in the viewer and in the session.
+    for analysis in (session.analysis, client.post("/analyze", json={"yaml_text": text}).json()):
+        found = [e for e in analysis["errors"] if e["code"] == "E_LINK_TARGET_MISSING"]
+        assert found and all(e["node_id"] == node for e in found)
+        assert node in {n["id"] for n in analysis["graph"]["nodes"]}
+
+
+def test_the_row_a_path_without_an_index_means_replaces_the_party_its_message_names() -> None:
+    """The one row `locate` finds is the exact location. The party the
+    message names is the hint of a diagnostic no row is found for."""
+    doc = fixture_doc()
+    pop = doc["world"]["pops"][-1]
+    pop["region_id"] = "region_nowhere"
+    vendor_node = f"vendor:{doc['world']['vendor_agents'][0]['vendor_id']}"
+    quoted_vendor = f"Vendor '{doc['world']['vendor_agents'][0]['vendor_id']}'"
+    analysis = SessionStore().open(yaml_text=dump(fixture_doc())).analysis
+    path = "world.pops[].region_id"
+
+    def hinted(message: str) -> dict[str, Any]:
+        """A loader diagnostic as the report gives it to a session."""
+        given = wb_validation._with_party_hint(
+            wb_validation.Diagnostic(code="E_REGION_NOT_FOUND", message=message, path=path), doc).to_dict()
+        assert (given["node_id"], given["graph_view"]) == (vendor_node, "topology")
+        return given
+
+    # The message names a vendor, and quotes the value one row under the path holds.
+    located = hinted(f"{quoted_vendor} is named beside the unknown region 'region_nowhere'")
+    # No row holds a quoted value: the party stays, and no field is given.
+    left = hinted(f"{quoted_vendor} is named beside a region that is not quoted")
+    # A path with an index never replaces a node the diagnostic carries.
+    indexed = {"code": "E_SOMETHING", "path": f"world.pops.{len(doc['world']['pops']) - 1}.region_id",
+               "node_id": "somewhere:else", "graph_view": "pipeline", "message": "m"}
+    diagnostic_targets.enrich({"errors": [located, left, indexed]}, analysis, doc)
+    assert (located["node_id"], located["graph_view"]) == (f"pop:{pop['pop_id']}", "topology")
+    assert located["field_path"] == f"world.pops[{pop['pop_id']}].region_id"
+    assert left["node_id"] == vendor_node and "field_path" not in left
+    assert (indexed["node_id"], indexed["graph_view"]) == ("somewhere:else", "pipeline")
+    assert indexed["field_path"] == f"world.pops[{pop['pop_id']}].region_id"
 
 
 @pytest.mark.parametrize("world", [

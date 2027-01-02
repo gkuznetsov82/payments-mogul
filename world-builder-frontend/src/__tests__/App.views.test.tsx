@@ -452,6 +452,23 @@ describe("criterion 2: World shows the list and the fields together, and stacks 
     expect(views).toMatch(/\.wb-view-kits\[data-layout="stacked"\]\s*\{[^}]*flex-direction:\s*column/);
   });
 
+  it("the second toolbar of the delivered page left nothing behind: no style and no element of it", async () => {
+    // Chapter 104 §Chrome: "The second toolbar of the delivered page is retired."
+    const sources = [
+      readFileSync(resolve(__dirname, "..", "styles.css"), "utf8"),
+      readFileSync(resolve(__dirname, "..", "views", "views.css"), "utf8"),
+      readFileSync(resolve(__dirname, "..", "components", "chrome.css"), "utf8"),
+      readFileSync(resolve(__dirname, "..", "App.tsx"), "utf8"),
+      readFileSync(resolve(__dirname, "..", "components", "Chrome.tsx"), "utf8"),
+    ];
+    for (const source of sources) expect(source).not.toMatch(/wb-editor-toolbar/);
+    await openWorld();
+    for (const name of VIEW_NAMES) {
+      openView(name);
+      expect(document.querySelector(".wb-editor-toolbar")).toBeNull();
+    }
+  });
+
   it("the page has no side column beside the open view", async () => {
     await openWorld();
     const host = screen.getByTestId("view-host");
@@ -503,6 +520,35 @@ describe("criterion 2: World shows the list and the fields together, and stacks 
       .getAllByTestId("entity-field")
       .find((f) => f.getAttribute("data-key") === "agent_method_order")!;
     expect(fixed).toHaveAttribute("data-editable", "false");
+  });
+
+  it("the World section of a world with parties points at the list; it is not shown as authoring nothing, in Inspect or in Edit", async () => {
+    const { user } = await openWorld();
+    expect(screen.getAllByTestId("world-vendor").length).toBeGreaterThan(0);
+    for (const mode of ["inspect", "edit"] as const) {
+      setMode(mode);
+      await user.click(screen.getByTestId("section-world"));
+      const pane = screen.getByTestId("section-fields");
+      expect(pane).toHaveAttribute("data-section", "world");
+      expect(within(pane).getByTestId("section-no-fields")).toHaveTextContent(
+        "The vendors, products and Pops of the world are the parties in the list.",
+      );
+      expect(pane).not.toHaveTextContent(/None authored/i);
+      // No form with nothing in it.
+      expect(within(pane).queryByTestId("entity-panel")).toBeNull();
+      expect(within(pane).queryByTestId("entity-preview")).toBeNull();
+    }
+  });
+
+  it("a section of entries that has none says so, and does not tell the author to choose one", async () => {
+    const { user } = await openWorld();
+    for (const section of ["calendars", "regions"]) {
+      await user.click(screen.getByTestId(`section-${section}`));
+      expect(screen.queryByTestId("section-entities")).toBeNull();
+      const note = screen.getByTestId("section-no-fields");
+      expect(note).toHaveTextContent(/^This world has no entry under (Calendars|Regions)\.$/);
+      expect(note).not.toHaveTextContent(/choose one/);
+    }
   });
 
   it("a section that the draft does not have says so, and a section of parties lists them", async () => {
@@ -915,6 +961,41 @@ describe("criterion 9: the chrome and the hard-error banner are on every view", 
       expect(chrome.getByTestId("session-dirty")).toHaveTextContent("saved");
       // None of it is inside the view.
       expect(within(screen.getByTestId(`view-${name}`)).queryByTestId("btn-undo")).toBeNull();
+    }
+  });
+
+  it("the bar shows the draft name whole: the field is as wide as the name, and its title carries it", async () => {
+    const { user } = await openWorld();
+    const label = captured.openValid().body.label;
+    const field = screen.getByTestId("session-label") as HTMLInputElement;
+    expect(field).toHaveValue(label);
+    // The name is reached without moving the caret in the field: in its title.
+    expect(field.title.split("\n")[0]).toBe(label);
+    // The field sits in a cell that takes its width from the name it holds.
+    const cell = screen.getByTestId("session-name");
+    expect(cell).toContainElement(field);
+    expect(cell).toHaveAttribute("data-name", label);
+    expect(within(screen.getByTestId("chrome")).getByTestId("session-name")).toBe(cell);
+    await user.clear(field);
+    await user.type(field, "a longer name than the field was wide enough for");
+    expect(cell).toHaveAttribute("data-name", "a longer name than the field was wide enough for");
+    expect(field.title.split("\n")[0]).toBe("a longer name than the field was wide enough for");
+
+    // The stylesheets: the cell is sized by the copy of the name, counts
+    // for its least width on the bar and grows no wider than the name; the
+    // field fills the cell. No rule gives the field a width in pixels.
+    const chrome = readFileSync(resolve(__dirname, "..", "components", "chrome.css"), "utf8");
+    const styles = readFileSync(resolve(__dirname, "..", "styles.css"), "utf8");
+    const rule = (css: string, selector: string) =>
+      new RegExp(`${selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*\\{([^}]*)\\}`).exec(css)?.[1] ?? "";
+    expect(rule(chrome, ".wb-chrome .wb-session-name::after")).toMatch(/content:\s*attr\(data-name\)/);
+    const cellRule = rule(chrome, ".wb-chrome .wb-session-name");
+    expect(cellRule).toMatch(/display:\s*grid/);
+    expect(cellRule).toMatch(/flex:\s*1 1 \d+px/);
+    expect(cellRule).toMatch(/max-width:\s*max-content/);
+    expect(rule(chrome, ".wb-chrome .wb-session-label")).toMatch(/width:\s*100%/);
+    for (const css of [chrome, styles]) {
+      expect(css).not.toMatch(/\.wb-session-label\s*\{[^}]*\bwidth:\s*\d+px/);
     }
   });
 

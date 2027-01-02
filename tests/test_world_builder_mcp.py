@@ -3352,6 +3352,28 @@ def _applied(host: ToolHost, session_id: str, operations: list[dict[str, Any]]) 
     return preview
 
 
+def test_the_next_text_counts_the_companion_entries_by_the_kind_each_carries() -> None:
+    """Every entry of `companion_fixes` is `{fix_id, kind, code, text,
+    operations}`: a fix is an entry of kind `fix`, an offer one of kind
+    `offer`, and nothing else is counted as either."""
+    from engine.world_builder.mcp.tools import _preview_next
+
+    fix = {"fix_id": "a", "kind": "fix", "code": "E_X", "text": "t", "operations": []}
+    offer = {"fix_id": "b", "kind": "offer", "code": None, "text": "t", "operations": []}
+    assert companion_fixes_mod.of_kind([fix, offer, fix], "fix") == [fix, fix]
+    assert companion_fixes_mod.of_kind([fix, offer, fix], "offer") == [offer]
+    both = _preview_next([], [fix, offer, fix])
+    assert "companion_fixes is not empty (3)" in both
+    assert "2 of kind fix" in both and "1 of kind offer" in both
+    # An entry of another shape is no fix: there is one shape, and it names its kind.
+    for odd in ({"fix_id": "x", "code": "E_X", "text": "t", "operations": []},
+                {"fix_id": "x", "kind": None, "text": "t"}, {"fix_id": "x", "kind": ""}, "fix", None, 3):
+        assert companion_fixes_mod.of_kind([odd], "fix") == []
+        assert companion_fixes_mod.of_kind([odd], "offer") == []
+        assert "of kind" not in _preview_next([], [odd])
+    assert companion_fixes_mod.of_kind(None, "fix") == []
+
+
 def test_c33_preview_operations_returns_the_offer_and_says_it_is_optional(tool_host: ToolHost) -> None:
     """Spec 97 criterion 33 over MCP: banking the first Pop of a world whose
     rail has another load fee returns the offer; the `next` text tells the

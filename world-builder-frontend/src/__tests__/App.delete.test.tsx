@@ -779,23 +779,41 @@ describe("diagnostics (spec 97 §Editor UI)", () => {
     expect(screen.getByTestId("slot-entity")).toHaveAttribute("data-focus-node-id", "");
   });
 
-  it("a diagnostic with no known location says it has no graph target, and Open party opens its section", async () => {
+  // The loader's own row of this fault has a path that names the list and no
+  // row of it (`world.pops[].product_links`). The service gives it the node
+  // of the party its message names (spec 104 §Checks: "Open party opens the
+  // party the diagnostic names in World"), so it is no diagnostic without a
+  // location: it has a graph target and Open party opens the Pop, not the
+  // World section. A diagnostic that names no party and opens its section
+  // is in App.views.test.tsx (`E_METHOD_ORDER_INVALID`).
+  it("the loader's row, whose path names no row of the list, opens the party its message names and has a graph target", async () => {
     const { user } = await openWorld("broken");
     await editMode(user);
-    await user.click(within(rowAt(WITH_NODE)).getByTestId("open-party"));
-    await waitFor(() =>
-      expect(screen.getByTestId("slot-entity")).toHaveAttribute("data-focus-path", WITH_NODE),
-    );
 
-    const row = rowAt("world.pops[].product_links");
-    expect(row).toHaveAttribute("data-has-target", "false");
-    expect(within(row).getByTestId("diagnostic-no-target")).toHaveTextContent("no graph target");
+    const WITHOUT_ROW = "world.pops[].product_links";
+    const row = rowAt(WITHOUT_ROW);
     expect(row.textContent).toContain("E_LINK_TARGET_MISSING");
-    expect(within(row).queryByTestId("show-on-graph")).toBeNull();
-    // It names no party: what opens is the config section it is about, and
-    // the field of the Pop is no longer the one that is open.
+    expect(row).toHaveAttribute("data-has-target", "true");
+    expect(within(row).queryByTestId("diagnostic-no-target")).toBeNull();
+    expect(within(row).getByTestId("show-on-graph")).toBeInTheDocument();
+
     await user.click(within(row).getByTestId("open-party"));
-    expect(screen.getByTestId("section-fields")).toHaveAttribute("data-section", "world");
-    expect(screen.queryByTestId("slot-entity")).toBeNull();
+    expect(screen.getByTestId("view-world")).toBeInTheDocument();
+    expect(screen.queryByTestId("section-fields")).toBeNull();
+    expect(screen.getByTestId("entity-panel")).toHaveAttribute("data-node-id", "pop:pop_main");
+    const slot = screen.getByTestId("slot-entity");
+    expect(slot).toHaveAttribute("data-focus-node-id", "pop:pop_main");
+    expect(slot).toHaveAttribute("data-focus-code", "E_LINK_TARGET_MISSING");
+    expect(screen.queryByTestId("diagnostic-no-target-fallback")).toBeNull();
+
+    await user.click(within(rowAt(WITHOUT_ROW)).getByTestId("show-on-graph"));
+    expect(screen.getByTestId("view-graph")).toBeInTheDocument();
+    await waitFor(() =>
+      expect(screen.getByTestId("graph-selection-actions")).toHaveAttribute(
+        "data-node-id",
+        "pop:pop_main",
+      ),
+    );
+    expect(popNode()).toHaveClass("wb-node-focused");
   });
 });

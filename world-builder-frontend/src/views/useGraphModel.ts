@@ -46,11 +46,14 @@ export const SPACING_FACTOR: Record<Spacing, number> = {
 
 type Positions = Record<string, { x: number; y: number }>;
 
-interface ManualOverrides {
-  topology: Positions;
-  // Per-scope overrides; keyed by scope (`__aggregate__` or profile_id).
-  pipeline: Record<string, Positions>;
-}
+/** The positions the author dragged nodes to, by the layout they were
+ *  dragged in (`pinKey`): one set per graph, and one per neighborhood of
+ *  Focus mode. The radial layout of Focus mode has coordinates of its own
+ *  (its centre is the focus node at 0,0), so a place chosen in one layout
+ *  says nothing about the other. */
+type ManualOverrides = Record<string, Positions>;
+
+const NO_PINS: Positions = {};
 
 // What the page shows while it has no analysis: no session is open and nothing
 // has been run, or the session was closed. These are the same arrays on every
@@ -76,18 +79,47 @@ export function nodeIdsOfAnalysis(analysis: AnalysisReport | null): Set<string> 
   return ids;
 }
 
-/** The index a synthetic edge id (`e-<index>-<source>-><target>-<kind>`)
- *  carries: the place of the edge in the edges of the graph it was drawn in. */
-export function parseSyntheticEdgeIndex(syntheticId: string): number | null {
-  const m = /^e-(\d+)-/.exec(syntheticId);
-  if (!m) return null;
-  const idx = Number(m[1]);
-  return Number.isFinite(idx) ? idx : null;
+/** The edge of the analysis a drawn edge stands for. The layout numbers the
+ *  edges it draws (`e-<n>-…`), and that number is the place of the edge among
+ *  the edges of that one layout: a neighborhood of Focus mode, a set of edge
+ *  filters. It is not a place in any other list, so an edge is never looked
+ *  up by it; the drawn edge carries the edge it was made from. */
+export function analyzeEdgeOf(drawn: Edge | undefined): AnalyzeEdge | null {
+  const original = (drawn?.data as { original?: AnalyzeEdge } | undefined)?.original;
+  return original ?? null;
 }
 
-/** The synthetic id the canvas knows an edge by. */
-export function syntheticEdgeId(index: number, edge: AnalyzeEdge): string {
-  return `e-${index}-${edge.source}->${edge.target}-${edge.kind}`;
+function sameEnds(a: AnalyzeEdge, b: AnalyzeEdge): boolean {
+  return a.source === b.source && a.target === b.target && a.kind === b.kind;
+}
+
+/**
+ * The edge of `lists` that `picked` is: the same object, else the edge with
+ * the same source, target, kind and attributes, else the first edge with the
+ * same source, target and kind. The lists are searched in order for each
+ * rule. Null when no list holds such an edge.
+ *
+ * A selected edge is held as the edge itself. A new revision of the draft,
+ * or another set of expanded profiles, answers with new objects; the
+ * selection follows to the edge that is the same relation.
+ */
+export function resolveEdge(
+  picked: AnalyzeEdge,
+  lists: readonly (readonly AnalyzeEdge[])[],
+): AnalyzeEdge | null {
+  for (const edges of lists) {
+    if (edges.includes(picked)) return picked;
+  }
+  const attrs = JSON.stringify(picked.attrs ?? null);
+  for (const edges of lists) {
+    const twin = edges.find((e) => sameEnds(e, picked) && JSON.stringify(e.attrs ?? null) === attrs);
+    if (twin) return twin;
+  }
+  for (const edges of lists) {
+    const alike = edges.find((e) => sameEnds(e, picked));
+    if (alike) return alike;
+  }
+  return null;
 }
 
 /** The profile a stage node id (`pv:<profile_id>:…`) or a supernode id names. */
@@ -105,6 +137,9 @@ export interface GraphModel {
   pipelineAggregate: PipelineAggregate | null;
   /** Every node id a view of this analysis can show. */
   knownNodeIds: Set<string>;
+  /** The supernode of each pipeline profile, as the aggregate Pipeline graph
+   *  draws a collapsed profile. */
+  profileSuperNodes: AnalyzeNode[];
 
   // ------------------------------------------------------------- what is shown
   viewMode: GraphView;
@@ -136,11 +171,14 @@ export interface GraphModel {
 
   // ------------------------------------------------------------------ selection
   selectedNodeId: string | null;
-  selectedEdgeId: string | null;
   focusedNodeId: string | null;
+  /** The id the canvas knows the selected edge by, when it draws it. */
   focusedEdgeId: string | null;
-  /** The selected edge of the shown graph, when the selection is one. */
+  /** The selected edge, when the selection is one and the analysis still
+   *  has it: an edge of the shown graph, or of another graph of the world. */
   selectedEdge: AnalyzeEdge | null;
+  /** Whether the canvas draws the selected edge. */
+  selectedEdgeDrawn: boolean;
 
   // --------------------------------------------------------------------- camera
   /** Changes when the canvas must open again: another document, another
@@ -170,15 +208,17 @@ export interface GraphModel {
   /** Select a node as a click on the canvas does (a supernode also expands
    *  or collapses its profile). Null clears the selection. */
   selectNodeOnGraph: (id: string | null) => void;
-  /** Select an edge of the shown graph by its synthetic id. */
-  selectEdgeOnGraph: (id: string | null) => void;
+  /** Select an edge by the id the canvas knows it by, and return it. Null
+   *  clears the edge selection; an id the canvas does not draw yet (another
+   *  graph is being switched to) is selected once it is drawn. */
+  selectEdgeOnGraph: (id: string | null) => AnalyzeEdge | null;
   /** Select a node without touching what the graph shows (World). */
   selectNode: (id: string | null) => void;
-  /** Select an edge of the shown graph (a connection row of the details). */
+  /** Select an edge of the world (a connection row of the details). */
   selectEdge: (edge: AnalyzeEdge) => void;
   /** Make the graph show a node and select it: the view, the pipeline scope
-   *  and the expanded profiles change as far as needed. Returns the key of
-   *  the graph that shows it. */
+   *  and the expanded profiles change as far as needed, and the find text is
+   *  dropped. Returns the key of the graph that shows it. */
   revealNode: (nodeId: string, profileHint?: string | null) => string;
   /** Forget the viewport a graph was left at: it opens on its opening camera. */
   forgetViewport: (viewKey?: string) => void;
@@ -202,7 +242,7 @@ export function useGraphModel(analysis: AnalysisReport | null): GraphModel {
   // §Pipeline scope UX requires this to be explicit and prominent — surfaced
   // by the PipelineScopeControl of the Graph view.
   const [pipelineScope, setPipelineScopeState] = useState<PipelineScope>(PIPELINE_SCOPE_AGGREGATE);
-  const [overrides, setOverrides] = useState<ManualOverrides>({ topology: {}, pipeline: {} });
+  const [overrides, setOverrides] = useState<ManualOverrides>({});
   const [layoutNonce, setLayoutNonce] = useState(0); // forces re-layout on demand
   const [dragLocked, setDragLocked] = useState(false);
   const [neighborhoodMode, setNeighborhoodMode] = useState(false);
@@ -223,17 +263,18 @@ export function useGraphModel(analysis: AnalysisReport | null): GraphModel {
   const [findText, setFindText] = useState("");
 
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
-  const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
   const [focusedNodeId, setFocusedNodeId] = useState<string | null>(null);
-  const [focusedEdgeId, setFocusedEdgeId] = useState<string | null>(null);
-  // An edge selected where the graph that is shown does not draw it (a
-  // connection row of World, for a party of the other graph).
-  const [looseEdge, setLooseEdge] = useState<AnalyzeEdge | null>(null);
+  // The selected edge is held as the edge itself (`resolveEdge`), whatever
+  // graph draws it: a press on the canvas, or a connection row of World for
+  // a party of the other graph.
+  const [pickedEdge, setPickedEdge] = useState<AnalyzeEdge | null>(null);
+  // An edge asked for by its canvas id before the canvas draws it.
+  const [pendingEdgeId, setPendingEdgeId] = useState<string | null>(null);
 
   // The canvas opens again (its opening camera, chapter 104 §Graph) when
   // this changes: another document, or a layout the author asked for.
   const [cameraNonce, setCameraNonce] = useState(0);
-  // The viewport each graph was last left at, by `viewKey`.
+  // The viewport each layout was last left at, by `viewportKey`.
   const savedViewportsRef = useRef<Record<string, Viewport>>({});
 
   // Mental-map continuity (spec 74 §Mental-map continuity): cache positions
@@ -256,6 +297,15 @@ export function useGraphModel(analysis: AnalysisReport | null): GraphModel {
   const viewKey = viewMode === "topology" ? "topology" : `pipeline|${pipelineScope}`;
 
   const knownNodeIds = useMemo(() => nodeIdsOfAnalysis(analysis), [analysis]);
+  const profileSuperNodes = useMemo(
+    () =>
+      composeAggregateGraph({
+        views: pipelineViews,
+        aggregate: pipelineAggregate,
+        expandedProfiles: new Set(),
+      }).nodes.filter((n) => isSuperNodeId(n.id)),
+    [pipelineViews, pipelineAggregate],
+  );
 
   // -------------------------------------------------- active drill-down view
   const activePipelineView = useMemo(() => {
@@ -300,10 +350,22 @@ export function useGraphModel(analysis: AnalysisReport | null): GraphModel {
     [composed.edges, edgeClassFilter],
   );
 
-  const activeOverrides = useMemo(() => {
-    if (viewMode === "topology") return overrides.topology;
-    return overrides.pipeline[pipelineScope] ?? {};
-  }, [viewMode, overrides, pipelineScope]);
+  // Focus mode (spec 74 §Layout strategy hybrid): a radial layout of the
+  // neighborhood of the selected node, in coordinates of its own. It needs
+  // a selected node the shown graph has: a party of the other graph, or a
+  // supernode that gave way to its stages, has no neighborhood here.
+  const focusActive = useMemo(
+    () =>
+      neighborhoodMode &&
+      selectedNodeId !== null &&
+      activeNodes.some((n) => n.id === selectedNodeId),
+    [neighborhoodMode, selectedNodeId, activeNodes],
+  );
+  // The layout nodes are dragged in, and the layout a viewport is of.
+  const pinKey = focusActive ? `${viewKey}|focus|${selectedNodeId}` : viewKey;
+  const viewportKey = focusActive ? `${viewKey}|focus` : viewKey;
+
+  const activeOverrides = overrides[pinKey] ?? NO_PINS;
 
   // -------------------------------------------------- section + find filter
   const sectionKinds = nodeKindsForSection(highlightSection);
@@ -329,19 +391,21 @@ export function useGraphModel(analysis: AnalysisReport | null): GraphModel {
         sectionKinds === null ||
         sectionKinds.size === 0 ||
         sectionKinds.has(n.kind);
-      const findOk = matched === null || matched.has(n.id);
+      // The find text fades the nodes it does not match, except the selected
+      // one: the selection is what the author is looking at.
+      const findOk = matched === null || matched.has(n.id) || n.id === selectedNodeId;
       if (kindOk && findOk) ids.add(n.id);
     }
     return ids;
     // `sectionKinds` is rebuilt per render from `highlightSection`.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeNodes, highlightSection, findLower, allMatches, viewMode]);
+  }, [activeNodes, highlightSection, findLower, allMatches, viewMode, selectedNodeId]);
 
   // Neighborhood mode: only a depth-N subgraph around the selected node.
   const neighborhoodIds = useMemo(() => {
-    if (!neighborhoodMode || !selectedNodeId) return null;
+    if (!focusActive || !selectedNodeId) return null;
     return neighborhood(selectedNodeId, activeEdges, neighborhoodDepth);
-  }, [neighborhoodMode, selectedNodeId, activeEdges, neighborhoodDepth]);
+  }, [focusActive, selectedNodeId, activeEdges, neighborhoodDepth]);
 
   const fadedNodeIds = useMemo(() => {
     const faded = new Set<string>();
@@ -362,10 +426,10 @@ export function useGraphModel(analysis: AnalysisReport | null): GraphModel {
   // pass in the browser only; in tests/jsdom we skip it (spec 74 §Hierarchical
   // layout quality, with a deterministic fallback being acceptable).
   //
-  // When focus mode is on AND a node is selected, we route layout through
-  // the radial "focus" flavor instead — spec 74 §Layout strategy hybrid:
-  // mindmap-style local view that's visibly less tangled than the baseline.
-  const focusActive = neighborhoodMode && Boolean(selectedNodeId);
+  // When focus mode is on AND a node is selected (`focusActive`), we route
+  // layout through the radial "focus" flavor instead — spec 74 §Layout
+  // strategy hybrid: mindmap-style local view that's visibly less tangled
+  // than the baseline.
 
   // In focus mode we restrict the layout *input* to just the depth-N
   // neighborhood. Otherwise the radial cluster sits on top of every
@@ -405,15 +469,14 @@ export function useGraphModel(analysis: AnalysisReport | null): GraphModel {
   // The positions the author dragged nodes to are kept the same way: the pin
   // of a node that left the document is released.
   useEffect(() => {
-    const stale = (pins: Record<string, unknown>) =>
-      Object.keys(pins).some((id) => !knownNodeIds.has(id));
-    if (!stale(overrides.topology) && !Object.values(overrides.pipeline).some(stale)) return;
+    const stale = (pins: Positions) => Object.keys(pins).some((id) => !knownNodeIds.has(id));
+    if (!Object.values(overrides).some(stale)) return;
     setOverrides((prev) => {
-      const pipeline: ManualOverrides["pipeline"] = {};
-      for (const [scope, pins] of Object.entries(prev.pipeline)) {
-        pipeline[scope] = prunePositions(pins, knownNodeIds);
+      const next: ManualOverrides = {};
+      for (const [key, pins] of Object.entries(prev)) {
+        next[key] = prunePositions(pins, knownNodeIds);
       }
-      return { topology: prunePositions(prev.topology, knownNodeIds), pipeline };
+      return next;
     });
   }, [knownNodeIds, overrides]);
 
@@ -511,11 +574,38 @@ export function useGraphModel(analysis: AnalysisReport | null): GraphModel {
   const laidOut = elkOverlay && elkOverlay.of === baseLayout ? elkOverlay : baseLayout;
 
   // -------------------------------------------------- selection
+  const laidOutRef = useRef(laidOut);
+  laidOutRef.current = laidOut;
+
+  // An edge asked for by its canvas id before the canvas drew it (a
+  // diagnostic that names an edge of the other graph) is selected once the
+  // graph that draws it is laid out.
+  useEffect(() => {
+    if (pendingEdgeId === null) return;
+    const edge = analyzeEdgeOf(laidOut.edges.find((e) => e.id === pendingEdgeId));
+    if (!edge) return;
+    setPickedEdge(edge);
+    setPendingEdgeId(null);
+  }, [pendingEdgeId, laidOut]);
+
+  // The selected edge, as the analysis has it now. The shown graph is asked
+  // first, so an edge it draws is the object the canvas was given.
   const selectedEdge = useMemo(() => {
-    if (!selectedEdgeId) return looseEdge;
-    const idx = parseSyntheticEdgeIndex(selectedEdgeId);
-    return idx !== null && idx < activeEdges.length ? activeEdges[idx] : null;
-  }, [selectedEdgeId, activeEdges, looseEdge]);
+    if (!pickedEdge) return null;
+    return resolveEdge(pickedEdge, [
+      activeEdges,
+      composed.edges,
+      topologyEdges,
+      ...pipelineViews.map((view) => view.edges),
+      pipelineAggregate?.edges ?? NO_EDGES,
+    ]);
+  }, [pickedEdge, activeEdges, composed.edges, topologyEdges, pipelineViews, pipelineAggregate]);
+
+  // The canvas highlights the drawn edge that stands for the selected one.
+  const focusedEdgeId = useMemo(() => {
+    if (!selectedEdge) return null;
+    return laidOut.edges.find((e) => analyzeEdgeOf(e) === selectedEdge)?.id ?? null;
+  }, [selectedEdge, laidOut]);
 
   // The node the opening camera shows the neighborhood of: the selection
   // when the graph shows it, else the first vendor, else the first node.
@@ -526,30 +616,38 @@ export function useGraphModel(analysis: AnalysisReport | null): GraphModel {
 
   // -------------------------------------------------- actions
   const forgetViewport = useCallback((key?: string) => {
-    if (key === undefined) savedViewportsRef.current = {};
-    else delete savedViewportsRef.current[key];
+    if (key === undefined) {
+      savedViewportsRef.current = {};
+      return;
+    }
+    // Both layouts of that graph: its own and the one of Focus mode.
+    delete savedViewportsRef.current[key];
+    delete savedViewportsRef.current[`${key}|focus`];
   }, []);
 
-  const viewKeyRef = useRef(viewKey);
-  viewKeyRef.current = viewKey;
+  const viewportKeyRef = useRef(viewportKey);
+  viewportKeyRef.current = viewportKey;
   const saveViewport = useCallback((viewport: Viewport) => {
-    savedViewportsRef.current[viewKeyRef.current] = viewport;
+    savedViewportsRef.current[viewportKeyRef.current] = viewport;
   }, []);
 
   /** The graph that is shown was laid out again as a whole: the viewport it
    *  was left at says nothing about it, so the canvas opens again. */
   const reopenCamera = useCallback(() => {
-    delete savedViewportsRef.current[viewKeyRef.current];
+    delete savedViewportsRef.current[viewportKeyRef.current];
     setCameraNonce((n) => n + 1);
+  }, []);
+
+  const clearEdgeSelection = useCallback(() => {
+    setPickedEdge(null);
+    setPendingEdgeId(null);
   }, []);
 
   const clearSelection = useCallback(() => {
     setSelectedNodeId(null);
-    setSelectedEdgeId(null);
     setFocusedNodeId(null);
-    setFocusedEdgeId(null);
-    setLooseEdge(null);
-  }, []);
+    clearEdgeSelection();
+  }, [clearEdgeSelection]);
 
   const setViewMode = useCallback(
     (next: GraphView) => {
@@ -569,32 +667,21 @@ export function useGraphModel(analysis: AnalysisReport | null): GraphModel {
 
   const moveNode = useCallback(
     (id: string, position: { x: number; y: number }) => {
-      setOverrides((prev) => {
-        if (viewMode === "topology") {
-          return { ...prev, topology: { ...prev.topology, [id]: position } };
-        }
-        const prevPipeline = prev.pipeline[pipelineScope] ?? {};
-        return {
-          ...prev,
-          pipeline: { ...prev.pipeline, [pipelineScope]: { ...prevPipeline, [id]: position } },
-        };
-      });
+      setOverrides((prev) => ({ ...prev, [pinKey]: { ...(prev[pinKey] ?? {}), [id]: position } }));
     },
-    [viewMode, pipelineScope],
+    [pinKey],
   );
 
   function resetManualLayout() {
-    if (viewMode === "topology") {
-      setOverrides((prev) => ({ ...prev, topology: {} }));
-    } else {
-      setOverrides((prev) => {
-        const next = { ...prev.pipeline };
-        delete next[pipelineScope];
-        return { ...prev, pipeline: next };
-      });
-    }
+    // The pins of the layout that is shown are released. In Focus mode that
+    // is the neighborhood layout: the graph behind it keeps its places.
+    setOverrides((prev) => {
+      const next = { ...prev };
+      delete next[pinKey];
+      return next;
+    });
     // Mental-map cache must also clear or reset becomes a no-op visually.
-    positionCacheRef.current = {};
+    if (!focusActive) positionCacheRef.current = {};
     setLayoutNonce((n) => n + 1);
     reopenCamera();
   }
@@ -642,56 +729,55 @@ export function useGraphModel(analysis: AnalysisReport | null): GraphModel {
   const selectNodeOnGraph = useCallback(
     (id: string | null) => {
       setSelectedNodeId(id);
-      setSelectedEdgeId(null);
       setFocusedNodeId(id);
-      setFocusedEdgeId(null);
-      setLooseEdge(null);
+      clearEdgeSelection();
       // Supernode click expands/collapses the underlying profile —
       // primary progressive-disclosure interaction (spec 74).
       if (id && isSuperNodeId(id)) toggleProfileExpand(id.replace(/^pv_super:/, ""));
     },
-    [toggleProfileExpand],
+    [toggleProfileExpand, clearEdgeSelection],
   );
 
-  const selectEdgeOnGraph = useCallback((id: string | null) => {
-    setSelectedEdgeId(id);
+  const selectEdgeOnGraph = useCallback((id: string | null): AnalyzeEdge | null => {
+    const edge =
+      id === null ? null : analyzeEdgeOf(laidOutRef.current.edges.find((e) => e.id === id));
+    setPickedEdge(edge);
+    setPendingEdgeId(id !== null && edge === null ? id : null);
     setSelectedNodeId(null);
-    setFocusedEdgeId(id);
-    setLooseEdge(null);
+    return edge;
   }, []);
 
-  const selectNode = useCallback((id: string | null) => {
-    setSelectedNodeId(id);
-    setSelectedEdgeId(null);
-    setFocusedNodeId(id);
-    setFocusedEdgeId(null);
-    setLooseEdge(null);
-  }, []);
-
-  const selectEdge = useCallback(
-    (edge: AnalyzeEdge) => {
-      const idx = activeEdges.findIndex((x) => x === edge);
-      const id = idx < 0 ? null : syntheticEdgeId(idx, edge);
-      setSelectedEdgeId(id);
-      setFocusedEdgeId(id);
-      setSelectedNodeId(null);
-      setFocusedNodeId(null);
-      // An edge the shown graph does not draw is kept as it is.
-      setLooseEdge(idx < 0 ? edge : null);
+  const selectNode = useCallback(
+    (id: string | null) => {
+      setSelectedNodeId(id);
+      setFocusedNodeId(id);
+      clearEdgeSelection();
     },
-    [activeEdges],
+    [clearEdgeSelection],
   );
+
+  const selectEdge = useCallback((edge: AnalyzeEdge) => {
+    // The edge is kept as it is, whether or not the shown graph draws it.
+    setPickedEdge(edge);
+    setPendingEdgeId(null);
+    setSelectedNodeId(null);
+    setFocusedNodeId(null);
+  }, []);
 
   /** Resolve a target node id against the graphs of the analysis. The graph
    *  that is shown is kept when it shows the node; otherwise the view, the
    *  pipeline scope and the expanded profiles change so that it does: a node
    *  of the topology graph is shown there, a stage node in the Pipeline view,
    *  in the aggregate scope with its profile expanded, or in the scope of its
-   *  own profile when another single profile is the scope. */
+   *  own profile when another single profile is the scope.
+   *
+   *  The find text is dropped: it was typed for another search, and it would
+   *  fade the node that is asked for and its neighborhood. */
   function revealNode(targetNodeId: string, profileHint?: string | null): string {
     const containingProfile = profileHint ?? profileOfNodeId(targetNodeId);
     let nextMode = viewMode;
     let nextScope = pipelineScope;
+    setFindText("");
     if (!activeNodes.some((n) => n.id === targetNodeId)) {
       const inTopology = topologyNodes.some((n) => n.id === targetNodeId);
       if (inTopology) {
@@ -720,9 +806,7 @@ export function useGraphModel(analysis: AnalysisReport | null): GraphModel {
     if (nextScope !== pipelineScope) setPipelineScopeState(nextScope);
     setSelectedNodeId(targetNodeId);
     setFocusedNodeId(targetNodeId);
-    setSelectedEdgeId(null);
-    setFocusedEdgeId(null);
-    setLooseEdge(null);
+    clearEdgeSelection();
     return nextMode === "topology" ? "topology" : `pipeline|${nextScope}`;
   }
 
@@ -742,7 +826,7 @@ export function useGraphModel(analysis: AnalysisReport | null): GraphModel {
     setFindText("");
     setPipelineScopeState(PIPELINE_SCOPE_AGGREGATE);
     setExpandedProfiles(new Set());
-    setOverrides({ topology: {}, pipeline: {} });
+    setOverrides({});
     positionCacheRef.current = {};
     savedViewportsRef.current = {};
     setLayoutNonce((n) => n + 1);
@@ -755,6 +839,7 @@ export function useGraphModel(analysis: AnalysisReport | null): GraphModel {
     pipelineViews,
     pipelineAggregate,
     knownNodeIds,
+    profileSuperNodes,
     viewMode,
     pipelineScope,
     isAggregateScope,
@@ -776,12 +861,12 @@ export function useGraphModel(analysis: AnalysisReport | null): GraphModel {
     findMatches,
     findMatchCount: allMatches.length,
     selectedNodeId,
-    selectedEdgeId,
     focusedNodeId,
     focusedEdgeId,
     selectedEdge,
+    selectedEdgeDrawn: focusedEdgeId !== null,
     canvasKey: `${cameraNonce}|${viewKey}`,
-    savedViewport: savedViewportsRef.current[viewKey] ?? null,
+    savedViewport: savedViewportsRef.current[viewportKey] ?? null,
     openOnNodeId,
     setViewMode,
     setPipelineScope,

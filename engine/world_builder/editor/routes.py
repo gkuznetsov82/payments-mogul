@@ -21,7 +21,8 @@ Terms (spec 97):
   that debit `customer_funds`, its *refund ids* those of its postings that
   credit it; the other ledger of the posting may be any ledger (ADR-0012
   decision 32). Roots, channel message ids, fee ids and settlement demand
-  ids of any profile are left out. An id the profile forwards is a purchase
+  ids of any profile are left out, and so is the trigger of a posting whose
+  `amount_basis` is `fee_amount`, which the run posts for a fee only. An id the profile forwards is a purchase
   id or a refund id when the id it is forwarded as is one: the run time
   hands a product the ids it forwards a message as, beside the id the
   message arrived under, as triggers of its stages
@@ -63,6 +64,10 @@ Delivery = tuple[Optional[str], str, Optional[str], str]
 
 PURCHASE, REFUND = "purchase", "refund"
 DIRECTIONS = (PURCHASE, REFUND)
+#: The `amount_basis` a posting rule reads the amount of a fee with: the run
+#: posts such a rule only when its trigger is a fee that accrued
+#: (`PipelineExecutor._amount_for_trigger`).
+FEE_AMOUNT_BASIS = "fee_amount"
 
 _SPEND_ROOT, _RETURN_ROOT = POP_ROOT_INTENT_IDS
 _CHANNEL_CLASS = SINK_PRODUCT_CLASSES[1]
@@ -301,10 +306,15 @@ class World:
         None. The other ledger of the rule may be any ledger (ADR-0012
         decision 32); a rule between `customer_funds` and itself moves
         nothing and is neither. A rule triggered by a root, a channel message
-        id, a fee or a settlement demand of any profile is neither."""
+        id, a fee or a settlement demand of any profile is neither. So is a
+        rule whose `amount_basis` is `fee_amount`: the run posts such a rule
+        for the amount of the fee its trigger names, and an intent id names
+        none, so it posts nothing (`PipelineExecutor._amount_for_trigger`)."""
         rule = _mapping(rule)
         trigger_id = _text(rule.get("trigger_id"))
         if trigger_id is None or trigger_id in RESERVED_INTENT_IDS or trigger_id in self.contract_ids():
+            return None
+        if rule.get("amount_basis") == FEE_AMOUNT_BASIS:
             return None
         source, destination = _text(rule.get("source_ledger_ref")), _text(rule.get("destination_ledger_ref"))
         if source is None or destination is None or source == destination:

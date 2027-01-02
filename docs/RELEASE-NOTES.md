@@ -6,6 +6,351 @@ a stage is not delivered while any audit check fails.
 
 ---
 
+## World Builder views and kit rulings, ADR-0012 decisions 32–40 (handoff 105)
+
+**Handoff:** `docs/spec/105-world-builder-views-handoff.md`; chapter `104-world-builder-views.md`
+criteria 1–10; chapter `97-world-builder-editor.md` criteria 31–38 and the amended
+sentences of criteria 3 and 24; ADR-0012 decisions 32–40; chapters `74`, `101`, `102`.
+**Delivered:** 2027-01-02, on `main` (stage A `49317b3`, then the review pass in the commit
+that carries this entry).
+**Binding level:** `v0.5_editor`, unchanged.
+
+The three-column World Builder page is replaced by six views under one bar. The minimap is
+the page's own and draws a mark for every node of the shown graph. The kit and preview
+rules the owner ruled after the handoff 98 review are in. No flag keeps the old page or the
+old kit matching.
+
+The spec commit `fd05f00` (handoff 105, chapter 104, the amended chapters, decisions 32–40)
+was on `origin/cursor/world-builder-layout-a574` and not on `origin/main`. It reaches
+`main` with this delivery, unchanged.
+
+### What changed
+
+**1. Views (decisions 39–40, chapter 104).**
+
+- `world-builder-frontend/src/App.tsx` is the shell: the bar, the view tabs, the banners and
+  the batch tray, and the six views of `src/views/` (`WorldView`, `GraphView`, `KitsView`,
+  `ChecksView`, `AssistantView`, `DraftView`). World opens first. The old page's second
+  toolbar and its three columns are gone.
+- **Bar** (`components/Chrome.tsx`): draft name, saved state, validity badge, Undo, Save
+  draft, Export, the mode, and one Menu (new world, templates, reopen draft, close, redo,
+  Inspect / Edit). It is on every view and stays on one line at both sizes.
+- **World**: the list of parties and config sections, and the labeled fields of the
+  selection. Side by side from 1100 CSS px, stacked below it with **Back to list**. In Edit
+  the operations menu is here.
+- **Graph**: the canvas on the full width, its toolbar, and a selection strip that names the
+  selected node or edge (id, kind, label) with **Open fields**. The fields are not shown
+  beside the graph. The canvas exists only while Graph is open and returns to the viewport
+  it was left at.
+- **Opening camera** (`lib/camera.ts`): zoom 1 on the selected node, or the first vendor,
+  and its direct neighbours when they fit. Opening never fits the world into the canvas.
+  **Fit** is the author's action.
+- **Find a node**: lists the matches and fades the other nodes. Once the typed text has
+  rested for 300 ms the viewport goes to the first match, unless a listed match is already
+  wholly in view. Enter, or a press on a match, also selects the node.
+- **Minimap** (`components/Minimap.tsx`): one mark per node of the shown graph, in the kind
+  color of the node, with the viewport as a rectangle. A press or a drag on the map moves
+  the viewport. The cause of the old defect: React Flow's own minimap draws a mark only for
+  a node object that carries its dimensions, and the page's nodes carried none.
+- **Kits**: the kit list and, in Edit, the kit form in the same view. **Checks**: every
+  diagnostic with **Open party** and, when it has a graph target, **Show on graph**.
+  **Assistant**: the key, the connection, the request and the proposal. **Draft**: the YAML,
+  Validate, Normalize, Analyze and the normalized preview.
+- Nine tests of the old page that asserted a fit made by the page itself are retired:
+  chapter 104 makes Fit the author's action.
+
+**2. Mismatch and kit ids (decision 32).** `editor/routes.py` reads a purchase or refund
+posting by what it does to the holder's `customer_funds` row (`posting_direction`: a debit
+is a purchase, a credit a refund), whatever the other ledger is, and counts an id the
+instrument's own profile forwards. A posting whose `amount_basis` is `fee_amount` on a
+trigger that is no fee id is neither: the run posts nothing for it
+(`PipelineExecutor._amount_for_trigger`).
+
+**3. Authorization ids (decision 33).** `kit_channel` and `kit_four_party_card_path` read an
+authorization's outgoing id from the destination's unused incoming ids. One is used and the
+preview says so. Several, or none while the destination declares incoming ids, refuse with
+`missing_argument`, naming the argument and listing the ids. The kit's own suggestion is
+used only when the destination declares none, and is then declared on the destination.
+
+**4. Banking and other load fees (decision 34).** A preview that banks a Pop names every
+other rail fee that triggers on `Load` and not on `Load-Funding`, as an entry of
+`companion_fixes[]` of kind `offer` (`code: null`, `fix_id`
+`load_funding_trigger:<profile>/<fee>`, one `update_fee`). Nothing adds the trigger unless
+the author accepts. `sd_load_pop_to_rail` and `fee_funding_rail_load` still get it.
+
+**5. Contract roles (decision 35).** `kit_prepaid_issuer` binds each role a fee or a
+settlement demand on a channel route reads through `ctx.instrument.<role>`: copied when the
+existing instruments bind one selector, asked for (`missing_argument`) when they bind
+several or none.
+
+**6. Shared role names (decision 36).** Two roles of one kit party that resolve to one name
+refuse the kit and name both arguments, in all six kits that take role names.
+
+**7. Issuer ids declared (decision 37).** The issuer kit declares the purchase and refund
+ids it posts on as terminal incoming intents of its profile, so an issuer built before any
+route loads.
+
+**8. Pickers and withheld fixes (decision 38).** Catalog reference entries carry
+`posts_customer_funds` (profile), `declares_load` (product) and `resolves_to_class` (role);
+an `x-ref` mark may carry `where`. The issuer-profile picker, the funding-rail picker (the
+kit argument and the fixed `funding_rail_product` role of `create_product` and
+`create_vendor`) and every `custodian_role` picker are narrowed by it. A successful preview
+carries `withheld_fixes[]` of `{code, reason, text}`, reason
+`would_add_product_to_settlement_chain`.
+
+**9. Recorded shapes.** Every preview note carries `kind`, `message` and `operation` (and
+`from_kit`). A refused MCP tool returns `ok: false`, `reason` and `message` and no document
+(`mcp/tools.refusal_body`). The MCP working rules (21) and the assistant rules (18) describe
+offers and withheld fixes; both read the kind of a companion entry through one function
+(`companion_fixes.of_kind`).
+
+**Beside the handoff text.** `engine/world_builder/validation.py` gives a loader diagnostic
+that names no single location (no path, or a path that names a list and no row of it) the
+topology node of the party its message quotes, when the quoted ids belong to exactly one
+vendor, product or Pop, or to one product and its vendor. `POST /validate`, `POST /analyze`
+and a session all carry the hint. Without it **Open party** on `W_NEED_UNSERVED` of the
+default world had nothing to open. Code, message, severity and path are the loader's,
+unchanged. The rule can be removed without touching a criterion other than 104 criterion 7
+for such rows.
+
+### Money
+
+This delivery adds no kind of money movement, opens no money and changes no payment source.
+An accepted offer adds `Load-Funding` to the triggers of a fee the world already authors.
+Engine runs in the tests show it: a `Load`-only rail fee accrues ten times in five ticks
+while the Pop is unbanked, not at all once the Pop is banked and the offer is left, and ten
+times on `Load-Funding` once the offer is accepted.
+
+### Simulation paths unchanged
+
+`git diff --stat origin/main -- engine/config engine/simulation engine/agents
+engine/pipeline engine/api configs client frontend tests/fixtures` is empty. No validation
+code, shipped config, YAML key or simulation route changed. ADR-0008 decisions 102 and 107
+are as they were. The changes are under `engine/world_builder/`, `world-builder-frontend/`,
+`tests/`, `tools/` and the two documents this entry and `CLAUDE.md`.
+
+### Agency Boundary Audit (ADR-0003)
+
+| Check | Result |
+|---|---|
+| Engine code that creates or submits a transaction intent outside an agent method | None added. No file under `engine/agents`, `engine/pipeline` or `engine/simulation` changed. |
+| External or API command that calls `OnboardProduct()` / `TransactProduct()` | None. The editor edits a YAML document; it starts no run. |
+| New entropy source | None. |
+| Hardcoded vendor, product, Pop, demand or fee id in editor logic | None. Operations and kits read ids from the document. The built-in contract tokens the loader itself requires (`Load`, `Load-Funding`, `sd_load_pop_to_rail`, `fee_funding_rail_load`, `customer_funds`) are named as the contract. |
+| Forbidden container names under `engine/` or `client/` | No hit. |
+
+### Results at delivery
+
+Run on the delivered tree, Python 3.13, Node 22.
+
+| Command | Result |
+|---|---|
+| `python -m pytest tests -q -p no:cacheprovider --ignore=tests/test_tui.py -rsxX` (with `WB_MCP_NODE_SDK_DIR` set) | 3794 passed, no skip, no xfail |
+| `npx tsc --noEmit -p .` in `world-builder-frontend/` | clean |
+| `npx vitest run` in `world-builder-frontend/` | 47 files, 1077 tests passed |
+| `node world-builder-frontend/scripts/capture-fixtures.mjs --check <service>` | all five fixtures equal to what the service answers |
+| `npm run build` in `world-builder-frontend/` | built; bundle committed (`index-xqcC_u-e.js`, `index-C0e7mUph.css`, `elk.bundled-OJN12ZFm.js`) |
+| `node tools/wb_views_browser_check.cjs <service> 1280x800` | 54 PASS, 0 FAIL, 0 INFO |
+| `node tools/wb_views_browser_check.cjs <service> 1024x768` | 55 PASS, 0 FAIL, 0 INFO |
+
+`tests/test_tui.py` is left out as in earlier entries: it fails in this container on a clean
+`main`.
+
+### Criteria and the tests that show them
+
+The acceptance tests were written from the spec text by authors that did not write the
+implementation.
+
+| Criterion | Tests |
+|---|---|
+| `97` 31 | `tests/test_world_builder_views_kits.py::test_c31_*` (7) |
+| `97` 32 | `::test_c32_*` (8 cases) |
+| `97` 33 | `::test_c33_*` (10; two run the engine) |
+| `97` 34 | `::test_c34_*` (7 cases) |
+| `97` 35 | `::test_c35_*` (14 cases over six kits) |
+| `97` 36 | `::test_c36_*` (4 cases) |
+| `97` 37 | `::test_c37_*` (4), `tests/test_wb_catalog_shapes.py::test_c37_the_funding_rail_picker_of_a_new_instrument_omits_a_product_that_does_not_declare_load` |
+| `97` 38 | `::test_c38_*` (4) |
+| `97` 3 and 24 as amended | `::test_c03_*` (2; one runs the engine), `::test_c24_*` (6; three run the engine) |
+| `104` 1–10 | `world-builder-frontend/src/__tests__/App.criteria104.test.tsx` (`criterion 1` … `criterion 10`, 31 tests); `tools/wb_views_browser_check.cjs` (checks `c1.*`–`c10.*` in Chromium at a given size) |
+| `104` 4 | also `Minimap.test.tsx`, `GraphCanvas.test.tsx` (`GraphCanvas minimap`) |
+| `104` 10, "No simulation outcome changes" | the whole Python suite and the empty diff of the simulation paths |
+
+The same acceptance file against the tree before the delivery (`fd05f00`): 55 of 66 fail;
+the 11 that pass are controls.
+
+Beside them: `tests/test_wb_preview_shapes.py` (offers, withheld fixes, note shape),
+`tests/test_wb_kits.py`, `tests/test_wb_routes.py`, `tests/test_wb_companion_fixes.py`,
+`tests/test_world_builder_mcp.py`, `tests/test_world_builder_assistant.py`, and the page
+tests `App.views.test.tsx`, `App.views.graph.test.tsx`, `App.views.graphSelection.test.tsx`,
+`viewsParts.test.tsx`, `camera.test.ts`, `PreviewDialog.offers.test.tsx`.
+
+### Manual checks
+
+**1. The default world at 1280 by 800 and at 1024 by 768.** Done in Chromium against the
+served bundle of the delivered tree, at both sizes, and I looked at the screenshots.
+
+- The template `prototype_v3_runtime_example` opens through the Menu. World opens first.
+  World, Graph, Kits, Checks, Assistant and Draft each open; only Graph holds a canvas.
+- At 1280 by 800 World and Kits are side by side; at 1024 by 768 they are stacked. The bar
+  is one line (41 px) on every view. No view scrolls sideways. No page error and no console
+  error.
+- Graph opens at zoom 1 on Vendor Alpha and Alpha Prepaid Card, labels readable. 24 nodes,
+  24 marks.
+- Pan: Vendor Alpha was wholly in view with its mark inside the viewport rectangle. After
+  dragging the canvas, the node no longer touched the viewport, and its mark was still
+  drawn inside the minimap, outside the rectangle, in the vendor color. The same held for
+  every node out of view. Confirmed at both sizes.
+
+**2. MCP server attached to Claude Code.** Done once, headless: Claude Code 2.1.358 with
+`python -m engine.world_builder.mcp` as its only MCP server. It connected, listed the
+twelve tools, read `payments-mogul://brief`, opened the default template and made three
+previews without applying anything.
+
+- `add_fee` on the rail profile with trigger `Load` only: `valid: true`, one
+  `companion_fixes` entry of kind `offer` (`code: null`, `fix_id`
+  `load_funding_trigger:funding_rail_pipeline/<fee>`), `withheld_fixes: []`, and a `next`
+  text that tells the host to ask the user and not to add the trigger on its own. The host
+  did not add it.
+- `kit_custodian_bank` with two role names equal: refused, `ok: false`, a message naming
+  both arguments, no document.
+- `create_product` for the acquirer vendor: valid, nothing offered or withheld (that
+  vendor's profile authors no fee or demand).
+
+What the host found unclear is listed under **Open points**.
+
+The in-app assistant was not run against a real provider: no provider key exists in this
+container. Its tests run against a stub.
+
+### Review of this pass
+
+Five reviewers read the delivery against the spec text and two acceptance authors wrote the
+tests above; every finding went to a verifier that tried to refute it. 33 findings: 18
+confirmed, 15 refuted (readings already fixed, spec gaps, or behavior the old page had).
+The confirmed ones are fixed in this delivery:
+
+- A `customer_funds` debit with `amount_basis: fee_amount` on an intent trigger was counted
+  as the purchase posting (item 2 above).
+- The funding-rail picker of `create_product` and `create_vendor` was not narrowed.
+- The offer text said a fee left as written "accrues on unbanked loads only", untrue for a
+  fee with other triggers.
+- The party hint paired quotes by a regular expression and misread an id that holds an
+  apostrophe.
+- The MCP `next` text kept a fallback for companion entries with no `kind`.
+- Open party on `E_LINK_TARGET_MISSING` (path `world.pops[].product_links`) opened the
+  World section and not the Pop.
+- Graph: an edge selection was held as an index into another list, so the strip and Open
+  fields acted on another edge in Focus mode, after a filter toggle and after an edit; Focus
+  mode on or off left the layout out of sight; a pressed supernode expanded out of sight
+  and lost the selection; find text left behind faded the node Show on graph had just
+  shown.
+- The draft name on the bar was cut off; two statements shown to the author were untrue
+  (World section "None authored", Graph "No graph yet" with a draft open); a cancelled Load
+  YAML kept the chosen file; leftovers of the old toolbar and of the old preview shape.
+
+One refuted finding is changed all the same. The reviewer reported that a name only typed
+into Find a node faded the other nodes and left the match off screen until Enter. The
+verifier refuted it as the coordinator's fixed reading. Chapter 104 says that state "does
+not meet this rule", so the viewport now follows the typed text (item 1), and the browser
+check `c5.2` and a page test fail without it.
+
+### Readings where the specs leave room
+
+**Views**
+
+1. The opening neighborhood is the opening node and its direct neighbours. At 1280 by 800 a
+   node two hops away lies under the minimap at the opening camera; panning clears it.
+2. "Find a node moves the viewport to the match" is met after the typed text rests for 300
+   ms, for the first match, and only when no listed match is already wholly in view. Text
+   found on return to Graph moves nothing until the author types again.
+3. The aggregate Pipeline graph of the default world opens with three of seven supernodes
+   in the pane. Chapter 104 forbids a fit on open; `74` "interpretable without manual
+   dragging" is read as about rearranging nodes, not panning.
+4. A pressed supernode stays the selection while its profile is expanded. The viewport
+   follows the author when a layout changes as a whole: Focus mode on or off, a supernode
+   that expanded out of sight, a node an edit added outside the pane.
+5. The minimap shows the union of the graph bounds and the viewport. A press centres the
+   viewport there.
+6. Open party on a diagnostic that names no party opens the config section of its path, or
+   is disabled when it has neither.
+7. The kit form opens inline only from Kits. A kit started elsewhere (graph actions) uses
+   the dialog.
+8. The selection, the find text per graph, the graph viewport per graph and per layout, and
+   node positions moved by hand stay while the author switches views.
+
+**Kits and previews**
+
+9. An incoming id the profile forwards as a posting trigger is itself a candidate, so a
+   profile that receives X, forwards it as Y and posts on Y gives two candidates and the
+   kit asks.
+10. The unused incoming ids of decision 33 leave out any id a channel already delivers to
+    the destination under any message, ids this kit call uses for its other messages,
+    roots, channel message ids, and ids the destination posts a purchase or refund on. A
+    kit-built issuer therefore "declares no incoming id" for this rule, takes the
+    suggestion, and gets it declared.
+11. With several candidates `details.candidates` holds those ids; with none left it holds
+    the destination's incoming ids. `details.destination_incoming_ids` always holds the
+    latter.
+12. Contract roles are read on channel routes, not on the issuer-root walks, and not from
+    path-pattern placeholders. A role the author names as the kit's own role is not copied.
+13. The offer is made when a Pop is banked after the batch and none was before, or the
+    batch created or changed that fee or rail profile, or the debtor fix is offered; for
+    every profile that authors `sd_load_pop_to_rail`.
+14. `withheld_fixes` has one entry per code, naming every kept-off side in its text. A fix
+    not offered for another reason (the vendor already owned several products) is not
+    listed.
+15. The `where` mark is on every `custodian_role` picker, the claim-removal operation
+    included; an id can still be typed.
+16. A refused batch over MCP has `reason: operation_refused` and the operation's own reason
+    under `refusal.reason`, as the session returns it.
+
+### Open points for the spec agent
+
+1. **Funding-rail picker.** It offers the custodian product on the default world, because a
+   custodian profile declares `Load` to forward it. Choosing it gives
+   `E_POP_SETTLEMENT_INVALID`. Spec 97 says only "products whose profile declares `Load`".
+   The correspondent picker is not narrowed.
+2. **Later banking.** A second Pop banked later, or a world opened already banked, gets no
+   offer until its rail profile is edited. Decision 34 has no "first"; criterion 33 has.
+3. **Own role equal to a route role.** `kit_prepaid_issuer` with an own-role name equal to
+   a role the routes read through `ctx.instrument.<role>` binds that role to the new card;
+   the preview says nothing. Decision 36 speaks of two arguments.
+4. **Copied role that names the other card.** When the one existing instrument binds a
+   route role to itself, the kit copies that selector, so the new issuer's role names the
+   other issuer's card.
+5. **Refusal that lists a taken id.** With one free id and a dual-message channel, the
+   refusal for the second authorization lists the id the first already took.
+6. **Find in collapsed profiles.** Find searches the nodes drawn; a stage node inside a
+   collapsed profile is "no node matches". Two matches with one label differ only by
+   tooltip.
+7. **Viewer after the text changes.** With no session, World, Graph, Checks and Download
+   normalized keep the last run's world after the Draft text is changed; the badge says "no
+   run". The old page did the same.
+8. **Two rows for one fault.** Checks lists the loader's row and the analysis's row for one
+   broken link while the banner counts one hard error.
+9. **From the MCP host.** No tool closes a session. A refusal arrives as a tool error with
+   the JSON inside. `code: null` on an offer gives a host nothing to cite. The brief does
+   not explain banked loads or `Load-Funding`. The catalog for three operations is 69 KB,
+   mostly `helpers.references`.
+10. **Party hint.** The rule in `validation.py` is beyond the handoff text; confirm it or
+    ask for its removal.
+
+### Limits that remain
+
+- Field edits typed in World and not previewed are lost when the author switches views.
+- Node labels are 11 px at zoom 1.
+- A missing or empty config section offers no create action in World.
+- The Assistant view is capped at 920 px wide.
+- Every re-render that hands React Flow new node objects hides the nodes for one to three
+  frames, as on the old page.
+- The draft name is cut at 1024 by 768 while the bar also shows unsaved changes; its title
+  holds the whole name.
+- The page tests use the captured `open_valid` world, not the default world; the browser
+  check uses the default world.
+- Handoff `100` (fee-document tools) is not started.
+
+---
+
 ## Money storage, fourth delivery-review fix (handoff 92, ADR-0008 decision 105)
 
 **Handoff:** `docs/spec/92-money-storage-handoff.md`, criterion 37; ADR-0008 decision 105;

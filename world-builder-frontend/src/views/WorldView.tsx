@@ -409,7 +409,12 @@ export function WorldView(props: WorldViewProps) {
               </FieldFocusProvider>
             ) : (
               <p className="wb-muted" data-testid="section-no-fields">
-                {sectionNote(activeSection, session, props.document)}
+                {sectionNote(
+                  activeSection,
+                  session,
+                  props.document,
+                  (sectionEntries[activeSection] ?? []).length,
+                )}
               </p>
             )}
             {(sectionEntries[activeSection] ?? []).length > 0 && (
@@ -446,18 +451,22 @@ export function WorldView(props: WorldViewProps) {
   );
 }
 
-/** Why a section shows no labeled fields of its own. */
-function sectionNote(
+/** Why a section shows no labeled fields of its own. `entryCount` is how
+ *  many entries of the section the list shows under it. */
+export function sectionNote(
   section: Section,
   session: SessionState | null,
   document: Record<string, unknown> | null,
+  entryCount: number,
 ): string {
   const label = sectionLabel(section);
   if (section === "world") {
     return "The vendors, products and Pops of the world are the parties in the list.";
   }
   if (SECTIONS.find((s) => s.id === section)?.nodeKinds.length) {
-    return `Each entry of ${label} is a party of its own: choose one under the section.`;
+    return entryCount > 0
+      ? `Each entry of ${label} is a party of its own: choose one under the section.`
+      : `This world has no entry under ${label}.`;
   }
   if (!session) {
     return `The fields of ${label} are listed once the text is open as a draft.`;

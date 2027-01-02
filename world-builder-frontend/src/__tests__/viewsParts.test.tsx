@@ -19,7 +19,7 @@ import { sectionNodeId, sectionOfPath, sectionPayload } from "../views/sectionFi
 import { layoutForWidth, useViewLayout } from "../views/useViewLayout";
 import { ViewTabs } from "../views/ViewTabs";
 import { VIEWS } from "../views/viewTypes";
-import { partiesOf } from "../views/WorldView";
+import { partiesOf, sectionNote } from "../views/WorldView";
 import { captured, installFetch } from "./editorHarness";
 import { capturedCatalog, entryOf } from "./formHarness";
 import { setPageWidth } from "./viewHarness";
@@ -211,12 +211,47 @@ describe("the fields of a config section (views/sectionFields.ts)", () => {
   });
 
   it("the parties of a section are not a field of it; a section the draft lacks, or holds as a list, has no fields", () => {
-    const world = sectionPayload("world", document_, catalog)!;
-    expect(world.sections[0].fields.map((f) => f.key)).not.toContain("vendor_agents");
-    expect(world.sections[0].fields.map((f) => f.key)).not.toContain("pops");
+    // A world that authors Market At Large beside its vendors and Pops: the
+    // one field is `mal`.
+    const authored = document_.world as Record<string, unknown>;
+    const withMal = { ...document_, world: { ...authored, mal: { mal_id: "MARKET" } } };
+    const world = sectionPayload("world", withMal, catalog)!;
+    expect(world.sections[0].fields.map((f) => f.key)).toEqual(["mal"]);
     expect(sectionPayload("money", document_, catalog)).toBeNull();
     expect(sectionPayload("calendars", { calendars: [{ calendar_id: "c" }] }, catalog)).toBeNull();
     expect(sectionPayload("scenario", null, catalog)).toBeNull();
+  });
+
+  it("a section that authors only its parties has no field group: it is not shown as authoring nothing", () => {
+    // The world of the captured draft: vendors and a Pop, and no other key.
+    const authored = document_.world as Record<string, unknown>;
+    expect(Object.keys(authored)).toEqual(["vendor_agents", "pops"]);
+    expect((authored.vendor_agents as unknown[]).length).toBeGreaterThan(0);
+    expect(sectionPayload("world", document_, catalog)).toBeNull();
+    // A section that is an empty mapping authors nothing, and is shown so.
+    const empty = sectionPayload("simulation", { simulation: {} }, catalog)!;
+    expect(empty.sections[0].fields).toEqual([]);
+    // A world with no party yet is shown as it is authored.
+    const blank = sectionPayload("world", { world: { vendor_agents: [], pops: [] } }, catalog)!;
+    expect(blank.sections[0].fields.map((f) => [f.key, f.value])).toEqual([
+      ["vendor_agents", []],
+      ["pops", []],
+    ]);
+  });
+
+  it("the note of a section with no fields says what is true of it", () => {
+    const session = captured.openValid().body;
+    expect(sectionNote("world", session, document_, 0)).toBe(
+      "The vendors, products and Pops of the world are the parties in the list.",
+    );
+    // Entries to choose from, or none.
+    expect(sectionNote("calendars", session, document_, 2)).toMatch(/choose one under the section/);
+    const none = sectionNote("calendars", session, document_, 0);
+    expect(none).toBe("This world has no entry under Calendars.");
+    expect(none).not.toMatch(/choose one/);
+    expect(sectionNote("regions", null, null, 0)).toBe("This world has no entry under Regions.");
+    expect(sectionNote("fx", session, document_, 0)).toBe("The draft has no fx section.");
+    expect(sectionNote("fx", null, null, 0)).toMatch(/once the text is open as a draft/);
   });
 
   it("names a section as a node of its own, and reads the section a path starts in", () => {

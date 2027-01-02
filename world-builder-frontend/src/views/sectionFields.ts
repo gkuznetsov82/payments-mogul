@@ -47,8 +47,11 @@ function sectionOperation(catalog: Catalog | null | undefined, section: Section)
 
 /**
  * The fields of a section as the entity pane shows them, or null when the
- * document has no such section (or holds it as something that is not a
- * mapping of keys).
+ * section has none to show: the document has no such section, holds it as
+ * something that is not a mapping of keys, or every key it authors is a list
+ * of entities (the vendors and Pops of `world`). Those entities are parties
+ * of their own, so a "Fields" group would say nothing is authored where a
+ * whole world is.
  */
 export function sectionPayload(
   section: Section,
@@ -59,7 +62,8 @@ export function sectionPayload(
   if (!isPlainObject(value)) return null;
   const entry = sectionOperation(catalog, section);
   const declared = entry?.arguments.properties ?? {};
-  const fields: InspectField[] = Object.entries(value)
+  const authored = Object.entries(value);
+  const fields: InspectField[] = authored
     // The entities of a section are listed as parties, not as one field.
     .filter(([, item]) => !(Array.isArray(item) && item.some((row) => isPlainObject(row))))
     .map(([key, item]) => ({
@@ -75,6 +79,7 @@ export function sectionPayload(
           : null,
       help: null,
     }));
+  if (fields.length === 0 && authored.length > 0) return null;
   return {
     node_id: sectionNodeId(section),
     kind: "config_section",

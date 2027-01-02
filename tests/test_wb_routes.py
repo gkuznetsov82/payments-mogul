@@ -248,6 +248,44 @@ def test_decision_32_the_other_ledger_of_a_purchase_or_refund_posting_may_be_any
         assert world.posting_direction({**credit, "trigger_id": trigger}) is None
 
 
+def test_decision_32_a_posting_that_reads_a_fee_amount_on_an_intent_id_is_no_purchase_posting():
+    """ADR-0012 decision 32: "A warning that the balance will not move
+    follows what the run actually posts." The run posts a rule whose
+    `amount_basis` is `fee_amount` for the amount of the fee its trigger
+    names (`PipelineExecutor._amount_for_trigger`); an intent id names no
+    fee, so such a rule posts nothing and is neither a purchase nor a refund
+    posting, for the report, the kit candidates and the pickers alike."""
+    doc = default_doc()
+    world = routes.World(doc)
+    profile = d.require_profile(doc, ISSUER_PROFILE)
+    debit = {"trigger_id": "Purchase-Clearing-Issuer", "source_ledger_ref": "customer_funds",
+             "destination_ledger_ref": "settlement_funds"}
+    credit = {"trigger_id": "Refund-Clearing-Issuer", "source_ledger_ref": "settlement_funds",
+              "destination_ledger_ref": "customer_funds"}
+    assert world.posting_direction({**debit, "amount_basis": "fee_amount"}) is None
+    assert world.posting_direction({**credit, "amount_basis": "fee_amount"}) is None
+    # Any other basis, the default included, posts the amount of the message.
+    for basis in (None, "transaction_intent_amount", "Fee_Amount", 5):
+        assert world.posting_direction({**debit, "amount_basis": basis}) == "purchase"
+        assert world.posting_direction({**credit, "amount_basis": basis}) == "refund"
+    assert routes.route_mismatches(None, doc) == []
+
+    # On the shipped world: the purchase posting of the issuer profile reads a
+    # fee amount, so the cards post a purchase on no id and both routes say so.
+    for rule in profile["posting_rules"]:
+        if rule["trigger_id"] == "Purchase-Clearing-Issuer":
+            rule["amount_basis"] = "fee_amount"
+    after = routes.World(doc)
+    assert after.posting_triggers(profile) == {"purchase": [], "refund": ["Refund-Clearing-Issuer"]}
+    assert after.posted_ids(profile) == {"purchase": [], "refund": ["Refund-Clearing-Issuer"]}
+    found = routes.route_mismatches(default_doc(), doc)
+    assert [(m["message"], m["direction"], m["arriving_ids"], m["posted_ids"], m["consequence"])
+            for m in found] == [
+        ("Spend-Clearing", "purchase", ["Purchase-Clearing-Issuer"], [],
+         "the purchase does not lower the balance")] * 2
+    assert len({m["instrument"]["product_id"] for m in found}) == 2
+
+
 # A small world of this file: one channel, two sinks and one instrument.
 
 SHOP, HUB, GATE, CARD = ("v_shop", "p_shop"), ("v_hub", "p_hub"), ("v_gate", "p_gate"), ("v_card", "p_card")

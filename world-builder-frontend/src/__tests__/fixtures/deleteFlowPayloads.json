@@ -4,7 +4,7 @@
   "status": 200,
   "body": {
    "ok": true,
-   "session_id": "sess_63d5955462c7",
+   "session_id": "sess_8b5e8a7bc570",
    "operations": [
     {
      "name": "delete_calendar",
@@ -355,7 +355,10 @@
            "product_id": {
             "type": "string",
             "x-ref": {
-             "kind": "product"
+             "kind": "product",
+             "where": {
+              "declares_load": true
+             }
             },
             "description": "A product_id"
            },
@@ -1106,7 +1109,10 @@
              "product_id": {
               "type": "string",
               "x-ref": {
-               "kind": "product"
+               "kind": "product",
+               "where": {
+                "declares_load": true
+               }
               },
               "description": "A product_id"
              },
@@ -3256,7 +3262,7 @@
   "status": 200,
   "body": {
    "ok": true,
-   "session_id": "sess_63d5955462c7",
+   "session_id": "sess_8b5e8a7bc570",
    "label": "delete-flow.yaml",
    "origin": "ui",
    "source": {
@@ -3774,7 +3780,7 @@
    "ok": false,
    "reason": "operation_refused",
    "message": "delete_product: product 'vendor_alpha/prod_gift_alpha' is still referenced in 1 place(s): world.pops[pop_main].product_links[vendor_alpha/prod_gift_alpha]. Choose on_reference: rebind (with rebind_map), remove_dependents or cascade.",
-   "session_id": "sess_63d5955462c7",
+   "session_id": "sess_8b5e8a7bc570",
    "refusal": {
     "reason": "references_remain",
     "message": "delete_product: product 'vendor_alpha/prod_gift_alpha' is still referenced in 1 place(s): world.pops[pop_main].product_links[vendor_alpha/prod_gift_alpha]. Choose on_reference: rebind (with rebind_map), remove_dependents or cascade.",
@@ -3822,7 +3828,7 @@
    "ok": false,
    "reason": "operation_refused",
    "message": "delete_product: cannot rebind world.pops[pop_main].product_links[vendor_alpha/prod_gift_alpha] to {'product_id': 'prod_missing'}: product 'prod_missing' is not in the document",
-   "session_id": "sess_63d5955462c7",
+   "session_id": "sess_8b5e8a7bc570",
    "refusal": {
     "reason": "rebind_target_invalid",
     "message": "delete_product: cannot rebind world.pops[pop_main].product_links[vendor_alpha/prod_gift_alpha] to {'product_id': 'prod_missing'}: product 'prod_missing' is not in the document",
@@ -3861,7 +3867,7 @@
    "ok": false,
    "reason": "operation_refused",
    "message": "delete_product: cannot rebind world.pops[pop_main].product_links[vendor_alpha/prod_gift_alpha] to {'vendor_id': 'vendor_alpha', 'product_id': 'prod_prepaid_alpha'}: Pop 'pop_main' already links to 'vendor_alpha/prod_prepaid_alpha'",
-   "session_id": "sess_63d5955462c7",
+   "session_id": "sess_8b5e8a7bc570",
    "refusal": {
     "reason": "rebind_target_invalid",
     "message": "delete_product: cannot rebind world.pops[pop_main].product_links[vendor_alpha/prod_gift_alpha] to {'vendor_id': 'vendor_alpha', 'product_id': 'prod_prepaid_alpha'}: Pop 'pop_main' already links to 'vendor_alpha/prod_prepaid_alpha'",
@@ -3900,8 +3906,8 @@
   "status": 200,
   "body": {
    "ok": true,
-   "session_id": "sess_63d5955462c7",
-   "preview_id": "prev_f3d90d3c91bd",
+   "session_id": "sess_8b5e8a7bc570",
+   "preview_id": "prev_33a79cc2bb1f",
    "base_revision": 0,
    "origin": "ui",
    "operations": [
@@ -4463,8 +4469,8 @@
   "status": 200,
   "body": {
    "ok": true,
-   "session_id": "sess_63d5955462c7",
-   "preview_id": "prev_208f590934b8",
+   "session_id": "sess_8b5e8a7bc570",
+   "preview_id": "prev_f2fccbf6e76d",
    "base_revision": 0,
    "origin": "ui",
    "operations": [
@@ -4946,7 +4952,7 @@
   "status": 200,
   "body": {
    "ok": true,
-   "session_id": "sess_63d5955462c7",
+   "session_id": "sess_8b5e8a7bc570",
    "label": "delete-flow.yaml",
    "origin": "ui",
    "source": {
@@ -5358,7 +5364,7 @@
    },
    "pending_previews": [
     {
-     "preview_id": "prev_f3d90d3c91bd",
+     "preview_id": "prev_33a79cc2bb1f",
      "origin": "ui",
      "base_revision": 0,
      "operations": [
@@ -5370,7 +5376,7 @@
    "assistant": {
     "connected": false
    },
-   "applied_preview_id": "prev_208f590934b8",
+   "applied_preview_id": "prev_f2fccbf6e76d",
    "applied_operations": [
     {
      "op": "delete_product",
@@ -5387,7 +5393,7 @@
   "status": 200,
   "body": {
    "ok": true,
-   "session_id": "sess_63d5955462c7",
+   "session_id": "sess_8b5e8a7bc570",
    "label": "delete-flow.yaml",
    "origin": "ui",
    "source": {
@@ -5895,7 +5901,7 @@
    },
    "pending_previews": [
     {
-     "preview_id": "prev_f3d90d3c91bd",
+     "preview_id": "prev_33a79cc2bb1f",
      "origin": "ui",
      "base_revision": 0,
      "operations": [
@@ -5913,7 +5919,7 @@
   "status": 200,
   "body": {
    "ok": true,
-   "session_id": "sess_cd20cdb59527",
+   "session_id": "sess_87789b435e07",
    "label": "delete-flow.yaml",
    "origin": "ui",
    "source": {
@@ -6431,7 +6437,7 @@
    "ok": false,
    "reason": "operation_refused",
    "message": "delete_calendar: calendar 'cal_main' is still referenced in 1 place(s): regions[region_home].calendar_id. Choose on_reference: cascade. rebind cannot be used: a rebind points every reference at another valid target, and the document holds none for regions[region_home].calendar_id. remove_dependents cannot be used: the owner cannot stand without the calendar and there is no dependent row to remove: regions[region_home].calendar_id. cascade also deletes region 'region_home'.",
-   "session_id": "sess_cd20cdb59527",
+   "session_id": "sess_87789b435e07",
    "refusal": {
     "reason": "references_remain",
     "message": "delete_calendar: calendar 'cal_main' is still referenced in 1 place(s): regions[region_home].calendar_id. Choose on_reference: cascade. rebind cannot be used: a rebind points every reference at another valid target, and the document holds none for regions[region_home].calendar_id. remove_dependents cannot be used: the owner cannot stand without the calendar and there is no dependent row to remove: regions[region_home].calendar_id. cascade also deletes region 'region_home'.",
@@ -6483,7 +6489,7 @@
    "ok": false,
    "reason": "operation_refused",
    "message": "delete_calendar: on_reference=remove_dependents cannot settle 1 reference(s): the owner cannot stand without the calendar and there is no dependent row to remove: regions[region_home].calendar_id. Choose on_reference: cascade. rebind cannot be used: a rebind points every reference at another valid target, and the document holds none for regions[region_home].calendar_id. remove_dependents cannot be used: the owner cannot stand without the calendar and there is no dependent row to remove: regions[region_home].calendar_id. cascade also deletes region 'region_home'.",
-   "session_id": "sess_cd20cdb59527",
+   "session_id": "sess_87789b435e07",
    "refusal": {
     "reason": "references_remain",
     "message": "delete_calendar: on_reference=remove_dependents cannot settle 1 reference(s): the owner cannot stand without the calendar and there is no dependent row to remove: regions[region_home].calendar_id. Choose on_reference: cascade. rebind cannot be used: a rebind points every reference at another valid target, and the document holds none for regions[region_home].calendar_id. remove_dependents cannot be used: the owner cannot stand without the calendar and there is no dependent row to remove: regions[region_home].calendar_id. cascade also deletes region 'region_home'.",
@@ -6533,8 +6539,8 @@
   "status": 200,
   "body": {
    "ok": true,
-   "session_id": "sess_cd20cdb59527",
-   "preview_id": "prev_d420cd0fdcca",
+   "session_id": "sess_87789b435e07",
+   "preview_id": "prev_189b83ed8fa9",
    "base_revision": 0,
    "origin": "ui",
    "operations": [
@@ -7085,7 +7091,7 @@
   "status": 200,
   "body": {
    "ok": true,
-   "session_id": "sess_cd20cdb59527",
+   "session_id": "sess_87789b435e07",
    "label": "delete-flow.yaml",
    "origin": "ui",
    "source": {
@@ -7555,7 +7561,7 @@
    "assistant": {
     "connected": false
    },
-   "applied_preview_id": "prev_d420cd0fdcca",
+   "applied_preview_id": "prev_189b83ed8fa9",
    "applied_operations": [
     {
      "op": "delete_calendar",
@@ -7571,7 +7577,7 @@
   "status": 200,
   "body": {
    "ok": true,
-   "session_id": "sess_cd20cdb59527",
+   "session_id": "sess_87789b435e07",
    "label": "delete-flow.yaml",
    "origin": "ui",
    "source": {
@@ -8087,7 +8093,7 @@
   "status": 200,
   "body": {
    "ok": true,
-   "session_id": "sess_5d099de8da77",
+   "session_id": "sess_250d18b271d0",
    "label": "delete-flow.yaml",
    "origin": "ui",
    "source": {
@@ -8605,7 +8611,7 @@
    "ok": false,
    "reason": "operation_refused",
    "message": "delete_product: product 'vendor_merchants_row/prod_card_acceptance' is still referenced in 1 place(s): world.pops[pop_main].channel_links[vendor_merchants_row/prod_card_acceptance]. Choose on_reference: cascade. rebind and remove_dependents cannot be used: 'prod_card_acceptance' is the last product of vendor 'vendor_merchants_row' and a vendor keeps at least one product, so this path is refused unless the same batch adds another product to the vendor or deletes the vendor. cascade also deletes vendor 'vendor_merchants_row'.",
-   "session_id": "sess_5d099de8da77",
+   "session_id": "sess_250d18b271d0",
    "refusal": {
     "reason": "references_remain",
     "message": "delete_product: product 'vendor_merchants_row/prod_card_acceptance' is still referenced in 1 place(s): world.pops[pop_main].channel_links[vendor_merchants_row/prod_card_acceptance]. Choose on_reference: cascade. rebind and remove_dependents cannot be used: 'prod_card_acceptance' is the last product of vendor 'vendor_merchants_row' and a vendor keeps at least one product, so this path is refused unless the same batch adds another product to the vendor or deletes the vendor. cascade also deletes vendor 'vendor_merchants_row'.",
@@ -8657,8 +8663,8 @@
   "status": 200,
   "body": {
    "ok": true,
-   "session_id": "sess_5d099de8da77",
-   "preview_id": "prev_4e6aab4a2937",
+   "session_id": "sess_250d18b271d0",
+   "preview_id": "prev_3eef19f71df8",
    "base_revision": 0,
    "origin": "ui",
    "operations": [
@@ -9198,7 +9204,7 @@
   "status": 200,
   "body": {
    "ok": true,
-   "session_id": "sess_5d099de8da77",
+   "session_id": "sess_250d18b271d0",
    "label": "delete-flow.yaml",
    "origin": "ui",
    "source": {
@@ -9634,7 +9640,7 @@
    "assistant": {
     "connected": false
    },
-   "applied_preview_id": "prev_4e6aab4a2937",
+   "applied_preview_id": "prev_3eef19f71df8",
    "applied_operations": [
     {
      "op": "delete_product",
@@ -9651,7 +9657,7 @@
   "status": 200,
   "body": {
    "ok": true,
-   "session_id": "sess_5d099de8da77",
+   "session_id": "sess_250d18b271d0",
    "label": "delete-flow.yaml",
    "origin": "ui",
    "source": {
@@ -10169,7 +10175,7 @@
    "ok": false,
    "reason": "operation_refused",
    "message": "delete_product: product 'vendor_alpha/prod_gift_alpha' is still referenced in 1 place(s): world.pops[pop_main].product_links[vendor_alpha/prod_gift_alpha]. Choose on_reference: rebind (with rebind_map), remove_dependents or cascade.",
-   "session_id": "sess_1ad46974703c",
+   "session_id": "sess_1d09b7864be9",
    "refusal": {
     "reason": "references_remain",
     "message": "delete_product: product 'vendor_alpha/prod_gift_alpha' is still referenced in 1 place(s): world.pops[pop_main].product_links[vendor_alpha/prod_gift_alpha]. Choose on_reference: rebind (with rebind_map), remove_dependents or cascade.",
@@ -10217,7 +10223,7 @@
    "ok": false,
    "reason": "operation_refused",
    "message": "delete_calendar: calendar 'cal_main' is still referenced in 1 place(s): regions[region_home].calendar_id. Choose on_reference: cascade. rebind cannot be used: a rebind points every reference at another valid target, and the document holds none for regions[region_home].calendar_id. remove_dependents cannot be used: the owner cannot stand without the calendar and there is no dependent row to remove: regions[region_home].calendar_id. cascade also deletes region 'region_home'.",
-   "session_id": "sess_1ad46974703c",
+   "session_id": "sess_1d09b7864be9",
    "refusal": {
     "reason": "references_remain",
     "message": "delete_calendar: calendar 'cal_main' is still referenced in 1 place(s): regions[region_home].calendar_id. Choose on_reference: cascade. rebind cannot be used: a rebind points every reference at another valid target, and the document holds none for regions[region_home].calendar_id. remove_dependents cannot be used: the owner cannot stand without the calendar and there is no dependent row to remove: regions[region_home].calendar_id. cascade also deletes region 'region_home'.",
@@ -10267,8 +10273,8 @@
   "status": 200,
   "body": {
    "ok": true,
-   "session_id": "sess_1ad46974703c",
-   "preview_id": "prev_d46a6f11486e",
+   "session_id": "sess_1d09b7864be9",
+   "preview_id": "prev_44eadd47840e",
    "base_revision": 0,
    "origin": "ui",
    "operations": [
@@ -10778,7 +10784,7 @@
   "status": 200,
   "body": {
    "ok": true,
-   "session_id": "sess_7db3bd524608",
+   "session_id": "sess_8cab4fbf399a",
    "label": "delete-flow.yaml",
    "origin": "ui",
    "source": {
@@ -11296,7 +11302,7 @@
    "ok": false,
    "reason": "operation_refused",
    "message": "delete_product: product 'vendor_merchants_row/prod_card_acceptance' is still referenced in 1 place(s): world.pops[pop_main].channel_links[vendor_merchants_row/prod_card_acceptance]. Choose on_reference: remove_dependents. rebind cannot be used: a rebind points every reference at another valid target, and the document holds none for world.pops[pop_main].channel_links[vendor_merchants_row/prod_card_acceptance]. cascade cannot be used: with this path the batch is refused at operation 2 (create_product): vendor 'vendor_merchants_row' is not in the document.",
-   "session_id": "sess_7db3bd524608",
+   "session_id": "sess_8cab4fbf399a",
    "refusal": {
     "reason": "references_remain",
     "message": "delete_product: product 'vendor_merchants_row/prod_card_acceptance' is still referenced in 1 place(s): world.pops[pop_main].channel_links[vendor_merchants_row/prod_card_acceptance]. Choose on_reference: remove_dependents. rebind cannot be used: a rebind points every reference at another valid target, and the document holds none for world.pops[pop_main].channel_links[vendor_merchants_row/prod_card_acceptance]. cascade cannot be used: with this path the batch is refused at operation 2 (create_product): vendor 'vendor_merchants_row' is not in the document.",
@@ -11350,7 +11356,7 @@
    "ok": false,
    "reason": "operation_refused",
    "message": "vendor 'vendor_merchants_row' is not in the document",
-   "session_id": "sess_7db3bd524608",
+   "session_id": "sess_8cab4fbf399a",
    "refusal": {
     "reason": "not_found",
     "message": "vendor 'vendor_merchants_row' is not in the document",
@@ -11368,8 +11374,8 @@
   "status": 200,
   "body": {
    "ok": true,
-   "session_id": "sess_7db3bd524608",
-   "preview_id": "prev_96e1f4830754",
+   "session_id": "sess_8cab4fbf399a",
+   "preview_id": "prev_8141c70d4f36",
    "base_revision": 0,
    "origin": "ui",
    "operations": [
@@ -11984,7 +11990,7 @@
   "status": 200,
   "body": {
    "ok": true,
-   "session_id": "sess_7db3bd524608",
+   "session_id": "sess_8cab4fbf399a",
    "label": "delete-flow.yaml",
    "origin": "ui",
    "source": {
@@ -12477,7 +12483,7 @@
    "assistant": {
     "connected": false
    },
-   "applied_preview_id": "prev_96e1f4830754",
+   "applied_preview_id": "prev_8141c70d4f36",
    "applied_operations": [
     {
      "op": "delete_product",
@@ -12503,7 +12509,7 @@
   "status": 200,
   "body": {
    "ok": true,
-   "session_id": "sess_7db3bd524608",
+   "session_id": "sess_8cab4fbf399a",
    "label": "delete-flow.yaml",
    "origin": "ui",
    "source": {
@@ -13021,7 +13027,7 @@
    "ok": false,
    "reason": "operation_refused",
    "message": "delete_vendor: vendor 'vendor_alpha' is still referenced in 2 place(s): world.pops[pop_main].product_links[vendor_alpha/prod_prepaid_alpha]; world.pops[pop_main].product_links[vendor_alpha/prod_gift_alpha]. Choose on_reference: rebind (with rebind_map), remove_dependents or cascade.",
-   "session_id": "sess_ca9b32a7b2c6",
+   "session_id": "sess_cf303f8be28d",
    "refusal": {
     "reason": "references_remain",
     "message": "delete_vendor: vendor 'vendor_alpha' is still referenced in 2 place(s): world.pops[pop_main].product_links[vendor_alpha/prod_prepaid_alpha]; world.pops[pop_main].product_links[vendor_alpha/prod_gift_alpha]. Choose on_reference: rebind (with rebind_map), remove_dependents or cascade.",
@@ -13081,7 +13087,7 @@
   "status": 200,
   "body": {
    "ok": true,
-   "session_id": "sess_9e53117c0ce1",
+   "session_id": "sess_4bc77420a50e",
    "label": "broken-link.yaml",
    "origin": "ui",
    "source": {
@@ -13260,7 +13266,7 @@
       "message": "Pop 'pop_main' links to unknown product (vendor_alpha, prod_nowhere)",
       "path": "world.pops[].product_links",
       "severity": "error",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": "world",
       "graph_view": "topology"
@@ -13279,7 +13285,7 @@
       "message": "Pop 'pop_main' links to unknown product (vendor_alpha, prod_nowhere)",
       "path": "world.pops[].product_links",
       "severity": "error",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": "world",
       "graph_view": "topology"

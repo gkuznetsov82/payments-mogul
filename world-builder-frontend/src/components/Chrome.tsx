@@ -110,21 +110,31 @@ export function Chrome(props: ChromeProps) {
         WORLD BUILDER <span className="wb-chrome-level">· v0.5_editor</span>
       </h1>
 
+      {/* The draft name. The field is as wide as the name it holds (the
+          hidden copy of the name beside it gives the width) while the bar
+          has the room, and gives way before the bar takes a second line;
+          the title carries the whole name in any case. */}
+      {session && (
+        <span className="wb-session-name" data-testid="session-name" data-name={props.labelDraft}>
+          <input
+            type="text"
+            className="wb-session-label"
+            data-testid="session-label"
+            aria-label="Draft label"
+            title={`${props.labelDraft}\nThe name of the draft. Save draft writes it.`}
+            size={1}
+            value={props.labelDraft}
+            onChange={(e) => props.onLabelChange(e.target.value)}
+          />
+        </span>
+      )}
+
       {session ? (
         <span
           className="wb-session-status"
           data-testid="session-status"
           data-session-id={session.session_id}
         >
-          <input
-            type="text"
-            className="wb-session-label"
-            data-testid="session-label"
-            aria-label="Draft label"
-            title="The name of the draft. Save draft writes it."
-            value={props.labelDraft}
-            onChange={(e) => props.onLabelChange(e.target.value)}
-          />
           <span
             className={session.dirty ? "wb-dirty" : "wb-clean"}
             data-testid="session-dirty"

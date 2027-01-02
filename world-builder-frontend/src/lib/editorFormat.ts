@@ -20,13 +20,13 @@ export interface PreviewFindingCounts {
 export function previewFindingCounts(
   body: Pick<PreviewBody, "route_mismatches" | "companion_fixes" | "withheld_fixes">,
 ): PreviewFindingCounts {
-  const entries = body.companion_fixes ?? [];
+  const entries = body.companion_fixes;
   const offers = entries.filter((entry) => entry.kind === "offer").length;
   return {
-    routeMismatches: (body.route_mismatches ?? []).length,
+    routeMismatches: body.route_mismatches.length,
     fixes: entries.length - offers,
     offers,
-    withheld: (body.withheld_fixes ?? []).length,
+    withheld: body.withheld_fixes.length,
   };
 }
 

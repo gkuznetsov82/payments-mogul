@@ -328,6 +328,30 @@ describe("GraphCanvas focus and Fit", () => {
     expect(inView(m, "vendor:far")).toBe(true);
   });
 
+  it("revealAny goes to the first of the nodes when none of them is wholly in view", async () => {
+    const m = mount();
+    await opened(m);
+    expect(inView(m, "pop:far")).toBe(false);
+    expect(inView(m, "vendor:far")).toBe(false);
+    act(() => m.handle.current!.revealAny(["pop:far", "vendor:far"]));
+    expect(inView(m, "pop:far")).toBe(true);
+    expect(viewport(m).zoom).toBeGreaterThanOrEqual(1);
+    expect(m.reports[m.reports.length - 1]).toEqual(viewport(m));
+  });
+
+  it("revealAny leaves the view where it is when one of the nodes is wholly in view", async () => {
+    const m = mount();
+    await opened(m);
+    const before = viewport(m);
+    expect(inView(m, "vendor:a")).toBe(true);
+    act(() => m.handle.current!.revealAny(["pop:far", "vendor:a"]));
+    expect(viewport(m)).toEqual(before);
+    // Ids the graph does not draw ask for nothing.
+    act(() => m.handle.current!.revealAny(["vendor:unknown"]));
+    act(() => m.handle.current!.revealAny([]));
+    expect(viewport(m)).toEqual(before);
+  });
+
   it("fitView brings the whole graph into the view and reports the viewport", async () => {
     const m = mount();
     await opened(m);

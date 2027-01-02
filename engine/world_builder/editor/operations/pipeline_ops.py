@@ -859,7 +859,8 @@ _POSTING_FIELDS = {
     "amount_basis": described(
         STRING,
         "posting_rules[].amount_basis reference token, for example transaction_intent_amount "
-        "or fee_amount"),
+        "or fee_amount. fee_amount posts the amount of the fee the trigger names: a rule "
+        "triggered by an intent id posts nothing with it"),
     "value_date_policy": _policy("posting_rules[].value_date_policy"),
     "value_date_offset_days": _offset(
         "posting_rules[].value_date_offset_days (>= 0); required when the policy contains plus_x",

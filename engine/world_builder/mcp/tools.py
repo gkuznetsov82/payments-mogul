@@ -35,6 +35,7 @@ from typing import Any, Callable, Optional
 from engine.world_builder.editor import drafts as drafts_store
 from engine.world_builder.editor import registry
 from engine.world_builder.editor import summary as summary_mod
+from engine.world_builder.editor.companion_fixes import KIND_FIX, KIND_OFFER, of_kind
 from engine.world_builder.editor.errors import EditorError
 from engine.world_builder.editor.session import EditorSession, SessionStore, store as process_store
 from engine.world_builder.editor.templates import TEMPLATE_NAMES
@@ -532,13 +533,6 @@ def _findings(value: Any) -> list[Any]:
     return list(value) if isinstance(value, list) else []
 
 
-def _of_kind(fixes: list[Any], kind: str) -> list[Any]:
-    """The entries of `companion_fixes` of one kind. An entry that names no
-    kind repairs a code, as every entry did before there were offers."""
-    return [f for f in fixes if (f.get("kind") if isinstance(f, dict) else None) == kind
-            or (kind == "fix" and not (isinstance(f, dict) and f.get("kind")))]
-
-
 def _preview_next(route_mismatches: list[Any], fixes: list[Any], withheld: list[Any] = ()) -> str:
     """What the model does with a preview, naming the findings it must pass on."""
     text = (
@@ -550,7 +544,7 @@ def _preview_next(route_mismatches: list[Any], fixes: list[Any], withheld: list[
             f" route_mismatches is not empty ({len(route_mismatches)}): tell the user each entry "
             "before you ask. On such a route a purchase does not lower the balance, or a refund "
             "does not raise it. A mismatch is not a validation error and does not block the apply.")
-    repairs, offers = _of_kind(fixes, "fix"), _of_kind(fixes, "offer")
+    repairs, offers = of_kind(fixes, KIND_FIX), of_kind(fixes, KIND_OFFER)
     if fixes:
         text += f" companion_fixes is not empty ({len(fixes)})."
         if repairs:

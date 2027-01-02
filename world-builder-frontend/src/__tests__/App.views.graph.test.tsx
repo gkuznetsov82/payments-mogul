@@ -75,6 +75,7 @@ vi.mock("../components/GraphCanvas", async () => {
     record.current.props = props;
     React.useImperativeHandle(ref, () => ({
       focusNode: (id: string | null) => canvas.calls.push(`focusNode:${id}`),
+      revealAny: (ids: readonly string[]) => canvas.calls.push(`revealAny:${ids.join(",")}`),
       fitView: () => canvas.calls.push("fitView"),
       getViewport: () => ({ x: 0, y: 0, zoom: 1 }),
     }));
@@ -107,6 +108,7 @@ const mounts = () => canvas.mounts as Mount[];
 const live = () => canvas.live as Mount | null;
 const lastMount = () => mounts()[mounts().length - 1];
 const focusCalls = () => canvas.calls.filter((c) => c.startsWith("focusNode:"));
+const revealCalls = () => canvas.calls.filter((c) => c.startsWith("revealAny:"));
 const fitCalls = () => canvas.calls.filter((c) => c === "fitView");
 
 /** The author stops moving the viewport of the canvas that is mounted. */
@@ -443,10 +445,13 @@ describe("criterion 5: Find a node moves the viewport to the match", () => {
     const matches = within(screen.getByTestId("find-matches")).getAllByTestId("find-match");
     expect(matches.map((m) => m.getAttribute("data-node-id"))).toEqual([PRODUCT_NODE]);
     expect(matches[0]).toHaveTextContent("Alpha Prepaid Card");
-    // Typing alone fades, and does not move the viewport.
+    // Typing fades the other nodes and, once the text has settled, asks the
+    // canvas to bring the match into view. It selects nothing.
     expect(live()!.props.fadedNodeIds.has(POP_NODE)).toBe(true);
     expect(live()!.props.fadedNodeIds.has(PRODUCT_NODE)).toBe(false);
+    await waitFor(() => expect(revealCalls()).toEqual([`revealAny:${PRODUCT_NODE}`]));
     expect(focusCalls()).toHaveLength(0);
+    expect(screen.queryByTestId("selection-id")).toBeNull();
 
     await user.keyboard("{Enter}");
     expect(focusCalls()).toEqual([`focusNode:${PRODUCT_NODE}`]);
@@ -489,6 +494,30 @@ describe("criterion 5: Find a node moves the viewport to the match", () => {
     await user.click(screen.getByTestId("pipeline-scope-profile_y"));
     await user.type(screen.getByTestId("search-input"), "Return{Enter}");
     expect(focusCalls()).toEqual(["focusNode:pv:profile_y:intent:Return"]);
+  });
+
+  it("typed text asks once it has settled, for the listed matches, and not for text that matches nothing", async () => {
+    const { user } = await attach();
+    openView("graph");
+    await user.type(screen.getByTestId("search-input"), "vendor:");
+    await waitFor(() =>
+      expect(revealCalls()).toEqual([`revealAny:${FIRST_VENDOR},vendor:vendor_merchants_row`]),
+    );
+    await user.clear(screen.getByTestId("search-input"));
+    await user.type(screen.getByTestId("search-input"), "nothing-of-the-kind");
+    await new Promise((r) => setTimeout(r, 450));
+    expect(revealCalls()).toHaveLength(1);
+  });
+
+  it("text found on return to Graph moves nothing until the author types again", async () => {
+    const { user } = await attach();
+    openView("graph");
+    await user.type(screen.getByTestId("search-input"), "Pop");
+    await waitFor(() => expect(revealCalls()).toHaveLength(1));
+    openView("checks");
+    openView("graph");
+    await new Promise((r) => setTimeout(r, 450));
+    expect(revealCalls()).toHaveLength(1);
   });
 
   it("the find text stays while the author looks at another view", async () => {

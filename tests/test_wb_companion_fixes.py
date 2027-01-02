@@ -1517,6 +1517,12 @@ def test_c33_the_offer_is_made_once_and_again_when_the_rail_changes(sessions):
     second = entries(body, "offer")[1]
     assert second["operations"][0]["args"]["trigger_ids"] == ["Load", "Withdraw-Payout", "Load-Funding"]
     assert "'Load', 'Withdraw-Payout'" in second["text"]
+    # What the text says of a fee left alone is about loads only: this one
+    # also accrues on every `Withdraw-Payout`, banked or not.
+    for offer in entries(body, "offer"):
+        assert ("Left as it is, the fee stays as written: it keeps its triggers and does not "
+                "accrue on a banked load.") in offer["text"]
+        assert "only" not in offer["text"]
 
 
 def test_c33_only_a_fee_of_a_rail_that_misses_the_trigger_is_offered(sessions):

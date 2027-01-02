@@ -241,15 +241,19 @@ def choice(*options: dict[str, Any], required: bool = False) -> dict[str, Any]:
     return {"options": [copy.deepcopy(o) for o in options], "required": bool(required)}
 
 
-def role_selector(description: str = "") -> dict[str, Any]:
+def role_selector(description: str = "", *,
+                  product_where: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     """One `entity_roles` selector (spec 40 §pipeline_role_bindings): a vendor,
-    a product (its vendor may accompany it) or the local sink."""
+    a product (its vendor may accompany it) or the local sink.
+
+    `product_where`: entry fields a product the picker offers must hold. The
+    condition sits on the mark of the `product_id` part."""
     out: dict[str, Any] = {
         "type": "object",
         "properties": {
             "agent_id": ref(
                 "vendor", "A vendor_id; alone, or with product_id to name that vendor's product"),
-            "product_id": ref("product", "A product_id"),
+            "product_id": ref("product", "A product_id", where=product_where),
             "local": described(BOOLEAN, "true: the local sink; not combined with agent_id or product_id"),
         },
         "additionalProperties": False,

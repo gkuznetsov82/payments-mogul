@@ -59,6 +59,7 @@ from fastapi.responses import JSONResponse
 from engine.world_builder.assistant_adapter import PROVIDER_KIND, OpenAICompatibleAdapter
 from engine.world_builder.editor import registry
 from engine.world_builder.editor import summary as summary_mod
+from engine.world_builder.editor.companion_fixes import KIND_FIX, KIND_OFFER, of_kind
 from engine.world_builder.editor.errors import EditorError
 from engine.world_builder.editor.session import EditorSession, store
 
@@ -325,8 +326,7 @@ def _compact_preview(body: dict[str, Any]) -> dict[str, Any]:
     fixes = list(fixes) if isinstance(fixes, list) else []
     withheld = body.get("withheld_fixes")
     withheld = list(withheld) if isinstance(withheld, list) else []
-    offers = [f for f in fixes if isinstance(f, dict) and f.get("kind") == "offer"]
-    repairs = [f for f in fixes if f not in offers]
+    repairs, offers = of_kind(fixes, KIND_FIX), of_kind(fixes, KIND_OFFER)
     next_step = "The preview waits for the user to confirm it in World Builder."
     if route_mismatches:
         next_step += (f" route_mismatches is not empty ({len(route_mismatches)}): tell the user each "

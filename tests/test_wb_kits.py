@@ -3283,6 +3283,50 @@ async def test_criteria_24_and_31_the_mismatch_report_follows_what_the_run_posts
     assert out == [], "the purchase does not lower the balance"
 
 
+@pytest.mark.parametrize("operations", [DIRECT_WORLD, PATH_WORLD], ids=["direct", "four_party"])
+async def test_decision_32_a_purchase_posting_that_reads_a_fee_amount_is_reported_and_is_no_candidate(
+        operations):
+    """ADR-0012 decision 32: "The mismatch report and the kit candidates use
+    this rule. A warning that the balance will not move follows what the run
+    actually posts." A posting rule whose `amount_basis` is `fee_amount`
+    posts the amount of the fee its trigger names; on a purchase id there is
+    no such fee and the run posts nothing. The engine is the judge: the
+    world is run before and after the edit."""
+    session = SessionStore().open(template="blank_v3")
+    body = confirmed(session, *operations)
+    assert body["valid"] is True and body["route_mismatches"] == []
+    (spend_id,) = routes.World(body["document"]["parsed"]).posting_triggers(
+        profile(body["document"]["parsed"], CARD_PROFILE))["purchase"]
+
+    async def purchases() -> tuple[list[dict], list[dict]]:
+        _engine_, events = await run_export(session, 6)
+        arrived = [a for a in events_of(events, "transaction_intent_event", destination_product_id=CARD,
+                                        intent_id=spend_id, status="executed") if _amount(a["amount"]) > 0]
+        assert arrived, "purchases reached the card"
+        return arrived, [e for e in _row_postings(events, CARD, POP)[0] if e["trigger_id"] == spend_id]
+
+    arrived, out = await purchases()
+    assert money(out) == pytest.approx(money(arrived), abs=0.01 * len(arrived))
+
+    body = confirmed(session, op("update_posting_rule", pipeline_profile_id=CARD_PROFILE, trigger_id=spend_id,
+                                 amount_basis="fee_amount"))
+    assert body["valid"] is True, body["validation"]["errors"]
+    assert [(e["direction"], e["arriving_ids"], e["posted_ids"], e["consequence"])
+            for e in body["route_mismatches"]] == [
+        ("purchase", [spend_id], [], "the purchase does not lower the balance")]
+    _arrived, out = await purchases()
+    assert out == [], "the run posts nothing on the purchase id"
+
+    # The rule is no candidate for a kit either: a new channel reads no
+    # purchase id from the draft, while the refund id is still read.
+    after = body["document"]["parsed"]
+    triggers = routes.World(after).posting_triggers(profile(after, CARD_PROFILE))
+    assert triggers["purchase"] == [] and len(triggers["refund"]) == 1
+    stall = dict(vendor_id="v_stall", product_id="p_stall", pipeline_profile_id="stall_profile")
+    assert read_notes(run(after, without(CHANNEL_OP, **stall))) == {
+        "outgoing_intent_ids.Return": triggers["refund"][0]}
+
+
 def test_criterion_31_a_new_issuer_reads_the_trigger_of_a_debit_onto_another_ledger():
     """Spec 97 criterion 31: on a world whose issuer debits `customer_funds`
     onto a ledger other than `settlement_funds`, "a route that delivers that

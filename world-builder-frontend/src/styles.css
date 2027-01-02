@@ -610,8 +610,6 @@ body {
 /* Editor (spec 97 v0.5_editor)                                        */
 /* ------------------------------------------------------------------ */
 
-.wb-editor-toolbar { background: var(--wb-panel); }
-.wb-editor-toolbar select,
 .wb-opmenu-filter,
 .wb-session-label {
   background: var(--wb-bg);
@@ -633,7 +631,6 @@ body {
   color: var(--wb-muted);
   font-size: 11px;
 }
-.wb-session-label { width: 180px; }
 .wb-dirty { color: var(--wb-warn); font-weight: 600; }
 .wb-clean { color: var(--wb-ok); }
 
