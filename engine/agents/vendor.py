@@ -252,12 +252,11 @@ class VendorAgent(mesa.Agent):
             requested_total_amount=requested_total_amount,
         )
 
-    def _route_issuer_root(self, pop_id: str, product: GenericProduct, intent_id: str,
-                           requested_txn_count: float,
-                           requested_total_amount: float) -> TransactDecisionResult:
+    def _issuer_root_ctx(self, pop_id: str, product: GenericProduct,
+                         intent_id: str) -> IntentContext:
         """Spec 33 §Stage 3 §Issuer-directed roots: `instrument` and `origin`
         are both the addressed instrument product; `message_kind` is absent."""
-        ctx = IntentContext(
+        return IntentContext(
             root_kind=intent_id,
             pop_id=pop_id,
             instrument_vendor_id=self.vendor_id,
@@ -265,10 +264,36 @@ class VendorAgent(mesa.Agent):
             origin_vendor_id=self.vendor_id,
             origin_product_id=product.product_id,
         )
+
+    def _route_issuer_root(self, pop_id: str, product: GenericProduct, intent_id: str,
+                           requested_txn_count: float,
+                           requested_total_amount: float) -> TransactDecisionResult:
         return self._executor().route_root(
             origin_vendor=self,
             origin_product=product,
-            ctx=ctx,
+            ctx=self._issuer_root_ctx(pop_id, product, intent_id),
+            requested_txn_count=requested_txn_count,
+            requested_total_amount=requested_total_amount,
+        )
+
+    def quote_withdraw_fees(self, pop_id: str, product_id: str,
+                            requested_txn_count: float,
+                            requested_total_amount: float) -> float:
+        """Spec 31 §VendorAgent `QuoteWithdrawFees` (ADR-0008 decision 105):
+        the total of the fees that accepting a `Withdraw` of this count and
+        amount would take from the Pop's `customer_funds` row at the
+        instrument `product_id`, priced by the pipeline as the acceptance
+        check prices them, with every gate on the synchronous route read as
+        open. Read-only: no state changes, no event, no draw. A product
+        that takes no `Withdraw` from a Pop takes no fee for one."""
+        product = self.products.get(product_id)
+        if product is None or product.pop_root_rejection(
+                "Withdraw", product.product_class) is not None:
+            return 0.0
+        return self._executor().quote_withdraw_fees(
+            origin_vendor=self,
+            origin_product=product,
+            ctx=self._issuer_root_ctx(pop_id, product, "Withdraw"),
             requested_txn_count=requested_txn_count,
             requested_total_amount=requested_total_amount,
         )

@@ -31,7 +31,7 @@ from dataclasses import dataclass
 import mesa
 
 from engine.agents.mal import ABSORB_INTENT_KIND, REASON_OK_MAL_ABSORBED
-from engine.agents.product import floor_amount
+from engine.agents.product import balance_covers, floor_amount
 from engine.config.models import FUNDING_RAIL_ROLE, PopConfig, SpendingNeedConfig
 from engine.numeric import round_amount, round_count
 
@@ -393,7 +393,10 @@ class GenericPop(mesa.Agent):
            matching channel; the needs no channel serves go to `MAL`.
         4. **Withdraw pass.** For each active link with `withdraws_per_month > 0`,
            a `Withdraw` to the issuer for available balance × the withdrawing
-           share `min(1, withdraws_per_month / 30)`.
+           share `min(1, withdraws_per_month / 30)`, capped at the largest
+           amount for which that amount plus the fees taken from the same
+           `customer_funds` row fit in available balance (ADR-0008
+           decision 105).
         5. **Attrition.** Active mass moves to dormant by `daily_attrition`.
         6. **MAL pass.** The absorbed pieces, capped by the unreserved own
            funds, are handed to `MarketAtLarge.AbsorbFromPop` and accrue the
@@ -509,9 +512,44 @@ class GenericPop(mesa.Agent):
             available = self.available_balance(link.vendor_id, link.product_id)
             amount = floor_amount(available * share, self._amount_scale_dp)
             count = link.active_count * share
+            if amount > 0:
+                amount = self._withdraw_leaving_room_for_fees(link, count, amount, available)
             if amount <= 0:
                 continue
             self._issuer_root("Withdraw", link, count, amount)
+
+    def _withdraw_leaving_room_for_fees(self, link: ProductLinkState, count: float,
+                                        amount: float, available: float) -> float:
+        """Spec 31 §Withdraw pass, Room for fees (ADR-0008 decision 105). The
+        Pop asks the issuer's vendor which fees a `Withdraw` of this count
+        and amount would take from the same `customer_funds` row. When the
+        amount plus those fees exceed the available balance, the Pop
+        requests the largest smaller amount, in whole units of
+        `amount_scale_dp`, for which the amount plus the fees quoted for it
+        fit; `0` when no positive amount fits. A request that already fits
+        is unchanged, and so is the count.
+
+        The search is a bisection over whole units: it takes amount plus
+        fees as not falling when the amount rises."""
+        vendor = self.model.vendors.get(link.vendor_id)
+        if vendor is None:
+            return 0.0      # nobody to ask and nobody to send a `Withdraw` to
+
+        def fits(candidate: float) -> bool:
+            fees = vendor.quote_withdraw_fees(self.pop_id, link.product_id, count, candidate)
+            return balance_covers(available, self._amount_scale_dp, candidate, fees)
+
+        if fits(amount):
+            return amount
+        units_per_one = 10 ** self._amount_scale_dp
+        low, high = 0, int(round(amount * units_per_one)) - 1   # whole units below the request
+        while low < high:
+            middle = (low + high + 1) // 2
+            if fits(middle / units_per_one):
+                low = middle
+            else:
+                high = middle - 1
+        return low / units_per_one
 
     def _attrition_pass(self) -> None:
         """Spec 31 §Stage 5 (ADR-0005 decision 35): once per tick, after

@@ -1650,14 +1650,19 @@ class PipelineExecutor:
                        visited: frozenset,
                        tick_id: int,
                        simulation_date: _date_t,
-                       requested_amount: float = 0.0) -> _PathNode:
+                       requested_amount: float = 0.0,
+                       gates_open: bool = False) -> _PathNode:
         """Depth-first evaluation of a product and its synchronous legs
         (spec 33 §Chained routing, §Acceptance ratio, §Determinism: products
         depth-first along the route, legs in authoring order; one friction
         draw per product per incoming intent). `requested_amount` is the
         root's requested amount, which every leg carries, for the balance
         factor at the instrument (spec 33 §Stage 3). Nothing is mutated
-        here."""
+        here.
+
+        `gates_open` reads the route as if every gate on it were open
+        (`quote_withdraw_fees`): no product is asked for its own ratio, so
+        no gate is read and no draw is made."""
         profile = (self._profile_index.get(product.cfg_profile_id)
                    if product.cfg_profile_id else None)
         key = (vendor.vendor_id, product.product_id, incoming_intent_id)
@@ -1668,8 +1673,8 @@ class PipelineExecutor:
                              path_ratio=0.0, fail_reason="ROUTE_CYCLE")
         visited = visited | {key}
 
-        own_reason = vendor.gate_reason()
-        if own_reason is None:
+        own_reason = None if gates_open else vendor.gate_reason()
+        if own_reason is None and not gates_open:
             # ADR-0007: the product refuses the service it delivers to a
             # counterparty whose gate it has closed. Like any gate it stops a
             # clearing too and makes no draw.
@@ -1677,6 +1682,8 @@ class PipelineExecutor:
                 ctx, funding_rail=self._is_funding_rail_of(product, ctx))
         if own_reason is not None:
             own_ratio = 0.0
+        elif gates_open:
+            own_ratio, own_reason = 1.0, "OK"
         else:
             own_ratio, own_reason = product.own_ratio(ctx, self.model.random, requested_amount)
         node = _PathNode(vendor=vendor, product=product, profile=profile,
@@ -1730,7 +1737,7 @@ class PipelineExecutor:
                 vendor=dest_vendor, product=dest_product,
                 incoming_intent_id=dest.outgoing_intent_id, ctx=child_ctx,
                 visited=visited, tick_id=tick_id, simulation_date=simulation_date,
-                requested_amount=requested_amount,
+                requested_amount=requested_amount, gates_open=gates_open,
             )
             node.legs.append(_LegPlan(intent=leg_intent, sync=True, child=child))
             node.path_ratio *= child.path_ratio
@@ -2106,11 +2113,47 @@ class PipelineExecutor:
             return
         count = requested_count * node.path_ratio
         amount = requested_amount * node.path_ratio
-        fees = sum(self._withdraw_fee_cover(n, count, amount, tick_id, simulation_date)
-                   for n in visits)
+        fees = self._withdraw_fees(visits, count, amount, tick_id, simulation_date)
         if fees <= 0.0 or visits[0].product.covers_withdraw(ctx.pop_id, amount, fees):
             return
         _reject_at(node, visits[0], REASON_INSUFFICIENT_BALANCE)
+
+    def quote_withdraw_fees(self, origin_vendor, origin_product: GenericProduct,
+                            ctx: IntentContext, requested_txn_count: float,
+                            requested_total_amount: float) -> float:
+        """Spec 33 §Available balance, spec 31 `QuoteWithdrawFees` (ADR-0008
+        decision 105): the total of the fees that accepting this `Withdraw`
+        would take from the holder's `customer_funds` row. The fees, their
+        pricing and their rounding are those of the acceptance check
+        (`_refuse_uncovered_withdraw`): both price the same visits of the
+        instrument with `_withdraw_fees`. The synchronous route is read as
+        if every gate on it were open.
+
+        Read-only: nothing is accrued, posted, emitted, kept or drawn. The
+        result is a fee total; the Pop chooses the amount it requests."""
+        tick_id, simulation_date = self._current_tick()
+        count, amount = float(requested_txn_count), float(requested_total_amount)
+        ctx = replace(ctx, message_kind=None, root_tick_id=tick_id)
+        node = self._evaluate_path(
+            vendor=origin_vendor, product=origin_product,
+            incoming_intent_id=ctx.root_kind, ctx=ctx, visited=frozenset(),
+            tick_id=tick_id, simulation_date=simulation_date,
+            requested_amount=amount, gates_open=True,
+        )
+        if node.path_ratio <= 0.0:
+            # No gate stands in the way and the route still cannot be
+            # completed: no acceptance, so no fee of an acceptance.
+            return 0.0
+        visits = [n for n in _path_nodes(node) if n.product.key == ctx.instrument]
+        return self._withdraw_fees(visits, count, amount, tick_id, simulation_date)
+
+    def _withdraw_fees(self, visits: list[_PathNode], count: float, amount: float,
+                       tick_id: int, simulation_date: _date_t) -> float:
+        """The fees a `Withdraw` of this size takes from the holder's
+        `customer_funds` row, over every visit of the instrument on its
+        synchronous route."""
+        return sum(self._withdraw_fee_cover(n, count, amount, tick_id, simulation_date)
+                   for n in visits)
 
     def _withdraw_fee_cover(self, node: _PathNode, count: float, amount: float,
                             tick_id: int, simulation_date: _date_t) -> float:

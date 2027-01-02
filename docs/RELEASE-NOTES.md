@@ -6,6 +6,170 @@ a stage is not delivered while any audit check fails.
 
 ---
 
+## Money storage, fourth delivery-review fix (handoff 92, ADR-0008 decision 105)
+
+**Handoff:** `docs/spec/92-money-storage-handoff.md`, criterion 37; ADR-0008 decision 105;
+spec 31 §Withdraw pass (Room for fees) and `VendorAgent` `QuoteWithdrawFees`; spec 32
+(Withdraw requested); spec 33 §Available balance and the approval rule.
+**Delivered:** 2027-01-02 on `main`. The delivery review did not accept `2d9ea58`; this
+entry is the fix pass for it. The TUI-suite failures are left out by owner instruction.
+Income, fee prices and load targets are unchanged. No config key, no shipped config and no
+fixture changed.
+Where this entry and the entries below disagree, this one is current.
+
+### What changed
+
+- **The Pop leaves room for the fees when it sizes a `Withdraw` (decision 105).** The
+  usual request is unchanged: available balance × withdrawing share, floored to
+  `amount_scale_dp`. Before it sends the request, the Pop asks the issuer's vendor which
+  fees a `Withdraw` of that count and amount would take from the same `customer_funds`
+  row. When amount plus fees exceed available balance (floored to `amount_scale_dp`, as
+  in the acceptance check), the Pop requests the largest smaller amount, in whole units
+  of `amount_scale_dp`, for which the amount plus the fees quoted for that amount fit.
+  The count stays `active_count × withdrawing share`. When no positive amount fits, the
+  Pop emits no `Withdraw`: no outcome, no root, no rejection.
+  (`GenericPop._withdraw_pass`, `_withdraw_leaving_room_for_fees`.)
+- **The search** is a bisection over whole units below the usual request. It takes
+  amount plus fees as not falling when the amount rises, which spec 31 allows. A request
+  that already fits costs one quote; a request that is cut costs about one quote per
+  binary digit of the amount in units.
+- **The quote** is `VendorAgent.quote_withdraw_fees(pop_id, product_id,
+  requested_txn_count, requested_total_amount)` (spec 31 `QuoteWithdrawFees`). It returns
+  one number: the total of the fees that accepting that `Withdraw` would take from the
+  Pop's `customer_funds` row at the instrument. The pipeline prices it
+  (`PipelineExecutor.quote_withdraw_fees`) with the function the acceptance check of
+  decision 97 uses (`_withdraw_fees`): the same visits of the instrument on the
+  synchronous route, the same triggers, the same fee stage, the same rounding.
+- **Every gate is read as open.** The quote evaluates the synchronous route without
+  asking any product for its own ratio (`_evaluate_path(gates_open=True)`), so a closed
+  vendor, a closed product and a closed counterparty gate do not shorten the route it
+  prices. A closed gate still rejects the `Withdraw` when it is sent; the Pop then sent
+  the amount it would have sent with the gates open.
+- **The quote is read-only.** It accrues, posts, queues and emits nothing, keeps nothing,
+  and makes no draw: no product's own ratio is asked, so the random source is not
+  touched.
+- **One comparison for both sides.** The Pop and the instrument decide "fits" with the
+  same function (`balance_covers` in `engine/agents/product.py`), so the Pop never sizes
+  a request the instrument then rejects for want of balance.
+- **The instrument is unchanged.** It still accepts or rejects a request whole (decision
+  97, decision 106). A request put to the vendor directly that exceeds the cover is
+  rejected with `INSUFFICIENT_BALANCE` and posts nothing.
+- **Decisions 106, 107 and 108** change nothing in code. A clearing whose
+  balance-container row cannot cover the cleared amount still fails that transfer whole
+  and is not retried. A `Withdraw`-rooted intent that arrives at the instrument again is
+  still judged by the `Withdraw` balance rule. No rebalance from own funds was added.
+
+This closes item 4 of **Still open** in the entry of decisions 95–104 (a Pop that could
+never withdraw). Decision 107 rules items 1 and 2 of that list (the short clearing
+transfer, the cent case included), decision 108 item 3, and decision 106 items 5, 7, 8
+and 9 and the `claim_ref` point of item 6. None of them changed behavior.
+
+### Readings where the chapters leave room
+
+1. **A route that cannot complete whatever the gates** (spec 31 `QuoteWithdrawFees`: "the
+   fees that accepting that `Withdraw` would take"). When a synchronous destination of
+   the route does not resolve to a product, or the route cycles, no gate stands in the
+   way and the `Withdraw` still cannot be accepted. The quote is then `0`: the Pop sends
+   its usual request, and the route rejects it with its own reason, as before this pass.
+   No config that loads reaches this: the static route walk rejects such a route.
+2. **A product that takes no `Withdraw`** (an unknown product id, or a class that does
+   not accept the root from a Pop) quotes `0` for the same reason.
+3. **"As if every gate were open"** is read as: no product on the route is asked for its
+   own ratio. That leaves out the vendor gate, the product gates, the per-counterparty
+   gate of ADR-0007 and the balance rule at the instrument. The quote is a price list
+   for a size; whether the size is covered is the Pop's comparison, and the instrument's
+   when the request arrives.
+4. **Float noise in the ledger row.** Ledger rows are kept in float precision (CLAUDE.md,
+   numeric typing contract). After a sized `Withdraw` that uses the whole balance the row
+   can differ from zero by about `1e-12`; it is `0.00` at `amount_scale_dp` on every
+   external channel, and available balance is never below zero.
+
+### Still open
+
+1. **Flooring an amount above about 167,772.16** (`floor_amount` in
+   `engine/agents/product.py`, in place since ADR-0005 Stage 3; not changed here). The
+   floor adds `1e-9` to the amount in units to absorb binary noise. Above `2**24` units
+   that is less than the spacing of floats, so about 4% of exact two-decimal balances
+   are floored one cent low (`1,146,659.66` gives `1,146,659.65`). The Pop and the
+   instrument use the same floor, so the Pop's request is still accepted whole and one
+   more unit is still rejected; the cent stays on the row. It also bounds `Load` and
+   `Spend` at the instrument the same way. The default world is unaffected by this pass
+   (it sends no `Withdraw`).
+2. **The tolerance of the comparison** (`balance_covers`) is `1e-9` in currency, as it
+   was in `covers_withdraw`. At an `amount_scale_dp` of 9 or more that is a whole unit.
+   The loader rejects only a negative scale.
+3. Two items of the entry of decisions 95–104 are ruled by no decision and stay open:
+   the wording of the validation order (item 6, apart from its `claim_ref` point) and
+   the web client Books column (item 10).
+
+### Tests and checks
+
+- `tests/test_withdraw_room_for_fees.py` (new, 35 tests), criterion 37:
+  - **The sized request**, for a percentage fee, a per-withdrawal fee, a fee on a fee, a
+    fee on the synchronous payout leg, and a route that returns to the instrument
+    (addressed as `ctx.instrument` and as `ctx.origin`). A Pop with
+    `withdraws_per_month` 30 and a row of 10,000 requests the amount worked by hand in
+    the file; the instrument accepts it whole; the count is that of a fee-free
+    `Withdraw`; the row and its snapshot entry are not below zero. In a twin world where
+    the Pop is silent, the quote for that amount equals the fees the acceptance posted,
+    the same amount put to the vendor is accepted, and one cent more is rejected with
+    `INSUFFICIENT_BALANCE`.
+  - **Units and floats**: a scale of 0 (7,936 of 10,000) and of 3; sub-dollar rows whose
+    float sums are inexact (`0.90 + 0.23`, `0.29 × 100`, `0.2 + 0.1`); the cover judged
+    on the balance floored to the scale, by the instrument and by the Pop; the balance
+    less open holds.
+  - **A withdrawing share below 1** whose request does not fit is sized with its own
+    count (400 withdrawals at six each leave room for 7,600).
+  - **Unchanged request**: an exact fit, room to spare, and a fee that does not come
+    from the row. A fee of another product on the route takes no room.
+  - **Nothing fits**: no outcome, no root, no posting, for two ticks; one cent more on
+    the row and the Pop asks for that cent.
+  - **The quote**: emits no event and leaves the snapshot, the event sequence, the
+    random state, the ledger rows, the container rows and the executor's own stores
+    unchanged; a world in which quotes are asked between ticks emits the same events as
+    one left alone; sizing a request makes no draw. With the issuer or the rail closed
+    (transact gate, vendor not operational, `DisableTx` for the Pop at the issuer and
+    for the issuer at the rail) the Pop sizes its request as with open gates and the
+    closed gate rejects it. A product that takes no `Withdraw`, and a route that cannot
+    complete, quote `0`.
+  - **The case behind the decision**: a Pop that loads and withdraws its whole balance
+    with a fee from the row is accepted every tick. On the default world with such a
+    fee and `withdraws_per_month` 30 on every link, no `Withdraw` is rejected in ten
+    ticks.
+- `tests/test_money_storage_delivery.py` (46 tests): the five tests that had the Pop send
+  a `Withdraw` above its cover now put that request to the vendor
+  (`HandleTransactFromPop`), between ticks and, for the full set of "nothing is left
+  behind" assertions, at the place of the Pop's Withdraw pass inside a tick. Their
+  covered halves still go through the Pop.
+- **Review.** Four read-only reviews of the change (quote against acceptance, the Pop's
+  search, test mutation, chapter conformance), each finding checked by a second reader.
+  No defect was found in the change. The Pop's amount was compared with an exhaustive
+  scan over every whole unit for scales 0 to 4, all six rounding modes, eight fee shapes
+  and shares below 1, and with direct requests to the vendor in about 27,000 cases:
+  the instrument never rejected the Pop's amount. More than 130 mutants of the changed
+  code were run; every one that is not equivalent or unreachable is now killed by a
+  test.
+- **Regression:** `python -m pytest -q -p no:cacheprovider --ignore=tests/test_tui.py`:
+  3578 passed, 2 skipped. `tests/test_tui.py` is outside this pass by owner instruction.
+- **Default config through 2026-02-01:** funds-share sum `0.24113803024124408` (Alpha
+  `0.1490`, Beta `0.0921`), inside the band `0.22`–`0.28` and the same as before this
+  pass. No operator message and no failed transfer. The default world authors
+  `withdraws_per_month` 0, so it asks for no quote, and its event stream is the same as
+  at the previous commit.
+- The forbidden-string check over the simulation and client sources finds none.
+
+### Agency Boundary Audit (ADR-0003)
+
+| # | Check | Result | Evidence |
+|---|---|---|---|
+| 1 | **Static boundary**: no pipeline module contains intent-generation behavior rules. | Pass | The executor gained a pricing function that returns a fee total. It creates no root, sizes no request and holds no rule about how much a Pop withdraws. The search for the amount is in `engine/agents/pop.py`. |
+| 2 | **Contract**: Pop contract sections remain the sole authority for intent generation. | Pass | Spec 31 §Withdraw pass states the request and its cap. `GenericPop._withdraw_pass` computes both and alone decides whether a `Withdraw` is emitted. The vendor and the pipeline answer a question the Pop asks. |
+| 3 | **Config**: behavior-generation knobs sit under Pop config; pipeline config carries no behavior coefficients. | Pass | No config key was added. The cap is derived from the existing Pop link field `withdraws_per_month` and the fees already authored on the profile. |
+| 4 | **Test**: tests demonstrate Pop-originated intent generation and pipeline non-generation. | Pass | `tests/test_withdraw_room_for_fees.py`: the Pop's own `Withdraw` carries the sized amount; the quote emits no event and changes no state; a world in which quotes are asked between ticks emits the same events as one left alone; the instrument rejects whole a larger request put to the vendor. |
+| 5 | **Regression**: no new event implies pipeline-authored economic intent creation. | Pass | No new event type and no new field. A Pop for which nothing fits emits nothing at all. |
+
+---
+
 ## `world-builder` merged to `main` (handoff 98 and its review fixes)
 
 **Merged:** 2026-12-31, by owner instruction, for live testing. `origin/world-builder` at

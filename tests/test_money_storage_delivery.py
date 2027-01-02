@@ -13,6 +13,10 @@ and 31 are in `tests/test_money_storage.py`; the load-time criteria 24, 25,
   94); an unpaid payment to the rail is retried and nothing is returned
   (decision 95); a `Withdraw` the available balance cannot cover with the
   fees it takes from the same row is rejected whole (decision 97).
+  The Pop leaves room for those fees when it sizes its request (decision
+  105, `tests/test_withdraw_room_for_fees.py`), so the requests above the
+  cover are put to the issuer's vendor here (`_put_withdraw`,
+  `_put_withdraw_in_the_tick`).
 - 32, 34: a clearing posts even when it drives the row below zero, and
   available balance stays at zero (decision 98); snapshot `ledgers[]` is
   one entry per ledger row, with the opening amount (decision 99).
@@ -398,6 +402,56 @@ def _withdraw_outcome(events: list[dict], tick: int) -> dict:
     return outcome
 
 
+def _put_withdraw(eng: SimulationEngine, count: float, amount: float):
+    """Put a `Withdraw` of a count and an amount the test chooses to the
+    issuer's vendor, the way a Pop does (`HandleTransactFromPop`). A Pop
+    sizes its own request to leave room for the fees (ADR-0008 decision
+    105), so a request that exceeds the cover is put here. Returns the
+    decision and the pipeline events the call emitted."""
+    executor = eng.model.pipeline_executor
+    emitted: list[dict] = []
+    emit = executor.emit
+
+    def record(name: str, data: dict) -> None:
+        emitted.append({"event": name, "data": data})
+        emit(name, data)
+
+    executor.emit = record
+    try:
+        result = eng.model.vendors[ISSUER[0]].handle_transact_from_pop(
+            POP, ISSUER[1], "Withdraw", ISSUER, count, count, amount)
+    finally:
+        executor.emit = emit
+    return result, emitted
+
+
+async def _put_withdraw_in_the_tick(eng: SimulationEngine, count: float, amount: float):
+    """Run one tick in which the request is put to the issuer's vendor at the
+    place of the Pop's Withdraw pass, so the settlement pass of the same
+    tick runs after it. Returns the decision and the tick's events."""
+    pop, vendor, decisions = eng.model.pops[POP], eng.model.vendors[ISSUER[0]], []
+    pop._withdraw_pass = lambda: decisions.append(
+        vendor.handle_transact_from_pop(POP, ISSUER[1], "Withdraw", ISSUER, count, count, amount))
+    try:
+        events = await _run_ticks(eng)
+    finally:
+        del pop._withdraw_pass
+    return decisions[0], events
+
+
+def _rejected_whole(eng: SimulationEngine, count: float, amount: float) -> None:
+    """The `Withdraw` put to the vendor is rejected with
+    `INSUFFICIENT_BALANCE` and leaves nothing behind: the one event is the
+    rejected root, and the instrument forwards nothing."""
+    result, emitted = _put_withdraw(eng, count, amount)
+    assert (result.successful_txn_count, result.successful_total_amount) == (0.0, 0.0)
+    assert (result.failed_txn_count, result.failed_total_amount) == (count, amount)
+    assert result.reason_code == "INSUFFICIENT_BALANCE"
+    assert [(e["event"], e["data"]["intent_id"], e["data"]["status"], e["data"]["reason_code"])
+            for e in emitted] == [("transaction_intent_event", "Withdraw", "rejected",
+                                   "INSUFFICIENT_BALANCE")]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("rate,accepted", [(0.25, True), (0.26, False)])
 async def test_a_withdraw_must_cover_its_amount_and_the_fee_taken_from_the_same_row(tmp_path, rate, accepted):
@@ -405,59 +459,69 @@ async def test_a_withdraw_must_cover_its_amount_and_the_fee_taken_from_the_same_
     balance of 10,000, with a fee the issuer takes from the holder's
     `customer_funds` row: a fee of 2,000 is covered exactly and the
     `Withdraw` is accepted in full; a fee of 2,080 is not, and the
-    `Withdraw` is rejected with `INSUFFICIENT_BALANCE`. The amount is not
-    reduced to leave room for the fee, and a rejected `Withdraw` posts
-    nothing, accrues nothing and moves no money."""
+    `Withdraw` is rejected with `INSUFFICIENT_BALANCE`. The instrument does
+    not reduce the amount to leave room for the fee, and a rejected
+    `Withdraw` posts nothing, accrues nothing and moves no money.
+
+    The Pop leaves that room itself when it sizes the request (decision
+    105), so the request that exceeds the cover is put to the vendor
+    directly."""
     data = _one_pop(opening_balance=10000.0, loads_per_month=0)
-    _link(data)["withdraws_per_month"] = 24                 # 80% of the available balance a tick
+    # Covered: the Pop asks for 80% of the available balance. Not covered:
+    # the Pop sends nothing, and 8,000 is put to the vendor.
+    _link(data)["withdraws_per_month"] = 24 if accepted else 0
     _own_funds(data, 0.0, 0.0)
     _withdraw_fee_from_customer_funds(data, rate)
     eng = _engine_for(_write(tmp_path, data))
     issuer = _issuer(eng)
     events = await _run_ticks(eng)
-    outcome = _withdraw_outcome(events, 1)
-    assert _amount(outcome["successful_total_amount"]) + _amount(outcome["failed_total_amount"]) == 8000.0
     if accepted:
+        outcome = _withdraw_outcome(events, 1)
         assert (outcome["status"], _amount(outcome["successful_total_amount"])) == ("success", 8000.0)
+        assert _amount(outcome["failed_total_amount"]) == 0.0
         assert _posted(events, 1, "Withdraw") == 8000.0 and _posted(events, 1, WITHDRAW_FEE) == 2000.0
         assert _ledger(eng) == 0.0 == issuer.available_balance(POP)
         assert _store(eng).balance(POP, POP_CASH) == 8000.0
         return
-    assert (outcome["status"], outcome["reason_code"]) == ("failure", "INSUFFICIENT_BALANCE")
-    assert _amount(outcome["successful_total_amount"]) == 0.0
-    assert _postings(events, 1) == []
-    assert _events(events, "fee_accrual_event", tick=1, fee_id=WITHDRAW_FEE) == []
-    assert not [e for e in _events(events, "fee_accrual_event", tick=1) if e.get("trigger_id") == "Withdraw"]
-    assert _events(events, "settlement_demand_event", tick=1) == []
-    assert not [i for i in _events(events, "invoice_transaction_event", tick=1)
+    assert _outcomes(events, "Withdraw") == []
+    # Tick 2: the request is put where the Pop's Withdraw pass runs, so the
+    # settlement pass of the same tick sees whatever it left. It left nothing.
+    decision, events = await _put_withdraw_in_the_tick(eng, 400.0, 8000.0)
+    assert (decision.successful_total_amount, decision.failed_total_amount, decision.reason_code) == (
+        0.0, 8000.0, "INSUFFICIENT_BALANCE")
+    assert _postings(events, 2) == []
+    assert _events(events, "fee_accrual_event", tick=2, fee_id=WITHDRAW_FEE) == []
+    assert not [e for e in _events(events, "fee_accrual_event", tick=2) if e.get("trigger_id") == "Withdraw"]
+    assert _events(events, "settlement_demand_event", tick=2) == []
+    assert not [i for i in _events(events, "invoice_transaction_event", tick=2)
                 if i.get("settlement_demand_id") or i.get("fee_id") == WITHDRAW_FEE]
-    assert _legs(events, tick=1) == []
-    assert _ledger(eng) == 10000.0 == _row(eng) == issuer.available_balance(POP)
-    assert _ledger(eng, LEDGER_SETTLEMENT, None) == 0.0 == _ledger(eng, LEDGER_FEE_INCOME, None)
-    assert _store(eng).balance(POP, POP_CASH) == 0.0
+    assert _legs(events, tick=2) == []
     assert eng.build_snapshot()["obligations"] == []
-    # It is a rejection before acceptance, every tick, not a reduced amount.
-    events = await _run_ticks(eng)
-    assert _withdraw_outcome(events, 2)["reason_code"] == "INSUFFICIENT_BALANCE"
-    assert _ledger(eng) == 10000.0
+    for _ in range(2):      # a rejection before acceptance, each time, not a reduced amount
+        _rejected_whole(eng, 400.0, 8000.0)
+        assert _ledger(eng) == 10000.0 == _row(eng) == issuer.available_balance(POP)
+        assert _ledger(eng, LEDGER_SETTLEMENT, None) == 0.0 == _ledger(eng, LEDGER_FEE_INCOME, None)
+        assert _store(eng).balance(POP, POP_CASH) == 0.0
 
 
 @pytest.mark.asyncio
 async def test_a_withdraw_covers_a_fee_charged_per_withdrawal(tmp_path):
     """Decision 97 with a fee priced per transaction: the cover is worked out
-    from the count of the `Withdraw` as well as its amount."""
+    from the count of the `Withdraw` as well as its amount. The requests are
+    put to the vendor, with a count the test chooses."""
     data = _one_pop(opening_balance=10000.0, loads_per_month=0)
-    _link(data)["withdraws_per_month"] = 24
     _own_funds(data, 0.0, 0.0)
     _cardholder_fee(data, WITHDRAW_FEE, "Withdraw", LEDGER_CUSTOMER,
                     count_cost={"amount": 6.0, "currency": "USD"})
     eng = _engine_for(_write(tmp_path, data))
-    events = await _run_ticks(eng)
-    outcome = _withdraw_outcome(events, 1)
-    assert outcome["failed_txn_count"] * 6.0 > 2000.0, "six per withdrawal is more than the 2,000 left"
-    assert _amount(outcome["failed_total_amount"]) == 8000.0
-    assert (outcome["status"], outcome["reason_code"]) == ("failure", "INSUFFICIENT_BALANCE")
-    assert _postings(events, 1) == [] and _ledger(eng) == 10000.0
+    await _run_ticks(eng)
+    # 8,000 in 334 withdrawals costs 2,004 from a row with 2,000 left.
+    _rejected_whole(eng, 334.0, 8000.0)
+    assert _ledger(eng) == 10000.0
+    # In 333 withdrawals it costs 1,998 and is covered.
+    result, emitted = _put_withdraw(eng, 333.0, 8000.0)
+    assert (result.successful_total_amount, result.reason_code) == (8000.0, "OK")
+    assert _posted(emitted, 1, WITHDRAW_FEE) == 1998.0 and _ledger(eng) == 2.0
 
 
 @pytest.mark.asyncio
@@ -543,7 +607,9 @@ async def test_a_withdraw_covers_every_fee_its_acceptance_takes_from_the_row(tmp
 
     def world(short: bool) -> dict:
         data = _one_pop(opening_balance=10000.0, loads_per_month=0)
-        _link(data)["withdraws_per_month"] = 24             # asks for 8,000
+        # Covered: the Pop asks for 8,000. Short: the Pop sends nothing and
+        # 8,000 is put to the vendor (the Pop would leave room, decision 105).
+        _link(data)["withdraws_per_month"] = 0 if short else 24
         _own_funds(data, 0.0, 0.0)
         if shape == "on_the_outgoing_leg":
             _cardholder_fee(data, WITHDRAW_FEE, leg_id, LEDGER_CUSTOMER,
@@ -564,12 +630,9 @@ async def test_a_withdraw_covers_every_fee_its_acceptance_takes_from_the_row(tmp
     assert _ledger(eng) == 0.0
 
     eng = _engine_for(_write(tmp_path, world(short=True), "short.yaml"))
-    events = await _run_ticks(eng)
-    outcome = _withdraw_outcome(events, 1)
-    assert (outcome["status"], outcome["reason_code"]) == ("failure", "INSUFFICIENT_BALANCE")
-    assert _postings(events, 1) == [] and _ledger(eng) == 10000.0
-    assert _events(events, "transaction_intent_event", tick=1, intent_id=leg_id) == [], \
-        "the instrument forwards nothing for a Withdraw it rejects"
+    await _run_ticks(eng)
+    _rejected_whole(eng, 400.0, 8000.0)      # the instrument forwards nothing for it
+    assert _ledger(eng) == 10000.0
 
 
 @pytest.mark.asyncio
@@ -604,7 +667,8 @@ async def test_a_withdraw_whose_route_returns_to_the_instrument_is_covered_once(
     covered exactly; 15% and 11% is rejected, and the row never goes below
     zero on an accepted `Withdraw`."""
     data = _one_pop(opening_balance=10000.0, loads_per_month=0)
-    _link(data)["withdraws_per_month"] = 24
+    # Not covered: the Pop sends nothing and 8,000 is put to the vendor.
+    _link(data)["withdraws_per_month"] = 24 if accepted else 0
     _own_funds(data, 0.0, 0.0)
     leg = dict(_withdraw_intent(data)["destinations"][0])
     payout_id = leg["outgoing_intent_id"]
@@ -618,16 +682,15 @@ async def test_a_withdraw_whose_route_returns_to_the_instrument_is_covered_once(
                     amount_percentage=second_fee)
     eng = _engine_for(_write(tmp_path, data))
     events = await _run_ticks(eng)
-    outcome = _withdraw_outcome(events, 1)
     if accepted:
+        outcome = _withdraw_outcome(events, 1)
         assert (outcome["status"], _amount(outcome["successful_total_amount"])) == ("success", 8000.0)
         assert _posted(events, 1, WITHDRAW_FEE) == 1200.0
         assert _posted(events, 1, "fee_withdraw_confirmation") == 800.0
         assert _ledger(eng) == 0.0
         return
-    assert (outcome["status"], outcome["reason_code"]) == ("failure", "INSUFFICIENT_BALANCE")
-    assert _postings(events, 1) == [] and _ledger(eng) == 10000.0
-    assert _events(events, "transaction_intent_event", tick=1, intent_id="Withdraw-Confirm") == []
+    _rejected_whole(eng, 400.0, 8000.0)      # no payout and no confirmation is forwarded
+    assert _ledger(eng) == 10000.0
 
 
 @pytest.mark.asyncio
