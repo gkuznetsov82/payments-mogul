@@ -392,13 +392,13 @@ The "server offline" state must not be terminal for the client session. The oper
 
 - Each `state_snapshot` product entry carries `bound_products` (`array`). Each element is `{ "role": <role name>, "product_id": <product id> }` for a `pipeline_role_bindings` entry that names a product. A role that names only an agent is omitted. A context reference is omitted. The array is ordered by `role` ascending. It is empty when the product binds no product.
 - `bound_products` is observability. It does not change routing, settlement or any other simulation outcome. The TUI ignores it.
-- Stocks the Money layer shows, from the latest snapshot:
+- Stocks the Transfers layer shows, from the latest snapshot. Handoff `95` called this layer Money. The fields do not change:
   - a Pop: `cash_in_hand`, `bank_claim`, and each `product_links[]` `instrument_balance` and `held_amount`,
   - a product: each `containers[]` row of that `product_id`, `current_balance`, and `held_amount` when the product carries it,
   - `MAL`: `mal.container_balance`,
   - a vendor: no stock of its own. Its products carry the stocks.
-- A money flow uses `value_transfer_event` of the committed `tick_id`: `amount`, `status`, `source_product_id`, `destination_product_id`, `source_holder_id`, `destination_holder_id`.
-- A settlement flow uses `settlement_resolution_event` of that tick: `final_status`, `settled_amount`, `payer_product_id`, `beneficiary_product_id`, `debtor_agent_id`, `creditor_agent_id`.
+- A Transfers flow uses `value_transfer_event` of the committed `tick_id`: `amount`, `status`, `source_product_id`, `destination_product_id`, `source_holder_id`, `destination_holder_id`.
+- A Payments flow uses `settlement_resolution_event` of that tick: `final_status`, `settled_amount`, `payer_product_id`, `beneficiary_product_id`, `debtor_agent_id`, `creditor_agent_id`. Handoff `95` called this layer Settlement. The fields do not change.
 - A population absorption uses `action_outcome` of that tick with `intent_kind` `Absorb`: `pop_id` and `successful_total_amount`.
 - A message edge uses `transaction_intent_event` of that tick: `status`, `product_id`, `destination_product_id`, `intent_id`, `amount`. An intent is drawn when `status` is not `rejected`.
 

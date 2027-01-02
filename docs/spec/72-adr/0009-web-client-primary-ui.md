@@ -68,4 +68,5 @@ The no-branching rule in `CLAUDE.md` is lifted only for web-client implementatio
 | 3 | Slim the TUI after `93` | Architect, then Claude | Unblocked. Handoff not written. |
 | 4 | Web filters, closed obligations, merged World / Agents, in-app links | Architect, then Claude | Delivered on `web-client` 2026-12-29 (`e88236f`, `b91f2de`). Not merged. Review accepted. |
 | 5 | Neighborhood flow diagram with an adjustable hop count | Architect, then Claude | Delivered on `web-client` 2026-12-30 (`65819ce`, `4a1f1a9`, `b5b6473`). Not merged. Review accepted. |
-| 6 | Web gate labels and container kinds | Architect, then Claude | Delivered on `web-client` 2026-12-30 (`d9589ad`, `4387b28`). Not merged. Review accepted. |
+| 6 | Web gate labels and container kinds | Architect, then Claude | Delivered on `web-client` 2026-12-30 (`d9589ad`, `4387b28`). Merged to `main` 2026-12-30. Review accepted. |
+| 7 | Flows focus, canvas, layout, layer names, motion and Open in Flows | Architect, then Claude | Handoff `103` ready 2027-01-01. Not delivered. |

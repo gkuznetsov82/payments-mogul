@@ -76,9 +76,10 @@ Specs in this folder define *what* to build; implementation should match these d
 | `91-non-payment-consequences-handoff.md` | Non-payment consequences handoff (ADR-0007; delivered) |
 | `92-money-storage-handoff.md` | Money storage handoff (ADR-0008; delivered) |
 | `93-web-client-handoff.md` | Web client TUI-parity handoff (ADR-0009; delivered and merged) |
-| `94-web-client-filters-handoff.md` | Web client filters, World layout and in-app links handoff (ADR-0009; delivered on `web-client`, not merged) |
-| `95-neighborhood-flows-handoff.md` | Neighborhood flow diagram handoff (ADR-0011; delivered on `web-client`, not merged) |
-| `96-web-gates-and-container-kinds-handoff.md` | Web gate labels and container kinds handoff (ADR-0009; delivered on `web-client`, not merged) |
+| `94-web-client-filters-handoff.md` | Web client filters, World layout and in-app links handoff (ADR-0009; delivered and merged) |
+| `95-neighborhood-flows-handoff.md` | Neighborhood flow diagram handoff (ADR-0011; delivered and merged) |
+| `96-web-gates-and-container-kinds-handoff.md` | Web gate labels and container kinds handoff (ADR-0009; delivered and merged) |
+| `103-flows-navigation-handoff.md` | Flows focus, canvas, layout, layer names, motion and Open in Flows (ADR-0011; ready) |
 | `97-world-builder-editor.md` | World Builder editor, kits, and design assistant (ADR-0012; ready on `world-builder`) |
 | `98-world-builder-editor-handoff.md` | World Builder editor handoff (review fixes ready) |
 | `99-world-builder-fee-documents.md` | Local fee-document parsers and templates (ADR-0012; ready on `world-builder`) |
