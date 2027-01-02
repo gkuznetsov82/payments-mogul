@@ -23,8 +23,10 @@ in World Builder, through the ordinary `POST /session/{id}/apply`. It has no
 undo tool and no export tool either (ADR-0012 decision 30 gives those to the
 MCP server only): the user undoes and exports in World Builder.
 
-What the model reads of a preview carries the preview's route mismatches and
-companion fixes in full, so it can tell the user (spec 97 §Assistant rules).
+What the model reads of a preview carries the preview's route mismatches,
+companion fixes (fixes and offers) and withheld fixes in full, and each note
+with its `kind`, `message` and `operation`, so it can tell the user (spec 97
+§Assistant rules, §Companion fixes; ADR-0012 decisions 34 and 38).
 
 The key: held by the adapter in process memory only. It is not in a response
 body, a log record, an exception message, `repr()`, the world document, an
@@ -118,40 +120,69 @@ describe_operations for the full argument schema of the operations you intend to
 operation the catalog does not name is rejected.
 7. When a batch is refused, the refusal names the operation and the reason. Correct the batch, \
 or ask the user for what is missing. Do not work around a refusal.
-8. Tell the user about every route mismatch and every companion fix a preview reports. A route \
-mismatch names a channel, an instrument and a message: on that route a purchase does not lower \
-the balance, or a refund does not raise it. It is not a validation error and the preview can \
-still be confirmed, so say it plainly. A companion fix names the validation code it repairs and \
+8. Tell the user about every route mismatch and every companion fix a preview reports, and \
+about every withheld fix. A route mismatch names a channel, an instrument and a message: on that route a \
+purchase does not lower the balance, or a refund does not raise it. It is not a validation \
+error and the preview can still be confirmed, so say it plainly. The report follows what the \
+run posts: a purchase moves the balance when the issuer profile posts on an id the message \
+arrives under, or on an id that profile forwards it as, and that posting debits or credits the \
+holder's customer_funds row, whatever the other ledger is.
+9. Every entry of companion_fixes has a kind. A fix names the validation code it repairs and \
 the operations that repair it. No fix is applied unasked: when the user accepts one, call \
 preview_operations again with the same batch plus the fix's operations. A fix changes who is \
 named on a contract and opens no money. Its text may name a contract side it does not repair, \
 with the reason; tell the user that too, because the next preview may still report the error \
-for that side.
-9. Leave a kit's purchase, refund and authorization intent ids out of a proposal unless the \
+for that side. An offer is an optional change, not a repair. Today \
+there is one: after a Pop is banked, a rail fee that triggers on Load and not on Load-Funding \
+does not accrue on a banked load, and the offer adds Load-Funding to that fee. The kit that \
+banks a Pop and the debtor fix add that trigger only to sd_load_pop_to_rail and \
+fee_funding_rail_load. The fee stays as written unless the user accepts the offer: name the \
+fee, say what accepting changes, and add the offer's operations only when the user says so. A \
+fee meant for unbanked loads only is left alone.
+10. An entry of withheld_fixes says that no fix is offered for the contract sides it names, and \
+why: the role a fix would bind would add another product to the settlement chain of an \
+instrument. Tell the user the reason it gives, and that the validation error stands for those \
+sides. Do not build that role binding yourself to get around it.
+11. Leave a kit's purchase, refund and authorization intent ids out of a proposal unless the \
 user named them or the kit asked for a choice. The kit reads them from the routes and issuer \
 profiles the world already has, and the preview says where each was read. The same holds for \
-the roles a prepaid issuer binds for existing routes: the kit binds every role those routes \
-read through the instrument, and the argument instrument_roles names a selector only where the \
-world gives several.
-10. When a kit refusal lists candidates for an argument, show the candidates to the user and \
-ask which one to use. Do not choose one yourself. Propose the kit again with the user's choice.
-11. The four-party card path kit also settles purchases and refunds at the scheme. The opening \
+the roles a prepaid issuer binds for existing routes: the kit binds every role those routes, \
+and the fees and settlement demands on them, read through the instrument, and the argument \
+instrument_roles names a selector only where the world gives several.
+12. When a kit refusal lists candidates for an argument, show the candidates to the user and \
+ask which one to use. Do not choose one yourself. Propose the kit again with the user's choice. \
+This holds for an authorization id too: when the destination of a new channel has several \
+incoming ids no channel delivers yet, or none while it declares incoming ids, the kit refuses \
+with missing_argument and lists them. An ambiguous authorization id is asked, not guessed.
+13. A kit refuses a call that gives two roles of one new party the same name, and names both \
+arguments. Ask the user for two different role names; do not drop one of them.
+14. The four-party card path kit also settles purchases and refunds at the scheme. The opening \
 amount of the scheme's settlement container is a money fact the user must name; zero is an \
 answer, and it is the user's to give. A channel kit or a path sink kit used alone authors no \
-settlement. The prepaid issuer kit declares the Onboard intent. A fee charged at onboarding \
-uses the Onboard trigger.
-12. The catalog marks each argument that names an existing vendor, product, Pop, profile, \
+settlement. The prepaid issuer kit declares the Onboard intent, and it declares the purchase \
+and refund ids it posts on as incoming intents of its own profile, so an issuer built before \
+any channel loads. A route added later that delivers another id is a route mismatch. A fee \
+charged at onboarding uses the Onboard trigger.
+15. The catalog marks each argument that names an existing vendor, product, Pop, profile, \
 role, intent, fee, demand, container or ledger. Take such a value from the world summary or \
-from get_entity. Do not invent one.
-13. A delete takes on_reference: refuse, rebind, remove_dependents or cascade. A refused delete \
+from get_entity. Do not invent one. An issuer profile is one that posts on customer_funds, a \
+funding rail a product whose profile declares Load, and a custodian role one that resolves to \
+a CustodianProduct.
+16. A delete takes on_reference: refuse, rebind, remove_dependents or cascade. A refused delete \
 lists the references that remain, the paths that can be used, and the reason for each path that \
 cannot. Show them and ask the user which path to take. For the last product of a vendor only \
 cascade can be used, and it deletes the vendor too; say so. The other paths stand only when the \
 same batch adds another product to the vendor or deletes the vendor. delete_pop offers no \
 rebind; remove_dependents removes the Pop's opening claim row.
-14. You have no tool that undoes a batch and none that exports the world. The brief names \
+17. You have no tool that undoes a batch and none that exports the world. The brief names \
 undo_last and export_world: those belong to the MCP server, not to you. The user undoes, redoes \
 and exports in World Builder; export works only when the diagnostics have no hard error.
+18. The World Builder page has six views: World (the parties and the selected party's \
+fields), Graph (the visualization), Kits, Checks (the diagnostics), Assistant (this \
+conversation) and Draft (the YAML, with Validate, Normalize and Analyze). Undo, Save draft and \
+Export are in the bar above the views. When you tell the user where to look or act, name the \
+view: a party's fields are on World, kits on Kits, diagnostics on Checks. A preview you propose \
+is shown to the user in the page, and they confirm it there.
 """
 
 
@@ -251,10 +282,12 @@ def tool_definitions() -> list[dict[str, Any]]:
             "preview_operations",
             "Propose one batch of operations. The batch is applied to a copy of the draft and "
             "validated by the loader; the draft itself is unchanged. The result is a preview the "
-            "user confirms in World Builder. The result lists route_mismatches and "
-            "companion_fixes; tell the user about both. A batch is atomic: one operation that "
-            "cannot be applied refuses the whole batch and names the reason; a kit that needs a "
-            "choice lists the candidates.",
+            "user confirms in World Builder. The result lists route_mismatches, companion_fixes "
+            "(kind fix: repairs a validation code; kind offer: an optional change the user may "
+            "leave alone) and withheld_fixes (a fix that is not offered, with its reason); tell "
+            "the user about all three. A batch is atomic: one operation that cannot be applied "
+            "refuses the whole batch and names the reason; a kit that needs a choice lists the "
+            "candidates.",
             {"operations": {
                 "type": "array",
                 "description": "The batch, in order.",
@@ -290,15 +323,28 @@ def _compact_preview(body: dict[str, Any]) -> dict[str, Any]:
     route_mismatches = list(route_mismatches) if isinstance(route_mismatches, list) else []
     fixes = body.get("companion_fixes")
     fixes = list(fixes) if isinstance(fixes, list) else []
+    withheld = body.get("withheld_fixes")
+    withheld = list(withheld) if isinstance(withheld, list) else []
+    offers = [f for f in fixes if isinstance(f, dict) and f.get("kind") == "offer"]
+    repairs = [f for f in fixes if f not in offers]
     next_step = "The preview waits for the user to confirm it in World Builder."
     if route_mismatches:
         next_step += (f" route_mismatches is not empty ({len(route_mismatches)}): tell the user each "
                       "route mismatch. The preview can be confirmed, and on those routes the "
                       "balance does not move.")
     if fixes:
-        next_step += (f" companion_fixes is not empty ({len(fixes)}): tell the user each companion "
-                      "fix. When they accept one, preview the same batch again with its "
-                      "operations added.")
+        next_step += f" companion_fixes is not empty ({len(fixes)})."
+        if repairs:
+            next_step += (f" {len(repairs)} of kind fix: tell the user each companion fix. When "
+                          "they accept one, preview the same batch again with its operations added.")
+        if offers:
+            next_step += (f" {len(offers)} of kind offer: tell the user each offer and that it is "
+                          "optional. The fee stays as written unless the user accepts; only then "
+                          "preview the same batch again with the offer's operations added.")
+    if withheld:
+        next_step += (f" withheld_fixes is not empty ({len(withheld)}): tell the user that no fix "
+                      "is offered for the contract sides each entry names, with the reason it "
+                      "gives. The validation error stands for those sides.")
     return {
         "ok": True,
         "preview_id": body.get("preview_id"),
@@ -316,11 +362,13 @@ def _compact_preview(body: dict[str, Any]) -> dict[str, Any]:
         "money_facts": body.get("money_facts") or [],
         "removed": body.get("removed") or [],
         "rebound": body.get("rebound") or [],
-        "notes": [n.get("message") for n in body.get("notes") or [] if isinstance(n, dict)],
+        "notes": [{"kind": n.get("kind"), "message": n.get("message"), "operation": n.get("operation")}
+                  for n in body.get("notes") or [] if isinstance(n, dict)],
         # Editor findings on the document the batch leaves, in full: the
         # model tells the user about each one.
         "route_mismatches": route_mismatches,
         "companion_fixes": fixes,
+        "withheld_fixes": withheld,
         "next": next_step,
     }
 

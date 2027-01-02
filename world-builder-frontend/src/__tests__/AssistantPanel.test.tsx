@@ -21,6 +21,7 @@ import type {
 import payloads from "./fixtures/assistantPayloads.json";
 import { captured, fakeService, respond, type Captured, type RecordedCall } from "./editorHarness";
 import { findings } from "./previewFindingsHarness";
+import { menuControl, openView } from "./viewHarness";
 
 /** A key no fixture, source file or other test contains. */
 const FAKE_KEY = "sk-test-KEY-9f3a7c1e5b2d-must-not-be-kept";
@@ -1046,13 +1047,16 @@ describe("in the page (App.tsx slot)", () => {
     const user = userEvent.setup();
     render(<App />);
     await waitFor(() =>
-      expect((screen.getByTestId("select-template") as HTMLSelectElement).options.length).toBe(
+      expect((menuControl("select-template") as HTMLSelectElement).options.length).toBe(
         captured.templates().body.templates.length + 1,
       ),
     );
-    await user.click(screen.getByTestId("btn-new-world"));
+    await user.click(menuControl("btn-new-world"));
     await screen.findByTestId("session-status");
     const sessionId = captured.openBlank().body.session_id;
+    // The panel is on the Assistant view.
+    expect(screen.queryByTestId("assistant-panel")).toBeNull();
+    openView("assistant");
     const slot = within(await screen.findByTestId("slot-assistant"));
     await slot.findByTestId("assistant-form");
 
@@ -1088,5 +1092,267 @@ describe("in the page (App.tsx slot)", () => {
       `POST /session/${sessionId}/assistant/connect`,
     ]);
     expect(browserStateDump()).not.toContain(FAKE_KEY);
+  });
+});
+
+describe("what the preview of a proposal holds, named apart (ADR-0012 decisions 34 and 38)", () => {
+  it("counts optional changes and fixes that are not offered apart from the fixes", async () => {
+    const answer = findings.assistantKiosk();
+    const preview = answer.body.preview!;
+    const fix = { ...preview.companion_fixes[0], kind: "fix" as const };
+    // An optional change repairs no code; a withheld fix is no entry of the list.
+    const offer = {
+      fix_id: "load_funding_trigger:rail_profile/fee_rail_extra",
+      kind: "offer" as const,
+      code: null,
+      text: "fee_rail_extra does not accrue on a banked load until Load-Funding is added.",
+      operations: [{ op: "update_fee", args: {} }],
+    };
+    preview.companion_fixes = [fix, offer] as typeof preview.companion_fixes;
+    (preview as unknown as { withheld_fixes: unknown[] }).withheld_fixes = [
+      {
+        code: "E_INVOICE_PARTY_PRODUCT_MISSING",
+        reason: "would_add_product_to_settlement_chain",
+        text: "No fix is offered for this side.",
+      },
+    ];
+    assistantService({ connected: [SESSION], message: () => answer });
+    const { user, onProposal } = renderPanel({ assistant: { connected: true } });
+    await screen.findByTestId("assistant-status");
+    await sendMessage(user, answer.request!.text);
+    await waitFor(() => expect(onProposal).toHaveBeenCalledTimes(1));
+    const hint = within(screen.getByTestId("assistant-proposal")).getByTestId(
+      "assistant-proposal-findings",
+    );
+    expect(hint).toHaveAttribute("data-route-mismatches", "1");
+    expect(hint).toHaveAttribute("data-companion-fixes", "1");
+    expect(hint).toHaveAttribute("data-optional-changes", "1");
+    expect(hint).toHaveAttribute("data-withheld-fixes", "1");
+    expect(hint.textContent).toBe(
+      "1 route warning, 1 companion fix, 1 optional change, 1 fix not offered: Review shows them in the preview.",
+    );
+  });
+
+  it("a preview that holds only an optional change names it, and no fix", async () => {
+    const answer = findings.assistantUnbank();
+    const preview = answer.body.preview!;
+    preview.route_mismatches = [];
+    preview.companion_fixes = [
+      { fix_id: "offer:1", kind: "offer", code: null, text: "optional", operations: [] },
+    ] as unknown as typeof preview.companion_fixes;
+    assistantService({ connected: [SESSION], message: () => answer });
+    const { user, onProposal } = renderPanel({ assistant: { connected: true } });
+    await screen.findByTestId("assistant-status");
+    await sendMessage(user, "unbank");
+    await waitFor(() => expect(onProposal).toHaveBeenCalledTimes(1));
+    const hint = screen.getByTestId("assistant-proposal-findings");
+    expect(hint).toHaveAttribute("data-companion-fixes", "0");
+    expect(hint.textContent).toBe("1 optional change: Review shows it in the preview.");
+  });
+});
+
+describe("drawn into a view of the page (chapter 104: only the open view is in the document)", () => {
+  /** The panel as App.tsx holds it: always in the tree, drawn into the
+   *  element of the Assistant view while that view is open. */
+  function renderMounted() {
+    const onProposal = vi.fn<(preview: PreviewBody) => void>();
+    const onChanged = vi.fn<() => void>();
+    const user = userEvent.setup();
+    const slot = document.createElement("div");
+    slot.setAttribute("data-testid", "assistant-view-slot");
+    document.body.appendChild(slot);
+    const panel = (mount: HTMLElement | null) => (
+      <AssistantPanel
+        sessionId={SESSION}
+        assistant={{ connected: true }}
+        onProposal={onProposal}
+        onChanged={onChanged}
+        mount={mount}
+      />
+    );
+    const view = render(panel(slot));
+    return {
+      user,
+      slot,
+      onProposal,
+      onChanged,
+      /** The author opens another view: the Assistant view is taken off the page. */
+      hide: () => view.rerender(panel(null)),
+      show: () => view.rerender(panel(slot)),
+      cleanup: () => slot.remove(),
+    };
+  }
+
+  it("draws itself into the element it is given, and nothing while it has none", async () => {
+    const service = assistantService({ connected: [SESSION] });
+    const page = renderMounted();
+    try {
+      await screen.findByTestId("assistant-status");
+      expect(page.slot.contains(screen.getByTestId("assistant-panel"))).toBe(true);
+      page.hide();
+      expect(screen.queryByTestId("assistant-panel")).toBeNull();
+      expect(page.slot.childElementCount).toBe(0);
+      page.show();
+      expect(page.slot.contains(screen.getByTestId("assistant-panel"))).toBe(true);
+      // One panel all along: the status was read once.
+      expect(service.callsTo("GET", "/assistant")).toHaveLength(1);
+    } finally {
+      page.cleanup();
+    }
+  });
+
+  it("keeps the conversation while it is off the page", async () => {
+    assistantService({ connected: [SESSION] });
+    const page = renderMounted();
+    try {
+      await screen.findByTestId("assistant-status");
+      await sendMessage(page.user, "What does a custodian do?");
+      await waitFor(() => expect(roles()).toEqual(["user", "assistant"]));
+      const reply = screen.getAllByTestId("assistant-message")[1].textContent;
+      page.hide();
+      expect(screen.queryByTestId("assistant-message")).toBeNull();
+      page.show();
+      expect(roles()).toEqual(["user", "assistant"]);
+      expect(screen.getAllByTestId("assistant-message")[1].textContent).toBe(reply);
+    } finally {
+      page.cleanup();
+    }
+  });
+
+  it("an answer that arrives while it is off the page is not lost: the proposal is handed on, and listed when the view is back", async () => {
+    const answer = messageWithPreview();
+    const held = deferred<Captured>();
+    assistantService({ connected: [SESSION], message: () => held.promise });
+    const page = renderMounted();
+    try {
+      await screen.findByTestId("assistant-status");
+      await sendMessage(page.user, "Set the price of the fee to 0.25");
+      await screen.findByTestId("assistant-busy");
+      // The author looks at another view while the model works: the panel
+      // is off the page.
+      page.hide();
+      expect(screen.queryByTestId("assistant-panel")).toBeNull();
+      expect(screen.queryByTestId("assistant-busy")).toBeNull();
+      held.resolve(answer);
+      await waitFor(() => expect(page.onProposal).toHaveBeenCalledTimes(1));
+      expect(page.onProposal).toHaveBeenCalledWith(messageWithPreview().body.preview);
+      expect(page.onChanged).toHaveBeenCalledTimes(1);
+      page.show();
+      expect(roles()).toEqual(["user", "assistant"]);
+      expect(screen.getByTestId("assistant-proposal")).toHaveAttribute(
+        "data-preview-id",
+        answer.body.proposals[0].preview_id,
+      );
+      expect(screen.queryByTestId("assistant-busy")).toBeNull();
+    } finally {
+      page.cleanup();
+    }
+  });
+
+  it("a key typed and not sent is gone with the view, and so is the mark that one was typed", async () => {
+    assistantService();
+    const onProposal = vi.fn();
+    const onChanged = vi.fn();
+    const user = userEvent.setup();
+    const slot = document.createElement("div");
+    document.body.appendChild(slot);
+    const panel = (mount: HTMLElement | null) => (
+      <AssistantPanel
+        sessionId={SESSION}
+        assistant={{ connected: false }}
+        onProposal={onProposal}
+        onChanged={onChanged}
+        mount={mount}
+      />
+    );
+    const view = render(panel(slot));
+    try {
+      await fillForm(user);
+      expect(screen.getByTestId("assistant-connect")).toBeEnabled();
+      view.rerender(panel(null));
+      expect(document.documentElement.outerHTML).not.toContain(FAKE_KEY);
+      view.rerender(panel(slot));
+      // The base URL and the model are kept; the key is typed again.
+      expect(screen.getByTestId("assistant-base-url")).toHaveValue(BASE_URL);
+      expect(screen.getByTestId("assistant-model")).toHaveValue(MODEL);
+      expect((screen.getByTestId("assistant-api-key") as HTMLInputElement).value).toBe("");
+      expect(screen.getByTestId("assistant-connect")).toBeDisabled();
+      expect(browserStateDump()).not.toContain(FAKE_KEY);
+    } finally {
+      slot.remove();
+    }
+  });
+
+  it("left without a mount it is drawn where it stands, as before", async () => {
+    assistantService({ connected: [SESSION] });
+    const { container } = render(
+      <AssistantPanel
+        sessionId={SESSION}
+        assistant={{ connected: true }}
+        onProposal={vi.fn()}
+        onChanged={vi.fn()}
+      />,
+    );
+    await screen.findByTestId("assistant-status");
+    expect(container.contains(screen.getByTestId("assistant-panel"))).toBe(true);
+  });
+});
+
+describe("in the page: the conversation outlasts a look at another view", () => {
+  it("the proposals of an answer are still listed after World and Graph were opened", async () => {
+    const previewBody = messageWithPreview().body.preview!;
+    const sessionId = captured.openBlank().body.session_id;
+    let connected = true;
+    const status = (): Captured => ({
+      status: 200,
+      body: {
+        ...fx<AssistantStatus>(connected ? "status_connected" : "status_disconnected").body,
+        session_id: sessionId,
+        message_count: 0,
+      },
+    });
+    fakeService({
+      extra: (call) => {
+        const m = /^\/session\/[^/]+\/assistant(\/[a-z]+)?$/.exec(call.path);
+        if (!m) return undefined;
+        switch (`${call.method} ${m[1] ?? ""}`) {
+          case "GET ":
+            return status();
+          case "POST /message":
+            return messageWithPreview();
+          case "POST /disconnect":
+            connected = false;
+            return status();
+          default:
+            return undefined;
+        }
+      },
+    });
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(menuControl("btn-new-world"));
+    await screen.findByTestId("session-status");
+    openView("assistant");
+    await screen.findByTestId("assistant-status");
+    await user.type(screen.getByTestId("assistant-input"), "Set the price of the fee to 0.25{Enter}");
+    await user.click(
+      within(await screen.findByTestId("preview-dialog")).getByTestId("preview-cancel"),
+    );
+    expect(screen.getByTestId("assistant-proposal")).toHaveAttribute(
+      "data-preview-id",
+      previewBody.preview_id,
+    );
+
+    // The author checks the world and the graph, and comes back.
+    openView("world");
+    expect(screen.queryByTestId("assistant-panel")).toBeNull();
+    openView("graph");
+    openView("assistant");
+    expect(roles()).toEqual(["user", "assistant"]);
+    expect(screen.getByTestId("assistant-proposal")).toHaveAttribute(
+      "data-preview-id",
+      previewBody.preview_id,
+    );
+    expect(screen.getByTestId("assistant-proposal-review")).toBeEnabled();
   });
 });

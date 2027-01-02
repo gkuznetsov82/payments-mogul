@@ -42,3 +42,25 @@
 .wb-fix .wb-op-list { margin-bottom: 8px; font-size: 11px; }
 .wb-fix-accepted { border-left-color: var(--wb-ok); }
 .wb-fix-accepted p:last-child { margin-bottom: 0; }
+
+/* A fix the preview does not offer: said, with the reason, and no action. */
+.wb-withheld-fixes h3 { margin-bottom: 2px; }
+.wb-withheld-fixes > .wb-muted { margin: 0 0 6px 0; font-size: 11px; }
+.wb-fix-withheld { border-left-color: var(--wb-warn); }
+.wb-fix .wb-withheld-reason { margin: 0; font-size: 11px; }
+
+/* Optional changes: offered like a fix, but nothing asks for them. */
+.wb-companion-offers h3 { margin-bottom: 2px; }
+.wb-companion-offers > .wb-muted { margin: 0 0 6px 0; font-size: 11px; }
+.wb-fix-offer { border-left-style: dashed; border-left-color: var(--wb-border); }
+.wb-tag-optional {
+  border: 1px solid var(--wb-border);
+  color: var(--wb-fg);
+  font-size: 9px;
+  font-weight: 700;
+  padding: 0 5px;
+  text-transform: uppercase;
+}
+
+/* The operation that wrote a note. */
+.wb-note-operation { font-size: 11px; }

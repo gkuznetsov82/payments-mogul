@@ -71,7 +71,7 @@ from engine.config.models import (
 from engine.world_builder.editor import document as d
 from engine.world_builder.editor.errors import OperationError
 from engine.world_builder.editor.registry import (
-    BOOLEAN, INTEGER, NUMBER, ON_REFERENCE, STRING, OpContext,
+    BOOLEAN, CUSTODIAN_ROLE_WHERE, INTEGER, NUMBER, ON_REFERENCE, STRING, OpContext,
     any_of, array_of, choice, described, enum, new_id, open_shape, operation, option, ref,
     required_when, when,
 )
@@ -281,10 +281,20 @@ _PROFILE_ID = ref("profile", "pipeline_profile_id of the profile to change")
 _IN_PROFILE = {"profile": "pipeline_profile_id"}
 
 
-def _role(description: str, *, context: bool = True, also: Any = None) -> dict[str, Any]:
+def _role(description: str, *, context: bool = True, also: Any = None,
+          where: Any = None) -> dict[str, Any]:
     """A role a rule of the profile names: one the products that run the
-    profile bind, or (with `context`) a `ctx.` context reference."""
-    return ref("role", description, context=context, also=also, **_IN_PROFILE)
+    profile bind, or (with `context`) a `ctx.` context reference. `where`:
+    entry fields an offered role must hold."""
+    return ref("role", description, context=context, also=also, where=where, **_IN_PROFILE)
+
+
+def _custodian_role(description: str) -> dict[str, Any]:
+    """A `custodian_role` of a rule of the profile: a bound role, never a
+    context reference (ADR-0008 decision 75). The picker offers the roles
+    that resolve to a custodian product (ADR-0012 decision 38); the author
+    may still type another."""
+    return _role(description, context=False, where=CUSTODIAN_ROLE_WHERE)
 
 
 def _of_profile(kind: str, description: str, **more: Any) -> dict[str, Any]:
@@ -336,7 +346,7 @@ _ONE_DRIVER = any_of(
 _CLAIM_END = {
     "type": "object",
     "properties": {
-        "custodian_role": _role("Role the owning product binds to a CustodianProduct", context=False),
+        "custodian_role": _custodian_role("Role the owning product binds to a CustodianProduct"),
         "claim_ref": _of_profile("claim", "The owning product's reference for its claim at that custodian"),
     },
     "required": ["custodian_role", "claim_ref"],
@@ -1866,9 +1876,9 @@ _MAP_TARGET = {
         "container",
         "ledger_value_container_map[].container_ref: a container of the profile. Give this, "
         "or custodian_role and claim_ref together"),
-    "custodian_role": _role(
+    "custodian_role": _custodian_role(
         "ledger_value_container_map[].custodian_role: with claim_ref, maps the ledger to the "
-        "owning product's claim at that custodian", context=False),
+        "owning product's claim at that custodian"),
     "claim_ref": _of_profile(
         "claim", "ledger_value_container_map[].claim_ref: with custodian_role, the claim mapped"),
 }

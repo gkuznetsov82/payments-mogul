@@ -28,6 +28,23 @@ the catalog operations that repair it. These tests hold that:
 - a fix is never applied unasked, its operations are catalog calls that run
   as they stand, and a malformed draft gives an empty list.
 
+Handoff 105 (ADR-0012 decisions 34 and 38, criteria 33 and 38):
+
+- every entry of `companion_fixes[]` carries `kind`: `fix` for a repair of a
+  loader code, `offer` for an optional change;
+- criterion 33: on a world whose rail has a load fee under another id than
+  the one the loader requires the trigger on, banking the first Pop (with
+  `bind_pop_custodian` and the debtor fix, or with `kit_bank_pop`) names
+  that fee and offers `update_fee` with `Load-Funding` added; the fee is
+  unchanged unless the author accepts; run in the unchanged simulation, the
+  fee left alone does not accrue on a banked load and the accepted one does;
+- the offer is not made again by an edit elsewhere, and is made again when
+  the batch changes that rail profile;
+- criterion 38: a preview whose fix is withheld because the new role would
+  add a product to the settlement chain of an instrument says so in
+  `withheld_fixes[]` (`code`, the stable `reason`, `text`), whether or not
+  a fix repairs other sides; the list is on every successful preview.
+
 The ids used with a shipped world are the ids of that world.
 """
 
@@ -108,7 +125,8 @@ def offered(body: dict[str, Any], code: str) -> dict[str, Any]:
     fixes = body["companion_fixes"]
     assert len(fixes) == 1, fixes
     fix = fixes[0]
-    assert set(fix) == {"fix_id", "code", "text", "operations"}
+    assert set(fix) == {"fix_id", "kind", "code", "text", "operations"}
+    assert fix["kind"] == "fix"
     assert fix["code"] == code and fix["fix_id"].startswith(code + ":")
     assert isinstance(fix["text"], str) and fix["text"].endswith(".")
     assert fix["operations"] and all(set(o) == {"op", "args"} for o in fix["operations"])
@@ -1130,6 +1148,7 @@ def test_an_unrelated_edit_on_a_shipped_world_offers_nothing(sessions, template,
     body = session.preview(batch)
     assert body["valid"] is True
     assert body["companion_fixes"] == []
+    assert body["withheld_fixes"] == []
 
 
 def test_a_condition_the_loader_does_not_report_offers_nothing(sessions):
@@ -1220,6 +1239,14 @@ def test_a_malformed_draft_gives_no_fix_and_does_not_raise(name):
             assert cf._load_debtor_fix(before, copy.deepcopy(draft)) is None
     for report in (None, "text", {}, {"errors": "none"}, {"errors": [None, 3, {"code": 5}]}):
         assert cf.companion_fixes(None, copy.deepcopy(draft), report, NO_RENAMES) == []
+        assert cf.withheld_fixes(None, copy.deepcopy(draft), report, NO_RENAMES) == []
+    for before in (None, draft, {}, "text", MALFORMED["vendors_of_any_type"]):
+        assert cf.withheld_fixes(before, copy.deepcopy(draft), _reports_both(), NO_RENAMES) == []
+        if isinstance(draft, dict):
+            # The offers read the draft themselves too, with any rename record.
+            for renames in (NO_RENAMES, object(), "text"):
+                assert cf._load_fee_offers(before, copy.deepcopy(draft), renames, True) == []
+                assert cf._load_fee_offers(before, copy.deepcopy(draft), renames, False) == []
 
 
 def test_a_shipped_world_cut_about_gives_no_fix_and_does_not_raise(sessions):
@@ -1248,6 +1275,391 @@ def test_a_preview_of_a_draft_that_fails_the_schema_still_answers(sessions):
     session = sessions.open(template=DEFAULT)
     body = session.preview([op("set_scenario", seed=7)] + second_product(ISSUER_V))
     assert "companion_fixes" in body and isinstance(body["companion_fixes"], list)
+    assert "withheld_fixes" in body and isinstance(body["withheld_fixes"], list)
+
+
+def test_a_finder_of_withheld_fixes_that_fails_leaves_the_preview_standing(sessions, monkeypatch):
+    session = sessions.open(template=DEFAULT)
+
+    def broken(before, after, validation, renames):
+        raise RuntimeError("no answer")
+
+    monkeypatch.setattr(cf, "withheld_fixes", broken)
+    body = session.preview(second_product(ISSUER_V))
+    assert body["ok"] is True and body["withheld_fixes"] == []
+    assert [f["kind"] for f in body["companion_fixes"]] == ["fix"]
+
+
+# ================== criterion 33: the other load fees of a rail (decision 34)
+
+EXTRA_FEE = "fee_rail_load_notice"
+OFFER_ID = f"load_funding_trigger:{RAIL_PROFILE}/{EXTRA_FEE}"
+LOAD_FEE = "fee_funding_rail_load"
+LOAD_DEMAND = "sd_load_pop_to_rail"
+
+
+def load_fee(fee_id: str = EXTRA_FEE, profile_id: str = RAIL_PROFILE,
+             sequence_id: str = "funding_rail_fee_sequence", triggers: tuple[str, ...] = ("Load",),
+             **more: Any) -> dict[str, Any]:
+    """A second fee of the rail per load, paid by the issuer of the card
+    that is loaded, as the shipped load fee is."""
+    args = dict(pipeline_profile_id=profile_id, sequence_id=sequence_id, fee_id=fee_id,
+                trigger_ids=list(triggers), beneficiary_role="self_agent",
+                beneficiary_product_role="self_product", payer_role="ctx.instrument",
+                settlement_value_date_policy="same_day", count_cost={"amount": 0.05, "currency": "USD"})
+    args.update(more)
+    return op("add_fee", **args)
+
+
+def unbanked_with_a_second_load_fee(sessions, *more: dict[str, Any]) -> tuple[EditorSession, dict[str, Any]]:
+    """The default world with its Pop unbanked, the rail's load demand and
+    load fee triggered by `Load` alone, and a second load fee on the rail.
+    Returns the session and the bank the Pop was at."""
+    session = sessions.open(template=DEFAULT)
+    bank = dict(session.doc["world"]["pops"][0]["own_funds"]["custodian_product"])
+    unbank = [op("unbind_pop_custodian", pop_id=POP)]
+    body = accept(session, unbank, offered(session.preview(unbank), POP_SETTLEMENT))
+    session.apply(body["preview_id"])
+    body = session.preview([
+        load_fee(),
+        op("update_settlement_demand", pipeline_profile_id=RAIL_PROFILE,
+           settlement_demand_id=LOAD_DEMAND, trigger_ids=["Load"]),
+        op("update_fee", pipeline_profile_id=RAIL_PROFILE, fee_id=LOAD_FEE, trigger_ids=["Load"]),
+        *more,
+    ])
+    # No Pop is banked: nothing forwards Load-Funding, and nothing is offered.
+    assert body["valid"] is True and body["companion_fixes"] == [], codes(body)
+    session.apply(body["preview_id"])
+    return session, bank
+
+
+def bank_the_pop(session: EditorSession, bank: dict[str, Any]) -> list[dict[str, Any]]:
+    """`bind_pop_custodian` of the default Pop with the opening row it needs."""
+    pop = session.doc["world"]["pops"][0]
+    claim = 0.8 * d.money_amount(pop["own_funds"]["opening_amount"]) * pop["pop_count"]
+    return [
+        op("bind_pop_custodian", pop_id=POP, custodian_product=dict(bank), cash_share=0.2),
+        op("set_deposit_opening", vendor_id=BANK_V, product_id=BANK_P, holder_id=POP,
+           claim_ref="own_funds", opening_amount=claim),
+    ]
+
+
+def entries(body: dict[str, Any], kind: str) -> list[dict[str, Any]]:
+    """The entries of one kind; every entry of the list has the one shape."""
+    for entry in body["companion_fixes"]:
+        assert set(entry) == {"fix_id", "kind", "code", "text", "operations"}, entry
+        assert entry["kind"] in ("fix", "offer"), entry
+        assert entry["operations"] and all(set(o) == {"op", "args"} for o in entry["operations"])
+    kinds = [entry["kind"] for entry in body["companion_fixes"]]
+    assert kinds == sorted(kinds), kinds           # fixes first, then offers
+    return [entry for entry in body["companion_fixes"] if entry["kind"] == kind]
+
+
+def the_offer(body: dict[str, Any], fee_id: str = EXTRA_FEE, triggers: tuple[str, ...] = ("Load",),
+              profile_id: str = RAIL_PROFILE) -> dict[str, Any]:
+    (offer,) = entries(body, "offer")
+    assert offer["fix_id"] == f"load_funding_trigger:{profile_id}/{fee_id}"
+    assert offer["code"] is None
+    # One operation: the fee's own triggers with Load-Funding added.
+    assert offer["operations"] == [op("update_fee", pipeline_profile_id=profile_id, fee_id=fee_id,
+                                      trigger_ids=[*triggers, "Load-Funding"])]
+    # The text names the rail profile, the fee and its triggers, and the consequence.
+    text = offer["text"]
+    assert f"fee '{fee_id}'" in text and f"rail profile '{profile_id}'" in text
+    assert all(f"'{t}'" in text for t in triggers) and "'Load-Funding'" in text
+    assert "does not accrue on a banked load" in text
+    assert "stays as written" in text and text.startswith("Optional") and text.endswith(".")
+    assert "opens no money" in text and "no payment source" in text
+    return offer
+
+
+def triggers_of(doc: dict[str, Any], contract_id: str, profile_id: str = RAIL_PROFILE) -> list[str]:
+    return contract(doc, profile_id, contract_id)["trigger_ids"]
+
+
+def accruals(events: list[dict], fee_id: str) -> list[dict]:
+    return [a for a in of(events, "fee_accrual_event") if a["fee_id"] == fee_id]
+
+
+async def test_c33_banking_the_first_pop_names_the_other_load_fee_and_offers_the_trigger(sessions):
+    session, bank = unbanked_with_a_second_load_fee(sessions)
+    batch = bank_the_pop(session, bank)
+
+    body = session.preview(batch)
+    assert body["valid"] is False and codes(body) == [POP_SETTLEMENT]
+    # The debtor fix is what it was: the debtor, and the trigger on the
+    # demand and on the fee the loader requires it on. Not on the other fee.
+    (fix,) = entries(body, "fix")
+    assert fix["fix_id"] == f"{POP_SETTLEMENT}:load_payer" and fix["code"] == POP_SETTLEMENT
+    assert fix["operations"] == [
+        op("set_demand_parties", pipeline_profile_id=RAIL_PROFILE,
+           settlement_demand_id=LOAD_DEMAND, debtor_role="load_payer"),
+        op("update_settlement_demand", pipeline_profile_id=RAIL_PROFILE,
+           settlement_demand_id=LOAD_DEMAND, trigger_ids=["Load", "Load-Funding"]),
+        op("update_fee", pipeline_profile_id=RAIL_PROFILE, fee_id=LOAD_FEE,
+           trigger_ids=["Load", "Load-Funding"]),
+    ]
+    # The other load fee is named in an offer of its own.
+    offer = the_offer(body)
+    assert offer["fix_id"] == OFFER_ID
+    # Nothing is applied unasked.
+    assert triggers_of(body["document"]["parsed"], EXTRA_FEE) == ["Load"]
+    assert triggers_of(body["document"]["parsed"], LOAD_FEE) == ["Load"]
+    assert body["withheld_fixes"] == []
+
+    # The fix without the offer: valid, the two required contracts take the
+    # trigger as before, and the other fee stays as written. It is still offered.
+    left = session.preview(batch + fix["operations"])
+    assert left["valid"] is True and codes(left) == []
+    doc = left["document"]["parsed"]
+    assert triggers_of(doc, LOAD_DEMAND) == triggers_of(doc, LOAD_FEE) == ["Load", "Load-Funding"]
+    assert triggers_of(doc, EXTRA_FEE) == ["Load"]
+    assert entries(left, "fix") == [] and the_offer(left) == offer
+
+    # The fix with the offer: the trigger is added, and nothing is left to offer.
+    taken = session.preview(batch + fix["operations"] + offer["operations"])
+    assert taken["valid"] is True and taken["companion_fixes"] == []
+    doc = taken["document"]["parsed"]
+    assert triggers_of(doc, EXTRA_FEE) == ["Load", "Load-Funding"]
+    assert triggers_of(doc, LOAD_DEMAND) == triggers_of(doc, LOAD_FEE) == ["Load", "Load-Funding"]
+    # Only the triggers differ: no opening amount, no holder, no payment source.
+    fee_left, fee_taken = (contract(b["document"]["parsed"], RAIL_PROFILE, EXTRA_FEE) for b in (left, taken))
+    assert {k: v for k, v in fee_taken.items() if k != "trigger_ids"} == {
+        k: v for k, v in fee_left.items() if k != "trigger_ids"}
+    assert [r for r in taken["diff"] if EXTRA_FEE in r["path"]] and not [
+        r for r in taken["diff"] if EXTRA_FEE in r["path"] and "trigger_ids" not in r["path"]]
+
+    # In the unchanged simulation every load of the banked Pop reaches the
+    # rail as Load-Funding. The fee left alone never accrues; the accepted
+    # one accrues once for each accrual of the required load fee.
+    ticks = 5
+    ran_left = await run_ticks(left["document"]["yaml_text"], ticks)
+    ran_taken = await run_ticks(taken["document"]["yaml_text"], ticks)
+    for events in (ran_left, ran_taken):
+        required = accruals(events, LOAD_FEE)
+        assert required and {a["trigger_id"] for a in required} == {"Load-Funding"}
+    assert accruals(ran_left, EXTRA_FEE) == []
+    accepted = accruals(ran_taken, EXTRA_FEE)
+    assert len(accepted) == len(accruals(ran_taken, LOAD_FEE))
+    assert {a["trigger_id"] for a in accepted} == {"Load-Funding"}
+    assert all(a["pipeline_profile_id"] == RAIL_PROFILE and a["product_id"] == RAIL_P for a in accepted)
+    # Paid by the issuer of the loaded card to the rail, as the fee authors it.
+    assert {a["debtor_product_id"] for a in accepted} == {ISSUER_P, OTHER_ISSUER_P}
+    assert {a["creditor_product_id"] for a in accepted} == {RAIL_P}
+
+
+def test_c33_kit_bank_pop_makes_the_same_offer_and_leaves_the_fee(sessions):
+    session, bank = unbanked_with_a_second_load_fee(sessions)
+    batch = [op("kit_bank_pop", pop_id=POP, custodian_product=dict(bank), cash_share=0.2)]
+
+    body = session.preview(batch)
+    assert body["valid"] is True and codes(body) == []
+    # The kit switched the debtor and added the two required triggers itself.
+    doc = body["document"]["parsed"]
+    assert contract(doc, RAIL_PROFILE, LOAD_DEMAND)["debtor_role"] == "load_payer"
+    assert triggers_of(doc, LOAD_DEMAND) == triggers_of(doc, LOAD_FEE) == ["Load", "Load-Funding"]
+    # The other load fee is as written, and is offered.
+    assert triggers_of(doc, EXTRA_FEE) == ["Load"]
+    assert entries(body, "fix") == []
+    offer = the_offer(body)
+
+    taken = session.preview(batch + offer["operations"])
+    assert taken["valid"] is True and taken["companion_fixes"] == []
+    assert triggers_of(taken["document"]["parsed"], EXTRA_FEE) == ["Load", "Load-Funding"]
+    # Confirming the kit alone leaves the fee for unbanked loads.
+    session.apply(body["preview_id"])
+    assert triggers_of(session.doc, EXTRA_FEE) == ["Load"]
+
+
+def test_c33_the_offer_is_made_once_and_again_when_the_rail_changes(sessions):
+    """An author who left the fee for unbanked loads is not asked again by
+    an edit elsewhere. A batch that changes the rail profile asks again."""
+    session, bank = unbanked_with_a_second_load_fee(sessions)
+    batch = bank_the_pop(session, bank)
+    fix = entries(session.preview(batch), "fix")[0]
+    left = session.preview(batch + fix["operations"])
+    session.apply(left["preview_id"])
+    assert triggers_of(session.doc, EXTRA_FEE) == ["Load"]
+
+    elsewhere = (
+        [op("update_vendor", vendor_id=ISSUER_V, vendor_label="Alpha Cards")],
+        [op("set_simulation", debug_history_default_ticks=5)],
+        [op("set_fee_price", pipeline_profile_id=CARD_PROFILE, fee_id="fee_issuer_cardholder_2pct",
+            amount_percentage=0.01)],
+        # A renamed profile is the same profile.
+        [op("rename_profile", pipeline_profile_id=RAIL_PROFILE, new_pipeline_profile_id="rail_renamed")],
+    )
+    for edit in elsewhere:
+        body = session.preview(edit)
+        assert body["valid"] is True and body["companion_fixes"] == [], edit
+
+    on_the_rail = (
+        [op("set_fee_price", pipeline_profile_id=RAIL_PROFILE, fee_id=EXTRA_FEE,
+            count_cost={"amount": 0.07, "currency": "USD"})],
+        [op("set_fee_price", pipeline_profile_id=RAIL_PROFILE, fee_id=LOAD_FEE, amount_percentage=0.002)],
+    )
+    for edit in on_the_rail:
+        body = session.preview(edit)
+        assert body["valid"] is True and entries(body, "fix") == []
+        the_offer(body)
+    # Renamed and changed in one batch: offered under the id the batch leaves.
+    body = session.preview([
+        op("rename_profile", pipeline_profile_id=RAIL_PROFILE, new_pipeline_profile_id="rail_renamed"),
+        op("set_fee_price", pipeline_profile_id="rail_renamed", fee_id=LOAD_FEE, amount_percentage=0.002)])
+    assert body["valid"] is True
+    the_offer(body, profile_id="rail_renamed")
+
+    # A new load fee on the rail of a banked world is offered with the first.
+    body = session.preview([load_fee("fee_rail_load_second", triggers=("Load", "Withdraw-Payout"))])
+    assert body["valid"] is True
+    assert [o["fix_id"] for o in entries(body, "offer")] == [
+        OFFER_ID, f"load_funding_trigger:{RAIL_PROFILE}/fee_rail_load_second"]
+    second = entries(body, "offer")[1]
+    assert second["operations"][0]["args"]["trigger_ids"] == ["Load", "Withdraw-Payout", "Load-Funding"]
+    assert "'Load', 'Withdraw-Payout'" in second["text"]
+
+
+def test_c33_only_a_fee_of_a_rail_that_misses_the_trigger_is_offered(sessions):
+    """Not the fee the loader requires the trigger on, not a fee that has
+    the trigger or does not trigger on Load, and not a fee of a profile that
+    is no rail, though it triggers on Load."""
+    session, bank = unbanked_with_a_second_load_fee(
+        sessions,
+        load_fee("fee_rail_both", triggers=("Load", "Load-Funding")),
+        load_fee("fee_rail_payout", triggers=("Withdraw-Payout",)),
+        op("add_fee_sequence", pipeline_profile_id="custodian_deposit_pipeline", sequence_id="bank_fees"),
+        load_fee("fee_bank_load", profile_id="custodian_deposit_pipeline", sequence_id="bank_fees",
+                 payer_role="ctx.pop", beneficiary_product_role=None, beneficiary_role="self_agent"),
+    )
+    body = session.preview([op("kit_bank_pop", pop_id=POP, custodian_product=dict(bank), cash_share=0.2)])
+    assert body["valid"] is True, codes(body)
+    assert [entry["fix_id"] for entry in body["companion_fixes"]] == [OFFER_ID]
+
+    # The finder alone: with the required fee still on Load only, it is the
+    # debtor fix that adds the trigger there, never an offer.
+    after = registry.run_batch(session.doc, bank_the_pop(session, bank)).doc
+    report = validate_yaml_string(d.dump_yaml(after)).to_dict()
+    found = cf.companion_fixes(session.doc, after, report, NO_RENAMES)
+    assert [(e["kind"], e["fix_id"]) for e in found] == [
+        ("fix", f"{POP_SETTLEMENT}:load_payer"), ("offer", OFFER_ID)]
+    assert LOAD_FEE not in {o["args"].get("fee_id") for e in found if e["kind"] == "offer"
+                            for o in e["operations"]}
+
+
+def test_c33_no_offer_while_no_pop_is_banked_nor_for_an_edit_of_an_unbanked_world(sessions):
+    session, _ = unbanked_with_a_second_load_fee(sessions)
+    for edit in ([op("set_fee_price", pipeline_profile_id=RAIL_PROFILE, fee_id=EXTRA_FEE,
+                     count_cost={"amount": 0.07, "currency": "USD"})],
+                 [load_fee("fee_rail_load_third")]):
+        body = session.preview(edit)
+        assert body["valid"] is True and body["companion_fixes"] == []
+    # The finder: the same document before and after, banked or not, offers nothing.
+    valid = {"valid": True, "errors": []}
+    assert cf.companion_fixes(session.doc, session.doc, valid, NO_RENAMES) == []
+    assert cf.companion_fixes(None, session.doc, valid, NO_RENAMES) == []
+
+
+def test_c33_the_debtor_fix_back_to_the_pop_carries_no_offer(sessions):
+    """Unbanking the last Pop: the debtor fix to `ctx.pop`, and no offer,
+    because no load is banked any more."""
+    session, bank = unbanked_with_a_second_load_fee(sessions)
+    kit = session.preview([op("kit_bank_pop", pop_id=POP, custodian_product=dict(bank), cash_share=0.2)])
+    session.apply(kit["preview_id"])
+    body = session.preview([op("unbind_pop_custodian", pop_id=POP)])
+    assert codes(body) == [POP_SETTLEMENT]
+    assert [(e["kind"], e["fix_id"]) for e in body["companion_fixes"]] == [("fix", f"{POP_SETTLEMENT}:ctx.pop")]
+
+
+# ======================================= criterion 38: a withheld fix says why
+
+WITHHELD_REASON = "would_add_product_to_settlement_chain"
+
+
+def withheld(body: dict[str, Any]) -> dict[str, Any]:
+    """The one withheld fix of a preview, in the shape every reader gets."""
+    (entry,) = body["withheld_fixes"]
+    assert set(entry) == {"code", "reason", "text"}
+    assert entry["code"] == PARTY_MISSING and entry["reason"] == WITHHELD_REASON
+    text = entry["text"]
+    assert text.startswith("No fix is offered for ") and text.endswith(".")
+    assert "settlement chain of the instrument" in text
+    assert "would name a product that instrument does not name yet" in text
+    assert 1 <= text.count(". ") <= 2          # one or two sentences
+    return entry
+
+
+def test_c38_a_withheld_fix_is_said_beside_a_fix_that_repairs_other_sides(sessions):
+    session = started(sessions, *first_issuer_pays_for_both_cards())
+    batch = second_product(ISSUER_V)
+    body = session.preview(batch)
+    fix = offered(body, PARTY_MISSING)
+    assert fix["operations"] == issuer_sides()
+    entry = withheld(body)
+    side = f"fee '{SCHEME_FEE}' payer_role of profile '{SCHEME_PROFILE}'"
+    assert entry["text"].startswith(f"No fix is offered for {side}: ")
+    assert f"{PARTY_MISSING} stands for that side" in entry["text"]
+    # The sides the fix repairs are not named as withheld.
+    assert CARD_PROFILE not in entry["text"]
+
+
+def test_c38_a_withheld_fix_is_said_when_no_fix_is_offered_at_all(sessions):
+    """With the other sides repaired, the batch leaves the error for the side
+    kept off alone. No fix is offered, and the preview says so and why:
+    before this rule it only reported the loader's error."""
+    session = started(sessions, *first_issuer_pays_for_both_cards())
+    batch = second_product(ISSUER_V)
+    fix = offered(session.preview(batch), PARTY_MISSING)
+    body = session.preview(batch + fix["operations"])
+    assert body["ok"] is True and codes(body) == [PARTY_MISSING]
+    assert body["companion_fixes"] == []
+    entry = withheld(body)
+    assert f"fee '{SCHEME_FEE}' payer_role of profile '{SCHEME_PROFILE}'" in entry["text"]
+
+
+def test_c38_two_sides_kept_off_are_named_in_one_entry(sessions):
+    session = started(sessions, *first_issuer_pays_for_both_cards(
+        op("set_fee_parties", pipeline_profile_id=CARD_PROFILE, fee_id="fee_issuer_cardholder_2pct",
+           payer_role="scheme_payer")))
+    entry = withheld(session.preview(second_product(ISSUER_V)))
+    assert f"fee '{SCHEME_FEE}' payer_role of profile '{SCHEME_PROFILE}'" in entry["text"]
+    assert f"fee 'fee_issuer_cardholder_2pct' payer_role of profile '{CARD_PROFILE}'" in entry["text"]
+    assert f"{PARTY_MISSING} stands for those sides" in entry["text"]
+
+
+def test_c38_nothing_is_withheld_where_the_chain_rule_keeps_no_side_off(sessions):
+    """A fix that repairs every side, a side whose product cannot be told
+    (another reason, named in the fix), a debtor fix: none is a withheld fix."""
+    session = sessions.open(template=DEFAULT)
+    body = session.preview(second_product(ISSUER_V))
+    offered(body, PARTY_MISSING)
+    assert body["withheld_fixes"] == []
+    unbank = session.preview([op("unbind_pop_custodian", pop_id=POP)])
+    offered(unbank, POP_SETTLEMENT)
+    assert unbank["withheld_fixes"] == []
+    # The code is the one the validation reports: a valid document withholds nothing.
+    kept = started(sessions, *first_issuer_pays_for_both_cards())
+    after = registry.run_batch(kept.doc, second_product(ISSUER_V)).doc
+    assert cf.withheld_fixes(kept.doc, after, {"valid": True, "errors": []}, NO_RENAMES) == []
+    assert len(cf.withheld_fixes(kept.doc, after, {"valid": False, "errors": [{"code": PARTY_MISSING}]},
+                                 NO_RENAMES)) == 1
+
+
+def test_c38_the_rest_preview_route_carries_the_withheld_fix():
+    client = TestClient(app)
+    session_id = client.post("/session/open", json={"template": DEFAULT}).json()["session_id"]
+    setup = client.post(f"/session/{session_id}/preview",
+                        json={"operations": first_issuer_pays_for_both_cards()}).json()
+    assert setup["valid"] is True and setup["withheld_fixes"] == []
+    assert client.post(f"/session/{session_id}/apply", json={"preview_id": setup["preview_id"]}).status_code == 200
+    response = client.post(f"/session/{session_id}/preview", json={"operations": second_product(ISSUER_V)})
+    assert response.status_code == 200
+    body = response.json()
+    withheld(body)
+    assert [entry["kind"] for entry in body["companion_fixes"]] == ["fix"]
+    # The pending preview another caller reads is the same body.
+    again = client.get(f"/session/{session_id}/preview/{body['preview_id']}").json()
+    assert again["withheld_fixes"] == body["withheld_fixes"]
+    client.post(f"/session/{session_id}/close", json={"on_dirty": "discard"})
 
 
 # ------------------------------------------------------------------ the source

@@ -11,6 +11,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { ApiRefusal, editorApi, type OpenSource } from "../lib/editorApi";
+import { companionEntryName } from "../lib/editorFormat";
 import type {
   Catalog,
   CloseResult,
@@ -128,6 +129,11 @@ export interface UseEditorSessionOptions {
   /** On mount, adopt the draft the editor UI of this process already has open
    *  (`GET /session/current`), so a page reload does not lose the session. */
   attachOnMount?: boolean;
+}
+
+/** A phrase with its first letter in upper case, to start a sentence with. */
+function capitalized(text: string): string {
+  return text.charAt(0).toUpperCase() + text.slice(1);
 }
 
 function messageOf(exc: unknown): string {
@@ -361,7 +367,7 @@ export function useEditorSession(options: UseEditorSessionOptions = {}): EditorS
           // the batch without the fix.
           setPreview({
             ...open_,
-            error: `The fix for ${fix.code} was not added to the batch: ${messageOf(exc)}`,
+            error: `${capitalized(companionEntryName(fix))} was not added to the batch: ${messageOf(exc)}`,
           });
           return null;
         }

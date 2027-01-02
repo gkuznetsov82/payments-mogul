@@ -1,11 +1,13 @@
 /* The guided delete, the graph actions and the diagnostics of the World
  * Builder page, end to end (spec 97 §Delete, §Editor UI; ADR-0012 decisions
  * 22, 26 and 27; acceptance criteria 7, 19 and 28, UI side), a delete inside
- * a batch of two operations included. The service is a mocked `fetch` that
+ * a batch of two operations included, on the six views of chapter 104: the
+ * graph actions are on Graph, the operation catalogue on World, the
+ * diagnostics on Checks, the YAML on Draft. The service is a mocked `fetch` that
  * answers with payloads captured from the real service (deleteHarness.ts).
  */
 
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -20,6 +22,18 @@ import {
   type DeleteFamily,
 } from "./deleteHarness";
 import { captured } from "./editorHarness";
+import {
+  checkRows,
+  closeMenu,
+  diagnosticCodes,
+  draftYaml as yamlText,
+  graphNodeIds,
+  menuControl,
+  openView,
+  pasteYaml,
+  pressGraphNode,
+  setMode,
+} from "./viewHarness";
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -29,20 +43,6 @@ type User = ReturnType<typeof userEvent.setup>;
 
 const GIFT_NODE = "product:vendor_alpha/prod_gift_alpha";
 const DELETE_GIFT = { product_id: "prod_gift_alpha", vendor_id: "vendor_alpha" };
-
-function graphNodeIds(): string[] {
-  return Array.from(document.querySelectorAll(".react-flow__node")).map(
-    (n) => n.getAttribute("data-id") ?? "",
-  );
-}
-
-function diagnosticCodes(): string[] {
-  return screen.queryAllByTestId("diagnostic-row").map((r) => r.getAttribute("data-code") ?? "");
-}
-
-function yamlText(): string {
-  return (screen.getByTestId("yaml-input") as HTMLTextAreaElement).value;
-}
 
 /** The codes the page lists for a session state: the analysis diagnostics,
  *  then what only the loader reported. */
@@ -64,13 +64,12 @@ async function openWorld(family: DeleteFamily = "product") {
   const user = userEvent.setup();
   render(<App />);
   await waitFor(() =>
-    expect((screen.getByTestId("select-template") as HTMLSelectElement).options.length).toBe(
+    expect((menuControl("select-template") as HTMLSelectElement).options.length).toBe(
       captured.templates().body.templates.length + 1,
     ),
   );
-  fireEvent.change(screen.getByTestId("yaml-input"), {
-    target: { value: "config_version: v0\n# the service is mocked\n" },
-  });
+  closeMenu();
+  pasteYaml("config_version: v0\n# the service is mocked\n");
   await user.click(screen.getByTestId("btn-open-text"));
   await screen.findByTestId("session-status");
   await waitFor(() => expect(service.callsTo("GET", "/operations")).toHaveLength(1));
@@ -78,22 +77,23 @@ async function openWorld(family: DeleteFamily = "product") {
   return { service, user };
 }
 
-async function editMode(user: User) {
-  await user.click(screen.getByTestId("mode-edit"));
+/** Edit mode, with Graph open: the graph actions are there. */
+async function editMode(_user: User) {
+  setMode("edit");
+  openView("graph");
   await screen.findByTestId("graph-actions");
 }
 
-/** Select a node on the graph, as a click on it does. */
+/** Select a node on Graph, as a click on it does. */
 async function selectNode(nodeId: string) {
-  const node = document.querySelector(`.react-flow__node[data-id="${nodeId}"]`);
-  if (!node) throw new Error(`the graph has no node '${nodeId}'`);
-  fireEvent.click(node);
+  pressGraphNode(nodeId);
   await waitFor(() =>
     expect(screen.getByTestId("graph-selection-actions")).toHaveAttribute("data-node-id", nodeId),
   );
 }
 
 function graphAction(op: string): HTMLElement {
+  openView("graph");
   const found = screen.getAllByTestId("graph-action").find((b) => b.getAttribute("data-op") === op);
   if (!found) throw new Error(`no graph action for '${op}'`);
   return found;
@@ -130,8 +130,9 @@ async function chooseFrom(user: User, input: HTMLElement, id: string) {
   await user.click(option);
 }
 
-/** Open the form of an operation from the operations menu. */
+/** Open the form of an operation from the operation catalogue of World. */
 async function openForm(user: User, op: string) {
+  openView("world");
   const filter = await screen.findByTestId("operations-filter");
   await user.clear(filter);
   await user.type(filter, op);
@@ -249,6 +250,7 @@ describe("guided delete (criterion 7)", () => {
   it("the same dialog opens when the delete is previewed from the operation form", async () => {
     const { service, user } = await openWorld();
     await editMode(user);
+    openView("world");
     const filter = await screen.findByTestId("operations-filter");
     await user.type(filter, "delete_product");
     await user.click(
@@ -660,11 +662,14 @@ describe("guided delete inside a batch of two operations", () => {
 describe("graph actions on the page", () => {
   it("are an Edit surface: hidden in Inspect", async () => {
     const { user } = await openWorld();
-    expect(screen.getByTestId("mode-inspect")).toHaveAttribute("data-active", "true");
+    expect(menuControl("mode-inspect")).toHaveAttribute("data-active", "true");
+    closeMenu();
+    openView("graph");
     expect(screen.queryByTestId("graph-actions")).toBeNull();
     await editMode(user);
     expect(screen.getByTestId("graph-actions")).toBeInTheDocument();
-    await user.click(screen.getByTestId("mode-inspect"));
+    setMode("inspect");
+    expect(screen.getByTestId("view-graph")).toBeInTheDocument();
     expect(screen.queryByTestId("graph-actions")).toBeNull();
     expect(screen.queryByTestId("graph-action")).toBeNull();
   });
@@ -709,72 +714,88 @@ describe("graph actions on the page", () => {
 describe("diagnostics (spec 97 §Editor UI)", () => {
   const WITH_NODE = "world.pops[pop_main].product_links";
 
+  /** The row of Checks whose diagnostic is at this location. */
   function rowAt(path: string): HTMLElement {
-    const row = screen
-      .getAllByTestId("diagnostic-row")
-      .find((r) => r.textContent?.includes(`@ ${path}`));
+    const row = checkRows().find((r) => r.textContent?.includes(`@ ${path}`));
     if (!row) throw new Error(`no diagnostic at '${path}'`);
     return row;
   }
 
-  it("in Edit a diagnostic selects its node and names the form field to open", async () => {
+  const popNode = () => document.querySelector('.react-flow__node[data-id="pop:pop_main"]');
+
+  it("in Edit Open party shows the party in World and names the form field to open; Show on graph focuses its node", async () => {
     const { user } = await openWorld("broken");
     expect(diagnosticCodes()).toEqual(codesOf(deleteCaptured.openBroken().body));
     await editMode(user);
-    const slot = screen.getByTestId("slot-entity");
-    expect(slot).toHaveAttribute("data-focus-node-id", "");
+    openView("world");
+    expect(screen.getByTestId("slot-entity")).toHaveAttribute("data-focus-node-id", "");
 
     const row = rowAt(WITH_NODE);
     expect(row).toHaveAttribute("data-has-target", "true");
-    await user.click(row);
-    // The node is selected: the graph focuses it and the pane shows its form.
+    await user.click(within(row).getByTestId("open-party"));
+    // World opens on the party, and the path the diagnostic names is the
+    // field to open.
+    expect(screen.getByTestId("view-world")).toBeInTheDocument();
+    const slot = screen.getByTestId("slot-entity");
+    expect(slot).toHaveAttribute("data-focus-node-id", "pop:pop_main");
+    expect(slot).toHaveAttribute("data-focus-path", WITH_NODE);
+    expect(slot).toHaveAttribute("data-focus-code", "E_LINK_TARGET_MISSING");
+    expect(rowAt(WITH_NODE)).toHaveAttribute("data-focused", "true");
+    expect(screen.queryByTestId("diagnostic-no-target-fallback")).toBeNull();
+
+    // Show on graph: the node is selected and the graph focuses it.
+    await user.click(within(rowAt(WITH_NODE)).getByTestId("show-on-graph"));
+    expect(screen.getByTestId("view-graph")).toBeInTheDocument();
     await waitFor(() =>
       expect(screen.getByTestId("graph-selection-actions")).toHaveAttribute(
         "data-node-id",
         "pop:pop_main",
       ),
     );
-    expect(document.querySelector('.react-flow__node[data-id="pop:pop_main"]')).toHaveClass(
-      "wb-node-focused",
-    );
-    expect(row).toHaveAttribute("data-focused", "true");
-    // The path the diagnostic names is the field to open.
-    expect(slot).toHaveAttribute("data-focus-node-id", "pop:pop_main");
-    expect(slot).toHaveAttribute("data-focus-path", WITH_NODE);
-    expect(slot).toHaveAttribute("data-focus-code", "E_LINK_TARGET_MISSING");
-    expect(screen.queryByTestId("diagnostic-no-target-fallback")).toBeNull();
+    expect(popNode()).toHaveClass("wb-node-focused");
+    // Open fields on that selection still opens the field the diagnostic names.
+    await user.click(screen.getByTestId("open-fields"));
+    expect(screen.getByTestId("slot-entity")).toHaveAttribute("data-focus-path", WITH_NODE);
 
     // Selecting another node on the graph closes the field.
-    fireEvent.click(document.querySelector('.react-flow__node[data-id="vendor:vendor_alpha"]')!);
-    await waitFor(() => expect(slot).toHaveAttribute("data-focus-node-id", ""));
+    pressGraphNode("vendor:vendor_alpha");
+    await user.click(screen.getByTestId("open-fields"));
+    await waitFor(() =>
+      expect(screen.getByTestId("slot-entity")).toHaveAttribute("data-focus-node-id", ""),
+    );
   });
 
   it("in Inspect a diagnostic focuses the graph and opens no form field", async () => {
     const { user } = await openWorld("broken");
-    await user.click(rowAt(WITH_NODE));
-    await waitFor(() =>
-      expect(document.querySelector('.react-flow__node[data-id="pop:pop_main"]')).toHaveClass(
-        "wb-node-focused",
-      ),
-    );
+    await user.click(within(rowAt(WITH_NODE)).getByTestId("show-on-graph"));
+    await waitFor(() => expect(popNode()).toHaveClass("wb-node-focused"));
+    await user.click(screen.getByTestId("open-fields"));
     const slot = screen.getByTestId("slot-entity");
     expect(slot).toHaveAttribute("data-focus-node-id", "");
     expect(slot).toHaveAttribute("data-focus-path", "");
+    // Open party shows the party, and opens no field either.
+    await user.click(within(rowAt(WITH_NODE)).getByTestId("open-party"));
+    expect(screen.getByTestId("entity-panel")).toHaveAttribute("data-node-id", "pop:pop_main");
+    expect(screen.getByTestId("slot-entity")).toHaveAttribute("data-focus-node-id", "");
   });
 
-  it("a diagnostic with no known location keeps the no-graph-target fallback", async () => {
+  it("a diagnostic with no known location says it has no graph target, and Open party opens its section", async () => {
     const { user } = await openWorld("broken");
     await editMode(user);
-    await user.click(rowAt(WITH_NODE));
-    const slot = screen.getByTestId("slot-entity");
-    await waitFor(() => expect(slot).toHaveAttribute("data-focus-path", WITH_NODE));
+    await user.click(within(rowAt(WITH_NODE)).getByTestId("open-party"));
+    await waitFor(() =>
+      expect(screen.getByTestId("slot-entity")).toHaveAttribute("data-focus-path", WITH_NODE),
+    );
 
     const row = rowAt("world.pops[].product_links");
     expect(row).toHaveAttribute("data-has-target", "false");
-    await user.click(row);
-    expect(screen.getByTestId("diagnostic-no-target-fallback").textContent).toContain(
-      "E_LINK_TARGET_MISSING",
-    );
-    expect(slot).toHaveAttribute("data-focus-node-id", "");
+    expect(within(row).getByTestId("diagnostic-no-target")).toHaveTextContent("no graph target");
+    expect(row.textContent).toContain("E_LINK_TARGET_MISSING");
+    expect(within(row).queryByTestId("show-on-graph")).toBeNull();
+    // It names no party: what opens is the config section it is about, and
+    // the field of the Pop is no longer the one that is open.
+    await user.click(within(row).getByTestId("open-party"));
+    expect(screen.getByTestId("section-fields")).toHaveAttribute("data-section", "world");
+    expect(screen.queryByTestId("slot-entity")).toBeNull();
   });
 });

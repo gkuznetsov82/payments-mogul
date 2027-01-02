@@ -2,7 +2,7 @@
 
 World Builder is a local app, separate from the simulation. It loads a world config, validates it with the simulation loader, draws it, edits it through named operations, and exports a YAML the loader accepts. It does not run the simulation.
 
-Specs: `docs/spec/74-world-builder-config-designer.md` (viewer), `docs/spec/97-world-builder-editor.md` (editor), `docs/spec/101-world-builder-mcp.md` (MCP), `docs/spec/102-world-builder-learning-path.md` (brief).
+Specs: `docs/spec/74-world-builder-config-designer.md` (viewer), `docs/spec/97-world-builder-editor.md` (editor), `docs/spec/101-world-builder-mcp.md` (MCP), `docs/spec/102-world-builder-learning-path.md` (brief), `docs/spec/104-world-builder-views.md` (page).
 
 ## Run the app
 
@@ -13,6 +13,21 @@ uvicorn engine.world_builder.service:app --port 8090
 ```
 
 The UI is at `http://127.0.0.1:8090/`. The same process serves the viewer endpoints (`/validate`, `/normalize`, `/analyze`) and the editor session API (`/session/...`, `/drafts`, `/operations`).
+
+## The page
+
+The page has six views. One is open at a time.
+
+| View | What it holds |
+|---|---|
+| **World** | The home view: the list of parties and config sections, and the labeled fields of the selection. In Edit the fields are a form. |
+| **Graph** | The topology or pipeline graph, with its minimap. A visualization; **Open fields** shows the selection in World. |
+| **Kits** | The kit catalogue and the form of the chosen kit. |
+| **Checks** | The diagnostics. **Open party** shows the party in World; **Show on graph** centers the graph target. A diagnostic the loader gives no location for (its warnings) names the party whose id its message quotes, when that is one vendor, product or Pop of the draft; otherwise the row says it has no graph target. |
+| **Assistant** | The design assistant. |
+| **Draft** | The draft YAML, open and paste, Validate, Normalize, Analyze, and the normalized preview. |
+
+The bar above the views shows the draft name, the validity badge, and whether the draft is saved. **Undo**, **Save draft** and **Export** stay on it. Its menu holds New world, Open a template, Open YAML, Reopen draft, Close, Redo, and the Inspect / Edit switch. The banner of a draft with hard errors shows on every view.
 
 ## Drafts
 
@@ -31,25 +46,44 @@ A change is a batch of named operations. **Preview** applies the batch to a copy
 
 Operation and kit forms are generated from the operation catalog, at every depth: an object is a group of fields, a list is a set of rows, a map is a set of key and value rows. An argument that names an existing vendor, product, Pop, profile, role, intent, fee, demand, container or ledger is a picker of the entries of the draft. Required fields and required money facts are marked before submit. A raw JSON input remains only for `fees[].filter`.
 
+Three pickers offer only the entries that can work. The author may still type an id a picker does not offer.
+
+| Picker | Offers | Entry field of `helpers.references` |
+|---|---|---|
+| Issuer profile | Profiles that post on `customer_funds` | `profile` entries: `posts_customer_funds` |
+| Funding rail | Products whose profile declares `Load` | `product` entries: `declares_load` |
+| Custodian role | Roles that resolve to a `CustodianProduct` | `role` entries: `resolves_to_class` |
+
+The argument's `x-ref` names the condition in `where`. On a role selector the condition sits on the `product_id` part.
+
 ### What a preview reports
 
-Besides the diff and the diagnostics, a preview carries two editor findings. Neither is a validation code, and neither blocks Confirm or Export.
+Besides the diff and the diagnostics, a preview carries three editor findings. None is a validation code, and none blocks Confirm or Export.
 
-- **Route mismatches** (`route_mismatches`). A purchase or a refund reaches an instrument under an intent id its issuer profile does not post on. Each entry names the channel, the instrument, the message, the id that arrives, the ids the profile posts on, and the consequence: the purchase does not lower the balance, or the refund does not raise it. The page shows them as warnings above the diff.
-- **Companion fixes** (`companion_fixes`). The batch leaves a hard error that a known list of operations repairs. Two cases are offered: a second product added to a vendor that fee or settlement contracts name without a product (`E_INVOICE_PARTY_PRODUCT_MISSING`), and a load debtor out of step with whether any Pop is banked (`E_POP_SETTLEMENT_INVALID`). The editor never applies a fix unasked. The author adds its operations to the batch and previews again.
+- **Route mismatches** (`route_mismatches`). A purchase or a refund reaches an instrument under an intent id its issuer profile does not post on. Each entry names the channel, the instrument, the message, the id that arrives, the ids the profile posts on, and the consequence: the purchase does not lower the balance, or the refund does not raise it. The report follows what the run posts. A purchase moves the balance when the profile posts on an id the message arrives under, or on an id the profile forwards it as, and that posting debits the holder's `customer_funds` row. A refund moves it when such a posting credits that row. The other ledger of the posting may be any ledger. The page shows mismatches as warnings above the diff.
+- **Companion fixes** (`companion_fixes`). Each entry is `{fix_id, kind, code, text, operations}`. The editor never applies a fix unasked, and never applies an offer unasked. The author adds the entry's operations to the batch and previews again.
+  - `kind: "fix"` repairs the validation code `code`. Two cases are offered: a second product added to a vendor that fee or settlement contracts name without a product (`E_INVOICE_PARTY_PRODUCT_MISSING`), and a load debtor out of step with whether any Pop is banked (`E_POP_SETTLEMENT_INVALID`).
+  - `kind: "offer"` is an optional change. Its `code` is null. See **Other load fees** below.
+- **Withheld fixes** (`withheld_fixes`). Each entry is `{code, reason, text}`: the validation code a fix would have repaired, a stable reason, and a text that says no fix is offered, for which contract sides, and why. The list is present on every preview and is empty when nothing was withheld.
 
 A fix changes who is named on a contract. It opens no money.
 
 - **Second product.** Each contract side that names the vendor alone is pointed at a role that names the product the vendor owned before the batch. The fix uses a role that already names that product, or binds a new one. The original role stays.
-- **No new role on an instrument for another product.** When a settlement demand is paid, the simulation runs the items it triggers at every product the instrument names by `product_id`. A new role that names a product the instrument does not name yet would make that product settle the instrument's demands too. Such a side gets no fix. When the fix repairs another side, its text names this one. When it repairs none, no fix is offered and the loader's error stands.
+- **No new role on an instrument for another product.** When a settlement demand is paid, the simulation runs the items it triggers at every product the instrument names by `product_id`. A new role that names a product the instrument does not name yet would make that product settle the instrument's demands too. Such a side gets no fix. The preview says so in `withheld_fixes`, with the reason `would_add_product_to_settlement_chain`, whether or not a fix repairs other sides. The loader's error stands for that side.
 - **Load debtor.** With a banked Pop the debtor of `sd_load_pop_to_rail` becomes `load_payer`, and the demand and `fee_funding_rail_load` also trigger on `Load-Funding`. With no banked Pop the debtor becomes `ctx.pop`.
+- **Other load fees.** A custodian forwards a banked `Load` to the rail as `Load-Funding`. `kit_bank_pop` and the debtor fix add that trigger to `sd_load_pop_to_rail` and to `fee_funding_rail_load` only. Any other fee of that rail whose triggers include `Load` and omit `Load-Funding` does not accrue on a banked load. The preview names each such fee in an offer (`fix_id` `load_funding_trigger:<profile>/<fee>`) whose one operation is `update_fee` with the trigger added. The fee stays as written unless the author accepts the offer, so a fee meant for unbanked loads only is left alone. Accepting changes no opening amount and no payment source. The offer is made when the first Pop is banked, when the debtor fix is offered, and when the batch created or changed that rail profile while a Pop is banked.
+
+A preview note carries `kind`, `message`, `operation` (the operation that wrote it), and `from_kit` (the kit that operation ran in, or null).
 
 ### Kits
 
 A kit is a named batch of primitive operations. The preview shows the expanded batch.
 
-- A kit reads an omitted purchase, refund or authorization intent id from the routes and issuer profiles the document already has, and the preview says where it was read. When the document gives several candidates for a purchase or refund id that moves money, the preview is refused with `missing_argument` and lists them; the form offers them. An omitted authorization id with no single answer is not refused: the kit's suggestion is used and shown as a `default_applied` note. An id the author gives is always used.
-- `kit_prepaid_issuer` also binds the roles existing routes read through `ctx.instrument.<role>`. `instrument_roles` names a selector where the document gives several. The kit declares the `Onboard` intent, and an onboarding fee can be attached.
+- A kit reads an omitted purchase, refund or authorization intent id from the routes and issuer profiles the document already has, and the preview says where it was read. The purchase ids of an issuer profile are the triggers of its postings that debit `customer_funds`, its refund ids the triggers of those that credit it, and an id the profile forwards counts when the forwarded id is one. When the document gives several candidates for a purchase or refund id that moves money, the preview is refused with `missing_argument` and lists them; the form offers them. An id the author gives is always used.
+- An omitted authorization id is read from existing routes. When they give no single answer, the candidates are the destination's incoming intent ids that no channel yet delivers for that authorization. One candidate is used, and the preview says so. Several, or none while the destination declares incoming ids, are refused with `missing_argument` and list the destination's ids: the id is asked, not guessed. The kit's own suggestion is used only when the destination declares no incoming id, and the kit then declares that id on the destination.
+- `kit_prepaid_issuer` also binds the roles existing routes read through `ctx.instrument.<role>`, including the roles a fee or a settlement demand on a route reads that way. `instrument_roles` names a selector where the document gives several; a role the kit cannot copy and the author did not give is refused with `missing_argument`. The kit declares the `Onboard` intent, and an onboarding fee can be attached.
+- `kit_prepaid_issuer` declares the purchase and refund intent ids it posts on as incoming intents of its own profile, with no onward route. An issuer built before any channel therefore loads. A route added later that delivers a different id is reported as a mismatch. The loader still rejects a posting whose trigger no profile declares or forwards (`E_FEE_TRIGGER_UNKNOWN`).
+- Two roles of one party a kit creates may not share a name. Such a call is refused and names both arguments. The kit does not keep one binding and drop the other.
 - `kit_four_party_card_path` settles purchases and refunds at the scheme: a purchase demand from the instrument to the scheme, the reverse refund demand, and one settlement container on the scheme. `scheme.settlement_opening_amount` is a required money fact; `0` is allowed. `kit_channel` and `kit_path_sink` used alone author no settlement.
 - A kit that opens or pays money names the profile and field, the holder, the opening amount, the payment source, and the runtime resolution. An omitted fact is refused by name.
 
@@ -64,7 +98,7 @@ A delete takes `on_reference`: `refuse` (default), `rebind`, `remove_dependents`
 
 The in-app assistant calls an OpenAI-compatible endpoint with a key the user types. The key is held in process memory only and is dropped on Disconnect, when the session closes, and when the process ends. If the endpoint repeats the key in a reply, a tool call or an error, World Builder shows `[redacted]` in its place. A key shorter than 8 characters is treated as a placeholder for an endpoint that needs no key, and is not masked in replies. The assistant status says which case holds in `key_scrubbed`.
 
-The assistant proposes previews. It cannot confirm, undo or export; the user does those in the page. It tells the user about route mismatches and companion fixes in a preview. It leaves a kit's intent ids out unless the user named them, and asks the user to choose when a kit lists candidates.
+The assistant is the Assistant view. It proposes previews. It cannot confirm, undo or export; the user does those in the page. It tells the user about route mismatches, companion fixes and withheld fixes in a preview. An offer is optional: the assistant names the fee and leaves it as written unless the user accepts. It leaves a kit's intent ids out unless the user named them, and asks the user to choose when a kit lists candidates, an authorization id included.
 
 ## MCP server
 
@@ -132,11 +166,13 @@ Without `--with-ui` the MCP process has its own sessions. It is not attached to 
 | `list_drafts` | nothing | none |
 | `export_world` | nothing | `session_id` |
 
-These are the twelve editor tools. Every result is JSON. It includes `session_id`, and a preview includes `preview_id`. A refusal has `isError: true`, a `reason`, and a `message`.
+These are the twelve editor tools. Every result is JSON. It includes `session_id`, and a preview includes `preview_id`.
+
+A refused tool has `isError: true`. Its result is `ok: false`, a stable `reason`, and a `message`. `confirmation_required` refuses an apply or an undo that was not confirmed. `export_refused` refuses an export the loader would reject and lists the blocking errors. Any other refusal keeps the reason the session or the operation returns; a refused batch has reason `operation_refused` and carries the operation's own refusal in `refusal`. A refusal carries no document: `yaml_text`, `document` and `normalized_yaml` never appear in one.
 
 `list_operations` with only `session_id` returns an index of names and argument names. Give `group` or `names` for the argument schemas. The whole catalog is the resource `payments-mogul://operations`.
 
-`preview_operations` returns the diff, the diagnostics, the money facts, and the `route_mismatches` and `companion_fixes` of the preview in full. The model tells the user about both. To accept a fix, it previews the same batch again with the fix's operations added.
+`preview_operations` returns the diff, the diagnostics, the money facts, the notes, and the `route_mismatches`, `companion_fixes` and `withheld_fixes` of the preview in full. Each note carries `kind`, `message` and `operation`. The model tells the user about all three findings, and the `next` text of the result names each list that is not empty. To accept a fix, it previews the same batch again with the fix's operations added. An entry of kind `offer` is optional: the model asks the user, and the fee stays as written unless the user accepts.
 
 No tool takes YAML as an edit, and no tool writes a world file. The fee-document tools of chapter `99` are not in this delivery.
 
@@ -176,7 +212,7 @@ With no applied batch the reason is `nothing_to_undo`. The result has the new `r
 
 | Prompt | Purpose |
 |---|---|
-| `design_world` | Start from the brief, read the summary, propose operations, report route mismatches and companion fixes, wait for confirm |
+| `design_world` | Start from the brief, read the summary, propose operations, report route mismatches, companion fixes, offers and withheld fixes, wait for confirm |
 | `add_party` | Create one kit party and name any missing money facts. Argument: `kind` |
 | `fee_from_document` | The local fee-document workflow of chapter `99`. Its tools arrive with a later delivery |
 

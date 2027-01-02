@@ -1,6 +1,6 @@
-"""Capture the payloads of the route-mismatch and companion-fix tests of the
-preview dialog into `previewFindingsPayloads.json` (read by
-`previewFindingsHarness.ts`).
+"""Capture the payloads of the route-mismatch, companion-fix, optional-change
+and withheld-fix tests of the preview dialog into
+`previewFindingsPayloads.json` (read by `previewFindingsHarness.ts`).
 
     python world-builder-frontend/src/__tests__/fixtures/capture_preview_findings.py \\
         world-builder-frontend/src/__tests__/fixtures/previewFindingsPayloads.json .
@@ -22,6 +22,19 @@ only (spec 97 criteria 24 and 29): a second product on a shipped issuer
 (the party fix), the same batch with the fix, a prepaid issuer whose
 purchase and refund ids no route delivers (two mismatches), both in one
 batch, and an edit that gives neither.
+
+`default_offer_*`: the same world with its first Pop taken out of the bank
+and a second fee per load on the rail, under an id of its own and triggered
+by `Load` alone (spec 97 criterion 33). Banking the Pop again is previewed
+three ways: as written (the debtor fix and an entry of kind `offer`), with
+the fix (valid, the offer alone), and with the fix and the offer (nothing
+left to offer).
+
+`default_withheld_*`: the same world with a fee side read through a role that
+both issuers bind to the first issuer's vendor (criterion 38). A second
+product on that issuer is previewed as written (a fix for the other sides and
+one entry of `withheld_fixes`) and with that fix (no fix, the withheld entry
+alone).
 
 `small_*`: a world built from the kits on `blank_v3`, with one banked Pop, in
 which whole flows are captured: an MCP host opens it and proposes to unbank
@@ -133,7 +146,8 @@ def codes(body):
 
 def trimmed(body):
     """A preview body without the two parts no test reads from a preview."""
-    assert {"route_mismatches", "companion_fixes", "document", "analysis"} <= set(body)
+    assert {"route_mismatches", "companion_fixes", "withheld_fixes", "document", "analysis"} <= set(body)
+    assert all(set(n) >= {"kind", "message", "operation", "from_kit"} for n in body["notes"])
     return {k: v for k, v in body.items() if k not in ("document", "analysis")}
 
 
@@ -141,12 +155,38 @@ def kept(answer):
     return {"status": answer["status"], "body": trimmed(answer["body"])}
 
 
+def entries(body, kind):
+    """The entries of `companion_fixes[]` of one kind: fixes first, then offers."""
+    found = body["companion_fixes"]
+    for entry in found:
+        assert set(entry) == {"fix_id", "kind", "code", "text", "operations"}, entry
+        assert entry["operations"] and all(set(o) == {"op", "args"} for o in entry["operations"])
+        assert (entry["kind"], entry["code"] is None) in (("fix", False), ("offer", True)), entry
+    kinds = [entry["kind"] for entry in found]
+    assert kinds == sorted(kinds), kinds
+    return [entry for entry in found if entry["kind"] == kind]
+
+
 def one_fix(body, code):
-    fixes = body["companion_fixes"]
+    """The one fix of a preview that offers nothing else."""
+    fixes = entries(body, "fix")
     assert len(fixes) == 1 and fixes[0]["code"] == code, fixes
-    assert set(fixes[0]) == {"fix_id", "code", "text", "operations"}
-    assert fixes[0]["operations"] and all(set(o) == {"op", "args"} for o in fixes[0]["operations"])
+    assert entries(body, "offer") == [], body["companion_fixes"]
     return fixes[0]
+
+
+def profile_of(parsed, profile_id):
+    return next(p for p in parsed["pipeline"]["pipeline_profiles"]
+                if p["pipeline_profile_id"] == profile_id)
+
+
+def fees_of(profile):
+    return [(seq, fee) for seq in profile.get("fee_sequences") or [] for fee in seq.get("fees") or []]
+
+
+def demands_of(profile):
+    return [demand for seq in profile.get("settlement_demand_sequences") or []
+            for demand in seq.get("settlement_demands") or []]
 
 
 # ------------------------------------------- the assistant's scripted model
@@ -189,12 +229,14 @@ threading.Thread(target=MODEL.serve_forever, daemon=True).start()
 out = {
     "_note": (
         "Captured from the World Builder process (python -m engine.world_builder.mcp "
-        "--with-ui) on 2026-12-31 by capture_preview_findings.py, for the route-mismatch and "
-        "companion-fix tests of the preview dialog. Each entry is {status, body} as the "
+        "--with-ui) on 2027-01-02 by capture_preview_findings.py, for the route-mismatch, "
+        "companion-fix, optional-change and withheld-fix tests of the preview dialog. Each entry is {status, body} as the "
         "service answered (an assistant message also keeps the `request` it answered), with "
         "these cuts: every preview body (also the one inside an assistant answer) is without "
         "`document` and `analysis`; `small_catalog` keeps the operations the tests open. `default_*` is configs/prototype_v3_runtime_example.yaml "
-        "unchanged; `small_*` is a world built from the kits on blank_v3 (see the script). "
+        "unchanged; `default_offer_*` and `default_withheld_*` are that world after the setup "
+        "batches of the script (a second load fee on the rail with the Pop unbanked; a fee side "
+        "read through a role both issuers bind to one vendor); `small_*` is a world built from the kits on blank_v3 (see the script). "
         "Regenerate with the script rather than edit by hand."
     ),
 }
@@ -279,6 +321,140 @@ try:
     out["default_unrelated"] = kept(plain)
     # No fix was applied by any of these previews: the draft is as it was opened.
     assert ok(call("GET", f"/session/{sid}"))["body"]["revision"] == state["body"]["revision"]
+    ok(call("POST", f"/session/{sid}/close", {"on_dirty": "discard"}))
+
+    # ============== the default world with a second load fee (criterion 33)
+    # The first Pop is taken out of its bank with the debtor fix, the rail's
+    # load demand and load fee go back to `Load` alone, and the rail gets a
+    # second fee per load under an id of its own. Then the Pop is banked again.
+    LOAD_DEMAND, LOAD_FEE, EXTRA_FEE = "sd_load_pop_to_rail", "fee_funding_rail_load", "fee_rail_load_notice"
+    state = ok(call("POST", "/session/open", {"yaml_text": world_text, "label": "default-world-offer.yaml"}))
+    sid = state["body"]["session_id"]
+    parsed = state["body"]["document"]["parsed"]
+    pop = parsed["world"]["pops"][0]
+    pop_id, bank, cash_share = pop["pop_id"], pop["own_funds"]["custodian_product"], pop["own_funds"]["cash_share"]
+    opening_row = next(
+        row for v in parsed["world"]["vendor_agents"] for p in v["products"]
+        if p["product_id"] == bank["product_id"]
+        for row in p["deposit_opening_balances"] if row["holder_id"] == pop_id)
+    rail_profile = next(p for p in parsed["pipeline"]["pipeline_profiles"]
+                        if any(d["settlement_demand_id"] == LOAD_DEMAND for d in demands_of(p)))
+    rail_profile_id = rail_profile["pipeline_profile_id"]
+    load_sequence, load_fee = next((seq, fee) for seq, fee in fees_of(rail_profile) if fee["fee_id"] == LOAD_FEE)
+    assert all(fee["fee_id"] != EXTRA_FEE for _, fee in fees_of(rail_profile))
+
+    unbank = [op("unbind_pop_custodian", pop_id=pop_id)]
+    unbanked = preview(sid, unbank + one_fix(preview(sid, unbank)["body"], DEBTOR_CODE)["operations"])
+    assert unbanked["body"]["valid"] is True and unbanked["body"]["companion_fixes"] == []
+    ok(call("POST", f"/session/{sid}/apply", {"preview_id": unbanked["body"]["preview_id"]}))
+    second_fee = preview(sid, [
+        op("add_fee", pipeline_profile_id=rail_profile_id, sequence_id=load_sequence["sequence_id"],
+           fee_id=EXTRA_FEE, trigger_ids=["Load"], beneficiary_role=load_fee["beneficiary_role"],
+           beneficiary_product_role=load_fee["beneficiary_product_role"], payer_role=load_fee["payer_role"],
+           settlement_value_date_policy="same_day", count_cost={"amount": 0.05, "currency": "USD"}),
+        op("update_settlement_demand", pipeline_profile_id=rail_profile_id,
+           settlement_demand_id=LOAD_DEMAND, trigger_ids=["Load"]),
+        op("update_fee", pipeline_profile_id=rail_profile_id, fee_id=LOAD_FEE, trigger_ids=["Load"]),
+    ])
+    # No Pop is banked: nothing forwards Load-Funding, and nothing is offered.
+    assert second_fee["body"]["valid"] is True and second_fee["body"]["companion_fixes"] == []
+    ok(call("POST", f"/session/{sid}/apply", {"preview_id": second_fee["body"]["preview_id"]}))
+
+    def triggers(body, fee_id):
+        profile = profile_of(body["document"]["parsed"], rail_profile_id)
+        return next(fee["trigger_ids"] for _, fee in fees_of(profile) if fee["fee_id"] == fee_id)
+
+    BANK_AGAIN = [
+        op("bind_pop_custodian", pop_id=pop_id, custodian_product=bank, cash_share=cash_share),
+        op("set_deposit_opening", vendor_id=bank["vendor_id"], product_id=bank["product_id"],
+           holder_id=pop_id, claim_ref=opening_row["claim_ref"],
+           opening_amount=opening_row["opening_amount"]),
+    ]
+    pv = preview(sid, BANK_AGAIN)
+    assert pv["body"]["valid"] is False and codes(pv["body"]) == [DEBTOR_CODE]
+    (debtor_again,) = entries(pv["body"], "fix")
+    (offer,) = entries(pv["body"], "offer")
+    assert debtor_again["code"] == DEBTOR_CODE
+    assert offer["fix_id"] == f"load_funding_trigger:{rail_profile_id}/{EXTRA_FEE}"
+    assert offer["operations"] == [op("update_fee", pipeline_profile_id=rail_profile_id,
+                                      fee_id=EXTRA_FEE, trigger_ids=["Load", "Load-Funding"])]
+    assert pv["body"]["withheld_fixes"] == [] and pv["body"]["route_mismatches"] == []
+    out["default_offer_bank"] = kept(pv)
+
+    # With the fix: valid, and the offer is still only offered. The fix added
+    # the trigger to the demand and to the fee the loader requires it on; the
+    # other fee is as it was written.
+    fixed = preview(sid, BANK_AGAIN + debtor_again["operations"])
+    assert fixed["body"]["valid"] is True and fixed["body"]["companion_fixes"] == [offer]
+    assert fixed["body"]["operations"] == BANK_AGAIN + debtor_again["operations"]
+    assert triggers(fixed["body"], LOAD_FEE) == ["Load", "Load-Funding"]
+    assert triggers(fixed["body"], EXTRA_FEE) == ["Load"]
+    out["default_offer_bank_fixed"] = kept(fixed)
+
+    # With the fix and the offer: the fee has the trigger and nothing is offered.
+    taken = preview(sid, BANK_AGAIN + debtor_again["operations"] + offer["operations"])
+    assert taken["body"]["valid"] is True and taken["body"]["companion_fixes"] == []
+    assert triggers(taken["body"], EXTRA_FEE) == ["Load", "Load-Funding"]
+    out["default_offer_bank_fixed_offered"] = kept(taken)
+    # None of the three previews changed the draft.
+    assert ok(call("GET", f"/session/{sid}"))["body"]["revision"] == 2
+    ok(call("POST", f"/session/{sid}/close", {"on_dirty": "discard"}))
+
+    # ==================== the default world with a withheld fix (criterion 38)
+    # Both issuers bind a role to the first issuer's vendor alone, and a fee
+    # of another party is paid through the instrument's role of that name: the
+    # first issuer pays that fee for either card. A second product on it makes
+    # the vendor ambiguous, and a role that would name its product on the
+    # other issuer's card would add that product to that card's chain.
+    WITHHELD_REASON = "would_add_product_to_settlement_chain"
+    state = ok(call("POST", "/session/open", {"yaml_text": world_text, "label": "default-world-withheld.yaml"}))
+    sid = state["body"]["session_id"]
+    parsed = state["body"]["document"]["parsed"]
+    issuers = [(v["vendor_id"], p) for v in parsed["world"]["vendor_agents"]
+               for p in v["products"] if p["product_class"] == PREPAID]
+    assert len(issuers) == 2 and issuers[0][0] != issuers[1][0]
+    payer_vendor = issuers[0][0]
+    own = {rail_profile_id, *(p["pipeline_profile_id"] for _, p in issuers)}
+    other_profile, (_, other_fee) = next(
+        (p["pipeline_profile_id"], entry) for p in parsed["pipeline"]["pipeline_profiles"]
+        if p["pipeline_profile_id"] not in own
+        for entry in fees_of(p) if entry[1].get("payer_role") == "ctx.instrument")
+    shared = preview(sid, [
+        *(op("set_role_binding", vendor_id=vendor_id, product_id=product["product_id"],
+             role="scheme_payer", selector={"agent_id": payer_vendor}) for vendor_id, product in issuers),
+        op("set_fee_parties", pipeline_profile_id=other_profile, fee_id=other_fee["fee_id"],
+           payer_role="ctx.instrument.scheme_payer"),
+    ])
+    assert shared["body"]["valid"] is True and shared["body"]["companion_fixes"] == []
+    assert shared["body"]["withheld_fixes"] == []
+    ok(call("POST", f"/session/{sid}/apply", {"preview_id": shared["body"]["preview_id"]}))
+
+    def one_withheld(body):
+        (entry,) = body["withheld_fixes"]
+        assert set(entry) == {"code", "reason", "text"}
+        assert entry["code"] == PARTY_CODE and entry["reason"] == WITHHELD_REASON
+        assert f"fee '{other_fee['fee_id']}' payer_role of profile '{other_profile}'" in entry["text"]
+        return entry
+
+    SECOND_AGAIN = [
+        op("create_profile", pipeline_profile_id="second_product_pipeline"),
+        op("create_product", vendor_id=payer_vendor, product_id="prod_second",
+           product_label="Second product", product_class="SinkProduct",
+           pipeline_profile_id="second_product_pipeline"),
+    ]
+    pv = preview(sid, SECOND_AGAIN)
+    assert pv["body"]["valid"] is False and codes(pv["body"]) == [PARTY_CODE]
+    partial_fix = one_fix(pv["body"], PARTY_CODE)
+    one_withheld(pv["body"])
+    out["default_withheld_second_product"] = kept(pv)
+
+    # With the fix for the other sides: the error stands for the side kept
+    # off, no fix is offered, and the preview says so.
+    left = preview(sid, SECOND_AGAIN + partial_fix["operations"])
+    assert left["body"]["valid"] is False and codes(left["body"]) == [PARTY_CODE]
+    assert left["body"]["companion_fixes"] == []
+    assert one_withheld(left["body"]) == one_withheld(pv["body"])
+    out["default_withheld_second_product_fixed"] = kept(left)
     ok(call("POST", f"/session/{sid}/close", {"on_dirty": "discard"}))
 
     # ================================================ the small world

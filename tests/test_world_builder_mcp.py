@@ -1311,6 +1311,7 @@ def test_preview_operations_returns_route_mismatches_and_companion_fixes_in_full
     }
     fix = {
         "fix_id": "E_POP_SETTLEMENT_INVALID:profile_rail",
+        "kind": "fix",
         "code": "E_POP_SETTLEMENT_INVALID",
         "text": "Make load_payer the debtor of the load demand of profile_rail.",
         "operations": [{"op": "set_demand_parties", "args": {
@@ -1746,16 +1747,20 @@ def test_world_builder_readme_describes_undo_export_and_the_preview_findings() -
                   "`export_refused`", "`yaml_text`", "writes no file", "there is no redo tool"):
         assert words in readme, words
     # What a preview reports.
-    for words in ("`route_mismatches`", "`companion_fixes`", "`E_INVOICE_PARTY_PRODUCT_MISSING`",
+    for words in ("`route_mismatches`", "`companion_fixes`", "`withheld_fixes`",
+                  "`E_INVOICE_PARTY_PRODUCT_MISSING`",
                   "`E_POP_SETTLEMENT_INVALID`", "never applies a fix unasked",
-                  "neither blocks Confirm or Export"):
+                  "none blocks Confirm or Export"):
         assert words in readme, words
-    # Kits, delete and forms. Several candidates refuse a money-moving id only
-    # (spec 97 §Fitting kits to existing routes); an authorization id takes the suggestion.
+    # Kits, delete and forms. Several candidates refuse a money-moving id
+    # (spec 97 §Fitting kits to existing routes), and since ADR-0012 decision
+    # 33 an authorization id the destination does not settle is asked too.
+    assert "the kit's suggestion is used and shown as a `default_applied` note" not in readme
     for words in ("several candidates for a purchase or refund id that moves money, the preview is "
                   "refused with `missing_argument`",
-                  "An omitted authorization id with no single answer is not refused: the kit's "
-                  "suggestion is used and shown as a `default_applied` note",
+                  "the candidates are the destination's incoming intent ids that no channel yet delivers",
+                  "the id is asked, not guessed",
+                  "The kit's own suggestion is used only when the destination declares no incoming id",
                   "`instrument_roles`", "`ctx.instrument.<role>`", "`Onboard`",
                   "settles purchases and refunds at the scheme", "`scheme.settlement_opening_amount`",
                   "`cascade` also deletes the vendor", "does not offer `rebind`",
@@ -1764,9 +1769,10 @@ def test_world_builder_readme_describes_undo_export_and_the_preview_findings() -
     # What a companion fix does and where it offers none; the delete that answers in a batch.
     for words in ("A fix changes who is named on a contract. It opens no money.",
                   "No new role on an instrument for another product",
-                  # A side kept off is named only in the text of a fix that repairs another side.
-                  "Such a side gets no fix. When the fix repairs another side, its text names this one. "
-                  "When it repairs none, no fix is offered and the loader's error stands.",
+                  # A side kept off is said in `withheld_fixes`, with a fix beside it or without
+                  # (ADR-0012 decision 38).
+                  "Such a side gets no fix. The preview says so in `withheld_fixes`, with the reason "
+                  "`would_add_product_to_settlement_chain`, whether or not a fix repairs other sides.",
                   "the debtor of `sd_load_pop_to_rail` becomes `load_payer`",
                   "the refusal is raised for the delete that leaves the vendor empty"):
         assert words in readme, words
@@ -2818,7 +2824,8 @@ def test_preview_operations_returns_the_companion_fix_the_editor_finds(tool_host
     assert preview["valid"] is False
     assert [e["code"] for e in preview["validation"]["errors"]] == ["E_INVOICE_PARTY_PRODUCT_MISSING"]
     (fix,) = preview["companion_fixes"]
-    assert set(fix) == {"fix_id", "code", "text", "operations"}
+    assert set(fix) == {"fix_id", "kind", "code", "text", "operations"}
+    assert fix["kind"] == "fix" and preview["withheld_fixes"] == []
     assert fix["code"] == "E_INVOICE_PARTY_PRODUCT_MISSING"
     assert fix["fix_id"] == "E_INVOICE_PARTY_PRODUCT_MISSING:vendor_alpha"
     assert "'prod_prepaid_alpha' of vendor 'vendor_alpha'" in fix["text"]
@@ -2826,6 +2833,8 @@ def test_preview_operations_returns_the_companion_fix_the_editor_finds(tool_host
     assert all(call["args"]["pipeline_profile_id"] == "prepaid_card_pipeline" for call in fix["operations"])
     assert preview["route_mismatches"] == []
     assert "companion_fixes is not empty (1)" in preview["next"]
+    assert "1 of kind fix" in preview["next"] and "kind offer" not in preview["next"]
+    assert "withheld_fixes" not in preview["next"]
     assert result_text(preview)  # strict JSON
 
     # The tool applied nothing: the draft is as it was opened.
@@ -2893,3 +2902,544 @@ def test_preview_operations_returns_the_route_mismatches_the_editor_finds(tool_h
     assert not is_error, fitted
     assert fitted["valid"] is True and fitted["route_mismatches"] == []
     assert "route_mismatches" not in fitted["next"]
+
+
+# ------------------------- the refusal shape (spec 101 §Editor tools, handoff 105)
+#
+# A refused tool returns `ok: false`, a stable `reason` and a `message`, and
+# carries no document. `confirmation_required` and `export_refused` are the
+# two reasons chapter 101 names; any other refusal keeps the reason the
+# session or the operation returns.
+
+DOCUMENT_KEYS = ("yaml_text", "document", "normalized_yaml")
+# A two-product issuer world, as text: duplicate ids make a lookup ambiguous.
+TWO_ALIKE_YAML = """\
+scenario: {id: prototype_vendor_pop_v1, seed: 3}
+world:
+  vendor_agents:
+    - vendor_id: v_one
+      products: [{product_id: p_same, product_class: SinkProduct}]
+    - vendor_id: v_two
+      products: [{product_id: p_same, product_class: SinkProduct}]
+"""
+
+
+def _keys_of(value: Any) -> set[str]:
+    """Every key anywhere in a JSON value."""
+    if isinstance(value, dict):
+        found = set(value)
+        for sub in value.values():
+            found |= _keys_of(sub)
+        return found
+    if isinstance(value, list):
+        return set().union(*[_keys_of(sub) for sub in value]) if value else set()
+    return set()
+
+
+def _is_refusal(body: Any, is_error: bool, reason: str, where: Any) -> dict[str, Any]:
+    assert is_error is True, where
+    assert isinstance(body, dict) and body["ok"] is False, where
+    assert body["reason"] == reason, (where, body)
+    assert isinstance(body["message"], str) and body["message"].strip(), where
+    # The three come first, so a host that shows the head of a result shows them.
+    assert list(body)[:3] == ["ok", "reason", "message"], where
+    assert not _keys_of(body) & set(DOCUMENT_KEYS), (where, sorted(_keys_of(body)))
+    assert "preview_id" not in body or reason in ("confirmation_required", "stale_preview",
+                                                  "preview_not_found"), where
+    result_text(body)       # strict JSON
+    return body
+
+
+def _refusal_cases(host: ToolHost, drafts_dir: Path) -> list[tuple[str, dict[str, Any], str]]:
+    """`(tool, arguments, reason)` for every refusal a tool can answer with.
+    The sessions the arguments name are opened here."""
+    opened, _ = host.call("open_session", {"template": TEMPLATE})
+    sid = opened["session_id"]
+    broken = host.call("open_session", {"yaml_text": "world: [unclosed"})[0]["session_id"]
+    blank = host.call("open_session", {"template": "blank_v3"})[0]["session_id"]
+    alike = host.call("open_session", {"yaml_text": TWO_ALIKE_YAML})[0]["session_id"]
+    fresh = host.call("open_session", {"template": TEMPLATE})[0]["session_id"]
+    seed = [{"op": "set_scenario", "args": {"seed": ORIGINAL_SEED + 1}}]
+    label = [{"op": "update_vendor", "args": {"vendor_id": "vendor_alpha", "vendor_label": "Alpha Cards"}}]
+
+    def preview(batch: list[dict[str, Any]]) -> str:
+        body, is_error = host.call("preview_operations", {"session_id": sid, "operations": batch})
+        assert not is_error, body
+        return body["preview_id"]
+
+    first, second, pending = preview(seed), preview(label), None
+    applied, is_error = host.call("apply_preview", {"session_id": sid, "preview_id": first, "confirm": True})
+    assert not is_error, applied
+    pending = preview(label)                 # made on the current revision
+    revision = applied["revision"]
+    # A draft file that is no draft record.
+    drafts_dir.mkdir(parents=True, exist_ok=True)
+    saved, _ = host.call("save_draft", {"session_id": fresh, "label": "kept"})
+    assert saved["path"].endswith(saved["draft_id"] + drafts_store._DRAFT_SUFFIX)
+    garbled = Path(saved["path"]).with_name("draft_garbled" + drafts_store._DRAFT_SUFFIX)
+    garbled.write_text("{ not json", encoding="utf-8")
+
+    missing = "sess_not_open"
+    cases: list[tuple[str, dict[str, Any], str]] = [
+        # open_session
+        ("open_session", {"template": TEMPLATE, "draft_id": "draft_x"}, "ambiguous_source"),
+        ("open_session", {"template": "no_such_template"}, "invalid_arguments"),
+        ("open_session", {"draft_id": "no_such_draft"}, "draft_not_found"),
+        ("open_session", {"draft_id": "../elsewhere"}, "invalid_draft_id"),
+        ("open_session", {"draft_id": "draft_garbled"}, "draft_unreadable"),
+        ("open_session", {"yaml_text": "a: \ud800"}, "invalid_text"),
+        ("open_session", {"label": 7}, "invalid_arguments"),
+        ("open_session", {"colour": "red"}, "invalid_arguments"),
+        # get_world_summary
+        ("get_world_summary", {"session_id": missing}, "session_not_found"),
+        ("get_world_summary", {}, "invalid_arguments"),
+        # get_entity
+        ("get_entity", {"session_id": missing, "kind": "vendor", "id": "x"}, "session_not_found"),
+        ("get_entity", {"session_id": sid, "kind": "vendor", "id": "no_such_vendor"}, "entity_not_found"),
+        ("get_entity", {"session_id": sid, "kind": "fee", "id": "no_such_fee"}, "entity_not_found"),
+        ("get_entity", {"session_id": sid, "kind": "galaxy", "id": "x"}, "invalid_arguments"),
+        ("get_entity", {"session_id": sid, "kind": "vendor"}, "invalid_arguments"),
+        ("get_entity", {"session_id": broken, "kind": "vendor", "id": "x"}, "document_unparsed"),
+        ("get_entity", {"session_id": alike, "kind": "product", "id": "p_same"}, "ambiguous_entity"),
+        # list_diagnostics
+        ("list_diagnostics", {"session_id": missing}, "session_not_found"),
+        ("list_diagnostics", {"session_id": 12}, "invalid_arguments"),
+        # list_operations
+        ("list_operations", {"session_id": missing}, "session_not_found"),
+        ("list_operations", {"session_id": sid, "group": "no_such_group"}, "invalid_arguments"),
+        ("list_operations", {"session_id": sid, "names": ["no_such_operation"]}, "unknown_operation"),
+        ("list_operations", {"session_id": sid, "names": "create_vendor"}, "invalid_arguments"),
+        # explain_diagnostic
+        ("explain_diagnostic", {"session_id": missing, "code": "E_WORLD_MISSING_POP"}, "session_not_found"),
+        ("explain_diagnostic", {"session_id": sid}, "invalid_arguments"),
+        # preview_operations
+        ("preview_operations", {"session_id": missing, "operations": seed}, "session_not_found"),
+        ("preview_operations", {"session_id": broken, "operations": seed}, "document_unparsed"),
+        ("preview_operations", {"session_id": sid, "operations": "set_scenario"}, "invalid_arguments"),
+        ("preview_operations", {"session_id": sid, "operations": [{"args": {}}]}, "invalid_arguments"),
+        ("preview_operations", {"session_id": sid, "operations": []}, "operation_refused"),
+        ("preview_operations", {"session_id": sid, "operations": [{"op": "no_such_operation"}]},
+         "operation_refused"),
+        ("preview_operations", {"session_id": sid, "operations": [{"op": "create_vendor", "args": {}}]},
+         "operation_refused"),
+        ("preview_operations", {"session_id": sid, "operations": [
+            {"op": "delete_product", "args": {"product_id": "prod_prepaid_alpha"}}]}, "operation_refused"),
+        ("preview_operations", {"session_id": sid, "operations": [
+            {"op": "kit_bank_pop", "args": {"pop_id": "pop_main", "cash_share": 0.5}}]}, "operation_refused"),
+        # apply_preview
+        ("apply_preview", {"session_id": missing, "preview_id": pending, "confirm": True}, "session_not_found"),
+        ("apply_preview", {"session_id": sid, "preview_id": pending}, "confirmation_required"),
+        ("apply_preview", {"session_id": sid, "preview_id": pending, "confirm": "yes"}, "confirmation_required"),
+        ("apply_preview", {"session_id": sid, "preview_id": pending, "confirm": False,
+                           "confirm_token": "not-the-token"}, "confirmation_required"),
+        ("apply_preview", {"session_id": sid, "preview_id": "prev_nowhere", "confirm": True}, "preview_not_found"),
+        ("apply_preview", {"session_id": sid, "preview_id": "prev_nowhere", "confirm_token": "t"},
+         "preview_not_found"),
+        ("apply_preview", {"session_id": sid, "preview_id": first, "confirm": True}, "stale_preview"),
+        ("apply_preview", {"session_id": sid, "preview_id": second, "confirm": True}, "stale_preview"),
+        ("apply_preview", {"session_id": sid, "confirm": True}, "invalid_arguments"),
+        # undo_last
+        ("undo_last", {"session_id": missing, "revision": 0, "confirm": True}, "session_not_found"),
+        ("undo_last", {"session_id": sid, "revision": revision}, "confirmation_required"),
+        ("undo_last", {"session_id": sid, "revision": revision, "confirm": 1}, "confirmation_required"),
+        ("undo_last", {"session_id": sid, "revision": revision + 5, "confirm": True}, "stale_revision"),
+        ("undo_last", {"session_id": sid, "confirm": True}, "stale_revision"),
+        ("undo_last", {"session_id": fresh, "revision": 0, "confirm": True}, "nothing_to_undo"),
+        ("undo_last", {"revision": 0, "confirm": True}, "invalid_arguments"),
+        # save_draft
+        ("save_draft", {"session_id": missing}, "session_not_found"),
+        ("save_draft", {"session_id": sid, "label": "x\ud800"}, "invalid_text"),
+        ("save_draft", {"session_id": sid, "path": "/tmp/x.yaml"}, "invalid_arguments"),
+        # list_drafts
+        ("list_drafts", {"session_id": sid}, "invalid_arguments"),
+        # export_world
+        ("export_world", {"session_id": missing}, "session_not_found"),
+        ("export_world", {"session_id": blank}, "export_refused"),
+        ("export_world", {"session_id": broken}, "export_refused"),
+        ("export_world", {"session_id": sid, "path": "/tmp/x.yaml"}, "invalid_arguments"),
+    ]
+    return cases
+
+
+def test_every_refusal_of_every_tool_is_ok_false_a_reason_and_a_message_with_no_document(
+        tool_host: ToolHost, drafts_dir: Path) -> None:
+    cases = _refusal_cases(tool_host, drafts_dir)
+    # The one stale preview that was never applied (the other stale one was).
+    stale = [a["preview_id"] for _, a, r in cases if r == "stale_preview"]
+    dropped = stale[1]
+    # Every tool is refused at least once, and the two reasons of chapter 101 are among them.
+    assert {tool for tool, _, _ in cases} == set(EDITOR_TOOLS)
+    reasons = {reason for _, _, reason in cases}
+    assert {"confirmation_required", "export_refused"} <= reasons
+    texts = [s.yaml_text for s in tool_host.store.sessions() if len(s.yaml_text) > 200]
+    assert texts
+    server = McpServer(tool_host)
+    for tool, arguments, reason in cases:
+        where = (tool, arguments)
+        revisions = {s.session_id: (s.revision, s.yaml_text) for s in tool_host.store.sessions()}
+        body, is_error = tool_host.call(tool, arguments)
+        _is_refusal(body, is_error, reason, where)
+        # No document text either, whatever key it would hide under.
+        told = result_text(body)
+        assert not any(text in told for text in texts), where
+        # A refusal changes no draft.
+        assert {s.session_id: (s.revision, s.yaml_text) for s in tool_host.store.sessions()} == revisions, where
+        # The same over the protocol: an error result, the same body twice.
+        answer = _rpc(server, "tools/call", {"name": tool, "arguments": arguments})
+        if reason == "invalid_text":
+            # Text that is not Unicode never reaches a tool over the protocol:
+            # the message itself is refused, and no tool result is made.
+            assert answer["error"]["code"] == INVALID_PARAMS, where
+            continue
+        assert "result" in answer, (where, answer)
+        result = answer["result"]
+        assert result["isError"] is True, where
+        # A stale preview is dropped when it is refused: asked again, it is not found.
+        again = "preview_not_found" if (reason, arguments.get("preview_id")) == ("stale_preview", dropped) \
+            else reason
+        assert result["structuredContent"]["ok"] is False and result["structuredContent"]["reason"] == again
+        assert json.loads(result["content"][0]["text"]) == result["structuredContent"], where
+        assert not _keys_of(result["structuredContent"]) & set(DOCUMENT_KEYS), where
+
+    # The two reasons of chapter 101 say what they refuse.
+    by_reason = {}
+    for tool, arguments, reason in cases:
+        by_reason.setdefault(reason, []).append(tool)
+    assert set(by_reason["confirmation_required"]) == {"apply_preview", "undo_last"}
+    assert set(by_reason["export_refused"]) == {"export_world"}
+    refused, _ = tool_host.call("export_world", {"session_id": next(
+        a["session_id"] for t, a, r in cases if r == "export_refused")})
+    assert refused["exported"] is False and refused["errors"] and all(
+        e["code"].startswith("E_") for e in refused["errors"])
+    # A refused batch keeps the operation's own reason beside the session's.
+    refused, _ = tool_host.call("preview_operations", {
+        "session_id": cases[0][1].get("session_id") or next(
+            a["session_id"] for t, a, r in cases if t == "preview_operations" and r == "operation_refused"),
+        "operations": [{"op": "no_such_operation"}]})
+    assert refused["reason"] == "operation_refused" and refused["refusal"]["reason"] == "unknown_operation"
+    assert refused["refusal"]["message"] == refused["message"]
+
+
+def test_a_draft_that_cannot_be_written_is_a_refusal_of_the_same_shape(
+        tool_host: ToolHost, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    blocked = tmp_path / "a_file"
+    blocked.write_text("not a directory", encoding="utf-8")
+    monkeypatch.setenv(drafts_store.DRAFTS_DIR_ENV, str(blocked / "drafts"))
+    opened, _ = tool_host.call("open_session", {"template": TEMPLATE})
+    body, is_error = tool_host.call("save_draft", {"session_id": opened["session_id"]})
+    _is_refusal(body, is_error, "draft_write_failed", "save_draft")
+
+
+@pytest.mark.parametrize("tool", EDITOR_TOOLS)
+def test_every_way_a_tool_call_ends_in_a_refusal_has_the_one_shape(
+        tool_host: ToolHost, monkeypatch: pytest.MonkeyPatch, tool: str) -> None:
+    """The four ways out of a tool: a refusal of the server, a refusal of
+    the session (which here even tries to carry a document), a failure
+    inside, and a handler that answers `ok: false` itself."""
+    from engine.world_builder.editor.errors import EditorError
+    from engine.world_builder.mcp import tools as tools_mod
+
+    spec = tool_host.find(tool)
+    handler_name = spec.handler.__name__
+    secret = "scenario: {seed: 424242}"
+    arguments = {name: (schema["enum"][0] if "enum" in schema else
+                        "x" if schema.get("type") == "string" else
+                        [] if schema.get("type") == "array" else 0)
+                 for name, schema in spec.properties.items() if name in spec.required}
+
+    def ends_with(raised: Any) -> tuple[dict[str, Any], bool]:
+        def handler(host: ToolHost, args: dict[str, Any]) -> dict[str, Any]:
+            if isinstance(raised, Exception):
+                raise raised
+            return raised
+        monkeypatch.setattr(tools_mod, handler_name, handler)
+        return tool_host.call(tool, arguments)
+
+    body, is_error = ends_with(tools_mod.ToolRefusal("probe_refused", "the server refuses", tool=tool))
+    assert _is_refusal(body, is_error, "probe_refused", tool)["tool"] == tool
+
+    body, is_error = ends_with(EditorError(
+        409, "probe_session_refusal", "the session refuses", session_id="sess_x",
+        yaml_text=secret, document={"yaml_text": secret}, normalized_yaml=secret,
+        # Nor one level down, beside what a refusal does carry.
+        refusal={"reason": "probe", "details": {"document": {"yaml_text": secret}, "kept": 1}},
+        errors=[{"code": "E_PROBE", "normalized_yaml": secret}]))
+    refused = _is_refusal(body, is_error, "probe_session_refusal", tool)
+    assert refused["status"] == 409 and refused["session_id"] == "sess_x"
+    assert refused["refusal"] == {"reason": "probe", "details": {"kept": 1}}
+    assert refused["errors"] == [{"code": "E_PROBE"}]
+    assert secret not in result_text(refused)
+
+    body, is_error = ends_with(RuntimeError(secret))
+    refused = _is_refusal(body, is_error, "internal_error", tool)
+    assert secret not in result_text(refused) and tool in refused["message"]
+
+    body, is_error = ends_with({"ok": False, "reason": "probe_answered", "message": "the handler says no",
+                                "yaml_text": secret})
+    assert secret not in result_text(_is_refusal(body, is_error, "probe_answered", tool))
+
+    # A refusal that names no reason or no message still has both.
+    body, is_error = ends_with({"ok": False})
+    refused = _is_refusal(body, is_error, "refused", tool)
+    assert refused["message"] == "the call was refused"
+
+    # A result that is not a refusal passes as it is, document included.
+    body, is_error = ends_with({"ok": True, "yaml_text": secret})
+    assert is_error is False and body == {"ok": True, "yaml_text": secret}
+
+
+def test_no_refusal_of_the_server_is_raised_without_a_reason_of_its_own() -> None:
+    """Every `ToolRefusal` the tools raise names one of the stable reasons."""
+    source = (REPO / "engine" / "world_builder" / "mcp" / "tools.py").read_text(encoding="utf-8")
+    reasons = re.findall(r"ToolRefusal\(\s*\"([a-z_]+)\"", source)
+    assert len(reasons) == source.count("raise ToolRefusal(")
+    assert set(reasons) == {"invalid_arguments", "unknown_operation", "confirmation_required",
+                            "stale_revision", "export_refused"}
+
+
+# ------------------- ADR-0012 decisions 32-38 and chapter 104 in what is taught
+
+
+def test_world_builder_readme_describes_the_views_the_offers_and_the_recorded_shapes() -> None:
+    """Handoff 105 as the README tells it to an author: the six views of
+    chapter 104, decisions 32-38, the note shape and the refusal shape."""
+    readme = (REPO / "engine" / "world_builder" / "README.md").read_text(encoding="utf-8")
+    flat = " ".join(readme.split())
+    # Chapter 104: six views, one bar.
+    rows = re.findall(r"^\| \*\*([A-Z][a-z]+)\*\* \|", readme, flags=re.MULTILINE)
+    assert rows == ["World", "Graph", "Kits", "Checks", "Assistant", "Draft"]
+    for words in ("The page has six views", "`docs/spec/104-world-builder-views.md`",
+                  "**Undo**, **Save draft** and **Export** stay on it", "Inspect / Edit switch",
+                  "**Open fields**", "**Open party**", "**Show on graph**"):
+        assert words in flat, words
+    # Decision 32: the mismatch follows what the run posts.
+    for words in ("that posting debits the holder's `customer_funds` row",
+                  "The other ledger of the posting may be any ledger",
+                  "an id the profile forwards counts when the forwarded id is one"):
+        assert words in flat, words
+    # Decision 34: the offer, and the fee that stays as written.
+    for words in ('`kind: "fix"`', '`kind: "offer"`', "Its `code` is null",
+                  "`load_funding_trigger:<profile>/<fee>`", "`update_fee`",
+                  "The fee stays as written unless the author accepts the offer",
+                  "a fee meant for unbanked loads only is left alone",
+                  "Accepting changes no opening amount and no payment source",
+                  "never applies an offer unasked"):
+        assert words in flat, words
+    # Decisions 35-37: contract roles, shared names, declared ids.
+    for words in ("including the roles a fee or a settlement demand on a route reads that way",
+                  "Two roles of one party a kit creates may not share a name",
+                  "names both arguments",
+                  "declares the purchase and refund intent ids it posts on as incoming intents of its own profile",
+                  "An issuer built before any channel therefore loads",
+                  "`E_FEE_TRIGGER_UNKNOWN`"):
+        assert words in flat, words
+    # Decision 38: narrowed pickers, and the withheld fix with its reason.
+    for words in ("`posts_customer_funds`", "`declares_load`", "`resolves_to_class`",
+                  "The author may still type an id a picker does not offer",
+                  "`{code, reason, text}`", "`would_add_product_to_settlement_chain`",
+                  "is present on every preview and is empty when nothing was withheld"):
+        assert words in flat, words
+    # The recorded shapes.
+    for words in ("A preview note carries `kind`, `message`, `operation`",
+                  "Its result is `ok: false`, a stable `reason`, and a `message`",
+                  "A refusal carries no document",
+                  "`yaml_text`, `document` and `normalized_yaml` never appear in one",
+                  "Any other refusal keeps the reason the session or the operation returns"):
+        assert words in flat, words
+    _names_no_world_id([readme])
+
+
+def test_the_prompts_the_tools_and_the_instructions_teach_decisions_32_to_38_and_the_views(
+        tool_host: ToolHost) -> None:
+    server = McpServer(tool_host)
+    texts = {
+        name: " ".join(_rpc(server, "prompts/get", {"name": name, "arguments": arguments})
+                       ["result"]["messages"][0]["content"]["text"].split())
+        for name, arguments in (("design_world", {}), ("add_party", {"kind": "issuer"}), ("fee_from_document", {}))
+    }
+    for name, flat in texts.items():
+        # Decision 34: offers are optional and the fee stays as written unless the user accepts.
+        assert "of kind offer is an optional change, not a repair" in flat, name
+        assert "The fee stays as written unless the user accepts the offer" in flat, name
+        assert "add the offer's operations to the batch only when the user says so" in flat, name
+        assert "A fee meant for unbanked loads only is left alone" in flat, name
+        # Decision 38: a withheld fix is reported with its reason.
+        assert "withheld_fixes lists each fix that is not offered" in flat, name
+        assert "would_add_product_to_settlement_chain" in flat, name
+        assert "Tell the user that no fix is offered for the contract sides the entry names, and why" in flat, name
+        # Decision 37: an issuer kit declares the ids it posts on.
+        assert "An issuer kit also declares the ids it posts on" in flat, name
+        assert "an issuer built before any channel loads" in flat, name
+        # Decision 33: an ambiguous authorization id is asked, not guessed.
+        assert "An ambiguous authorization id is asked, not guessed" in flat, name
+        assert "refuses with missing_argument and lists the destination's ids" in flat, name
+        # Decision 36: two roles of one party may not share a name.
+        assert "Two roles of one party a kit creates may not share a name" in flat, name
+        assert "names both arguments" in flat, name
+        # Decisions 32 and 35.
+        assert "debits or credits the holder's customer_funds row, whatever the other ledger is" in flat, name
+        assert "and the fees and settlement demands on them, read through the instrument" in flat, name
+        # Decision 38: the narrowed pickers.
+        for words in ("posts_customer_funds", "declares_load", "resolves_to_class is CustodianProduct"):
+            assert words in flat, (name, words)
+        # The recorded shapes.
+        assert "Each note carries kind, message and operation" in flat, name
+        assert "A refused tool call returns ok false, a stable reason and a message, and no document" in flat, name
+        # Chapter 104.
+        assert "six views: World" in flat, name
+        for view in ("Graph", "Kits", "Checks", "Assistant", "Draft"):
+            assert view in flat, (name, view)
+        assert "Undo, Save draft and Export are in the bar above the views" in flat, name
+    # The working rules are numbered without a gap.
+    numbers = [int(n) for n in re.findall(r"^(\d+)\. ", content.WORKING_RULES, flags=re.MULTILINE)]
+    assert numbers == list(range(1, 22))
+    assert "An entry of kind offer is optional" in texts["add_party"]
+    assert "leave the fee as written unless I accept" in texts["add_party"]
+    assert "no fix is offered and the reason it gives" in texts["add_party"]
+    assert "do not guess" in texts["add_party"] and "two roles of the new party share a name" in texts["add_party"]
+    assert "the fee stays as written unless I accept" in texts["design_world"]
+
+    tools = {t["name"]: t for t in _rpc(server, "tools/list")["result"]["tools"]}
+    preview = " ".join(tools["preview_operations"]["description"].split())
+    listing = " ".join(tools["list_operations"]["description"].split())
+    for words in ("posts_customer_funds", "declares_load", "resolves_to_class", "where condition"):
+        assert words in listing, words
+    for words in ("withheld_fixes", "notes (each with kind, message and operation)",
+                  "an offer is an optional change", "the fee stays as written unless the user accepts it",
+                  "the reason", "refused with ok false, a named reason and a message"):
+        assert words in preview, words
+    instructions = _rpc(server, "initialize", {"protocolVersion": LATEST_PROTOCOL_VERSION})["result"]["instructions"]
+    for words in ("kind offer is optional: the fee stays as written unless the user accepts it",
+                  "A withheld fix is reported with its reason",
+                  "ok false, a reason and a message, and no document",
+                  "an ambiguous authorization id is asked, not guessed",
+                  "An issuer kit declares the ids it posts on",
+                  "Two roles of one party may not share a name",
+                  "six views: World, Graph, Kits, Checks, Assistant and Draft"):
+        assert words in instructions, words
+    # The brief is still chapter 102 as it is, and it names the six views.
+    brief = _rpc(server, "resources/read", {"uri": "payments-mogul://brief"})["result"]["contents"][0]["text"]
+    assert brief == BRIEF_FILE.read_bytes().decode("utf-8")
+    assert "six views: World, Graph, Kits, Checks, Assistant, and Draft" in brief
+    _names_no_world_id([*texts.values(), json.dumps(list(tools.values())), instructions])
+
+
+# --------------- decisions 34 and 38 through preview_operations, the editor's finder
+
+EXTRA_LOAD_FEE = {"op": "add_fee", "args": {
+    "pipeline_profile_id": "funding_rail_pipeline", "sequence_id": "funding_rail_fee_sequence",
+    "fee_id": "fee_rail_load_notice", "trigger_ids": ["Load"], "beneficiary_role": "self_agent",
+    "beneficiary_product_role": "self_product", "payer_role": "ctx.instrument",
+    "settlement_value_date_policy": "same_day", "count_cost": {"amount": 0.05, "currency": "USD"}}}
+# Both issuers name the first issuer's vendor alone as the payer of the scheme fee.
+FIRST_ISSUER_PAYS = [
+    {"op": "set_role_binding", "args": {"vendor_id": "vendor_alpha", "product_id": "prod_prepaid_alpha",
+                                        "role": "scheme_payer", "selector": {"agent_id": "vendor_alpha"}}},
+    {"op": "set_role_binding", "args": {"vendor_id": "vendor_beta", "product_id": "prod_prepaid_beta",
+                                        "role": "scheme_payer", "selector": {"agent_id": "vendor_alpha"}}},
+    {"op": "set_fee_parties", "args": {"pipeline_profile_id": "scheme_access_pipeline",
+                                       "fee_id": "fee_scheme_access",
+                                       "payer_role": "ctx.instrument.scheme_payer"}},
+]
+
+
+def _applied(host: ToolHost, session_id: str, operations: list[dict[str, Any]]) -> dict[str, Any]:
+    preview, is_error = host.call("preview_operations", {"session_id": session_id, "operations": operations})
+    assert not is_error and preview["valid"] is True, preview
+    applied, is_error = host.call("apply_preview", {
+        "session_id": session_id, "preview_id": preview["preview_id"], "confirm": True})
+    assert not is_error, applied
+    return preview
+
+
+def test_c33_preview_operations_returns_the_offer_and_says_it_is_optional(tool_host: ToolHost) -> None:
+    """Spec 97 criterion 33 over MCP: banking the first Pop of a world whose
+    rail has another load fee returns the offer; the `next` text tells the
+    model the fee stays as written unless the user accepts."""
+    opened, _ = tool_host.call("open_session", {"template": TEMPLATE})
+    session_id = opened["session_id"]
+    session = tool_host.store.get(session_id)
+    bank = dict(session.doc["world"]["pops"][0]["own_funds"]["custodian_product"])
+    unbank = [{"op": "unbind_pop_custodian", "args": {"pop_id": "pop_main"}}]
+    refused_valid, _ = tool_host.call("preview_operations", {"session_id": session_id, "operations": unbank})
+    (fix,) = refused_valid["companion_fixes"]
+    _applied(tool_host, session_id, unbank + fix["operations"])
+    _applied(tool_host, session_id, [EXTRA_LOAD_FEE])
+
+    batch = [{"op": "kit_bank_pop", "args": {"pop_id": "pop_main", "custodian_product": bank,
+                                             "cash_share": 0.2}}]
+    preview, is_error = tool_host.call("preview_operations", {"session_id": session_id, "operations": batch})
+    assert not is_error and preview["valid"] is True
+    (offer,) = preview["companion_fixes"]
+    assert set(offer) == {"fix_id", "kind", "code", "text", "operations"}
+    assert offer["kind"] == "offer" and offer["code"] is None
+    assert offer["fix_id"] == "load_funding_trigger:funding_rail_pipeline/fee_rail_load_notice"
+    assert offer["operations"] == [{"op": "update_fee", "args": {
+        "pipeline_profile_id": "funding_rail_pipeline", "fee_id": "fee_rail_load_notice",
+        "trigger_ids": ["Load", "Load-Funding"]}}]
+    following = preview["next"]
+    assert "companion_fixes is not empty (1)" in following and "1 of kind offer" in following
+    assert "optional change, not a repair" in following
+    assert "The fee stays as written unless the user accepts" in following
+    assert "Do not add them on your own" in following
+    assert "of kind fix" not in following and "withheld_fixes" not in following
+    assert preview["withheld_fixes"] == []
+    # Every note of the kit's preview carries the three keys.
+    assert preview["notes"] and all(
+        isinstance(note[key], str) and note[key] for note in preview["notes"]
+        for key in ("kind", "message", "operation"))
+
+    # Accepted: the same batch with the offer's operations.
+    taken, is_error = tool_host.call("preview_operations", {
+        "session_id": session_id, "operations": batch + offer["operations"]})
+    assert not is_error and taken["valid"] is True and taken["companion_fixes"] == []
+    assert "companion_fixes" not in taken["next"]
+    # Left alone: applying the kit's preview leaves the fee as written.
+    applied, is_error = tool_host.call("apply_preview", {
+        "session_id": session_id, "preview_id": preview["preview_id"], "confirm": True})
+    assert not is_error, applied
+    fee, _ = tool_host.call("get_entity", {"session_id": session_id, "kind": "fee", "id": "fee_rail_load_notice"})
+    assert _find_key(fee, "trigger_ids") == ["Load"]
+
+
+def test_c38_preview_operations_returns_the_withheld_fix_and_its_reason(tool_host: ToolHost) -> None:
+    """Spec 97 criterion 38 over MCP: the preview says that no fix is offered
+    for the side the chain rule keeps off, and why, beside the fix for the
+    other sides and again once those are repaired."""
+    opened, _ = tool_host.call("open_session", {"template": TEMPLATE})
+    session_id = opened["session_id"]
+    _applied(tool_host, session_id, FIRST_ISSUER_PAYS)
+
+    preview, is_error = tool_host.call("preview_operations", {
+        "session_id": session_id, "operations": SECOND_PRODUCT})
+    assert not is_error and preview["valid"] is False
+    (fix,) = preview["companion_fixes"]
+    assert fix["kind"] == "fix"
+    (entry,) = preview["withheld_fixes"]
+    assert set(entry) == {"code", "reason", "text"}
+    assert entry["code"] == "E_INVOICE_PARTY_PRODUCT_MISSING"
+    assert entry["reason"] == "would_add_product_to_settlement_chain"
+    assert entry["text"].startswith(
+        "No fix is offered for fee 'fee_scheme_access' payer_role of profile 'scheme_access_pipeline'")
+    assert "settlement chain of the instrument" in entry["text"]
+    following = preview["next"]
+    assert "withheld_fixes is not empty (1)" in following
+    assert "no fix is offered" in following and "the reason it gives" in following
+    assert "1 of kind fix" in following
+    assert result_text(preview)
+
+    # With the other sides repaired nothing is left to offer; the reason is still said.
+    rest, is_error = tool_host.call("preview_operations", {
+        "session_id": session_id, "operations": SECOND_PRODUCT + fix["operations"]})
+    assert not is_error and rest["valid"] is False
+    assert rest["companion_fixes"] == [] and rest["withheld_fixes"] == [entry]
+    assert "withheld_fixes is not empty (1)" in rest["next"] and "companion_fixes" not in rest["next"]
+
+    # Over the protocol: in the text and in the structured content.
+    server = McpServer(tool_host)
+    result = _rpc(server, "tools/call", {"name": "preview_operations", "arguments": {
+        "session_id": session_id, "operations": SECOND_PRODUCT}})["result"]
+    assert result["isError"] is False
+    assert result["structuredContent"]["withheld_fixes"] == [entry]
+    assert json.loads(result["content"][0]["text"])["withheld_fixes"] == [entry]
+

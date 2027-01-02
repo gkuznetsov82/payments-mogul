@@ -18,7 +18,7 @@ import {
   type PreviewDialogProps,
 } from "../components/PreviewDialog";
 import type { PreviewState } from "../hooks/useEditorSession";
-import type { CompanionFix, PreviewBody } from "../lib/editorTypes";
+import type { CompanionFix, CompanionRepair, PreviewBody, PreviewNote } from "../lib/editorTypes";
 import { formatValue } from "../lib/editorFormat";
 import { findings, onlyFix } from "./previewFindingsHarness";
 
@@ -38,6 +38,21 @@ function setup(preview: PreviewState, props: Partial<PreviewDialogProps> = {}) {
   const user = userEvent.setup();
   render(<PreviewDialog preview={preview} {...handlers} {...props} />);
   return { ...handlers, user };
+}
+
+/** The one entry of `companion_fixes[]` of a captured preview, which repairs
+ *  a loader code (an optional change repairs none). */
+function onlyRepair(body: PreviewBody): CompanionRepair {
+  const entry = onlyFix(body);
+  if (entry.kind === "offer") throw new Error(`'${entry.fix_id}' is an optional change, not a fix`);
+  return entry;
+}
+
+/** A note as the Notes section shows it: its kind, its sentence, then the
+ *  operation that wrote it (and the kit that operation ran in). */
+function noteLine(note: PreviewNote): string {
+  const kit = note.from_kit && note.from_kit !== note.operation ? ` of ${note.from_kit}` : "";
+  return `${note.kind} ${note.message} written by ${note.operation}${kit}`;
 }
 
 /** True when `first` comes before `second` in the document. */
@@ -169,7 +184,7 @@ describe("PreviewDialog: route mismatches", () => {
 describe("PreviewDialog: companion fixes", () => {
   it("shows each fix with the code it repairs, its sentence, the operations it would add, and one action", () => {
     const body = findings.secondProduct().body;
-    const fix = onlyFix(body);
+    const fix = onlyRepair(body);
     expect(fix.code).toBe("E_INVOICE_PARTY_PRODUCT_MISSING");
     expect(fix.operations.length).toBeGreaterThan(1);
     setup(proposed(body));
@@ -248,7 +263,7 @@ describe("PreviewDialog: companion fixes", () => {
   });
 
   it("shows the preview that replaced it: the fix is gone, the batch holds its operations, the diagnostics are the new ones", () => {
-    const fix = onlyFix(findings.secondProduct().body);
+    const fix = onlyRepair(findings.secondProduct().body);
     const body = findings.secondProductFixed().body;
     expect(body.companion_fixes).toEqual([]);
     setup(proposed(body, { acceptedFixes: [fix] }));
@@ -310,19 +325,38 @@ describe("operationsFromFixes", () => {
   const call = (op: string) => ({ op, args: {} });
   const fix = (code: string, ...ops: string[]): CompanionFix => ({
     fix_id: `${code}:x`,
+    kind: "fix",
     code,
+    text: "",
+    operations: ops.map(call),
+  });
+  const offer = (id: string, ...ops: string[]): CompanionFix => ({
+    fix_id: id,
+    kind: "offer",
+    code: null,
     text: "",
     operations: ops.map(call),
   });
 
   it("marks the tail of the batch, fix by fix, in the order they were accepted", () => {
     const batch = ["a", "b", "f1", "f2", "g1"].map(call);
-    const marks = operationsFromFixes(batch, [fix("E_ONE", "f1", "f2"), fix("E_TWO", "g1")]);
+    const [one, two] = [fix("E_ONE", "f1", "f2"), fix("E_TWO", "g1")];
+    const marks = operationsFromFixes(batch, [one, two]);
     expect([...marks.entries()].sort()).toEqual([
-      [2, "E_ONE"],
-      [3, "E_ONE"],
-      [4, "E_TWO"],
+      [2, one],
+      [3, one],
+      [4, two],
     ]);
+  });
+
+  it("marks the operations of an accepted optional change with that entry, not with a code", () => {
+    const batch = ["a", "f1", "o1"].map(call);
+    const [repair, optional] = [fix("E_ONE", "f1"), offer("load_funding_trigger:rail/fee_x", "o1")];
+    const marks = operationsFromFixes(batch, [repair, optional]);
+    expect([...marks.keys()].sort()).toEqual([1, 2]);
+    expect(marks.get(1)).toBe(repair);
+    expect(marks.get(2)).toBe(optional);
+    expect(marks.get(2)?.code).toBeNull();
   });
 
   it("marks nothing without an accepted fix, and never more than the batch holds", () => {
@@ -350,9 +384,13 @@ describe("PreviewDialog: the notes of a kit", () => {
     const rows = within(list).getAllByRole("listitem");
     expect(rows).toHaveLength(body.notes.length);
     body.notes.forEach((note, i) => {
-      // Each note in the order the service gave it: its kind, then its sentence.
-      expect(text(rows[i])).toBe(`${note.kind} ${note.message}`);
+      // Each note in the order the service gave it: its kind, its sentence,
+      // and the operation that wrote it.
+      expect(text(rows[i])).toBe(noteLine(note));
       expect(rows[i].querySelector(".wb-kind-tag")).toHaveTextContent(note.kind);
+      expect(within(rows[i]).getByTestId("preview-note-message")).toHaveTextContent(note.message);
+      expect(note.operation).toBeTruthy();
+      expect(within(rows[i]).getByTestId("preview-note-operation")).toHaveTextContent(note.operation);
     });
     for (const note of read) {
       const row = rows[body.notes.indexOf(note)];
@@ -373,7 +411,7 @@ describe("PreviewDialog: the notes of a kit", () => {
         <PreviewDialog preview={proposed(body)} onConfirm={vi.fn()} onCancel={vi.fn()} onPreviewAgain={vi.fn()} />,
       );
       const rows = within(screen.getByTestId("preview-notes")).getAllByRole("listitem");
-      expect(rows.map(text)).toEqual(body.notes.map((note) => `${note.kind} ${note.message}`));
+      expect(rows.map(text)).toEqual(body.notes.map(noteLine));
       readNotes += body.notes.filter((note) => note.kind === "read_from_document").length;
       view.unmount();
     }

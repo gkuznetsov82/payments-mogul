@@ -7,6 +7,7 @@ stable error/warning codes (spec 50, spec 74 §Validation ownership).
 
 from __future__ import annotations
 
+import re
 from dataclasses import asdict, dataclass, field
 from typing import Any, Optional
 
@@ -152,6 +153,104 @@ def _warning_to_diag(w: ConfigWarning) -> Diagnostic:
     return Diagnostic(code=w.code, message=w.message, path=None, severity="warning")
 
 
+# ------------------------------------------------ the party a message names
+# The loader's warnings, and the errors of its cross-entity checks that give
+# no field, carry no path. They quote the ids they name (`Pop 'pop_x' ...`,
+# `Vendor 'v' product 'p' ...`). Spec 74 §Visualization interaction minimums:
+# "Diagnostics must support opening the named party and, when a graph target
+# exists, focusing that target"; spec 104 §Checks. The hint is given here, on
+# the report every reader gets (`POST /validate`, `POST /analyze`, an editor
+# session), so the page and the viewer never disagree.
+
+#: A text the loader quotes in a message: `'...'`.
+_QUOTED = re.compile(r"'([^']+)'")
+
+
+def _party_nodes(parsed: Any) -> dict[str, list[tuple[str, Optional[str]]]]:
+    """Every id of a vendor, a product or a Pop of the document, with the
+    topology nodes it is the id of: `(node id, the vendor node of a product)`.
+    An id two parties carry has two entries."""
+    # The node ids are the analyzer's own; it imports this module, so the
+    # import waits until both are loaded.
+    from engine.world_builder import analyze
+
+    found: dict[str, list[tuple[str, Optional[str]]]] = {}
+
+    def add(party_id: Any, node: str, owner: Optional[str] = None) -> None:
+        if isinstance(party_id, str) and party_id:
+            found.setdefault(party_id, []).append((node, owner))
+
+    world = parsed.get("world") if isinstance(parsed, dict) else None
+    world = world if isinstance(world, dict) else {}
+    vendors = world.get("vendor_agents")
+    for vendor in vendors if isinstance(vendors, list) else []:
+        vendor_id = vendor.get("vendor_id") if isinstance(vendor, dict) else None
+        if not (isinstance(vendor_id, str) and vendor_id):
+            continue
+        vendor_node = analyze._vendor_node_id(vendor_id)
+        add(vendor_id, vendor_node)
+        products = vendor.get("products")
+        for product in products if isinstance(products, list) else []:
+            product_id = product.get("product_id") if isinstance(product, dict) else None
+            if isinstance(product_id, str) and product_id:
+                add(product_id, analyze._product_node_id(vendor_id, product_id), vendor_node)
+    pops = world.get("pops")
+    for pop in pops if isinstance(pops, list) else []:
+        pop_id = pop.get("pop_id") if isinstance(pop, dict) else None
+        if isinstance(pop_id, str) and pop_id:
+            add(pop_id, analyze._pop_node_id(pop_id))
+    return found
+
+
+def named_party_node(message: Any, parsed: Any) -> Optional[str]:
+    """The topology node of the party a message names, or None.
+
+    The quoted texts that are the id of a vendor, a product or a Pop of the
+    document are read; any other quoted text (a container, an intent, a
+    value) is not a party and is left out. The message names a party when
+    those ids are the ids of exactly one party, or of one product and the
+    vendor that owns it (the product is the party then). An id two parties
+    carry, or the ids of two parties, name none: the target could be the
+    other one. No world behavior is read here and no id is known beforehand:
+    the rule is the same for every code.
+    """
+    if not isinstance(message, str):
+        return None
+    parties = _party_nodes(parsed)
+    named: dict[str, Optional[str]] = {}
+    for text in _QUOTED.findall(message):
+        nodes = parties.get(text)
+        if nodes is None:
+            continue
+        if len(nodes) != 1:
+            return None
+        node, owner = nodes[0]
+        named[node] = owner
+    if len(named) == 2:
+        # A product and the vendor that owns it: the product.
+        named = {node: owner for node, owner in named.items() if owner in named} or named
+    if len(named) != 1:
+        return None
+    (node,) = named
+    return node
+
+
+def _with_party_hint(diagnostic: Diagnostic, parsed: Any) -> Diagnostic:
+    """A diagnostic with no path and no target gets the node of the party its
+    message names (`named_party_node`), in the topology view. Its `path` and
+    `section` stay as they are: the message gives no location in the document."""
+    if diagnostic.path or diagnostic.node_id is not None:
+        return diagnostic
+    try:
+        node = named_party_node(diagnostic.message, parsed)
+    except Exception:  # noqa: BLE001 - a hint is a convenience, never a failure
+        node = None
+    if node is not None:
+        diagnostic.node_id = node
+        diagnostic.graph_view = "topology"
+    return diagnostic
+
+
 def validate_yaml_string(yaml_text: str) -> ValidationReport:
     """Run canonical validation over an in-memory YAML document.
 
@@ -203,12 +302,12 @@ def validate_yaml_string(yaml_text: str) -> ValidationReport:
     except ConfigValidationError as exc:
         return ValidationReport(
             valid=False,
-            errors=[Diagnostic(
+            errors=[_with_party_hint(Diagnostic(
                 code=exc.code,
                 message=exc.message,
                 path=exc.field,
                 severity="error",
-            )],
+            ), parsed)],
             schema_version=parsed.get("config_version"),
         )
 
@@ -218,7 +317,7 @@ def validate_yaml_string(yaml_text: str) -> ValidationReport:
     return ValidationReport(
         valid=True,
         errors=[],
-        warnings=[_warning_to_diag(w) for w in warns],
+        warnings=[_with_party_hint(_warning_to_diag(w), parsed) for w in warns],
         schema_version=cfg.config_version,
         pipeline_schema_version=pipeline_schema,
         summary=_build_summary(cfg),

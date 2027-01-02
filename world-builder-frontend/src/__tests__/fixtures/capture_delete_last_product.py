@@ -56,7 +56,7 @@ world_text = (REPO / "configs" / "prototype_v3_runtime_example.yaml").read_text(
 out = {
     "_note": (
         "Captured from engine.world_builder.service (python -m uvicorn "
-        "engine.world_builder.service:app) on 2026-12-30 by the guided-delete tests of a "
+        "engine.world_builder.service:app) on 2027-01-02 by the guided-delete tests of a "
         "vendor's last product, of delete_pop, of clear_product_claim, and of a profile and a "
         "ledger that are still referenced. Each entry is {status, body} exactly as the service "
         "answered, but for `catalog`, which keeps the operations the tests read. The world is "

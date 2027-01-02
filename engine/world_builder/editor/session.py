@@ -437,6 +437,7 @@ class EditorSession:
         validation, analysis = _evaluate(text, ctx.doc)
         route_mismatches = _editor_finding(routes.route_mismatches, self.doc, ctx.doc)
         fixes = _editor_finding(_companion_fixes, self.doc, ctx, validation)
+        withheld = _editor_finding(_withheld_fixes, self.doc, ctx, validation)
         preview_id = "prev_" + uuid.uuid4().hex[:12]
         body = {
             "ok": True,
@@ -451,10 +452,14 @@ class EditorSession:
             "removed": ctx.removed,
             "rebound": ctx.rebound,
             # Editor findings on the document the whole batch leaves (spec 97
-            # §Mismatch report, §Companion fixes). Neither is a validation
-            # code, changes `valid`, or blocks confirm or export.
+            # §Mismatch report, §Companion fixes). None is a validation code,
+            # changes `valid`, or blocks confirm or export. `companion_fixes`
+            # holds the fixes (`kind: fix`) and the optional changes (`kind:
+            # offer`); `withheld_fixes` the fixes that are not offered, each
+            # with its reason (ADR-0012 decisions 34 and 38).
             "route_mismatches": route_mismatches,
             "companion_fixes": fixes,
+            "withheld_fixes": withheld,
             "document": {"yaml_text": text, "parses": True, "parsed": ctx.doc},
             "valid": bool(validation.get("valid")),
             "validation": validation,
@@ -809,6 +814,13 @@ def _companion_fixes(before: Any, ctx: registry.OpContext,
     when the batch renamed nothing: it knows a vendor or a product of
     `before` by the id it has now."""
     return companion_fixes.companion_fixes(before, ctx.doc, validation, ctx.renames)
+
+
+def _withheld_fixes(before: Any, ctx: registry.OpContext,
+                    validation: dict[str, Any]) -> list[dict[str, Any]]:
+    """The fixes the document a batch leaves is not offered, each with its
+    reason (spec 97 §Companion fixes, ADR-0012 decision 38)."""
+    return companion_fixes.withheld_fixes(before, ctx.doc, validation, ctx.renames)
 
 
 def suggested_ids(doc: dict[str, Any]) -> dict[str, str]:

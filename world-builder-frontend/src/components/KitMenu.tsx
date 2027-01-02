@@ -1,14 +1,14 @@
-// The kit catalogue (spec 97 §Kits, §Editor UI; ADR-0012 decision 21;
-// acceptance criterion 18).
+// The kit catalogue (spec 97 §Kits, §Editor UI; chapter 104 §Kits; ADR-0012
+// decisions 21 and 39; acceptance criterion 18).
 //
-// App.tsx renders this in the left pane whenever a session is open. In BOTH
+// The Kits view renders this beside the form of the chosen kit. In BOTH
 // modes it lists every kit of the catalog: the party shape the kit creates,
 // the kit's name and what it authors, so a prepaid issuer, a custodian, a
-// channel or a rail is recognisable on the graph (the details pane names the
-// same shape on the selected entity). In Inspect that is all it is: a
-// catalogue, with no apply control. In Edit each kit is also an action: Apply
-// opens the form for that kit (components/OperationForm.tsx, generated from
-// the kit's argument schema); the preview shows the expanded batch.
+// channel or a rail is recognisable (World names the same shape on the
+// selected entity). In Inspect that is all it is: a catalogue, with no apply
+// control. In Edit each kit is also an action: Apply opens the form for that
+// kit in the same view (components/OperationForm.tsx, generated from the
+// kit's argument schema); the preview shows the expanded batch.
 //
 // The catalogue is read from the catalog alone. No kit is named here: a kit
 // the service adds appears without a UI change.
@@ -20,6 +20,8 @@
 //   mode             "inspect" | "edit"
 //   onOpenOperation  (op, args?) => void. Opens the operation form for `op`;
 //                    submitting that form previews it.
+//   chosen           optional. The name of the kit whose form is open: its
+//                    entry is marked.
 
 import { moneyFactsOf } from "../lib/catalogSchema";
 import type { ArgumentSchema, Catalog, CatalogEntry, EditorMode } from "../lib/editorTypes";
@@ -29,6 +31,7 @@ export interface KitMenuProps {
   catalog: Catalog | null;
   mode: EditorMode;
   onOpenOperation: (op: string, args?: Record<string, unknown>) => void;
+  chosen?: string | null;
 }
 
 interface KitArgument {
@@ -123,7 +126,7 @@ function KitNeeds({ kit }: { kit: CatalogEntry }) {
   );
 }
 
-export function KitMenu({ catalog, mode, onOpenOperation }: KitMenuProps) {
+export function KitMenu({ catalog, mode, onOpenOperation, chosen = null }: KitMenuProps) {
   const kits = catalog?.kits ?? [];
   if (kits.length === 0) {
     return (
@@ -141,7 +144,13 @@ export function KitMenu({ catalog, mode, onOpenOperation }: KitMenuProps) {
       </p>
       <ul className="wb-kit-menu" data-testid="kit-menu" data-mode={mode}>
         {kits.map((kit) => (
-          <li key={kit.name} className="wb-kit" data-testid="kit-item" data-kit={kit.name}>
+          <li
+            key={kit.name}
+            className={`wb-kit${chosen === kit.name ? " wb-kit-chosen" : ""}`}
+            data-testid="kit-item"
+            data-kit={kit.name}
+            data-chosen={chosen === kit.name ? "true" : "false"}
+          >
             <div className="wb-kit-head">
               <span className="wb-kit-name" data-testid="kit-shape">
                 {kit.shape || kit.name}
@@ -151,6 +160,7 @@ export function KitMenu({ catalog, mode, onOpenOperation }: KitMenuProps) {
                   type="button"
                   data-testid="kit-apply"
                   data-kit={kit.name}
+                  aria-pressed={chosen === kit.name}
                   title={`Open the form for ${kit.name}; the preview shows the expanded batch`}
                   onClick={() => onOpenOperation(kit.name)}
                 >

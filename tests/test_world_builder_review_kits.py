@@ -1,5 +1,7 @@
 """World Builder review fixes: the acceptance criteria of spec 97, items 21-26
-(handoff 98 §Review fixes; ADR-0012 decisions 24 and 25).
+(handoff 98 §Review fixes; ADR-0012 decisions 24 and 25), and the kit
+rulings of handoff 105: items 31, 32, 34, 35 and 36 and the amended items 3
+and 24 (ADR-0012 decisions 32, 33, 35, 36 and 37).
 
 Written from the text of `docs/spec/97-world-builder-editor.md` (§Kits,
 §Fitting kits to existing routes, §Settlement in the four-party kit, §Money
@@ -78,6 +80,12 @@ SHIPPED_BANK = "prod_proto_bank_deposits"
 #: The ids the shipped routes deliver a cleared purchase and refund under.
 SHIPPED_PURCHASE = "Purchase-Clearing-Issuer"
 SHIPPED_REFUND = "Refund-Clearing-Issuer"
+#: The ids the shipped acquirer's profile declares for the two authorizations.
+ACQUIRER_AUTHORIZATIONS = ["Purchase-Authorization-Acquirer", "Refund-Authorization-Acquirer"]
+SHIPPED_ACQUIRER_PROFILE = "acquiring_pipeline"
+SHIPPED_SCHEME = "prod_scheme_access"
+SHIPPED_SCHEME_PROFILE = "scheme_access_pipeline"
+SHIPPED_PROCESSOR = "prod_processor_services"
 
 # ---- parties these tests add to the default world
 NEW_ISSUER = ("vendor_gamma", "prod_prepaid_gamma", "gamma_card_pipeline")
@@ -282,22 +290,33 @@ def _contract_ids(document: dict[str, Any]) -> set[str]:
     return ids
 
 
-def _posted_ids(document: dict[str, Any], profile_id: str, source: str, destination: str) -> set[str]:
-    """Spec 97: "the purchase ids of an issuer profile are the triggers of
-    its postings from customer_funds to settlement_funds. Its refund ids are
-    the triggers of the reverse postings. Roots, channel message ids, fees,
-    and settlement demands of any profile are left out"."""
-    triggers = {rule["trigger_id"] for rule in profile_of(document, profile_id).get("posting_rules") or []
-                if rule["source_ledger_ref"] == source and rule["destination_ledger_ref"] == destination}
-    return triggers - ROOT_IDS - MESSAGE_IDS - _contract_ids(document)
+def _posted_ids(document: dict[str, Any], profile_id: str, side: str) -> set[str]:
+    """Spec 97, as amended by ADR-0012 decision 32: "the purchase ids of an
+    issuer profile are the triggers of its postings that debit
+    `customer_funds`. Its refund ids are the triggers of its postings that
+    credit `customer_funds`. The other side of the posting may be any
+    ledger. Roots, channel message ids, fees, and settlement demands of any
+    profile are left out. An id the profile forwards is a purchase id or a
+    refund id when the forwarded id is one". `side` is the field of a rule
+    that holds `customer_funds`: the source of a debit, the destination of
+    a credit."""
+    profile = profile_of(document, profile_id)
+    other = "destination_ledger_ref" if side == "source_ledger_ref" else "source_ledger_ref"
+    left_out = ROOT_IDS | MESSAGE_IDS | _contract_ids(document)
+    triggers = {rule["trigger_id"] for rule in profile.get("posting_rules") or []
+                if rule[side] == CUSTOMER_FUNDS and rule[other] != CUSTOMER_FUNDS} - left_out
+    forwarded = {intent["intent_id"] for intent in profile.get("transaction_intents") or []
+                 for leg in intent.get("destinations") or []
+                 if leg["outgoing_intent_id"] in triggers} - left_out
+    return triggers | forwarded
 
 
 def purchase_ids(document: dict[str, Any], profile_id: str) -> set[str]:
-    return _posted_ids(document, profile_id, CUSTOMER_FUNDS, SETTLEMENT_FUNDS)
+    return _posted_ids(document, profile_id, "source_ledger_ref")
 
 
 def refund_ids(document: dict[str, Any], profile_id: str) -> set[str]:
-    return _posted_ids(document, profile_id, SETTLEMENT_FUNDS, CUSTOMER_FUNDS)
+    return _posted_ids(document, profile_id, "destination_ledger_ref")
 
 
 def demands_of(profile: dict[str, Any]) -> list[dict[str, Any]]:
@@ -863,8 +882,20 @@ def test_c22_with_no_channel_left_the_channel_to_the_acquirer_reads_the_ids_the_
     removed = apply(client, session_id, op("delete_product", product_id=SHIPPED_CHANNEL, on_reference="cascade"))
     assert SHIPPED_CHANNEL not in products_of(proposed(removed)) and removed["valid"] is True
 
-    body = preview(client, session_id, channel_to_acquirer_kit(pattern=pattern))
-    purchase, refund, _authorizations = MESSAGES[pattern]
+    purchase, refund, authorizations = MESSAGES[pattern]
+    kit = channel_to_acquirer_kit(pattern=pattern)
+    if authorizations:
+        # The money-moving ids are read as above. The two ids the acquirer
+        # declares beside them are the candidates of each authorization:
+        # no single answer, so the kit asks (criterion 32, below). One given
+        # leaves one candidate for the other.
+        refused = refusal(client, session_id, kit)
+        for message in authorizations:
+            assert_asks_to_choose(refused, f"outgoing_intent_ids.{message}", ACQUIRER_AUTHORIZATIONS)
+        assert not names(refused, f"outgoing_intent_ids.{purchase}")
+        kit = channel_to_acquirer_kit(pattern=pattern, outgoing_intent_ids={
+            authorizations[0]: ACQUIRER_AUTHORIZATIONS[0]})
+    body = preview(client, session_id, kit)
     for instrument in SHIPPED_INSTRUMENTS:
         assert delivered(proposed(body), NEW_CHANNEL[1], purchase, instrument) == {SHIPPED_PURCHASE}
         assert delivered(proposed(body), NEW_CHANNEL[1], refund, instrument) == {SHIPPED_REFUND}
@@ -1151,20 +1182,44 @@ def test_c24_the_report_is_no_validation_code_and_does_not_change_valid(client: 
         assert not names(entry, ELSEWHERE_PURCHASE) and not names(entry, ELSEWHERE_REFUND)
 
 
-def test_c24_ids_no_profile_declares_are_the_loaders_error_beside_the_report(client: TestClient) -> None:
-    """An issuer that posts on ids no profile of the world declares or
-    forwards. The preview is not refused and reports the mismatch as before.
-    The loader also reports `E_FEE_TRIGGER_UNKNOWN` for the posting trigger
-    (ADR-0008 decision 102), so the draft is invalid and is not exported: that
-    is the loader's answer, not the report's."""
-    session_id, _shipped = default_session(client)
+def test_c24_an_issuer_given_ids_no_route_delivers_declares_them_so_the_draft_loads_and_is_reported(
+        client: TestClient) -> None:
+    """Criterion 24, amended by ADR-0012 decision 37: "an issuer kit given
+    purchase and refund ids that a later route does not deliver declares
+    those ids, so the draft can load, and the preview reports the mismatch".
+    The ids here are ids no other profile of the world declares or forwards."""
+    session_id, shipped = default_session(client)
+    known = {intent["intent_id"] for profile in shipped["pipeline"]["pipeline_profiles"]
+             for intent in profile.get("transaction_intents") or []}
+    known |= {leg["outgoing_intent_id"] for profile in shipped["pipeline"]["pipeline_profiles"]
+              for intent in profile.get("transaction_intents") or [] for leg in intent.get("destinations") or []}
+    assert not {OTHER_PURCHASE, OTHER_REFUND} & known
+
     body = preview(client, session_id, issuer_kit(customer_cash=C21_OPENING, spend_intent_id=OTHER_PURCHASE,
                                                   refund_intent_id=OTHER_REFUND))
     assert len(body["route_mismatches"]) == 2, body["route_mismatches"]
     assert mismatches_naming(body, "Spend-Clearing", NEW_ISSUER[1], SHIPPED_PURCHASE, OTHER_PURCHASE)
     assert mismatches_naming(body, "Return-Clearing", NEW_ISSUER[1], SHIPPED_REFUND, OTHER_REFUND)
-    assert body["valid"] is False and error_codes(body) == ["E_FEE_TRIGGER_UNKNOWN"]
+    # The kit declared the ids on its own profile, with no onward route.
+    declared = {intent["intent_id"]: intent.get("destinations") or []
+                for intent in profile_of(proposed(body), NEW_ISSUER[2])["transaction_intents"]}
+    assert declared[OTHER_PURCHASE] == [] and declared[OTHER_REFUND] == []
+    assert body["valid"] is True and error_codes(body) == []
 
+    state = confirm(client, session_id, body["preview_id"])
+    assert state["valid"] is True and state["exportable"] is True
+    config, _warnings = load_config_from_string(export_text(client, session_id))
+    assert NEW_ISSUER[0] in {vendor.vendor_id for vendor in config.world.vendor_agents}
+
+    # ADR-0008 decision 102 stays ("decision 102 still rejects a posting
+    # whose trigger no profile declares or forwards"): the kit meets it by
+    # declaring its ids. The same posting moved to an id nothing declares is
+    # still the loader's error, beside the editor's report.
+    body = preview(client, session_id, op(
+        "update_posting_rule", pipeline_profile_id=NEW_ISSUER[2], trigger_id=OTHER_PURCHASE,
+        new_trigger_id="Undeclared-Purchase"))
+    assert mismatches_naming(body, "Spend-Clearing", NEW_ISSUER[1], SHIPPED_PURCHASE, "Undeclared-Purchase")
+    assert body["valid"] is False and error_codes(body) == ["E_FEE_TRIGGER_UNKNOWN"]
     state = confirm(client, session_id, body["preview_id"])
     assert state["valid"] is False and state["exportable"] is False
     with pytest.raises(ConfigValidationError) as raised:
@@ -1866,3 +1921,480 @@ async def test_c26_the_fee_accrues_when_the_pop_onboards_to_the_kit_built_card(c
     assert {a["product_id"] for a in accrued} == {K_ISSUER[1]}
     assert total(accrued, "fee_amount") == 100.0, "1.00 for each of the 100 persons onboarded"
     assert {(a["creditor_product_id"], a["debtor_agent_id"]) for a in accrued} == {(K_ISSUER[1], K_POP)}
+
+
+# ======================================================================
+# Handoff 105: the kit rulings of ADR-0012 decisions 32, 33, 35, 36 and 37.
+# ======================================================================
+
+
+def _skeleton_with_the_issuers_parties(client: TestClient, *more: dict[str, Any]) -> str:
+    """The blank template with the parties `kit_prepaid_issuer` depends on (a
+    custodian bank, a funding rail) and a Pop: no channel."""
+    session_id = open_session(client, template=BLANK)["session_id"]
+    bank, rail, _issuer, _path, pop, *_links = kit_world()
+    for call in (bank, rail, pop, *more):
+        apply(client, session_id, call)
+    return session_id
+
+
+# ----------------------------------------------------------------------
+# Criteria 3 (amended) and 36. "`kit_prepaid_issuer` on a skeleton with a
+# Pop and no channel declares the purchase and refund ids it posts on, and
+# that draft loads." "The loader does not answer `E_FEE_TRIGGER_UNKNOWN`
+# for those postings."
+# ----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("given", [{}, {"spend_intent_id": OTHER_PURCHASE, "refund_intent_id": OTHER_REFUND}],
+                         ids=["suggested_ids", "given_ids"])
+def test_c36_the_issuer_kit_on_a_skeleton_with_no_channel_declares_its_ids_and_the_draft_loads(
+        client: TestClient, given: dict[str, str]) -> None:
+    session_id = _skeleton_with_the_issuers_parties(client)
+    body = apply(client, session_id, issuer_kit(K_ISSUER, rail=K_RAIL[1], bank=K_BANK[1], **given))
+    document = proposed(body)
+    assert not [p for p in products_of(document).values() if p["product_class"] == "SinkChannelProduct"]
+
+    profile = profile_of(document, K_ISSUER[2])
+    purchases, refunds = purchase_ids(document, K_ISSUER[2]), refund_ids(document, K_ISSUER[2])
+    assert len(purchases) == 1 and len(refunds) == 1
+    if given:
+        assert (purchases, refunds) == ({OTHER_PURCHASE}, {OTHER_REFUND})
+    declared = {intent["intent_id"]: intent.get("destinations") or [] for intent in profile["transaction_intents"]}
+    for intent_id in purchases | refunds:
+        assert declared[intent_id] == [], f"{intent_id} is declared as an incoming intent with no onward route"
+    # No other profile of the draft declares or forwards them: the loader
+    # knows the posting triggers from the issuer's own profile.
+    elsewhere = {intent["intent_id"] for other in document["pipeline"]["pipeline_profiles"] if other is not profile
+                 for intent in other.get("transaction_intents") or []}
+    elsewhere |= {leg["outgoing_intent_id"] for other in document["pipeline"]["pipeline_profiles"]
+                  for intent in other.get("transaction_intents") or [] for leg in intent.get("destinations") or []}
+    assert not (purchases | refunds) & elsewhere
+
+    assert "E_FEE_TRIGGER_UNKNOWN" not in error_codes(body)
+    assert body["valid"] is True and error_codes(body) == [], body["validation"]["errors"]
+    config, _warnings = load_config_from_string(export_text(client, session_id))      # that draft loads
+    assert K_ISSUER[1] in {product.product_id for vendor in config.world.vendor_agents
+                           for product in vendor.products}
+
+
+async def test_c36_the_issuer_built_before_any_channel_runs_and_its_pop_loads_the_card(client: TestClient) -> None:
+    """The draft that loads, run: the Pop is linked to the card and loads it
+    over the rail; with no channel it spends nothing there."""
+    session_id = _skeleton_with_the_issuers_parties(client)
+    apply(client, session_id, issuer_kit(K_ISSUER, rail=K_RAIL[1], bank=K_BANK[1]))
+    apply(client, session_id, op("set_own_funds", pop_id=K_POP, opening_amount=100.0, daily_income=0.0))
+    linked = apply(client, session_id, op(
+        "kit_attach_instrument", pop_id=K_POP, product_id=K_ISSUER[1], load_target_amount=50.0,
+        opening_balance=0.0, loads_per_month=30, onboarded_count=1000))
+    assert linked["valid"] is True, error_codes(linked)
+    engine = engine_for(export_text(client, session_id))
+    events = await run_tick(engine)
+    assert total(events_of(events, "tick_committed"), "loaded_amount") > 0
+    events = await run_tick(engine)
+    assert ledger_row(engine, K_ISSUER[1], K_POP) > 0, "the load settled into customer_funds"
+    assert not events_of(events, "action_outcome", intent_kind="Spend", product_id=K_ISSUER[1])
+
+
+# ----------------------------------------------------------------------
+# Criteria 24 (last sentence) and 31. "A profile that debits
+# `customer_funds` onto a ledger other than `settlement_funds`, or that
+# posts on an id it forwards, is not reported as a mismatch when that
+# posting is what the run uses." "On a world whose issuer debits
+# `customer_funds` onto a ledger other than `settlement_funds`, a route
+# that delivers that posting's trigger reports no mismatch, and a new
+# issuer kit with no ids reads that trigger."
+# ----------------------------------------------------------------------
+
+#: A ledger of the shipped issuer profile that is not `settlement_funds`.
+OTHER_LEDGER = "own_funds"
+
+
+def _debit_onto_another_ledger() -> list[dict[str, Any]]:
+    return [op("update_posting_rule", pipeline_profile_id=SHIPPED_ISSUER_PROFILE, trigger_id=SHIPPED_PURCHASE,
+               destination_ledger_ref=OTHER_LEDGER)]
+
+
+def _post_on_a_forwarded_id(role: str, selector: dict[str, Any]) -> list[dict[str, Any]]:
+    """The shipped issuer profile declares the id the purchase arrives
+    under, forwards it as `Purchase-Booked` to `role`, and posts the
+    purchase on the forwarded id."""
+    return [
+        *(op("set_role_binding", product_id=card, role=role, selector=selector) for card in SHIPPED_INSTRUMENTS),
+        op("add_intent", pipeline_profile_id=SHIPPED_ISSUER_PROFILE, intent_id=SHIPPED_PURCHASE, destinations=[
+            {"destination_role": role, "outgoing_intent_id": "Purchase-Booked", "value_date_policy": "same_day"}]),
+        op("update_posting_rule", pipeline_profile_id=SHIPPED_ISSUER_PROFILE, trigger_id=SHIPPED_PURCHASE,
+           new_trigger_id="Purchase-Booked"),
+    ]
+
+
+C31_CASES = {
+    # the batch on the default world after which a cleared purchase still lowers the balance
+    "debit_onto_another_ledger": _debit_onto_another_ledger,
+    "posting_on_a_forwarded_id": lambda: _post_on_a_forwarded_id("booking_desk", {"product_id": SHIPPED_BANK}),
+}
+
+
+async def _cleared_at_the_first_card(client: TestClient, session_id: str) -> tuple[list[dict], list[dict]]:
+    """Export and run until purchases have cleared at the first shipped card
+    (the Pop of the default world onboards and loads its cards first): (the
+    cleared purchases that reached it, the postings out of the Pop's
+    `customer_funds` row there, `Withdraw` apart)."""
+    engine = engine_for(export_text(client, session_id))
+    card = SHIPPED_INSTRUMENTS[0]
+    events: list[dict[str, Any]] = []
+    for _tick in range(12):
+        events.extend(await run_tick(engine))
+    cleared = arrivals_at(events, card, SHIPPED_PURCHASE, pop_id=POP, origin_product_id=SHIPPED_CHANNEL)
+    assert total(cleared) > 0, "a purchase cleared at the card"
+    return cleared, [p for p in customer_postings(events, card, POP)[0] if p["trigger_id"] != "Withdraw"]
+
+
+@pytest.mark.parametrize("case", sorted(C31_CASES))
+async def test_c31_the_report_says_the_balance_will_not_move_exactly_when_the_run_does_not_move_it(
+        client: TestClient, case: str) -> None:
+    """ADR-0012 decision 32: "a warning that the balance will not move
+    follows what the run actually posts". The batch changes the profile of
+    both shipped cards, so a mismatch on their routes would be reported."""
+    session_id, _shipped = default_session(client)
+    body = apply(client, session_id, *C31_CASES[case]())
+    assert body["valid"] is True, body["validation"]["errors"]
+    assert body["route_mismatches"] == []
+    cleared, purchases = await _cleared_at_the_first_card(client, session_id)
+    assert total(purchases) == pytest.approx(total(cleared), abs=0.01 * len(cleared)), (
+        "the cleared purchases lowered the Pop's customer_funds")
+    expected = {"debit_onto_another_ledger": (SHIPPED_PURCHASE, OTHER_LEDGER)}.get(
+        case, ("Purchase-Booked", SETTLEMENT_FUNDS))
+    assert {(p["trigger_id"], p["destination_ledger_ref"]) for p in purchases} == {expected}
+    if case != "posting_on_a_forwarded_id":
+        return
+
+    # The same leg to the local sink forwards nothing: the run does not post
+    # on the forwarded id, and the report says the balance will not move.
+    body = apply(client, session_id, *(op("set_role_binding", product_id=card, role="booking_desk",
+                                          selector={"local": True}) for card in SHIPPED_INSTRUMENTS))
+    assert body["valid"] is True, body["validation"]["errors"]
+    reported = mismatches_naming(body, "Spend-Clearing")
+    assert {entry["instrument"]["product_id"] for entry in reported} == set(SHIPPED_INSTRUMENTS)
+    assert all(names(entry, "the purchase does not lower the balance") for entry in reported)
+    assert not mismatches_naming(body, "Return-Clearing")
+    _cleared, purchases = await _cleared_at_the_first_card(client, session_id)
+    assert purchases == [], "the purchase did not lower the balance"
+
+
+def test_c31_a_new_issuer_kit_with_no_ids_reads_the_trigger_of_the_debit_onto_another_ledger(
+        client: TestClient) -> None:
+    session_id, _shipped = default_session(client)
+    changed = apply(client, session_id, *_debit_onto_another_ledger())
+    assert changed["route_mismatches"] == []
+    assert purchase_ids(proposed(changed), SHIPPED_ISSUER_PROFILE) == {SHIPPED_PURCHASE}
+
+    # With the shipped channel: the route delivers that trigger to the new card.
+    body = preview(client, session_id, issuer_kit())
+    assert purchase_ids(proposed(body), NEW_ISSUER[2]) == {SHIPPED_PURCHASE}
+    assert body["route_mismatches"] == []
+    # With no channel left: the trigger is read from the issuer profile the
+    # other cards bind, whose posting debits customer_funds onto another ledger.
+    apply(client, session_id, op("delete_product", product_id=SHIPPED_CHANNEL, on_reference="cascade"))
+    body = preview(client, session_id, issuer_kit())
+    assert purchase_ids(proposed(body), NEW_ISSUER[2]) == {SHIPPED_PURCHASE}
+    said = [note for note in body["notes"] if names(note, "spend_intent_id") and names(note, SHIPPED_PURCHASE)]
+    assert said and any(names(note, SHIPPED_ISSUER_PROFILE) for note in said)
+    # A channel sent straight to the instrument reads it too.
+    body = preview(client, session_id, channel_kit())
+    for instrument in SHIPPED_INSTRUMENTS:
+        assert delivered(proposed(body), NEW_CHANNEL[1], "Spend", instrument) == {SHIPPED_PURCHASE}
+    assert body["route_mismatches"] == []
+
+
+# ----------------------------------------------------------------------
+# Criterion 32. "A `dual_message` channel kit forwarded to an existing
+# acquirer that no channel uses, whose profile declares two unused incoming
+# ids, fails the preview with `missing_argument` and lists those ids. With
+# one of them given, the preview uses it."
+# ----------------------------------------------------------------------
+
+
+def _the_acquirer_no_channel_uses(client: TestClient) -> str:
+    session_id, _shipped = default_session(client)
+    removed = apply(client, session_id, op("delete_product", product_id=SHIPPED_CHANNEL, on_reference="cascade"))
+    document = proposed(removed)
+    assert not [p for p in products_of(document).values() if p["product_class"] == "SinkChannelProduct"]
+    return session_id
+
+
+def test_c32_two_unused_incoming_ids_of_the_acquirer_fail_the_dual_message_channel_kit_and_are_listed(
+        client: TestClient) -> None:
+    session_id = _the_acquirer_no_channel_uses(client)
+    document = get_state(client, session_id)["document"]["parsed"]
+    incoming = [intent["intent_id"] for intent in profile_of(document, SHIPPED_ACQUIRER_PROFILE)["transaction_intents"]]
+    # Two of the acquirer's ids end at the cards under a posted id; the kit
+    # reads them for the clearings. The two left are unused.
+    assert sorted(incoming) == sorted([*ACQUIRER_AUTHORIZATIONS, "Purchase-Presentment", "Refund-Presentment"])
+
+    refused = refusal(client, session_id, channel_to_acquirer_kit(pattern="dual_message"))
+    for message in ("Spend-Authorization", "Return-Authorization"):
+        assert_asks_to_choose(refused, f"outgoing_intent_ids.{message}", ACQUIRER_AUTHORIZATIONS)
+    assert not names(refused, "outgoing_intent_ids.Spend-Clearing")
+    assert not names(refused, "outgoing_intent_ids.Return-Clearing")
+    # The kit wrote no id of its own: nothing was suggested in place of an answer.
+    assert not names(refused, "Purchase-Authorization'") or names(refused, ACQUIRER_AUTHORIZATIONS[0])
+
+
+@pytest.mark.parametrize("given", [0, 1], ids=["the_first", "the_second"])
+def test_c32_with_one_of_them_given_the_preview_uses_it(client: TestClient, given: int) -> None:
+    session_id = _the_acquirer_no_channel_uses(client)
+    chosen, left = ACQUIRER_AUTHORIZATIONS[given], ACQUIRER_AUTHORIZATIONS[1 - given]
+    body = preview(client, session_id, channel_to_acquirer_kit(
+        pattern="dual_message", outgoing_intent_ids={"Spend-Authorization": chosen}))
+    document = proposed(body)
+    sent = {intent["intent_id"]: [leg["outgoing_intent_id"] for leg in intent["destinations"]]
+            for intent in profile_of(document, NEW_CHANNEL[2])["transaction_intents"]}
+    assert sent["Spend-Authorization"] == [chosen], "the id the author gave is used"
+    # The one id left is the one candidate of the other authorization.
+    assert sent["Return-Authorization"] == [left]
+    said = [note for note in body["notes"] if names(note, "outgoing_intent_ids.Return-Authorization")
+            and names(note, left)]
+    assert said and any(names(note, SHIPPED_ACQUIRER) for note in said), "the preview says where it was read"
+    # Every id the new channel sends is one the acquirer declares: each
+    # message goes on to the cards.
+    for instrument in SHIPPED_INSTRUMENTS:
+        for message in MESSAGES["dual_message"][:2] + tuple(MESSAGES["dual_message"][2]):
+            assert delivered(document, NEW_CHANNEL[1], message, instrument), message
+    assert body["valid"] is True and body["route_mismatches"] == []
+    assert "W_SPEND_ROUTE_MISSES_INSTRUMENT" not in warning_codes(body)
+
+
+def test_c32_an_acquirer_whose_ids_are_all_taken_is_not_sent_an_id_it_does_not_declare(client: TestClient) -> None:
+    """ADR-0012 decision 33: "none while the destination declares incoming
+    ids" fails the preview and lists the destination's incoming ids. A
+    kit-built acquirer of a single-message path declares two ids; a
+    dual-message channel sent to it reads both for its clearings."""
+    session_id = build_kit_world(client, pattern="single_message")
+    document = get_state(client, session_id)["document"]["parsed"]
+    incoming = [intent["intent_id"] for intent in profile_of(document, K_ACQUIRER[2])["transaction_intents"]]
+    assert len(incoming) == 2
+    refused = refusal(client, session_id, channel_kit(
+        SIDE_CHANNEL, "dual_message", destination_role="acquirer", destination_selector={"product_id": K_ACQUIRER[1]}))
+    for message in ("Spend-Authorization", "Return-Authorization"):
+        assert_asks_to_choose(refused, f"outgoing_intent_ids.{message}", incoming)
+
+
+@pytest.mark.parametrize("path", ["four_party", "channel"])
+def test_c32_a_destination_that_declares_no_incoming_id_takes_the_suggestion_and_the_kit_declares_it(
+        client: TestClient, path: str) -> None:
+    """ADR-0012 decision 33: "the kit's own suggestion is used only when the
+    destination declares no incoming id, and the kit then declares that id
+    on the destination". The kit-built issuer declares its roots and the ids
+    it posts on: none an authorization could arrive under."""
+    session_id = open_session(client, template=BLANK)["session_id"]
+    calls = kit_world(pattern="dual_message", path=path)
+    for call in calls[:3]:
+        apply(client, session_id, call)
+    before = {intent["intent_id"] for intent in
+              profile_of(get_state(client, session_id)["document"]["parsed"], K_ISSUER[2])["transaction_intents"]}
+    body = apply(client, session_id, calls[3])
+    document = proposed(body)
+    after = {intent["intent_id"]: intent.get("destinations") or []
+             for intent in profile_of(document, K_ISSUER[2])["transaction_intents"]}
+    added = set(after) - before
+    assert len(added) == 2 and all(after[intent_id] == [] for intent_id in added)
+    for message in MESSAGES["dual_message"][2]:
+        assert delivered(document, K_CHANNEL[1], message, K_ISSUER[1]) <= added
+        assert delivered(document, K_CHANNEL[1], message, K_ISSUER[1])
+    # An authorization never arrives under an id the issuer posts on.
+    assert not added & (purchase_ids(document, K_ISSUER[2]) | refund_ids(document, K_ISSUER[2]))
+    assert body["route_mismatches"] == []
+    # With its Pop and links the world loads, and no route misses the instrument.
+    for call in calls[4:]:
+        body = apply(client, session_id, call)
+    assert body["valid"] is True and error_codes(body) == [] and warning_codes(body) == []
+
+
+# ----------------------------------------------------------------------
+# Criterion 34. "When a route's fee reads a role through
+# `ctx.instrument.<role>`, `kit_prepaid_issuer` binds that role by the same
+# copy-or-ask rule as a routing role. The preview of a kit that omitted a
+# role it cannot copy fails with `missing_argument`."
+# ----------------------------------------------------------------------
+
+SPONSOR_ROLE = "sponsor_product"
+SPONSOR_FEE = "fee_scheme_sponsor"
+
+
+def _a_scheme_fee_reads_its_payer_from_the_instrument(client: TestClient, session_id: str,
+                                                      selector_of: Any) -> None:
+    """A fee of the shipped scheme, on the id it receives a cleared purchase
+    under, whose payer is `ctx.instrument.sponsor_product`; both shipped
+    cards bind the role."""
+    document = get_state(client, session_id)["document"]["parsed"]
+    scheme_profile = profile_of(document, SHIPPED_SCHEME_PROFILE)
+    own_agent, own_product = _own_roles(document, SHIPPED_SCHEME)
+    received = next(iter(_arrivals(document, SHIPPED_CHANNEL, "Spend-Clearing", SHIPPED_INSTRUMENTS[0])[
+        SHIPPED_SCHEME]))
+    body = apply(
+        client, session_id,
+        *(op("set_role_binding", product_id=card, role=SPONSOR_ROLE, selector=selector_of(card))
+          for card in SHIPPED_INSTRUMENTS),
+        op("add_fee", pipeline_profile_id=SHIPPED_SCHEME_PROFILE,
+           sequence_id=scheme_profile["fee_sequences"][0]["sequence_id"], fee_id=SPONSOR_FEE,
+           trigger_ids=[received], beneficiary_role=own_agent, beneficiary_product_role=own_product,
+           payer_role=f"ctx.instrument.{SPONSOR_ROLE}", invoice_issue_date_policy="same_day",
+           payment_due_date_policy="same_day", settlement_value_date_policy="same_day",
+           count_cost={"amount": 0.01, "currency": "USD"}))
+    assert body["valid"] is True, body["validation"]["errors"]
+
+
+def test_c34_the_issuer_kit_binds_the_role_a_route_fee_reads_by_copying_it(client: TestClient) -> None:
+    session_id, _shipped = default_session(client)
+    sponsor = {"product_id": SHIPPED_PROCESSOR}
+    _a_scheme_fee_reads_its_payer_from_the_instrument(client, session_id, lambda card: sponsor)
+
+    body = preview(client, session_id, issuer_kit(customer_cash=C21_OPENING))
+    roles = roles_of(products_of(proposed(body))[NEW_ISSUER[1]])
+    assert roles[SPONSOR_ROLE] == sponsor, "copied from the cards the channel accepts"
+    said = [note for note in body["notes"] if names(note, f"instrument_roles.{SPONSOR_ROLE}")]
+    assert said and any(names(note, SPONSOR_FEE) for note in said), "the preview says which fee reads the role"
+    # The routing roles are copied as before.
+    shipped_roles = roles_of(products_of(proposed(body))[SHIPPED_INSTRUMENTS[0]])
+    for role in ("scheme_access_product", "processor_services_product"):
+        assert roles[role] == shipped_roles[role]
+    confirm(client, session_id, body["preview_id"])
+    # Linked to the Pop, the loader walks the route to the new card and
+    # resolves the payer of the fee there.
+    linked = apply(client, session_id, op(
+        "kit_attach_instrument", pop_id=POP, product_id=NEW_ISSUER[1], load_target_amount=0.0,
+        opening_balance=0.0))
+    assert linked["valid"] is True, error_codes(linked)
+
+
+def test_c34_without_the_binding_the_loader_refuses_the_route_to_the_new_card(client: TestClient) -> None:
+    """Why the kit binds it: a linked card that does not bind a role a fee
+    on its route reads is the loader's `E_PIPELINE_CONTEXT_REF_UNRESOLVED`."""
+    session_id, _shipped = default_session(client)
+    _a_scheme_fee_reads_its_payer_from_the_instrument(
+        client, session_id, lambda card: {"product_id": SHIPPED_PROCESSOR})
+    body = preview(
+        client, session_id, issuer_kit(),
+        op("clear_role_binding", product_id=NEW_ISSUER[1], role=SPONSOR_ROLE),
+        op("kit_attach_instrument", pop_id=POP, product_id=NEW_ISSUER[1], load_target_amount=0.0,
+           opening_balance=0.0))
+    assert error_codes(body) == ["E_PIPELINE_CONTEXT_REF_UNRESOLVED"]
+
+
+async def test_c34_a_role_the_kit_cannot_copy_fails_the_preview_and_the_given_one_is_what_the_run_reads(
+        client: TestClient) -> None:
+    session_id, _shipped = default_session(client)
+    # Each shipped card names its own product: two selectors, none to copy.
+    _a_scheme_fee_reads_its_payer_from_the_instrument(client, session_id, lambda card: {"product_id": card})
+    refused = refusal(client, session_id, issuer_kit())
+    assert_asks_to_choose(refused, f"instrument_roles.{SPONSOR_ROLE}",
+                          [{"product_id": card} for card in SHIPPED_INSTRUMENTS])
+    # The author's selector is used; it may name the card the kit creates.
+    own = {SPONSOR_ROLE: {"product_id": NEW_ISSUER[1]}}
+    body = preview(client, session_id, issuer_kit(instrument_roles=own))
+    assert roles_of(products_of(proposed(body))[NEW_ISSUER[1]])[SPONSOR_ROLE] == own[SPONSOR_ROLE]
+    assert body["valid"] is True
+
+    # Run: the fee of the shipped scheme accrues on a cleared purchase of
+    # the new card, against the party the new card binds the role to.
+    _linked_new_issuer(client, session_id, instrument_roles=own)
+    engine = engine_for(export_text(client, session_id))
+    await run_tick(engine)                                   # tick 1: authorization
+    events = await run_tick(engine)                          # tick 2: the clearing
+    accrued = events_of(events, "fee_accrual_event", fee_id=SPONSOR_FEE)
+    debtors = {a["debtor_product_id"] for a in accrued}
+    assert NEW_ISSUER[1] in debtors, "the fee accrued against the party the new card binds the role to"
+    # Each card pays for its own purchases: the role is read from the instrument of the purchase.
+    assert debtors <= {*SHIPPED_INSTRUMENTS, NEW_ISSUER[1]}
+
+
+# ----------------------------------------------------------------------
+# Criterion 35. "A kit call that gives two roles of one new party the same
+# name is refused and names both arguments."
+# ----------------------------------------------------------------------
+
+
+def _names_both(refused: dict[str, Any], role: str, *arguments: str) -> None:
+    assert refused["reason"] == "invalid_argument", refused
+    for argument in arguments:
+        assert names(refused, argument), f"the refusal does not name {argument!r}: {refused}"
+    assert lists_exactly(refused, arguments), f"the refusal does not list both arguments: {refused}"
+    # The two arguments, and the role name they share, by name in the details.
+    assert sorted(refused["details"]["arguments"]) == sorted(arguments)
+    assert refused["details"]["role"] == role
+
+
+C35_CALLS = {
+    "issuer_own_roles": (
+        lambda: issuer_kit(names={"self_agent_role": "issuer", "self_product_role": "issuer"}),
+        "issuer", ("names.self_agent_role", "names.self_product_role")),
+    "issuer_own_role_and_the_funding_rail_role": (
+        lambda: issuer_kit(names={"self_product_role": "funding_rail_product"}),
+        "funding_rail_product", ("funding_rail_product", "names.self_product_role")),
+    "issuer_own_role_and_the_correspondent_role": (
+        lambda: issuer_kit(names={"self_agent_role": "correspondent_product"}),
+        "correspondent_product", ("correspondent_product", "names.self_agent_role")),
+    "issuer_own_role_and_an_instrument_role": (
+        lambda: issuer_kit(names={"self_agent_role": "partner"},
+                           instrument_roles={"partner": {"product_id": SHIPPED_PROCESSOR}}),
+        "partner", ("names.self_agent_role", "instrument_roles.partner")),
+    "issuer_funding_rail_role_and_an_instrument_role": (
+        lambda: issuer_kit(instrument_roles={"funding_rail_product": {"product_id": SHIPPED_RAIL}}),
+        "funding_rail_product", ("funding_rail_product", "instrument_roles.funding_rail_product")),
+    "channel_own_roles": (
+        lambda: channel_kit(names={"self_agent_role": "shop", "self_product_role": "shop"}),
+        "shop", ("names.self_agent_role", "names.self_product_role")),
+    "channel_destination_and_own_role": (
+        lambda: channel_kit(destination_role="next", destination_selector={"product_id": SHIPPED_ACQUIRER},
+                            names={"self_product_role": "next"}),
+        "next", ("destination_role", "names.self_product_role")),
+}
+
+
+def _four_party_with(**parties: dict[str, Any]) -> dict[str, Any]:
+    call = new_four_party_kit()
+    for party, more in parties.items():
+        if party == "names":
+            call["args"]["names"] = more
+        else:
+            call["args"][party] = {**call["args"][party], **more}
+    return call
+
+
+C35_CALLS.update({
+    "path_acquirer_role_and_the_channels_own_role": (
+        lambda: _four_party_with(names={"acquirer_role": "next"}, channel={"names": {"self_agent_role": "next"}}),
+        "next", ("names.acquirer_role", "channel.names.self_agent_role")),
+    "path_processor_role_and_the_schemes_own_role": (
+        lambda: _four_party_with(names={"processor_role": "next"}, scheme={"names": {"self_product_role": "next"}}),
+        "next", ("names.processor_role", "scheme.names.self_product_role")),
+    "path_processor_own_roles": (
+        lambda: _four_party_with(processor={"names": {"self_agent_role": "me", "self_product_role": "me"}}),
+        "me", ("processor.names.self_agent_role", "processor.names.self_product_role")),
+})
+
+
+@pytest.mark.parametrize("case", sorted(C35_CALLS))
+def test_c35_two_roles_of_one_new_party_with_one_name_are_refused_and_both_arguments_are_named(
+        client: TestClient, case: str) -> None:
+    call, role, arguments = C35_CALLS[case]
+    session_id, _shipped = default_session(client)
+    _names_both(refusal(client, session_id, call()), role, *arguments)
+
+
+def test_c35_one_name_binds_nothing_and_two_names_keep_both_bindings(client: TestClient) -> None:
+    """"The kit does not keep one binding and drop the other": the call with
+    one name is refused whole, and under two names both roles are bound."""
+    session_id, _shipped = default_session(client)
+    partner = {"partner": {"product_id": SHIPPED_PROCESSOR}}
+    _names_both(refusal(client, session_id, issuer_kit(
+        names={"self_agent_role": "card", "self_product_role": "card"}, instrument_roles=partner)),
+        "card", "names.self_agent_role", "names.self_product_role")
+    body = preview(client, session_id, issuer_kit(names={"self_agent_role": "issuer", "self_product_role": "card"},
+                                                  instrument_roles=partner))
+    roles = roles_of(products_of(proposed(body))[NEW_ISSUER[1]])
+    assert roles["issuer"] == {"agent_id": NEW_ISSUER[0]} and roles["card"] == {"product_id": NEW_ISSUER[1]}
+    assert roles["partner"] == {"product_id": SHIPPED_PROCESSOR}
+    assert roles["funding_rail_product"] == {"product_id": SHIPPED_RAIL}
+    assert roles["correspondent_product"] == {"product_id": SHIPPED_BANK}

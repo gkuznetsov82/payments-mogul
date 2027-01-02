@@ -1,11 +1,12 @@
-/* The structured details pane and the kit catalogue on the page (spec 97
- * §Editor UI; ADR-0012 decision 21; acceptance criteria 17 and 18). The
- * service is the mocked `fetch` of editorHarness; the inspect route answers
+/* The labeled fields of World and the kit catalogue of Kits (spec 97 §Editor
+ * UI; chapter 104; ADR-0012 decisions 21 and 39; acceptance criteria 17 and
+ * 18). A party is chosen in the list of World, or on Graph and opened with
+ * Open fields. The service is the mocked `fetch` of editorHarness; the inspect route answers
  * with a payload in the shape of its contract, and the catalog carries the
  * kits captured from the running service.
  */
 
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
 
@@ -14,6 +15,15 @@ import type { CatalogEntry } from "../lib/editorTypes";
 import { captured, fakeService, type Captured, type RecordedCall } from "./editorHarness";
 import { contract, popPayload, productPayload } from "./fixtures/inspectContract";
 import kitCatalog from "./fixtures/kitCatalog.json";
+import {
+  menuControl,
+  openFieldsFromGraph,
+  openView,
+  pasteYaml,
+  selectParty,
+  setMode,
+  worldItem,
+} from "./viewHarness";
 
 const SERVICE_KITS = (kitCatalog as unknown as { kits: CatalogEntry[] }).kits;
 const PRODUCT_NODE = "product:vendor_alpha/prod_prepaid_alpha";
@@ -39,23 +49,17 @@ async function openWorld(inspect: Record<string, Captured>) {
   const service = fakeService({ extra: routes(inspect) });
   const user = userEvent.setup();
   render(<App />);
-  fireEvent.change(screen.getByTestId("yaml-input"), {
-    target: { value: "config_version: v0\n# the service is mocked\n" },
-  });
+  pasteYaml("config_version: v0\n# the service is mocked\n");
   await waitFor(() => expect(screen.getByTestId("btn-open-text")).toBeEnabled());
   await user.click(screen.getByTestId("btn-open-text"));
   await screen.findByTestId("session-status");
-  await waitFor(() =>
-    expect(document.querySelector(`.react-flow__node[data-id="${PRODUCT_NODE}"]`)).not.toBeNull(),
-  );
+  // World opens with the draft and lists its parties.
+  await waitFor(() => expect(worldItem(PRODUCT_NODE)).toBeInTheDocument());
   return { service, user };
 }
 
-function selectNode(nodeId: string) {
-  const node = document.querySelector(`.react-flow__node[data-id="${nodeId}"]`);
-  if (!node) throw new Error(`the graph has no node '${nodeId}'`);
-  fireEvent.click(node);
-}
+/** Choose a party in the list of World. */
+const selectNode = selectParty;
 
 const panelInputs = () =>
   screen.getByTestId("entity-panel").querySelectorAll("input, select, textarea");
@@ -67,7 +71,9 @@ describe("the details pane on the page (criterion 17)", () => {
     });
     // Nothing selected: the pane asks for nothing.
     expect(service.calls.filter((c) => c.path.includes("/inspect"))).toHaveLength(0);
-    selectNode(PRODUCT_NODE);
+    // Selected on Graph, and opened in World with Open fields.
+    openFieldsFromGraph(PRODUCT_NODE);
+    expect(screen.getByTestId("view-world")).toBeInTheDocument();
     const panel = await screen.findByTestId("entity-header");
     expect(within(panel).getByTestId("entity-title")).toHaveTextContent("Alpha Prepaid Card");
     expect(screen.getByTestId("entity-panel")).toHaveAttribute("data-mode", "inspect");
@@ -119,7 +125,7 @@ describe("the details pane on the page (criterion 17)", () => {
     });
     selectNode(PRODUCT_NODE);
     await screen.findByTestId("entity-header");
-    await user.click(screen.getByTestId("mode-edit"));
+    setMode("edit");
     const input = await screen.findByTestId("entity-input-product_label");
     await user.clear(input);
     await user.type(input, "Alpha Card");
@@ -160,7 +166,7 @@ describe("the details pane on the page (criterion 17)", () => {
     expect(captured.catalog().body.operations.some((entry) => entry.name === "update_product")).toBe(true);
     selectNode(PRODUCT_NODE);
     await screen.findByTestId("entity-header");
-    await user.click(screen.getByTestId("mode-edit"));
+    setMode("edit");
     const friction = await screen.findByTestId("entity-input-onboarding_friction");
     expect(friction).toHaveAttribute("data-control", "structured");
     expect(document.querySelectorAll("[data-testid='entity-panel'] textarea")).toHaveLength(0);
@@ -190,7 +196,7 @@ describe("the details pane on the page (criterion 17)", () => {
     });
     selectNode(PRODUCT_NODE);
     await screen.findByTestId("entity-header");
-    await user.click(screen.getByTestId("mode-edit"));
+    setMode("edit");
     const rename = (await screen.findAllByTestId("entity-action")).find(
       (b) => b.getAttribute("data-op") === "rename_product",
     )!;
@@ -216,24 +222,28 @@ describe("the details pane on the page (criterion 17)", () => {
 describe("the kit catalogue on the page (criterion 18)", () => {
   it("Inspect shows the catalogue; Apply appears in Edit and opens the kit's form", async () => {
     const { user } = await openWorld({});
+    openView("kits");
     const slot = screen.getByTestId("slot-kits");
     await waitFor(() => expect(within(slot).getAllByTestId("kit-item")).toHaveLength(SERVICE_KITS.length));
-    expect(screen.getByTestId("mode-switch")).toHaveAttribute("data-mode", "inspect");
+    expect(menuControl("mode-switch")).toHaveAttribute("data-mode", "inspect");
     const first = within(slot).getAllByTestId("kit-item")[0];
     expect(within(first).getByTestId("kit-shape")).toHaveTextContent(SERVICE_KITS[0].shape as string);
     expect(within(first).getByTestId("kit-authors").textContent).toContain(SERVICE_KITS[0].authors as string);
     expect(within(slot).queryByTestId("kit-apply")).toBeNull();
 
-    await user.click(screen.getByTestId("mode-edit"));
+    setMode("edit");
     const apply = within(slot).getAllByTestId("kit-apply");
     expect(apply).toHaveLength(SERVICE_KITS.length);
     await user.click(apply[0]);
+    // The kit's form opens in the Kits view, beside the catalogue: no dialog.
     const form = await screen.findByTestId("operation-form");
     expect(form).toHaveAttribute("data-op", SERVICE_KITS[0].name);
+    expect(screen.getByTestId("kit-form").contains(form)).toBe(true);
+    expect(screen.queryByTestId("operation-form-dialog")).toBeNull();
 
     // Back in Inspect the catalogue stays and Apply is gone.
-    await user.keyboard("{Escape}");
-    await user.click(screen.getByTestId("mode-inspect"));
+    await user.click(screen.getByTestId("operation-form-cancel"));
+    setMode("inspect");
     expect(within(slot).getAllByTestId("kit-item")).toHaveLength(SERVICE_KITS.length);
     expect(within(slot).queryByTestId("kit-apply")).toBeNull();
   });

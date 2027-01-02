@@ -1,6 +1,42 @@
 // Small presentation helpers shared by the editor components. Nothing here
 // knows the config schema: values are shown as the service returned them.
 
+import type { CompanionFix, PreviewBody } from "./editorTypes";
+
+/** How many editor findings of each kind a preview carries (spec 97
+ *  §Fitting kits to existing routes, §Companion fixes). `companion_fixes[]`
+ *  holds two kinds: a fix repairs a loader code, an offer is an optional
+ *  change, so the two are counted apart. */
+export interface PreviewFindingCounts {
+  routeMismatches: number;
+  /** Entries of `companion_fixes[]` that repair a code. */
+  fixes: number;
+  /** Entries of `companion_fixes[]` of kind `offer`: optional changes. */
+  offers: number;
+  /** Fixes the preview does not offer (`withheld_fixes[]`). */
+  withheld: number;
+}
+
+export function previewFindingCounts(
+  body: Pick<PreviewBody, "route_mismatches" | "companion_fixes" | "withheld_fixes">,
+): PreviewFindingCounts {
+  const entries = body.companion_fixes ?? [];
+  const offers = entries.filter((entry) => entry.kind === "offer").length;
+  return {
+    routeMismatches: (body.route_mismatches ?? []).length,
+    fixes: entries.length - offers,
+    offers,
+    withheld: (body.withheld_fixes ?? []).length,
+  };
+}
+
+/** An entry of `companion_fixes[]` named inside a sentence: "the fix for
+ *  E_..." for a repair, "the optional change" for an offer (which repairs no
+ *  code, so it has none to be named by). */
+export function companionEntryName(entry: CompanionFix): string {
+  return entry.kind === "offer" ? "the optional change" : `the fix for ${entry.code}`;
+}
+
 /** A value of a diff row, a money fact or a refusal detail, as one line of text. */
 export function formatValue(value: unknown): string {
   if (value === undefined || value === null) return "—";

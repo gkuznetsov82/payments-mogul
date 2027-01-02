@@ -62,6 +62,7 @@ import {
   scopedIds,
   scopesOf,
   suggestedIdFor,
+  typedFieldsOf,
   type Control,
   type NumberedOption,
   type PickerOption,
@@ -88,6 +89,7 @@ import {
   readField,
   rowKey,
   scopeValues,
+  typedKeyValues,
   typedKeys,
   vendorPairs,
   type FieldState,
@@ -503,7 +505,16 @@ function LeafField({
       const own = held?.[vendorScope];
       if (held && (Array.isArray(own) ? own.includes(vendor) : own === vendor)) delete scopes[vendorScope];
     }
-    const options = pickerOptions(env.references, mark, scopes, typedKeys(mark, frames));
+    // A key typed in this form is offered beside the entries of the draft,
+    // unless what is typed under it shows it is none of what `where` asks for.
+    const typed = typedKeys(mark, frames);
+    const options = pickerOptions(
+      env.references,
+      mark,
+      scopes,
+      typed,
+      typed.length > 0 && mark.where ? typedFieldsOf(env.references, mark, typedKeyValues(mark, frames)) : {},
+    );
     body = (
       <RefCombobox
         id={inputId}

@@ -22,6 +22,7 @@ import math
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional, Sequence
 
+from engine.config.models import CUSTODIAN_PRODUCT_CLASS
 from engine.world_builder.editor.errors import OperationError, PathTrial
 
 
@@ -152,6 +153,11 @@ REF_KINDS = (
 REF_SCOPES = ("vendor", "product", "profile", "pop", "intent", "holder", "opening_products")
 #: The named shapes of `x-shape`.
 SHAPES = ("money", "role_selector", "text")
+
+#: `where` of every `custodian_role` picker (ADR-0012 decision 38): the role
+#: entries whose selector names a custodian product by `product_id`
+#: (`catalog_refs`: `resolves_to_class`). The author may still type another.
+CUSTODIAN_ROLE_WHERE = {"resolves_to_class": CUSTODIAN_PRODUCT_CLASS}
 
 
 def ref(kind: str, description: str = "", *, classes: Any = None, context: bool = False,
@@ -944,7 +950,18 @@ class OpContext:
     # -- preview annotations --------------------------------------------------
 
     def note(self, kind: str, message: str, **data: Any) -> None:
-        self.notes.append({"kind": kind, "message": message, "operation": self._current_op, **data})
+        """One note of the preview. Every note carries `kind`, `message`,
+        `operation` (the operation that wrote it; for a note written from a
+        check deferred to the end of the batch, the operation that deferred
+        it) and `from_kit` (the kit that operation ran in, else None). `data`
+        adds keys of the note's own (spec 97 §Companion fixes, spec 101)."""
+        entry = {"kind": kind, "message": message, "operation": self._current_op,
+                 "from_kit": self.in_kit}
+        # A caller that names the operation itself names one; it cannot
+        # leave a note without its operation.
+        entry.update((key, value) for key, value in data.items()
+                     if not (key == "operation" and value is None))
+        self.notes.append(entry)
 
     def money_fact(
         self,
@@ -1179,6 +1196,10 @@ def _run_deferred(ctx: OpContext, passed_over: Optional[Callable[[OperationError
     refusal `passed_over` accepts is dropped and the next check runs."""
     for op_name, index, kit, since, check in ctx._deferred:
         ctx._since = since
+        # The check runs as the operation that deferred it, in the kit that
+        # operation ran in: what it notes names that operation.
+        ctx._current_op = op_name
+        ctx._kit_stack = [kit] if kit is not None else []
         try:
             check(ctx.doc)
         except OperationError as exc:
@@ -1189,6 +1210,8 @@ def _run_deferred(ctx: OpContext, passed_over: Optional[Callable[[OperationError
                 raise
         finally:
             ctx._since = None
+            ctx._current_op = None
+            ctx._kit_stack = []
 
 
 # ------------------------------------------------- the paths of a refusal

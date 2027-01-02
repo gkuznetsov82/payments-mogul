@@ -5,7 +5,8 @@
 // and the summary. Choosing one calls `onOpenOperation(name)`, which opens
 // the form for it; submitting that form previews the operation. This is the
 // generic path that makes every operation reachable; entity forms, graph
-// actions and the kit menu are shortcuts to the same forms.
+// actions and the kit menu are shortcuts to the same forms. World shows it
+// under its list in Edit (views/WorldView.tsx, chapter 104).
 //
 // PROPS
 //   catalog          the catalog, or null while none is loaded

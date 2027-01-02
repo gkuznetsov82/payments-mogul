@@ -36,6 +36,15 @@
 //   onAddToBatch   optional; renders "Add to batch" beside the submit button.
 //                  Called with the same `{op, args}` instead of `onSubmit`
 //   onCancel       optional; renders a Cancel button
+//   presentation   "dialog" (default): the form fills a dialog, which leaves
+//                  the scrolling to it. "inline": the form is part of a view
+//                  (the kit form of the Kits view, chapter 104) and takes the
+//                  height that view gives it
+//   savedState     what the author had typed when the form was last taken
+//                  off the page (the view it is in was closed): the form
+//                  starts from it, not from `initialValues`
+//   onStateChange  told every state of the fields, so the page can hand the
+//                  last one back as `savedState`
 //
 // LAYOUT
 // The form is a column of three parts: what a refused preview said (when
@@ -138,6 +147,9 @@ export interface OperationFormProps {
   onSubmit: (call: OperationCall) => void;
   onAddToBatch?: (call: OperationCall) => void;
   onCancel?: () => void;
+  presentation?: "dialog" | "inline";
+  savedState?: GroupState | null;
+  onStateChange?: (state: GroupState) => void;
 }
 
 export function OperationForm({
@@ -153,11 +165,22 @@ export function OperationForm({
   onSubmit,
   onAddToBatch,
   onCancel,
+  presentation = "dialog",
+  savedState = null,
+  onStateChange,
 }: OperationFormProps) {
   const formId = useId();
   const formRef = useRef<HTMLFormElement>(null);
   const schema = entry.arguments;
-  const [state, setState] = useState<GroupState>(() => groupFromValue(schema, initialValues ?? {}, true));
+  const [state, setState] = useState<GroupState>(
+    () => savedState ?? groupFromValue(schema, initialValues ?? {}, true),
+  );
+  // The page keeps the last state of the fields while the form is off it.
+  const onStateChangeRef = useRef(onStateChange);
+  onStateChangeRef.current = onStateChange;
+  useEffect(() => {
+    onStateChangeRef.current?.(state);
+  }, [state]);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [submitted, setSubmitted] = useState(false);
 
@@ -271,9 +294,10 @@ export function OperationForm({
   return (
     <form
       ref={formRef}
-      className="wb-opform"
+      className={`wb-opform${presentation === "inline" ? " wb-opform-inline" : ""}`}
       data-testid="operation-form"
       data-op={entry.name}
+      data-presentation={presentation}
       noValidate
       onSubmit={handleSubmit}
     >

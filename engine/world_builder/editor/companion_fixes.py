@@ -1,12 +1,23 @@
 """Companion fixes a preview offers (spec 97 §Companion fixes, ADR-0012
-decision 28).
+decisions 28, 34 and 38).
 
 `companion_fixes(before, after, validation, renames)` is computed on the
-document the whole batch leaves. A fix is a list of catalog operations the
-author may add to the same batch; the editor never applies one unasked. A fix
-changes who is named on a contract and opens no money.
+document the whole batch leaves. An entry is a list of catalog operations the
+author may add to the same batch; the editor never applies one unasked. Every
+entry is `{fix_id, kind, code, text, operations}`:
 
-There is one entry per loader code, and only for a code the validation of the
+- `kind: "fix"` repairs the loader code `code`. A fix changes who is named
+  on a contract and opens no money.
+- `kind: "offer"` is an optional change the loader does not ask for; its
+  `code` is null. A document whose offer the author leaves alone stays as it
+  is written.
+
+`withheld_fixes(before, after, validation, renames)` lists, as
+`{code, reason, text}`, the sides a fix was kept from because the role it
+would bind would add a product to the settlement chain of an instrument
+(decision 38). It is filled whether or not a fix repairs other sides.
+
+There is one fix per loader code, and only for a code the validation of the
 previewed document reports:
 
 `E_INVOICE_PARTY_PRODUCT_MISSING` (ADR-0008 decision 86)
@@ -63,6 +74,24 @@ previewed document reports:
     itself: `load_payer` and the `Load-Funding` triggers once a Pop is
     banked, `ctx.pop` when none is.
 
+The offer (decision 34)
+    A custodian forwards a banked `Load` to the rail as `Load-Funding`. The
+    kit and the debtor fix add that trigger to `sd_load_pop_to_rail` and to
+    `fee_funding_rail_load`, the two contracts the loader requires it on. Any
+    other fee of a rail profile (a profile that authors
+    `sd_load_pop_to_rail`) whose triggers include `Load` and omit
+    `Load-Funding` accrues on an unbanked load only. Each such fee is one
+    offer: `update_fee` with its triggers plus `Load-Funding`. It is offered
+    while a Pop of the document the batch leaves binds a custodian, and
+
+    - no Pop bound one before the batch, or
+    - the batch created or changed that rail profile (its fees included), or
+    - the debtor fix to `load_payer` is offered in the same preview.
+
+    So an author who left a fee for unbanked loads only is not asked again
+    by an edit elsewhere. The offer changes no opening amount and no payment
+    source.
+
 Everything is read from the two documents. A draft may hold anything, so
 every reader passes over what is not the shape chapter 40 gives it.
 """
@@ -102,32 +131,92 @@ _INSTRUMENT_ROLE_PREFIX = CONTEXT_REF_PREFIX + "instrument."
 _NOT_A_ROLE_CHAR_RE = re.compile(r"[^a-zA-Z0-9_]")
 
 
+#: `kind` of an entry of `companion_fixes[]`.
+KIND_FIX = "fix"
+KIND_OFFER = "offer"
+
+#: `reason` of a withheld fix: the role the fix would bind on an instrument
+#: names a product the instrument does not name yet.
+WOULD_ADD_PRODUCT_TO_SETTLEMENT_CHAIN = "would_add_product_to_settlement_chain"
+
+# The root a Pop emits to fund an instrument (spec 40): the id an unbanked
+# load reaches the rail under. A banked one arrives as `Load-Funding`.
+_LOAD_ROOT = "Load"
+_LOAD_FUNDING_OFFER = "load_funding_trigger"
+
+
 def companion_fixes(before: Optional[dict[str, Any]], after: dict[str, Any],
                     validation: dict[str, Any], renames: Any) -> list[dict[str, Any]]:
-    """The fixes offered for the document a batch leaves: `before` is the
-    session document, `after` the document of the preview, `validation` the
-    loader's answer on `after`. `renames` is the batch's record of the ids
+    """The fixes and the offers of the document a batch leaves: `before` is
+    the session document, `after` the document of the preview, `validation`
+    the loader's answer on `after`. `renames` is the batch's record of the ids
     it renamed (`OpContext.renames`, asked for the id a product of `before`
     has in `after`); an empty record (`registry.NO_RENAMES`) when the batch
-    renamed nothing. Empty when no rule of spec 97 §Companion fixes applies.
-    Never raises on a malformed draft."""
+    renamed nothing. Fixes come first, then offers. Empty when no rule of spec
+    97 §Companion fixes applies. Never raises on a malformed draft."""
+    return _findings(before, after, validation, renames)[0]
+
+
+def withheld_fixes(before: Optional[dict[str, Any]], after: dict[str, Any],
+                   validation: dict[str, Any], renames: Any) -> list[dict[str, Any]]:
+    """The fixes the document a batch leaves does not get, with the reason:
+    one `{code, reason, text}` per loader code whose fix was kept from some
+    contract side because the role it would bind would add a product to the
+    settlement chain of an instrument. Same arguments as `companion_fixes`.
+    Empty when nothing was withheld. Never raises on a malformed draft."""
+    return _findings(before, after, validation, renames)[1]
+
+
+def _findings(before: Any, after: Any, validation: Any,
+              renames: Any) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """`(companion fixes and offers, withheld fixes)`."""
     if not isinstance(after, dict):
-        return []
+        return [], []
     codes = _reported_codes(validation)
     fixes: list[dict[str, Any]] = []
-    for code, rule in ((PARTY_PRODUCT_MISSING, lambda: _party_product_fix(before, after, renames)),
-                       (POP_SETTLEMENT_INVALID, lambda: _load_debtor_fix(before, after))):
-        if code not in codes:
-            continue
+    withheld: list[dict[str, Any]] = []
+
+    def guarded(what: str, rule: Any, nothing: Any) -> Any:
         try:
-            fix = rule()
-        except Exception as exc:  # noqa: BLE001 - a draft may hold anything; no fix is offered
-            logger.warning("no companion fix for %s: the draft could not be read (%s: %s)",
-                           code, type(exc).__name__, exc)
-            fix = None
+            return rule()
+        except Exception as exc:  # noqa: BLE001 - a draft may hold anything; nothing is offered
+            logger.warning("no companion %s: the draft could not be read (%s: %s)",
+                           what, type(exc).__name__, exc)
+            return nothing
+
+    if PARTY_PRODUCT_MISSING in codes:
+        fix, kept_off = guarded(f"fix for {PARTY_PRODUCT_MISSING}",
+                                lambda: _party_product_findings(before, after, renames), (None, []))
         if fix is not None:
             fixes.append(fix)
-    return fixes
+        if kept_off:
+            withheld.append(_withheld(PARTY_PRODUCT_MISSING, kept_off))
+    debtor_fix = None
+    if POP_SETTLEMENT_INVALID in codes:
+        debtor_fix = guarded(f"fix for {POP_SETTLEMENT_INVALID}",
+                             lambda: _load_debtor_fix(before, after), None)
+        if debtor_fix is not None:
+            fixes.append(debtor_fix)
+    to_load_payer = (debtor_fix is not None
+                     and debtor_fix["fix_id"] == f"{POP_SETTLEMENT_INVALID}:{LOAD_PAYER_ROLE}")
+    fixes.extend(guarded("offer", lambda: _load_fee_offers(before, after, renames, to_load_payer), []))
+    return fixes, withheld
+
+
+def _withheld(code: str, sides: list[str]) -> dict[str, Any]:
+    """The entry of `withheld_fixes[]` for the sides the chain rule kept a
+    fix from."""
+    those = "that side" if len(sides) == 1 else "those sides"
+    return {
+        "code": code,
+        "reason": WOULD_ADD_PRODUCT_TO_SETTLEMENT_CHAIN,
+        "text": (
+            f"No fix is offered for {'; '.join(sides)}: the role a fix would bind on an instrument "
+            "would name a product that instrument does not name yet, and the items a paid "
+            "settlement demand triggers run at every product the instrument names by product_id, "
+            "so the new role would add that product to the settlement chain of the instrument. "
+            f"{code} stands for {those} until the side names its product another way."),
+    }
 
 
 def _reported_codes(validation: Any) -> set[str]:
@@ -469,9 +558,17 @@ def _new_role_name(role: str, taken: set[str]) -> str:
 
 
 def _party_product_fix(before: Any, after: dict[str, Any], renames: Any) -> Optional[dict[str, Any]]:
+    """The fix for `E_INVOICE_PARTY_PRODUCT_MISSING`, or None."""
+    return _party_product_findings(before, after, renames)[0]
+
+
+def _party_product_findings(before: Any, after: dict[str, Any],
+                            renames: Any) -> tuple[Optional[dict[str, Any]], list[str]]:
+    """`(the fix or None, the sides kept off by the chain rule)`. The sides
+    are named whether or not the fix repairs another side."""
     parties = _PartyProducts(before, after, renames)
     if not parties.grown:
-        return None
+        return None, []
 
     bindings: list[dict[str, Any]] = []
     party_ops: dict[tuple[str, str, str], dict[str, Any]] = {}
@@ -533,7 +630,7 @@ def _party_product_fix(before: Any, after: dict[str, Any], renames: Any) -> Opti
             if reference not in references_used:
                 references_used.append(reference)
     if not party_ops:
-        return None
+        return None, kept_off
 
     named = sorted(vendors)
     originals = ", ".join(f"'{parties.grown[v]}' of vendor '{v}'" for v in named)
@@ -563,10 +660,11 @@ def _party_product_fix(before: Any, after: dict[str, Any], renames: Any) -> Opti
     text += "."
     return {
         "fix_id": f"{PARTY_PRODUCT_MISSING}:{','.join(named)}",
+        "kind": KIND_FIX,
         "code": PARTY_PRODUCT_MISSING,
         "text": text,
         "operations": [*bindings, *party_ops.values()],
-    }
+    }, kept_off
 
 
 # ------------------------------------------------------- E_POP_SETTLEMENT_INVALID
@@ -678,7 +776,79 @@ def _load_debtor_fix(before: Any, after: dict[str, Any]) -> Optional[dict[str, A
         )
     return {
         "fix_id": f"{POP_SETTLEMENT_INVALID}:{wanted}",
+        "kind": KIND_FIX,
         "code": POP_SETTLEMENT_INVALID,
         "text": text,
         "operations": operations,
     }
+
+
+# ------------------------------------------- the Load-Funding offer (decision 34)
+
+
+def _profile_before(before: Any, profile_id: str, renames: Any) -> Optional[dict[str, Any]]:
+    """The profile of `before` that is profile `profile_id` of the document
+    the batch leaves: the one of that id, or the one the batch renamed to it."""
+    if not isinstance(before, dict):
+        return None
+    for profile in d.profiles(before):
+        was = _text_id(profile.get("pipeline_profile_id")) if isinstance(profile, dict) else None
+        if was is None:
+            continue
+        try:
+            now = renames.of("profile", was)
+        except Exception:  # noqa: BLE001 - a record that cannot be read renamed nothing
+            now = was
+        if now == profile_id:
+            return profile
+    return None
+
+
+def _profile_changed(before: Any, profile_id: str, profile: dict[str, Any], renames: Any) -> bool:
+    """Whether the batch created the profile or changed anything in it. Its
+    own id is not counted: a renamed profile is the same profile."""
+    was = _profile_before(before, profile_id, renames)
+    if was is None:
+        return True
+    strip = lambda p: {key: value for key, value in p.items() if key != "pipeline_profile_id"}  # noqa: E731
+    return strip(was) != strip(profile)
+
+
+def _load_fee_offers(before: Any, after: dict[str, Any], renames: Any,
+                     with_debtor_fix: bool) -> list[dict[str, Any]]:
+    """One offer per fee of a rail profile that triggers on `Load` and not on
+    `Load-Funding`, other than the fee the loader requires the trigger on.
+    `with_debtor_fix`: the debtor fix to `load_payer` is offered beside."""
+    if not _any_pop_banked(after):
+        return []
+    newly_banked = not (isinstance(before, dict) and _any_pop_banked(before))
+    offers: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for profile_id, profile, _ in _load_demands(after):
+        if not (newly_banked or with_debtor_fix or _profile_changed(before, profile_id, profile, renames)):
+            continue
+        for _, fee in d.iter_fees(profile):
+            fee_id = _text_id(fee.get("fee_id"))
+            triggers = _triggers(fee)
+            if (fee_id is None or fee_id == FEE_FUNDING_RAIL_LOAD or (profile_id, fee_id) in seen
+                    or triggers is None or not all(_text_id(t) for t in triggers)
+                    or _LOAD_ROOT not in triggers or LOAD_FUNDING_INTENT_ID in triggers):
+                continue
+            seen.add((profile_id, fee_id))
+            listed = ", ".join(f"'{t}'" for t in triggers)
+            offers.append({
+                "fix_id": f"{_LOAD_FUNDING_OFFER}:{profile_id}/{fee_id}",
+                "kind": KIND_OFFER,
+                "code": None,
+                "text": (
+                    f"Optional: fee '{fee_id}' of rail profile '{profile_id}' triggers on {listed} "
+                    f"and not on '{LOAD_FUNDING_INTENT_ID}', the intent a custodian forwards a banked "
+                    f"Load under, so it does not accrue on a banked load until '{LOAD_FUNDING_INTENT_ID}' "
+                    "is added to its triggers. Accept to add it. Left as it is, the fee stays as "
+                    "written and accrues on unbanked loads only. The change opens no money and "
+                    "changes no payment source."),
+                "operations": [_op(
+                    "update_fee", pipeline_profile_id=profile_id, fee_id=fee_id,
+                    trigger_ids=[*triggers, LOAD_FUNDING_INTENT_ID])],
+            })
+    return offers

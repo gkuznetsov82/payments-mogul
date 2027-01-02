@@ -8,7 +8,7 @@
  * (fixtures/kitRefusals.json, scripts/capture-fixtures.mjs).
  */
 
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -17,6 +17,7 @@ import type { OperationCall, RefusalBody } from "../lib/editorTypes";
 import { captured, fakeService, type Captured, type RecordedCall } from "./editorHarness";
 import kitRefusals from "./fixtures/kitRefusals.json";
 import { capturedCatalog, capturedReferences, control, jsonInputs, pick } from "./formHarness";
+import { openView, pasteYaml, setMode } from "./viewHarness";
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -76,18 +77,18 @@ async function openWorld(preview?: (operations: OperationCall[]) => Captured | u
   const fake = service(preview);
   const user = userEvent.setup();
   render(<App />);
-  fireEvent.change(screen.getByTestId("yaml-input"), {
-    target: { value: "config_version: v0\n# the service is mocked\n" },
-  });
+  pasteYaml("config_version: v0\n# the service is mocked\n");
   await waitFor(() => expect(screen.getByTestId("btn-open-text")).toBeEnabled());
   await user.click(screen.getByTestId("btn-open-text"));
   await screen.findByTestId("session-status");
   await waitFor(() => expect(fake.callsTo("GET", "/operations")).toHaveLength(1));
-  await user.click(screen.getByTestId("mode-edit"));
+  setMode("edit");
   return { fake, user };
 }
 
+/** Choose a kit on Kits: its form opens in that view. */
 async function openKit(user: User, kit: string) {
+  openView("kits");
   const apply = (await screen.findAllByTestId("kit-apply")).find((b) => b.getAttribute("data-kit") === kit)!;
   await user.click(apply);
   const form = await screen.findByTestId("operation-form");
@@ -259,6 +260,7 @@ describe("a queued kit that asks the author to choose among candidates", () => {
   }
 
   async function queue(user: User, op: string) {
+    openView("world");
     await user.type(screen.getByTestId("operations-filter"), op);
     await user.click(screen.getAllByTestId("operation-item").find((b) => b.getAttribute("data-op") === op)!);
     await screen.findByTestId("operation-form");
@@ -396,10 +398,29 @@ describe("a queued kit that asks the author to choose among candidates", () => {
     expect(trayOps()).toEqual(["create_pipeline", "create_pipeline"]);
   });
 
+  it("the kit form is part of the Kits view, and its actions stay under its fields", async () => {
+    const { user } = await openWorld(batched);
+    const form = await openKit(user, "kit_prepaid_issuer");
+    // Chosen on Kits, the form opens in that view: no dialog.
+    expect(screen.queryByTestId("operation-form-dialog")).toBeNull();
+    expect(form).toHaveAttribute("data-presentation", "inline");
+    expect(screen.getByTestId("kit-form").contains(form)).toBe(true);
+    expect(screen.getByTestId("kit-form")).toHaveAttribute("data-kit", "kit_prepaid_issuer");
+    const region = screen.getByTestId("operation-form-scroll");
+    expect(region.contains(screen.getByTestId("operation-form-submit"))).toBe(false);
+    expect(region.contains(control("fee_claim_opening_amount"))).toBe(true);
+  });
+
   it("the form's dialog leaves the scrolling to the form: its actions stay under the fields", async () => {
+    // The form of a queued operation is a dialog, whichever view is open.
     const { user } = await openWorld(batched);
     await openKit(user, "kit_prepaid_issuer");
+    await fillIssuer(user, true);
+    await user.click(screen.getByTestId("operation-form-add-to-batch"));
+    await user.click(within(screen.getByTestId("batch-item")).getByTestId("batch-item-edit"));
+    await screen.findByTestId("operation-form");
     const dialog = screen.getByTestId("operation-form-dialog");
+    expect(screen.getByTestId("operation-form")).toHaveAttribute("data-presentation", "dialog");
     const body = dialog.querySelector(".wb-modal-body")!;
     expect(body).toHaveClass("wb-modal-body-fill");
     const region = screen.getByTestId("operation-form-scroll");
@@ -413,6 +434,7 @@ describe("a queued kit that asks the author to choose among candidates", () => {
 describe("any other refusal stays the preview dialog's", () => {
   it("is shown there, and Edit arguments brings the form back with the field the refusal names", async () => {
     const { fake, user } = await openWorld(() => captured.previewRefusedMissingField());
+    openView("graph");
     await user.click(
       screen.getAllByTestId("graph-action").find((b) => b.getAttribute("data-op") === "create_vendor")!,
     );
@@ -450,6 +472,7 @@ describe("every surface opens the generated form", () => {
 
   it("the graph actions: add vendor, add product, add Pop, connect links, bind a role", async () => {
     const { user } = await openWorld();
+    openView("graph");
     const action = (op: string) =>
       screen.getAllByTestId("graph-action").find((b) => b.getAttribute("data-op") === op)!;
     const instruments = references.product.filter((p) => p.instrument === true).map((p) => p.id);

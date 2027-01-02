@@ -38,6 +38,7 @@ import gc
 import json
 import logging
 import pickle
+import re
 import subprocess
 import sys
 import threading
@@ -835,6 +836,7 @@ ROUTE_MISMATCH = {
 }
 COMPANION_FIX = {
     "fix_id": "E_POP_SETTLEMENT_INVALID:profile_rail",
+    "kind": "fix",
     "code": "E_POP_SETTLEMENT_INVALID",
     "text": "Make load_payer the debtor of the load demand of profile_rail.",
     "operations": [{"op": "set_demand_parties", "args": {
@@ -875,6 +877,7 @@ def test_the_model_reads_the_route_mismatches_and_companion_fixes_of_a_preview(
     plain = assistant_mod.run_tool(store.get(session_id), "preview_operations",
                                    json.dumps({"operations": operations}), [])
     assert plain["route_mismatches"] == [] and plain["companion_fixes"] == []
+    assert plain["withheld_fixes"] == []
     assert plain["next"] == "The preview waits for the user to confirm it in World Builder."
 
 
@@ -1872,7 +1875,8 @@ def test_the_preview_tool_gives_the_model_the_companion_fix_the_editor_finds(
     assert told["valid"] is False and told["applied"] is False
     assert [e["code"] for e in told["errors"]["listed"]] == ["E_INVOICE_PARTY_PRODUCT_MISSING"]
     (fix,) = told["companion_fixes"]
-    assert set(fix) == {"fix_id", "code", "text", "operations"}
+    assert set(fix) == {"fix_id", "kind", "code", "text", "operations"}
+    assert fix["kind"] == "fix" and told["withheld_fixes"] == []
     assert fix["fix_id"] == "E_INVOICE_PARTY_PRODUCT_MISSING:vendor_alpha"
     assert "'prod_prepaid_alpha' of vendor 'vendor_alpha'" in fix["text"]
     assert {call["op"] for call in fix["operations"]} == {"set_fee_parties", "set_demand_parties"}
@@ -1927,3 +1931,137 @@ def test_the_preview_tool_gives_the_model_the_route_mismatches_the_editor_finds(
                                     json.dumps({"operations": plain}), [])
     assert fitted["valid"] is True and fitted["route_mismatches"] == []
     assert fitted["next"] == "The preview waits for the user to confirm it in World Builder."
+
+
+# ---------------- handoff 105: offers, withheld fixes, notes, and what the rules say
+
+EXTRA_LOAD_FEE = {"op": "add_fee", "args": {
+    "pipeline_profile_id": "funding_rail_pipeline", "sequence_id": "funding_rail_fee_sequence",
+    "fee_id": "fee_rail_load_notice", "trigger_ids": ["Load"], "beneficiary_role": "self_agent",
+    "beneficiary_product_role": "self_product", "payer_role": "ctx.instrument",
+    "settlement_value_date_policy": "same_day", "count_cost": {"amount": 0.05, "currency": "USD"}}}
+FIRST_ISSUER_PAYS = [
+    {"op": "set_role_binding", "args": {"vendor_id": "vendor_alpha", "product_id": "prod_prepaid_alpha",
+                                        "role": "scheme_payer", "selector": {"agent_id": "vendor_alpha"}}},
+    {"op": "set_role_binding", "args": {"vendor_id": "vendor_beta", "product_id": "prod_prepaid_beta",
+                                        "role": "scheme_payer", "selector": {"agent_id": "vendor_alpha"}}},
+    {"op": "set_fee_parties", "args": {"pipeline_profile_id": "scheme_access_pipeline",
+                                       "fee_id": "fee_scheme_access",
+                                       "payer_role": "ctx.instrument.scheme_payer"}},
+]
+
+
+def _apply(session: Any, operations: list[dict[str, Any]]) -> None:
+    body = session.preview(operations)
+    assert body["valid"] is True, body["validation"]["errors"]
+    session.apply(body["preview_id"])
+
+
+def _preview_tool(session: Any, operations: list[dict[str, Any]]) -> dict[str, Any]:
+    return assistant_mod.run_tool(session, "preview_operations", json.dumps({"operations": operations}), [])
+
+
+def test_c33_the_preview_tool_gives_the_model_the_offer_and_says_it_is_optional(client: TestClient) -> None:
+    """Spec 97 criterion 33 through the assistant's preview tool: banking the
+    first Pop of a world whose rail has another load fee. The model reads the
+    offer and is told that the fee stays as written unless the user accepts."""
+    session = store.get(open_session(client))
+    bank = dict(session.doc["world"]["pops"][0]["own_funds"]["custodian_product"])
+    unbank = [{"op": "unbind_pop_custodian", "args": {"pop_id": "pop_main"}}]
+    (fix,) = session.preview(unbank)["companion_fixes"]
+    _apply(session, unbank + fix["operations"])
+    _apply(session, [EXTRA_LOAD_FEE])
+    revision = session.revision
+
+    batch = [{"op": "kit_bank_pop", "args": {"pop_id": "pop_main", "custodian_product": bank, "cash_share": 0.2}}]
+    told = _preview_tool(session, batch)
+    assert told["ok"] is True and told["valid"] is True and told["applied"] is False
+    (offer,) = told["companion_fixes"]
+    assert offer["kind"] == "offer" and offer["code"] is None
+    assert offer["fix_id"] == "load_funding_trigger:funding_rail_pipeline/fee_rail_load_notice"
+    assert offer["operations"][0]["args"]["trigger_ids"] == ["Load", "Load-Funding"]
+    assert "companion_fixes is not empty (1)" in told["next"] and "1 of kind offer" in told["next"]
+    assert "it is optional" in told["next"]
+    assert "The fee stays as written unless the user accepts" in told["next"]
+    assert "of kind fix" not in told["next"] and "withheld_fixes" not in told["next"]
+    assert told["withheld_fixes"] == []
+    # The notes the model reads say which operation wrote each.
+    assert told["notes"] and all(set(note) == {"kind", "message", "operation"} for note in told["notes"])
+    assert all(isinstance(note[key], str) and note[key] for note in told["notes"] for key in note)
+    assert {"kit_bank_pop", "set_demand_parties"} <= {note["operation"] for note in told["notes"]}
+    # Nothing was applied, and the fee is as written.
+    assert session.revision == revision
+    fee = d.find_fee(d.find_profile(session.doc, "funding_rail_pipeline"), "fee_rail_load_notice")[1]
+    assert fee["trigger_ids"] == ["Load"]
+
+    accepted = _preview_tool(session, batch + offer["operations"])
+    assert accepted["valid"] is True and accepted["companion_fixes"] == []
+    assert accepted["next"] == "The preview waits for the user to confirm it in World Builder."
+
+
+def test_c38_the_preview_tool_gives_the_model_the_withheld_fix_and_its_reason(client: TestClient) -> None:
+    session = store.get(open_session(client))
+    _apply(session, FIRST_ISSUER_PAYS)
+    told = _preview_tool(session, SECOND_PRODUCT)
+    assert told["ok"] is True and told["valid"] is False
+    (fix,) = told["companion_fixes"]
+    assert fix["kind"] == "fix"
+    (entry,) = told["withheld_fixes"]
+    assert entry == session.preview(SECOND_PRODUCT)["withheld_fixes"][0]
+    assert set(entry) == {"code", "reason", "text"}
+    assert entry["code"] == "E_INVOICE_PARTY_PRODUCT_MISSING"
+    assert entry["reason"] == "would_add_product_to_settlement_chain"
+    assert "No fix is offered for fee 'fee_scheme_access' payer_role" in entry["text"]
+    assert "withheld_fixes is not empty (1)" in told["next"]
+    assert "no fix is offered for the contract sides each entry names" in told["next"]
+    assert "the reason it gives" in told["next"] and "1 of kind fix" in told["next"]
+
+    rest = _preview_tool(session, SECOND_PRODUCT + fix["operations"])
+    assert rest["valid"] is False and rest["companion_fixes"] == [] and rest["withheld_fixes"] == [entry]
+    assert "withheld_fixes is not empty (1)" in rest["next"] and "companion_fixes" not in rest["next"]
+
+
+def test_the_assistant_rules_carry_decisions_32_to_38_and_the_six_views() -> None:
+    """Handoff 105: what the model of the in-app assistant is told."""
+    rules = " ".join(assistant_mod.ASSISTANT_RULES.split())
+    # Decision 34: offers are optional; the fee stays as written unless the user accepts.
+    assert "An offer is an optional change, not a repair" in rules
+    assert "The fee stays as written unless the user accepts the offer" in rules
+    assert "add the offer's operations only when the user says so" in rules
+    assert "A fee meant for unbanked loads only is left alone" in rules
+    assert "only to sd_load_pop_to_rail and fee_funding_rail_load" in rules
+    # Decision 38: a withheld fix is reported with its reason.
+    assert "An entry of withheld_fixes says that no fix is offered for the contract sides it names, and why" in rules
+    assert "would add another product to the settlement chain of an instrument" in rules
+    assert "Tell the user the reason it gives" in rules
+    assert "Do not build that role binding yourself" in rules
+    # Decision 37: an issuer kit declares the ids it posts on.
+    assert ("it declares the purchase and refund ids it posts on as incoming intents of its own "
+            "profile, so an issuer built before any channel loads") in rules
+    # Decision 33: an ambiguous authorization id is asked, not guessed.
+    assert "An ambiguous authorization id is asked, not guessed" in rules
+    assert "the kit refuses with missing_argument and lists them" in rules
+    # Decision 36: two roles of one party may not share a name.
+    assert "A kit refuses a call that gives two roles of one new party the same name, and names both arguments" in rules
+    assert "do not drop one of them" in rules
+    # Decisions 32 and 35.
+    assert "debits or credits the holder's customer_funds row, whatever the other ledger is" in rules
+    assert "and the fees and settlement demands on them, read through the instrument" in rules
+    # Decision 38: the pickers.
+    assert ("An issuer profile is one that posts on customer_funds, a funding rail a product whose "
+            "profile declares Load, and a custodian role one that resolves to a CustodianProduct") in rules
+    # Chapter 104: the six views.
+    assert "The World Builder page has six views: World" in rules
+    for view in ("Graph (the visualization)", "Kits", "Checks (the diagnostics)",
+                 "Assistant (this conversation)", "Draft (the YAML, with Validate, Normalize and Analyze)"):
+        assert view in rules, view
+    assert "Undo, Save draft and Export are in the bar above the views" in rules
+    # Rules are numbered without a gap.
+    numbers = [int(n) for n in re.findall(r"^(\d+)\. ", assistant_mod.ASSISTANT_RULES, flags=re.MULTILINE)]
+    assert numbers == list(range(1, len(numbers) + 1)) and len(numbers) == 18
+    preview_tool = next(t["function"] for t in assistant_mod.tool_definitions()
+                        if t["function"]["name"] == "preview_operations")
+    for words in ("withheld_fixes", "kind offer: an optional change the user may leave alone",
+                  "a fix that is not offered, with its reason"):
+        assert words in preview_tool["description"], words
+

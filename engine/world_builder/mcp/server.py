@@ -58,14 +58,19 @@ INSTRUCTIONS = (
     "Payments Mogul World Builder edits a simulation world config through named operations. "
     "Read the resource payments-mogul://brief first. Then: open_session, get_world_summary and "
     "list_diagnostics, list_operations, preview_operations. A preview changes nothing. Tell the "
-    "user about every route mismatch and companion fix a preview reports. Call apply_preview only "
+    "user about every route mismatch and companion fix a preview reports. A companion fix of kind "
+    "offer is optional: the fee stays as written unless the user accepts it. A withheld fix is "
+    "reported with its reason. Call apply_preview only "
     "after the user confirmed that preview, and undo_last only after the user confirmed the undo. "
+    "A refused tool call returns ok false, a reason and a message, and no document. "
     "Never send a replacement YAML document as the edit, and never declare a world valid "
     "yourself: cite the validation codes the tools return. export_world returns the YAML only "
     "when the diagnostics have no hard error. When an amount is opened or paid, ask the user for "
     "any missing money fact (profile and field, holder, opening amount, payment source, runtime "
     "resolution). Leave a kit's intent ids out unless the user named them or the kit asks for a "
-    "choice."
+    "choice; an ambiguous authorization id is asked, not guessed. An issuer kit declares the ids "
+    "it posts on. Two roles of one party may not share a name. The page has six views: World, "
+    "Graph, Kits, Checks, Assistant and Draft."
 )
 
 

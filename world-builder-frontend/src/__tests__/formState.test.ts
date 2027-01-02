@@ -23,6 +23,7 @@ import {
   revealPaths,
   scopeValues,
   setAtPath,
+  typedKeyValues,
   typedKeys,
   vendorPairs,
   type GroupState,
@@ -166,6 +167,41 @@ describe("the lookup rule (catalog contract §3.1)", () => {
       true,
     );
     expect(typedKeys(mark, [groupFrame(product, some)])).toEqual(["self_product", "bank"]);
+  });
+
+  it("gives the value typed under each key of that map: the selector a typed role names", () => {
+    const product = entryOf("create_product").arguments;
+    const mark = product.properties.default_product_role["x-ref"]!;
+    expect(typedKeyValues(mark, [groupFrame(product, emptyGroup(product, true))])).toEqual({});
+    const some = groupFromValue(
+      product,
+      {
+        entity_roles: {
+          // A fixed key of the map and two authored ones.
+          correspondent_product: { product_id: "b", agent_id: "v" },
+          self_product: { product_id: "p" },
+          sink: { local: true },
+        },
+      },
+      true,
+    );
+    const frames = [groupFrame(product, some)];
+    expect(typedKeyValues(mark, frames)).toEqual({
+      correspondent_product: { product_id: "b", agent_id: "v" },
+      self_product: { product_id: "p" },
+      sink: { local: true },
+    });
+    expect(typedKeys(mark, frames)).toEqual(["correspondent_product", "self_product", "sink"]);
+    // Read from inside a row of the claims, where the custodian role is picked.
+    const claimRow = product.properties.claims.items!;
+    const inner = [...frames, groupFrame(claimRow, emptyGroup(claimRow, true))];
+    expect(Object.keys(typedKeyValues(claimRow.properties!.custodian_role["x-ref"]!, inner))).toEqual([
+      "correspondent_product",
+      "self_product",
+      "sink",
+    ]);
+    // A mark that names no map has nothing typed.
+    expect(typedKeyValues({ kind: "role" }, frames)).toEqual({});
   });
 });
 

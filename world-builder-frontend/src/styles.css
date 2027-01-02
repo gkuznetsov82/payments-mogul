@@ -33,21 +33,6 @@ body {
   overflow: hidden;
 }
 
-.wb-header {
-  padding: 10px 14px;
-  background: var(--wb-panel);
-  border-bottom: 1px solid var(--wb-border);
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-}
-
-.wb-header h1 {
-  margin: 0;
-  font-size: 14px;
-  letter-spacing: 0.5px;
-}
-
 .wb-meta { color: var(--wb-muted); }
 .wb-error { color: var(--wb-error); }
 
@@ -93,14 +78,8 @@ body {
 .wb-badge-fail { background: var(--wb-error); color: #fff; }
 .wb-badge-muted { background: var(--wb-panel-2); color: var(--wb-muted); border: 1px solid var(--wb-border); }
 
-.wb-main {
-  display: grid;
-  grid-template-columns: 280px 1fr 360px;
-  gap: 1px;
-  flex: 1;
-  background: var(--wb-border);
-  min-height: 0;
-}
+/* The three-column page (`.wb-main`: 280px, the rest, 360px) is retired by
+   chapter 104: the page is the chrome and one open view (views/views.css). */
 
 .wb-pane {
   background: var(--wb-panel);
@@ -173,16 +152,42 @@ body {
   background: var(--wb-bg);
   border: none;
   border-left: 3px solid var(--wb-border);
-  padding: 5px 8px;
+  padding: 6px 10px;
   text-align: left;
-  cursor: pointer;
   color: var(--wb-fg);
   font-family: inherit;
-  font-size: 11px;
+  font-size: 12px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+}
+.wb-diag-text {
+  flex: 1 1 320px;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 2px;
+  overflow-wrap: anywhere;
 }
+.wb-diag-actions {
+  flex: 0 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.wb-diag-actions button {
+  background: var(--wb-panel);
+  color: var(--wb-fg);
+  border: 1px solid var(--wb-border);
+  padding: 4px 8px;
+  font-family: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.wb-diag-actions button:hover:not(:disabled) { border-color: var(--wb-accent); color: var(--wb-accent); }
+.wb-diag-actions button:disabled { opacity: 0.5; cursor: not-allowed; }
 
 .wb-diag-error { border-left-color: var(--wb-error); }
 .wb-diag-warning { border-left-color: var(--wb-warn); }
@@ -190,8 +195,8 @@ body {
 
 .wb-diag-code { color: var(--wb-accent); font-weight: 600; }
 .wb-diag-msg { color: var(--wb-fg); }
-.wb-diag-path { color: var(--wb-muted); font-size: 10px; }
-.wb-diag-fallback-hint { color: var(--wb-warn); font-size: 10px; font-style: italic; }
+.wb-diag-path { color: var(--wb-muted); font-size: 11px; }
+.wb-diag-fallback-hint { color: var(--wb-warn); font-size: 11px; font-style: italic; }
 
 .wb-diag-fallback {
   background: var(--wb-panel-2);
@@ -558,34 +563,9 @@ body {
   max-height: 12px;
 }
 
-/* ---- Bottom-right minimap ----------------------------------------------- */
-.react-flow__minimap {
-  background: var(--wb-panel);
-  border: 1px solid var(--wb-border);
-  border-radius: 2px;
-}
-
-.react-flow__minimap-mask {
-  fill: rgba(14, 17, 22, 0.55);            /* dim the area outside viewport */
-  stroke: var(--wb-accent);
-  stroke-width: 1.5;
-}
-
-.react-flow__minimap-node {
-  fill: var(--wb-muted);
-  stroke: none;
-}
-
-/* Use the same kind colors on minimap thumbnails as on the main canvas so
- * supernodes / fees / vendors stay distinguishable when zoomed out. */
-.react-flow__minimap-node.wb-node-pv_super { fill: var(--wb-accent); }
-.react-flow__minimap-node.wb-node-vendor { fill: var(--wb-accent); }
-.react-flow__minimap-node.wb-node-product { fill: var(--wb-ok); }
-.react-flow__minimap-node.wb-node-pop { fill: var(--wb-warn); }
-.react-flow__minimap-node.wb-node-pipeline_profile { fill: #d2a8ff; }
-.react-flow__minimap-node.wb-node-pv_fee { fill: var(--wb-warn); }
-.react-flow__minimap-node.wb-node-pv_settlement_demand { fill: var(--wb-error); }
-.react-flow__minimap-node.wb-node-focused { stroke: var(--wb-focus); stroke-width: 2; }
+/* The minimap is components/Minimap.tsx with its own minimap.css (chapter
+   104 §Minimap); React Flow's <MiniMap> is not mounted. Its marks take the
+   border colour of `.react-flow__node.wb-node-<kind>` above. */
 
 /* ---- Attribution + handles ---------------------------------------------- */
 .react-flow__attribution {
@@ -601,6 +581,16 @@ body {
   border: 1px solid var(--wb-border);
   width: 6px;
   height: 6px;
+}
+
+/* ---- Edge labels --------------------------------------------------------
+ * The graph opens at a readable zoom (chapter 104), where the default white
+ * label boxes would be the brightest thing on the dark canvas. */
+.react-flow__edge-textbg {
+  fill: var(--wb-panel-2);
+}
+.react-flow__edge-text {
+  fill: var(--wb-muted);
 }
 
 /* ---- Background dots ---------------------------------------------------- */

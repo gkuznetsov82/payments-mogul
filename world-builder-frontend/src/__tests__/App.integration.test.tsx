@@ -1,8 +1,11 @@
-/* App-level interaction flow tests for spec 74 §P2 acceptance:
- *   - graph node selection updates details pane
- *   - diagnostic click triggers focus/highlight (via data attributes)
- *   - diagnostic without graph target shows fallback
- *   - section filter updates faded-node set + diagnostic visibility
+/* App-level interaction flow tests for spec 74 §P2 acceptance, on the six
+ * views of chapter 104 (the viewer flow: no editor session is open):
+ *   - Show on graph of a diagnostic selects and focuses its node on Graph,
+ *     and Open fields shows that node in World
+ *   - a diagnostic without a graph target says so
+ *   - a config section on World shows its own diagnostics
+ *   - the graph toolbar (Topology / Pipeline, scope, layout, filters, focus,
+ *     find) is on Graph
  *
  * We mock the analyze/validate endpoints so the test is hermetic and
  * deterministic. React Flow's heavy internals are not directly exercised
@@ -10,11 +13,12 @@
  * the right state changes; focus state propagates).
  */
 
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import App from "../App";
+import { checkRow, checkRows, openView, pasteYaml } from "./viewHarness";
 import type {
   AnalysisReport,
   Diagnostic,
@@ -199,27 +203,32 @@ afterEach(() => {
 async function loadFixtureAndAnalyze() {
   const user = userEvent.setup();
   render(<App />);
-  // Drop the YAML straight into the textarea; bypass the file input which
-  // jsdom doesn't fully simulate.
-  const ta = screen.getByTestId("yaml-input") as HTMLTextAreaElement;
-  fireEvent.change(ta, { target: { value: "config_version: v0\n# fake yaml — analyzer is mocked\n" } });
+  // Drop the YAML straight into the textarea of Draft; bypass the file input
+  // which jsdom doesn't fully simulate.
+  pasteYaml("config_version: v0\n# fake yaml — analyzer is mocked\n");
   await user.click(screen.getByTestId("btn-analyze"));
-  // Wait for analysis to land — diagnostics list is the surface signal.
-  await waitFor(() => expect(screen.getAllByTestId("diagnostic-row").length).toBeGreaterThan(0));
+  // Wait for analysis to land — the diagnostics of Checks are the surface signal.
+  await waitFor(() => expect(checkRows().length).toBeGreaterThan(0));
   return { user };
 }
 
 describe("App integration", () => {
-  it("renders the app shell with a section navigator and toolbar", () => {
+  it("renders the app shell; the section navigator is on World once a world is shown, Analyze is on Draft", async () => {
     render(<App />);
     expect(screen.getByTestId("wb-app")).toBeInTheDocument();
-    expect(screen.getByTestId("section-nav")).toBeInTheDocument();
+    // With nothing loaded World says so, and Draft holds the viewer's actions.
+    expect(screen.getByTestId("world-empty")).toBeInTheDocument();
+    openView("draft");
     expect(screen.getByTestId("btn-analyze")).toBeInTheDocument();
+    cleanup();
+    await loadFixtureAndAnalyze();
+    openView("world");
+    expect(screen.getByTestId("section-nav")).toBeInTheDocument();
   });
 
   it("shows diagnostics from /analyze including unresolved_refs", async () => {
     await loadFixtureAndAnalyze();
-    const rows = screen.getAllByTestId("diagnostic-row");
+    const rows = checkRows();
     expect(rows.length).toBeGreaterThanOrEqual(2);
     const codes = rows.map((r) => r.getAttribute("data-code"));
     expect(codes).toContain("E_LINK_TARGET_MISSING");
@@ -230,6 +239,7 @@ describe("App integration", () => {
     const { user } = await loadFixtureAndAnalyze();
     const app = screen.getByTestId("wb-app");
     expect(app).toHaveAttribute("data-view-mode", "topology");
+    openView("graph");
     await user.click(screen.getByTestId("btn-view-pipeline"));
     await waitFor(() => expect(app).toHaveAttribute("data-view-mode", "pipeline"));
     // Pipeline-mode shell brings up the prominent scope control.
@@ -241,6 +251,7 @@ describe("App integration", () => {
 
   it("pipeline mode defaults to aggregate scope and renders the active-scope summary", async () => {
     const { user } = await loadFixtureAndAnalyze();
+    openView("graph");
     await user.click(screen.getByTestId("btn-view-pipeline"));
     const control = await screen.findByTestId("pipeline-scope-control");
     // Spec 74 §Pipeline scope UX: aggregate scope is the default and visible.
@@ -249,22 +260,26 @@ describe("App integration", () => {
       "data-active",
       "true",
     );
-    // Side-pane summary echoes the active scope so it's clear where the user is.
+    // The scope summary of Graph echoes the active scope so it's clear where the user is.
     const scopeBanner = await screen.findByTestId("pipeline-active-scope");
     expect(scopeBanner).toHaveAttribute("data-scope", "__aggregate__");
     expect(scopeBanner.textContent).toContain("All profiles");
   });
 
-  it("clicking a diagnostic with graph_view=pipeline switches to pipeline mode", async () => {
+  it("Show on graph of a diagnostic with graph_view=pipeline opens Graph in pipeline mode", async () => {
     const { user } = await loadFixtureAndAnalyze();
     const app = screen.getByTestId("wb-app");
     expect(app).toHaveAttribute("data-view-mode", "topology");
-    const row = screen
-      .getAllByTestId("diagnostic-row")
-      .find((r) => r.getAttribute("data-code") === "E_PIPELINE_PROFILE_NOT_FOUND")!;
-    await user.click(row);
+    const row = checkRow("E_PIPELINE_PROFILE_NOT_FOUND");
+    await user.click(within(row).getByTestId("show-on-graph"));
     await waitFor(() => expect(app).toHaveAttribute("data-view-mode", "pipeline"));
-    // And focuses the pipeline-stage node in the details pane.
+    expect(screen.getByTestId("view-graph")).toBeInTheDocument();
+    // And selects the pipeline-stage node: Graph names it, and Open fields
+    // shows it in World.
+    expect(screen.getByTestId("selection-id")).toHaveTextContent(
+      "pv:prepaid_card_pipeline:fee:fee_x",
+    );
+    await user.click(screen.getByTestId("open-fields"));
     await waitFor(() => {
       expect(screen.getByTestId("details-id")).toHaveTextContent(
         "pv:prepaid_card_pipeline:fee:fee_x",
@@ -274,6 +289,7 @@ describe("App integration", () => {
 
   it("reset manual layout button clears overrides without breaking the canvas", async () => {
     const { user } = await loadFixtureAndAnalyze();
+    openView("graph");
     // Reset doesn't throw and the graph pane is still rendered.
     await user.click(screen.getByTestId("btn-reset-layout"));
     expect(screen.getByTestId("graph-pane")).toBeInTheDocument();
@@ -281,12 +297,14 @@ describe("App integration", () => {
 
   it("auto layout button is wired and re-runs without errors", async () => {
     const { user } = await loadFixtureAndAnalyze();
+    openView("graph");
     await user.click(screen.getByTestId("btn-auto-layout"));
     expect(screen.getByTestId("graph-pane")).toBeInTheDocument();
   });
 
   it("switching scope from aggregate to a single profile changes graph counts", async () => {
     const { user } = await loadFixtureAndAnalyze();
+    openView("graph");
     await user.click(screen.getByTestId("btn-view-pipeline"));
     const banner = screen.getByTestId("pipeline-active-scope");
     // Aggregate scope defaults to a collapsed supernode-per-profile view
@@ -304,6 +322,7 @@ describe("App integration", () => {
 
   it("spacing dropdown defaults to normal and changing it triggers a layout reflow", async () => {
     const { user } = await loadFixtureAndAnalyze();
+    openView("graph");
     const select = screen.getByTestId("spacing-select") as HTMLSelectElement;
     expect(select).toHaveAttribute("data-spacing", "normal");
     expect(select.value).toBe("normal");
@@ -344,6 +363,7 @@ describe("App integration", () => {
 
   it("lock-drag button toggles between locked and unlocked", async () => {
     const { user } = await loadFixtureAndAnalyze();
+    openView("graph");
     const btn = screen.getByTestId("btn-toggle-lock");
     expect(btn).toHaveAttribute("data-locked", "false");
     await user.click(btn);
@@ -352,52 +372,58 @@ describe("App integration", () => {
     expect(btn).toHaveAttribute("data-locked", "false");
   });
 
-  it("clicking a diagnostic with node_id focuses the matching node and clears any prior fallback", async () => {
+  it("a diagnostic with node_id: Show on graph focuses the matching node, Open party shows it in World, and the row says nothing of a missing target", async () => {
     const { user } = await loadFixtureAndAnalyze();
-    const row = screen
-      .getAllByTestId("diagnostic-row")
-      .find((r) => r.getAttribute("data-code") === "E_LINK_TARGET_MISSING")!;
-    await user.click(row);
-    // The selected diagnostic carries a node_id, so the details pane should
-    // now show that node, and no fallback message should be present.
+    const row = checkRow("E_LINK_TARGET_MISSING");
+    expect(row).toHaveAttribute("data-has-target", "true");
+    expect(within(row).queryByTestId("diagnostic-no-target")).toBeNull();
+    await user.click(within(row).getByTestId("show-on-graph"));
+    // The diagnostic carries a node_id, so Graph opens with that node
+    // selected and highlighted.
+    expect(screen.getByTestId("view-graph")).toBeInTheDocument();
+    expect(screen.getByTestId("selection-id")).toHaveTextContent("pop:pop_main");
+    expect(document.querySelector('.react-flow__node[data-id="pop:pop_main"]')).toHaveClass(
+      "wb-node-focused",
+    );
+    // The row that was acted on is marked, and no fallback is shown.
+    expect(checkRow("E_LINK_TARGET_MISSING")).toHaveAttribute("data-focused", "true");
+    expect(screen.queryByTestId("diagnostic-no-target-fallback")).toBeNull();
+    // Open party shows the same node in World.
+    await user.click(within(checkRow("E_LINK_TARGET_MISSING")).getByTestId("open-party"));
+    expect(screen.getByTestId("view-world")).toBeInTheDocument();
     await waitFor(() => {
       expect(screen.getByTestId("details-pane")).toBeInTheDocument();
     });
     expect(screen.getByTestId("details-id")).toHaveTextContent("pop:pop_main");
-    expect(screen.queryByTestId("diagnostic-no-target-fallback")).toBeNull();
-    // Focused row reflects the click.
-    expect(row).toHaveAttribute("data-focused", "true");
   });
 
-  it("clicking a diagnostic without node_id renders the explicit 'no graph target' fallback", async () => {
-    const { user } = await loadFixtureAndAnalyze();
-    const row = screen
-      .getAllByTestId("diagnostic-row")
-      .find((r) => r.getAttribute("data-code") === "E_METHOD_ORDER_INVALID")!;
+  it("a diagnostic without node_id carries the explicit 'no graph target' indication and offers no Show on graph", async () => {
+    await loadFixtureAndAnalyze();
+    const row = checkRow("E_METHOD_ORDER_INVALID");
     expect(row).toHaveAttribute("data-has-target", "false");
-    await user.click(row);
-    await waitFor(() => {
-      expect(screen.getByTestId("diagnostic-no-target-fallback")).toBeInTheDocument();
-    });
-    const fb = screen.getByTestId("diagnostic-no-target-fallback");
-    expect(fb.textContent).toContain("E_METHOD_ORDER_INVALID");
+    expect(within(row).getByTestId("diagnostic-no-target")).toHaveTextContent("no graph target");
+    expect(within(row).queryByTestId("show-on-graph")).toBeNull();
+    // It names no party, but it names a config section: Open party opens it.
+    fireEvent.click(within(row).getByTestId("open-party"));
+    expect(screen.getByTestId("section-fields")).toHaveAttribute("data-section", "simulation");
   });
 
-  it("section filter scopes diagnostics list", async () => {
+  it("a config section on World shows the diagnostics of that section", async () => {
     const { user } = await loadFixtureAndAnalyze();
-    // Default = All; all three diagnostics visible.
-    expect(screen.getAllByTestId("diagnostic-row").length).toBe(3);
-    // Switch to Simulation: only the simulation diag remains.
+    // Checks lists every diagnostic.
+    expect(checkRows().length).toBe(3);
+    openView("world");
+    // Simulation: only the simulation diag.
     await user.click(screen.getByTestId("section-simulation"));
     await waitFor(() => {
-      const rows = screen.getAllByTestId("diagnostic-row");
+      const rows = within(screen.getByTestId("section-fields")).getAllByTestId("diagnostic-row");
       expect(rows.length).toBe(1);
       expect(rows[0]).toHaveAttribute("data-code", "E_METHOD_ORDER_INVALID");
     });
-    // Switch to World: only the world diag remains.
+    // World: only the world diag.
     await user.click(screen.getByTestId("section-world"));
     await waitFor(() => {
-      const rows = screen.getAllByTestId("diagnostic-row");
+      const rows = within(screen.getByTestId("section-fields")).getAllByTestId("diagnostic-row");
       expect(rows.length).toBe(1);
       expect(rows[0]).toHaveAttribute("data-code", "E_LINK_TARGET_MISSING");
     });
@@ -405,6 +431,7 @@ describe("App integration", () => {
 
   it("section navigator reports node + diagnostic counts correctly", async () => {
     await loadFixtureAndAnalyze();
+    openView("world");
     // World section has 3 nodes (vendor + product + pop) and 1 diagnostic.
     const worldBtn = screen.getByTestId("section-world");
     expect(within(worldBtn).getByText(/3 nodes/)).toBeInTheDocument();
@@ -417,6 +444,7 @@ describe("App integration", () => {
 
   it("search filter narrows visible nodes by label or id substring", async () => {
     const { user } = await loadFixtureAndAnalyze();
+    openView("graph");
     const search = screen.getByTestId("search-input");
     await user.type(search, "Prepaid");
     // After typing, layoutGraph keeps all nodes but the App marks
@@ -544,11 +572,10 @@ describe("Cross-pipeline navigation", () => {
   async function loadAndEnterPipeline() {
     const user = userEvent.setup();
     render(<App />);
-    fireEvent.change(screen.getByTestId("yaml-input"), {
-      target: { value: "config_version: v0\n" },
-    });
+    pasteYaml("config_version: v0\n");
     await user.click(screen.getByTestId("btn-analyze"));
-    // Wait for analysis to land then enter pipeline mode.
+    // Wait for analysis to land then enter pipeline mode, on Graph.
+    openView("graph");
     await waitFor(() =>
       expect(screen.getByTestId("btn-view-pipeline")).not.toBeDisabled(),
     );
@@ -772,9 +799,15 @@ describe("Cross-pipeline navigation", () => {
     const fs = await import("node:fs/promises");
     const css = await fs.readFile("src/styles.css", "utf-8");
     expect(css).toMatch(/\.react-flow__controls\s*\{[^}]*background:\s*var\(--wb-panel\)/);
-    expect(css).toMatch(/\.react-flow__minimap\s*\{[^}]*background:\s*var\(--wb-panel\)/);
     expect(css).toMatch(/\.react-flow__controls-button\b/);
-    expect(css).toMatch(/\.react-flow__minimap-mask\b/);
     expect(css).not.toMatch(/\.react-flow__controls\s*\{[^}]*background:\s*#fff/i);
+    // The minimap is the page's own component since chapter 104 (React Flow's
+    // <MiniMap> is not mounted): its panel and its viewport rectangle are
+    // themed in its own stylesheet.
+    const minimap = await fs.readFile("src/components/minimap.css", "utf-8");
+    expect(minimap).toMatch(/\.wb-minimap\s*\{[^}]*background:\s*var\(--wb-panel\b/);
+    expect(minimap).toMatch(/\.wb-minimap-viewport\s*\{[^}]*stroke:\s*var\(--wb-accent\b/);
+    expect(minimap).not.toMatch(/background:\s*#fff/i);
+    expect(css).not.toMatch(/\.react-flow__minimap\b/);
   });
 });

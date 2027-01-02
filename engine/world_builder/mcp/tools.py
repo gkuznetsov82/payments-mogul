@@ -11,7 +11,16 @@ tool writes a world file.
 
 A tool result is one JSON object. `ToolHost.call` returns it with a flag that
 says whether it is a refusal; the server wraps it as MCP content. A refusal
-carries a stable `reason` and a message; it never carries a document.
+is `ok: false` with a stable `reason` and a `message`, and it never carries a
+document (spec 101 §Editor tools): `refusal_body` gives every refusal of
+every tool that shape. `confirmation_required` refuses an apply or an undo
+that was not confirmed, `export_refused` an export the loader would reject;
+any other refusal keeps the reason the session or the operation returns.
+
+A preview carries `route_mismatches`, `companion_fixes` (fixes, and offers
+the user may leave alone) and `withheld_fixes` (fixes that are not offered,
+each with its reason), and every note carries `kind`, `message` and
+`operation` (spec 97 §Companion fixes, ADR-0012 decisions 34 and 38).
 
 The fee-document tools of spec 101 belong to handoff 100 and are not here.
 """
@@ -59,6 +68,39 @@ class ToolRefusal(Exception):
 
     def to_dict(self) -> dict[str, Any]:
         return {"ok": False, "reason": self.reason, "message": self.message, **self.extra}
+
+
+#: The keys a document travels under. A refusal never has one.
+DOCUMENT_KEYS = ("yaml_text", "document", "normalized_yaml")
+#: `reason` of a refusal that arrived without one.
+REFUSED = "refused"
+
+
+def _without_documents(value: Any) -> Any:
+    """A copy of a refusal's value with no key a document travels under, at
+    any depth."""
+    if isinstance(value, dict):
+        return {key: _without_documents(sub) for key, sub in value.items() if key not in DOCUMENT_KEYS}
+    if isinstance(value, (list, tuple)):
+        return [_without_documents(sub) for sub in value]
+    return value
+
+
+def refusal_body(body: Any) -> dict[str, Any]:
+    """A refusal as every tool returns it (spec 101): `ok: false`, a stable
+    `reason` and a `message` first, then what the refusal says beside them.
+    No document: a key a document travels under is dropped, at any depth."""
+    given = body if isinstance(body, dict) else {}
+    reason = given.get("reason")
+    message = given.get("message")
+    out: dict[str, Any] = {
+        "ok": False,
+        "reason": reason if isinstance(reason, str) and reason else REFUSED,
+        "message": message if isinstance(message, str) and message else "the call was refused",
+    }
+    out.update((key, _without_documents(value)) for key, value in given.items()
+               if key not in ("ok", "reason", "message") and key not in DOCUMENT_KEYS)
+    return out
 
 
 @dataclass(frozen=True)
@@ -279,20 +321,23 @@ class ToolHost:
             check_arguments(spec, arguments)
             body = spec.handler(self, arguments)
         except ToolRefusal as exc:
-            return exc.to_dict(), True
+            return refusal_body(exc.to_dict()), True
         except EditorError as exc:
-            return {**exc.to_dict(), "status": exc.status}, True
+            return refusal_body({**exc.to_dict(), "status": exc.status}), True
         except Exception as exc:  # noqa: BLE001 - a tool error is a structured message
             # The trace goes to the log (stderr); the result names the failure
             # and carries no document, file or trace.
             log.exception("tool %s failed", name)
-            return {
-                "ok": False, "reason": "internal_error",
+            return refusal_body({
+                "reason": "internal_error",
                 "message": f"{name} failed inside World Builder ({type(exc).__name__}); "
                            "the server log has the details",
-            }, True
+            }), True
         if not isinstance(body, dict):
             body = {"result": body}
+        if body.get("ok") is False:
+            # A handler that answers with a refusal of its own: the same shape.
+            return refusal_body(body), True
         return body, False
 
     # -- sessions ----------------------------------------------------------
@@ -454,6 +499,7 @@ def _preview_operations(host: ToolHost, args: dict[str, Any]) -> dict[str, Any]:
     validation = diagnostics_of(preview.get("validation"))
     route_mismatches = _findings(preview.get("route_mismatches"))
     fixes = _findings(preview.get("companion_fixes"))
+    withheld = _findings(preview.get("withheld_fixes"))
     # Compact on purpose: the proposed document and the analysis graph stay in
     # the session (the editor UI shows them); a model reads the difference.
     return {
@@ -471,11 +517,14 @@ def _preview_operations(host: ToolHost, args: dict[str, Any]) -> dict[str, Any]:
         "removed": preview.get("removed"),
         "rebound": preview.get("rebound"),
         "graph_diff": preview.get("graph_diff"),
-        # Editor findings on the document the batch leaves, in full. Neither
-        # is a validation code or blocks the apply.
+        # Editor findings on the document the batch leaves, in full. None is
+        # a validation code or blocks the apply. companion_fixes holds the
+        # fixes (kind "fix") and the optional changes (kind "offer");
+        # withheld_fixes the fixes that are not offered, with the reason.
         "route_mismatches": route_mismatches,
         "companion_fixes": fixes,
-        "next": _preview_next(route_mismatches, fixes),
+        "withheld_fixes": withheld,
+        "next": _preview_next(route_mismatches, fixes, withheld),
     }
 
 
@@ -483,7 +532,14 @@ def _findings(value: Any) -> list[Any]:
     return list(value) if isinstance(value, list) else []
 
 
-def _preview_next(route_mismatches: list[Any], fixes: list[Any]) -> str:
+def _of_kind(fixes: list[Any], kind: str) -> list[Any]:
+    """The entries of `companion_fixes` of one kind. An entry that names no
+    kind repairs a code, as every entry did before there were offers."""
+    return [f for f in fixes if (f.get("kind") if isinstance(f, dict) else None) == kind
+            or (kind == "fix" and not (isinstance(f, dict) and f.get("kind")))]
+
+
+def _preview_next(route_mismatches: list[Any], fixes: list[Any], withheld: list[Any] = ()) -> str:
     """What the model does with a preview, naming the findings it must pass on."""
     text = (
         "Nothing has changed yet. Show the user this preview and ask them to confirm. Call "
@@ -494,11 +550,25 @@ def _preview_next(route_mismatches: list[Any], fixes: list[Any]) -> str:
             f" route_mismatches is not empty ({len(route_mismatches)}): tell the user each entry "
             "before you ask. On such a route a purchase does not lower the balance, or a refund "
             "does not raise it. A mismatch is not a validation error and does not block the apply.")
+    repairs, offers = _of_kind(fixes, "fix"), _of_kind(fixes, "offer")
     if fixes:
+        text += f" companion_fixes is not empty ({len(fixes)})."
+        if repairs:
+            text += (
+                f" {len(repairs)} of kind fix: tell the user what each entry repairs. Nothing "
+                "applies a fix unasked: to accept one, preview the same batch again with the "
+                "fix's operations added.")
+        if offers:
+            text += (
+                f" {len(offers)} of kind offer: each is an optional change, not a repair. Tell the "
+                "user what it would change and ask whether they want it. The fee stays as written "
+                "unless the user accepts: only then preview the same batch again with the offer's "
+                "operations added. Do not add them on your own.")
+    if withheld:
         text += (
-            f" companion_fixes is not empty ({len(fixes)}): tell the user what each entry repairs. "
-            "Nothing applies a fix unasked: to accept one, preview the same batch again with the "
-            "fix's operations added.")
+            f" withheld_fixes is not empty ({len(withheld)}): tell the user that no fix is offered "
+            "for the contract sides each entry names, and the reason it gives. The validation "
+            "error stands for those sides until the user changes the contract another way.")
     return text
 
 
@@ -709,6 +779,9 @@ def _build_specs() -> tuple[ToolSpec, ...]:
                 "and the validation codes each operation is written to satisfy, with "
                 "helpers.references: the vendors, products, Pops, profiles, roles, intents, fees, "
                 "demands, containers and ledgers of the open session that an argument may name. "
+                "Where an argument's x-ref has a where condition, take an entry that meets it: a "
+                "profile entry says posts_customer_funds, a product entry declares_load, a role "
+                "entry resolves_to_class. "
                 "An operation the catalog does not name is refused. It changes nothing."),
             handler=_list_operations,
             properties={
@@ -742,15 +815,22 @@ def _build_specs() -> tuple[ToolSpec, ...]:
                 "Apply a batch of named operations to a copy of the draft and return the preview: "
                 "preview_id, the loader's validation of the result, the field-level diff, the "
                 "expanded primitive operations of any kit, the money facts the batch names, what a "
-                "delete removes or rebinds, the graph difference, route_mismatches and "
-                "companion_fixes. A route mismatch is a route on which a purchase would not lower "
-                "the balance or a refund would not raise it; a companion fix is a list of operations "
-                "that repairs a named validation code when added to the same batch. Tell the user "
-                "about both; neither blocks the apply, and no fix is applied unasked. The session "
+                "delete removes or rebinds, the graph difference, notes (each with kind, message "
+                "and operation), route_mismatches, companion_fixes and withheld_fixes. A route "
+                "mismatch is a route on which a purchase would not lower the balance or a refund "
+                "would not raise it. An entry of companion_fixes has a kind: a fix is a list of "
+                "operations that repairs a named validation code when added to the same batch; an "
+                "offer is an optional change (today: adding the Load-Funding trigger to another "
+                "load fee of a rail once a Pop is banked), and the fee stays as written unless the "
+                "user accepts it. An entry of withheld_fixes names a validation code whose fix is "
+                "not offered for some contract sides, and the reason. Tell the user about all "
+                "three; none blocks the apply, no fix is applied unasked, and an offer is added "
+                "only when the user accepts it. The session "
                 "document is NOT changed. The batch is atomic: if one operation cannot be applied "
-                "the preview is refused with a named reason; a kit that needs a choice lists the "
-                "candidates, and the user chooses. A preview that still has hard errors is allowed "
-                "(a draft may be invalid). This is the only way to propose a change; do not send YAML."),
+                "the preview is refused with ok false, a named reason and a message; a kit that "
+                "needs a choice lists the candidates, and the user chooses. A preview that still "
+                "has hard errors is allowed (a draft may be invalid). This is the only way to "
+                "propose a change; do not send YAML."),
             handler=_preview_operations,
             properties={
                 "session_id": _SESSION_ID,

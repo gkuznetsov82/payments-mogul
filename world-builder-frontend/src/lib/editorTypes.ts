@@ -129,10 +129,15 @@ export interface MoneyFact {
   [extra: string]: unknown;
 }
 
+/** One note of a preview (spec 97 §Companion fixes: "A preview note carries
+ *  `kind`, `message`, and `operation`"). */
 export interface PreviewNote {
   kind: string;
   message: string;
-  operation?: string | null;
+  /** The operation that wrote the note: the primitive, or the kit. */
+  operation: string;
+  /** The kit a note was written inside, when it was. */
+  from_kit?: string | null;
   [extra: string]: unknown;
 }
 
@@ -180,18 +185,45 @@ export interface RouteMismatch {
   text: string;
 }
 
-/** Operations that repair one loader code when they are added to the same
- *  batch (spec 97 §Companion fixes). The editor never applies one unasked:
- *  the author accepts it by previewing the batch plus `operations` again. */
-export interface CompanionFix {
+/** What every entry of `companion_fixes[]` carries (spec 97 §Companion
+ *  fixes). The editor never applies one unasked: the author accepts it by
+ *  previewing the batch plus `operations` again. */
+interface CompanionEntry {
   /** Stable for the same document. */
   fix_id: string;
-  /** The loader code the fix repairs. */
-  code: string;
-  /** One sentence: what changes. */
+  /** What changes, in words. */
   text: string;
   /** Catalog operations, valid as they stand. */
   operations: OperationCall[];
+}
+
+/** Operations that repair one loader code the batch leaves. */
+export interface CompanionRepair extends CompanionEntry {
+  kind: "fix";
+  /** The loader code the fix repairs. */
+  code: string;
+}
+
+/** An optional change (ADR-0012 decision 34): it repairs no code, the batch
+ *  is as valid without it, and nothing changes unless the author accepts it
+ *  (a rail fee that does not accrue on a banked load until `Load-Funding` is
+ *  one of its triggers). */
+export interface CompanionOffer extends CompanionEntry {
+  kind: "offer";
+  code: null;
+}
+
+export type CompanionFix = CompanionRepair | CompanionOffer;
+
+/** A companion fix the preview does not offer, and why (ADR-0012 decision
+ *  38). It has no operations: there is nothing to accept. */
+export interface WithheldFix {
+  /** The validation code a fix would have repaired. */
+  code: string;
+  /** A stable token (`would_add_product_to_settlement_chain`). */
+  reason: string;
+  /** No fix is offered, for which contract sides, and why. */
+  text: string;
 }
 
 /** `POST /session/{id}/preview` (200) and `GET /session/{id}/preview/{preview_id}`. */
@@ -207,10 +239,14 @@ export interface PreviewBody {
   notes: PreviewNote[];
   removed: RemovedEntry[];
   rebound: ReboundEntry[];
-  /** Editor findings on the document the whole batch leaves. Both lists are
-   *  in every preview the service makes, whoever asked for it, possibly empty. */
+  /** Editor findings on the document the whole batch leaves. The three lists
+   *  are in every preview the service makes, whoever asked for it, possibly
+   *  empty. */
   route_mismatches: RouteMismatch[];
+  /** Repairs (`kind: "fix"`) and optional changes (`kind: "offer"`). */
   companion_fixes: CompanionFix[];
+  /** The fixes that are not offered, each with its reason. */
+  withheld_fixes: WithheldFix[];
   document: SessionDocument;
   valid: boolean;
   validation: ValidationReport;
@@ -393,7 +429,11 @@ export interface DeleteRefusalDetails {
 
 /** One entity of the draft a picker offers: its id, a label, and the fields
  *  a scope or a `where` of an `x-ref` reads (`vendor`, `product`, `profile`,
- *  `product_class`, ...). */
+ *  `product_class`, ...). Among them, for the narrowed pickers of ADR-0012
+ *  decision 38: `posts_customer_funds` on a profile (it has a posting rule on
+ *  the `customer_funds` ledger), `declares_load` on a product (the profile it
+ *  binds declares the intent `Load`), and `resolves_to_class` on a role (the
+ *  class of the product its selector names by `product_id`, else null). */
 export interface ReferenceEntry {
   id: string;
   label: string;

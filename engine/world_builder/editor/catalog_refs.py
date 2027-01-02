@@ -15,6 +15,19 @@ its kind. Every entry holds
 
 and what else a picker of that kind shows.
 
+Three fields narrow a picker to the entries that can work where the
+argument is used (spec 97 §Companion fixes, ADR-0012 decision 38); an
+`x-ref` names them in `where`, and the author may still type another id:
+
+- `profile` entries: `posts_customer_funds`, whether the profile has a
+  posting rule that debits or credits the `customer_funds` ledger (an issuer
+  profile);
+- `product` entries: `declares_load`, whether the profile the product binds
+  declares the incoming intent `Load` (a funding rail);
+- `role` entries: `resolves_to_class`, the `product_class` of the product
+  the role's selector names by `product_id`, else null (a custodian role
+  resolves to `CustodianProduct`).
+
 A draft may hold anything. The index reads what has the shape it expects and
 skips the rest; it never raises.
 """
@@ -29,6 +42,7 @@ from engine.config.models import (
     INSTRUMENT_PRODUCT_CLASSES,
     is_holder_scoped_pattern,
 )
+from engine.pipeline.postings import CUSTOMER_FUNDS_LEDGER_REF
 from engine.pipeline.role_resolver import CTX_INSTRUMENT, CTX_ORIGIN, CTX_POP, CTX_UPSTREAM
 from engine.world_builder.editor import routes
 from engine.world_builder.editor.registry import REF_KINDS
@@ -37,6 +51,10 @@ logger = logging.getLogger(__name__)
 
 #: The list of `ctx.` references a role argument marked `context` also takes.
 CONTEXT_ROLE = "context_role"
+
+# The root a Pop emits to fund an instrument (spec 40). A rail is a product
+# whose profile declares it as an incoming intent.
+_LOAD_ROOT = "Load"
 
 
 # ------------------------------------------------------------- guarded reads
@@ -141,6 +159,27 @@ class _Draft:
             profile_id = _text(product.get("pipeline_profile_id"))
             if profile_id is not None:
                 self.bound_by.setdefault(profile_id, []).append((vendor_id, product_id))
+        #: profile id -> the ids of the incoming intents the profile declares
+        #: (the first profile of that id).
+        self.declared: dict[str, set[str]] = {}
+        for profile_id, profile in _profiles(doc):
+            self.declared.setdefault(profile_id, {intent_id for intent_id, _ in _intents(profile)})
+
+    def declares(self, profile_id: Optional[str], intent_id: str) -> bool:
+        """Whether the profile of that id declares the incoming intent."""
+        return profile_id is not None and intent_id in self.declared.get(profile_id, ())
+
+    def class_named_by(self, selector: dict[str, Any]) -> Optional[str]:
+        """The `product_class` of the product a role selector names by
+        `product_id` (of the vendor it names, when it names one), else None."""
+        wanted = selector.get("product_id")
+        if wanted is None:
+            return None
+        agent_id = selector.get("agent_id")
+        for vendor_id, product_id, product in self.products:
+            if product_id == wanted and (agent_id is None or vendor_id == agent_id):
+                return _text(product.get("product_class"))
+        return None
 
     def in_profile(self, profile_id: str) -> dict[str, Any]:
         """The scope fields of an entity of a profile."""
@@ -182,6 +221,7 @@ def _product_entries(draft: _Draft) -> list[dict[str, Any]]:
         "roles": sorted(_roles(product)),
         "default_product_role": _text(
             _dict(product.get("pipeline_role_bindings")).get("default_product_role")),
+        "declares_load": draft.declares(_text(product.get("pipeline_profile_id")), _LOAD_ROOT),
     } for vendor_id, product_id, product in draft.products]
 
 
@@ -196,11 +236,19 @@ def _pop_entries(draft: _Draft) -> list[dict[str, Any]]:
 
 def _profile_entries(draft: _Draft) -> list[dict[str, Any]]:
     out = []
-    for profile_id, _ in _profiles(draft.doc):
+    for profile_id, profile in _profiles(draft.doc):
         scope = draft.in_profile(profile_id)
         out.append({"id": profile_id, "label": profile_id,
-                    "vendor": scope["vendor"], "product": scope["product"]})
+                    "vendor": scope["vendor"], "product": scope["product"],
+                    "posts_customer_funds": _posts_customer_funds(profile)})
     return out
+
+
+def _posts_customer_funds(profile: dict[str, Any]) -> bool:
+    """Whether a posting rule of the profile debits or credits the
+    `customer_funds` ledger."""
+    return any(CUSTOMER_FUNDS_LEDGER_REF in (rule.get("source_ledger_ref"), rule.get("destination_ledger_ref"))
+               for rule in _rows(profile, "posting_rules"))
 
 
 def _calendar_entries(draft: _Draft) -> list[dict[str, Any]]:
@@ -229,6 +277,7 @@ def _role_entries(draft: _Draft) -> list[dict[str, Any]]:
                 "product": product_id,
                 "profile": _text(product.get("pipeline_profile_id")),
                 "selector": selector,
+                "resolves_to_class": draft.class_named_by(selector),
             })
     return out
 

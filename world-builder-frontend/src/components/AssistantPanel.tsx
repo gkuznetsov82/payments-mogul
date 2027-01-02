@@ -1,7 +1,8 @@
 // The Assistant panel (spec 97 §Editor UI and §Design assistant "In-app
 // assistant with bring-your-own key"; ADR-0012 decisions 11, 12).
 //
-// App.tsx renders this in the right pane whenever a session is open. It talks
+// App.tsx holds this for as long as a session is open, and it is drawn in the
+// Assistant view (chapter 104 §Assistant; see `mount` below). It talks
 // to the routes of engine/world_builder/assistant.py through `editorApi`
 // (`assistantStatus`, `assistantConnect`, `assistantMessage`,
 // `assistantDisconnect`, and `getPreview` for a proposal).
@@ -48,6 +49,17 @@
 //   onChanged   () => void. Called after connect, disconnect and every
 //               message exchange, so App.tsx reads the session again
 //               (assistant status, pending previews).
+//   mount       optional. Where the panel is drawn. The page has six views
+//               and only the open one is in the document (chapter 104), yet
+//               the conversation of a draft must outlast a look at another
+//               view. So App.tsx keeps the panel in its tree for as long as
+//               the draft is open and passes the element of the Assistant
+//               view here: the panel draws itself into that element, and
+//               draws nothing while the view is closed (`null`). Its state,
+//               a request in flight included, stays. Left out (`undefined`),
+//               the panel is drawn where it stands.
+//               The key input is not kept: it is one DOM input and is gone
+//               with the view, so a key typed and not sent is typed again.
 
 import {
   useCallback,
@@ -58,8 +70,10 @@ import {
   type KeyboardEvent,
   type SyntheticEvent,
 } from "react";
+import { createPortal } from "react-dom";
 
 import { ApiRefusal, editorApi } from "../lib/editorApi";
+import { previewFindingCounts, type PreviewFindingCounts } from "../lib/editorFormat";
 import type {
   AssistantConnectRequest,
   AssistantProposal,
@@ -73,6 +87,7 @@ export interface AssistantPanelProps {
   assistant: AssistantStatus;
   onProposal: (preview: PreviewBody) => void;
   onChanged: () => void;
+  mount?: HTMLElement | null;
 }
 
 /** A refusal or a failed request, as the panel shows it. */
@@ -105,7 +120,7 @@ interface AssistantEntry {
   openedPreviewId: string | null;
   /** How many route mismatches and companion fixes that preview carries
    *  (spec 97 §Companion fixes, Mismatch report); the dialog shows them. */
-  openedFindings: { routeMismatches: number; companionFixes: number } | null;
+  openedFindings: PreviewFindingCounts | null;
   /** Batches the model proposed that the editor refused, so no preview exists. */
   refusedBatches: number;
   stopped: string;
@@ -230,7 +245,13 @@ export function AssistantPanel(props: AssistantPanelProps) {
   return <AssistantSessionPanel key={props.sessionId} {...props} />;
 }
 
-function AssistantSessionPanel({ sessionId, assistant, onProposal, onChanged }: AssistantPanelProps) {
+function AssistantSessionPanel({
+  sessionId,
+  assistant,
+  onProposal,
+  onChanged,
+  mount,
+}: AssistantPanelProps) {
   // What the service last said. Null until the first read answers.
   const [status, setStatus] = useState<AssistantStatus | null>(null);
   const [statusError, setStatusError] = useState<PanelError | null>(null);
@@ -372,6 +393,13 @@ function AssistantSessionPanel({ sessionId, assistant, onProposal, onChanged }: 
   if (!model.trim()) missing.push("model");
   const canConnect = missing.length === 0 && !connecting;
 
+  // The key input is gone with the Assistant view: so is the mark that
+  // something was typed in it.
+  const drawn = mount !== null;
+  useEffect(() => {
+    if (!drawn) setKeyTyped(false);
+  }, [drawn]);
+
   // Only whether something is typed, for the required-field hint; never the text.
   const noteKeyTyped = (e: SyntheticEvent<HTMLInputElement>) =>
     setKeyTyped(e.currentTarget.value.trim().length > 0);
@@ -458,12 +486,7 @@ function AssistantSessionPanel({ sessionId, assistant, onProposal, onChanged }: 
           text: typeof result.reply === "string" ? result.reply : "",
           proposals,
           openedPreviewId: preview ? preview.preview_id : null,
-          openedFindings: preview
-            ? {
-                routeMismatches: preview.route_mismatches.length,
-                companionFixes: preview.companion_fixes.length,
-              }
-            : null,
+          openedFindings: preview ? previewFindingCounts(preview) : null,
           refusedBatches: Math.max(0, previewCalls - proposals.length),
           stopped: typeof result.stopped === "string" ? result.stopped : "completed",
         },
@@ -756,8 +779,12 @@ function AssistantSessionPanel({ sessionId, assistant, onProposal, onChanged }: 
                         ? [
                             findings.routeMismatches > 0 &&
                               `${findings.routeMismatches} route warning${findings.routeMismatches === 1 ? "" : "s"}`,
-                            findings.companionFixes > 0 &&
-                              `${findings.companionFixes} companion fix${findings.companionFixes === 1 ? "" : "es"}`,
+                            findings.fixes > 0 &&
+                              `${findings.fixes} companion fix${findings.fixes === 1 ? "" : "es"}`,
+                            findings.offers > 0 &&
+                              `${findings.offers} optional change${findings.offers === 1 ? "" : "s"}`,
+                            findings.withheld > 0 &&
+                              `${findings.withheld} fix${findings.withheld === 1 ? "" : "es"} not offered`,
                           ].filter((part): part is string => Boolean(part))
                         : [];
                       return (
@@ -802,10 +829,18 @@ function AssistantSessionPanel({ sessionId, assistant, onProposal, onChanged }: 
                               className="wb-asst-hint"
                               data-testid="assistant-proposal-findings"
                               data-route-mismatches={findings.routeMismatches}
-                              data-companion-fixes={findings.companionFixes}
+                              data-companion-fixes={findings.fixes}
+                              data-optional-changes={findings.offers}
+                              data-withheld-fixes={findings.withheld}
                             >
                               {findingParts.join(", ")}: Review shows{" "}
-                              {findings.routeMismatches + findings.companionFixes === 1 ? "it" : "them"}{" "}
+                              {findings.routeMismatches +
+                                findings.fixes +
+                                findings.offers +
+                                findings.withheld ===
+                              1
+                                ? "it"
+                                : "them"}{" "}
                               in the preview.
                             </p>
                           )}
@@ -854,7 +889,7 @@ function AssistantSessionPanel({ sessionId, assistant, onProposal, onChanged }: 
     );
   }
 
-  return (
+  const panel = (
     <section
       className="wb-assistant"
       data-testid="assistant-panel"
@@ -865,4 +900,8 @@ function AssistantSessionPanel({ sessionId, assistant, onProposal, onChanged }: 
       {body}
     </section>
   );
+  // Drawn where it stands, into the element of the Assistant view, or not at
+  // all while that view is closed (see `mount` in the header).
+  if (mount === undefined) return panel;
+  return mount === null ? null : createPortal(panel, mount);
 }

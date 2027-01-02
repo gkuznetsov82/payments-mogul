@@ -1,6 +1,6 @@
 """World Builder editor: routes read from a draft, and the mismatch report
-(spec 97 §Fitting kits to existing routes; ADR-0012 decision 24; handoff 98
-review fixes).
+(spec 97 §Fitting kits to existing routes; ADR-0012 decisions 24, 32 and 35;
+handoff 98 review fixes, handoff 105).
 
 These tests hold that:
 
@@ -8,8 +8,15 @@ These tests hold that:
   static route walk does: bound roles, `ctx.instrument`,
   `ctx.instrument.<role>`, `ctx.upstream`, `ctx.origin`, exact intent ids,
   outgoing id renames, the messages of each pattern;
-- the purchase ids and refund ids of an issuer profile leave out roots,
-  channel message ids, fee ids and settlement demand ids of any profile;
+- the purchase ids of an issuer profile are the triggers of its postings
+  that debit `customer_funds` and its refund ids those that credit it,
+  whatever the other ledger, with the ids the profile forwards as one of
+  them; roots, channel message ids, fee ids and settlement demand ids of
+  any profile are left out (decision 32; criterion 31 and the last sentence
+  of criterion 24);
+- the walk records the roles a fee or a settlement demand on a route reads
+  through `ctx.instrument.<role>`, chained as the loader's static walk
+  chains them (decision 35);
 - each posting rule has one direction or none, and the legs that hand a
   money-moving message to an instrument are named as their profile authors
   them: what the pickers of the kits' purchase and refund ids offer;
@@ -203,17 +210,42 @@ def test_each_posting_rule_has_the_direction_the_posted_ids_are_read_by():
             direction = world.posting_direction(rule)
             if direction and rule["trigger_id"] not in by_direction[direction]:
                 by_direction[direction].append(rule["trigger_id"])
-        assert by_direction == world.posted_ids(found)
-    # A channel message id, a fee id, another ledger and a rule that is no rule.
+        assert by_direction == world.posting_triggers(found)
+        # No shipped profile forwards an id as one it posts on.
+        assert world.posted_ids(found) == world.posting_triggers(found)
+    # A channel message id, a fee id, two ledgers of which neither is
+    # customer_funds, customer_funds on both sides, a rule with one ledger
+    # only and a rule that is no rule.
     for rule in ({"trigger_id": "Spend-Clearing", "source_ledger_ref": "customer_funds",
                   "destination_ledger_ref": "settlement_funds"},
                  {"trigger_id": "fee_scheme_access", "source_ledger_ref": "customer_funds",
                   "destination_ledger_ref": "settlement_funds"},
-                 {"trigger_id": "Purchase-Clearing-Issuer", "source_ledger_ref": "customer_funds",
+                 {"trigger_id": "Purchase-Clearing-Issuer", "source_ledger_ref": "settlement_funds",
                   "destination_ledger_ref": "withdrawn_funds"},
+                 {"trigger_id": "Purchase-Clearing-Issuer", "source_ledger_ref": "customer_funds",
+                  "destination_ledger_ref": "customer_funds"},
+                 {"trigger_id": "Purchase-Clearing-Issuer", "source_ledger_ref": "customer_funds"},
+                 {"trigger_id": "Purchase-Clearing-Issuer", "destination_ledger_ref": "customer_funds"},
                  {"source_ledger_ref": "customer_funds", "destination_ledger_ref": "settlement_funds"},
                  None, 5, "x", []):
         assert world.posting_direction(rule) is None, rule
+
+
+@pytest.mark.parametrize("other", ["withdrawn_funds", "merchant_payable", "own_funds"])
+def test_decision_32_the_other_ledger_of_a_purchase_or_refund_posting_may_be_any_ledger(other):
+    """A posting that debits `customer_funds` lowers the holder's balance and
+    one that credits it raises it, whatever the other ledger is."""
+    world = routes.World(default_doc())
+    debit = {"trigger_id": "Purchase-Clearing-Issuer", "source_ledger_ref": "customer_funds",
+             "destination_ledger_ref": other}
+    credit = {"trigger_id": "Refund-Clearing-Issuer", "source_ledger_ref": other,
+              "destination_ledger_ref": "customer_funds"}
+    assert world.posting_direction(debit) == "purchase"
+    assert world.posting_direction(credit) == "refund"
+    # Roots, fees and settlement demands stay left out, whatever the ledger.
+    for trigger in ("Withdraw", "Spend", "fee_scheme_access", "sd_load_rail_to_issuer"):
+        assert world.posting_direction({**debit, "trigger_id": trigger}) is None
+        assert world.posting_direction({**credit, "trigger_id": trigger}) is None
 
 
 # A small world of this file: one channel, two sinks and one instrument.
@@ -402,6 +434,198 @@ def test_a_kit_follows_routes_to_a_party_it_is_about_to_create():
     assert world.add_product("v_card", {"product_id": "p_card"}) is None
 
 
+# ====================== decision 32: the ids an issuer profile posts on
+
+
+def _card_forwards(doc: dict[str, Any], incoming: str, outgoing: str, *, role: str = "books",
+                   selector: Any = None, **leg: Any) -> dict[str, Any]:
+    """The card's profile declares `incoming` and forwards it as `outgoing`
+    to a role the card binds (to the hub unless `selector` says otherwise)."""
+    card = d.require_profile(doc, "card_profile")
+    card.setdefault("transaction_intents", []).append({"intent_id": incoming, "destinations": [
+        {"destination_role": role, "outgoing_intent_id": outgoing, **leg}]})
+    _products_of(doc)[CARD]["pipeline_role_bindings"]["entity_roles"][role] = (
+        selector if selector is not None else {"product_id": "p_hub"})
+    return card
+
+
+def test_decision_32_an_id_the_profile_forwards_as_a_posted_id_is_a_posted_id():
+    """The run time hands a product the ids it forwards a message as, beside
+    the id the message arrived under, as triggers of its stages. So a
+    profile that receives `Buy`, forwards it as `Booked` and posts on
+    `Booked` lowers the balance when `Buy` arrives."""
+    doc = small_world()
+    card = _card_forwards(doc, "Buy", "Booked")
+    card["posting_rules"][0]["trigger_id"] = "Booked"
+    world = routes.World(doc)
+    assert world.posting_triggers(card) == {"purchase": ["Booked"], "refund": ["Back"]}
+    assert world.forwarded_as(card) == {"purchase": {"Buy": ["Booked"]}, "refund": {}}
+    # The triggers first, then the ids forwarded as one of them.
+    assert world.posted_ids(card) == {"purchase": ["Booked", "Buy"], "refund": ["Back"]}
+    assert world.posted_by(CARD) == world.posted_ids(card)
+    # The purchase arrives as `Buy` and is no mismatch.
+    assert world.route(SHOP, CARD, message(world, SHOP, "Spend")).walk.arriving_ids == ["Buy"]
+    assert routes.route_mismatches(None, doc) == []
+    # A profile that declares the id it posts on, with or without a leg, is read the same.
+    declared = small_world()
+    d.require_profile(declared, "card_profile")["transaction_intents"] = [
+        {"intent_id": "Buy", "destinations": []}, {"intent_id": "Back"}]
+    assert routes.World(declared).posted_by(CARD) == {"purchase": ["Buy"], "refund": ["Back"]}
+    assert routes.route_mismatches(None, declared) == []
+    both = small_world()
+    _card_forwards(both, "Buy", "Noted")
+    assert routes.World(both).posted_by(CARD) == {"purchase": ["Buy"], "refund": ["Back"]}
+    assert routes.route_mismatches(None, both) == []
+
+
+@pytest.mark.parametrize("case", ["local_sink", "asynchronous", "root", "not_posted"])
+def test_decision_32_only_a_forward_the_run_triggers_on_makes_a_posted_id(case):
+    """A synchronous leg to a product hands the forwarded id to the stages
+    of the forwarding product. A leg to the local sink forwards nothing, an
+    asynchronous leg is resolved later as another arrival, a root is left
+    out, and an id forwarded as an id no posting runs on posts nothing: then
+    the purchase that arrives as `Buy` does not lower the balance, and the
+    report says so."""
+    counted = small_world()
+    d.require_profile(counted, "card_profile")["posting_rules"][0]["trigger_id"] = "Booked"
+    _card_forwards(counted, "Buy", "Booked")
+    assert routes.World(counted).posted_by(CARD)["purchase"] == ["Booked", "Buy"]
+    assert routes.route_mismatches(None, counted) == []
+
+    doc = small_world()
+    card = d.require_profile(doc, "card_profile")
+    card["posting_rules"][0]["trigger_id"] = "Booked"
+    if case == "local_sink":
+        _card_forwards(doc, "Buy", "Booked", selector={"local": True})
+    elif case == "asynchronous":
+        _card_forwards(doc, "Buy", "Booked", routing_completion_mode="asynchronous")
+    elif case == "root":
+        _card_forwards(doc, "Withdraw", "Booked")
+    else:
+        _card_forwards(doc, "Buy", "Elsewhere")
+    world = routes.World(doc)
+    assert world.posted_by(CARD)["purchase"] == ["Booked"]
+    found = routes.route_mismatches(None, doc)
+    assert [(e["message"], e["arriving_ids"], e["posted_ids"]) for e in found] == [
+        ("Spend", ["Buy"], ["Booked"])]
+    # Without the instrument's bindings a leg counts: the profile alone does
+    # not say where its role leads.
+    if case == "local_sink":
+        assert world.posted_ids(card)["purchase"] == ["Booked", "Buy"]
+
+
+def test_criterion_31_a_debit_onto_another_ledger_is_no_mismatch_and_is_the_posted_id():
+    """An issuer that debits `customer_funds` onto a ledger other than
+    `settlement_funds`, and credits it from one: the route that delivers
+    those triggers reports no mismatch, and they are the profile's ids."""
+    doc = small_world()
+    card = d.require_profile(doc, "card_profile")
+    card["posting_rules"][0]["destination_ledger_ref"] = "merchant_payable"
+    card["posting_rules"][1]["source_ledger_ref"] = "refund_clearing"
+    # The refund route of the small world has a leg that cannot be followed; mend it.
+    d.require_profile(doc, "gate_profile")["transaction_intents"][1]["destinations"] = _legs(
+        ("ctx.instrument", "Back"))
+    world = routes.World(doc)
+    assert world.posted_by(CARD) == {"purchase": ["Buy"], "refund": ["Back"]}
+    assert all(route.walk.followed and route.walk.reached for route in world.routes())
+    assert routes.route_mismatches(None, doc) == []
+    # The same postings on ids the route does not deliver are a mismatch each.
+    card["posting_rules"][0]["trigger_id"] = "Purchase"
+    card["posting_rules"][1]["trigger_id"] = "Refund"
+    assert [(e["message"], e["posted_ids"]) for e in routes.route_mismatches(None, doc)] == [
+        ("Return", ["Refund"]), ("Spend", ["Purchase"])]
+
+
+def test_decision_32_the_mismatch_entry_says_what_the_profile_posts_on_and_what_it_forwards():
+    doc = small_world()
+    card = _card_forwards(doc, "Received", "Booked")
+    card["posting_rules"][0]["trigger_id"] = "Booked"
+    (entry,) = routes.route_mismatches(None, doc)
+    assert set(entry) == MISMATCH_KEYS
+    assert (entry["arriving_ids"], entry["posted_ids"]) == (["Buy"], ["Booked", "Received"])
+    for named in ("'Buy'", "posts a purchase on 'Booked'", "'Received'", "forwards", entry["consequence"]):
+        assert named in entry["text"], (named, entry["text"])
+
+
+# ================== decision 35: the roles a contract reads from the instrument
+
+
+def _contract(doc: dict[str, Any], profile_id: str, kind: str, contract_id: str, triggers: list[str],
+              **roles: str) -> None:
+    sequences, rows, id_key = {
+        "fee": ("fee_sequences", "fees", "fee_id"),
+        "demand": ("settlement_demand_sequences", "settlement_demands", "settlement_demand_id")}[kind]
+    d.require_profile(doc, profile_id).setdefault(sequences, []).append(
+        {"sequence_id": f"{contract_id}_sequence",
+         rows: [{id_key: contract_id, "trigger_ids": triggers, **roles}]})
+
+
+def test_decision_35_the_walk_records_the_roles_a_fee_or_a_demand_on_the_route_reads():
+    doc = small_world()
+    # A fee of the hub on the id it receives, and a demand of the gate on the
+    # id it forwards: each names a party through a role of the instrument.
+    _contract(doc, "hub_profile", "fee", "fee_hub", ["Hub-Buy"], beneficiary_role="hub_self",
+              payer_role="ctx.instrument.sponsor")
+    _contract(doc, "gate_profile", "demand", "sd_gate", ["Buy"], creditor_role="ctx.instrument.biller",
+              debtor_role="ctx.instrument")
+    world = routes.World(doc)
+    walk = world.route(SHOP, CARD, message(world, SHOP, "Spend")).walk
+    assert walk.instrument_roles == ["gate"]              # the routing role, as before
+    assert walk.contract_roles == ["sponsor", "biller"]
+    assert walk.unbound_instrument_roles == ["sponsor", "biller"]
+    # What reads each role is said in words: the contract, its profile's product, the field.
+    assert any("fee 'fee_hub'" in text and "'p_hub'" in text and "payer_role" in text
+               for text in walk.role_readers["sponsor"])
+    assert any("settlement demand 'sd_gate'" in text and "creditor_role" in text
+               for text in walk.role_readers["biller"])
+    assert any("forwards 'Hub-Buy'" in text for text in walk.role_readers["gate"])
+    # Bound on the instrument, the roles are read and no longer unbound.
+    roles = _products_of(doc)[CARD]["pipeline_role_bindings"]["entity_roles"]
+    roles["sponsor"], roles["biller"] = {"product_id": "p_hub"}, {"product_id": "p_gate"}
+    walk = routes.World(doc).route(SHOP, CARD, message(world, SHOP, "Spend")).walk
+    assert walk.contract_roles == ["sponsor", "biller"] and walk.unbound_instrument_roles == []
+    # A contract the message does not trigger, and a role that is no
+    # instrument role, are not read.
+    other = small_world()
+    _contract(other, "hub_profile", "fee", "fee_idle", ["Never"], beneficiary_role="hub_self",
+              payer_role="ctx.instrument.sponsor")
+    _contract(other, "hub_profile", "fee", "fee_plain", ["Hub-Buy"], beneficiary_role="hub_self",
+              payer_role="ctx.instrument")
+    assert routes.World(other).route(SHOP, CARD, message(world, SHOP, "Spend")).walk.contract_roles == []
+    # The refund of the small world triggers neither contract.
+    assert world.route(SHOP, CARD, message(world, SHOP, "Return")).walk.contract_roles == []
+
+
+def test_decision_35_contracts_are_chained_as_the_loader_chains_them():
+    """A fee on a fee, a demand on a fee, and the rules a paid demand
+    triggers at the instrument, the origin, the product that issued it and
+    the products the instrument binds."""
+    doc = small_world()
+    _contract(doc, "hub_profile", "fee", "fee_first", ["Hub-Buy"], beneficiary_role="hub_self",
+              payer_role="ctx.instrument")
+    _contract(doc, "hub_profile", "fee", "fee_second", ["fee_first"], beneficiary_role="hub_self",
+              payer_role="ctx.instrument.second_payer")
+    _contract(doc, "hub_profile", "demand", "sd_hub", ["fee_second"], creditor_role="hub_self",
+              debtor_role="ctx.instrument.hub_debtor")
+    # When `sd_hub` is paid: a demand of the card's own profile, and one of
+    # the gate's, which the instrument binds.
+    _contract(doc, "card_profile", "demand", "sd_card_later", ["sd_hub"], creditor_role="ctx.instrument.auditor",
+              debtor_role="ctx.instrument")
+    _contract(doc, "gate_profile", "fee", "fee_gate_later", ["sd_hub"], beneficiary_role="gate_self",
+              payer_role="ctx.instrument.gate_payer")
+    world = routes.World(doc)
+    assert world.triggered_contracts(d.require_profile(doc, "hub_profile"), {"Hub-Buy"})[1] == ["sd_hub"]
+    walk = world.route(SHOP, CARD, message(world, SHOP, "Spend")).walk
+    assert walk.contract_roles == ["second_payer", "hub_debtor", "auditor", "gate_payer"]
+    assert walk.followed and walk.arriving_ids == ["Buy"]
+    # A demand that triggers itself through another ends.
+    _contract(doc, "card_profile", "demand", "sd_loop", ["sd_card_later", "sd_hub"],
+              creditor_role="ctx.instrument.loop", debtor_role="ctx.instrument")
+    d.require_profile(doc, "card_profile")["settlement_demand_sequences"][0]["settlement_demands"][0][
+        "trigger_ids"].append("sd_loop")
+    assert "loop" in routes.World(doc).route(SHOP, CARD, message(world, SHOP, "Spend")).walk.contract_roles
+
+
 # =============================================================== mismatches
 
 
@@ -541,6 +765,13 @@ def _never_raises(doc: Any) -> None:
         assert isinstance(route.walk.arriving_ids, list)
     for key in world.instruments():
         world.posted_by(key)
+    for profile in world.profiles.values():
+        assert set(world.posted_ids(profile)) == set(world.posting_triggers(profile)) == set(routes.DIRECTIONS)
+        assert set(world.forwarded_as(profile)) == set(routes.DIRECTIONS)
+        contracts, demand_ids = world.triggered_contracts(profile, ["Hub-Buy", "Buy", 5, None])
+        assert isinstance(contracts, list) and isinstance(demand_ids, list)
+    for route in world.routes():
+        assert isinstance(route.walk.contract_roles, list) and isinstance(route.walk.role_readers, dict)
     for channel in world.channels():
         world.accepted_instruments(channel)
         world.messages(channel)

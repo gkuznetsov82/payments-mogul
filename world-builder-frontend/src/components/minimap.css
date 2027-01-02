@@ -1,0 +1,46 @@
+/* The minimap of the graph canvas (chapter 104 §Minimap, spec 74 §Canvas).
+ * Dark theme: the panel colors of the page, no white box. The color of a
+ * mark is set on the mark itself (`fill`, from `KIND_COLOURS`). */
+
+.wb-minimap {
+  background: var(--wb-panel, #161b22);
+  border: 1px solid var(--wb-border, #30363d);
+  border-radius: 2px;
+  box-sizing: content-box;
+  overflow: hidden;
+  cursor: pointer;
+  user-select: none;
+  touch-action: none;
+}
+
+.wb-minimap-dragging {
+  cursor: grabbing;
+}
+
+.wb-minimap-svg {
+  display: block;
+}
+
+/* The part of the graph inside the viewport. It is drawn under the marks
+ * and only tinted, so a mark inside it and a mark outside it both show. */
+.wb-minimap-viewport {
+  fill: rgba(88, 166, 255, 0.14);
+  stroke: var(--wb-accent, #58a6ff);
+  stroke-width: 1.25;
+  vector-effect: non-scaling-stroke;
+  pointer-events: none;
+}
+
+.wb-minimap-mark {
+  stroke: none;
+  pointer-events: none;
+}
+
+.wb-minimap-mark[data-faded="true"] {
+  opacity: 0.35;
+}
+
+.wb-minimap-mark[data-focused="true"] {
+  stroke: var(--wb-focus, #ffd33d);
+  stroke-width: 1.5;
+}

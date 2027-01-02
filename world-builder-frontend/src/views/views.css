@@ -1,0 +1,352 @@
+/* The views of the page (chapter 104). One view is open at a time and uses
+   the width under the chrome. Colors are the variables of styles.css. */
+
+/* ------------------------------------------------------------------ tabs */
+.wb-view-tabs {
+  flex: 0 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  padding: 0 14px;
+  background: var(--wb-panel-2);
+  border-bottom: 1px solid var(--wb-border);
+}
+.wb-view-tab {
+  background: transparent;
+  color: var(--wb-muted);
+  border: none;
+  border-bottom: 2px solid transparent;
+  padding: 8px 14px 6px;
+  cursor: pointer;
+  font-family: inherit;
+  font-size: 13px;
+}
+.wb-view-tab:hover { color: var(--wb-fg); }
+.wb-view-tab-open { color: var(--wb-fg); border-bottom-color: var(--wb-accent); font-weight: 600; }
+.wb-view-tab:focus-visible { outline: 2px solid var(--wb-focus); outline-offset: -2px; }
+.wb-view-tab-count {
+  margin-left: 6px;
+  padding: 0 6px;
+  border-radius: 8px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--wb-panel);
+  border: 1px solid var(--wb-border);
+  color: var(--wb-muted);
+}
+.wb-view-tab-count-error { border-color: var(--wb-error); color: var(--wb-error); }
+.wb-view-tab-count-warning { border-color: var(--wb-warn); color: var(--wb-warn); }
+
+/* ------------------------------------------------------------- the host */
+.wb-view-host {
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--wb-panel);
+}
+.wb-view {
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: auto;
+  padding: 12px 14px;
+  font-size: 13px;
+}
+.wb-view h2 {
+  margin: 0 0 6px 0;
+  color: var(--wb-muted);
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 1px;
+  font-weight: 500;
+}
+.wb-view h3 { margin: 12px 0 4px 0; font-size: 12px; color: var(--wb-fg); }
+.wb-view .wb-muted { font-size: 12px; }
+.wb-view .wb-empty { font-size: 13px; }
+.wb-view-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; margin-bottom: 8px; }
+.wb-view-head h2 { margin: 0; }
+
+.wb-view-empty { max-width: 720px; padding: 18px 4px; }
+.wb-view-empty h2 { font-size: 14px; color: var(--wb-fg); text-transform: none; letter-spacing: 0; font-weight: 600; }
+.wb-view-empty p { color: var(--wb-muted); line-height: 1.5; }
+.wb-view-empty-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; margin-top: 12px; }
+.wb-view-empty-actions button,
+.wb-view-empty-actions select,
+.wb-view-empty-actions input[type="file"] {
+  background: var(--wb-panel-2);
+  color: var(--wb-fg);
+  border: 1px solid var(--wb-border);
+  padding: 6px 10px;
+  font-family: inherit;
+  font-size: 12px;
+}
+.wb-view-empty-actions button { cursor: pointer; }
+.wb-view-empty-actions button:hover:not(:disabled) { border-color: var(--wb-accent); color: var(--wb-accent); }
+
+.wb-back-to-list {
+  background: var(--wb-panel-2);
+  color: var(--wb-fg);
+  border: 1px solid var(--wb-border);
+  padding: 4px 8px;
+  cursor: pointer;
+  font-family: inherit;
+  font-size: 12px;
+}
+/* The way back to the list is part of the stacked layout only. */
+.wb-view[data-layout="side"] .wb-back-to-list { display: none; }
+
+/* ----------------------------------------------------------------- World */
+.wb-view-world[data-state="world"] {
+  flex-direction: row;
+  gap: 14px;
+  overflow: hidden;
+  padding: 0;
+}
+.wb-world-list {
+  flex: 0 0 300px;
+  min-height: 0;
+  overflow: auto;
+  padding: 12px 10px 12px 14px;
+  border-right: 1px solid var(--wb-border);
+}
+.wb-world-list:focus-visible { outline: 2px solid var(--wb-focus); outline-offset: -2px; }
+.wb-world-list h2:not(:first-child) { margin-top: 14px; }
+.wb-world-fields {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  /* No padding under the fields: the bar of an entity form (Preview changes)
+     stays at the very bottom of this region, with nothing showing under it. */
+  padding: 12px 14px 0 0;
+}
+.wb-world-fields > :last-child { margin-bottom: 14px; }
+.wb-world-fields-bar,
+.wb-kits-form-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  margin-bottom: 4px;
+}
+.wb-world-fields-bar h2,
+.wb-kits-form-bar h2 { margin: 0; flex: 1 1 auto; }
+.wb-world-fields-bar button:not(.wb-back-to-list),
+.wb-selection-strip button {
+  background: var(--wb-panel-2);
+  color: var(--wb-fg);
+  border: 1px solid var(--wb-accent);
+  padding: 4px 10px;
+  cursor: pointer;
+  font-family: inherit;
+  font-size: 12px;
+}
+.wb-world-fields-bar button:hover,
+.wb-selection-strip button:hover { color: var(--wb-accent); }
+
+/* Stacked: the list above the fields, each in a region of its own. */
+.wb-view-world[data-state="world"][data-layout="stacked"] { flex-direction: column; gap: 0; }
+.wb-view-world[data-layout="stacked"] .wb-world-list {
+  flex: 0 1 auto;
+  max-height: 38%;
+  border-right: none;
+  border-bottom: 1px solid var(--wb-border);
+  padding: 10px 14px;
+}
+.wb-view-world[data-layout="stacked"] .wb-world-fields { padding: 10px 14px 0; }
+
+.wb-world-parties,
+.wb-world-products,
+.wb-section-entries {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.wb-world-products,
+.wb-section-entries { margin-left: 14px; border-left: 1px solid var(--wb-border); padding-left: 4px; }
+.wb-world-item {
+  width: 100%;
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+  background: transparent;
+  color: var(--wb-fg);
+  border: 1px solid transparent;
+  border-left: 3px solid var(--wb-border);
+  padding: 4px 8px;
+  cursor: pointer;
+  text-align: left;
+  font-family: inherit;
+  font-size: 13px;
+}
+.wb-world-item:hover { background: var(--wb-panel-2); }
+.wb-world-item:focus-visible { outline: 2px solid var(--wb-focus); outline-offset: -2px; }
+.wb-world-item-selected { border-color: var(--wb-accent); background: var(--wb-panel-2); }
+.wb-world-item-label { min-width: 0; overflow-wrap: anywhere; }
+.wb-world-item-kind { color: var(--wb-muted); font-size: 10px; text-transform: uppercase; letter-spacing: 1px; }
+/* The kind colours of the graph nodes (styles.css). */
+.wb-world-item-vendor { border-left-color: var(--wb-accent); }
+.wb-world-item-product { border-left-color: var(--wb-ok); }
+.wb-world-item-pop { border-left-color: var(--wb-warn); }
+.wb-world-item-pipeline_profile { border-left-color: #d2a8ff; }
+.wb-world-item-region { border-left-color: #79c0ff; }
+.wb-world-item-calendar { border-left-color: #ffa657; }
+
+.wb-section-group { display: flex; flex-direction: column; gap: 1px; }
+.wb-view-world .wb-section { font-size: 13px; width: 100%; align-items: baseline; gap: 8px; }
+.wb-view-world .wb-section-counts { font-size: 11px; }
+.wb-view-world .wb-section-label { color: var(--wb-fg); font-size: 13px; text-transform: none; letter-spacing: 0; }
+
+/* In the width of a view the labeled fields are set larger than in the
+   narrow pane they were made for, and a line of fields is kept readable. */
+.wb-view-world .wb-entity-panel { font-size: 13px; max-width: 1040px; }
+.wb-view-world .wb-entity-header h3 { font-size: 15px; }
+.wb-view-world .wb-entity-id,
+.wb-view-world .wb-entity-shape code { font-size: 12px; }
+.wb-view-world .wb-entity-section h4 { font-size: 12px; }
+.wb-view-world .wb-entity-field { grid-template-columns: minmax(150px, 26%) 1fr; padding: 2px 4px; }
+.wb-view-world .wb-details { max-width: 1040px; font-size: 13px; }
+.wb-view-world .wb-related-row,
+.wb-view-world .wb-details-fields { font-size: 12px; }
+.wb-view-world .wb-details-attrs { font-size: 12px; }
+.wb-section-fields { max-width: 1040px; }
+.wb-section-entities ul { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 4px 14px; }
+
+/* ----------------------------------------------------------------- Graph */
+.wb-view-graph { padding: 0; overflow: hidden; }
+.wb-graph-toolbar { flex: 0 0 auto; gap: 6px 8px; padding: 6px 14px; }
+.wb-graph-toolbar button { padding: 4px 8px; font-size: 12px; }
+.wb-graph-toolbar select,
+.wb-graph-toolbar input[type="number"] {
+  background: var(--wb-bg);
+  color: var(--wb-fg);
+  border: 1px solid var(--wb-border);
+  padding: 3px 6px;
+  font-family: inherit;
+  font-size: 12px;
+}
+.wb-find { position: relative; display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; }
+.wb-toolbar .wb-find input[type="search"] { min-width: 180px; padding: 4px 8px; }
+.wb-find-matches { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.wb-toolbar .wb-find-matches button { border-color: var(--wb-accent); padding: 3px 8px; }
+.wb-graph-scope { flex: 0 0 auto; margin: 0; padding: 4px 14px; border-bottom: 1px solid var(--wb-border); }
+.wb-graph-scope .wb-details-fields {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 6px;
+  margin: 0;
+  font-size: 12px;
+}
+.wb-graph-scope .wb-details-fields dt { color: var(--wb-muted); }
+.wb-graph-scope .wb-details-fields dd { margin: 0 12px 0 0; }
+.wb-graph-actions-bar { flex: 0 0 auto; padding: 6px 14px 0; border-bottom: 1px solid var(--wb-border); }
+.wb-graph-actions-bar .wb-graph-selection { flex-basis: auto; }
+.wb-selection-strip {
+  flex: 0 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  min-height: 34px;
+  padding: 5px 14px;
+  border-bottom: 1px solid var(--wb-border);
+  background: var(--wb-bg);
+  font-size: 13px;
+}
+.wb-selection-strip code { color: var(--wb-muted); font-family: inherit; font-size: 12px; overflow-wrap: anywhere; }
+.wb-selection-strip .wb-muted { font-size: 12px; }
+.wb-view-graph .wb-pane-graph { flex: 1 1 auto; min-height: 240px; }
+
+/* ------------------------------------------------------------------ Kits */
+.wb-view-kits[data-layout] { flex-direction: row; gap: 14px; overflow: hidden; padding: 0; }
+.wb-kits-catalogue {
+  flex: 0 0 38%;
+  max-width: 520px;
+  min-height: 0;
+  overflow: auto;
+  padding: 12px 10px 12px 14px;
+  border-right: 1px solid var(--wb-border);
+}
+.wb-kits-catalogue:focus-visible { outline: 2px solid var(--wb-focus); outline-offset: -2px; }
+.wb-kits-catalogue h2 { margin-top: 0; }
+.wb-kits-form {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 12px 14px 12px 0;
+}
+.wb-view-kits[data-layout="stacked"] { flex-direction: column; gap: 0; }
+.wb-view-kits[data-layout="stacked"] .wb-kits-catalogue {
+  flex: 0 1 auto;
+  max-width: none;
+  max-height: 42%;
+  border-right: none;
+  border-bottom: 1px solid var(--wb-border);
+  padding: 10px 14px;
+}
+/* With a form open the catalogue leaves it the room. */
+.wb-view-kits[data-layout="stacked"][data-form-open="true"] .wb-kits-catalogue { max-height: 24%; }
+.wb-view-kits[data-layout="stacked"] .wb-kits-form { padding: 10px 14px 12px; }
+.wb-view-kits .wb-kit { font-size: 13px; padding: 8px 10px; }
+.wb-view-kits .wb-kit-chosen { border-color: var(--wb-accent); }
+.wb-view-kits .wb-kit-name { font-size: 14px; }
+.wb-view-kits .wb-kit-hint,
+.wb-view-kits .wb-kit-summary,
+.wb-view-kits .wb-kit-needs { font-size: 12px; }
+
+/* The kit form is part of the view: it takes the height the view gives it,
+   scrolls its fields, and keeps its actions in sight under them. */
+.wb-opform-inline {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-width: 980px;
+  border: 1px solid var(--wb-border);
+  background: var(--wb-bg);
+}
+.wb-opform-inline .wb-opform-scroll { padding: 10px 12px; }
+.wb-opform-inline .wb-opform-actions { padding: 8px 12px; }
+.wb-opform-inline button {
+  background: var(--wb-panel);
+  color: var(--wb-fg);
+  border: 1px solid var(--wb-border);
+  padding: 4px 8px;
+  cursor: pointer;
+  font-family: inherit;
+  font-size: 12px;
+}
+.wb-opform-inline button:hover:not(:disabled) { border-color: var(--wb-accent); color: var(--wb-accent); }
+.wb-opform-inline button:disabled { opacity: 0.5; cursor: not-allowed; }
+.wb-opform-inline button[type="submit"] { border-color: var(--wb-accent); color: var(--wb-accent); font-weight: 600; }
+
+/* ---------------------------------------------------------------- Checks */
+.wb-view-checks .wb-diag-list { gap: 3px; max-width: 1200px; }
+.wb-view-checks .wb-diag { font-size: 13px; padding: 8px 12px; }
+.wb-view-checks .wb-diag-path { font-size: 12px; }
+
+/* ------------------------------------------------------------- Assistant */
+.wb-view-assistant .wb-assistant-slot { max-width: 920px; width: 100%; flex: 1 1 auto; min-height: 0; }
+.wb-view-assistant .wb-assistant-slot h2 { margin-top: 0; }
+.wb-view-assistant .wb-assistant { font-size: 13px; }
+
+/* ----------------------------------------------------------------- Draft */
+.wb-view-draft { padding: 0; overflow: hidden; }
+.wb-draft-toolbar { flex: 0 0 auto; }
+.wb-draft-toolbar input[type="file"] { color: var(--wb-muted); font-family: inherit; font-size: 12px; max-width: 260px; }
+.wb-draft-run { flex: 0 0 auto; margin: 0; border-width: 0 0 1px 3px; }
+.wb-draft-body { flex: 1 1 auto; min-height: 0; display: flex; gap: 1px; background: var(--wb-border); }
+.wb-draft-body .wb-pane { flex: 1 1 50%; min-width: 0; padding: 10px 14px; }
+.wb-draft-yaml textarea { font-size: 13px; line-height: 1.45; resize: none; }
+.wb-draft-normalized .wb-normalized { flex: 1 1 auto; max-height: none; font-size: 13px; }
+@media (max-width: 1099px) {
+  .wb-draft-body { flex-direction: column; }
+}

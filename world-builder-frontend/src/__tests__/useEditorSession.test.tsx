@@ -469,5 +469,46 @@ describe("useEditorSession: companion fixes", () => {
     expect(open.acceptedFixes).toBeUndefined();
     expect(open.error).toContain(FIX.code);
     expect(open.error).toContain(refusal.body.message);
+    // A sentence about the fix, named by the code it repairs.
+    expect(open.error).toBe(
+      `The fix for ${FIX.code} was not added to the batch: ${refusal.body.message}`,
+    );
+  });
+
+  it("an optional change that cannot be added is named as one: it repairs no code", async () => {
+    // ADR-0012 decision 34: an entry of `companion_fixes[]` may be an offer,
+    // with `kind: "offer"` and `code: null`.
+    const refusal = captured.previewRefusedMissingField();
+    let refuse = false;
+    const OFFER = {
+      fix_id: "load_funding_trigger:rail_profile/fee_rail_extra",
+      kind: "offer" as const,
+      code: null,
+      text: "fee_rail_extra does not accrue on a banked load until Load-Funding is added.",
+      operations: [{ op: "update_fee", args: { fee_id: "fee_rail_extra" } }],
+    };
+    const offered = findings.unbank();
+    offered.body.companion_fixes = [OFFER] as unknown as typeof offered.body.companion_fixes;
+    const service = smallService({
+      extra: (c) => {
+        if (c.method !== "POST" || !c.path.endsWith("/preview")) return undefined;
+        return refuse ? refusal : offered;
+      },
+    });
+    const hook = renderHook(() => useEditorSession());
+    await waitFor(() => expect(hook.result.current.session?.session_id).toBe(service.sessionId));
+    await run(() => hook.result.current.preview(UNBANK));
+    refuse = true;
+    const next = await run(() =>
+      hook.result.current.acceptCompanionFix(OFFER as unknown as typeof FIX),
+    );
+
+    expect(next).toBeNull();
+    const open = hook.result.current.currentPreview;
+    if (open?.kind !== "proposed") throw new Error("the open preview was replaced");
+    expect(open.error).toBe(
+      `The optional change was not added to the batch: ${refusal.body.message}`,
+    );
+    expect(open.error).not.toContain("null");
   });
 });

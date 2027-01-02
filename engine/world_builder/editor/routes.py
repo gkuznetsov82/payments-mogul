@@ -18,9 +18,20 @@ Terms (spec 97):
 - a *money-moving* message is `Spend` / `Return` on a `single_message`
   channel and `Spend-Clearing` / `Return-Clearing` on a `dual_message` one;
 - the *purchase ids* of an issuer profile are the triggers of its postings
-  from `customer_funds` to `settlement_funds`, its *refund ids* those of the
-  reverse postings; roots, channel message ids, fee ids and settlement demand
-  ids of any profile are left out.
+  that debit `customer_funds`, its *refund ids* those of its postings that
+  credit it; the other ledger of the posting may be any ledger (ADR-0012
+  decision 32). Roots, channel message ids, fee ids and settlement demand
+  ids of any profile are left out. An id the profile forwards is a purchase
+  id or a refund id when the id it is forwarded as is one: the run time
+  hands a product the ids it forwards a message as, beside the id the
+  message arrived under, as triggers of its stages
+  (`PipelineExecutor._commit_path`).
+
+A fee or a settlement demand on a route may read a role through
+`ctx.instrument.<role>`, as a destination leg may (decision 35). The walk
+records both: `Walk.instrument_roles` for the legs, `Walk.contract_roles`
+for the contracts, and `Walk.unbound_instrument_roles` for those of either
+kind the instrument does not bind.
 
 `World` is the index the kits read candidates from, and the pickers of the
 kits' ids what they offer (`posting_direction`, `money_moving_deliveries`,
@@ -53,14 +64,17 @@ Delivery = tuple[Optional[str], str, Optional[str], str]
 PURCHASE, REFUND = "purchase", "refund"
 DIRECTIONS = (PURCHASE, REFUND)
 
-# Spec 40 §Money storage: the issuer's product-wide settlement ledger.
-SETTLEMENT_FUNDS_LEDGER_REF = "settlement_funds"
-
 _SPEND_ROOT, _RETURN_ROOT = POP_ROOT_INTENT_IDS
 _CHANNEL_CLASS = SINK_PRODUCT_CLASSES[1]
 _DUAL_MESSAGE = "dual_message"
 _RUNTIME_SCHEMA = "v3_runtime"
 _ROLE_NAME = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
+# Spec 40 §transaction_intents: the loader default of a destination leg.
+_SYNCHRONOUS = "synchronous"
+# The fields of a fee and of a settlement demand that name a party by a role
+# or a context reference (spec 40 §fee_sequences, §settlement_demand_sequences).
+_FEE_ROLE_FIELDS = ("beneficiary_role", "beneficiary_product_role", "payer_role")
+_DEMAND_ROLE_FIELDS = ("creditor_role", "debtor_role")
 
 CONSEQUENCES = {
     PURCHASE: "the purchase does not lower the balance",
@@ -154,8 +168,13 @@ class Walk:
     arrivals: dict[Key, list[str]] = field(default_factory=dict)
     #: The roles read through `ctx.instrument.<role>` on a destination leg.
     instrument_roles: list[str] = field(default_factory=list)
-    #: Of those, the roles the instrument does not bind.
+    #: The roles a fee or a settlement demand the message triggers on its
+    #: way reads through `ctx.instrument.<role>` (ADR-0012 decision 35).
+    contract_roles: list[str] = field(default_factory=list)
+    #: Of the roles of both lists, those the instrument does not bind.
     unbound_instrument_roles: list[str] = field(default_factory=list)
+    #: For every role of both lists: what reads it, in words.
+    role_readers: dict[str, list[str]] = field(default_factory=dict)
     #: Every leg taken: (vendor, product, incoming id, destination role,
     #: outgoing id, target vendor, target product). The path of the route.
     legs: list[tuple[Any, ...]] = field(default_factory=list)
@@ -277,24 +296,28 @@ class World:
         return self._contract_ids
 
     def posting_direction(self, rule: Any) -> Optional[str]:
-        """`PURCHASE` when a posting rule is one of an issuer profile's
-        purchase postings (`customer_funds` to `settlement_funds`), `REFUND`
-        when it is the reverse, else None. A rule triggered by a root, a
-        channel message id, a fee or a settlement demand of any profile is
-        neither."""
+        """`PURCHASE` when a posting rule debits `customer_funds` (that ledger
+        is its source), `REFUND` when it credits it (its destination), else
+        None. The other ledger of the rule may be any ledger (ADR-0012
+        decision 32); a rule between `customer_funds` and itself moves
+        nothing and is neither. A rule triggered by a root, a channel message
+        id, a fee or a settlement demand of any profile is neither."""
         rule = _mapping(rule)
         trigger_id = _text(rule.get("trigger_id"))
         if trigger_id is None or trigger_id in RESERVED_INTENT_IDS or trigger_id in self.contract_ids():
             return None
-        ends = (rule.get("source_ledger_ref"), rule.get("destination_ledger_ref"))
-        if ends == (CUSTOMER_FUNDS_LEDGER_REF, SETTLEMENT_FUNDS_LEDGER_REF):
+        source, destination = _text(rule.get("source_ledger_ref")), _text(rule.get("destination_ledger_ref"))
+        if source is None or destination is None or source == destination:
+            return None
+        if source == CUSTOMER_FUNDS_LEDGER_REF:
             return PURCHASE
-        if ends == (SETTLEMENT_FUNDS_LEDGER_REF, CUSTOMER_FUNDS_LEDGER_REF):
+        if destination == CUSTOMER_FUNDS_LEDGER_REF:
             return REFUND
         return None
 
-    def posted_ids(self, profile: Any) -> dict[str, list[str]]:
-        """The purchase ids and the refund ids of an issuer profile."""
+    def posting_triggers(self, profile: Any) -> dict[str, list[str]]:
+        """The triggers of the purchase postings and of the refund postings
+        of an issuer profile: the ids a posting of that direction runs on."""
         found: dict[str, list[str]] = {PURCHASE: [], REFUND: []}
         for rule in _dicts(_mapping(profile).get("posting_rules")):
             direction = self.posting_direction(rule)
@@ -302,9 +325,54 @@ class World:
                 found[direction].append(rule["trigger_id"])
         return found
 
+    def forwarded_as(self, profile: Any, instrument: Optional[Key] = None) -> dict[str, dict[str, list[str]]]:
+        """For each direction: incoming id -> the purchase (or refund) ids the
+        profile forwards it as.
+
+        The run time hands a product the id of each synchronous leg it
+        forwards, beside the incoming id, as a trigger of its stages; a leg to
+        a local sink forwards nothing and an asynchronous leg is resolved
+        later, as another arrival (`PipelineExecutor._commit_path`). So a
+        posting triggered by an id the profile forwards a message as runs
+        when the message arrives. Roots and channel message ids are left out.
+        With `instrument`, a leg whose role that product binds to the local
+        sink is left out; without it no binding is known and the leg counts."""
+        triggers = self.posting_triggers(profile)
+        found: dict[str, dict[str, list[str]]] = {PURCHASE: {}, REFUND: {}}
+        for intent in _dicts(_mapping(profile).get("transaction_intents")):
+            incoming = _text(intent.get("intent_id"))
+            if incoming is None or incoming in RESERVED_INTENT_IDS:
+                continue
+            for leg in _dicts(intent.get("destinations")):
+                outgoing = _text(leg.get("outgoing_intent_id"))
+                if outgoing is None or leg.get("routing_completion_mode") not in (None, _SYNCHRONOUS):
+                    continue
+                if instrument is not None:
+                    resolved, target, _role = self.resolve(
+                        instrument, leg.get("destination_role"), instrument=instrument,
+                        origin=None, upstream=None)
+                    if resolved and target is None:
+                        continue  # the local sink
+                for direction in DIRECTIONS:
+                    if outgoing in triggers[direction]:
+                        ids = found[direction].setdefault(incoming, [])
+                        if outgoing not in ids:
+                            ids.append(outgoing)
+        return found
+
+    def posted_ids(self, profile: Any, instrument: Optional[Key] = None) -> dict[str, list[str]]:
+        """The purchase ids and the refund ids of an issuer profile (spec 97
+        §Fitting kits to existing routes): the triggers of its postings of
+        each direction, then the ids it forwards as one of them."""
+        found = self.posting_triggers(profile)
+        for direction, forwarded in self.forwarded_as(profile, instrument).items():
+            found[direction].extend(i for i in forwarded if i not in found[direction])
+        return found
+
     def posted_by(self, instrument: Key) -> dict[str, list[str]]:
-        """The ids the profile an instrument binds posts on."""
-        return self.posted_ids(self.profile_of(instrument))
+        """The purchase ids and the refund ids of the profile an instrument
+        binds, as that instrument runs it."""
+        return self.posted_ids(self.profile_of(instrument), instrument if instrument in self.products else None)
 
     # -- resolution ------------------------------------------------------------
 
@@ -376,19 +444,21 @@ class World:
             return
         intent = next((i for i in _dicts(profile.get("transaction_intents"))
                        if i.get("intent_id") == incoming), None)
-        if intent is None:
-            return
-        for leg in _dicts(intent.get("destinations")):
+        legs = _dicts(intent.get("destinations")) if intent is not None else []
+        # The loader's pool (`_RouteWalker._visit`): the incoming id and every
+        # id the product forwards it as trigger the product's rules.
+        pool = {incoming, *(o for o in (_text(leg.get("outgoing_intent_id")) for leg in legs) if o)}
+        self._read_contracts(found, key, profile, pool, instrument, origin, set(), budget)
+        for leg in legs:
             outgoing = _text(leg.get("outgoing_intent_id"))
             role = leg.get("destination_role")
             resolved, target, instrument_role = self.resolve(
                 key, role, instrument=instrument, origin=origin, upstream=upstream)
             if instrument_role is not None:
-                if instrument_role not in found.instrument_roles:
-                    found.instrument_roles.append(instrument_role)
-                if (instrument_role not in entity_roles_of(self.products.get(instrument))
-                        and instrument_role not in found.unbound_instrument_roles):
-                    found.unbound_instrument_roles.append(instrument_role)
+                self._note_role(
+                    found, found.instrument_roles, instrument_role, instrument,
+                    f"the profile of product '{key[1]}' forwards '{incoming}' to "
+                    f"{CTX_INSTRUMENT}.{instrument_role}")
             found.legs.append((*key, incoming, role if isinstance(role, str) else None, outgoing,
                                *(target or (None, None))))
             if not resolved or outgoing is None:
@@ -397,6 +467,80 @@ class World:
             if target is None:
                 continue  # local sink: nothing is forwarded
             self._visit(found, target, outgoing, instrument, origin, key, path, budget)
+
+    def _note_role(self, found: Walk, into: list[str], role: str, instrument: Optional[Key],
+                   reader: str) -> None:
+        """Record a role read through `ctx.instrument.<role>`, what reads it,
+        and whether the instrument binds it."""
+        if role not in into:
+            into.append(role)
+        readers = found.role_readers.setdefault(role, [])
+        if reader not in readers:
+            readers.append(reader)
+        if (role not in entity_roles_of(self.products.get(instrument))
+                and role not in found.unbound_instrument_roles):
+            found.unbound_instrument_roles.append(role)
+
+    def triggered_contracts(self, profile: Any, pool: Iterable[str]) -> tuple[
+            list[tuple[str, str, dict[str, Any]]], list[str]]:
+        """The fees and settlement demands of a profile that `pool` triggers,
+        as the loader's static walk chains them (`_RouteWalker._check_rules`):
+        a fee on an id of the pool or on a fee already triggered, a demand on
+        either or on a demand already triggered. Returns the contracts as
+        `(kind, id, mapping)` and the ids of the demands among them."""
+        triggers = {i for i in pool if isinstance(i, str)}
+        found: list[tuple[str, str, dict[str, Any]]] = []
+        demand_ids: list[str] = []
+        for kind, sequences, rows, id_key in (
+                ("fee", "fee_sequences", "fees", "fee_id"),
+                ("settlement demand", "settlement_demand_sequences", "settlement_demands",
+                 "settlement_demand_id")):
+            for sequence in _dicts(_mapping(profile).get(sequences)):
+                for contract in _dicts(sequence.get(rows)):
+                    contract_id = _text(contract.get(id_key))
+                    ids = contract.get("trigger_ids")
+                    ids = [i for i in ids if isinstance(i, str)] if isinstance(ids, list) else []
+                    if contract_id is None or not triggers & set(ids):
+                        continue
+                    triggers.add(contract_id)
+                    found.append((kind, contract_id, contract))
+                    if kind != "fee":
+                        demand_ids.append(contract_id)
+        return found, demand_ids
+
+    def _read_contracts(self, found: Walk, key: Key, profile: dict[str, Any], pool: Iterable[str],
+                        instrument: Optional[Key], origin: Optional[Key],
+                        seen: set[tuple[Key, str]], budget: list[int]) -> None:
+        """Record the roles the fees and settlement demands `pool` triggers
+        at `key` read through `ctx.instrument.<role>`, and follow each
+        demand among them to the rules it triggers when it is paid, at the
+        products the loader's walk runs them at (`_follow_demands`: the
+        instrument, the origin, the product that issued the demand and the
+        products the instrument binds)."""
+        contracts, demand_ids = self.triggered_contracts(profile, pool)
+        for kind, contract_id, contract in contracts:
+            for field_name in (_FEE_ROLE_FIELDS if kind == "fee" else _DEMAND_ROLE_FIELDS):
+                role = instrument_role_name(contract.get(field_name))
+                if role is not None:
+                    self._note_role(
+                        found, found.contract_roles, role, instrument,
+                        f"{kind} '{contract_id}' of the profile of product '{key[1]}' names "
+                        f"{CTX_INSTRUMENT}.{role} as its {field_name}")
+        for demand_id in demand_ids:
+            later: list[Key] = [k for k in (instrument, origin, key) if k in self.products]
+            for selector in entity_roles_of(self.products.get(instrument)).values():
+                target = self.selector_target(selector)[1]
+                if target is not None:
+                    later.append(target)
+            for product in dict.fromkeys(later):
+                budget[0] -= 1
+                if (product, demand_id) in seen or budget[0] < 0:
+                    continue
+                seen.add((product, demand_id))
+                follow_up = self.profile_of(product)
+                if follow_up is not None:
+                    self._read_contracts(found, product, follow_up, {demand_id}, instrument, origin,
+                                         seen, budget)
 
     def route(self, channel: Key, instrument: Key, message: Message) -> Route:
         return Route(channel, instrument, message,
@@ -476,7 +620,13 @@ def _mismatches(world: World) -> dict[tuple[Key, Key, str], _Mismatch]:
         if profile_id is None or profile_id not in world.profiles:
             continue
         direction = route.message.direction
-        posted = world.posted_by(route.instrument)[direction]
+        # The ids a posting of that direction runs on, and the ids the
+        # instrument's profile forwards as one of them: a message that
+        # arrives under either moves the balance (ADR-0012 decision 32).
+        profile = world.profiles[profile_id]
+        triggers = world.posting_triggers(profile)[direction]
+        forwarded = world.forwarded_as(profile, route.instrument)[direction]
+        posted = triggers + [i for i in forwarded if i not in triggers]
         if set(walk.arriving_ids) & set(posted):
             continue
         arriving = list(walk.arriving_ids)
@@ -484,7 +634,9 @@ def _mismatches(world: World) -> dict[tuple[Key, Key, str], _Mismatch]:
         text = (
             f"{route.message.message_id} from channel '{route.channel[1]}' reaches instrument "
             f"'{route.instrument[1]}' as {_quoted(arriving)}, and profile '{profile_id}' posts a "
-            f"{what} " + (f"on {_quoted(posted)}" if posted else "on no intent id")
+            f"{what} " + (f"on {_quoted(triggers)}" if triggers else "on no intent id")
+            + (f" (also when it receives {_quoted(list(forwarded))}, which it forwards as one of them)"
+               if forwarded else "")
             + f": {CONSEQUENCES[direction]}.")
         entry = {
             "channel": _party(route.channel),
@@ -520,8 +672,11 @@ def route_mismatches(before: Optional[dict[str, Any]], after: dict[str, Any]) ->
     """The route mismatches a batch leaves (spec 97 §Mismatch report).
 
     A mismatch is a route on which a money-moving message reaches an
-    instrument and none of the ids it arrives under is among the ids that
-    instrument's profile posts on for the same direction. The list holds the
+    instrument and none of the ids it arrives under, and none of the ids the
+    instrument's profile forwards it as, is among the ids that profile posts
+    on for the same direction: the triggers of its postings that debit
+    `customer_funds` for a purchase and credit it for a refund, whatever the
+    other ledger (ADR-0012 decision 32). The list holds the
     mismatches the batch introduced and those on a route whose channel,
     instrument or path the batch created or changed. A mismatch that was in
     `before` is left out only when its entry and its path are the same and the

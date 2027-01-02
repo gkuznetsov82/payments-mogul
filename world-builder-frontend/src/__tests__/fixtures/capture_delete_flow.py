@@ -81,7 +81,7 @@ close(sid)
 out = {
     "_note": (
         "Captured from engine.world_builder.service (python -m uvicorn "
-        "engine.world_builder.service:app) on 2026-12-30 by the guided-delete tests. Each "
+        "engine.world_builder.service:app) on 2027-01-02 by the guided-delete tests. Each "
         "entry is {status, body} exactly as the service answered; `catalog` keeps a subset "
         "of the operations. The world is configs/prototype_v0.yaml with two more products on "
         "the issuer, a Pop link to one of them, a calendar, a region and the issuer in that "

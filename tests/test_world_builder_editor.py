@@ -847,6 +847,25 @@ def test_c02_every_operation_previews_or_is_refused_on_the_default_world(
             assert name in [entry["op"] for entry in expanded]
         assert body["document"]["parsed"] != opened["document"]["parsed"], f"{name} changed nothing"
         assert body["diff"], f"{name}: a preview names the fields the batch changes"
+        # The recorded shapes (handoff 105 item 9, ADR-0012 decisions 34 and 38):
+        # every note says which operation wrote it, every companion entry
+        # says its kind, and the list of withheld fixes is always there.
+        for note in body["notes"]:
+            for key in ("kind", "message", "operation"):
+                assert isinstance(note[key], str) and note[key].strip(), (name, note)
+            assert registry.get_spec(note["operation"]) is not None, (name, note)
+            # The kit the operation ran in: this kit, or a kit this kit applies.
+            assert "from_kit" in note, (name, note)
+            assert note["from_kit"] is None or registry.get_spec(note["from_kit"]).kit, (name, note)
+            if not any(registry.get_spec(entry["op"]).kit for entry in batch):
+                assert note["from_kit"] is None, (name, note)
+                assert note["operation"] in [entry["op"] for entry in batch], (name, note)
+        for entry in body["companion_fixes"]:
+            assert set(entry) == {"fix_id", "kind", "code", "text", "operations"}, (name, entry)
+            assert entry["kind"] in ("fix", "offer"), (name, entry)
+        assert isinstance(body["withheld_fixes"], list)
+        for entry in body["withheld_fixes"]:
+            assert set(entry) == {"code", "reason", "text"}, (name, entry)
         codes = error_codes(body["validation"])
         assert body["valid"] is (not codes)
         if outcome == "valid":

@@ -9,8 +9,9 @@ import type { AnalyzeEdge, AnalyzeNode } from "./types";
 // deterministic synchronous fallback used for tests and as a bootstrap before
 // the async ELK pass completes.
 
-const NODE_WIDTH = 220;
-const NODE_HEIGHT = 56;
+/** The box the layout reserves for a node (lib/camera.ts reads the same box). */
+export const NODE_WIDTH = 220;
+export const NODE_HEIGHT = 56;
 
 /** ELK singleton. `elkjs/lib/elk.bundled.js` ships the kernel inline but
  *  still uses a Web Worker by default. We dynamic-import it so unit tests

@@ -1,10 +1,10 @@
 {
- "_note": "Captured from engine.world_builder.service (python -m uvicorn engine.world_builder.service:app) on 2026-12-30 by the guided-delete tests. Each entry is {status, body} exactly as the service answered; `catalog` keeps a subset of the operations. The world is configs/prototype_v0.yaml with two more products on the issuer, a Pop link to one of them, a calendar, a region and the issuer in that region. The merchants vendor keeps its one product, the channel the Pop links to. The `batch_*` and `channel_batch_*` entries are previews of two operations: the paths of their refusals hold for the batch. `vendor_refused` is the delete of the issuer, whose two products the Pop links to. Regenerate with capture_delete_flow.py rather than edit by hand.",
+ "_note": "Captured from engine.world_builder.service (python -m uvicorn engine.world_builder.service:app) on 2027-01-02 by the guided-delete tests. Each entry is {status, body} exactly as the service answered; `catalog` keeps a subset of the operations. The world is configs/prototype_v0.yaml with two more products on the issuer, a Pop link to one of them, a calendar, a region and the issuer in that region. The merchants vendor keeps its one product, the channel the Pop links to. The `batch_*` and `channel_batch_*` entries are previews of two operations: the paths of their refusals hold for the batch. `vendor_refused` is the delete of the issuer, whose two products the Pop links to. Regenerate with capture_delete_flow.py rather than edit by hand.",
  "catalog": {
   "status": 200,
   "body": {
    "ok": true,
-   "session_id": "sess_4c2c182f4e47",
+   "session_id": "sess_63d5955462c7",
    "operations": [
     {
      "name": "delete_calendar",
@@ -751,6 +751,9 @@
            "type": "string",
            "x-ref": {
             "kind": "role",
+            "where": {
+             "resolves_to_class": "CustodianProduct"
+            },
             "keys_of": "entity_roles",
             "product": "product_id"
            },
@@ -779,6 +782,9 @@
           "type": "string",
           "x-ref": {
            "kind": "role",
+           "where": {
+            "resolves_to_class": "CustodianProduct"
+           },
            "keys_of": "entity_roles",
            "product": "product_id"
           },
@@ -810,6 +816,9 @@
           "type": "string",
           "x-ref": {
            "kind": "role",
+           "where": {
+            "resolves_to_class": "CustodianProduct"
+           },
            "keys_of": "entity_roles",
            "product": "product_id"
           },
@@ -1493,6 +1502,9 @@
              "type": "string",
              "x-ref": {
               "kind": "role",
+              "where": {
+               "resolves_to_class": "CustodianProduct"
+              },
               "keys_of": "entity_roles",
               "product": "product_id"
              },
@@ -1521,6 +1533,9 @@
             "type": "string",
             "x-ref": {
              "kind": "role",
+             "where": {
+              "resolves_to_class": "CustodianProduct"
+             },
              "keys_of": "entity_roles",
              "product": "product_id"
             },
@@ -1552,6 +1567,9 @@
             "type": "string",
             "x-ref": {
              "kind": "role",
+             "where": {
+              "resolves_to_class": "CustodianProduct"
+             },
              "keys_of": "entity_roles",
              "product": "product_id"
             },
@@ -3084,7 +3102,8 @@
        "instrument": false,
        "balance_container_ref": null,
        "roles": [],
-       "default_product_role": null
+       "default_product_role": null,
+       "declares_load": false
       },
       {
        "id": "prod_gift_alpha",
@@ -3095,7 +3114,8 @@
        "instrument": false,
        "balance_container_ref": null,
        "roles": [],
-       "default_product_role": null
+       "default_product_role": null,
+       "declares_load": false
       },
       {
        "id": "prod_travel_alpha",
@@ -3106,7 +3126,8 @@
        "instrument": false,
        "balance_container_ref": null,
        "roles": [],
-       "default_product_role": null
+       "default_product_role": null,
+       "declares_load": false
       },
       {
        "id": "prod_card_acceptance",
@@ -3117,7 +3138,8 @@
        "instrument": false,
        "balance_container_ref": null,
        "roles": [],
-       "default_product_role": null
+       "default_product_role": null,
+       "declares_load": false
       }
      ],
      "pop": [
@@ -3234,7 +3256,7 @@
   "status": 200,
   "body": {
    "ok": true,
-   "session_id": "sess_4c2c182f4e47",
+   "session_id": "sess_63d5955462c7",
    "label": "delete-flow.yaml",
    "origin": "ui",
    "source": {
@@ -3414,70 +3436,70 @@
       "message": "Vendor 'vendor_alpha' product 'prod_prepaid_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_prepaid_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_gift_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_gift_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_travel_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_travel_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_prepaid_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_gift_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_SPEND_ROUTE_MISSES_INSTRUMENT",
       "message": "Pop 'pop_main': the Spend route from channel (vendor_merchants_row, prod_card_acceptance) does not reach instrument (vendor_alpha, prod_prepaid_alpha); every Spend on that route is rejected at run time (INSTRUMENT_NOT_ON_ROUTE)",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_SPEND_ROUTE_MISSES_INSTRUMENT",
       "message": "Pop 'pop_main': the Spend route from channel (vendor_merchants_row, prod_card_acceptance) does not reach instrument (vendor_alpha, prod_gift_alpha); every Spend on that route is rejected at run time (INSTRUMENT_NOT_ON_ROUTE)",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      }
     ],
     "schema_version": "v0",
@@ -3503,70 +3525,70 @@
       "message": "Vendor 'vendor_alpha' product 'prod_prepaid_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_prepaid_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_gift_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_gift_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_travel_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_travel_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_prepaid_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_gift_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_SPEND_ROUTE_MISSES_INSTRUMENT",
       "message": "Pop 'pop_main': the Spend route from channel (vendor_merchants_row, prod_card_acceptance) does not reach instrument (vendor_alpha, prod_prepaid_alpha); every Spend on that route is rejected at run time (INSTRUMENT_NOT_ON_ROUTE)",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_SPEND_ROUTE_MISSES_INSTRUMENT",
       "message": "Pop 'pop_main': the Spend route from channel (vendor_merchants_row, prod_card_acceptance) does not reach instrument (vendor_alpha, prod_gift_alpha); every Spend on that route is rejected at run time (INSTRUMENT_NOT_ON_ROUTE)",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      }
     ],
     "graph": {
@@ -3752,7 +3774,7 @@
    "ok": false,
    "reason": "operation_refused",
    "message": "delete_product: product 'vendor_alpha/prod_gift_alpha' is still referenced in 1 place(s): world.pops[pop_main].product_links[vendor_alpha/prod_gift_alpha]. Choose on_reference: rebind (with rebind_map), remove_dependents or cascade.",
-   "session_id": "sess_4c2c182f4e47",
+   "session_id": "sess_63d5955462c7",
    "refusal": {
     "reason": "references_remain",
     "message": "delete_product: product 'vendor_alpha/prod_gift_alpha' is still referenced in 1 place(s): world.pops[pop_main].product_links[vendor_alpha/prod_gift_alpha]. Choose on_reference: rebind (with rebind_map), remove_dependents or cascade.",
@@ -3800,7 +3822,7 @@
    "ok": false,
    "reason": "operation_refused",
    "message": "delete_product: cannot rebind world.pops[pop_main].product_links[vendor_alpha/prod_gift_alpha] to {'product_id': 'prod_missing'}: product 'prod_missing' is not in the document",
-   "session_id": "sess_4c2c182f4e47",
+   "session_id": "sess_63d5955462c7",
    "refusal": {
     "reason": "rebind_target_invalid",
     "message": "delete_product: cannot rebind world.pops[pop_main].product_links[vendor_alpha/prod_gift_alpha] to {'product_id': 'prod_missing'}: product 'prod_missing' is not in the document",
@@ -3839,7 +3861,7 @@
    "ok": false,
    "reason": "operation_refused",
    "message": "delete_product: cannot rebind world.pops[pop_main].product_links[vendor_alpha/prod_gift_alpha] to {'vendor_id': 'vendor_alpha', 'product_id': 'prod_prepaid_alpha'}: Pop 'pop_main' already links to 'vendor_alpha/prod_prepaid_alpha'",
-   "session_id": "sess_4c2c182f4e47",
+   "session_id": "sess_63d5955462c7",
    "refusal": {
     "reason": "rebind_target_invalid",
     "message": "delete_product: cannot rebind world.pops[pop_main].product_links[vendor_alpha/prod_gift_alpha] to {'vendor_id': 'vendor_alpha', 'product_id': 'prod_prepaid_alpha'}: Pop 'pop_main' already links to 'vendor_alpha/prod_prepaid_alpha'",
@@ -3878,8 +3900,8 @@
   "status": 200,
   "body": {
    "ok": true,
-   "session_id": "sess_4c2c182f4e47",
-   "preview_id": "prev_d7dfc74f9e6b",
+   "session_id": "sess_63d5955462c7",
+   "preview_id": "prev_f3d90d3c91bd",
    "base_revision": 0,
    "origin": "ui",
    "operations": [
@@ -3936,6 +3958,7 @@
    ],
    "route_mismatches": [],
    "companion_fixes": [],
+   "withheld_fixes": [],
    "document": {
     "yaml_text": "config_version: v0\nscenario:\n  id: prototype_vendor_pop_v1\n  seed: 424242\n  market_id: market_local_v0\nsimulation:\n  tick_wall_clock_base_ms: 10000\n  debug_history_max_ticks: 30\n  debug_history_default_ticks: 7\n  intake_window_ms: 9500\n  agent_method_order:\n  - Onboard\n  - Transact\n  agent_iteration_policy: stable_sorted_ids\n  count_rounding_mode: half_up\n  amount_scale_dp: 2\n  amount_rounding_mode: half_up\nworld:\n  vendor_agents:\n  - vendor_id: vendor_alpha\n    vendor_label: Vendor Alpha\n    operational: true\n    products:\n    - product_id: prod_prepaid_alpha\n      product_label: Alpha Prepaid Card\n      product_class: RetailPayment-Card-Prepaid\n      onboarding_friction:\n        min: 0.05\n        max: 0.1\n      transaction_friction:\n        min: 0.02\n        max: 0.08\n    - product_id: prod_travel_alpha\n      product_label: Alpha Travel Card\n      product_class: RetailPayment-Card-Prepaid\n    region_id: region_home\n  - vendor_id: vendor_merchants_row\n    vendor_label: Card-Accepting Merchants (RoTW)\n    operational: true\n    products:\n    - product_id: prod_card_acceptance\n      product_label: Card Acceptance\n      product_class: SinkChannelProduct\n      accepted_instrument_classes:\n      - RetailPayment-Card-Prepaid\n      message_pattern: single_message\n      served_needs:\n      - geography: domestic\n        category: grocery\n        presence: in_person\n      coding_table:\n        grocery:\n          mcc: '5411'\n          threeds_rate: 0.0\n        default:\n          mcc: '5999'\n          threeds_rate: 0.2\n  pops:\n  - pop_id: pop_main\n    pop_label: Main Pop Segment\n    pop_count: 10000\n    daily_onboard: 0.03\n    daily_active: 0.4\n    daily_transact_amount: 22.5\n    spending_needs:\n    - geography: domestic\n      category: grocery\n      presence: in_person\n      share: 1.0\n      avg_ticket: 18.75\n    own_funds:\n      opening_amount: 200.0\n      daily_income: 30.0\n    product_links:\n    - vendor_id: vendor_alpha\n      product_id: prod_prepaid_alpha\n      known: true\n      onboarded_count: 0\n    - vendor_id: vendor_alpha\n      product_id: prod_travel_alpha\n      known: true\n      onboarded_count: 0\n    channel_links:\n    - vendor_id: vendor_merchants_row\n      product_id: prod_card_acceptance\n      known: true\n      spend_share: 1.0\ncontrol_defaults:\n  accepting_onboard: true\n  accepting_transact: true\ncalendars:\n- calendar_id: cal_main\n  weekend_profile: sat_sun\nregions:\n- region_id: region_home\n  calendar_id: cal_main\n",
     "parses": true,
@@ -4096,60 +4119,60 @@
       "message": "Vendor 'vendor_alpha' product 'prod_prepaid_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_prepaid_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_travel_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_travel_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_prepaid_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_travel_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_SPEND_ROUTE_MISSES_INSTRUMENT",
       "message": "Pop 'pop_main': the Spend route from channel (vendor_merchants_row, prod_card_acceptance) does not reach instrument (vendor_alpha, prod_prepaid_alpha); every Spend on that route is rejected at run time (INSTRUMENT_NOT_ON_ROUTE)",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_SPEND_ROUTE_MISSES_INSTRUMENT",
       "message": "Pop 'pop_main': the Spend route from channel (vendor_merchants_row, prod_card_acceptance) does not reach instrument (vendor_alpha, prod_travel_alpha); every Spend on that route is rejected at run time (INSTRUMENT_NOT_ON_ROUTE)",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      }
     ],
     "schema_version": "v0",
@@ -4175,60 +4198,60 @@
       "message": "Vendor 'vendor_alpha' product 'prod_prepaid_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_prepaid_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_travel_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_travel_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_prepaid_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_travel_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_SPEND_ROUTE_MISSES_INSTRUMENT",
       "message": "Pop 'pop_main': the Spend route from channel (vendor_merchants_row, prod_card_acceptance) does not reach instrument (vendor_alpha, prod_prepaid_alpha); every Spend on that route is rejected at run time (INSTRUMENT_NOT_ON_ROUTE)",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_SPEND_ROUTE_MISSES_INSTRUMENT",
       "message": "Pop 'pop_main': the Spend route from channel (vendor_merchants_row, prod_card_acceptance) does not reach instrument (vendor_alpha, prod_travel_alpha); every Spend on that route is rejected at run time (INSTRUMENT_NOT_ON_ROUTE)",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      }
     ],
     "graph": {
@@ -4440,8 +4463,8 @@
   "status": 200,
   "body": {
    "ok": true,
-   "session_id": "sess_4c2c182f4e47",
-   "preview_id": "prev_cb8911c31c4a",
+   "session_id": "sess_63d5955462c7",
+   "preview_id": "prev_208f590934b8",
    "base_revision": 0,
    "origin": "ui",
    "operations": [
@@ -4486,6 +4509,7 @@
    "rebound": [],
    "route_mismatches": [],
    "companion_fixes": [],
+   "withheld_fixes": [],
    "document": {
     "yaml_text": "config_version: v0\nscenario:\n  id: prototype_vendor_pop_v1\n  seed: 424242\n  market_id: market_local_v0\nsimulation:\n  tick_wall_clock_base_ms: 10000\n  debug_history_max_ticks: 30\n  debug_history_default_ticks: 7\n  intake_window_ms: 9500\n  agent_method_order:\n  - Onboard\n  - Transact\n  agent_iteration_policy: stable_sorted_ids\n  count_rounding_mode: half_up\n  amount_scale_dp: 2\n  amount_rounding_mode: half_up\nworld:\n  vendor_agents:\n  - vendor_id: vendor_alpha\n    vendor_label: Vendor Alpha\n    operational: true\n    products:\n    - product_id: prod_prepaid_alpha\n      product_label: Alpha Prepaid Card\n      product_class: RetailPayment-Card-Prepaid\n      onboarding_friction:\n        min: 0.05\n        max: 0.1\n      transaction_friction:\n        min: 0.02\n        max: 0.08\n    - product_id: prod_travel_alpha\n      product_label: Alpha Travel Card\n      product_class: RetailPayment-Card-Prepaid\n    region_id: region_home\n  - vendor_id: vendor_merchants_row\n    vendor_label: Card-Accepting Merchants (RoTW)\n    operational: true\n    products:\n    - product_id: prod_card_acceptance\n      product_label: Card Acceptance\n      product_class: SinkChannelProduct\n      accepted_instrument_classes:\n      - RetailPayment-Card-Prepaid\n      message_pattern: single_message\n      served_needs:\n      - geography: domestic\n        category: grocery\n        presence: in_person\n      coding_table:\n        grocery:\n          mcc: '5411'\n          threeds_rate: 0.0\n        default:\n          mcc: '5999'\n          threeds_rate: 0.2\n  pops:\n  - pop_id: pop_main\n    pop_label: Main Pop Segment\n    pop_count: 10000\n    daily_onboard: 0.03\n    daily_active: 0.4\n    daily_transact_amount: 22.5\n    spending_needs:\n    - geography: domestic\n      category: grocery\n      presence: in_person\n      share: 1.0\n      avg_ticket: 18.75\n    own_funds:\n      opening_amount: 200.0\n      daily_income: 30.0\n    product_links:\n    - vendor_id: vendor_alpha\n      product_id: prod_prepaid_alpha\n      known: true\n      onboarded_count: 0\n    channel_links:\n    - vendor_id: vendor_merchants_row\n      product_id: prod_card_acceptance\n      known: true\n      spend_share: 1.0\ncontrol_defaults:\n  accepting_onboard: true\n  accepting_transact: true\ncalendars:\n- calendar_id: cal_main\n  weekend_profile: sat_sun\nregions:\n- region_id: region_home\n  calendar_id: cal_main\n",
     "parses": true,
@@ -4640,40 +4664,40 @@
       "message": "Vendor 'vendor_alpha' product 'prod_prepaid_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_prepaid_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_travel_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_travel_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_prepaid_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_SPEND_ROUTE_MISSES_INSTRUMENT",
       "message": "Pop 'pop_main': the Spend route from channel (vendor_merchants_row, prod_card_acceptance) does not reach instrument (vendor_alpha, prod_prepaid_alpha); every Spend on that route is rejected at run time (INSTRUMENT_NOT_ON_ROUTE)",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      }
     ],
     "schema_version": "v0",
@@ -4699,40 +4723,40 @@
       "message": "Vendor 'vendor_alpha' product 'prod_prepaid_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_prepaid_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_travel_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_travel_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_prepaid_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_SPEND_ROUTE_MISSES_INSTRUMENT",
       "message": "Pop 'pop_main': the Spend route from channel (vendor_merchants_row, prod_card_acceptance) does not reach instrument (vendor_alpha, prod_prepaid_alpha); every Spend on that route is rejected at run time (INSTRUMENT_NOT_ON_ROUTE)",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      }
     ],
     "graph": {
@@ -4922,7 +4946,7 @@
   "status": 200,
   "body": {
    "ok": true,
-   "session_id": "sess_4c2c182f4e47",
+   "session_id": "sess_63d5955462c7",
    "label": "delete-flow.yaml",
    "origin": "ui",
    "source": {
@@ -5091,40 +5115,40 @@
       "message": "Vendor 'vendor_alpha' product 'prod_prepaid_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_prepaid_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_travel_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_travel_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_prepaid_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_SPEND_ROUTE_MISSES_INSTRUMENT",
       "message": "Pop 'pop_main': the Spend route from channel (vendor_merchants_row, prod_card_acceptance) does not reach instrument (vendor_alpha, prod_prepaid_alpha); every Spend on that route is rejected at run time (INSTRUMENT_NOT_ON_ROUTE)",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      }
     ],
     "schema_version": "v0",
@@ -5150,40 +5174,40 @@
       "message": "Vendor 'vendor_alpha' product 'prod_prepaid_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_prepaid_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_travel_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_travel_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_prepaid_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_SPEND_ROUTE_MISSES_INSTRUMENT",
       "message": "Pop 'pop_main': the Spend route from channel (vendor_merchants_row, prod_card_acceptance) does not reach instrument (vendor_alpha, prod_prepaid_alpha); every Spend on that route is rejected at run time (INSTRUMENT_NOT_ON_ROUTE)",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      }
     ],
     "graph": {
@@ -5334,7 +5358,7 @@
    },
    "pending_previews": [
     {
-     "preview_id": "prev_d7dfc74f9e6b",
+     "preview_id": "prev_f3d90d3c91bd",
      "origin": "ui",
      "base_revision": 0,
      "operations": [
@@ -5346,7 +5370,7 @@
    "assistant": {
     "connected": false
    },
-   "applied_preview_id": "prev_cb8911c31c4a",
+   "applied_preview_id": "prev_208f590934b8",
    "applied_operations": [
     {
      "op": "delete_product",
@@ -5363,7 +5387,7 @@
   "status": 200,
   "body": {
    "ok": true,
-   "session_id": "sess_4c2c182f4e47",
+   "session_id": "sess_63d5955462c7",
    "label": "delete-flow.yaml",
    "origin": "ui",
    "source": {
@@ -5543,70 +5567,70 @@
       "message": "Vendor 'vendor_alpha' product 'prod_prepaid_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_prepaid_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_gift_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_gift_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_travel_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_travel_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_prepaid_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_gift_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_SPEND_ROUTE_MISSES_INSTRUMENT",
       "message": "Pop 'pop_main': the Spend route from channel (vendor_merchants_row, prod_card_acceptance) does not reach instrument (vendor_alpha, prod_prepaid_alpha); every Spend on that route is rejected at run time (INSTRUMENT_NOT_ON_ROUTE)",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_SPEND_ROUTE_MISSES_INSTRUMENT",
       "message": "Pop 'pop_main': the Spend route from channel (vendor_merchants_row, prod_card_acceptance) does not reach instrument (vendor_alpha, prod_gift_alpha); every Spend on that route is rejected at run time (INSTRUMENT_NOT_ON_ROUTE)",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      }
     ],
     "schema_version": "v0",
@@ -5632,70 +5656,70 @@
       "message": "Vendor 'vendor_alpha' product 'prod_prepaid_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_prepaid_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_gift_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_gift_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_travel_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_travel_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_prepaid_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_gift_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_SPEND_ROUTE_MISSES_INSTRUMENT",
       "message": "Pop 'pop_main': the Spend route from channel (vendor_merchants_row, prod_card_acceptance) does not reach instrument (vendor_alpha, prod_prepaid_alpha); every Spend on that route is rejected at run time (INSTRUMENT_NOT_ON_ROUTE)",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_SPEND_ROUTE_MISSES_INSTRUMENT",
       "message": "Pop 'pop_main': the Spend route from channel (vendor_merchants_row, prod_card_acceptance) does not reach instrument (vendor_alpha, prod_gift_alpha); every Spend on that route is rejected at run time (INSTRUMENT_NOT_ON_ROUTE)",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      }
     ],
     "graph": {
@@ -5871,7 +5895,7 @@
    },
    "pending_previews": [
     {
-     "preview_id": "prev_d7dfc74f9e6b",
+     "preview_id": "prev_f3d90d3c91bd",
      "origin": "ui",
      "base_revision": 0,
      "operations": [
@@ -5889,7 +5913,7 @@
   "status": 200,
   "body": {
    "ok": true,
-   "session_id": "sess_8945669fd0ce",
+   "session_id": "sess_cd20cdb59527",
    "label": "delete-flow.yaml",
    "origin": "ui",
    "source": {
@@ -6069,70 +6093,70 @@
       "message": "Vendor 'vendor_alpha' product 'prod_prepaid_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_prepaid_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_gift_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_gift_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_travel_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_travel_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_prepaid_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_gift_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_SPEND_ROUTE_MISSES_INSTRUMENT",
       "message": "Pop 'pop_main': the Spend route from channel (vendor_merchants_row, prod_card_acceptance) does not reach instrument (vendor_alpha, prod_prepaid_alpha); every Spend on that route is rejected at run time (INSTRUMENT_NOT_ON_ROUTE)",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_SPEND_ROUTE_MISSES_INSTRUMENT",
       "message": "Pop 'pop_main': the Spend route from channel (vendor_merchants_row, prod_card_acceptance) does not reach instrument (vendor_alpha, prod_gift_alpha); every Spend on that route is rejected at run time (INSTRUMENT_NOT_ON_ROUTE)",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      }
     ],
     "schema_version": "v0",
@@ -6158,70 +6182,70 @@
       "message": "Vendor 'vendor_alpha' product 'prod_prepaid_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_prepaid_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_gift_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_gift_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_travel_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_travel_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_prepaid_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_gift_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_SPEND_ROUTE_MISSES_INSTRUMENT",
       "message": "Pop 'pop_main': the Spend route from channel (vendor_merchants_row, prod_card_acceptance) does not reach instrument (vendor_alpha, prod_prepaid_alpha); every Spend on that route is rejected at run time (INSTRUMENT_NOT_ON_ROUTE)",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_SPEND_ROUTE_MISSES_INSTRUMENT",
       "message": "Pop 'pop_main': the Spend route from channel (vendor_merchants_row, prod_card_acceptance) does not reach instrument (vendor_alpha, prod_gift_alpha); every Spend on that route is rejected at run time (INSTRUMENT_NOT_ON_ROUTE)",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      }
     ],
     "graph": {
@@ -6407,7 +6431,7 @@
    "ok": false,
    "reason": "operation_refused",
    "message": "delete_calendar: calendar 'cal_main' is still referenced in 1 place(s): regions[region_home].calendar_id. Choose on_reference: cascade. rebind cannot be used: a rebind points every reference at another valid target, and the document holds none for regions[region_home].calendar_id. remove_dependents cannot be used: the owner cannot stand without the calendar and there is no dependent row to remove: regions[region_home].calendar_id. cascade also deletes region 'region_home'.",
-   "session_id": "sess_8945669fd0ce",
+   "session_id": "sess_cd20cdb59527",
    "refusal": {
     "reason": "references_remain",
     "message": "delete_calendar: calendar 'cal_main' is still referenced in 1 place(s): regions[region_home].calendar_id. Choose on_reference: cascade. rebind cannot be used: a rebind points every reference at another valid target, and the document holds none for regions[region_home].calendar_id. remove_dependents cannot be used: the owner cannot stand without the calendar and there is no dependent row to remove: regions[region_home].calendar_id. cascade also deletes region 'region_home'.",
@@ -6459,7 +6483,7 @@
    "ok": false,
    "reason": "operation_refused",
    "message": "delete_calendar: on_reference=remove_dependents cannot settle 1 reference(s): the owner cannot stand without the calendar and there is no dependent row to remove: regions[region_home].calendar_id. Choose on_reference: cascade. rebind cannot be used: a rebind points every reference at another valid target, and the document holds none for regions[region_home].calendar_id. remove_dependents cannot be used: the owner cannot stand without the calendar and there is no dependent row to remove: regions[region_home].calendar_id. cascade also deletes region 'region_home'.",
-   "session_id": "sess_8945669fd0ce",
+   "session_id": "sess_cd20cdb59527",
    "refusal": {
     "reason": "references_remain",
     "message": "delete_calendar: on_reference=remove_dependents cannot settle 1 reference(s): the owner cannot stand without the calendar and there is no dependent row to remove: regions[region_home].calendar_id. Choose on_reference: cascade. rebind cannot be used: a rebind points every reference at another valid target, and the document holds none for regions[region_home].calendar_id. remove_dependents cannot be used: the owner cannot stand without the calendar and there is no dependent row to remove: regions[region_home].calendar_id. cascade also deletes region 'region_home'.",
@@ -6509,8 +6533,8 @@
   "status": 200,
   "body": {
    "ok": true,
-   "session_id": "sess_8945669fd0ce",
-   "preview_id": "prev_f5c7d8e426c0",
+   "session_id": "sess_cd20cdb59527",
+   "preview_id": "prev_d420cd0fdcca",
    "base_revision": 0,
    "origin": "ui",
    "operations": [
@@ -6560,6 +6584,7 @@
    "rebound": [],
    "route_mismatches": [],
    "companion_fixes": [],
+   "withheld_fixes": [],
    "document": {
     "yaml_text": "config_version: v0\nscenario:\n  id: prototype_vendor_pop_v1\n  seed: 424242\n  market_id: market_local_v0\nsimulation:\n  tick_wall_clock_base_ms: 10000\n  debug_history_max_ticks: 30\n  debug_history_default_ticks: 7\n  intake_window_ms: 9500\n  agent_method_order:\n  - Onboard\n  - Transact\n  agent_iteration_policy: stable_sorted_ids\n  count_rounding_mode: half_up\n  amount_scale_dp: 2\n  amount_rounding_mode: half_up\nworld:\n  vendor_agents:\n  - vendor_id: vendor_alpha\n    vendor_label: Vendor Alpha\n    operational: true\n    products:\n    - product_id: prod_prepaid_alpha\n      product_label: Alpha Prepaid Card\n      product_class: RetailPayment-Card-Prepaid\n      onboarding_friction:\n        min: 0.05\n        max: 0.1\n      transaction_friction:\n        min: 0.02\n        max: 0.08\n    - product_id: prod_gift_alpha\n      product_label: Alpha Gift Card\n      product_class: RetailPayment-Card-Prepaid\n    - product_id: prod_travel_alpha\n      product_label: Alpha Travel Card\n      product_class: RetailPayment-Card-Prepaid\n  - vendor_id: vendor_merchants_row\n    vendor_label: Card-Accepting Merchants (RoTW)\n    operational: true\n    products:\n    - product_id: prod_card_acceptance\n      product_label: Card Acceptance\n      product_class: SinkChannelProduct\n      accepted_instrument_classes:\n      - RetailPayment-Card-Prepaid\n      message_pattern: single_message\n      served_needs:\n      - geography: domestic\n        category: grocery\n        presence: in_person\n      coding_table:\n        grocery:\n          mcc: '5411'\n          threeds_rate: 0.0\n        default:\n          mcc: '5999'\n          threeds_rate: 0.2\n  pops:\n  - pop_id: pop_main\n    pop_label: Main Pop Segment\n    pop_count: 10000\n    daily_onboard: 0.03\n    daily_active: 0.4\n    daily_transact_amount: 22.5\n    spending_needs:\n    - geography: domestic\n      category: grocery\n      presence: in_person\n      share: 1.0\n      avg_ticket: 18.75\n    own_funds:\n      opening_amount: 200.0\n      daily_income: 30.0\n    product_links:\n    - vendor_id: vendor_alpha\n      product_id: prod_prepaid_alpha\n      known: true\n      onboarded_count: 0\n    - vendor_id: vendor_alpha\n      product_id: prod_gift_alpha\n      known: true\n      onboarded_count: 0\n    channel_links:\n    - vendor_id: vendor_merchants_row\n      product_id: prod_card_acceptance\n      known: true\n      spend_share: 1.0\ncontrol_defaults:\n  accepting_onboard: true\n  accepting_transact: true\nregions: []\n",
     "parses": true,
@@ -6713,70 +6738,70 @@
       "message": "Vendor 'vendor_alpha' product 'prod_prepaid_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_prepaid_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_gift_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_gift_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_travel_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_travel_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_prepaid_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_gift_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_SPEND_ROUTE_MISSES_INSTRUMENT",
       "message": "Pop 'pop_main': the Spend route from channel (vendor_merchants_row, prod_card_acceptance) does not reach instrument (vendor_alpha, prod_prepaid_alpha); every Spend on that route is rejected at run time (INSTRUMENT_NOT_ON_ROUTE)",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_SPEND_ROUTE_MISSES_INSTRUMENT",
       "message": "Pop 'pop_main': the Spend route from channel (vendor_merchants_row, prod_card_acceptance) does not reach instrument (vendor_alpha, prod_gift_alpha); every Spend on that route is rejected at run time (INSTRUMENT_NOT_ON_ROUTE)",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      }
     ],
     "schema_version": "v0",
@@ -6802,70 +6827,70 @@
       "message": "Vendor 'vendor_alpha' product 'prod_prepaid_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_prepaid_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_gift_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_gift_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_travel_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_travel_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_prepaid_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_gift_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_SPEND_ROUTE_MISSES_INSTRUMENT",
       "message": "Pop 'pop_main': the Spend route from channel (vendor_merchants_row, prod_card_acceptance) does not reach instrument (vendor_alpha, prod_prepaid_alpha); every Spend on that route is rejected at run time (INSTRUMENT_NOT_ON_ROUTE)",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_SPEND_ROUTE_MISSES_INSTRUMENT",
       "message": "Pop 'pop_main': the Spend route from channel (vendor_merchants_row, prod_card_acceptance) does not reach instrument (vendor_alpha, prod_gift_alpha); every Spend on that route is rejected at run time (INSTRUMENT_NOT_ON_ROUTE)",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      }
     ],
     "graph": {
@@ -7060,7 +7085,7 @@
   "status": 200,
   "body": {
    "ok": true,
-   "session_id": "sess_8945669fd0ce",
+   "session_id": "sess_cd20cdb59527",
    "label": "delete-flow.yaml",
    "origin": "ui",
    "source": {
@@ -7228,70 +7253,70 @@
       "message": "Vendor 'vendor_alpha' product 'prod_prepaid_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_prepaid_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_gift_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_gift_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_travel_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_travel_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_prepaid_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_gift_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_SPEND_ROUTE_MISSES_INSTRUMENT",
       "message": "Pop 'pop_main': the Spend route from channel (vendor_merchants_row, prod_card_acceptance) does not reach instrument (vendor_alpha, prod_prepaid_alpha); every Spend on that route is rejected at run time (INSTRUMENT_NOT_ON_ROUTE)",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_SPEND_ROUTE_MISSES_INSTRUMENT",
       "message": "Pop 'pop_main': the Spend route from channel (vendor_merchants_row, prod_card_acceptance) does not reach instrument (vendor_alpha, prod_gift_alpha); every Spend on that route is rejected at run time (INSTRUMENT_NOT_ON_ROUTE)",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      }
     ],
     "schema_version": "v0",
@@ -7317,70 +7342,70 @@
       "message": "Vendor 'vendor_alpha' product 'prod_prepaid_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_prepaid_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_gift_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_gift_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_travel_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_travel_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_prepaid_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_gift_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_SPEND_ROUTE_MISSES_INSTRUMENT",
       "message": "Pop 'pop_main': the Spend route from channel (vendor_merchants_row, prod_card_acceptance) does not reach instrument (vendor_alpha, prod_prepaid_alpha); every Spend on that route is rejected at run time (INSTRUMENT_NOT_ON_ROUTE)",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_SPEND_ROUTE_MISSES_INSTRUMENT",
       "message": "Pop 'pop_main': the Spend route from channel (vendor_merchants_row, prod_card_acceptance) does not reach instrument (vendor_alpha, prod_gift_alpha); every Spend on that route is rejected at run time (INSTRUMENT_NOT_ON_ROUTE)",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      }
     ],
     "graph": {
@@ -7530,7 +7555,7 @@
    "assistant": {
     "connected": false
    },
-   "applied_preview_id": "prev_f5c7d8e426c0",
+   "applied_preview_id": "prev_d420cd0fdcca",
    "applied_operations": [
     {
      "op": "delete_calendar",
@@ -7546,7 +7571,7 @@
   "status": 200,
   "body": {
    "ok": true,
-   "session_id": "sess_8945669fd0ce",
+   "session_id": "sess_cd20cdb59527",
    "label": "delete-flow.yaml",
    "origin": "ui",
    "source": {
@@ -7726,70 +7751,70 @@
       "message": "Vendor 'vendor_alpha' product 'prod_prepaid_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_prepaid_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_gift_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_gift_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_travel_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_travel_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_prepaid_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_gift_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_SPEND_ROUTE_MISSES_INSTRUMENT",
       "message": "Pop 'pop_main': the Spend route from channel (vendor_merchants_row, prod_card_acceptance) does not reach instrument (vendor_alpha, prod_prepaid_alpha); every Spend on that route is rejected at run time (INSTRUMENT_NOT_ON_ROUTE)",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_SPEND_ROUTE_MISSES_INSTRUMENT",
       "message": "Pop 'pop_main': the Spend route from channel (vendor_merchants_row, prod_card_acceptance) does not reach instrument (vendor_alpha, prod_gift_alpha); every Spend on that route is rejected at run time (INSTRUMENT_NOT_ON_ROUTE)",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      }
     ],
     "schema_version": "v0",
@@ -7815,70 +7840,70 @@
       "message": "Vendor 'vendor_alpha' product 'prod_prepaid_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_prepaid_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_gift_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_gift_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_travel_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_travel_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_prepaid_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_gift_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_SPEND_ROUTE_MISSES_INSTRUMENT",
       "message": "Pop 'pop_main': the Spend route from channel (vendor_merchants_row, prod_card_acceptance) does not reach instrument (vendor_alpha, prod_prepaid_alpha); every Spend on that route is rejected at run time (INSTRUMENT_NOT_ON_ROUTE)",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_SPEND_ROUTE_MISSES_INSTRUMENT",
       "message": "Pop 'pop_main': the Spend route from channel (vendor_merchants_row, prod_card_acceptance) does not reach instrument (vendor_alpha, prod_gift_alpha); every Spend on that route is rejected at run time (INSTRUMENT_NOT_ON_ROUTE)",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      }
     ],
     "graph": {
@@ -8062,7 +8087,7 @@
   "status": 200,
   "body": {
    "ok": true,
-   "session_id": "sess_b2fb336b0cd0",
+   "session_id": "sess_5d099de8da77",
    "label": "delete-flow.yaml",
    "origin": "ui",
    "source": {
@@ -8242,70 +8267,70 @@
       "message": "Vendor 'vendor_alpha' product 'prod_prepaid_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_prepaid_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_gift_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_gift_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_travel_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_travel_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_prepaid_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_gift_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_SPEND_ROUTE_MISSES_INSTRUMENT",
       "message": "Pop 'pop_main': the Spend route from channel (vendor_merchants_row, prod_card_acceptance) does not reach instrument (vendor_alpha, prod_prepaid_alpha); every Spend on that route is rejected at run time (INSTRUMENT_NOT_ON_ROUTE)",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_SPEND_ROUTE_MISSES_INSTRUMENT",
       "message": "Pop 'pop_main': the Spend route from channel (vendor_merchants_row, prod_card_acceptance) does not reach instrument (vendor_alpha, prod_gift_alpha); every Spend on that route is rejected at run time (INSTRUMENT_NOT_ON_ROUTE)",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      }
     ],
     "schema_version": "v0",
@@ -8331,70 +8356,70 @@
       "message": "Vendor 'vendor_alpha' product 'prod_prepaid_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_prepaid_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_gift_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_gift_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_travel_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_travel_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_prepaid_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_gift_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_SPEND_ROUTE_MISSES_INSTRUMENT",
       "message": "Pop 'pop_main': the Spend route from channel (vendor_merchants_row, prod_card_acceptance) does not reach instrument (vendor_alpha, prod_prepaid_alpha); every Spend on that route is rejected at run time (INSTRUMENT_NOT_ON_ROUTE)",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_SPEND_ROUTE_MISSES_INSTRUMENT",
       "message": "Pop 'pop_main': the Spend route from channel (vendor_merchants_row, prod_card_acceptance) does not reach instrument (vendor_alpha, prod_gift_alpha); every Spend on that route is rejected at run time (INSTRUMENT_NOT_ON_ROUTE)",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      }
     ],
     "graph": {
@@ -8580,7 +8605,7 @@
    "ok": false,
    "reason": "operation_refused",
    "message": "delete_product: product 'vendor_merchants_row/prod_card_acceptance' is still referenced in 1 place(s): world.pops[pop_main].channel_links[vendor_merchants_row/prod_card_acceptance]. Choose on_reference: cascade. rebind and remove_dependents cannot be used: 'prod_card_acceptance' is the last product of vendor 'vendor_merchants_row' and a vendor keeps at least one product, so this path is refused unless the same batch adds another product to the vendor or deletes the vendor. cascade also deletes vendor 'vendor_merchants_row'.",
-   "session_id": "sess_b2fb336b0cd0",
+   "session_id": "sess_5d099de8da77",
    "refusal": {
     "reason": "references_remain",
     "message": "delete_product: product 'vendor_merchants_row/prod_card_acceptance' is still referenced in 1 place(s): world.pops[pop_main].channel_links[vendor_merchants_row/prod_card_acceptance]. Choose on_reference: cascade. rebind and remove_dependents cannot be used: 'prod_card_acceptance' is the last product of vendor 'vendor_merchants_row' and a vendor keeps at least one product, so this path is refused unless the same batch adds another product to the vendor or deletes the vendor. cascade also deletes vendor 'vendor_merchants_row'.",
@@ -8632,8 +8657,8 @@
   "status": 200,
   "body": {
    "ok": true,
-   "session_id": "sess_b2fb336b0cd0",
-   "preview_id": "prev_dd28dd314503",
+   "session_id": "sess_5d099de8da77",
+   "preview_id": "prev_4e6aab4a2937",
    "base_revision": 0,
    "origin": "ui",
    "operations": [
@@ -8685,6 +8710,7 @@
    "rebound": [],
    "route_mismatches": [],
    "companion_fixes": [],
+   "withheld_fixes": [],
    "document": {
     "yaml_text": "config_version: v0\nscenario:\n  id: prototype_vendor_pop_v1\n  seed: 424242\n  market_id: market_local_v0\nsimulation:\n  tick_wall_clock_base_ms: 10000\n  debug_history_max_ticks: 30\n  debug_history_default_ticks: 7\n  intake_window_ms: 9500\n  agent_method_order:\n  - Onboard\n  - Transact\n  agent_iteration_policy: stable_sorted_ids\n  count_rounding_mode: half_up\n  amount_scale_dp: 2\n  amount_rounding_mode: half_up\nworld:\n  vendor_agents:\n  - vendor_id: vendor_alpha\n    vendor_label: Vendor Alpha\n    operational: true\n    products:\n    - product_id: prod_prepaid_alpha\n      product_label: Alpha Prepaid Card\n      product_class: RetailPayment-Card-Prepaid\n      onboarding_friction:\n        min: 0.05\n        max: 0.1\n      transaction_friction:\n        min: 0.02\n        max: 0.08\n    - product_id: prod_gift_alpha\n      product_label: Alpha Gift Card\n      product_class: RetailPayment-Card-Prepaid\n    - product_id: prod_travel_alpha\n      product_label: Alpha Travel Card\n      product_class: RetailPayment-Card-Prepaid\n    region_id: region_home\n  pops:\n  - pop_id: pop_main\n    pop_label: Main Pop Segment\n    pop_count: 10000\n    daily_onboard: 0.03\n    daily_active: 0.4\n    daily_transact_amount: 22.5\n    spending_needs:\n    - geography: domestic\n      category: grocery\n      presence: in_person\n      share: 1.0\n      avg_ticket: 18.75\n    own_funds:\n      opening_amount: 200.0\n      daily_income: 30.0\n    product_links:\n    - vendor_id: vendor_alpha\n      product_id: prod_prepaid_alpha\n      known: true\n      onboarded_count: 0\n    - vendor_id: vendor_alpha\n      product_id: prod_gift_alpha\n      known: true\n      onboarded_count: 0\n    channel_links: []\ncontrol_defaults:\n  accepting_onboard: true\n  accepting_transact: true\ncalendars:\n- calendar_id: cal_main\n  weekend_profile: sat_sun\nregions:\n- region_id: region_home\n  calendar_id: cal_main\n",
     "parses": true,
@@ -8810,70 +8836,70 @@
       "message": "Vendor 'vendor_alpha' product 'prod_prepaid_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_prepaid_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_gift_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_gift_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_travel_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_travel_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_prepaid_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_gift_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_NEED_UNSERVED",
       "message": "Pop 'pop_main' spending need (domestic, grocery, in_person) matches no channel's served_needs; it is absorbed by MAL",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NO_CHANNEL_LINKS",
       "message": "Pop 'pop_main' has no channel_links entry with known: true; it will never spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      }
     ],
     "schema_version": "v0",
@@ -8899,70 +8925,70 @@
       "message": "Vendor 'vendor_alpha' product 'prod_prepaid_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_prepaid_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_gift_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_gift_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_travel_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_travel_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_prepaid_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_gift_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_NEED_UNSERVED",
       "message": "Pop 'pop_main' spending need (domestic, grocery, in_person) matches no channel's served_needs; it is absorbed by MAL",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NO_CHANNEL_LINKS",
       "message": "Pop 'pop_main' has no channel_links entry with known: true; it will never spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      }
     ],
     "graph": {
@@ -9172,7 +9198,7 @@
   "status": 200,
   "body": {
    "ok": true,
-   "session_id": "sess_b2fb336b0cd0",
+   "session_id": "sess_5d099de8da77",
    "label": "delete-flow.yaml",
    "origin": "ui",
    "source": {
@@ -9312,70 +9338,70 @@
       "message": "Vendor 'vendor_alpha' product 'prod_prepaid_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_prepaid_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_gift_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_gift_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_travel_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_travel_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_prepaid_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_gift_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_NEED_UNSERVED",
       "message": "Pop 'pop_main' spending need (domestic, grocery, in_person) matches no channel's served_needs; it is absorbed by MAL",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NO_CHANNEL_LINKS",
       "message": "Pop 'pop_main' has no channel_links entry with known: true; it will never spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      }
     ],
     "schema_version": "v0",
@@ -9401,70 +9427,70 @@
       "message": "Vendor 'vendor_alpha' product 'prod_prepaid_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_prepaid_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_gift_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_gift_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_travel_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_travel_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_prepaid_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_gift_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_NEED_UNSERVED",
       "message": "Pop 'pop_main' spending need (domestic, grocery, in_person) matches no channel's served_needs; it is absorbed by MAL",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NO_CHANNEL_LINKS",
       "message": "Pop 'pop_main' has no channel_links entry with known: true; it will never spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      }
     ],
     "graph": {
@@ -9608,7 +9634,7 @@
    "assistant": {
     "connected": false
    },
-   "applied_preview_id": "prev_dd28dd314503",
+   "applied_preview_id": "prev_4e6aab4a2937",
    "applied_operations": [
     {
      "op": "delete_product",
@@ -9625,7 +9651,7 @@
   "status": 200,
   "body": {
    "ok": true,
-   "session_id": "sess_b2fb336b0cd0",
+   "session_id": "sess_5d099de8da77",
    "label": "delete-flow.yaml",
    "origin": "ui",
    "source": {
@@ -9805,70 +9831,70 @@
       "message": "Vendor 'vendor_alpha' product 'prod_prepaid_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_prepaid_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_gift_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_gift_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_travel_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_travel_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_prepaid_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_gift_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_SPEND_ROUTE_MISSES_INSTRUMENT",
       "message": "Pop 'pop_main': the Spend route from channel (vendor_merchants_row, prod_card_acceptance) does not reach instrument (vendor_alpha, prod_prepaid_alpha); every Spend on that route is rejected at run time (INSTRUMENT_NOT_ON_ROUTE)",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_SPEND_ROUTE_MISSES_INSTRUMENT",
       "message": "Pop 'pop_main': the Spend route from channel (vendor_merchants_row, prod_card_acceptance) does not reach instrument (vendor_alpha, prod_gift_alpha); every Spend on that route is rejected at run time (INSTRUMENT_NOT_ON_ROUTE)",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      }
     ],
     "schema_version": "v0",
@@ -9894,70 +9920,70 @@
       "message": "Vendor 'vendor_alpha' product 'prod_prepaid_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_prepaid_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_gift_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_gift_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_travel_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_travel_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_prepaid_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_gift_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_SPEND_ROUTE_MISSES_INSTRUMENT",
       "message": "Pop 'pop_main': the Spend route from channel (vendor_merchants_row, prod_card_acceptance) does not reach instrument (vendor_alpha, prod_prepaid_alpha); every Spend on that route is rejected at run time (INSTRUMENT_NOT_ON_ROUTE)",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_SPEND_ROUTE_MISSES_INSTRUMENT",
       "message": "Pop 'pop_main': the Spend route from channel (vendor_merchants_row, prod_card_acceptance) does not reach instrument (vendor_alpha, prod_gift_alpha); every Spend on that route is rejected at run time (INSTRUMENT_NOT_ON_ROUTE)",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      }
     ],
     "graph": {
@@ -10143,7 +10169,7 @@
    "ok": false,
    "reason": "operation_refused",
    "message": "delete_product: product 'vendor_alpha/prod_gift_alpha' is still referenced in 1 place(s): world.pops[pop_main].product_links[vendor_alpha/prod_gift_alpha]. Choose on_reference: rebind (with rebind_map), remove_dependents or cascade.",
-   "session_id": "sess_3fb9c887e63b",
+   "session_id": "sess_1ad46974703c",
    "refusal": {
     "reason": "references_remain",
     "message": "delete_product: product 'vendor_alpha/prod_gift_alpha' is still referenced in 1 place(s): world.pops[pop_main].product_links[vendor_alpha/prod_gift_alpha]. Choose on_reference: rebind (with rebind_map), remove_dependents or cascade.",
@@ -10191,7 +10217,7 @@
    "ok": false,
    "reason": "operation_refused",
    "message": "delete_calendar: calendar 'cal_main' is still referenced in 1 place(s): regions[region_home].calendar_id. Choose on_reference: cascade. rebind cannot be used: a rebind points every reference at another valid target, and the document holds none for regions[region_home].calendar_id. remove_dependents cannot be used: the owner cannot stand without the calendar and there is no dependent row to remove: regions[region_home].calendar_id. cascade also deletes region 'region_home'.",
-   "session_id": "sess_3fb9c887e63b",
+   "session_id": "sess_1ad46974703c",
    "refusal": {
     "reason": "references_remain",
     "message": "delete_calendar: calendar 'cal_main' is still referenced in 1 place(s): regions[region_home].calendar_id. Choose on_reference: cascade. rebind cannot be used: a rebind points every reference at another valid target, and the document holds none for regions[region_home].calendar_id. remove_dependents cannot be used: the owner cannot stand without the calendar and there is no dependent row to remove: regions[region_home].calendar_id. cascade also deletes region 'region_home'.",
@@ -10241,8 +10267,8 @@
   "status": 200,
   "body": {
    "ok": true,
-   "session_id": "sess_3fb9c887e63b",
-   "preview_id": "prev_8e5a91f22eee",
+   "session_id": "sess_1ad46974703c",
+   "preview_id": "prev_d46a6f11486e",
    "base_revision": 0,
    "origin": "ui",
    "operations": [
@@ -10323,6 +10349,7 @@
    "rebound": [],
    "route_mismatches": [],
    "companion_fixes": [],
+   "withheld_fixes": [],
    "document": {
     "yaml_text": "config_version: v0\nscenario:\n  id: prototype_vendor_pop_v1\n  seed: 424242\n  market_id: market_local_v0\nsimulation:\n  tick_wall_clock_base_ms: 10000\n  debug_history_max_ticks: 30\n  debug_history_default_ticks: 7\n  intake_window_ms: 9500\n  agent_method_order:\n  - Onboard\n  - Transact\n  agent_iteration_policy: stable_sorted_ids\n  count_rounding_mode: half_up\n  amount_scale_dp: 2\n  amount_rounding_mode: half_up\nworld:\n  vendor_agents:\n  - vendor_id: vendor_alpha\n    vendor_label: Vendor Alpha\n    operational: true\n    products:\n    - product_id: prod_prepaid_alpha\n      product_label: Alpha Prepaid Card\n      product_class: RetailPayment-Card-Prepaid\n      onboarding_friction:\n        min: 0.05\n        max: 0.1\n      transaction_friction:\n        min: 0.02\n        max: 0.08\n    - product_id: prod_travel_alpha\n      product_label: Alpha Travel Card\n      product_class: RetailPayment-Card-Prepaid\n  - vendor_id: vendor_merchants_row\n    vendor_label: Card-Accepting Merchants (RoTW)\n    operational: true\n    products:\n    - product_id: prod_card_acceptance\n      product_label: Card Acceptance\n      product_class: SinkChannelProduct\n      accepted_instrument_classes:\n      - RetailPayment-Card-Prepaid\n      message_pattern: single_message\n      served_needs:\n      - geography: domestic\n        category: grocery\n        presence: in_person\n      coding_table:\n        grocery:\n          mcc: '5411'\n          threeds_rate: 0.0\n        default:\n          mcc: '5999'\n          threeds_rate: 0.2\n  pops:\n  - pop_id: pop_main\n    pop_label: Main Pop Segment\n    pop_count: 10000\n    daily_onboard: 0.03\n    daily_active: 0.4\n    daily_transact_amount: 22.5\n    spending_needs:\n    - geography: domestic\n      category: grocery\n      presence: in_person\n      share: 1.0\n      avg_ticket: 18.75\n    own_funds:\n      opening_amount: 200.0\n      daily_income: 30.0\n    product_links:\n    - vendor_id: vendor_alpha\n      product_id: prod_prepaid_alpha\n      known: true\n      onboarded_count: 0\n    channel_links:\n    - vendor_id: vendor_merchants_row\n      product_id: prod_card_acceptance\n      known: true\n      spend_share: 1.0\ncontrol_defaults:\n  accepting_onboard: true\n  accepting_transact: true\nregions: []\n",
     "parses": true,
@@ -10465,40 +10492,40 @@
       "message": "Vendor 'vendor_alpha' product 'prod_prepaid_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_prepaid_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_travel_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_travel_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_prepaid_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_SPEND_ROUTE_MISSES_INSTRUMENT",
       "message": "Pop 'pop_main': the Spend route from channel (vendor_merchants_row, prod_card_acceptance) does not reach instrument (vendor_alpha, prod_prepaid_alpha); every Spend on that route is rejected at run time (INSTRUMENT_NOT_ON_ROUTE)",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      }
     ],
     "schema_version": "v0",
@@ -10524,40 +10551,40 @@
       "message": "Vendor 'vendor_alpha' product 'prod_prepaid_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_prepaid_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_travel_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_travel_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_prepaid_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_SPEND_ROUTE_MISSES_INSTRUMENT",
       "message": "Pop 'pop_main': the Spend route from channel (vendor_merchants_row, prod_card_acceptance) does not reach instrument (vendor_alpha, prod_prepaid_alpha); every Spend on that route is rejected at run time (INSTRUMENT_NOT_ON_ROUTE)",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      }
     ],
     "graph": {
@@ -10751,7 +10778,7 @@
   "status": 200,
   "body": {
    "ok": true,
-   "session_id": "sess_6c9f7d0855cf",
+   "session_id": "sess_7db3bd524608",
    "label": "delete-flow.yaml",
    "origin": "ui",
    "source": {
@@ -10931,70 +10958,70 @@
       "message": "Vendor 'vendor_alpha' product 'prod_prepaid_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_prepaid_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_gift_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_gift_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_travel_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_travel_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_prepaid_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_gift_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_SPEND_ROUTE_MISSES_INSTRUMENT",
       "message": "Pop 'pop_main': the Spend route from channel (vendor_merchants_row, prod_card_acceptance) does not reach instrument (vendor_alpha, prod_prepaid_alpha); every Spend on that route is rejected at run time (INSTRUMENT_NOT_ON_ROUTE)",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_SPEND_ROUTE_MISSES_INSTRUMENT",
       "message": "Pop 'pop_main': the Spend route from channel (vendor_merchants_row, prod_card_acceptance) does not reach instrument (vendor_alpha, prod_gift_alpha); every Spend on that route is rejected at run time (INSTRUMENT_NOT_ON_ROUTE)",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      }
     ],
     "schema_version": "v0",
@@ -11020,70 +11047,70 @@
       "message": "Vendor 'vendor_alpha' product 'prod_prepaid_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_prepaid_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_gift_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_gift_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_travel_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_travel_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_prepaid_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_gift_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_SPEND_ROUTE_MISSES_INSTRUMENT",
       "message": "Pop 'pop_main': the Spend route from channel (vendor_merchants_row, prod_card_acceptance) does not reach instrument (vendor_alpha, prod_prepaid_alpha); every Spend on that route is rejected at run time (INSTRUMENT_NOT_ON_ROUTE)",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_SPEND_ROUTE_MISSES_INSTRUMENT",
       "message": "Pop 'pop_main': the Spend route from channel (vendor_merchants_row, prod_card_acceptance) does not reach instrument (vendor_alpha, prod_gift_alpha); every Spend on that route is rejected at run time (INSTRUMENT_NOT_ON_ROUTE)",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      }
     ],
     "graph": {
@@ -11269,7 +11296,7 @@
    "ok": false,
    "reason": "operation_refused",
    "message": "delete_product: product 'vendor_merchants_row/prod_card_acceptance' is still referenced in 1 place(s): world.pops[pop_main].channel_links[vendor_merchants_row/prod_card_acceptance]. Choose on_reference: remove_dependents. rebind cannot be used: a rebind points every reference at another valid target, and the document holds none for world.pops[pop_main].channel_links[vendor_merchants_row/prod_card_acceptance]. cascade cannot be used: with this path the batch is refused at operation 2 (create_product): vendor 'vendor_merchants_row' is not in the document.",
-   "session_id": "sess_6c9f7d0855cf",
+   "session_id": "sess_7db3bd524608",
    "refusal": {
     "reason": "references_remain",
     "message": "delete_product: product 'vendor_merchants_row/prod_card_acceptance' is still referenced in 1 place(s): world.pops[pop_main].channel_links[vendor_merchants_row/prod_card_acceptance]. Choose on_reference: remove_dependents. rebind cannot be used: a rebind points every reference at another valid target, and the document holds none for world.pops[pop_main].channel_links[vendor_merchants_row/prod_card_acceptance]. cascade cannot be used: with this path the batch is refused at operation 2 (create_product): vendor 'vendor_merchants_row' is not in the document.",
@@ -11323,7 +11350,7 @@
    "ok": false,
    "reason": "operation_refused",
    "message": "vendor 'vendor_merchants_row' is not in the document",
-   "session_id": "sess_6c9f7d0855cf",
+   "session_id": "sess_7db3bd524608",
    "refusal": {
     "reason": "not_found",
     "message": "vendor 'vendor_merchants_row' is not in the document",
@@ -11341,8 +11368,8 @@
   "status": 200,
   "body": {
    "ok": true,
-   "session_id": "sess_6c9f7d0855cf",
-   "preview_id": "prev_9908165156f7",
+   "session_id": "sess_7db3bd524608",
+   "preview_id": "prev_96e1f4830754",
    "base_revision": 0,
    "origin": "ui",
    "operations": [
@@ -11406,6 +11433,7 @@
    "rebound": [],
    "route_mismatches": [],
    "companion_fixes": [],
+   "withheld_fixes": [],
    "document": {
     "yaml_text": "config_version: v0\nscenario:\n  id: prototype_vendor_pop_v1\n  seed: 424242\n  market_id: market_local_v0\nsimulation:\n  tick_wall_clock_base_ms: 10000\n  debug_history_max_ticks: 30\n  debug_history_default_ticks: 7\n  intake_window_ms: 9500\n  agent_method_order:\n  - Onboard\n  - Transact\n  agent_iteration_policy: stable_sorted_ids\n  count_rounding_mode: half_up\n  amount_scale_dp: 2\n  amount_rounding_mode: half_up\nworld:\n  vendor_agents:\n  - vendor_id: vendor_alpha\n    vendor_label: Vendor Alpha\n    operational: true\n    products:\n    - product_id: prod_prepaid_alpha\n      product_label: Alpha Prepaid Card\n      product_class: RetailPayment-Card-Prepaid\n      onboarding_friction:\n        min: 0.05\n        max: 0.1\n      transaction_friction:\n        min: 0.02\n        max: 0.08\n    - product_id: prod_gift_alpha\n      product_label: Alpha Gift Card\n      product_class: RetailPayment-Card-Prepaid\n    - product_id: prod_travel_alpha\n      product_label: Alpha Travel Card\n      product_class: RetailPayment-Card-Prepaid\n    region_id: region_home\n  - vendor_id: vendor_merchants_row\n    vendor_label: Card-Accepting Merchants (RoTW)\n    operational: true\n    products:\n    - product_id: prod_second_row\n      product_label: Second product\n      product_class: GenericProduct\n  pops:\n  - pop_id: pop_main\n    pop_label: Main Pop Segment\n    pop_count: 10000\n    daily_onboard: 0.03\n    daily_active: 0.4\n    daily_transact_amount: 22.5\n    spending_needs:\n    - geography: domestic\n      category: grocery\n      presence: in_person\n      share: 1.0\n      avg_ticket: 18.75\n    own_funds:\n      opening_amount: 200.0\n      daily_income: 30.0\n    product_links:\n    - vendor_id: vendor_alpha\n      product_id: prod_prepaid_alpha\n      known: true\n      onboarded_count: 0\n    - vendor_id: vendor_alpha\n      product_id: prod_gift_alpha\n      known: true\n      onboarded_count: 0\n    channel_links: []\ncontrol_defaults:\n  accepting_onboard: true\n  accepting_transact: true\ncalendars:\n- calendar_id: cal_main\n  weekend_profile: sat_sun\nregions:\n- region_id: region_home\n  calendar_id: cal_main\n",
     "parses": true,
@@ -11543,80 +11571,80 @@
       "message": "Vendor 'vendor_alpha' product 'prod_prepaid_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_prepaid_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_gift_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_gift_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_travel_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_travel_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_merchants_row' product 'prod_second_row' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_merchants_row/prod_second_row",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_prepaid_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_gift_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_NEED_UNSERVED",
       "message": "Pop 'pop_main' spending need (domestic, grocery, in_person) matches no channel's served_needs; it is absorbed by MAL",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NO_CHANNEL_LINKS",
       "message": "Pop 'pop_main' has no channel_links entry with known: true; it will never spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      }
     ],
     "schema_version": "v0",
@@ -11642,80 +11670,80 @@
       "message": "Vendor 'vendor_alpha' product 'prod_prepaid_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_prepaid_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_gift_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_gift_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_travel_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_travel_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_merchants_row' product 'prod_second_row' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_merchants_row/prod_second_row",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_prepaid_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_gift_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_NEED_UNSERVED",
       "message": "Pop 'pop_main' spending need (domestic, grocery, in_person) matches no channel's served_needs; it is absorbed by MAL",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NO_CHANNEL_LINKS",
       "message": "Pop 'pop_main' has no channel_links entry with known: true; it will never spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      }
     ],
     "graph": {
@@ -11956,7 +11984,7 @@
   "status": 200,
   "body": {
    "ok": true,
-   "session_id": "sess_6c9f7d0855cf",
+   "session_id": "sess_7db3bd524608",
    "label": "delete-flow.yaml",
    "origin": "ui",
    "source": {
@@ -12108,80 +12136,80 @@
       "message": "Vendor 'vendor_alpha' product 'prod_prepaid_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_prepaid_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_gift_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_gift_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_travel_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_travel_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_merchants_row' product 'prod_second_row' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_merchants_row/prod_second_row",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_prepaid_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_gift_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_NEED_UNSERVED",
       "message": "Pop 'pop_main' spending need (domestic, grocery, in_person) matches no channel's served_needs; it is absorbed by MAL",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NO_CHANNEL_LINKS",
       "message": "Pop 'pop_main' has no channel_links entry with known: true; it will never spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      }
     ],
     "schema_version": "v0",
@@ -12207,80 +12235,80 @@
       "message": "Vendor 'vendor_alpha' product 'prod_prepaid_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_prepaid_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_gift_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_gift_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_travel_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_travel_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_merchants_row' product 'prod_second_row' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_merchants_row/prod_second_row",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_prepaid_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_gift_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_NEED_UNSERVED",
       "message": "Pop 'pop_main' spending need (domestic, grocery, in_person) matches no channel's served_needs; it is absorbed by MAL",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NO_CHANNEL_LINKS",
       "message": "Pop 'pop_main' has no channel_links entry with known: true; it will never spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      }
     ],
     "graph": {
@@ -12449,7 +12477,7 @@
    "assistant": {
     "connected": false
    },
-   "applied_preview_id": "prev_9908165156f7",
+   "applied_preview_id": "prev_96e1f4830754",
    "applied_operations": [
     {
      "op": "delete_product",
@@ -12475,7 +12503,7 @@
   "status": 200,
   "body": {
    "ok": true,
-   "session_id": "sess_6c9f7d0855cf",
+   "session_id": "sess_7db3bd524608",
    "label": "delete-flow.yaml",
    "origin": "ui",
    "source": {
@@ -12655,70 +12683,70 @@
       "message": "Vendor 'vendor_alpha' product 'prod_prepaid_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_prepaid_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_gift_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_gift_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_travel_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_travel_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_prepaid_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_gift_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_SPEND_ROUTE_MISSES_INSTRUMENT",
       "message": "Pop 'pop_main': the Spend route from channel (vendor_merchants_row, prod_card_acceptance) does not reach instrument (vendor_alpha, prod_prepaid_alpha); every Spend on that route is rejected at run time (INSTRUMENT_NOT_ON_ROUTE)",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_SPEND_ROUTE_MISSES_INSTRUMENT",
       "message": "Pop 'pop_main': the Spend route from channel (vendor_merchants_row, prod_card_acceptance) does not reach instrument (vendor_alpha, prod_gift_alpha); every Spend on that route is rejected at run time (INSTRUMENT_NOT_ON_ROUTE)",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      }
     ],
     "schema_version": "v0",
@@ -12744,70 +12772,70 @@
       "message": "Vendor 'vendor_alpha' product 'prod_prepaid_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_prepaid_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_gift_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_gift_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_INSTRUMENT_NO_BALANCE_CONTAINER",
       "message": "Vendor 'vendor_alpha' product 'prod_travel_alpha' has no balance_container_ref; Pops can onboard to it but can neither load nor spend",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "product:vendor_alpha/prod_travel_alpha",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_prepaid_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_POP_NEVER_LOADS",
       "message": "Pop 'pop_main' link (vendor_alpha, prod_gift_alpha) has no opening_balance and never loads (loads_per_month or load_target_amount is zero); the Pop will never spend through it",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_SPEND_ROUTE_MISSES_INSTRUMENT",
       "message": "Pop 'pop_main': the Spend route from channel (vendor_merchants_row, prod_card_acceptance) does not reach instrument (vendor_alpha, prod_prepaid_alpha); every Spend on that route is rejected at run time (INSTRUMENT_NOT_ON_ROUTE)",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      },
      {
       "code": "W_SPEND_ROUTE_MISSES_INSTRUMENT",
       "message": "Pop 'pop_main': the Spend route from channel (vendor_merchants_row, prod_card_acceptance) does not reach instrument (vendor_alpha, prod_gift_alpha); every Spend on that route is rejected at run time (INSTRUMENT_NOT_ON_ROUTE)",
       "path": null,
       "severity": "warning",
-      "node_id": null,
+      "node_id": "pop:pop_main",
       "edge_id": null,
       "section": null,
-      "graph_view": null
+      "graph_view": "topology"
      }
     ],
     "graph": {
@@ -12993,7 +13021,7 @@
    "ok": false,
    "reason": "operation_refused",
    "message": "delete_vendor: vendor 'vendor_alpha' is still referenced in 2 place(s): world.pops[pop_main].product_links[vendor_alpha/prod_prepaid_alpha]; world.pops[pop_main].product_links[vendor_alpha/prod_gift_alpha]. Choose on_reference: rebind (with rebind_map), remove_dependents or cascade.",
-   "session_id": "sess_bc7b4020550b",
+   "session_id": "sess_ca9b32a7b2c6",
    "refusal": {
     "reason": "references_remain",
     "message": "delete_vendor: vendor 'vendor_alpha' is still referenced in 2 place(s): world.pops[pop_main].product_links[vendor_alpha/prod_prepaid_alpha]; world.pops[pop_main].product_links[vendor_alpha/prod_gift_alpha]. Choose on_reference: rebind (with rebind_map), remove_dependents or cascade.",
@@ -13053,7 +13081,7 @@
   "status": 200,
   "body": {
    "ok": true,
-   "session_id": "sess_0a9f5e2ffe31",
+   "session_id": "sess_9e53117c0ce1",
    "label": "broken-link.yaml",
    "origin": "ui",
    "source": {

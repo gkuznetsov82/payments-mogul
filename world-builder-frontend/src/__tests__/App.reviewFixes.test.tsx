@@ -3,6 +3,14 @@
  * editorHarness; where a finding needs a session state the captured payloads
  * do not hold, the state is the captured one with its graph or its
  * diagnostics replaced.
+ *
+ * The page is the six views of chapter 104: what a test reads of the graph
+ * it reads on Graph, the fields in World, the diagnostics on Checks, the
+ * YAML on Draft (viewHarness.ts). The findings about the fits the old page
+ * made on its own (a switch of graph, a replaced graph) are retired with
+ * those fits: chapter 104 makes Fit the author's action, and the canvas
+ * opens each graph on its own camera. What holds in their place is tested in
+ * App.views.graph.test.tsx.
  */
 
 import { createEvent, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
@@ -23,31 +31,19 @@ import {
   type RecordedCall,
 } from "./editorHarness";
 import { contract, popPayload } from "./fixtures/inspectContract";
+import {
+  checkRow,
+  closeMenu,
+  graphNodeIds,
+  menuControl,
+  openFieldsFromGraph,
+  openView,
+  pasteYaml,
+  pressGraphNode,
+  setMode,
+} from "./viewHarness";
 
 type User = ReturnType<typeof userEvent.setup>;
-
-// The fits the page asks the canvas for are counted: React Flow is the real
-// one, and `fitView` of the object `useReactFlow` returns is wrapped in place.
-const canvas = vi.hoisted(() => ({ fits: 0 }));
-vi.mock("@xyflow/react", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@xyflow/react")>();
-  const wrapped = new WeakSet<object>();
-  return {
-    ...actual,
-    useReactFlow: () => {
-      const flow = actual.useReactFlow();
-      if (!wrapped.has(flow)) {
-        wrapped.add(flow);
-        const fitView = flow.fitView;
-        flow.fitView = (...args: Parameters<typeof fitView>) => {
-          canvas.fits += 1;
-          return fitView(...args);
-        };
-      }
-      return flow;
-    },
-  };
-});
 
 // The asynchronous layout pass is counted, and capped: a page that asks for
 // it in a loop is stopped by the cap, so such a test fails and does not hang.
@@ -74,34 +70,33 @@ async function start(options: FakeServiceOptions = {}) {
   const user = userEvent.setup();
   render(<App />);
   await waitFor(() =>
-    expect((screen.getByTestId("select-template") as HTMLSelectElement).options.length).toBe(
+    expect((menuControl("select-template") as HTMLSelectElement).options.length).toBe(
       captured.templates().body.templates.length + 1,
     ),
   );
+  closeMenu();
   return { service, user };
 }
 
 /** Open the valid prototype_v0 world from pasted text. */
 async function openValidWorld(options: FakeServiceOptions = {}) {
   const ctx = await start(options);
-  fireEvent.change(screen.getByTestId("yaml-input"), {
-    target: { value: "config_version: v0\n# the service is mocked\n" },
-  });
+  pasteYaml("config_version: v0\n# the service is mocked\n");
   await ctx.user.click(screen.getByTestId("btn-open-text"));
   await screen.findByTestId("session-status");
   await waitFor(() => expect(ctx.service.callsTo("GET", "/operations")).toHaveLength(1));
   return ctx;
 }
 
-async function editMode(user: User) {
-  if (screen.getByTestId("mode-edit").getAttribute("data-active") !== "true") {
-    await user.click(screen.getByTestId("mode-edit"));
-  }
+async function editMode(_user: User) {
+  setMode("edit");
 }
 
-/** In Edit mode, open the form of one operation through the operations menu. */
+/** In Edit mode, open the form of one operation through the operation
+ *  catalogue of World. */
 async function openOperationForm(user: User, op: string) {
   await editMode(user);
+  openView("world");
   const filter = await screen.findByTestId("operations-filter");
   await user.clear(filter);
   await user.type(filter, op);
@@ -121,20 +116,27 @@ async function confirmABatch(user: User) {
   await waitFor(() => expect(screen.queryByTestId("preview-dialog")).toBeNull());
 }
 
+/** Select a node on Graph and open its fields in World: the pane there asks
+ *  the service about it. */
 function selectNode(nodeId: string) {
-  const el = document.querySelector(`.react-flow__node[data-id="${nodeId}"]`);
-  if (!el) throw new Error(`the graph has no node '${nodeId}'`);
-  fireEvent.click(el);
+  openFieldsFromGraph(nodeId);
 }
 
-function graphNodeIds(): string[] {
-  return Array.from(document.querySelectorAll(".react-flow__node")).map(
-    (n) => n.getAttribute("data-id") ?? "",
-  );
+/** The node the graph actions of Graph are about (Edit), or null. */
+function selectedOnGraph(): string | null {
+  openView("graph");
+  return screen.queryByTestId("graph-selection-actions")?.getAttribute("data-node-id") ?? null;
 }
 
-/** Where React Flow draws each node. */
+/** The node of the canvas with this id (Graph is opened for it). */
+function canvasNode(nodeId: string): Element | null {
+  openView("graph");
+  return document.querySelector(`.react-flow__node[data-id="${nodeId}"]`);
+}
+
+/** Where React Flow draws each node (Graph is opened for it). */
 function nodePositions(): Record<string, { x: number; y: number }> {
+  openView("graph");
   const out: Record<string, { x: number; y: number }> = {};
   for (const el of Array.from(document.querySelectorAll<HTMLElement>(".react-flow__node"))) {
     const m = /translate\((-?[\d.]+)px,\s*(-?[\d.]+)px\)/.exec(el.style.transform);
@@ -259,7 +261,7 @@ describe("graph-nodes-stack-after-confirm", () => {
     kitsService();
     const user = userEvent.setup();
     render(<App />);
-    await user.click(screen.getByTestId("btn-new-world"));
+    await user.click(menuControl("btn-new-world"));
     await screen.findByTestId("session-status");
     for (const graph of GRAPHS) {
       await confirmABatch(user);
@@ -272,7 +274,7 @@ describe("graph-nodes-stack-after-confirm", () => {
     kitsService();
     const user = userEvent.setup();
     render(<App />);
-    await user.click(screen.getByTestId("btn-new-world"));
+    await user.click(menuControl("btn-new-world"));
     await screen.findByTestId("session-status");
 
     let before: Record<string, { x: number; y: number }> = {};
@@ -378,7 +380,7 @@ describe("graph nodes stack when an id comes back", () => {
     replayService([BANK_GRAPH, RAIL_GRAPH, BOTH_GRAPH]);
     const user = userEvent.setup();
     render(<App />);
-    await user.click(screen.getByTestId("btn-new-world"));
+    await user.click(menuControl("btn-new-world"));
     await screen.findByTestId("session-status");
 
     await confirmABatch(user); // the bank
@@ -408,7 +410,7 @@ describe("graph nodes stack when an id comes back", () => {
     replayService([BANK_GRAPH, BOTH_GRAPH, BANK_GRAPH, BOTH_GRAPH]);
     const user = userEvent.setup();
     render(<App />);
-    await user.click(screen.getByTestId("btn-new-world"));
+    await user.click(menuControl("btn-new-world"));
     await screen.findByTestId("session-status");
     await confirmABatch(user);
     await waitFor(() => expect(graphNodeIds()).toHaveLength(3));
@@ -427,7 +429,7 @@ describe("graph nodes stack when an id comes back", () => {
 
   /** Drag a node of the canvas by `dx`, `dy` (the canvas is at zoom 1). */
   function dragNode(nodeId: string, dx: number, dy: number) {
-    const el = document.querySelector(`.react-flow__node[data-id="${nodeId}"]`);
+    const el = canvasNode(nodeId);
     if (!el) throw new Error(`the graph has no node '${nodeId}'`);
     // The canvas listens for the rest of a drag on the window the press names
     // (`event.view`), which jsdom does not let an event be made with.
@@ -448,7 +450,7 @@ describe("graph nodes stack when an id comes back", () => {
     replayService([BANK_GRAPH, BOTH_GRAPH]);
     const user = userEvent.setup();
     render(<App />);
-    await user.click(screen.getByTestId("btn-new-world"));
+    await user.click(menuControl("btn-new-world"));
     await screen.findByTestId("session-status");
     await confirmABatch(user);
     await waitFor(() => expect(graphNodeIds()).toHaveLength(3));
@@ -478,7 +480,7 @@ describe("graph nodes stack when an id comes back", () => {
     replayService([BANK_GRAPH]);
     const user = userEvent.setup();
     render(<App />);
-    await user.click(screen.getByTestId("btn-new-world"));
+    await user.click(menuControl("btn-new-world"));
     await screen.findByTestId("session-status");
     await confirmABatch(user);
     await waitFor(() => expect(graphNodeIds()).toHaveLength(3));
@@ -501,241 +503,6 @@ describe("graph nodes stack when an id comes back", () => {
     await waitFor(() => expect(nodePositions()["vendor:bank_v"]).toEqual(away));
     expect(nodePositions()).toEqual({ ...before, "vendor:bank_v": away });
     expect(overlappingPairs(nodePositions())).toEqual([]);
-  });
-});
-
-// --------------------------------------------------------------------------
-describe("a view the author switches to shows its nodes", () => {
-  afterEach(() => {
-    vi.restoreAllMocks();
-  });
-
-  const rect = (x: number, y: number, width: number, height: number): DOMRect =>
-    ({
-      x,
-      y,
-      width,
-      height,
-      left: x,
-      top: y,
-      right: x + width,
-      bottom: y + height,
-      toJSON: () => ({}),
-    }) as DOMRect;
-
-  /** jsdom measures nothing. The graph pane is given a frame, and every node
-   *  one rectangle: inside the frame, or to the right of it while
-   *  `where.outside` is set. */
-  function measuredPane() {
-    const where = { outside: false };
-    vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (
-      this: Element,
-    ) {
-      if (this.getAttribute("data-testid") === "graph-pane") return rect(0, 0, 800, 600);
-      if (this.classList.contains("react-flow__node")) {
-        return where.outside ? rect(900, 100, 220, 56) : rect(100, 100, 220, 56);
-      }
-      return rect(0, 0, 0, 0);
-    });
-    return where;
-  }
-
-  const POP_DIAGNOSTIC: Diagnostic = {
-    code: "E_POP_COUNT_INVALID",
-    message: "pop_count must be > 0",
-    path: "world.pops[pop_main].pop_count",
-    severity: "error",
-    node_id: "pop:pop_main",
-    section: "world",
-  };
-
-  /** The valid world with one pipeline profile, so both views can be opened.
-   *  Every Confirm answers the next revision with one more vendor in the
-   *  topology graph, as a kit does; the pipeline view stays as it is. */
-  async function openTwoViews(diagnostics: Diagnostic[] = []) {
-    const opened = captured.openValid().body;
-    let state: SessionState = {
-      ...opened,
-      valid: diagnostics.length === 0,
-      validation: {
-        ...opened.validation,
-        valid: diagnostics.length === 0,
-        errors: diagnostics,
-      },
-      analysis: {
-        ...opened.analysis,
-        pipeline_views: [
-          {
-            profile_id: "profile_x",
-            label: "profile_x",
-            nodes: [{ id: "pv:profile_x:intent:Spend", kind: "pv_intent", label: "Spend", attrs: {} }],
-            edges: [],
-            summary: {},
-          },
-        ],
-        // The aggregate scope shows the profile as one supernode.
-        pipeline_aggregate: opened.analysis.pipeline_aggregate
-          ? { ...opened.analysis.pipeline_aggregate, profiles: ["profile_x"] }
-          : null,
-      },
-    };
-    const ctx = await start({
-      current: state,
-      extra: (call) => {
-        const path = call.path.split("?")[0];
-        if (call.method === "POST" && /^\/session\/[^/]+\/apply$/.test(path)) {
-          const graph = state.analysis.graph;
-          state = {
-            ...state,
-            revision: state.revision + 1,
-            dirty: true,
-            undo_depth: state.undo_depth + 1,
-            analysis: {
-              ...state.analysis,
-              graph: {
-                ...graph,
-                nodes: [
-                  ...graph.nodes,
-                  { id: `vendor:added_${state.revision + 1}`, kind: "vendor", label: "added", attrs: {} },
-                ],
-              },
-            },
-          };
-          return ok(state);
-        }
-        if (call.method === "GET" && /^\/session\/[^/]+$/.test(path)) return ok(state);
-        if (call.method === "GET" && /^\/session\/[^/]+\/operations$/.test(path)) {
-          return captured.catalog();
-        }
-        if (call.method === "POST" && /^\/session\/[^/]+\/preview$/.test(path)) {
-          return captured.previewVendor();
-        }
-        return undefined;
-      },
-    });
-    await screen.findByTestId("session-status");
-    await waitFor(() => expect(graphNodeIds()).toContain("pop:pop_main"));
-    await waitFor(() => expect(ctx.service.callsTo("GET", "/operations")).toHaveLength(1));
-    // The fits of opening a draft (80 ms and 600 ms after its layout) are over.
-    await settle();
-    return ctx;
-  }
-
-  /** Longer than the later of the two timers a fit waits for. */
-  const settle = () => new Promise((done) => setTimeout(done, 800));
-
-  async function toView(user: User, view: "topology" | "pipeline") {
-    await user.click(screen.getByTestId(`btn-view-${view}`));
-    expect(screen.getByTestId("wb-app")).toHaveAttribute("data-view-mode", view);
-  }
-
-  const turnWheel = () => {
-    const flow = screen.getByTestId("graph-pane").querySelector(".react-flow__pane");
-    if (!flow) throw new Error("the graph pane has no canvas");
-    fireEvent.wheel(flow, { deltaY: -120 });
-  };
-
-  it("a kit confirmed in the Pipeline view: Topology is fitted when a node of it is outside the pane", async () => {
-    const where = measuredPane();
-    const { user } = await openTwoViews();
-    await toView(user, "pipeline");
-    await confirmABatch(user);
-    await settle();
-    // The topology view has a node the pane does not show.
-    where.outside = true;
-    const before = canvas.fits;
-    await toView(user, "topology");
-    await waitFor(() => expect(graphNodeIds()).toContain("vendor:added_1"));
-    await waitFor(() => expect(canvas.fits).toBeGreaterThan(before), { timeout: 2000 });
-  });
-
-  it("a switch of pipeline scope fits the scope when a node of it is outside the pane", async () => {
-    const where = measuredPane();
-    const { user } = await openTwoViews();
-    await toView(user, "pipeline");
-    await settle();
-    where.outside = true;
-    const before = canvas.fits;
-    await user.click(screen.getByTestId("pipeline-scope-profile_x"));
-    await waitFor(() => expect(canvas.fits).toBeGreaterThan(before), { timeout: 2000 });
-  });
-
-  it("a view whose nodes are all in the pane is left as it is", async () => {
-    measuredPane();
-    const { user } = await openTwoViews();
-    await toView(user, "pipeline");
-    await confirmABatch(user);
-    await settle();
-    const before = canvas.fits;
-    await toView(user, "topology");
-    await settle();
-    expect(canvas.fits).toBe(before);
-  });
-
-  it("a viewport the author set by hand in that view is not fitted, until the document changes", async () => {
-    const where = measuredPane();
-    const { user } = await openTwoViews();
-    // The author zooms in Topology, looks at Pipeline, and comes back.
-    turnWheel();
-    await toView(user, "pipeline");
-    await settle();
-    where.outside = true;
-    const before = canvas.fits;
-    await toView(user, "topology");
-    await settle();
-    expect(canvas.fits).toBe(before);
-
-    // A confirmed batch in the Pipeline view is a new document: the viewport
-    // set before it was set for another graph.
-    where.outside = false;
-    await toView(user, "pipeline");
-    await confirmABatch(user);
-    await settle();
-    where.outside = true;
-    const afterConfirm = canvas.fits;
-    await toView(user, "topology");
-    await waitFor(() => expect(canvas.fits).toBeGreaterThan(afterConfirm), { timeout: 2000 });
-  });
-
-  it("a viewport set by hand in the other view does not stop the fit of this one", async () => {
-    const where = measuredPane();
-    const { user } = await openTwoViews();
-    await toView(user, "pipeline");
-    turnWheel();
-    await settle();
-    where.outside = true;
-    const before = canvas.fits;
-    await toView(user, "topology");
-    await waitFor(() => expect(canvas.fits).toBeGreaterThan(before), { timeout: 2000 });
-  });
-
-  it("the author moves the viewport right after the switch: the fit that was waiting does not happen", async () => {
-    const where = measuredPane();
-    const { user } = await openTwoViews();
-    await toView(user, "pipeline");
-    await settle();
-    where.outside = true;
-    const before = canvas.fits;
-    await toView(user, "topology");
-    turnWheel();
-    await settle();
-    expect(canvas.fits).toBe(before);
-  });
-
-  it("a switch that comes with a node to show centres on that node and does not fit", async () => {
-    const where = measuredPane();
-    const { user } = await openTwoViews([POP_DIAGNOSTIC]);
-    await toView(user, "pipeline");
-    await settle();
-    where.outside = true;
-    const before = canvas.fits;
-    const row = screen
-      .getAllByTestId("diagnostic-row")
-      .find((r) => r.getAttribute("data-code") === POP_DIAGNOSTIC.code)!;
-    await user.click(row);
-    expect(screen.getByTestId("wb-app")).toHaveAttribute("data-view-mode", "topology");
-    await settle();
-    expect(canvas.fits).toBe(before);
   });
 });
 
@@ -800,27 +567,30 @@ describe("stale-selection-after-delete-or-rename", () => {
     });
     const { service: svc, user } = await service(preview, after);
     await editMode(user);
-    selectNode(OLD);
+    pressGraphNode(OLD);
     await waitFor(() =>
       expect(screen.getByTestId("graph-selection-actions")).toHaveAttribute("data-node-id", OLD),
     );
+    // Its fields are open in World: the pane asks the service about it.
+    await user.click(screen.getByTestId("open-fields"));
     await waitFor(() => expect(inspectCalls(svc.calls)).toContain(OLD));
     const asked = svc.calls.length;
 
     await confirmABatch(user);
+    // The renamed node is the selection: the fields of World are about it,
+    // and the node that is gone is never asked for.
+    await waitFor(() => expect(inspectCalls(svc.calls.slice(asked))).toContain(NEW));
+    expect(screen.getByTestId("entity-panel")).toHaveAttribute("data-node-id", NEW);
+    expect(inspectCalls(svc.calls.slice(asked))).not.toContain(OLD);
+    // So are the graph and its actions.
     await waitFor(() => expect(graphNodeIds()).toContain(NEW));
     expect(graphNodeIds()).not.toContain(OLD);
-    // The renamed node is the selection: the graph actions and the details
-    // pane are about it, and the node that is gone is never asked for.
     await waitFor(() =>
       expect(screen.getByTestId("graph-selection-actions")).toHaveAttribute("data-node-id", NEW),
     );
-    const later = inspectCalls(svc.calls.slice(asked));
-    expect(later).toContain(NEW);
-    expect(later).not.toContain(OLD);
-    expect(document.querySelector(`.react-flow__node[data-id="${NEW}"]`)).toHaveClass(
-      "wb-node-focused",
-    );
+    expect(screen.getByTestId("selection-id")).toHaveTextContent(NEW);
+    expect(canvasNode(NEW)).toHaveClass("wb-node-focused");
+    expect(inspectCalls(svc.calls.slice(asked))).not.toContain(OLD);
   });
 
   it("a confirmed delete of the selected node clears the selection", async () => {
@@ -841,18 +611,24 @@ describe("stale-selection-after-delete-or-rename", () => {
     });
     const { service: svc, user } = await service(preview, after);
     await editMode(user);
-    selectNode(OLD);
-    await waitFor(() => expect(inspectCalls(svc.calls)).toContain(OLD));
+    pressGraphNode(OLD);
     await user.click(screen.getByTestId("toggle-neighborhood"));
     expect(screen.getByTestId("focus-active-pill")).toHaveTextContent(OLD);
+    await user.click(screen.getByTestId("open-fields"));
+    await waitFor(() => expect(inspectCalls(svc.calls)).toContain(OLD));
     const asked = svc.calls.length;
 
     await confirmABatch(user);
+    // Nothing is selected: no fields in World, and no request names the node.
+    await waitFor(() => expect(screen.queryByTestId("entity-title")).toBeNull());
+    expect(screen.queryByTestId("entity-fallback")).toBeNull();
+    expect(screen.getByTestId("world-nothing-selected")).toBeInTheDocument();
+    // Nor on Graph: no node, no focus pill, no selection.
     await waitFor(() => expect(graphNodeIds()).not.toContain(OLD));
-    // Nothing is selected: no pane, no focus pill and no request names the node.
     expect(screen.queryByTestId("focus-active-pill")).toBeNull();
     expect(screen.queryByTestId("graph-selection-actions")).toBeNull();
-    expect(screen.queryByTestId("entity-fallback")).toBeNull();
+    expect(screen.getByTestId("selection-strip")).toHaveAttribute("data-selected", "none");
+    openView("world");
     expect(inspectCalls(svc.calls.slice(asked))).toEqual([]);
   });
 
@@ -878,7 +654,10 @@ describe("stale-selection-after-delete-or-rename", () => {
     await waitFor(() => expect(inspectCalls(svc.calls)).toContain(OLD));
     const asked = svc.calls.length;
     await user.click(screen.getByTestId("btn-undo"));
+    await waitFor(() => expect(screen.queryByTestId("entity-title")).toBeNull());
     await waitFor(() => expect(graphNodeIds()).not.toContain(OLD));
+    expect(screen.getByTestId("selection-strip")).toHaveAttribute("data-selected", "none");
+    openView("world");
     expect(inspectCalls(svc.calls.slice(asked))).toEqual([]);
   });
 
@@ -940,7 +719,7 @@ describe("stale-selection-after-delete-or-rename", () => {
       });
     }
 
-    const selected = () => screen.getByTestId("graph-selection-actions").getAttribute("data-node-id");
+    const selected = selectedOnGraph;
 
     async function confirmTheRename(user: User, calls: RecordedCall[]) {
       await editMode(user);
@@ -959,20 +738,19 @@ describe("stale-selection-after-delete-or-rename", () => {
       await waitFor(() => expect(graphNodeIds()).toContain(OLD));
       expect(graphNodeIds()).not.toContain(NEW);
       await waitFor(() => expect(selected()).toBe(OLD));
-      expect(document.querySelector(`.react-flow__node[data-id="${OLD}"]`)).toHaveClass(
-        "wb-node-focused",
-      );
-      // The pane is about the node under its old id; the id that is gone is
-      // not asked for.
+      expect(canvasNode(OLD)).toHaveClass("wb-node-focused");
+      // The fields of World are about the node under its old id; the id that
+      // is gone is not asked for.
+      openView("world");
       await waitFor(() => expect(inspectCalls(svc.calls.slice(asked))).toContain(OLD));
       expect(inspectCalls(svc.calls.slice(asked))).not.toContain(NEW);
 
       asked = svc.calls.length;
-      await user.click(screen.getByTestId("btn-redo"));
-      await waitFor(() => expect(graphNodeIds()).toContain(NEW));
-      await waitFor(() => expect(selected()).toBe(NEW));
+      await user.click(menuControl("btn-redo"));
       await waitFor(() => expect(inspectCalls(svc.calls.slice(asked))).toContain(NEW));
       expect(inspectCalls(svc.calls.slice(asked))).not.toContain(OLD);
+      await waitFor(() => expect(graphNodeIds()).toContain(NEW));
+      await waitFor(() => expect(selected()).toBe(NEW));
 
       // And back once more: the page still knows what the undo takes back.
       await user.click(screen.getByTestId("btn-undo"));
@@ -982,12 +760,13 @@ describe("stale-selection-after-delete-or-rename", () => {
     it("a selection of another node is left alone", async () => {
       const { service: svc, user } = await renameService();
       await confirmTheRename(user, svc.calls);
-      selectNode("vendor:vendor_alpha");
+      pressGraphNode("vendor:vendor_alpha");
       await waitFor(() => expect(selected()).toBe("vendor:vendor_alpha"));
       await user.click(screen.getByTestId("btn-undo"));
       await waitFor(() => expect(graphNodeIds()).toContain(OLD));
       await waitFor(() => expect(screen.getByTestId("session-revision")).toHaveTextContent("rev 2"));
-      await waitFor(() => expect(screen.getByTestId("btn-redo")).toBeEnabled());
+      await waitFor(() => expect(menuControl("btn-redo")).toBeEnabled());
+      closeMenu();
       expect(selected()).toBe("vendor:vendor_alpha");
     });
 
@@ -1012,6 +791,8 @@ describe("stale-selection-after-delete-or-rename", () => {
       await user.click(screen.getByTestId("btn-undo"));
       await waitFor(() => expect(graphNodeIds()).toContain(OLD));
       await waitFor(() => expect(screen.queryByTestId("graph-selection-actions")).toBeNull());
+      openView("world");
+      expect(screen.queryByTestId("entity-title")).toBeNull();
       expect(inspectCalls(svc.calls.slice(asked))).toEqual([]);
     });
   });
@@ -1125,28 +906,27 @@ describe("viewer-badge-stale-after-text-edit", () => {
 
   it("with no session, editing the YAML text returns the badge to 'no run'", async () => {
     const { user } = await viewerService();
-    const pane = screen.getByTestId("yaml-input");
     const badge = () => screen.getByTestId("valid-badge");
     expect(badge()).toHaveAttribute("data-valid", "unknown");
 
-    fireEvent.change(pane, { target: { value: VALID_TEXT } });
+    pasteYaml(VALID_TEXT);
     await user.click(screen.getByTestId("btn-validate"));
     await waitFor(() => expect(badge()).toHaveAttribute("data-valid", "true"));
     expect(badge()).toHaveTextContent("VALID");
 
     // POST /validate has not seen this text.
-    fireEvent.change(pane, { target: { value: VALID_TEXT.replace("v0", "v9") } });
+    pasteYaml(VALID_TEXT.replace("v0", "v9"));
     expect(badge()).toHaveAttribute("data-valid", "unknown");
     expect(badge()).toHaveTextContent("no run");
-    // The graph of the last run is still there to look at.
+    // The graph of the last run is still there to look at, on Graph.
     expect(graphNodeIds().length).toBeGreaterThan(0);
 
     // The validated text again: the verdict is about this text.
-    fireEvent.change(pane, { target: { value: VALID_TEXT } });
+    pasteYaml(VALID_TEXT);
     expect(badge()).toHaveAttribute("data-valid", "true");
 
     // And a run on the edited text gives it a verdict of its own.
-    fireEvent.change(pane, { target: { value: VALID_TEXT.replace("v0", "v9") } });
+    pasteYaml(VALID_TEXT.replace("v0", "v9"));
     await user.click(screen.getByTestId("btn-validate"));
     await waitFor(() => expect(badge()).toHaveAttribute("data-valid", "true"));
   });
@@ -1209,10 +989,9 @@ describe("diagnostic-field-not-opened-for-schema-errors (UI side)", () => {
     return ctx;
   }
 
-  const row = () =>
-    screen.getAllByTestId("diagnostic-row").find((r) => r.getAttribute("data-code") === "E_POP_COUNT_INVALID")!;
+  const row = () => checkRow("E_POP_COUNT_INVALID");
 
-  it("in Edit a click selects the diagnostic's node and opens the field its field_path names", async () => {
+  it("in Edit Open party selects the diagnostic's node and opens the field its field_path names", async () => {
     const { user } = await openWith({
       code: "E_POP_COUNT_INVALID",
       message: "pop_count must be > 0",
@@ -1225,26 +1004,28 @@ describe("diagnostic-field-not-opened-for-schema-errors (UI side)", () => {
     });
     await editMode(user);
     expect(row()).toHaveAttribute("data-has-target", "true");
-    await user.click(row());
+    await user.click(within(row()).getByTestId("open-party"));
 
+    expect(screen.getByTestId("view-world")).toBeInTheDocument();
     const slot = screen.getByTestId("slot-entity");
     expect(slot).toHaveAttribute("data-focus-node-id", "pop:pop_main");
     // The field path, not the loader's index path, is the field to open.
     expect(slot).toHaveAttribute("data-focus-path", FIELD);
     expect(slot).toHaveAttribute("data-focus-code", "E_POP_COUNT_INVALID");
-    expect(screen.queryByTestId("diagnostic-no-target-fallback")).toBeNull();
-    expect(document.querySelector('.react-flow__node[data-id="pop:pop_main"]')).toHaveClass(
-      "wb-node-focused",
-    );
     // The pane's field with that data-path is the one marked.
     await waitFor(() => {
       const marked = slot.querySelectorAll('[data-field-focused="true"]');
       expect(marked).toHaveLength(1);
       expect(marked[0]).toHaveAttribute("data-path", FIELD);
     });
+    expect(row()).toHaveAttribute("data-focused", "true");
+    expect(screen.queryByTestId("diagnostic-no-target-fallback")).toBeNull();
+    // Show on graph highlights the same node.
+    await user.click(within(row()).getByTestId("show-on-graph"));
+    expect(canvasNode("pop:pop_main")).toHaveClass("wb-node-focused");
   });
 
-  it("from the Pipeline view the click shows the topology node it names", async () => {
+  it("from the Pipeline graph Show on graph shows the topology node it names", async () => {
     const { user } = await openWith({
       code: "E_POP_COUNT_INVALID",
       message: "pop_count must be > 0",
@@ -1255,11 +1036,16 @@ describe("diagnostic-field-not-opened-for-schema-errors (UI side)", () => {
       field_path: FIELD,
     });
     await editMode(user);
-    // No graph_view on the diagnostic, and the page is not in topology.
+    // No graph_view on the diagnostic, and Graph is not on the topology.
+    openView("graph");
     await user.click(screen.getByTestId("btn-view-pipeline"));
     expect(screen.getByTestId("wb-app")).toHaveAttribute("data-view-mode", "pipeline");
-    await user.click(row());
+    await user.click(within(row()).getByTestId("show-on-graph"));
+    expect(screen.getByTestId("view-graph")).toBeInTheDocument();
     expect(screen.getByTestId("wb-app")).toHaveAttribute("data-view-mode", "topology");
+    expect(screen.getByTestId("selection-id")).toHaveTextContent("pop:pop_main");
+    // Open fields on that selection opens the field the diagnostic names.
+    await user.click(screen.getByTestId("open-fields"));
     expect(screen.getByTestId("slot-entity")).toHaveAttribute("data-focus-path", FIELD);
   });
 
@@ -1274,7 +1060,7 @@ describe("diagnostic-field-not-opened-for-schema-errors (UI side)", () => {
       section: "world",
     });
     await editMode(user);
-    await user.click(row());
+    await user.click(within(row()).getByTestId("open-party"));
     expect(screen.getByTestId("slot-entity")).toHaveAttribute("data-focus-path", FIELD);
   });
 });
@@ -1459,14 +1245,19 @@ describe("batch tray", () => {
   it("the tray is shown in Edit only, and a closed draft takes its batch with it", async () => {
     const { user } = await trayService();
     await queue(user, "set_money", async () => {});
-    await user.click(screen.getByTestId("mode-inspect"));
+    setMode("inspect");
     expect(screen.queryByTestId("batch-tray")).toBeNull();
-    await user.click(screen.getByTestId("mode-edit"));
+    setMode("edit");
     expect(trayOps()).toEqual(["set_money"]);
+    // The tray is under the chrome on every view.
+    for (const view of ["graph", "kits", "checks", "assistant", "draft", "world"] as const) {
+      openView(view);
+      expect(trayOps()).toEqual(["set_money"]);
+    }
 
-    await user.click(screen.getByTestId("btn-close-session"));
+    await user.click(menuControl("btn-close-session"));
     await screen.findByTestId("session-none");
-    fireEvent.change(screen.getByTestId("yaml-input"), { target: { value: "config_version: v0\n" } });
+    pasteYaml("config_version: v0\n");
     await user.click(screen.getByTestId("btn-open-text"));
     await screen.findByTestId("session-status");
     await editMode(user);
@@ -1553,14 +1344,15 @@ describe("page-hangs-after-a-closed-session (layout loop with no document)", () 
     // An open document is laid out once per change, not in a loop.
     expect(await passesWhileIdle()).toBe(0);
 
-    await user.click(screen.getByTestId("btn-close-session"));
+    await user.click(menuControl("btn-close-session"));
     await screen.findByTestId("session-none");
-    // The closed session left the Pipeline view open on no document.
+    // The closed session left the Pipeline graph chosen, on no document.
     expect(screen.getByTestId("wb-app")).toHaveAttribute("data-view-mode", "pipeline");
     expect(graphNodeIds()).toEqual([]);
     expect(await passesWhileIdle()).toBe(0);
 
-    // One character in the YAML pane changes no graph: nothing is laid out.
+    // One character in the YAML of Draft changes no graph: nothing is laid out.
+    openView("draft");
     const before = layoutPass.calls;
     await user.type(screen.getByTestId("yaml-input"), "x");
     await pause(150);
@@ -1576,15 +1368,14 @@ describe("page-hangs-after-a-closed-session (layout loop with no document)", () 
       extra: (call) =>
         call.method === "POST" && call.path === "/analyze" ? ok(state.analysis) : undefined,
     });
-    fireEvent.change(screen.getByTestId("yaml-input"), {
-      target: { value: "config_version: v0\n" },
-    });
+    pasteYaml("config_version: v0\n");
     await user.click(screen.getByTestId("btn-analyze"));
     await waitFor(() => expect(graphNodeIds()).toContain("pop:pop_main"));
     await user.click(screen.getByTestId("btn-view-pipeline"));
     await waitFor(() => expect(graphNodeIds()).toEqual(["pv_super:profile_x"]));
     expect(await passesWhileIdle()).toBe(0);
 
+    openView("draft");
     const before = layoutPass.calls;
     await user.type(screen.getByTestId("yaml-input"), "x");
     await pause(150);
@@ -1594,10 +1385,7 @@ describe("page-hangs-after-a-closed-session (layout loop with no document)", () 
 });
 
 // --------------------------------------------------------------------------
-describe("the view is fitted when the whole graph is replaced", () => {
-  /** Longer than the later of the two timers a fit waits for. */
-  const settle = () => new Promise((done) => setTimeout(done, 800));
-
+describe("a viewer run while a session is open", () => {
   const stage = (profile: string, name: string): AnalyzeNode => ({
     id: `pv:${profile}:intent:${name}`,
     kind: "pv_intent",
@@ -1646,67 +1434,21 @@ describe("the view is fitted when the whole graph is replaced", () => {
     });
   }
 
-  it("Analyze with no session open fits the view, also right after a session was closed", async () => {
-    const state = worldWithTwoProfiles();
-    const { user } = await sessionService(state);
-    await screen.findByTestId("session-status");
-    await waitFor(() => expect(graphNodeIds()).toContain("pop:pop_main"));
-    await settle();
-
-    await user.click(screen.getByTestId("btn-close-session"));
-    await screen.findByTestId("session-none");
-    await waitFor(() => expect(graphNodeIds()).toEqual([]));
-    await settle();
-    const closed = canvas.fits;
-
-    // The closed draft's text is still in the pane: the viewer analyzes it.
-    await user.click(screen.getByTestId("btn-analyze"));
-    await waitFor(() => expect(graphNodeIds()).toContain("pop:pop_main"));
-    await settle();
-    // Once the nodes are drawn, and once more after it.
-    expect(canvas.fits - closed).toBe(2);
-
-    // Every later analysis of the viewer is a new graph too.
-    const first = canvas.fits;
-    await user.click(screen.getByTestId("btn-analyze"));
-    await settle();
-    expect(canvas.fits - first).toBe(2);
-  });
-
-  it("Analyze while a session is open changes nothing of the session's view", async () => {
+  it("Analyze while a session is open changes nothing of the session's graph", async () => {
     const state = worldWithTwoProfiles();
     const { service, user } = await sessionService(state);
     await screen.findByTestId("session-status");
     await waitFor(() => expect(graphNodeIds()).toContain("pop:pop_main"));
-    await settle();
-    const before = canvas.fits;
+    pressGraphNode("pop:pop_main");
+    const nodes = graphNodeIds();
+    const positions = nodePositions();
+    openView("draft");
     await user.click(screen.getByTestId("btn-analyze"));
     await waitFor(() => expect(service.callsTo("POST", "/analyze")).toHaveLength(1));
-    await settle();
-    expect(canvas.fits).toBe(before);
-  });
-
-  it("Expand all and Collapse all fit the aggregate Pipeline view", async () => {
-    const state = worldWithTwoProfiles();
-    const { user } = await sessionService(state);
-    await screen.findByTestId("session-status");
-    await waitFor(() => expect(graphNodeIds()).toContain("pop:pop_main"));
-    await user.click(screen.getByTestId("btn-view-pipeline"));
-    await waitFor(() =>
-      expect(graphNodeIds()).toEqual(["pv_super:profile_x", "pv_super:profile_y"]),
-    );
-    await settle();
-
-    const collapsed = canvas.fits;
-    await user.click(screen.getByTestId("btn-expand-all"));
-    await waitFor(() => expect(graphNodeIds()).toHaveLength(4));
-    await settle();
-    expect(canvas.fits - collapsed).toBe(2);
-
-    const expanded = canvas.fits;
-    await user.click(screen.getByTestId("btn-collapse-all"));
-    await waitFor(() => expect(graphNodeIds()).toHaveLength(2));
-    await settle();
-    expect(canvas.fits - expanded).toBe(2);
+    // The graph is the session's, as it was: the same nodes on the same
+    // spots, and the same selection.
+    expect(graphNodeIds()).toEqual(nodes);
+    expect(nodePositions()).toEqual(positions);
+    expect(screen.getByTestId("selection-id")).toHaveTextContent("pop:pop_main");
   });
 });

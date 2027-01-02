@@ -240,8 +240,14 @@ def issuer_profile(profile_id: str, *, self_product_role: str, balance_container
     transfers they trigger when paid, the spend and refund postings and
     transfers, `Withdraw` forwarded to the funding rail, and a terminal
     `Onboard` intent (spec 97 §Kits); a fee may be triggered by `Onboard`.
-    Settlement and fee payments are sourced from the two claims at the
-    correspondent."""
+    The purchase and refund ids the profile posts on are declared as
+    incoming intents with no onward route (ADR-0012 decision 37), so that
+    the posting triggers are known to the loader before any channel
+    forwards them (`E_FEE_TRIGGER_UNKNOWN`, ADR-0008 decision 102). An
+    instrument is the last product of a purchase either way: it runs the
+    same stages on a declared id with no destination as on an id its profile
+    does not declare. Settlement and fee payments are sourced from the two
+    claims at the correspondent."""
     own = _role(self_product_role)
     holder = _role(CTX_HOLDER_PLACEHOLDER)
     settlement_claim = {"custodian_role": CORRESPONDENT_ROLE, "claim_ref": settlement_claim_ref}
@@ -275,6 +281,8 @@ def issuer_profile(profile_id: str, *, self_product_role: str, balance_container
         *forwarding_intents(profile_id, [(WITHDRAW_ROOT, withdraw_payout_intent_id)],
                             FUNDING_RAIL_ROLE),
         terminal_intent(profile_id, ONBOARD_ROOT),
+        terminal_intent(profile_id, spend_intent_id),
+        terminal_intent(profile_id, refund_intent_id),
         ledger(customer, "Customer", holder),
         ledger(settlement, "Settlement"),
         ledger(WITHDRAWN_FUNDS_LEDGER_REF, "Withdrawn"),

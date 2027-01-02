@@ -17,6 +17,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import App from "../App";
 import { findings, onlyFix, smallService } from "./previewFindingsHarness";
+import { diagnosticCodes, openView, setMode } from "./viewHarness";
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -80,7 +81,8 @@ async function giveArgument(user: User, name: string, value: string) {
 
 /** Open the form of `unbind_pop_custodian` and give its arguments. */
 async function openUnbankForm(user: User) {
-  await user.click(screen.getByTestId("mode-edit"));
+  setMode("edit");
+  openView("world");
   const filter = await screen.findByTestId("operations-filter");
   await user.clear(filter);
   await user.type(filter, UNBANK[0].op);
@@ -168,9 +170,7 @@ describe("App: a companion fix of an MCP host's proposal", () => {
     expect(service.state.applied_operations).toEqual([...UNBANK, ...FIX.operations]);
     expect(service.state.undo_depth).toBe(1);
     await waitFor(() => expect(screen.getByTestId("btn-undo")).toBeEnabled());
-    expect(screen.queryAllByTestId("diagnostic-row").map((r) => r.getAttribute("data-code"))).not.toContain(
-      FIX.code,
-    );
+    expect(diagnosticCodes()).not.toContain(FIX.code);
 
     await user.click(screen.getByTestId("btn-undo"));
     await waitFor(() => expect(service.callsTo("POST", "/undo")).toHaveLength(1));
@@ -240,6 +240,7 @@ describe("App: a proposal of the assistant", () => {
     expect(proposal.companion_fixes).toHaveLength(1);
     expect(proposal.route_mismatches).toHaveLength(1);
 
+    openView("assistant");
     await waitFor(() => expect(screen.getByTestId("assistant-input")).toBeEnabled());
     await user.type(screen.getByTestId("assistant-input"), asked.request!.text);
     await user.click(screen.getByTestId("assistant-send"));
@@ -275,6 +276,7 @@ describe("App: a proposal of the assistant", () => {
   it("Confirm applies the assistant's batch with the fix; Undo takes all of it back", async () => {
     const { service, user } = await start();
     const asked = findings.assistantUnbank();
+    openView("assistant");
     await waitFor(() => expect(screen.getByTestId("assistant-input")).toBeEnabled());
     await user.type(screen.getByTestId("assistant-input"), asked.request!.text);
     await user.click(screen.getByTestId("assistant-send"));
@@ -357,6 +359,7 @@ describe("App: a proposal of the assistant that arrives while the author has a d
   /** Ask the assistant for the batch of two; its answer is held back. */
   async function askHeld(user: User) {
     const asked = findings.assistantKiosk();
+    openView("assistant");
     await waitFor(() => expect(screen.getByTestId("assistant-input")).toBeEnabled());
     await user.type(screen.getByTestId("assistant-input"), asked.request!.text);
     const release = holdAnswers("/assistant/message");
@@ -364,8 +367,10 @@ describe("App: a proposal of the assistant that arrives while the author has a d
     return { proposal: asked.body.preview!, release };
   }
 
-  /** The answer has arrived: the panel lists its proposal. */
+  /** The answer has arrived: the panel lists its proposal. The author may
+   *  have looked at another view meanwhile; the conversation is kept. */
   async function answered(previewId: string) {
+    openView("assistant");
     await waitFor(() =>
       expect(
         screen.queryAllByTestId("assistant-proposal").map((li) => li.getAttribute("data-preview-id")),

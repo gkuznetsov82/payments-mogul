@@ -5,9 +5,10 @@
 // connections of the node. The raw analysis payload (`attrs`) stays
 // available as a collapsed secondary view; it is not the main content.
 //
-// When an editor session is open, EntityPanel (rendered beside this pane)
-// carries the labeled fields of the selected entity, from the session's
-// inspect route. `connectionsOnly` then reduces this pane to what connects
+// The pane is part of World (views/WorldView.tsx, chapter 104): with no
+// session it is what World shows of a selection of the viewer. When an
+// editor session is open, EntityPanel (rendered above this pane) carries the
+// labeled fields of the selected entity, from the session's inspect route. `connectionsOnly` then reduces this pane to what connects
 // the selection (the connections of a node; the two ends of an edge and its
 // cross-pipeline jump), so the two read as one pane: fields first,
 // connections after.

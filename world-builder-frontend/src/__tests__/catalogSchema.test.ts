@@ -19,6 +19,7 @@ import {
   resolveSchema,
   scopesOf,
   suggestedIdFor,
+  typedFieldsOf,
   valueOf,
   type SchemaFrame,
 } from "../lib/catalogSchema";
@@ -287,6 +288,137 @@ describe("offered (catalog contract §3.2)", () => {
       ["typed", "typed in this form"],
     ]);
     expect(withTokens.find((o) => o.id === "typed")?.entry).toBeNull();
+  });
+});
+
+// ADR-0012 decision 38 / spec 97 §Companion fixes: "The issuer-profile picker
+// offers profiles that post on `customer_funds`. The funding-rail picker
+// offers products whose profile declares `Load`. The custodian-role picker
+// offers `CustodianProduct`. The author may still type an id the picker does
+// not offer." The entries carry the three fields; the marks name them in
+// `where`. The index is written by hand: no id of a shipped world.
+describe("the narrowed pickers (decision 38): `where` on the fields of the entries", () => {
+  const index: ReferenceIndex = {
+    profile: [
+      { id: "card_issuing", label: "card_issuing", vendor: ["v_cards"], product: ["card"], posts_customer_funds: true },
+      { id: "acquiring", label: "acquiring", vendor: ["v_acq"], product: ["acq"], posts_customer_funds: false },
+      { id: "rail", label: "rail", vendor: ["v_rail"], product: ["topup"], posts_customer_funds: false },
+      // An entry without the field is not one that posts.
+      { id: "bare", label: "bare", vendor: [], product: [] },
+    ],
+    product: [
+      { id: "card", label: "Card", vendor: "v_cards", product_class: "RetailPayment-Card-Prepaid", profile: "card_issuing", declares_load: false },
+      { id: "topup", label: "Top-up rail", vendor: "v_rail", product_class: "SinkProduct", profile: "rail", declares_load: true },
+      { id: "acq", label: "Acquiring", vendor: "v_acq", product_class: "SinkProduct", profile: "acquiring", declares_load: false },
+      { id: "accounts", label: "Accounts", vendor: "v_bank", product_class: "CustodianProduct", profile: "banking", declares_load: true },
+    ],
+    role: [
+      { id: "bank_role", label: "bank_role (accounts)", vendor: "v_cards", product: "card", profile: "card_issuing", selector: { product_id: "accounts" }, resolves_to_class: "CustodianProduct" },
+      { id: "rail_role", label: "rail_role (topup)", vendor: "v_cards", product: "card", profile: "card_issuing", selector: { product_id: "topup" }, resolves_to_class: "SinkProduct" },
+      { id: "self", label: "self (v_cards)", vendor: "v_cards", product: "card", profile: "card_issuing", selector: { agent_id: "v_cards" }, resolves_to_class: null },
+      // The same role name on another product, where it names no custodian.
+      { id: "bank_role", label: "bank_role (acq)", vendor: "v_rail", product: "topup", profile: "rail", selector: { product_id: "acq" }, resolves_to_class: "SinkProduct" },
+      { id: "keeper", label: "keeper (accounts)", vendor: "v_rail", product: "topup", profile: "rail", selector: { product_id: "accounts" }, resolves_to_class: "CustodianProduct" },
+    ],
+    context_role: [{ id: "ctx.pop", label: "ctx.pop" }],
+  };
+  const custodian = { resolves_to_class: "CustodianProduct" };
+
+  it("the issuer-profile picker omits a profile that does not post on customer_funds", () => {
+    const mark: RefMark = { kind: "profile", where: { posts_customer_funds: true } };
+    expect(offered(index, mark)).toEqual(["card_issuing"]);
+    expect(pickerOptions(index, mark).map((o) => o.id)).toEqual(["card_issuing"]);
+    // Without the mark the picker offers every profile.
+    expect(offered(index, { kind: "profile" })).toEqual(["card_issuing", "acquiring", "rail", "bare"]);
+  });
+
+  it("the funding-rail picker omits a product whose profile does not declare Load, with its vendor scope and its classes as before", () => {
+    const mark: RefMark = { kind: "product", vendor: "vendor_id", where: { declares_load: true } };
+    expect(offered(index, mark)).toEqual(["topup", "accounts"]);
+    expect(offered(index, mark, { vendor: "v_rail" })).toEqual(["topup"]);
+    expect(offered(index, mark, { vendor: "v_cards" })).toEqual([]);
+    expect(offered(index, { ...mark, classes: ["SinkProduct"] })).toEqual(["topup"]);
+  });
+
+  it("the custodian-role picker offers only the roles that resolve to a CustodianProduct", () => {
+    // Of one product (a claim of an existing product), of one profile (a
+    // claim end of a rule), and of the whole draft while neither is given.
+    const ofProduct: RefMark = { kind: "role", product: "product_id", where: custodian };
+    expect(offered(index, ofProduct, { product: "card" })).toEqual(["bank_role"]);
+    expect(offered(index, ofProduct, { product: "topup" })).toEqual(["keeper"]);
+    expect(offered(index, ofProduct)).toEqual(["bank_role", "keeper"]);
+    const ofProfile: RefMark = { kind: "role", profile: "pipeline_profile_id", where: custodian };
+    expect(offered(index, ofProfile, { profile: "rail" })).toEqual(["keeper"]);
+    // A role that names no product by product_id resolves to no class.
+    expect(offered(index, { kind: "role", where: { resolves_to_class: null } })).toEqual(["self"]);
+    // The entry shown for a shared role name is the one that resolves to a custodian.
+    expect(pickerOptions(index, ofProduct)[0].entry?.product).toBe("card");
+    // A context reference or a token the mark asks for is not an entry: it stays.
+    expect(offered(index, { ...ofProduct, context: true, also: ["load_payer"] }, { product: "card" })).toEqual([
+      "bank_role",
+      "ctx.pop",
+      "load_payer",
+    ]);
+  });
+
+  describe("a role typed in the same form (`keys_of`)", () => {
+    // The product is new: no role of the draft is its own, and the picker
+    // offers the keys typed in the map of role selectors.
+    const mark: RefMark = { kind: "role", keys_of: "entity_roles", product: "product_id", where: custodian };
+    const typed = {
+      to_bank: { product_id: "accounts" },
+      to_bank_of: { product_id: "accounts", agent_id: "v_bank" },
+      to_rail: { product_id: "topup" },
+      to_vendor: { agent_id: "v_bank" },
+      to_sink: { local: true },
+      to_new: { product_id: "made_in_this_batch" },
+      wrong_vendor: { product_id: "accounts", agent_id: "v_rail" },
+    };
+    const keys = [...Object.keys(typed), "nothing_yet"];
+
+    it("reads what the selector typed under each key resolves to", () => {
+      expect(typedFieldsOf(index, mark, typed)).toEqual({
+        to_bank: { resolves_to_class: "CustodianProduct" },
+        to_bank_of: { resolves_to_class: "CustodianProduct" },
+        to_rail: { resolves_to_class: "SinkProduct" },
+        // No product named by product_id: no class.
+        to_vendor: { resolves_to_class: null },
+        to_sink: { resolves_to_class: null },
+        // A product the draft does not have, or not under that vendor: not known.
+        to_new: {},
+        wrong_vendor: {},
+      });
+      // Only a role is read off a selector.
+      expect(typedFieldsOf(index, { kind: "container", keys_of: "containers" }, typed)).toEqual({});
+      expect(typedFieldsOf(null, mark, { to_bank: { product_id: "accounts" } })).toEqual({ to_bank: {} });
+    });
+
+    it("leaves out a typed role the form shows to be no custodian, and keeps what it cannot tell", () => {
+      const fields = typedFieldsOf(index, mark, typed);
+      const values = { product: "new_card" };
+      expect(offered(index, mark, values, keys, fields)).toEqual([
+        "to_bank",
+        "to_bank_of",
+        "to_new",
+        "wrong_vendor",
+        "nothing_yet",
+      ]);
+      expect(pickerOptions(index, mark, values, keys, fields).map((o) => [o.id, o.detail])).toEqual([
+        ["to_bank", "typed in this form"],
+        ["to_bank_of", "typed in this form"],
+        ["to_new", "typed in this form"],
+        ["wrong_vendor", "typed in this form"],
+        ["nothing_yet", "typed in this form"],
+      ]);
+    });
+
+    it("a mark without `where` offers every typed key, whatever it resolves to", () => {
+      const plain: RefMark = { kind: "role", keys_of: "entity_roles", product: "product_id" };
+      const fields = typedFieldsOf(index, plain, typed);
+      expect(offered(index, plain, { product: "new_card" }, keys, fields)).toEqual(keys);
+      // And without the fields the keys are offered as the reference reading offers them.
+      expect(offered(index, mark, { product: "new_card" }, keys)).toEqual(keys);
+    });
   });
 });
 

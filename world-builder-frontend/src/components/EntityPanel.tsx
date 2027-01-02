@@ -2,8 +2,9 @@
 // decision 21): read-only in Inspect, a form in Edit. The raw analysis
 // payload is a collapsed secondary view, never the main content.
 //
-// App.tsx renders this in the right pane, under the "Details" heading,
-// whenever a session is open. The pane fetches
+// World renders this beside its list (views/WorldView.tsx, chapter 104)
+// whenever a session is open: the fields of the party that is selected, on
+// Graph or in the list. The pane fetches
 // `GET /session/{id}/inspect` (lib/inspectApi.ts; the contract is the
 // docstring of engine/world_builder/editor/inspect.py) and renders what the
 // service answers without knowing the config schema: `sections[].fields[]`
@@ -47,6 +48,13 @@
 //                    shape from the catalog such a field has no input here:
 //                    it is shown as it is, with a button that opens the form
 //                    of its operation.
+//   local            optional. Labeled fields the page built itself, in the
+//                    shape of the contract: the fields of a config section,
+//                    read from the draft document (views/sectionFields.ts). A
+//                    section is no node of the analysis, so nothing is asked
+//                    of the service for it; the pane shows `local` as it
+//                    shows an answer of the route, with the same inputs in
+//                    Edit. `nodeId` and `target` are not read while it is set.
 //
 // When the route does not answer labeled fields (404 `node_not_found`: the
 // draft has no such entity; 409 `document_unparsed`: the draft is not a YAML
@@ -100,6 +108,7 @@ export interface EntityPanelProps {
   target?: DetailsTarget;
   onSelectNode?: (nodeId: string) => void;
   catalog?: Catalog | null;
+  local?: InspectPayload | null;
 }
 
 // ------------------------------------------------------------------ wording
@@ -391,6 +400,7 @@ export function EntityPanel({
   target,
   onSelectNode,
   catalog = null,
+  local = null,
 }: EntityPanelProps) {
   const sessionId = session?.session_id ?? null;
   const revision = session?.revision ?? null;
@@ -402,13 +412,15 @@ export function EntityPanel({
   // The node the service knows the selected node by; null for a selected node
   // the service cannot inspect, which is then not asked for.
   const inspectId = nodeId ? inspectedNodeId(nodeId, session?.analysis) : null;
+  const localKey = local ? `local:${local.node_id}` : null;
   const selection = useMemo<InspectSelection | null>(() => {
+    if (localKey) return null;
     if (nodeId) return inspectId ? { type: "node", nodeId: inspectId } : null;
     if (edgeSource !== null && edgeTarget !== null && edgeKind !== null) {
       return { type: "edge", source: edgeSource, target: edgeTarget, kind: edgeKind };
     }
     return null;
-  }, [nodeId, inspectId, edgeSource, edgeTarget, edgeKind]);
+  }, [localKey, nodeId, inspectId, edgeSource, edgeTarget, edgeKind]);
   const key = selectionKey(selection);
 
   const [load, setLoad] = useState<LoadState>(NOTHING);
@@ -458,9 +470,15 @@ export function EntityPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId, revision, key]);
 
+  // What was typed for one section is not carried to another, nor to another
+  // revision of the draft.
+  useEffect(() => {
+    if (localKey) setDrafts({});
+  }, [localKey, revision]);
+
   // A draft belongs to the selection it was typed for.
   const current = load.key === key ? load : NOTHING;
-  const fetched = current.payload;
+  const fetched = local ?? current.payload;
   const analysis = session?.analysis;
   const fallback = useMemo(
     () => (selection && !fetched ? fallbackPayload(selection, target, analysis) : null),
@@ -478,7 +496,7 @@ export function EntityPanel({
   // FieldFocusScope marks and focuses the field by its `data-path`). A section
   // the author folded would hide it, so every section is unfolded first.
   const rootRef = useRef<HTMLDivElement>(null);
-  const focus = useFieldFocus(nodeId);
+  const focus = useFieldFocus(local ? local.node_id : nodeId);
   const focusNonce = focus?.nonce ?? null;
   useEffect(() => {
     if (focusNonce === null) return;
@@ -496,11 +514,11 @@ export function EntityPanel({
     className: "wb-entity-panel",
     "data-testid": "entity-panel",
     "data-mode": mode,
-    "data-node-id": nodeId ?? "",
+    "data-node-id": local ? local.node_id : (nodeId ?? ""),
     "data-revision": session.revision,
   };
 
-  if (!selection || !payload) {
+  if ((!selection && !local) || !payload) {
     return <div {...rootProps} data-state="empty" />;
   }
 
@@ -807,7 +825,7 @@ export function EntityPanel({
         body
       )}
       <details className="wb-entity-raw" data-testid="entity-raw">
-        <summary>Raw analysis payload</summary>
+        <summary>{local ? "Raw section of the draft" : "Raw analysis payload"}</summary>
         <pre data-testid="entity-raw-json">{JSON.stringify(payload.raw ?? {}, null, 2)}</pre>
       </details>
     </div>

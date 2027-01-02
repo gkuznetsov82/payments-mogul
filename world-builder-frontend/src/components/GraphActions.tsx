@@ -7,7 +7,8 @@
 // `on_reference`; when references remain the service refuses it and the
 // guided delete dialog takes over (spec 97 §Delete).
 //
-// App.tsx renders this in the left pane in Edit mode. It changes nothing by
+// Graph renders this above the canvas in Edit mode (views/GraphView.tsx,
+// chapter 104 §Graph). It changes nothing by
 // itself: an action opens a form or a preview, and only Confirm applies.
 //
 // PROPS

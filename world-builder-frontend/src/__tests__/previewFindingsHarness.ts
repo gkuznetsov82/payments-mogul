@@ -4,8 +4,9 @@
  * written by fixtures/capture_preview_findings.py) and a mocked `fetch` that
  * answers one editor process holding the small world of that capture.
  *
- * `default_*` are previews on the shipped default world; `small_*` are whole
- * flows on a small world built from the kits. A preview body of the fixture
+ * `default_*` are previews on the shipped default world (`default_offer_*`
+ * and `default_withheld_*` after the setup batches of the capture script);
+ * `small_*` are whole flows on a small world built from the kits. A preview body of the fixture
  * is as the service answered it, without `document` and `analysis`.
  */
 
@@ -47,6 +48,22 @@ export const findings = {
   both: () => cap<PreviewBody>("default_both"),
   /** An edit that gives neither. */
   unrelated: () => cap<PreviewBody>("default_unrelated"),
+
+  // The default world with its Pop unbanked and a second fee per load on the
+  // rail, under an id of its own, triggered by `Load` alone (criterion 33).
+  /** Banking the Pop again: invalid, the debtor fix and one optional change. */
+  offerBank: () => cap<PreviewBody>("default_offer_bank"),
+  /** The same batch followed by the fix's operations: valid, the optional change alone. */
+  offerBankFixed: () => cap<PreviewBody>("default_offer_bank_fixed"),
+  /** The batch, the fix and the optional change: valid, nothing offered. */
+  offerBankFixedOffered: () => cap<PreviewBody>("default_offer_bank_fixed_offered"),
+
+  // The default world with a fee side read through a role that both issuers
+  // bind to the first issuer's vendor (criterion 38).
+  /** A second product on that issuer: invalid, a fix for the other sides and one withheld fix. */
+  withheldSecondProduct: () => cap<PreviewBody>("default_withheld_second_product"),
+  /** The same batch followed by the fix's operations: still invalid, no fix, the withheld fix alone. */
+  withheldSecondProductFixed: () => cap<PreviewBody>("default_withheld_second_product_fixed"),
 
   // The small world, with one banked Pop.
   /** The draft the page attaches to: two MCP proposals and two of the assistant wait. */

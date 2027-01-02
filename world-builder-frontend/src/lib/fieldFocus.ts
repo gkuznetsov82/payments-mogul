@@ -1,12 +1,15 @@
-// The form field a diagnostic names (spec 97 §Editor UI: "Selecting a
-// diagnostic still focuses the graph, and in Edit it also opens the form
-// field the diagnostic names when the location is known").
+// The form field a diagnostic names (spec 97 §Editor UI: "Open party shows
+// the party in World, and in Edit it also opens the form field the
+// diagnostic names when the location is known").
 //
 // A diagnostic of the service may carry `node_id` (the analysis node it is
 // about), `field_path` (the path of the form field, as the pane writes it)
-// and `path` (the loader's location). In Edit, selecting such a diagnostic
-// selects that node, so the entity pane shows its form, and publishes the
-// field path here as the field to open (`diagnosticFieldPath`).
+// and `path` (the loader's location). In Edit, Open party on such a
+// diagnostic (Checks, chapter 104) selects that node, so World shows its
+// form, and publishes the field path here as the field to open
+// (`diagnosticFieldPath`). A diagnostic that names a config section and no
+// party opens that section the same way: the page names a section as the
+// node `section:<id>` (views/sectionFields.ts).
 //
 // HOW A PANE READS IT. Two ways, both fed by App.tsx:
 //

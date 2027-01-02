@@ -10,6 +10,14 @@
 // (`control_of`, `resolve`, `offered`); the three functions here mirror it and
 // are tested against the same cases.
 //
+// One thing the page adds to that reading (ADR-0012 decision 38): a `where`
+// narrows the entries of the draft, and a key typed in the same form
+// (`keys_of`) is not an entry. The form knows what is typed under such a
+// key, so a typed role whose selector names a product of another class than
+// `where` asks for is left out too (`typedFieldsOf`); a typed key the form
+// cannot tell anything about stays offered. Without what the form knows,
+// `offered` is the reference reading.
+//
 // Nothing here knows an operation, a kit or an id: a schema the service adds
 // gets its control from its shape and its annotations alone.
 
@@ -301,14 +309,79 @@ export function numberedOptions(
   return out;
 }
 
+/** What the form itself says about the keys typed in the map a mark names
+ *  with `keys_of`: typed key -> the entry fields that are known for it. A
+ *  field that cannot be told from the form is not listed. */
+export type TypedFields = Record<string, Record<string, unknown>>;
+
+/** The entries of `kind` with this id, of that vendor when one is named. */
+function entriesNamed(
+  index: ReferenceIndex | null | undefined,
+  kind: string,
+  id: string,
+  vendor: unknown,
+): ReferenceEntry[] {
+  return (index?.[kind] ?? []).filter(
+    (entry) =>
+      isObject(entry) &&
+      entry.id === id &&
+      (typeof vendor !== "string" || vendor === "" || entry.vendor === vendor),
+  );
+}
+
+/** The fields of a role entry that a selector typed in the form decides, as
+ *  the index computes them for the roles of the draft (`resolves_to_class`:
+ *  the class of the product the selector names by `product_id`, of the vendor
+ *  it names when it names one; null when it names no product that way).
+ *  Nothing is said of a selector that names a product the draft does not
+ *  have (an earlier operation of the batch may create it), or one whose
+ *  entries disagree. */
+function roleFieldsOf(index: ReferenceIndex | null | undefined, selector: unknown): Record<string, unknown> {
+  if (!isObject(selector) || isEmptyValue(selector)) return {};
+  const productId = selector.product_id;
+  if (typeof productId !== "string" || productId === "") return { resolves_to_class: null };
+  const classes = new Set(
+    entriesNamed(index, "product", productId, selector.agent_id).map((entry) => entry.product_class),
+  );
+  if (classes.size !== 1) return {};
+  const [only] = classes;
+  return typeof only === "string" ? { resolves_to_class: only } : {};
+}
+
+/** What is known of each key typed in the map a mark names with `keys_of`,
+ *  from the value the form holds under it (`typedValues`: key -> value). Only
+ *  a role is read: its value is a role selector. */
+export function typedFieldsOf(
+  index: ReferenceIndex | null | undefined,
+  mark: RefMark,
+  typedValues: Record<string, unknown>,
+): TypedFields {
+  const out: TypedFields = {};
+  if (mark.kind !== "role") return out;
+  for (const [key, value] of Object.entries(typedValues)) out[key] = roleFieldsOf(index, value);
+  return out;
+}
+
+/** Whether a key typed in the form can still be what a mark's `where` asks
+ *  for: it is dropped only when the form shows a field of `where` with
+ *  another value. What the form does not say does not drop it. */
+function typedKeyKept(mark: RefMark, key: string, typedFields: TypedFields): boolean {
+  const where = isObject(mark.where) ? mark.where : {};
+  const known = typedFields[key] ?? {};
+  return !Object.entries(where).some(([field, value]) => field in known && known[field] !== value);
+}
+
 /** The ids a picker offers for an `x-ref` mark: the entries its scopes
  *  select, then the context references, then the literal tokens, then the
- *  keys the author has typed in the map `keys_of` names. */
+ *  keys the author has typed in the map `keys_of` names. A typed key the
+ *  form shows to be none of what `where` asks for (`typedFields`) is left
+ *  out, as an entry of the draft would be. */
 export function offered(
   index: ReferenceIndex | null | undefined,
   mark: RefMark,
   values: Record<string, unknown> = {},
   typedKeys: string[] = [],
+  typedFields: TypedFields = {},
 ): string[] {
   const out = offeredEntries(index, mark, values).map((entry) => entry.id);
   if (mark.context) {
@@ -318,7 +391,9 @@ export function offered(
   }
   out.push(...(Array.isArray(mark.also) ? mark.also : []));
   if ("keys_of" in mark) {
-    for (const key of typedKeys) if (!out.includes(key)) out.push(key);
+    for (const key of typedKeys) {
+      if (!out.includes(key) && typedKeyKept(mark, key, typedFields)) out.push(key);
+    }
   }
   return out;
 }
@@ -347,12 +422,14 @@ function detailOf(entry: ReferenceEntry): string {
 
 /** Everything a picker offers, in order: the entries the scopes select, the
  *  context references, the literal tokens, then the keys typed in the map
- *  the mark names with `keys_of`. Each id once. */
+ *  the mark names with `keys_of` (without those `typedFields` shows to be
+ *  none of what `where` asks for). Each id once. */
 export function pickerOptions(
   index: ReferenceIndex | null | undefined,
   mark: RefMark,
   values: Record<string, unknown> = {},
   typedKeys: string[] = [],
+  typedFields: TypedFields = {},
 ): PickerOption[] {
   const out: PickerOption[] = [];
   const seen = new Set<string>();
@@ -384,6 +461,7 @@ export function pickerOptions(
     if (typeof token === "string") push({ id: token, label: token, detail: "contract token", entry: null });
   }
   for (const key of typedKeys) {
+    if (!typedKeyKept(mark, key, typedFields)) continue;
     push({ id: key, label: key, detail: "typed in this form", entry: null });
   }
   return out;

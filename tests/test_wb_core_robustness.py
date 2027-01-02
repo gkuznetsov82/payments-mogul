@@ -26,6 +26,7 @@ from engine.world_builder.editor import registry
 from engine.world_builder.editor.errors import EditorError, OperationError
 from engine.world_builder.editor.session import SessionStore, store
 from engine.world_builder.editor.templates import template_yaml
+from engine.world_builder import validation as wb_validation
 from engine.world_builder.service import app
 
 BLANK = "blank_v3"
@@ -1542,3 +1543,141 @@ def test_a_set_of_integers_too_long_to_write_opens_as_a_draft(client: TestClient
     text = f"config_version: v0\nx:\n  ? {HUGE_HEX}\n  : plus\n  ? -{HUGE_HEX}\n  : minus\n"
     state = open_ok(client, yaml_text=text)
     assert sorted(state["document"]["parsed"]["x"].values()) == ["minus", "plus"]
+
+
+# ---------------- a-diagnostic-with-no-path-names-the-party-its-message-quotes
+# Spec 104 §Checks and acceptance criterion 7: "Open party opens the party the
+# diagnostic names"; spec 74: "Diagnostics must support opening the named
+# party and, when a graph target exists, focusing that target". The loader's
+# warnings carry no path; they quote the id. The hint is given by the
+# validation every reader gets, so a session and the viewer say the same.
+
+
+def _pathless(message: Any, **more: Any) -> wb_validation.Diagnostic:
+    return wb_validation.Diagnostic(code="W_SOMETHING", message=message, severity="warning", **more)
+
+
+def test_c104_7_the_warning_of_the_default_world_names_its_pop(client: TestClient) -> None:
+    text = template_yaml(DEFAULT)
+    session = SessionStore().open(template=DEFAULT)
+    pop_id = session.doc["world"]["pops"][0]["pop_id"]
+    for report in (session.validation, session.analysis):
+        (warning,) = report["warnings"]
+        assert warning["path"] is None and f"Pop '{pop_id}'" in warning["message"]
+        # The party is named; no field is: the message gives no location.
+        assert warning["node_id"] == f"pop:{pop_id}" and warning["graph_view"] == "topology"
+        assert warning["section"] is None and "field_path" not in warning
+    # The node is one the graph draws.
+    assert any(n["id"] == f"pop:{pop_id}" for n in session.analysis["graph"]["nodes"])
+    # The state the page reads carries it, and the viewer says the same as the session.
+    state = open_ok(client, template=DEFAULT)
+    (warning,) = state["validation"]["warnings"]
+    assert warning["node_id"] == f"pop:{pop_id}" and warning["graph_view"] == "topology"
+    assert client.post("/validate", json={"yaml_text": text}).json() == state["validation"]
+    assert client.post("/analyze", json={"yaml_text": text}).json() == state["analysis"]
+    # A diagnostic that names no party gets none: the blank world, the fixture's pacing warnings.
+    (error,) = SessionStore().open(template=BLANK).validation["errors"]
+    assert error["path"] is None and error["node_id"] is None and error["graph_view"] is None
+    fixture = SessionStore().open(template=FIXTURE)
+    assert fixture.validation["warnings"]
+    assert all(w["node_id"] is None and w["graph_view"] is None for w in fixture.validation["warnings"])
+
+
+def test_a_warning_that_names_a_vendor_and_its_product_names_the_product() -> None:
+    """A real warning of the loader with two quoted ids: the product of a
+    world whose card has no balance container."""
+    text = (Path(__file__).resolve().parents[1] / "configs" / "prototype_v0.yaml").read_text(encoding="utf-8")
+    doc = yaml.safe_load(text)
+    vendor = doc["world"]["vendor_agents"][0]
+    vendor_id, product_id = vendor["vendor_id"], vendor["products"][0]["product_id"]
+    session = SessionStore().open(yaml_text=text)
+    found = [w for w in session.validation["warnings"] if w["code"] == "W_INSTRUMENT_NO_BALANCE_CONTAINER"]
+    assert found and all(f"Vendor '{vendor_id}' product '{product_id}'" in w["message"] for w in found)
+    node = f"product:{vendor_id}/{product_id}"
+    assert all(w["node_id"] == node and w["graph_view"] == "topology" and w["path"] is None for w in found)
+    nodes = {n["id"] for n in session.analysis["graph"]["nodes"]}
+    # Whatever the other warnings of that world name, a named node is one the graph draws.
+    named = [w["node_id"] for w in session.validation["warnings"] if w["node_id"] is not None]
+    assert node in named and set(named) <= nodes
+    assert session.analysis["warnings"] == session.validation["warnings"]
+
+
+def test_a_diagnostic_with_no_path_names_one_party_or_none() -> None:
+    doc = yaml.safe_load(template_yaml(DEFAULT))
+    vendors = doc["world"]["vendor_agents"]
+    vendor, other = vendors[0], vendors[1]
+    vendor_id, product_id = vendor["vendor_id"], vendor["products"][0]["product_id"]
+    other_id, other_product = other["vendor_id"], other["products"][0]["product_id"]
+    pop_id = doc["world"]["pops"][0]["pop_id"]
+    assert len({vendor_id, product_id, other_id, other_product, pop_id}) == 5
+
+    def named(message: Any, document: Any = doc) -> Any:
+        node = wb_validation.named_party_node(message, document)
+        hinted = wb_validation._with_party_hint(_pathless(message), document).to_dict()
+        assert hinted["node_id"] == node and hinted["graph_view"] == ("topology" if node else None)
+        assert hinted["path"] is None and hinted["section"] is None
+        return node
+
+    product_node = f"product:{vendor_id}/{product_id}"
+    # One party: a Pop, a vendor, a product.
+    assert named(f"Pop '{pop_id}' has no channel_links entry with known: true") == f"pop:{pop_id}"
+    assert named(f"Vendor '{vendor_id}' is not operational") == f"vendor:{vendor_id}"
+    assert named(f"product '{product_id}' has no balance_container_ref") == product_node
+    # A product and the vendor that owns it: the product, in either order.
+    assert named(f"Vendor '{vendor_id}' product '{product_id}' has no balance_container_ref") == product_node
+    assert named(f"product '{product_id}' of vendor '{vendor_id}'") == product_node
+    # A quoted text that is no party's id is not read; an id quoted twice is one party.
+    assert named(f"Vendor '{vendor_id}' product '{product_id}': nothing credits 'some_container'") == product_node
+    assert named(f"Pop '{pop_id}' and again '{pop_id}'") == f"pop:{pop_id}"
+    # Two parties, a product and a vendor that does not own it, no party, no quote: none.
+    for message in (
+        f"Pop '{pop_id}' cannot reach product '{product_id}'",
+        f"Vendor '{other_id}' product '{product_id}'",
+        f"Vendor '{vendor_id}' and vendor '{other_id}'",
+        f"products '{product_id}' and '{other_product}'",
+        f"Vendor '{vendor_id}' products '{product_id}' and '{other_product}'",
+        "intake_window_ms=5 is very low",
+        "nothing credits 'some_container'",
+        f"Pop {pop_id} is named without quotes",
+        "", None, 7,
+    ):
+        assert named(message) is None, message
+
+    # A path is the location: the message is not read then.
+    for path in ("world.pops[].pop_label", "simulation.agent_method_order", "world.pops.0.pop_count"):
+        given = wb_validation._with_party_hint(_pathless(f"Pop '{pop_id}' is wrong here", path=path), doc)
+        assert given.node_id is None
+    # A target the diagnostic already carries stays.
+    given = wb_validation._with_party_hint(
+        _pathless(f"Pop '{pop_id}' spends nowhere", node_id="somewhere:else", graph_view="pipeline"), doc)
+    assert (given.node_id, given.graph_view) == ("somewhere:else", "pipeline")
+
+    # An id two parties carry names neither: the target could be the other one.
+    twin = copy.deepcopy(doc)
+    twin["world"]["vendor_agents"][1]["products"][0]["product_id"] = product_id
+    assert named(f"product '{product_id}' has no balance_container_ref", twin) is None
+    assert named(f"Vendor '{vendor_id}' product '{product_id}'", twin) is None
+    twin = copy.deepcopy(doc)
+    twin["world"]["pops"][0]["pop_id"] = vendor_id
+    assert named(f"Pop '{vendor_id}' has no channel_links", twin) is None
+    # An id the document does not hold names nothing.
+    assert named("Pop 'pop_the_document_has_not' spends nowhere") is None
+
+
+@pytest.mark.parametrize("world", [
+    None, [], "text", 3,
+    {"vendor_agents": "text", "pops": 3},
+    {"vendor_agents": [None, "v", 3, {}, {"vendor_id": None}, {"vendor_id": ["a"]},
+                       {"vendor_id": "v_one", "products": "text"},
+                       {"vendor_id": "v_two", "products": [None, 3, {}, {"product_id": {"a": 1}}]}],
+     "pops": [None, "p", {}, {"pop_id": 3}, {"pop_id": ["a"]}]},
+])
+def test_a_malformed_document_names_no_party_and_does_not_raise(world: Any) -> None:
+    for document in ({"world": world}, world):
+        # Called directly: the hint itself would swallow a failure.
+        assert wb_validation.named_party_node("Pop 'v_one' and 'v_two' and 'p' and 'a'", document) is None
+        # What can be read of such a document is still read.
+        one = wb_validation.named_party_node("Vendor 'v_one' is not operational", document)
+        readable = (isinstance(document, dict) and isinstance(document.get("world"), dict)
+                    and isinstance(document["world"].get("vendor_agents"), list))
+        assert one == ("vendor:v_one" if readable else None)

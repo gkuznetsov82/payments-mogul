@@ -1,6 +1,9 @@
 /* Editor flows of the World Builder page (spec 97 §Editor UI, acceptance
- * criteria 5, 8, 9, 15, 16; ADR-0012 decisions 20, 21). The service is a
- * mocked `fetch` that answers with payloads captured from the real service.
+ * criteria 5, 8, 9, 15, 16; ADR-0012 decisions 20, 21), on the six views of
+ * chapter 104. The service is a mocked `fetch` that answers with payloads
+ * captured from the real service. What a test reads of a view it reads with
+ * that view open (viewHarness.ts): the graph on Graph, the diagnostics on
+ * Checks, the YAML on Draft, the chrome's menu for what the menu holds.
  */
 
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
@@ -10,6 +13,16 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import App from "../App";
 import type { SessionState } from "../lib/editorTypes";
 import { captured, fakeService, type FakeServiceOptions } from "./editorHarness";
+import {
+  closeMenu,
+  diagnosticCodes,
+  draftYaml as yamlText,
+  graphNodeIds,
+  menuControl,
+  openView,
+  pasteYaml,
+  setMode,
+} from "./viewHarness";
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -37,20 +50,6 @@ function stubDownloads() {
 
 type User = ReturnType<typeof userEvent.setup>;
 
-function graphNodeIds(): string[] {
-  return Array.from(document.querySelectorAll(".react-flow__node")).map(
-    (n) => n.getAttribute("data-id") ?? "",
-  );
-}
-
-function diagnosticCodes(): string[] {
-  return screen.queryAllByTestId("diagnostic-row").map((r) => r.getAttribute("data-code") ?? "");
-}
-
-function yamlText(): string {
-  return (screen.getByTestId("yaml-input") as HTMLTextAreaElement).value;
-}
-
 async function start(options: FakeServiceOptions = {}) {
   // The page generates its forms from the catalog of the session: the one the
   // service answered for the empty draft, with no entry to pick, so every
@@ -58,18 +57,19 @@ async function start(options: FakeServiceOptions = {}) {
   const service = fakeService(options);
   const user = userEvent.setup();
   render(<App />);
-  // The page asks for the templates when it mounts.
+  // The page asks for the templates when it mounts; the menu lists them.
   await waitFor(() =>
-    expect((screen.getByTestId("select-template") as HTMLSelectElement).options.length).toBe(
+    expect((menuControl("select-template") as HTMLSelectElement).options.length).toBe(
       captured.templates().body.templates.length + 1,
     ),
   );
+  closeMenu();
   return { service, user };
 }
 
 async function newWorld(options: FakeServiceOptions = {}) {
   const ctx = await start(options);
-  await ctx.user.click(screen.getByTestId("btn-new-world"));
+  await ctx.user.click(menuControl("btn-new-world"));
   await screen.findByTestId("session-status");
   // The catalog arrives with the session.
   await waitFor(() => expect(ctx.service.callsTo("GET", "/operations")).toHaveLength(1));
@@ -79,20 +79,18 @@ async function newWorld(options: FakeServiceOptions = {}) {
 /** Open the valid prototype_v0 world from pasted text. */
 async function openValidWorld(options: FakeServiceOptions = {}) {
   const ctx = await start(options);
-  fireEvent.change(screen.getByTestId("yaml-input"), {
-    target: { value: "config_version: v0\n# the service is mocked\n" },
-  });
+  pasteYaml("config_version: v0\n# the service is mocked\n");
   await ctx.user.click(screen.getByTestId("btn-open-text"));
   await screen.findByTestId("session-status");
   await waitFor(() => expect(ctx.service.callsTo("GET", "/operations")).toHaveLength(1));
   return ctx;
 }
 
-/** In Edit mode, open the form of one operation through the operations menu. */
+/** In Edit mode, open the form of one operation through the operations
+ *  catalogue of World. */
 async function openOperationForm(user: User, op: string) {
-  if (screen.getByTestId("mode-edit").getAttribute("data-active") !== "true") {
-    await user.click(screen.getByTestId("mode-edit"));
-  }
+  setMode("edit");
+  openView("world");
   const filter = await screen.findByTestId("operations-filter");
   await user.clear(filter);
   await user.type(filter, op);
@@ -146,15 +144,26 @@ describe("App editor shell", () => {
   it("names the editor in the header and starts in Inspect with no draft", async () => {
     await start();
     expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("v0.5_editor");
-    expect(screen.getByTestId("mode-inspect")).toHaveAttribute("data-active", "true");
-    expect(screen.getByTestId("mode-edit")).toHaveAttribute("data-active", "false");
+    expect(screen.getByTestId("mode-indicator")).toHaveAttribute("data-mode", "inspect");
+    expect(menuControl("mode-inspect")).toHaveAttribute("data-active", "true");
+    expect(menuControl("mode-edit")).toHaveAttribute("data-active", "false");
     expect(screen.getByTestId("session-none")).toBeInTheDocument();
-    for (const id of ["btn-save-draft", "btn-export", "btn-close-session", "btn-undo", "btn-redo"]) {
+    // Undo, Save draft and Export stay on the chrome; Close and Redo are in its menu.
+    for (const id of ["btn-save-draft", "btn-export", "btn-undo"]) {
       expect(screen.getByTestId(id)).toBeDisabled();
     }
+    for (const id of ["btn-close-session", "btn-redo"]) {
+      expect(menuControl(id)).toBeDisabled();
+    }
+    closeMenu();
     expect(screen.queryByTestId("draft-banner")).toBeNull();
-    // The viewer of spec 74 is all still there.
-    for (const id of ["file-input", "btn-validate", "btn-normalize", "btn-analyze", "btn-download", "section-nav", "yaml-input"]) {
+    // World is the view that is open, and it says that no draft is open.
+    expect(screen.getByTestId("view-world")).toBeInTheDocument();
+    expect(screen.getByTestId("world-empty")).toBeInTheDocument();
+    // The viewer of spec 74 is all still there, on Draft. (The section
+    // navigator is on World once a world is shown: App.integration.)
+    openView("draft");
+    for (const id of ["file-input", "btn-validate", "btn-normalize", "btn-analyze", "btn-download", "yaml-input"]) {
       expect(screen.getByTestId(id)).toBeInTheDocument();
     }
   });
@@ -163,6 +172,8 @@ describe("App editor shell", () => {
     const { service } = await newWorld();
     expect(service.callsTo("POST", "/session/open")[0].body).toEqual({ template: "blank_v3" });
     const blank = captured.openBlank().body;
+    // World is the view that opens with a draft.
+    expect(screen.getByTestId("view-world")).toBeInTheDocument();
     expect(diagnosticCodes()).toEqual(["E_WORLD_MISSING_VENDOR"]);
     expect(screen.getByTestId("valid-badge")).toHaveTextContent("INVALID");
     expect(yamlText()).toBe(blank.document.yaml_text);
@@ -178,7 +189,7 @@ describe("App editor shell", () => {
 
   it("Open lists the templates of the service and opens the chosen one", async () => {
     const { service, user } = await start();
-    const select = screen.getByTestId("select-template") as HTMLSelectElement;
+    const select = menuControl("select-template") as HTMLSelectElement;
     await waitFor(() =>
       expect(Array.from(select.options).map((o) => o.value)).toEqual([
         "",
@@ -194,6 +205,7 @@ describe("App editor shell", () => {
     const { service } = await start();
     const text = "config_version: v0\n# from a file\n";
     const file = { name: "my-world.yaml", text: () => Promise.resolve(text) };
+    openView("draft");
     fireEvent.change(screen.getByTestId("file-input"), { target: { files: [file] } });
     await screen.findByTestId("session-status");
     expect(service.callsTo("POST", "/session/open")[0].body).toEqual({
@@ -210,15 +222,25 @@ describe("App editor shell", () => {
   });
 
   it("the operations menu is an Edit surface; the kit catalogue shows in both modes", async () => {
-    const { user } = await newWorld();
+    await newWorld();
+    // Inspect: no operation catalogue on World, no graph actions on Graph;
+    // the kit catalogue is on Kits.
     expect(screen.queryByTestId("slot-operations")).toBeNull();
+    openView("graph");
+    expect(screen.queryByTestId("graph-actions")).toBeNull();
+    openView("kits");
     expect(screen.getByTestId("slot-kits")).toBeInTheDocument();
-    await user.click(screen.getByTestId("mode-edit"));
-    expect(screen.getByTestId("mode-switch")).toHaveAttribute("data-mode", "edit");
+    setMode("edit");
+    expect(menuControl("mode-switch")).toHaveAttribute("data-mode", "edit");
+    closeMenu();
+    expect(screen.getByTestId("slot-kits")).toBeInTheDocument();
+    openView("world");
     expect(await screen.findByTestId("operations-menu")).toBeInTheDocument();
+    openView("graph");
     expect(screen.getByTestId("graph-actions")).toBeInTheDocument();
-    expect(screen.getByTestId("slot-kits")).toBeInTheDocument();
-    await user.click(screen.getByTestId("mode-inspect"));
+    setMode("inspect");
+    expect(screen.queryByTestId("graph-actions")).toBeNull();
+    openView("world");
     expect(screen.queryByTestId("operations-menu")).toBeNull();
   });
 
@@ -226,7 +248,8 @@ describe("App editor shell", () => {
     await newWorld();
     const blank = captured.openBlank().body;
     expect(screen.getByTestId("entity-panel")).toHaveAttribute("data-mode", "inspect");
-    expect(screen.getByTestId("assistant-panel")).toHaveAttribute(
+    openView("assistant");
+    expect(await screen.findByTestId("assistant-panel")).toHaveAttribute(
       "data-session-id",
       blank.session_id,
     );
@@ -257,7 +280,8 @@ describe("preview, confirm, undo, redo (criterion 5)", () => {
       within(dialog).getAllByTestId("preview-diagnostic").map((d) => d.getAttribute("data-code")),
     ).toEqual(["E_WORLD_MISSING_POP"]);
     expect(within(dialog).getAllByTestId("diff-row").length).toBe(2);
-    // ...while the page still shows the session as it is.
+    // ...while the page still shows the session as it is (read view by view
+    // behind the dialog, which a test can do and the author need not).
     expect(yamlText()).toBe(before);
     expect(graphNodeIds()).toEqual([]);
     expect(diagnosticCodes()).toEqual(["E_WORLD_MISSING_VENDOR"]);
@@ -284,13 +308,15 @@ describe("preview, confirm, undo, redo (criterion 5)", () => {
         ["pipeline_profile:profile_1", "product:vendor_1/prod_1", "vendor:vendor_1"].sort(),
       ),
     );
+    openView("world");
     expect(within(screen.getByTestId("section-all")).getByText(/3 nodes/)).toBeInTheDocument();
     expect(diagnosticCodes()).toEqual(["E_WORLD_MISSING_POP"]);
     expect(yamlText()).toBe(applied.document.yaml_text);
     const undo = screen.getByTestId("btn-undo");
     expect(undo).toBeEnabled();
     expect(undo).toHaveAttribute("title", "Undo: create_profile, create_vendor");
-    expect(screen.getByTestId("btn-redo")).toBeDisabled();
+    expect(menuControl("btn-redo")).toBeDisabled();
+    closeMenu();
     expect(screen.getByTestId("session-dirty")).toHaveAttribute("data-dirty", "true");
     expect(screen.getByTestId("session-revision")).toHaveTextContent("rev 1");
     expect(screen.getByTestId("session-undo-depth")).toHaveTextContent("undo 1");
@@ -307,13 +333,14 @@ describe("preview, confirm, undo, redo (criterion 5)", () => {
     expect(yamlText()).toBe(blankYaml);
     expect(diagnosticCodes()).toEqual(["E_WORLD_MISSING_VENDOR"]);
     expect(screen.getByTestId("btn-undo")).toBeDisabled();
-    const redo = screen.getByTestId("btn-redo");
+    const redo = menuControl("btn-redo");
     expect(redo).toBeEnabled();
     expect(redo).toHaveAttribute("title", "Redo: create_profile, create_vendor");
 
     await user.click(redo);
     await waitFor(() => expect(graphNodeIds()).toHaveLength(3));
-    expect(screen.getByTestId("btn-redo")).toBeDisabled();
+    expect(menuControl("btn-redo")).toBeDisabled();
+    closeMenu();
     expect(screen.getByTestId("btn-undo")).toBeEnabled();
   });
 
@@ -456,7 +483,7 @@ describe("draft banner and export gate (criteria 8, 9)", () => {
         return undefined;
       },
     });
-    await user.click(screen.getByTestId("btn-new-world"));
+    await user.click(menuControl("btn-new-world"));
     await screen.findByTestId("session-status");
     expect(screen.getByTestId("valid-badge")).toHaveTextContent("INVALID");
     expect(screen.getByTestId("valid-badge")).toHaveAttribute("data-valid", "false");
@@ -465,6 +492,7 @@ describe("draft banner and export gate (criteria 8, 9)", () => {
     expect(diagnosticCodes()).toContain("E_WORLD_MISSING_VENDOR");
 
     // A viewer run on the same text cannot turn the badge green either.
+    openView("draft");
     await user.click(screen.getByTestId("btn-validate"));
     await waitFor(() => expect(screen.getByText(/last: validate/)).toBeInTheDocument());
     expect(screen.getByTestId("valid-badge")).toHaveTextContent("INVALID");
@@ -502,7 +530,7 @@ describe("save and reopen a draft (criterion 15)", () => {
 
   it("Reopen draft lists the drafts with their valid flag and opens an invalid one with its hard errors", async () => {
     const { service, user } = await start();
-    await user.click(screen.getByTestId("btn-reopen-draft"));
+    await user.click(menuControl("btn-reopen-draft"));
     const dialog = await screen.findByTestId("drafts-dialog");
     const rows = await within(dialog).findAllByTestId("draft-row");
     const listing = captured.drafts().body.drafts as { draft_id: string; label: string }[];
@@ -534,10 +562,12 @@ describe("closing a dirty session (criterion 16)", () => {
   it("Close on a clean session closes it and keeps the text for the viewer", async () => {
     const { service, user } = await newWorld();
     const text = yamlText();
-    await user.click(screen.getByTestId("btn-close-session"));
+    await user.click(menuControl("btn-close-session"));
     await screen.findByTestId("session-none");
     expect(screen.queryByTestId("dirty-dialog")).toBeNull();
     expect(service.closed).toHaveLength(1);
+    // Closing the draft returns the page to World.
+    expect(screen.getByTestId("view-world")).toBeInTheDocument();
     expect(yamlText()).toBe(text);
     expect(screen.getByTestId("yaml-input")).not.toHaveAttribute("readonly");
     expect(screen.getByTestId("valid-badge")).toHaveTextContent("no run");
@@ -546,7 +576,7 @@ describe("closing a dirty session (criterion 16)", () => {
   it("Close on a dirty session asks; Cancel leaves the session open", async () => {
     const { service, user } = await newWorld();
     await applyVendor(user);
-    await user.click(screen.getByTestId("btn-close-session"));
+    await user.click(menuControl("btn-close-session"));
     const dialog = await screen.findByTestId("dirty-dialog");
     expect(within(dialog).getByTestId("dirty-save")).toBeInTheDocument();
     expect(within(dialog).getByTestId("dirty-discard")).toBeInTheDocument();
@@ -561,7 +591,7 @@ describe("closing a dirty session (criterion 16)", () => {
   it("Save in the dialog saves the draft and closes", async () => {
     const { service, user } = await newWorld();
     await applyVendor(user);
-    await user.click(screen.getByTestId("btn-close-session"));
+    await user.click(menuControl("btn-close-session"));
     await user.click(await screen.findByTestId("dirty-save"));
     await screen.findByTestId("session-none");
     expect(service.closed).toEqual([
@@ -573,7 +603,7 @@ describe("closing a dirty session (criterion 16)", () => {
   it("New world while dirty asks first; Discard closes and then opens the new world", async () => {
     const { service, user } = await newWorld();
     await applyVendor(user);
-    await user.click(screen.getByTestId("btn-new-world"));
+    await user.click(menuControl("btn-new-world"));
     await screen.findByTestId("dirty-dialog");
     // Nothing new was opened while the question is open.
     expect(service.callsTo("POST", "/session/open")).toHaveLength(1);
@@ -590,11 +620,11 @@ describe("closing a dirty session (criterion 16)", () => {
   it("Open and Reopen while dirty ask too, and Cancel keeps the draft", async () => {
     const { service, user } = await newWorld();
     await applyVendor(user);
-    await user.selectOptions(screen.getByTestId("select-template"), "v3_pipeline_full");
+    await user.selectOptions(menuControl("select-template"), "v3_pipeline_full");
     await user.click(await screen.findByTestId("dirty-cancel"));
     expect(service.callsTo("POST", "/session/open")).toHaveLength(1);
 
-    await user.click(screen.getByTestId("btn-reopen-draft"));
+    await user.click(menuControl("btn-reopen-draft"));
     const rows = await screen.findAllByTestId("draft-row");
     await user.click(within(rows[0]).getByTestId("draft-open"));
     await user.click(await screen.findByTestId("dirty-cancel"));
@@ -641,7 +671,7 @@ describe("proposals from another origin", () => {
         return undefined;
       },
     });
-    await user.click(screen.getByTestId("btn-new-world"));
+    await user.click(menuControl("btn-new-world"));
     const waiting = await screen.findByTestId("pending-preview");
     expect(waiting.textContent).toContain("create_profile, create_vendor");
     expect(waiting.textContent).toContain("mcp");

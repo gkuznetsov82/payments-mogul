@@ -53,7 +53,8 @@ from engine.config.models import (
 from engine.world_builder.editor import document as d
 from engine.world_builder.editor.errors import OperationError
 from engine.world_builder.editor.registry import (
-    BOOLEAN, GIVEN, INTEGER, NUMBER, STRING, OpContext, array_of, check_arguments, choice, described,
+    BOOLEAN, CUSTODIAN_ROLE_WHERE, GIVEN, INTEGER, NUMBER, STRING, OpContext, array_of, check_arguments,
+    choice, described,
     enum, get_spec, mapping_of, new_id, operation, option, ref, required_when, role_selector, text,
     when,
 )
@@ -967,7 +968,8 @@ _CLAIM = {
     "description": "One claim the product holds at a custodian",
     "properties": {
         "claim_ref": new_id("claim", "The product's own name for the claim"),
-        "custodian_role": ref("role", "A role the product binds to a CustodianProduct", **_NEW_PRODUCT_ROLE),
+        "custodian_role": ref("role", "A role the product binds to a CustodianProduct",
+                              where=CUSTODIAN_ROLE_WHERE, **_NEW_PRODUCT_ROLE),
     },
     "required": ["claim_ref", "custodian_role"],
     "additionalProperties": False,
@@ -975,7 +977,8 @@ _CLAIM = {
 _CLAIM_END = {
     "type": "object",
     "properties": {
-        "custodian_role": ref("role", "custodian_role of an entry of claims", **_NEW_PRODUCT_ROLE),
+        "custodian_role": ref("role", "custodian_role of an entry of claims",
+                              where=CUSTODIAN_ROLE_WHERE, **_NEW_PRODUCT_ROLE),
         "claim_ref": described(STRING, "claim_ref of that entry of claims"),
     },
     "required": ["custodian_role", "claim_ref"],
@@ -1898,7 +1901,8 @@ def clear_container_opening(ctx: OpContext, args: dict[str, Any]) -> None:
     summary="Declare one claim a product holds at a custodian (one claims[] entry).",
     params=_product_address({
         "claim_ref": new_id("claim", "The product's own name for the claim; not empty"),
-        "custodian_role": ref("role", "A role the product binds to a CustodianProduct", **_OF_PRODUCT),
+        "custodian_role": ref("role", "A role the product binds to a CustodianProduct",
+                              where=CUSTODIAN_ROLE_WHERE, **_OF_PRODUCT),
     }),
     required=("product_id", "claim_ref", "custodian_role"),
     companions=("set_role_binding: the product must bind custodian_role after the batch",),
@@ -1990,7 +1994,8 @@ _CLAIM_PATHS_UNAVAILABLE = {
     ),
     params=_product_address({
         "claim_ref": ref("claim", "claim_ref of the entry to remove", **_OF_PRODUCT),
-        "custodian_role": ref("role", "custodian_role of the entry to remove", **_OF_PRODUCT),
+        "custodian_role": ref("role", "custodian_role of the entry to remove",
+                              where=CUSTODIAN_ROLE_WHERE, **_OF_PRODUCT),
         "on_reference": enum(
             ("refuse", "remove_dependents"),
             "While references remain: refuse (default, lists them), or remove_dependents (also "
@@ -2086,7 +2091,8 @@ def _set_claim_ref(ctx: OpContext, args: dict[str, Any], key: str, op: str) -> N
 def _claim_ref_params(key: str) -> dict[str, dict[str, Any]]:
     return _product_address({
         "custodian_role": ref(
-            "role", f"{key}.custodian_role: the role of the claims[] entry", **_OF_PRODUCT),
+            "role", f"{key}.custodian_role: the role of the claims[] entry",
+            where=CUSTODIAN_ROLE_WHERE, **_OF_PRODUCT),
         "claim_ref": ref(
             "claim", f"{key}.claim_ref: the claim_ref of the claims[] entry", **_OF_PRODUCT),
         "clear": described(BOOLEAN, f"true removes {key} from the product"),

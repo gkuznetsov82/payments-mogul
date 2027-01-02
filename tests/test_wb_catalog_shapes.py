@@ -14,7 +14,12 @@ operation left out, and hold the catalog to that:
   argument that creates one says so;
 - a field an operation refuses a call for lacking is marked required;
 - `reference_index` has the entries each kind of picker offers, for the
-  shipped worlds, and never fails on a malformed draft.
+  shipped worlds, and never fails on a malformed draft;
+- criterion 37 (ADR-0012 decision 38): on the default world the
+  issuer-profile picker omits a profile that does not post on
+  `customer_funds`, the funding-rail picker omits a product whose profile
+  does not declare `Load`, and every custodian-role picker offers only the
+  roles that resolve to a `CustodianProduct`; a typed id is still taken.
 
 `control_of`, `resolve`, `condition_holds` and `offered` below are the
 reference reading of the vocabulary: which control a schema takes, which
@@ -1238,7 +1243,11 @@ def test_a_role_of_a_product_the_call_creates_offers_only_the_keys_typed():
                      "settlement_claim_ref.custodian_role", "fee_claim_ref.custodian_role"):
             node = next(n for n in catalog_nodes() if (n.operation, n.path) == (operation, prefix + path))
             mark = node.schema["x-ref"]
-            assert mark == {"kind": "role", "keys_of": "entity_roles", "product": "product_id"}
+            wanted = {"kind": "role", "keys_of": "entity_roles", "product": "product_id"}
+            if path.endswith("custodian_role"):
+                # A custodian role is one that resolves to a custodian (decision 38).
+                wanted["where"] = {"resolves_to_class": CUSTODIAN_PRODUCT_CLASS}
+            assert mark == wanted
             # Both names are arguments of the product being created.
             assert resolve(node.frames, "entity_roles")["propertyNames"]["x-new-id"] == "role"
             assert resolve(node.frames, "product_id")["x-new-id"] == "product"
@@ -1306,3 +1315,217 @@ def test_pickers_of_an_existing_rule_or_row_offer_only_those():
         assert offered(fixture_index, _argument("add_ledger_map", "ledger_ref")["x-ref"], scope) == [
             ref for ref in ledgers if ref not in mapped]
     assert any(entry["mapped"] for entry in fixture_index["ledger"])
+
+
+
+# ------------------- criterion 37: pickers offer entries that can work (decision 38)
+
+LOAD_ROOT = "Load"
+CUSTOMER_FUNDS = "customer_funds"
+
+
+def _default_parts() -> tuple[dict[str, Any], dict[str, dict[str, Any]], dict[str, tuple[str, dict[str, Any]]]]:
+    doc = world(DEFAULT_WORLD)
+    profiles = {p["pipeline_profile_id"]: p for p in doc["pipeline"]["pipeline_profiles"]}
+    products = {p["product_id"]: (v["vendor_id"], p) for v in doc["world"]["vendor_agents"]
+                for p in v["products"]}
+    return doc, profiles, products
+
+
+def _posts_on_customer_funds(profile: dict[str, Any]) -> bool:
+    return any(CUSTOMER_FUNDS in (rule.get("source_ledger_ref"), rule.get("destination_ledger_ref"))
+               for rule in profile.get("posting_rules") or [])
+
+
+def _declares_load(profile: dict[str, Any]) -> bool:
+    return any(intent["intent_id"] == LOAD_ROOT for intent in profile.get("transaction_intents") or [])
+
+
+def test_c37_reference_entries_say_what_the_narrowed_pickers_ask_on_the_default_world():
+    doc, profiles, products = _default_parts()
+    index = catalog_refs.reference_index(doc)
+
+    # Profiles: whether a posting rule debits or credits customer_funds.
+    by_profile = {entry["id"]: entry for entry in index["profile"]}
+    assert set(by_profile) == set(profiles)
+    for profile_id, profile in profiles.items():
+        assert by_profile[profile_id]["posts_customer_funds"] is _posts_on_customer_funds(profile), profile_id
+    posting = {profile_id for profile_id, entry in by_profile.items() if entry["posts_customer_funds"]}
+    issuer_profiles = {p["pipeline_profile_id"] for _, p in products.values() if p.get("balance_container_ref")}
+    assert posting == issuer_profiles and 0 < len(posting) < len(profiles)
+
+    # Products: whether the profile the product binds declares Load.
+    by_product = {entry["id"]: entry for entry in index["product"]}
+    assert set(by_product) == set(products)
+    for product_id, (_, product) in products.items():
+        declares = _declares_load(profiles[product["pipeline_profile_id"]])
+        assert by_product[product_id]["declares_load"] is declares, product_id
+    rails = {_role_product(p, "funding_rail_product") for _, p in products.values()
+             if p.get("balance_container_ref")}
+    declaring = {product_id for product_id, entry in by_product.items() if entry["declares_load"]}
+    assert rails <= declaring and 0 < len(declaring) < len(products)
+    # No instrument, channel, acquirer, scheme or processor declares Load.
+    assert not declaring & {pid for pid, (_, p) in products.items()
+                            if p["product_class"] in INSTRUMENT_PRODUCT_CLASSES
+                            or p["product_class"] == "SinkChannelProduct"}
+
+    # Roles: the class of the product the selector names by product_id.
+    seen_custodian = 0
+    for entry in index["role"]:
+        _, product = products[entry["product"]]
+        selector = product["pipeline_role_bindings"]["entity_roles"][entry["id"]]
+        named = selector.get("product_id")
+        if named is None:
+            assert entry["resolves_to_class"] is None, entry
+        else:
+            assert entry["resolves_to_class"] == products[named][1]["product_class"], entry
+            seen_custodian += entry["resolves_to_class"] == CUSTODIAN_PRODUCT_CLASS
+    assert seen_custodian >= 2          # each issuer binds its correspondent
+
+
+def _role_product(product: dict[str, Any], role: str) -> Optional[str]:
+    return product["pipeline_role_bindings"]["entity_roles"].get(role, {}).get("product_id")
+
+
+def test_c37_the_issuer_profile_picker_omits_a_profile_that_does_not_post_on_customer_funds():
+    doc, profiles, _ = _default_parts()
+    index = catalog_refs.reference_index(doc)
+    mark = _argument("kit_four_party_card_path", "instrument_profile_id")["x-ref"]
+    assert mark == {"kind": "profile", "where": {"posts_customer_funds": True}}
+    offers = offered(index, mark, {})
+    assert offers == [pid for pid, profile in profiles.items() if _posts_on_customer_funds(profile)]
+    omitted = [pid for pid in profiles if pid not in offers]
+    assert offers and omitted
+    assert all(not _posts_on_customer_funds(profiles[pid]) for pid in omitted)
+
+
+def test_c37_the_funding_rail_picker_omits_a_product_whose_profile_does_not_declare_load():
+    doc, profiles, products = _default_parts()
+    index = catalog_refs.reference_index(doc)
+    node = next(n for n in catalog_nodes()
+                if (n.operation, n.path) == ("kit_prepaid_issuer", "funding_rail_product"))
+    # The argument is a {vendor_id, product_id} reference: the condition is on its product part.
+    mark = node.schema["properties"]["product_id"]["x-ref"]
+    assert mark["kind"] == "product" and mark["where"] == {"declares_load": True}
+    offers = offered(index, mark, {})
+    declaring = [pid for pid, (_, p) in products.items()
+                 if _declares_load(profiles[p["pipeline_profile_id"]])]
+    assert offers and set(offers) <= set(declaring)
+    issuers = [p for _, p in products.values() if p.get("balance_container_ref")]
+    assert {_role_product(p, "funding_rail_product") for p in issuers} <= set(offers)
+    omitted = [pid for pid in products if pid not in offers]
+    assert omitted and all(
+        not _declares_load(profiles[products[pid][1]["pipeline_profile_id"]])
+        or ("classes" in mark and products[pid][1]["product_class"] not in mark["classes"])
+        for pid in omitted)
+    # An instrument, a channel and a path sink are among those left out.
+    assert {p["product_id"] for p in issuers} <= set(omitted)
+
+
+def _custodian_role_nodes() -> list[Node]:
+    return [n for n in catalog_nodes()
+            if n.part not in ("key", "form") and n.path.split(".")[-1] == "custodian_role"]
+
+
+def test_c37_every_custodian_role_picker_offers_only_roles_that_resolve_to_a_custodian():
+    doc, _, products = _default_parts()
+    index = catalog_refs.reference_index(doc)
+    nodes = _custodian_role_nodes()
+    # Claims of a product, claim ends of a payment policy and of an asset
+    # transfer, the claim a ledger maps to: primitives and kits alike.
+    operations = {n.operation for n in nodes}
+    assert {"set_product_claim", "clear_product_claim", "set_settlement_claim_ref", "set_fee_claim_ref",
+            "create_product", "create_vendor", "add_payment_policy", "update_payment_policy",
+            "add_asset_transfer", "update_asset_transfer", "add_ledger_map", "update_ledger_map",
+            } <= operations
+    custodians = {pid for pid, (_, p) in products.items() if p["product_class"] == CUSTODIAN_PRODUCT_CLASS}
+    assert custodians
+    for node in nodes:
+        mark = node.schema.get("x-ref")
+        assert mark is not None and mark["kind"] == "role", (node.operation, node.path)
+        assert mark.get("where") == {"resolves_to_class": CUSTODIAN_PRODUCT_CLASS}, (node.operation, node.path)
+        # A custodian role is a bound role, never a context reference (ADR-0008 decision 75).
+        assert "context" not in mark, (node.operation, node.path)
+        if "keys_of" in mark:
+            # A role of a product the call creates: the keys typed in the same call.
+            assert offered(index, mark, {"product": "zz_new"}, typed_keys=("bank",)) == ["bank"]
+            continue
+        for product_id, (_, product) in products.items():
+            roles = product["pipeline_role_bindings"]["entity_roles"]
+            scope = ({"product": product_id} if "product" in mark
+                     else {"profile": product["pipeline_profile_id"]})
+            offers = offered(index, mark, scope)
+            resolving = {name for bound_by, (_, bound) in products.items()
+                         if ("product" in mark and bound_by == product_id)
+                         or ("profile" in mark and bound["pipeline_profile_id"] == product["pipeline_profile_id"])
+                         for name, selector in bound["pipeline_role_bindings"]["entity_roles"].items()
+                         if selector.get("product_id") in custodians}
+            assert set(offers) == resolving, (node.operation, node.path, product_id)
+            # Nothing else the product binds is offered: not its rail, not its scheme.
+            assert not set(offers) & {name for name, selector in roles.items()
+                                      if selector.get("product_id") not in custodians}
+    # On an issuer the picker offers the role of its correspondent, and only that.
+    issuer_id, (_, issuer) = next((pid, vp) for pid, vp in products.items()
+                                  if vp[1].get("balance_container_ref"))
+    mark = _argument("set_product_claim", "custodian_role")["x-ref"]
+    assert offered(index, mark, {"product": issuer_id}) == [
+        name for name, selector in issuer["pipeline_role_bindings"]["entity_roles"].items()
+        if selector.get("product_id") in custodians]
+    assert len(offered(index, mark, {"product": issuer_id})) == 1
+
+
+def test_c37_a_typed_id_the_picker_does_not_offer_is_still_taken():
+    """The narrowing is the picker's. The operation takes any role the
+    product binds, and the loader judges it."""
+    client = TestClient(app)
+    session_id = client.post("/session/open", json={"template": DEFAULT_WORLD.stem}).json()["session_id"]
+    try:
+        doc, _, products = _default_parts()
+        index = catalog_refs.reference_index(doc)
+        issuer_id, (vendor_id, issuer) = next((pid, vp) for pid, vp in products.items()
+                                              if vp[1].get("balance_container_ref"))
+        mark = _argument("set_product_claim", "custodian_role")["x-ref"]
+        not_offered = "funding_rail_product"
+        assert not_offered in issuer["pipeline_role_bindings"]["entity_roles"]
+        assert not_offered not in offered(index, mark, {"product": issuer_id})
+        response = client.post(f"/session/{session_id}/preview", json={"operations": [
+            {"op": "set_product_claim", "args": {
+                "vendor_id": vendor_id, "product_id": issuer_id, "claim_ref": "a_typed_claim",
+                "custodian_role": not_offered}}]})
+        assert response.status_code == 200, response.text
+        body = response.json()
+        # Applied as asked; it is the loader that says the role names no custodian.
+        assert "E_CLAIM_CUSTODIAN_INVALID" in [e["code"] for e in body["validation"]["errors"]]
+    finally:
+        client.post(f"/session/{session_id}/close", json={"on_dirty": "discard"})
+
+
+def test_the_narrowing_fields_are_read_from_any_draft_without_raising():
+    junk = {
+        "world": {"vendor_agents": [
+            {"vendor_id": "v", "products": [
+                {"product_id": "p", "pipeline_profile_id": "prof", "product_class": ["x"],
+                 "pipeline_role_bindings": {"entity_roles": {
+                     "a": {"product_id": "p"}, "b": {"product_id": "missing"}, "c": {"agent_id": "v"},
+                     "d": {"agent_id": "other", "product_id": "p"}, "e": "text", "f": {"product_id": 3}}}},
+                {"product_id": "q", "pipeline_profile_id": ["prof"], "product_class": "CustodianProduct"},
+                {"product_id": "r", "product_class": "SinkProduct",
+                 "pipeline_role_bindings": {"entity_roles": {"bank": {"product_id": "q"}}}},
+            ]}]},
+        "pipeline": {"pipeline_profiles": [
+            {"pipeline_profile_id": "prof", "transaction_intents": "none",
+             "posting_rules": [3, {"source_ledger_ref": ["customer_funds"]},
+                               {"destination_ledger_ref": "customer_funds"}]},
+            {"pipeline_profile_id": "prof", "transaction_intents": [{"intent_id": "Load"}]},
+            {"pipeline_profile_id": "other", "transaction_intents": [3, {"intent_id": "Load"}],
+             "posting_rules": {"not": "a list"}},
+        ]},
+    }
+    index = catalog_refs.reference_index(junk)
+    assert [(e["id"], e["posts_customer_funds"]) for e in index["profile"]] == [
+        ("prof", True), ("prof", False), ("other", False)]
+    # The profile a product binds is the first of that id.
+    assert {e["id"]: e["declares_load"] for e in index["product"]} == {"p": False, "q": False, "r": False}
+    roles = {(e["product"], e["id"]): e["resolves_to_class"] for e in index["role"]}
+    assert roles == {("p", "a"): None, ("p", "b"): None, ("p", "c"): None, ("p", "d"): None,
+                     ("p", "e"): None, ("p", "f"): None, ("r", "bank"): "CustodianProduct"}

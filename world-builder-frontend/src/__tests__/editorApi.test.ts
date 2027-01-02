@@ -92,14 +92,36 @@ describe("editorApi", () => {
     expect(Object.keys(preview.companion_fixes[0]).sort()).toEqual([
       "code",
       "fix_id",
+      "kind",
       "operations",
       "text",
     ]);
+    expect(preview.companion_fixes[0].kind).toBe("fix");
+    // The list of fixes that are not offered comes with every preview.
+    expect(preview.withheld_fixes).toEqual([]);
     // A preview an MCP host made, read by id.
     const byHost = await editorApi.getPreview("sess_1", pending.body.preview_id);
     expect(byHost.origin).toBe("mcp");
     expect(byHost.route_mismatches).toEqual(findings.mcpKiosk().body.route_mismatches);
     expect(byHost.companion_fixes).toEqual([]);
+    expect(byHost.withheld_fixes).toEqual([]);
+
+    // An optional change and a fix that is not offered, as the service sent them.
+    const offered = findings.offerBank();
+    const withheld = findings.withheldSecondProduct();
+    installFetch((c) => {
+      if (c.method !== "POST" || !c.path.endsWith("/preview")) return undefined;
+      return JSON.stringify(c.body?.operations) === JSON.stringify(offered.body.operations) ? offered : withheld;
+    });
+    const withOffer = await editorApi.preview("sess_1", offered.body.operations);
+    expect(withOffer.companion_fixes.map((entry) => [entry.kind, entry.code === null])).toEqual([
+      ["fix", false],
+      ["offer", true],
+    ]);
+    expect(withOffer.companion_fixes).toEqual(findings.offerBank().body.companion_fixes);
+    const withWithheld = await editorApi.preview("sess_1", withheld.body.operations);
+    expect(withWithheld.withheld_fixes).toEqual(findings.withheldSecondProduct().body.withheld_fixes);
+    expect(Object.keys(withWithheld.withheld_fixes[0]).sort()).toEqual(["code", "reason", "text"]);
   });
 
   it("uses the route of each call", async () => {

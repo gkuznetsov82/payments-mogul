@@ -488,31 +488,55 @@ export function scopeValues(mark: RefMark, frames: RuntimeFrame[]): Record<strin
   return out;
 }
 
-/** The keys the author has typed in the map a mark names with `keys_of`. */
-export function typedKeys(mark: RefMark, frames: RuntimeFrame[]): string[] {
+/** What the author has typed in the map a mark names with `keys_of`: each
+ *  key, in the order the form shows them, with a reading of the value given
+ *  under it (undefined while nothing is). A fixed key counts once something
+ *  is given under it; an authored row counts once its key is typed. */
+function typedEntries(mark: RefMark, frames: RuntimeFrame[]): [string, () => unknown][] {
   const name = mark.keys_of;
   if (typeof name !== "string") return [];
-  return guarded(frames, `keys of ${name}`, [] as string[], () => {
+  return guarded(frames, `keys of ${name}`, [] as [string, () => unknown][], () => {
     const found = locate(frames, name);
     if (!found || found.state.kind !== "map") return [];
     const inner = [...found.frames, mapFrame(found.schema, found.state)];
     const { fixed, fixedRows, authored } = mapRows(found.schema, found.state, inner);
-    const keys: string[] = [];
+    const out: [string, () => unknown][] = [];
     const quiet: FormReport = { errors: {}, warnings: [] };
-    for (const key of fixed) {
-      // A fixed key counts once something is given under it.
-      const row = fixedRows[key];
-      if (!row) continue;
+    const valueOf = (key: string, row: MapRowState): unknown => {
       const sub = mapValueSchema(found.schema, key);
       const read = readField(sub, conform(sub, row.value), inner, key, quiet);
-      if (read.given && !isEmptyValue(read.value)) keys.push(key);
+      return read.given && !isEmptyValue(read.value) ? read.value : undefined;
+    };
+    for (const key of fixed) {
+      const row = fixedRows[key];
+      if (!row) continue;
+      const value = valueOf(key, row);
+      if (value !== undefined) out.push([key, () => value]);
     }
     for (const row of authored) {
       const key = rowKey(row);
-      if (key !== "" && !keys.includes(key)) keys.push(key);
+      if (key !== "" && !out.some(([held]) => held === key)) out.push([key, () => valueOf(key, row)]);
     }
-    return keys;
+    return out;
   });
+}
+
+/** The keys the author has typed in the map a mark names with `keys_of`. */
+export function typedKeys(mark: RefMark, frames: RuntimeFrame[]): string[] {
+  return typedEntries(mark, frames).map(([key]) => key);
+}
+
+/** The value given under each key typed in the map a mark names with
+ *  `keys_of` (a key with nothing under it yet is not listed): what the form
+ *  itself says about an id the picker offers beside the entries of the draft
+ *  (lib/catalogSchema.ts `typedFieldsOf`). */
+export function typedKeyValues(mark: RefMark, frames: RuntimeFrame[]): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, read] of typedEntries(mark, frames)) {
+    const value = guarded(frames, `value of ${String(mark.keys_of)}.${key}`, undefined as unknown, read);
+    if (value !== undefined) out[key] = value;
+  }
+  return out;
 }
 
 /** The vendor part of each product reference of an object: product key ->
